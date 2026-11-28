@@ -1786,7 +1786,7 @@ fn strip_line_number_prefixes(text: &str, expected: Option<(usize, &str)>) -> Op
         out.push_str(end);
     }
     let (first, d) = (first_num?, delim?);
-    (!out.is_empty()).then_some((out, first, d))
+    (expected.is_some() || !out.is_empty()).then_some((out, first, d))
 }
 
 /// The walk glob and grep share, from `walk_root` in the project whose
@@ -5957,6 +5957,17 @@ mod tests {
         );
         assert!(out3.ok, "{}", out3.output);
         assert_eq!(std::fs::read_to_string(&report).unwrap(), "2026 report\n");
+        // Numbered empty replacement clears the line rather than writing the prefix.
+        let out4 = super::edit_file(
+            &root,
+            &json!({
+                "path": "report.txt",
+                "old_string": "1: 2026 report",
+                "new_string": "1: "
+            }),
+        );
+        assert!(out4.ok, "{}", out4.output);
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "\n");
         let _ = std::fs::remove_dir_all(root);
     }
 }
