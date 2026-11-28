@@ -42,16 +42,18 @@ pub(crate) const MAX_FILES: usize = 50_000;
 const MAX_BYTES: u64 = 2u64 << 30;
 /// Files up to this size are read when the run starts, up to `TEXT_TOTAL`
 /// in all, so the checker can be shown what the author changed in them.
-const TEXT_FILE: u64 = 64 << 10;
-const TEXT_TOTAL: u64 = 2 << 20;
-/// The diff, and the author's final message, are cut at this many bytes.
-const SHOWN_BYTES: usize = 4096;
+const TEXT_FILE: u64 = 256 << 10;
+const TEXT_TOTAL: u64 = 16 << 20;
+/// The author's final message cap, total diff cap, and per-file diff cap.
+const MESSAGE_BYTES: usize = 4096;
+const DIFF_BYTES: usize = 16_384;
+const PER_FILE_DIFF_BYTES: usize = 4096;
 /// The most paths the checker is shown.
 const SHOWN_PATHS: usize = 200;
 /// Requests the single checker turn may make.
 const CHECK_REQUESTS: usize = 10;
 /// How long the harness lets an objection's command run.
-const RERUN_LIMIT: Duration = Duration::from_secs(60);
+const RERUN_LIMIT: Duration = Duration::from_secs(120);
 /// The most commands re-run, and the most objections handed back.
 const RERUNS: usize = 10;
 const KEPT: usize = 5;
@@ -72,6 +74,10 @@ enum Kind {
         mode: u32,
         #[cfg(unix)]
         id: (u64, u64),
+        #[cfg(unix)]
+        mtime: (i64, i64),
+        #[cfg(unix)]
+        ctime: (i64, i64),
     },
     Link(PathBuf),
     Other,
@@ -103,6 +109,43 @@ fn mode(_: &std::fs::Metadata) -> u32 {
 fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+#[cold]
+fn file_times(meta: &std::fs::Metadata) -> ((i64, i64), (i64, i64)) {
+    use std::os::unix::fs::MetadataExt;
+    ((meta.mtime(), meta.mtime_nsec()), (meta.ctime(), meta.ctime_nsec()))
+}
+
+#[cold]
+fn under_git(rel: &Path) -> bool {
+    rel.components().next().is_some_and(|c| c.as_os_str() == ".git")
+}
+
+#[cold]
+fn is_build_or_vendor(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some("target" | "node_modules" | ".venv" | "venv" | "__pycache__" | "dist" | "build")
+        )
+    })
+}
+
+#[cold]
+fn is_lockfile(rel: &Path) -> bool {
+    rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        matches!(
+            n,
+            "Cargo.lock"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "poetry.lock"
+                | "uv.lock"
+        )
+    })
 }
 
 /// The tree under `root`, `.git` included and `skip` left out; None past
@@ -159,11 +202,17 @@ fn scan_walk(root: &Path, skip: &[PathBuf], limit: usize, strict: bool) -> Optio
                     Err(_) => drop(tree.entries.insert(rel, Kind::Other)),
                 }
             } else if meta.file_type().is_file() {
+                #[cfg(unix)]
+                let (mtime, ctime) = file_times(&meta);
                 tree.entries.insert(rel, Kind::File {
                     size: meta.len(),
                     mode: mode(&meta),
                     #[cfg(unix)]
                     id: file_id(&meta),
+                    #[cfg(unix)]
+                    mtime,
+                    #[cfg(unix)]
+                    ctime,
                 });
             } else if strict {
                 return None;
@@ -218,8 +267,11 @@ fn start(root: &Path, skip: &[PathBuf]) -> Option<Start> {
     let tree = scan(root, skip, MAX_FILES)?;
     let (mut hashes, mut text, mut read, mut hashed) = (HashMap::new(), HashMap::new(), 0, 0);
     for (rel, kind) in &tree.entries {
+        if under_git(rel) {
+            continue;
+        }
         if let Kind::File { size, .. } = kind {
-            if *size <= TEXT_FILE && read + size <= TEXT_TOTAL {
+            if !is_build_or_vendor(rel) && *size <= TEXT_FILE && read + size <= TEXT_TOTAL {
                 if let Ok(bytes) = std::fs::read(root.join(rel)) {
                     hashes.insert(rel.clone(), hash_bytes(&bytes));
                     hashed += *size;
@@ -243,6 +295,38 @@ fn start(root: &Path, skip: &[PathBuf]) -> Option<Start> {
 struct Snapshot {
     tree: Tree,
     copy: PathBuf,
+    #[cfg(unix)]
+    taken_secs: i64,
+}
+
+/// Removes a temporary snapshot copy directory when dropped so check runs
+/// never leave multi-gigabyte copies behind while preserving `record.json`
+/// and rerun output logs.
+struct SnapshotCleanup(Option<PathBuf>);
+
+impl SnapshotCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    #[cold]
+    async fn clean(mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                remove(&path);
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for SnapshotCleanup {
+    #[cold]
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            remove(&path);
+        }
+    }
 }
 
 /// Create `dir` with owner-only (`0700`) permissions on Unix before anything is
@@ -338,6 +422,8 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cold]
 #[inline(never)]
 fn snapshot(root: &Path, tree: Tree, copy: PathBuf) -> Result<Snapshot, String> {
+    #[cfg(unix)]
+    let taken_secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let bytes: u64 = tree.entries.values().map(|k| if let Kind::File { size, .. } = k { *size } else { 0 }).sum();
     if bytes > MAX_BYTES {
         return Err(format!("the project's files hold {bytes} bytes, over {MAX_BYTES}"));
@@ -352,16 +438,20 @@ fn snapshot(root: &Path, tree: Tree, copy: PathBuf) -> Result<Snapshot, String> 
             }
         }
     }
-    Ok(Snapshot { tree, copy })
+    Ok(Snapshot {
+        tree,
+        copy,
+        #[cfg(unix)]
+        taken_secs,
+    })
 }
 
-/// Whether two files hold the same bytes.
+/// Whether two files hold the same bytes, reusing caller-owned buffers.
 #[cold]
-fn same_bytes(a: &Path, b: &Path) -> bool {
+fn same_bytes_with_buf(a: &Path, b: &Path, x: &mut [u8], y: &mut [u8]) -> bool {
     let (Ok(mut a), Ok(mut b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
-    let (mut x, mut y) = (vec![0; 64 << 10], vec![0; 64 << 10]);
     loop {
-        let (Ok(n), Ok(m)) = (read_full(&mut a, &mut x), read_full(&mut b, &mut y)) else { return false };
+        let (Ok(n), Ok(m)) = (read_full(&mut a, x), read_full(&mut b, y)) else { return false };
         if n != m || x[..n] != y[..m] {
             return false;
         }
@@ -456,11 +546,12 @@ fn set_dir_mode(path: &Path, dir_mode: u32) -> bool {
 /// directory's place; then everything the snapshot lacks goes, every file or
 /// link whose bytes, mode or target differ is written back, and finally every
 /// directory's saved permissions (including the project root) are restored.
-/// The paths it changed, and those it could not put back.
+/// Returns the paths restored, the extra paths created after `snap` that were
+/// removed, and the paths that could not be put back.
 #[cold]
 #[inline(never)]
-fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<String>) {
-    let (mut fixed, mut failed) = (BTreeSet::new(), Vec::new());
+fn restore_with_removed(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut fixed, mut removed_extra, mut failed) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     let shown = |rel: &Path| rel.display().to_string();
     // Recreate the root itself first if the check replaced it with a symlink or
     // non-directory, so nothing walks or writes into an outside target.
@@ -468,7 +559,7 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
         remove(root);
         if ensure_private_dir(root).is_err() {
             failed.push(".".into());
-            return (fixed.into_iter().collect(), failed);
+            return (fixed.into_iter().collect(), removed_extra.into_iter().collect(), failed);
         }
         fixed.insert(".".into());
     }
@@ -497,22 +588,27 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
     // checker-added file or directory is still discovered and removed.
     let now = scan_walk(root, skip, usize::MAX, false).unwrap_or_default();
     for rel in now.entries.keys().filter(|rel| !snap.tree.entries.contains_key(*rel)) {
+        let name = shown(rel);
         if remove(&root.join(rel)) {
-            fixed.insert(shown(rel));
+            fixed.insert(name.clone());
+            removed_extra.insert(name);
         } else {
-            failed.push(shown(rel));
+            failed.push(name);
         }
     }
     for rel in now.dirs.keys().rev().filter(|rel| !snap.tree.dirs.contains_key(*rel)) {
         let path = root.join(rel);
         if std::fs::symlink_metadata(&path).is_ok() {
+            let name = shown(rel);
             if remove(&path) {
-                fixed.insert(shown(rel));
+                fixed.insert(name.clone());
+                removed_extra.insert(name);
             } else {
-                failed.push(shown(rel));
+                failed.push(name);
             }
         }
     }
+    let (mut buf_a, mut buf_b) = (vec![0u8; 64 << 10], vec![0u8; 64 << 10]);
     #[cfg(unix)]
     let mut live_inodes: HashMap<(u64, u64), PathBuf> = HashMap::new();
     #[cfg(unix)]
@@ -537,14 +633,33 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
                     Err(_) => failed.push(shown(rel)),
                 }
             }
-            Kind::File { mode: was, #[cfg(unix)] id, .. } => {
+            Kind::File {
+                size,
+                mode: was,
+                #[cfg(unix)]
+                id,
+                #[cfg(unix)]
+                mtime,
+                #[cfg(unix)]
+                ctime,
+            } => {
                 let from = snap.copy.join(rel);
                 #[cfg(unix)]
                 {
-                    if meta.as_ref().is_some_and(|m| m.is_file() && file_id(m) == *id) {
+                    if let Some(m) = meta.as_ref().filter(|m| m.is_file() && file_id(m) == *id) {
                         live_inodes.entry(*id).or_insert_with(|| path.clone());
-                        let bytes_match = same_bytes(&path, &from);
-                        if meta.as_ref().is_some_and(|m| mode(m) == *was) && bytes_match {
+                        let (cur_mode, cur_size) = (mode(m), m.len());
+                        let (cur_mtime, cur_ctime) = file_times(m);
+                        if cur_size == *size
+                            && cur_mode == *was
+                            && cur_mtime == *mtime
+                            && cur_ctime == *ctime
+                            && cur_ctime.0 <= snap.taken_secs.saturating_sub(2)
+                        {
+                            continue;
+                        }
+                        let bytes_match = cur_size == *size && same_bytes_with_buf(&path, &from, &mut buf_a, &mut buf_b);
+                        if cur_mode == *was && bytes_match {
                             continue;
                         }
                         let ok = if bytes_match {
@@ -565,7 +680,9 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
                 }
                 #[cfg(not(unix))]
                 {
-                    if meta.as_ref().is_some_and(|m| m.is_file() && mode(m) == *was) && same_bytes(&path, &from) {
+                    if meta.as_ref().is_some_and(|m| m.is_file() && mode(m) == *was && m.len() == *size)
+                        && same_bytes_with_buf(&path, &from, &mut buf_a, &mut buf_b)
+                    {
                         continue;
                     }
                     replaced.push((rel, *was));
@@ -628,7 +745,14 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
             }
         }
     }
-    (fixed.into_iter().collect(), failed)
+    (fixed.into_iter().collect(), removed_extra.into_iter().collect(), failed)
+}
+
+#[cfg(test)]
+#[cold]
+fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+    let (fixed, _, failed) = restore_with_removed(root, snap, skip);
+    (fixed, failed)
 }
 
 /// Whether `pid` is this process's own `--lifeline` watcher (`start_lifeline`
@@ -815,20 +939,29 @@ fn alive(_: i32) -> bool {
 fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
     let mut paths = Vec::new();
     let mut diff = String::new();
-    let under_git = |rel: &Path| rel.components().next().is_some_and(|c| c.as_os_str() == ".git");
     let (mut git, mut more) = (0, 0);
     let removed = start.tree.entries.keys().filter(|rel| !end.entries.contains_key(*rel)).map(|rel| (rel, "removed"));
-    let touched = end.entries.iter().filter_map(|(rel, kind)| match start.tree.entries.get(rel) {
-        None => Some((rel, "created")),
-        Some(was) if was != kind => Some((rel, "changed")),
-        Some(Kind::File { .. }) => match start.hashes.get(rel) {
-            Some(&was_hash) if hash_file(&root.join(rel)) == Some(was_hash) => None,
-            _ => Some((rel, "changed")),
-        },
-        Some(_) => None,
+    let touched = end.entries.iter().filter_map(|(rel, kind)| {
+        if under_git(rel) {
+            return match start.tree.entries.get(rel) {
+                None => Some((rel, "created")),
+                Some(was) if was != kind => Some((rel, "changed")),
+                Some(_) => None,
+            };
+        }
+        match start.tree.entries.get(rel) {
+            None => Some((rel, "created")),
+            Some(was) if was != kind => Some((rel, "changed")),
+            Some(Kind::File { .. }) => match start.hashes.get(rel) {
+                Some(&was_hash) if hash_file(&root.join(rel)) == Some(was_hash) => None,
+                _ => Some((rel, "changed")),
+            },
+            Some(_) => None,
+        }
     });
     let mut listed: Vec<(&PathBuf, &str)> = touched.chain(removed).collect();
     listed.sort();
+    let mut diff_candidates: Vec<(&PathBuf, &str)> = Vec::new();
     for (rel, how) in listed {
         if under_git(rel) {
             git += 1;
@@ -839,8 +972,14 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
             continue;
         }
         paths.push(format!("{how}: {}", rel.display()));
-        if how == "removed" || diff.len() >= SHOWN_BYTES {
-            continue;
+        if how != "removed" {
+            diff_candidates.push((rel, how));
+        }
+    }
+    diff_candidates.sort_by(|a, b| (is_lockfile(a.0), a.0).cmp(&(is_lockfile(b.0), b.0)));
+    for (rel, how) in diff_candidates {
+        if diff.len() >= DIFF_BYTES {
+            break;
         }
         let name = rel.display().to_string();
         match end.entries.get(rel) {
@@ -859,12 +998,13 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
         let read_ok = std::fs::File::open(root.join(rel)).and_then(|f| f.take(TEXT_FILE + 1).read_to_end(&mut buf)).is_ok();
         let too_large = read_ok && buf.len() as u64 > TEXT_FILE;
         let new = (read_ok && !too_large).then(|| String::from_utf8(buf).ok().filter(|t| !t.contains('\0'))).flatten();
-        diff.push_str(&match (old, new, too_large) {
+        let piece = match (old, new, too_large) {
             (_, _, true) => format!("{name}: changed; over {} KiB\n", TEXT_FILE >> 10),
-            (Some(old), Some(new), false) => line_diff(&name, old, &new),
+            (Some(old), Some(new), false) => cut(&line_diff(&name, old, &new), PER_FILE_DIFF_BYTES),
             (None, Some(_), false) => format!("{name}: changed; its earlier text was not kept\n"),
             _ => format!("{name}: not text\n"),
-        });
+        };
+        diff.push_str(&piece);
     }
     if more > 0 {
         paths.push(format!("and {more} more"));
@@ -872,44 +1012,176 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
     if git > 0 {
         paths.push(format!("and {git} under .git"));
     }
-    (paths, cut(&diff, SHOWN_BYTES))
+    (paths, cut(&diff, DIFF_BYTES))
 }
 
-/// Compact line diff between `old` and `new` with up to 3 lines of surrounding
-/// context, trimmed at common prefix and suffix without linking `similar` into
-/// the TUI binary.
+#[cold]
+fn patience_anchors(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+    let mut counts_a: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (i, &line) in a.iter().enumerate() {
+        counts_a.entry(line).and_modify(|e| e.0 += 1).or_insert((1, i));
+    }
+    let mut counts_b: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (j, &line) in b.iter().enumerate() {
+        counts_b.entry(line).and_modify(|e| e.0 += 1).or_insert((1, j));
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, &line) in a.iter().enumerate() {
+        if let (Some(&(1, _)), Some(&(1, j))) = (counts_a.get(line), counts_b.get(line)) {
+            pairs.push((i, j));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev = vec![usize::MAX; pairs.len()];
+    for (idx, &(_, j)) in pairs.iter().enumerate() {
+        let pos = tails.partition_point(|&ti| pairs[ti].1 < j);
+        if pos > 0 {
+            prev[idx] = tails[pos - 1];
+        }
+        if pos == tails.len() {
+            tails.push(idx);
+        } else {
+            tails[pos] = idx;
+        }
+    }
+    let mut lis = Vec::with_capacity(tails.len());
+    if let Some(&start) = tails.last() {
+        let mut cur = start;
+        while cur != usize::MAX {
+            lis.push(pairs[cur]);
+            cur = prev[cur];
+        }
+        lis.reverse();
+    }
+    lis
+}
+
+#[cold]
+fn match_lines_rec(a: &[&str], a_off: usize, b: &[&str], b_off: usize, out: &mut Vec<(usize, usize)>) {
+    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    for k in 0..pre {
+        out.push((a_off + k, b_off + k));
+    }
+    let a_rem = &a[pre..];
+    let b_rem = &b[pre..];
+    let suf = a_rem.iter().rev().zip(b_rem.iter().rev()).take_while(|(x, y)| x == y).count();
+    let ai = &a_rem[..a_rem.len() - suf];
+    let bi = &b_rem[..b_rem.len() - suf];
+    if !ai.is_empty() && !bi.is_empty() {
+        if ai.len().saturating_mul(bi.len()) <= 250_000 {
+            let (m, n) = (ai.len(), bi.len());
+            let stride = n + 1;
+            let mut dp = vec![0u32; (m + 1) * stride];
+            for (i, &la) in ai.iter().enumerate().rev() {
+                for (j, &lb) in bi.iter().enumerate().rev() {
+                    dp[i * stride + j] = if la == lb {
+                        dp[(i + 1) * stride + (j + 1)] + 1
+                    } else {
+                        dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                    };
+                }
+            }
+            let (mut i, mut j) = (0, 0);
+            while i < m && j < n {
+                if ai[i] == bi[j] {
+                    out.push((a_off + pre + i, b_off + pre + j));
+                    i += 1;
+                    j += 1;
+                } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        } else {
+            let anchors = patience_anchors(ai, bi);
+            if !anchors.is_empty() {
+                let (mut pa, mut pb) = (0, 0);
+                for (ax, bx) in anchors {
+                    match_lines_rec(&ai[pa..ax], a_off + pre + pa, &bi[pb..bx], b_off + pre + pb, out);
+                    out.push((a_off + pre + ax, b_off + pre + bx));
+                    pa = ax + 1;
+                    pb = bx + 1;
+                }
+                match_lines_rec(&ai[pa..], a_off + pre + pa, &bi[pb..], b_off + pre + pb, out);
+            }
+        }
+    }
+    let a_suf_start = a.len() - suf;
+    let b_suf_start = b.len() - suf;
+    for k in 0..suf {
+        out.push((a_off + a_suf_start + k, b_off + b_suf_start + k));
+    }
+}
+
+/// Multi-hunk unified line diff between `old` and `new` with up to 3 lines of
+/// surrounding context, built in pure Rust without linking `similar` into the
+/// TUI binary.
 #[cold]
 #[inline(never)]
 fn line_diff(name: &str, old: &str, new: &str) -> String {
+    const CTX: usize = 3;
     let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    if pre == a.len() && pre == b.len() {
+    let mut matches = Vec::with_capacity(a.len().min(b.len()));
+    match_lines_rec(&a, 0, &b, 0, &mut matches);
+    let mut edits: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let (mut pa, mut pb) = (0usize, 0usize);
+    for (ma, mb) in matches.into_iter().chain(std::iter::once((a.len(), b.len()))) {
+        if pa < ma || pb < mb {
+            edits.push((pa, ma, pb, mb));
+        }
+        pa = ma.saturating_add(1);
+        pb = mb.saturating_add(1);
+    }
+    if edits.is_empty() {
         return String::new();
     }
-    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
-    let (a_end, b_end) = (a.len() - suf, b.len() - suf);
-    let ctx_pre = pre.saturating_sub(3);
-    let ctx_suf = suf.min(3);
-    let mut out = format!("--- a/{name}\n+++ b/{name}\n@@ -{},{} +{},{} @@\n", ctx_pre + 1, a_end - ctx_pre + ctx_suf, ctx_pre + 1, b_end - ctx_pre + ctx_suf);
-    for line in &a[ctx_pre..pre] {
-        out.push(' ');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &a[pre..a_end] {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &b[pre..b_end] {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &a[a_end..a_end + ctx_suf] {
-        out.push(' ');
-        out.push_str(line);
-        out.push('\n');
+    let mut out = format!("--- a/{name}\n+++ b/{name}\n");
+    let mut g0 = 0;
+    while g0 < edits.len() {
+        let mut g1 = g0 + 1;
+        while g1 < edits.len() && edits[g1].0.saturating_sub(edits[g1 - 1].1) <= 2 * CTX {
+            g1 += 1;
+        }
+        let group = &edits[g0..g1];
+        let a_start = group[0].0.saturating_sub(CTX);
+        let b_start = group[0].2.saturating_sub(CTX);
+        let last = group[group.len() - 1];
+        let a_end = (last.1 + CTX).min(a.len());
+        let b_end = (last.3 + CTX).min(b.len());
+        let a_count = a_end - a_start;
+        let b_count = b_end - b_start;
+        let a_line = if a_count == 0 { a_start } else { a_start + 1 };
+        let b_line = if b_count == 0 { b_start } else { b_start + 1 };
+        out.push_str(&format!("@@ -{a_line},{a_count} +{b_line},{b_count} @@\n"));
+        let mut cur_a = a_start;
+        for &(ea0, ea1, eb0, eb1) in group {
+            for line in &a[cur_a..ea0] {
+                out.push(' ');
+                out.push_str(line);
+                out.push('\n');
+            }
+            for line in &a[ea0..ea1] {
+                out.push('-');
+                out.push_str(line);
+                out.push('\n');
+            }
+            for line in &b[eb0..eb1] {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+            cur_a = ea1;
+        }
+        for line in &a[cur_a..a_end] {
+            out.push(' ');
+            out.push_str(line);
+            out.push('\n');
+        }
+        g0 = g1;
     }
     out
 }
@@ -927,16 +1199,53 @@ fn one_space(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether `quote` is in `task`, whitespace aside: each part between
-/// ellipses in turn, once its quotation marks are trimmed.
+#[cold]
+fn normalize_quote_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            '\u{201c}' | '\u{201d}' => out.push('"'),
+            '\u{2013}' | '\u{2014}' => out.push('-'),
+            '`' => {}
+            _ => out.push(ch.to_ascii_lowercase()),
+        }
+    }
+    let stripped = out.replace("**", "").replace("__", "");
+    one_space(&stripped)
+}
+
+/// Whether `quote` is in `task` after normalizing case, punctuation variants,
+/// inline markdown markers, and whitespace: each part between ellipses must
+/// appear in order.
 fn quoted(task: &str, quote: &str) -> bool {
-    let (task, quote) = (one_space(task), one_space(quote.trim().trim_matches(|c| matches!(c, '"' | '\'' | '\u{201c}' | '\u{201d}'))));
-    let parts: Vec<&str> = quote.split("...").flat_map(|p| p.split('\u{2026}')).map(str::trim).filter(|p| !p.is_empty()).collect();
+    let norm_task = normalize_quote_text(task);
+    let norm_quote = normalize_quote_text(quote);
+    let trimmed = norm_quote
+        .trim()
+        .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim()
+        .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+        .trim();
+    let parts: Vec<&str> = trimmed
+        .split("[...]")
+        .flat_map(|p| p.split("[\u{2026}]"))
+        .flat_map(|p| p.split("..."))
+        .flat_map(|p| p.split('\u{2026}'))
+        .map(|p| p.trim().trim_matches(|c| matches!(c, '"' | '\'')).trim())
+        .filter(|p| !p.is_empty())
+        .collect();
     let mut from = 0;
-    !parts.is_empty() && parts.iter().all(|part| match task[from..].find(part) {
-        Some(at) => { from += at + part.len(); true }
-        None => false,
-    })
+    !parts.is_empty()
+        && parts.iter().all(|part| match norm_task[from..].find(part) {
+            Some(at) => {
+                from += at + part.len();
+                true
+            }
+            None => false,
+        })
 }
 
 /// A field of an objection as text: a string as it is, any other value as JSON.
@@ -1082,16 +1391,54 @@ fn file_contains(path: &Path, needle: &str) -> bool {
     }
 }
 
-/// Whether a command that ran shows its objection again: it failed, or it
-/// printed what the checker observed (checked against the full output file
-/// when present so shortened excerpts never hide a match in the middle).
 #[cold]
-fn reproduced(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
+fn output_has(output: &str, out: Option<&Path>, needle: &str) -> bool {
+    output.contains(needle) || out.is_some_and(|p| file_contains(p, needle))
+}
+
+/// True when a non-zero rerun failed solely with an unambiguous checker-side
+/// invocation error (missing command, bash syntax error, or missing path among
+/// checker-created files removed during restore) that did not appear in what
+/// the checker originally observed.
+#[cold]
+#[inline(never)]
+fn is_checker_side_error(ran: &Ran, observed: &str, out: Option<&Path>, checker_removed: &[String]) -> bool {
+    let Ran::Exited(code, output) = ran else { return false };
+    if *code == Some(0) {
+        return false;
+    }
+    let obs = observed.to_ascii_lowercase();
+    if (*code == Some(127) || output_has(output, out, "command not found"))
+        && !obs.contains("command not found")
+        && !obs.contains("127")
+    {
+        return true;
+    }
+    if output_has(output, out, "syntax error") && !obs.contains("syntax error") {
+        return true;
+    }
+    if output_has(output, out, "No such file or directory")
+        && !obs.contains("no such file or directory")
+        && checker_removed.iter().any(|path| !path.is_empty() && output_has(output, out, path))
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether a command that ran shows its objection again: it failed (without an
+/// unambiguous checker-side invocation mistake), or it printed what the checker
+/// observed (checked against the full output file when present so shortened
+/// excerpts never hide a match in the middle).
+#[cold]
+fn reproduced(ran: &Ran, observed: &str, out: Option<&Path>, checker_removed: &[String]) -> bool {
+    if is_checker_side_error(ran, observed, out, checker_removed) {
+        return false;
+    }
     let needle = observed.trim();
     match ran {
         Ran::Exited(code, output) => {
-            *code != Some(0)
-                || (!needle.is_empty() && (output.contains(needle) || out.is_some_and(|p| file_contains(p, needle))))
+            *code != Some(0) || (!needle.is_empty() && output_has(output, out, needle))
         }
         _ => false,
     }
@@ -1175,7 +1522,7 @@ fn end(core: &Core, root: &Path, skip: &[PathBuf], start: &Start, mark: &Mark, a
     let (paths, diff) = changes(root, start, &snap.tree);
     let messages = open_max_core::sessions::load_messages(core, author).ok().flatten().unwrap_or_default();
     let last = messages.iter().rev().find(|m| m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
-    let message = cut(last.and_then(|m| m.content.as_deref()).unwrap_or(""), SHOWN_BYTES);
+    let message = cut(last.and_then(|m| m.content.as_deref()).unwrap_or(""), MESSAGE_BYTES);
     Ok(End { snap, paths, diff, task, message, running: mark.running() })
 }
 
@@ -1197,9 +1544,9 @@ fn urls(core: &Core, id: &str) -> Vec<String> {
 
 /// Stop what the check started and put the project back, to the end
 /// whatever stops the run: this is what the check promises.
-async fn guard_once(mark: &Mark, root: &Path, snap: &Arc<Snapshot>, skip: &[PathBuf], step: &str) -> (Vec<i32>, Vec<String>, Vec<String>) {
+async fn guard_once(mark: &Mark, root: &Path, snap: &Arc<Snapshot>, skip: &[PathBuf], step: &str) -> (Vec<i32>, Vec<String>, Vec<String>, Vec<String>) {
     let (mark, root, snap, skip) = (mark.clone(), root.to_path_buf(), snap.clone(), skip.to_vec());
-    let (stopped, (fixed, failed)) = tokio::task::spawn_blocking(move || (mark.stop(), restore(&root, &snap, &skip))).await.unwrap_or_default();
+    let (stopped, (fixed, removed, failed)) = tokio::task::spawn_blocking(move || (mark.stop(), restore_with_removed(&root, &snap, &skip))).await.unwrap_or_default();
     if !stopped.is_empty() {
         eprintln!("openmax: check: stopped {} process{} the {step} started", stopped.len(), if stopped.len() == 1 { "" } else { "es" });
     }
@@ -1209,12 +1556,13 @@ async fn guard_once(mark: &Mark, root: &Path, snap: &Arc<Snapshot>, skip: &[Path
     for path in &failed {
         eprintln!("openmax: check: could not put back {path}");
     }
-    (stopped, fixed, failed)
+    (stopped, fixed, removed, failed)
 }
 
-async fn guard(mark: &Mark, root: &Path, snap: &Arc<Snapshot>, skip: &[PathBuf], record: &mut Value, step: &str) {
-    let (stopped, fixed, failed) = guard_once(mark, root, snap, skip, step).await;
+async fn guard(mark: &Mark, root: &Path, snap: &Arc<Snapshot>, skip: &[PathBuf], record: &mut Value, step: &str) -> Vec<String> {
+    let (stopped, fixed, removed, failed) = guard_once(mark, root, snap, skip, step).await;
     record[step] = json!({ "stopped": stopped, "put_back": fixed, "not_put_back": failed });
+    removed
 }
 
 fn save(dir: &Path, record: &Value) {
@@ -1288,8 +1636,10 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         return code;
     }
 
+    let author_snap_dir = kept.join("author-end");
+    let author_cleanup = SnapshotCleanup::new(author_snap_dir.clone());
     let read = {
-        let (core, root, skip, mark, author, task, copy) = (core.clone(), project.clone(), skip.clone(), authors.clone(), author.clone(), expanded_task, kept.join("author-end"));
+        let (core, root, skip, mark, author, task, copy) = (core.clone(), project.clone(), skip.clone(), authors.clone(), author.clone(), expanded_task, author_snap_dir);
         move || end(&core, &root, &skip, &begun, &mark, &author, task, copy)
     };
     let left = match crate::until_stopped(args.quit.notified(), &mut None, read).await {
@@ -1307,6 +1657,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
 
     // The checker: one bounded independent turn seeing the request, paths, diff and final message.
     let shown = dir.display().to_string();
+    let objections_path = dir.join("objections.jsonl");
     let paths = if left.paths.is_empty() { "(none)".to_string() } else { left.paths.join("\n") };
     let text = format!(
         "{}\nThe request:\n{}\n\nThe paths they created, changed or removed:\n{}\n\nWhat changed in their text files, cut short where long:\n{}\n\nTheir final message:\n{}",
@@ -1318,7 +1669,21 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     );
     let held = checkers.hold();
     let (was, mut checker) = (hold_requests(&core, CHECK_REQUESTS), None);
-    run_session(&core, &mut rx, &turn(&args, text, None), Some(&mut checker)).await;
+    let checker_code = run_session(&core, &mut rx, &turn(&args, text, None), Some(&mut checker)).await;
+    // If the checker exhausted its request budget before writing any objections,
+    // grant one short warm-cache flush turn so confirmed findings are not lost.
+    if let Some(sid) = checker.clone().filter(|_| checker_code == 4 && !crate::signalled()) {
+        while core.is_running(&sid) && !crate::signalled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !crate::signalled() && read_objections(&objections_path).trim().is_empty() {
+            let flush = format!(
+                "Your verification budget ran out before any objections were written. Do not run new exploratory checks; append every failure you already confirmed to {shown}/objections.jsonl via bash using the required JSONL format, then reply with one line stating how many objections you wrote."
+            );
+            let _ = hold_requests(&core, 2);
+            run_session(&core, &mut rx, &turn(&args, flush, Some(sid)), None).await;
+        }
+    }
     core.settings.lock().unwrap().max_agent_iterations = was;
     Mark::release(held);
     // If cancellation left the checker turn settling an in-flight write tool on
@@ -1333,7 +1698,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
             }
         }
     }
-    guard(&checkers, &project, &left.snap, &skip, &mut record, "checker").await;
+    let checker_removed = guard(&checkers, &project, &left.snap, &skip, &mut record, "checker").await;
     record["checker_session"] = json!(checker);
     if let Some(session) = &checker {
         let named = urls(&core, session);
@@ -1347,14 +1712,14 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         return stopped(code);
     }
 
-    let objections_path = dir.join("objections.jsonl");
     let Some(objections) = crate::until_stopped(args.quit.notified(), &mut None, move || read_objections(&objections_path)).await
         .filter(|_| !crate::signalled())
     else {
         save(&kept, &record);
         return stopped(code);
     };
-    let (failures, readings) = filter(&core, &project, &author, &checkers, &left.snap, &skip, &left.task, &objections, &kept, &args.quit, &mut record).await;
+    let (failures, readings) = filter(&core, &project, &author, &checkers, &left.snap, &skip, &left.task, &objections, &checker_removed, &kept, &args.quit, &mut record).await;
+    author_cleanup.clean().await;
     let ended: Vec<&(i32, String)> = left.running.iter().filter(|(pid, _)| !alive(*pid)).collect();
     record["ended_while_checked"] = json!(ended);
     if crate::signalled() {
@@ -1413,12 +1778,16 @@ type Failure = (Value, Option<i32>, String);
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &Arc<Snapshot>, skip: &[PathBuf], task: &str, lines: &str, kept: &Path, quit: &Arc<Notify>, record: &mut Value) -> (Vec<Failure>, Vec<Value>) {
+async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &Arc<Snapshot>, skip: &[PathBuf], task: &str, lines: &str, checker_removed: &[String], kept: &Path, quit: &Arc<Notify>, record: &mut Value) -> (Vec<Failure>, Vec<Value>) {
     let (mut failures, mut readings, mut verdicts, mut reruns, mut guarded) = (Vec::new(), Vec::new(), Vec::new(), 0, false);
     let (mut all_stopped, mut all_fixed, mut all_failed) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for line in lines.lines().filter(|l| !l.trim().is_empty()) {
         let objection: Value = serde_json::from_str(line).unwrap_or(Value::Null);
-        let (quote, command, kind) = (field(&objection, "quote"), field(&objection, "command"), field(&objection, "kind"));
+        let (quote, command, kind) = (
+            field(&objection, "quote"),
+            field(&objection, "command"),
+            field(&objection, "kind").trim().to_ascii_lowercase(),
+        );
         let verdict = match kind.as_str() {
             _ if !objection.is_object() => "dropped: not a JSON object".to_string(),
             "fails" | "missing" | "reading" if !quoted(task, &quote) => "dropped: its quote is not in the request".into(),
@@ -1440,17 +1809,23 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
                     (None, None)
                 };
                 guarded = true;
-                let (s, fx, fl) = guard_once(mark, project, snap, skip, "re-run").await;
+                let (s, fx, _, fl) = guard_once(mark, project, snap, skip, "re-run").await;
                 all_stopped.extend(s);
                 all_fixed.extend(fx);
                 all_failed.extend(fl);
+                let observed = field(&objection, "observed");
                 match ran {
                     None if crate::signalled() => break,
                     None => "dropped: a permission rule or hook refuses its command".into(),
                     Some(Ran::Stopped) => break,
                     Some(Ran::Unrun(why)) => format!("dropped: {why}"),
                     Some(Ran::TimedOut) => "dropped: its command did not finish".into(),
-                    Some(ran @ Ran::Exited(..)) if !reproduced(&ran, &field(&objection, "observed"), out_path.as_deref()) => "dropped: its command passed".into(),
+                    Some(ran @ Ran::Exited(..)) if is_checker_side_error(&ran, &observed, out_path.as_deref(), checker_removed) => {
+                        "dropped: checker-side command error".into()
+                    }
+                    Some(ran @ Ran::Exited(..)) if !reproduced(&ran, &observed, out_path.as_deref(), checker_removed) => {
+                        "dropped: its command passed".into()
+                    }
                     Some(Ran::Exited(status, output)) => {
                         failures.push((objection.clone(), status, output));
                         "kept".into()
@@ -1512,7 +1887,11 @@ fn handback(failures: &[Failure], readings: &[Value], ended: &[&(i32, String)]) 
 /// Whether a final rerun command genuinely passed (exited cleanly without
 /// reproducing the objection; timeouts and stops are never passing).
 fn final_passed(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
-    matches!(ran, Ran::Exited(..)) && !reproduced(ran, observed, out)
+    let needle = observed.trim();
+    match ran {
+        Ran::Exited(Some(0), output) => needle.is_empty() || !output_has(output, out, needle),
+        _ => false,
+    }
 }
 
 /// At the author's second end, run the handed-back commands once more and
@@ -1521,8 +1900,10 @@ fn final_passed(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
 #[cold]
 #[inline(never)]
 async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], mark: &Mark, kept: &Path, failures: &[Failure], quit: &Arc<Notify>, record: &mut Value) {
+    let second_snap_dir = kept.join("second-end");
+    let second_cleanup = SnapshotCleanup::new(second_snap_dir.clone());
     let take = {
-        let (root, skip, copy) = (project.to_path_buf(), skip.to_vec(), kept.join("second-end"));
+        let (root, skip, copy) = (project.to_path_buf(), skip.to_vec(), second_snap_dir);
         move || scan(&root, &skip, MAX_FILES).ok_or_else(|| "the tree could not be listed".to_string()).and_then(|tree| snapshot(&root, tree, copy))
     };
     let snap = match crate::until_stopped(quit.notified(), &mut None, take).await {
@@ -1542,7 +1923,7 @@ async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], 
         } else {
             (None, None)
         };
-        let (s, fx, fl) = guard_once(mark, project, &snap, skip, "last re-run").await;
+        let (s, fx, _, fl) = guard_once(mark, project, &snap, skip, "last re-run").await;
         all_stopped.extend(s);
         all_fixed.extend(fx);
         all_failed.extend(fl);
@@ -1557,6 +1938,7 @@ async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], 
             }
         }
     }
+    second_cleanup.clean().await;
     record["last re-run"] = json!({
         "stopped": all_stopped,
         "put_back": all_fixed.into_iter().collect::<Vec<_>>(),
@@ -1601,7 +1983,7 @@ mod tests {
         std::fs::write(&noisy, &payload).unwrap();
         let shown = read_head_tail(&noisy, 100);
         assert!(shown.starts_with(&"A".repeat(100)) && shown.ends_with(&"Z".repeat(100)) && !shown.contains("HIDDEN_MIDDLE_ERR"), "{shown}");
-        assert!(reproduced(&Ran::Exited(Some(0), shown.clone()), "HIDDEN_MIDDLE_ERR", Some(&noisy)));
+        assert!(reproduced(&Ran::Exited(Some(0), shown.clone()), "HIDDEN_MIDDLE_ERR", Some(&noisy), &[]));
         assert!(!final_passed(&Ran::Exited(Some(0), shown), "HIDDEN_MIDDLE_ERR", Some(&noisy)));
 
         assert!(!final_passed(&Ran::TimedOut, "err", None));
@@ -1748,10 +2130,117 @@ mod tests {
     fn checker_prompt_and_limits_enforce_independent_verification() {
         assert_eq!(MAX_FILES, 50_000);
         assert_eq!(MAX_BYTES, 2u64 << 30);
+        assert_eq!(RERUN_LIMIT, Duration::from_secs(120));
         assert!(RUN.contains("unverified claim"), "{RUN}");
         assert!(RUN.contains("do not reuse or trust the author's own test scripts"), "{RUN}");
         assert!(RUN.contains("7 to 8 requests"), "{RUN}");
         assert!(RUN.contains("{dir}/objections.jsonl"), "{RUN}");
+        assert!(RUN.contains("via bash rather than write_file"), "{RUN}");
         assert!(!RUN.contains("speculative"), "{RUN}");
+    }
+
+    #[test]
+    fn start_excludes_git_and_build_dirs_from_text_and_defers_lockfile_diffs() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("openmax-check-git-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".git/objects/blob"), "git-blob-bytes").unwrap();
+        std::fs::write(dir.join("target/debug/out.txt"), "build-artifact").unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let before = start(&dir, &[]).unwrap();
+        assert!(before.tree.entries.contains_key(Path::new(".git/objects/blob")), "git stays tracked for restore");
+        assert!(before.tree.entries.contains_key(Path::new("target/debug/out.txt")), "target stays tracked for restore");
+        assert!(!before.text.contains_key(Path::new(".git/objects/blob")), "git must not consume TEXT_TOTAL");
+        assert!(!before.hashes.contains_key(Path::new(".git/objects/blob")), "git must not be hashed");
+        assert!(!before.text.contains_key(Path::new("target/debug/out.txt")), "target must not consume TEXT_TOTAL");
+        assert!(before.text.contains_key(Path::new("src/main.rs")));
+
+        std::fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        let after = scan(&dir, &[], MAX_FILES).unwrap();
+        let (paths, diff) = changes(&dir, &before, &after);
+        assert!(paths.iter().all(|p| !p.contains("under .git")), "untouched git files are not reported changed: {paths:?}");
+        let src_at = diff.find("--- a/src/main.rs").expect("source diff present");
+        let lock_at = diff.find("--- a/Cargo.lock").expect("lockfile diff present");
+        assert!(src_at < lock_at, "source files must render before lockfiles:\n{diff}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn line_diff_emits_multiple_hunks_with_context() {
+        let old_lines: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+        let mut new_lines = old_lines.clone();
+        new_lines[4] = "line 5 edited".into();
+        new_lines[54] = "line 55 edited".into();
+        let diff = line_diff("sample.txt", &old_lines.join("\n"), &new_lines.join("\n"));
+        assert_eq!(diff.matches("@@ ").count(), 2, "far-apart edits emit two hunks:\n{diff}");
+        assert!(diff.contains("-line 5\n+line 5 edited\n"), "{diff}");
+        assert!(diff.contains("-line 55\n+line 55 edited\n"), "{diff}");
+        assert!(!diff.contains("line 30"), "unchanged middle lines must be omitted:\n{diff}");
+
+        // Close edits within 2*3 lines merge into a single hunk.
+        let mut close_lines = old_lines.clone();
+        close_lines[10] = "line 11 a".into();
+        close_lines[15] = "line 16 b".into();
+        let merged = line_diff("close.txt", &old_lines.join("\n"), &close_lines.join("\n"));
+        assert_eq!(merged.matches("@@ ").count(), 1, "nearby edits merge into one hunk:\n{merged}");
+
+        // Large file (> 500 lines) exercises Patience unique-anchor splitting.
+        let big_old: Vec<String> = (1..=600).map(|i| format!("unique_row_{i:04}")).collect();
+        let mut big_new = big_old.clone();
+        big_new[10] = "unique_row_0011_changed".into();
+        big_new[580] = "unique_row_0581_changed".into();
+        let big_diff = line_diff("big.txt", &big_old.join("\n"), &big_new.join("\n"));
+        assert_eq!(big_diff.matches("@@ ").count(), 2, "large file emits two hunks:\n{big_diff}");
+        assert!(!big_diff.contains("unique_row_0300"), "large unchanged middle omitted:\n{big_diff}");
+    }
+
+    #[test]
+    fn quoted_normalizes_case_punctuation_markdown_and_ellipses() {
+        let task = "Write `out.json` with **exact** __count__ in range 1\u{2013}10; don't skip \"headers\"!";
+        assert!(quoted(task, "write out.json with exact count in range 1-10"));
+        assert!(quoted(task, "don\u{2019}t skip \u{201c}headers\u{201d}."));
+        assert!(quoted(task, "write out.json [...] don't skip \"headers\""));
+        assert!(quoted(task, "write out.json [\u{2026}] don't skip \"headers\""));
+        assert!(!quoted(task, "don't skip \"headers\" [...] write out.json"), "order must still hold");
+        assert!(quoted("Handle a\u{2014}b cleanly", "handle a-b cleanly."));
+    }
+
+    #[test]
+    fn reproduced_drops_unambiguous_checker_side_errors_and_cleanup_removes_snapshot_only() {
+        let removed = vec!["verify_tmp.py".to_string()];
+        let exit127 = Ran::Exited(Some(127), "bash: missing_bin: command not found\n".into());
+        assert!(!reproduced(&exit127, "expected 42, got 41", None, &removed));
+        assert!(reproduced(&exit127, "missing_bin: command not found", None, &removed));
+        assert!(!final_passed(&exit127, "expected 42, got 41", None), "exit 127 never counts as passing");
+
+        let syntax = Ran::Exited(Some(2), "bash: -c: line 1: syntax error near unexpected token `)'\n".into());
+        assert!(!reproduced(&syntax, "wrong sum", None, &removed));
+        assert!(reproduced(&syntax, "syntax error in output", None, &removed));
+
+        let missing_checker = Ran::Exited(Some(2), "python3: can't open file 'verify_tmp.py': [Errno 2] No such file or directory\n".into());
+        assert!(!reproduced(&missing_checker, "margin = -0.5", None, &removed));
+
+        let missing_author = Ran::Exited(Some(1), "cat: deliverable.csv: No such file or directory\n".into());
+        assert!(reproduced(&missing_author, "file missing", None, &removed));
+
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let kept = std::env::temp_dir().join(format!("openmax-check-clean-{}-{nanos}", std::process::id()));
+        let copy = kept.join("author-end");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("big.bin"), "payload").unwrap();
+        std::fs::write(kept.join("record.json"), "{}").unwrap();
+        {
+            let _guard = SnapshotCleanup::new(copy.clone());
+            assert!(copy.exists());
+        }
+        assert!(!copy.exists(), "SnapshotCleanup must remove temporary snapshot directory on drop");
+        assert!(kept.join("record.json").exists(), "record.json must stay intact");
+        let _ = std::fs::remove_dir_all(kept);
     }
 }
