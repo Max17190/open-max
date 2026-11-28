@@ -642,6 +642,14 @@ async fn sessions_panel_moves_deletes_and_closes() {
     press(&mut app, key(KeyCode::Char('y'))).await;
     assert!(app.sessions_panel.as_ref().unwrap().confirm_delete.is_none() && panel(&app) == 3);
     press(&mut app, key(KeyCode::Backspace)).await;
+    // A shortcut on the question keeps the session too: Enter after it
+    // resumes nothing and deletes nothing.
+    for shortcut in [ctrl('c'), ctrl('t'), ctrl('o')] {
+        press(&mut app, ctrl('d')).await;
+        press(&mut app, shortcut).await;
+        assert!(app.sessions_panel.as_ref().unwrap().confirm_delete.is_none(), "{shortcut:?} left the delete armed");
+    }
+    assert!(panel(&app) == 3);
     press(&mut app, key(KeyCode::Delete)).await;
     press(&mut app, key(KeyCode::Enter)).await;
     let left: Vec<String> =

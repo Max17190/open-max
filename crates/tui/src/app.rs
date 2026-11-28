@@ -1288,6 +1288,21 @@ impl App {
     async fn on_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
+        // A pending delete in /resume is answered by its next key, before any
+        // shortcut: Enter deletes and Esc keeps, and every other key, Ctrl+C
+        // or Ctrl+T included, keeps the session, so none leaves it armed.
+        if self.mode == Mode::Sessions
+            && self.sessions_panel.as_ref().is_some_and(|panel| panel.confirm_delete.is_some())
+        {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                self.on_sessions_key(key);
+                return Ok(());
+            }
+            if let Some(panel) = &mut self.sessions_panel {
+                panel.confirm_delete = None;
+            }
+        }
+
         // Non-short-circuiting `|`: Esc clears both selections, not whichever
         // one happens to be checked first.
         if key.code == KeyCode::Esc
@@ -2217,8 +2232,8 @@ impl App {
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-        // A pending delete takes Enter as its yes and Esc as its no; any
-        // other key keeps the session and then does what it does.
+        // A pending delete takes Enter as its yes and Esc as its no; `on_key`
+        // clears it for any other key, which then does what it does.
         if let Some(id) = panel.confirm_delete.take() {
             match key.code {
                 KeyCode::Enter => {
