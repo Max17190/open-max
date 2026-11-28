@@ -57,6 +57,8 @@ const RERUNS: usize = 10;
 const KEPT: usize = 5;
 /// Each command's output shown to the author: its head and its tail.
 const OUTPUT_BYTES: usize = 1500;
+/// Maximum bytes read from the checker's `objections.jsonl`.
+const OBJECTIONS_BYTES: u64 = 1 << 20;
 /// Set in the environment of everything the run starts: to the check's id
 /// for the checker and the re-run commands, which is how the harness finds
 /// what to stop, and to that id and `-author` for the author, which is how
@@ -1345,7 +1347,13 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         return stopped(code);
     }
 
-    let objections = std::fs::read_to_string(dir.join("objections.jsonl")).unwrap_or_default();
+    let objections_path = dir.join("objections.jsonl");
+    let Some(objections) = crate::until_stopped(args.quit.notified(), &mut None, move || read_objections(&objections_path)).await
+        .filter(|_| !crate::signalled())
+    else {
+        save(&kept, &record);
+        return stopped(code);
+    };
     let (failures, readings) = filter(&core, &project, &author, &checkers, &left.snap, &skip, &left.task, &objections, &kept, &args.quit, &mut record).await;
     let ended: Vec<&(i32, String)> = left.running.iter().filter(|(pid, _)| !alive(*pid)).collect();
     record["ended_while_checked"] = json!(ended);
@@ -1371,6 +1379,27 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     }
     save(&kept, &record);
     if crate::stopped_by_a_signal() { crate::quit_status() } else { second }
+}
+
+/// Read the checker's `objections.jsonl` only if it is a regular file (never a
+/// symlink or FIFO), bounded to `OBJECTIONS_BYTES`.
+#[cold]
+#[inline(never)]
+fn read_objections(path: &Path) -> String {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return String::new();
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(file) = opts.open(path) else { return String::new() };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(OBJECTIONS_BYTES).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// An objection that the harness reproduced: the objection, then how its
@@ -1692,7 +1721,19 @@ mod tests {
             assert!(failed_blocked.is_empty(), "{failed_blocked:?}");
             assert!(!blocked.exists() && !dir.join("locked").exists() && !stray_outside.exists());
 
-            // 7. Own `--lifeline` watcher is matched and excluded from checker cleanup.
+            // 7. `read_objections` skips FIFOs and symlinks and bounds oversized files.
+            let obj_fifo = dir.join("obj.fifo");
+            let oc = std::ffi::CString::new(obj_fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(oc.as_ptr(), 0o600) }, 0);
+            assert!(read_objections(&obj_fifo).is_empty(), "FIFO must not hang or read");
+            let obj_real = dir.join("obj.real");
+            let obj_link = dir.join("obj.link");
+            std::fs::write(&obj_real, "a".repeat((OBJECTIONS_BYTES as usize) + 128)).unwrap();
+            std::os::unix::fs::symlink(&obj_real, &obj_link).unwrap();
+            assert!(read_objections(&obj_link).is_empty(), "symlink must be ignored");
+            assert_eq!(read_objections(&obj_real).len(), OBJECTIONS_BYTES as usize);
+
+            // 8. Own `--lifeline` watcher is matched and excluded from checker cleanup.
             assert!(matches_lifeline_argv(&["openmax", "--lifeline", "/tmp/data dir/run/42.groups", "99"], 42));
             assert!(!matches_lifeline_argv(&["openmax", "--lifeline", "/tmp/run/99.groups", "99"], 42));
             assert!(!matches_lifeline_argv(&["bash", "--lifeline", "/tmp/run/42.groups", "99"], 42));
