@@ -1,21 +1,8 @@
 //! The seven built-in tools and their wire schemas.
 //!
 //! `TOOL_NAMES` and `tool_schemas()` are fixed and asserted in lockstep by
-//! `registry`, because this array is serialized into every request for the
-//! life of a session: a tool added here is paid for by every user on every
-//! request, forever. That is the bar for entry, and it is why the set stops at
-//! reading, writing, searching, and running commands. Optional capability goes
-//! on the tool-file surface instead, where only the projects that install it
-//! pay.
-//!
-//! Schemas are kept deliberately small and strict. Fewer, simpler parameters
-//! measurably help smaller models, and every character is prompt cost.
-//!
-//! Output is bounded rather than trusted: a command that prints a gigabyte is
-//! captured to a cap, its start and its end, and the remainder spills to a
-//! file under the session's data dir with a breadcrumb in the result.
-//! Truncation always says so, so the model can tell a short answer from a
-//! clipped one.
+//! `registry` so prompt prefix cost stays minimal. Outputs are bounded to a cap
+//! with overflow spilled under the session data dir and explicit truncation notices.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -47,16 +34,10 @@ const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 /// The most a command result holds however large the window: three eighths
 /// of a byte per window token reaches it at 128Ki tokens.
 const MAX_WINDOW_OUTPUT_BYTES: usize = 48 * 1024;
-/// A command result over the cap uses this fraction of the cap when its
-/// complete output is available in the spill log. Later model requests
-/// resend the preview, and the full cap remains available when the log
-/// is incomplete or could not be written.
+/// Preview fraction of the cap used when a complete spill log exists on disk.
 const PREVIEW_DIVISOR: usize = 4;
-/// bash keeps one part in this many of each stream's share from its start,
-/// and the rest from its end. A compiler prints the error that broke the
-/// build first and the errors that follow from it after, so a tail alone
-/// shows the consequences and not the cause; test runners print their
-/// summary last, so the tail keeps the larger share.
+/// Fraction of a cut stream's share kept from its start (so first compiler
+/// errors survive) while the larger remainder keeps the tail summary.
 const HEAD_SHARE_DIVISOR: usize = 4;
 const MAX_READ_LINES: usize = 1500;
 const MAX_READ_BYTES: usize = 24_000;
@@ -81,15 +62,8 @@ impl Default for OutputCaps {
 }
 
 impl OutputCaps {
-    /// The caps for a session on a model whose context window is
-    /// `window_tokens`, when it is known. An explicit `max_output_bytes`
-    /// wins, held to its floor. Unset, the command cap follows the window:
-    /// one fixed cap sized for the smallest window cut a whole-file or
-    /// multi-file read to a quarter-cap preview on a model with many times
-    /// the room, and the model then read in narrow line windows for the
-    /// rest of the session, one round each, every round re-sending the
-    /// whole conversation. Three eighths of a byte per window token is
-    /// about a tenth of the window at four bytes a token.
+    /// Session output caps from settings and context window: explicit
+    /// `max_output_bytes` wins (floor 1,000), otherwise 3/8 byte per window token.
     pub fn from_settings(settings: &crate::config::Settings, window_tokens: Option<usize>) -> Self {
         let command_bytes = match (settings.max_output_bytes, window_tokens) {
             (Some(bytes), _) => bytes.max(1_000),
@@ -104,13 +78,8 @@ impl OutputCaps {
         Self { command_bytes, images: settings.image_input == Some(true), idle_watch }
     }
 
-    /// The bytes one read_file call may return: the command cap, held
-    /// between `MAX_READ_BYTES` and the large-window ceiling. A read ends on
-    /// a whole line with the offset to continue from and has no log behind
-    /// it, so it never shrinks below the size reads have always had; on a
-    /// large window it takes the same room a `cat` of the file would, and a
-    /// `max_output_bytes` set past the ceiling for long logs does not let
-    /// one read pull a whole large file into the context.
+    /// Bytes one `read_file` call may return, clamped between `MAX_READ_BYTES`
+    /// and `MAX_WINDOW_OUTPUT_BYTES`.
     pub(crate) fn read_bytes(self) -> usize {
         self.command_bytes.clamp(MAX_READ_BYTES, MAX_WINDOW_OUTPUT_BYTES)
     }
@@ -152,18 +121,13 @@ impl ToolOutcome {
     pub(crate) fn err(output: impl Into<String>) -> Self {
         Self { ok: false, output: output.into(), ..Self::default() }
     }
-    /// A result that carries none of the process output: the user cancelled
-    /// the call, so what it printed is deliberately not spent back into the
-    /// context. The fields still record that the output happened, so a hook
-    /// can tell a quiet command from a silenced one.
+    /// Cancelled process result: omits process text from context while keeping output metadata.
     pub(crate) fn from_killed_process(output: impl Into<String>, process: &ProcessOutput) -> Self {
         let produced = process.stdout.total_bytes.saturating_add(process.stderr.total_bytes);
         Self::from_process(false, output.into(), process, produced > 0)
     }
 
-    /// Record what the process behind this result produced, so a
-    /// `post_tool_use` hook can tell a quiet command from a clipped one
-    /// without parsing the truncation notice out of the text.
+    /// Record process output metadata for `post_tool_use` hooks.
     pub(crate) fn from_process(
         ok: bool,
         output: String,
@@ -205,15 +169,8 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
     }
 }
 
-/// The bash schema's description, which also carries the extension pointer:
-/// the surfaces `openmax --spec` prints a contract for and the verifier; not
-/// recall, which models read as a way to find earlier attempts at a task. Paths, formats, approval, and activation rules live in the
-/// contracts, read on demand. In the system prompt the pointer suppressed
-/// the reasoning phase of a reasoning model's first response in a session:
-/// the model often answered that request without reasoning, in fewer and
-/// narrower tool calls. Carried in this description instead, the same
-/// content does not, and the first response reasons as it does with no
-/// pointer at all. Every command it names runs through bash.
+/// Bash tool description carrying the `openmax --spec` / `--check` extension pointer
+/// here instead of the system prompt so first-turn reasoning is unaffected.
 #[cfg(target_os = "linux")]
 pub(crate) const BASH_DESCRIPTION: &str = "Run a shell command in the project root. Background jobs end with the call; setsid keeps one. Extend Open Max: openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent> prints a contract; openmax --check verifies.";
 #[cfg(not(target_os = "linux"))]
@@ -363,12 +320,7 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !canon.starts_with(&root_canon) {
         return Err(format!("path escapes the project root: {rel}"));
     }
-    // The OS refuses `notes.txt/`, or a link whose target is `notes.txt/`,
-    // because the separator demands a directory. The resolved path has lost
-    // that separator (and canonicalization ignores it on some platforms), so
-    // without this a write would reach `notes.txt` itself. The OS's own
-    // lookup decides for an entry that exists; the flag covers one that a
-    // write would create.
+    // Reject trailing-separator paths targeting non-directories (canonicalization drops trailing `/`).
     let os_refuses = std::fs::metadata(&joined).is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory);
     if os_refuses || (names_dir && !canon.is_dir()) {
         return Err(format!("not a directory: {rel}"));
@@ -750,11 +702,7 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> O
     Some((out_mime, out, [nw, nh, ew, eh]))
 }
 
-/// The variable naming the folder an external tool may put images in, set
-/// only when `image_input` is on. Each file there, in name order, reaches the
-/// model as an image part of that call's result, and the folder is removed
-/// after the call, so the picture needs no file the model reads back and no
-/// extra round. The MCP bridge writes a server's image results there.
+/// Env var naming the per-call image drop dir for external tools when `image_input` is on.
 pub const IMAGE_DIR_ENV: &str = "OPENMAX_IMAGE_DIR";
 
 /// Sniff, downscale oversized PNG/JPEG images to `MAX_IMAGE_DIM`, and hold to 5 MiB.
@@ -968,13 +916,9 @@ fn read_all(mut file: std::fs::File) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// Replace the regular file at `path` with `bytes`, creating it if absent.
-///
-/// Opens non-blocking to reject pipes/devices, then writes atomically via a
-/// sibling temp file preserving owner, group, ACL and mode (minus setuid/setgid).
-/// Falls back to `write_in_place` (with rollback) for hard links, uncopyable
-/// ownership/ACLs, non-writable directories, bind-mounted files or append-only
-/// directories, leaving the file unchanged on storage errors.
+/// Atomically replace regular file `path` via a sibling temp file preserving
+/// owner/group/ACL/mode (minus setuid/setgid), falling back to `write_in_place`
+/// with rollback when needed. Rejects pipes/devices non-blocking.
 fn write_regular(path: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let unchanged = |e: std::io::Error| format!("cannot write {rel}: {e}; {rel} is unchanged");
     // Also the check a write in place makes: a rename needs only the
@@ -1041,11 +985,7 @@ fn has_other_links(meta: &std::fs::Metadata) -> bool {
     linked
 }
 
-/// Give the temp file that replaces `target`, whose metadata is `meta`,
-/// that file's owner, access control list and mode. Only the superuser can
-/// give a file to another user, or to a group it is not in, so for anyone
-/// else such a file fails here. Setuid and setgid stay off, as a write in
-/// place by anyone but the superuser clears them.
+/// Copy `target`'s owner, group, ACL and mode (clearing setuid/setgid) to `tmp`.
 fn take_identity(tmp: &std::fs::File, target: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<()> {
     #[cfg(unix)]
     let mode = {
@@ -1123,12 +1063,8 @@ fn get_xattr(file: &std::fs::File, name: &std::ffi::CStr) -> std::io::Result<Vec
     Ok(value)
 }
 
-/// macOS keeps a file's access control list in an extended attribute that
-/// only the superuser may read and only an entitled process may write or
-/// remove, so the list is neither copied to the temp file nor stripped from
-/// it that way. A file that has a list, or whose temp file took one from
-/// its directory's inheritable entries, fails this step and is written in
-/// place, which keeps its list as it is.
+/// On macOS, ACL xattrs require entitlements to copy, so any file or temp file
+/// with an ACL fails here and falls back to write-in-place.
 #[cfg(target_vendor = "apple")]
 fn take_acl(tmp: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
     if has_acl(target)? || has_acl(tmp)? {
@@ -1137,11 +1073,7 @@ fn take_acl(tmp: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Whether `file` has an access control list with entries in it, read
-/// through getattrlist, which needs no entitlement. The reply holds its
-/// length, then a reference to the list (the list's offset from the
-/// reference, and its length, 0 for a file with no list), then the list: a
-/// magic number, two 16-byte GUIDs and the entry count, which is read.
+/// Check via `getattrlist` (no entitlement needed) whether `file` has ACL entries.
 #[cfg(target_vendor = "apple")]
 fn has_acl(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
@@ -1313,13 +1245,8 @@ impl ReadWindow {
     }
 }
 
-/// Fill `window` from a file too large to load whole, and return its line
-/// count. Lines are read one at a time and only those in the window are
-/// decoded, each held to the prefix that `ReadWindow::push` can show, so
-/// memory stays bounded however long the file or any of its lines runs.
-///
-/// The count reads to the end of a file of any size, so the read stops once
-/// the call is cancelled: the caller has stopped waiting for it by then.
+/// Stream a large file into `window` one line at a time (bounded to `MAX_LINE_CHARS`
+/// per shown line) and return the total line count, stopping on cancellation.
 fn stream_window(file: std::fs::File, window: &mut ReadWindow, cancel: &CancelToken) -> std::io::Result<usize> {
     let file = Cancellable { file, cancel };
     let mut reader = std::io::BufReader::new(file);
@@ -1405,12 +1332,8 @@ fn numbered_line(n: usize, line: &str, len: usize) -> String {
 /// a call that cancellation waits for, so each reports what it has by then.
 const DIFF_BUDGET: Duration = Duration::from_millis(200);
 
-/// A finished write or edit: the diff for the UI and the summary the model
-/// reads. Counts from a diff cut off at its deadline can include unchanged
-/// lines, so the summary gives them as an upper bound, or the model takes an
-/// estimate for the size of its edit. The caveat follows the "(+N −M)"
-/// group rather than going inside it: session replay reads the counts back
-/// from that exact group, and a replayed edit card would lose its badge.
+/// Format a write/edit diff and summary; keep the upper-bound caveat after
+/// `(+N −M)` so session replay still parses the exact badge counts.
 fn changed_file(verb: &str, root: &Path, path: &Path, old: &str, new: &str) -> ToolOutcome {
     let (diff, complete) = diff_strings(&rel_display(root, path), old, new);
     let mut summary = format!("{verb} {} (+{} −{})", diff.path, diff.added, diff.removed);
@@ -1745,13 +1668,8 @@ fn replacements(args: &Value) -> Result<Vec<(String, String, bool)>, String> {
     Ok(list)
 }
 
-/// Replace exact text in one file. Each replacement of a call is matched
-/// against the file as it was before the call and none may overlap another;
-/// the file is written only when all match, so a failure changes nothing and
-/// names the one that failed. A replacement whose old and new text are the
-/// same changes nothing, so it is left out and named, and the call is refused
-/// only when every one is such. The result is the summary line, as
-/// write_file's is: it resends none of the file.
+/// Replace exact non-overlapping text in one file atomically (writing only when
+/// every edit matches and skipping identical no-ops), returning a summary line.
 fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
     let Some(rel) = file_path_arg(args) else {
         return ToolOutcome::err("missing required argument: path");
@@ -1792,12 +1710,8 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
         Err(e) => return ToolOutcome::err(e.message(rel)),
     };
 
-    // read_file and grep show lines without their \r, so text copied from
-    // either has bare LF breaks and can never match a CRLF file. When every
-    // line break in the file is CRLF, read both strings as written with CRLF:
-    // the match is otherwise exact, and the edit keeps the file's endings
-    // instead of splicing LF lines into it. A mixed file has no single ending
-    // to assume, so it stays exact.
+    // Uniform CRLF files match LF-copied edits as CRLF to preserve line endings;
+    // mixed-ending files stay exact.
     let crlf = old.matches("\r\n").count();
     let lf = old.matches('\n').count();
     if crlf > 0 && crlf == lf {
@@ -1921,11 +1835,8 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
     outcome
 }
 
-/// Strip uniform consecutive `read_file` or `grep` line-number prefixes
-/// (`12 `, `12: `, `12| `) from every non-empty line, returning the stripped
-/// text plus its first line number and delimiter. Rejects empty stripped text.
-/// When `expected` is provided, only strips if every non-empty line uses the
-/// same delimiter and starts consecutively from the expected first line number.
+/// Strip uniform consecutive line-number prefixes (`12 `, `12: `, `12| `) from
+/// non-empty lines, returning `(stripped, first_line, delim)` when valid.
 fn strip_line_number_prefixes(text: &str, expected: Option<(usize, &str)>) -> Option<(String, usize, &'static str)> {
     const DELIMS: [&str; 6] = [": ", "| ", " ", "\t", ":", "|"];
     let mut out = String::with_capacity(text.len());
@@ -1974,11 +1885,8 @@ fn strip_line_number_prefixes(text: &str, expected: Option<(usize, &str)>) -> Op
     (expected.is_some() || !out.is_empty()).then_some((out, first, d))
 }
 
-/// Shared walker for glob and grep from `walk_root` inside `root_canon`.
-/// Searches hidden paths (for `.openmax`, `.agents`, `.github`), skips `.git`,
-/// and inside a repo uses standard gitignore scoping; outside a repo it applies
-/// project `.gitignore` files via `ProjectGitignores` so ancestor rules outside
-/// the project cannot hide files.
+/// Shared glob/grep walker: searches hidden paths, skips `.git`, and outside a
+/// repo scopes `.gitignore` rules to `root_canon` via `ProjectGitignores`.
 fn project_walker(root_canon: &Path, walk_root: &Path) -> ignore::WalkBuilder {
     // The markers the walker itself checks, on the canonical ancestors.
     let canon = walk_root.canonicalize().unwrap_or_else(|_| walk_root.to_path_buf());
@@ -2080,16 +1988,8 @@ fn ignore_verdict(rules: &Gitignore, path: &Path, is_dir: bool) -> Option<bool> 
     (!matched.is_none()).then(|| matched.is_ignore())
 }
 
-/// The subtree a glob can possibly match: its literal prefix up to the last
-/// '/' before the first metacharacter (`src/**/*.rs` → `src/`). Agent-issued
-/// globs are almost always prefix-scoped, and walking only that subtree
-/// instead of the whole project dominates the tool's latency.
-///
-/// Only plain relative prefixes narrow the walk; absolute or `..`-carrying
-/// prefixes fall back to the full project walk, where the matcher (which only
-/// ever sees root-relative paths) filters exactly as before. Deliberately no
-/// canonicalization here: it would resolve symlinks and break relative
-/// display against the un-canonicalized root.
+/// Narrow a glob walk to its plain relative literal directory prefix before
+/// the first metacharacter; absolute or `..` prefixes walk the full root.
 fn glob_walk_root(root: &Path, pattern: &str) -> PathBuf {
     let literal_end = pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len());
     let prefix = match pattern[..literal_end].rfind('/') {
@@ -2119,15 +2019,8 @@ fn link_stays_in_root(entry: &ignore::DirEntry, root_canon: &Path) -> bool {
     !entry.path_is_symlink() || entry.path().canonicalize().is_ok_and(|p| p.starts_with(root_canon))
 }
 
-/// Model-issued patterns routinely arrive scoped `./like/this` or
-/// `/like/this`. Matching runs against root-relative paths, so either prefix
-/// makes a pattern that can never match anything; both mean
-/// project-root-relative here.
-///
-/// This is deliberately NOT what `resolve()` does with a path argument. A glob
-/// is matched against root-relative candidates, so there is no such thing as an
-/// absolute pattern to honor, while a root-absolute path argument names a real
-/// location and resolves to itself.
+/// Strip leading `/` and `./` from a glob pattern since matching runs against
+/// root-relative paths (unlike `resolve()`, which honors root-absolute paths).
 fn normalize_pattern(pattern: &str) -> &str {
     let mut p = pattern;
     loop {
@@ -2144,9 +2037,7 @@ fn glob_tool(root: &Path, args: &Value) -> ToolOutcome {
         return ToolOutcome::err("missing required argument: pattern");
     };
     let pattern = normalize_pattern(pattern);
-    // "", "/", "./" and friends all normalize to nothing. An empty glob can
-    // never match, and answering "no files matched" would read as a fact
-    // about the project rather than about the pattern.
+    // Reject patterns that normalize to empty (e.g. "", "/", "./").
     if pattern.is_empty() {
         return ToolOutcome::err("empty glob pattern; give a pattern like \"**/*.rs\"");
     }
@@ -2159,13 +2050,8 @@ fn glob_tool(root: &Path, args: &Value) -> ToolOutcome {
         Err(e) => return ToolOutcome::err(format!("cannot resolve project root: {e}")),
     };
     let walk_root = glob_walk_root(root, pattern);
-    // The walker's filter skips entries named .git during descent, but never
-    // the walk root itself, so a pattern scoped at or under .git would start
-    // inside the excluded tree. Walk roots are also followed even though the
-    // walk itself never follows links, so a symlinked prefix walks wherever
-    // it points. The canonical prefix is the authority for both: it catches a
-    // prefix that aliases .git without naming it, and one that leaves the
-    // project.
+    // Canonicalize the walk root so symlinked prefixes cannot escape the project
+    // or alias `.git`, which the walker only filters during descent.
     if walk_root.as_path() != root {
         // A nonexistent prefix walks nothing; let the normal path answer.
         let canon = walk_root.canonicalize().ok();
@@ -2417,11 +2303,8 @@ fn omission_marker(omitted: u64) -> String {
     format!("[… {omitted} bytes omitted …]\n")
 }
 
-/// One stream within `share` bytes, and whether its head survived the cut.
-/// `text` is the stream's rendering. A stream over its share keeps its tail,
-/// plus a head of up to `1/HEAD_SHARE_DIVISOR` of the share when its capture
-/// kept one (bash does; external tools capture no head). The cut between
-/// them names the bytes it dropped and is counted inside the share.
+/// Keep one stream within `share` bytes (tail plus optional `1/HEAD_SHARE_DIVISOR`
+/// head around a counted omission marker), returning `(text, head_kept)`.
 fn kept_stream(stream: &execution::CapturedStream, text: &str, share: usize) -> (String, bool) {
     let whole = !stream_was_truncated(stream);
     if whole && text.len() <= share {
@@ -2431,43 +2314,42 @@ fn kept_stream(stream: &execution::CapturedStream, text: &str, share: usize) -> 
     if head_budget == 0 {
         return (format!("…{}", kept_tail(text, share)), false);
     }
-    // A truncated capture renders a supervisor marker between its head and
-    // tail, and the capture cut both mid-line: take the two apart and trim
-    // each to whole lines.
     let rendered;
-    let (head_bytes, head_text, tail_bytes, tail_text) = match whole {
-        true => {
-            rendered = stream.rendered_bytes();
-            (&rendered[..], Cow::Borrowed(text), &rendered[..], Cow::Borrowed(text))
-        }
-        false => (
+    let (head_raw, tail_raw);
+    let (head_clean, tail_clean);
+    let (head_bytes, head_str, head_map, tail_bytes, tail_str, tail_map, tail_prefix_drop) = if whole {
+        rendered = stream.rendered_bytes();
+        head_raw = String::from_utf8_lossy(&rendered);
+        head_clean = clean_runs(&head_raw, true, true);
+        (&rendered[..], &*head_clean.0, &head_clean.1[..], &rendered[..], &*head_clean.0, &head_clean.1[..], 0)
+    } else {
+        head_raw = String::from_utf8_lossy(&stream.head);
+        tail_raw = String::from_utf8_lossy(&stream.tail);
+        let tail_trim = from_a_line_start(&tail_raw);
+        head_clean = clean_runs(to_a_line_end(&head_raw), true, true);
+        tail_clean = clean_runs(tail_trim, true, true);
+        (
             &stream.head[..],
-            String::from_utf8_lossy(&stream.head),
+            &*head_clean.0,
+            &head_clean.1[..],
             &stream.tail[..],
-            String::from_utf8_lossy(&stream.tail),
-        ),
+            &*tail_clean.0,
+            &tail_clean.1[..],
+            tail_raw.len() - tail_trim.len(),
+        )
     };
-    let (head, tail) = match whole {
-        true => (text, text),
-        false => (to_a_line_end(&head_text), from_a_line_start(&tail_text)),
-    };
-    let head = kept_head(head, head_budget);
+    let head = kept_head(head_str, head_budget);
     let separator = if head.ends_with('\n') { "" } else { "\n" };
-    // The count cannot exceed the stream's total, so this bounds the marker.
     let reserved = head.len() + separator.len() + omission_marker(stream.total_bytes).len();
-    let tail = kept_tail(tail, share.saturating_sub(reserved));
-    // `head` starts its decoding and `tail` ends its own, so each maps back
-    // to the bytes the command printed.
-    let kept = printed_len(head_bytes, head.len()) + tail_bytes.len()
-        - printed_len(tail_bytes, tail_text.len() - tail.len());
+    let tail = kept_tail(tail_str, share.saturating_sub(reserved));
+    let raw_head = map_clean_to_raw(head_map, head.len());
+    let raw_tail_drop = tail_prefix_drop + map_clean_to_raw(tail_map, tail_str.len() - tail.len());
+    let kept = printed_len(head_bytes, raw_head) + tail_bytes.len() - printed_len(tail_bytes, raw_tail_drop);
     let omitted = stream.total_bytes.saturating_sub(kept as u64);
     (format!("{head}{separator}{}{tail}", omission_marker(omitted)), true)
 }
 
-/// How many of `printed` decode to the first `shown` bytes of its lossy
-/// decoding. Each invalid sequence shows as one three-byte U+FFFD, so a
-/// count taken from the decoding understates what output that is not UTF-8
-/// dropped.
+/// Raw bytes in `printed` that decode to the first `shown` lossy UTF-8 bytes.
 fn printed_len(printed: &[u8], shown: usize) -> usize {
     let (mut printed_len, mut shown_len) = (0, 0);
     for chunk in printed.utf8_chunks() {
@@ -2485,24 +2367,150 @@ fn printed_len(printed: &[u8], shown: usize) -> usize {
     printed_len
 }
 
+/// Strip ANSI CSI and bounded OSC escape sequences while preserving UTF-8 text.
+fn strip_ansi(text: &str) -> Cow<'_, str> {
+    if !text.contains('\x1b') {
+        return Cow::Borrowed(text);
+    }
+    let (b, mut out, mut start, mut i) = (text.as_bytes(), String::new(), 0, 0);
+    while i < b.len() {
+        let end = match (b[i], b.get(i + 1)) {
+            (0x1b, Some(&b'[')) => {
+                let mut j = i + 2;
+                while j < b.len() && (0x30..=0x3F).contains(&b[j]) {
+                    j += 1;
+                }
+                while j < b.len() && (0x20..=0x2F).contains(&b[j]) {
+                    j += 1;
+                }
+                (j < b.len() && (0x40..=0x7E).contains(&b[j])).then_some(j + 1)
+            }
+            (0x1b, Some(&b']')) => {
+                let (lim, mut j) = (i.saturating_add(1026).min(b.len()), i + 2);
+                while j < lim && !matches!(b[j], b'\n' | 0x07) && !(b[j] == 0x1b && b.get(j + 1) == Some(&b'\\')) {
+                    j += 1;
+                }
+                match b.get(j) {
+                    Some(&0x07) if j < lim => Some(j + 1),
+                    Some(&0x1b) if j < lim => Some(j + 2),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(end) = end {
+            out.push_str(&text[start..i]);
+            (i, start) = (end, end);
+        } else {
+            i += 1;
+        }
+    }
+    if start == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[start..]);
+    Cow::Owned(out)
+}
+
+/// Map a cleaned byte offset back to its raw offset using `[c0, c1, r0, r1]` spans.
+fn map_clean_to_raw(spans: &[[usize; 4]], off: usize) -> usize {
+    if spans.is_empty() || off == 0 {
+        return off;
+    }
+    let idx = spans.partition_point(|s| s[1] < off);
+    let Some(&[c0, c1, r0, r1]) = spans.get(idx) else {
+        return spans.last().map_or(off, |s| s[3]);
+    };
+    if off <= c0 {
+        r0
+    } else if off >= c1 {
+        r1
+    } else {
+        r0 + ((off - c0) as u64 * (r1 - r0) as u64 / (c1 - c0) as u64) as usize
+    }
+}
+
+/// Optionally strip ANSI sequences, collapse runs of >= 4 identical lines when
+/// shorter in bytes, and optionally record `[c0, c1, r0, r1]` raw-byte spans.
+fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4]>) {
+    use std::fmt::Write;
+    fn line_key(s: &str) -> &str {
+        strip_line_ending(s).trim_end_matches('\r')
+    }
+    let ansi = strip && raw.contains('\x1b');
+    let flush_range = |out: &mut String, spans: &mut Vec<[usize; 4]>, from: usize, to: usize| {
+        if map {
+            let mut r0 = from;
+            for r in raw[from..to].split_inclusive('\n') {
+                let c0 = out.len();
+                out.push_str(&if ansi { strip_ansi(r) } else { Cow::Borrowed(r) });
+                spans.push([c0, out.len(), r0, r0 + r.len()]);
+                r0 += r.len();
+            }
+        } else if ansi {
+            out.push_str(&strip_ansi(&raw[from..to]));
+        } else {
+            out.push_str(&raw[from..to]);
+        }
+    };
+    let (mut out, mut spans, mut copied, mut pos) = (String::new(), Vec::new(), 0usize, 0usize);
+    let (mut first_clean, mut run_r0, mut clean_len, mut n, mut nl) =
+        (Cow::Borrowed(""), 0usize, 0usize, 0usize, false);
+    for item in raw.split_inclusive('\n').map(Some).chain([None]) {
+        let cleaned = item.map(|r| if ansi { strip_ansi(r) } else { Cow::Borrowed(r) });
+        let same = cleaned.as_deref().is_some_and(|s| n > 0 && line_key(s) == line_key(&first_clean));
+        if same {
+            clean_len += cleaned.as_deref().map_or(0, str::len);
+            n += 1;
+        } else {
+            if n >= 4 && 23 + (n - 1).ilog10() as usize + usize::from(nl) < clean_len - first_clean.len() {
+                flush_range(&mut out, &mut spans, copied, run_r0);
+                let c0 = out.len();
+                out.push_str(&first_clean);
+                let s = if nl { "\n" } else { "" };
+                let _ = write!(out, "[repeated {} more times]{s}", n - 1);
+                if map {
+                    spans.push([c0, out.len(), run_r0, pos]);
+                }
+                copied = pos;
+            }
+            if let Some(c) = cleaned {
+                clean_len = c.len();
+                (first_clean, run_r0, n) = (c, pos, 1);
+            }
+        }
+        if let Some(r) = item {
+            nl = r.ends_with('\n');
+            pos += r.len();
+        }
+    }
+    if copied == 0 && !ansi {
+        return (Cow::Borrowed(raw), spans);
+    }
+    flush_range(&mut out, &mut spans, copied, raw.len());
+    (Cow::Owned(out), spans)
+}
+
+#[cfg(test)]
+fn collapse_repeated_lines(text: &str) -> Cow<'_, str> {
+    clean_runs(text, false, false).0
+}
+
+fn clean_output(text: &str) -> Cow<'_, str> {
+    clean_runs(text, true, false).0
+}
+
 fn captured_text(stream: &execution::CapturedStream) -> String {
-    String::from_utf8_lossy(&stream.rendered_bytes()).into_owned()
+    clean_output(&String::from_utf8_lossy(&stream.rendered_bytes())).into_owned()
 }
 
 fn stream_was_truncated(stream: &execution::CapturedStream) -> bool {
     stream.total_bytes > stream.head.len().saturating_add(stream.tail.len()) as u64
 }
 
-/// Format native-process output identically for bash and external tools.
-/// The supervisor has already bounded each stream and owns any spill log.
-///
-/// Over the cap, each stream is cut within its own share of the cap, or of the
-/// preview when the log holds the rest (`PREVIEW_DIVISOR`), so a flood of
-/// warnings on stderr cannot evict all of stdout, which is usually the result
-/// the command ran for. A stream that needs less than half of it keeps all of
-/// it and leaves the rest to the other. A stream whose capture kept a
-/// head keeps its start and its end around a counted cut; one that did not
-/// keeps its tail behind a `…`.
+/// Format native-process output for bash and external tools, splitting `max_bytes`
+/// (or its `PREVIEW_DIVISOR` preview when a spill log holds the rest) fairly
+/// between stdout and stderr after ANSI and repeated-line hygiene.
 pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) -> (String, bool) {
     let stdout = captured_text(&output.stdout);
     let stderr = captured_text(&output.stderr);
@@ -2518,7 +2526,9 @@ pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) ->
         || over_cap;
     let shown = if needs_notice && !output.log_truncated && output.log_path.is_some() { max_bytes / PREVIEW_DIVISOR } else { max_bytes };
     let budget = shown.saturating_sub(label.len());
-    let stdout_share = stdout.len().min((budget / 2).max(budget.saturating_sub(stderr.len())));
+    let stdout_need = if stream_was_truncated(&output.stdout) { budget } else { stdout.len() };
+    let stderr_need = if stream_was_truncated(&output.stderr) { budget } else { stderr.len() };
+    let stdout_share = stdout_need.min((budget / 2).max(budget.saturating_sub(stderr_need)));
     let (mut text, mut head_kept) = kept_stream(&output.stdout, &stdout, stdout_share);
     if !label.is_empty() {
         let (kept, stderr_head_kept) = kept_stream(&output.stderr, stderr, budget - stdout_share);
@@ -2536,16 +2546,8 @@ pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) ->
     }
 }
 
-/// The shell the bash tool runs. The tool is named bash and models write
-/// bash, so run bash wherever it is installed: zsh's defaults break common
-/// bash (an unmatched glob is an error, `$var` is not word-split, arrays
-/// start at 1). Fixed paths, not a PATH lookup, so a PATH entry inside the
-/// project cannot swap in an agent-written shell under every approved
-/// command. Run with `-c`, never as a login shell: the child already
-/// inherits the launching environment, and re-sourcing profiles costs time
-/// per call and rewrites PATH (Debian's /etc/profile resets it outright,
-/// dropping a container's `ENV PATH` toolchains; elsewhere an activated
-/// virtualenv stops coming first).
+/// Fixed-path bash lookup (never via PATH, non-login `-c`) so project PATH
+/// entries cannot hijack the shell and login profiles cannot clobber PATH.
 fn bash_shell() -> &'static str {
     [
         "/bin/bash",
@@ -2558,21 +2560,13 @@ fn bash_shell() -> &'static str {
     .unwrap_or("/bin/sh")
 }
 
-/// Pass bash command text via `OPENMAX_COMMAND` and `eval` after `unset` so the
-/// command text never sits in the shell's argv (preventing `pkill -f`/`pgrep -f`
-/// from matching the wrapper shell on Linux) and is never exported to children
-/// even under `allexport`. See `docs/execution.md` for `eval` edge semantics.
+/// Pass bash command text via `OPENMAX_COMMAND` + `unset`/`eval` so it stays
+/// out of shell argv and child environments. See `docs/execution.md`.
 const COMMAND_VAR: &str = "OPENMAX_COMMAND";
 const RUN_COMMAND: &str = r#"eval "unset OPENMAX_COMMAND; $OPENMAX_COMMAND""#;
 
-/// Seconds a bash call may run when the model sets no `timeout_secs`: long
-/// enough for a typical cold test run or dependency fetch, which a shorter
-/// default killed mid-way and then had to be rerun with a deadline.
+/// Default and maximum seconds a bash call may run.
 pub(crate) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
-/// The longest one bash call may run. A larger request is held to this, and
-/// a command that then times out is told so: when the result named only the
-/// ceiling, nothing said the request had been cut, and a retry asked for the
-/// same deadline and was held again.
 pub(crate) const BASH_MAX_TIMEOUT_SECS: u64 = 600;
 
 /// The deadline a bash call runs under, and the request it was held down
@@ -2805,12 +2799,8 @@ fn render_bash_result(output: &ProcessOutput, deadline: BashDeadline, cap: usize
     ToolOutcome::from_process(false, format!("{heading}\n{text}"), output, truncated)
 }
 
-/// The result of a bash or external tool process that exited on its own.
-/// Both run in their own process group with the same cleanup on exit, so
-/// they share this rendering: a copy that drops the note below hands the
-/// caller a clean exit and a helper that is already gone. The note explains
-/// the rule the first time in a session and is one line after that, and
-/// `background_noted` records which one is due.
+/// Shared exit renderer for bash and external tools, appending the one-time or
+/// short background-termination note while reserving its bytes in `cap`.
 pub(crate) fn exited_outcome(
     output: &ProcessOutput,
     status: &std::process::ExitStatus,
@@ -2856,16 +2846,8 @@ fn woke_sleep_exit(status: &std::process::ExitStatus, sig: i32) -> bool {
     status.code() == Some(128 + sig) || by_sig
 }
 
-/// Each bash call and each external tool call runs in its own process group,
-/// and the group is terminated when the call returns, so a backgrounded
-/// process does not outlive it. The exit status is still the command's, which
-/// means a caller that started a server sees success and an absent server,
-/// with nothing connecting the two.
-///
-/// `setsid` is named as a conditional, not a recipe: it is util-linux and does
-/// not exist on macOS, where the harness also runs. A named tmux session is the
-/// answer that holds on both, and is what this project already documents for
-/// durable background work.
+/// First-time note explaining process-group cleanup on return and how to keep
+/// background processes alive (`tmux` everywhere, `setsid` on Linux).
 pub(crate) const BACKGROUND_TERMINATED_NOTE: &str = concat!(
     "[openmax: this command left running background processes, and they were ",
     "terminated when it returned. Every bash or external tool call runs in its ",
@@ -2875,20 +2857,13 @@ pub(crate) const BACKGROUND_TERMINATED_NOTE: &str = concat!(
     "detach it from the group with `setsid`.]"
 );
 
-/// The note every later call in the session that leaves background processes
-/// behind gets instead, once the one above has explained the rule: a line
-/// that still says what happened and what to do instead, so it holds on its
-/// own when compaction has dropped the first.
+/// Short self-contained reminder used on subsequent calls that leave background processes.
 #[cfg(target_os = "linux")]
 pub(crate) const BACKGROUND_TERMINATED_AGAIN: &str = "[openmax: background processes were terminated when this command returned; `setsid` or a named tmux session keeps one running.]";
 #[cfg(not(target_os = "linux"))]
 pub(crate) const BACKGROUND_TERMINATED_AGAIN: &str = "[openmax: background processes were terminated when this command returned; a named tmux session keeps one running.]";
 
-/// Describe a non-success exit honestly. A signal kill has no exit code, and
-/// the former "exit code -1" pointed diagnosis at a code nothing returned;
-/// naming the signal turns a segfault or an OOM kill into a readable fact.
-/// A bash command's signal can instead arrive as its shell's exit code (see
-/// [`RUN_COMMAND`]), and then that code is what this describes.
+/// Describe a non-success exit status, naming cross-platform Unix signals when killed.
 pub(crate) fn describe_exit(status: &std::process::ExitStatus) -> String {
     #[cfg(unix)]
     {
@@ -6573,7 +6548,9 @@ mod tests {
     /// with an incomplete or missing log, the result keeps all the cap allows.
     #[test]
     fn a_result_without_a_complete_log_keeps_what_the_cap_allows() {
-        let tail = format!("{}final error details\n{}", "t\n".repeat(3_000), "t\n".repeat(1_000));
+        let before: String = (0..1_000).map(|i| format!("t{i:04}\n")).collect();
+        let after: String = (0..200).map(|i| format!("u{i:04}\n")).collect();
+        let tail = format!("{before}final error details\n{after}");
         let render = |log: Option<PathBuf>, log_truncated| {
             let output = rendered_output(stream(100_000, b"", tail.as_bytes()), stream(0, b"", b""), log, log_truncated);
             render_process_output(&output, 4_000).0
@@ -6585,6 +6562,122 @@ mod tests {
         assert!(!complete.contains("final error details"));
         assert_eq!(incomplete.split_once('\n').unwrap().1, without.split_once('\n').unwrap().1);
         assert!(incomplete.contains("final error details"));
+    }
+
+    /// Ingestion-time bash output hygiene strips ANSI CSI/OSC sequences, collapses
+    /// runs of >= 4 identical lines, preserves runs of 1-3 lines verbatim, and
+    /// avoids false truncation when cleaned output fits the cap.
+    #[test]
+    fn bash_output_hygiene_strips_ansi_and_collapses_repeated_lines() {
+        // Fast paths avoid allocation.
+        assert!(matches!(strip_ansi("plain utf-8 café\n"), Cow::Borrowed(_)));
+        assert!(matches!(collapse_repeated_lines("a\na\na\n}\n}\n}\n\n\n\n"), Cow::Borrowed(_)));
+
+        // CSI SGR, 24-bit color, cursor clear, private modes, OSC BEL and ST, UTF-8, unterminated safety.
+        assert_eq!(strip_ansi("\x1b[31merror\x1b[0m \x1b[38;2;1;2;3mred\x1b[0m"), "error red");
+        assert_eq!(strip_ansi("\x1b[2K\x1b[1G\x1b[?25lprogress"), "progress");
+        assert_eq!(strip_ansi("\x1b]0;build title\x07café\x1b[32m🎉\x1b[0m"), "café🎉");
+        assert_eq!(strip_ansi("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"), "link");
+        assert_eq!(strip_ansi("keep\x1b[12"), "keep\x1b[12");
+        assert_eq!(strip_ansi("before\x1b]0;unterminated\nafter"), "before\x1b]0;unterminated\nafter");
+        assert_eq!(strip_ansi("lone\x1b"), "lone\x1b");
+
+        // Repeated line collapsing: 1-3 verbatim, short repeats that would grow stay verbatim,
+        // and >= 4 runs that strictly shrink collapse with exact count and newline handling.
+        assert_eq!(collapse_repeated_lines("x\nx\nx\n"), "x\nx\nx\n");
+        let short_four = "x\n".repeat(4);
+        assert!(matches!(collapse_repeated_lines(&short_four), Cow::Borrowed(s) if s == short_four));
+        assert_eq!(collapse_repeated_lines(&"x\n".repeat(20)), "x\n[repeated 19 more times]\n");
+        let short_out = rendered_output(stream(short_four.len() as u64, b"", short_four.as_bytes()), stream(0, b"", b""), None, false);
+        assert_eq!(render_process_output(&short_out, 12), (short_four, false));
+        assert_eq!(
+            collapse_repeated_lines("polling...\npolling...\npolling...\npolling...\n"),
+            "polling...\n[repeated 3 more times]\n"
+        );
+        assert_eq!(
+            collapse_repeated_lines("status ok\nstatus ok\nstatus ok\nstatus ok\nstatus ok"),
+            "status ok\n[repeated 4 more times]"
+        );
+        assert_eq!(
+            collapse_repeated_lines("waiting...\r\nwaiting...\nwaiting...\r\nwaiting...\n"),
+            "waiting...\r\n[repeated 3 more times]\n"
+        );
+        assert_eq!(
+            clean_output(
+                "\x1b[31mwarning line\x1b[0m\n\x1b[32mwarning line\x1b[0m\n\x1b[33mwarning line\x1b[0m\n\x1b[34mwarning line\x1b[0m\n"
+            ),
+            "warning line\n[repeated 3 more times]\n"
+        );
+
+        // Raw output past max_bytes only due to ANSI + repeats fits without truncation.
+        let noisy = "\x1b[32mcompiling target\x1b[0m\n".repeat(60);
+        assert!(noisy.len() > 500);
+        let output = rendered_output(
+            stream(noisy.len() as u64, b"", noisy.as_bytes()),
+            stream(0, b"", b""),
+            None,
+            false,
+        );
+        let (text, truncated) = render_process_output(&output, 500);
+        assert!(!truncated, "cleaned output should fit without truncation: {text}");
+        assert_eq!(text, "compiling target\n[repeated 59 more times]\n");
+
+        // Truncated capture cleans both kept head and tail and reports exact raw omitted bytes.
+        let head = "\x1b[33mstep A\x1b[0m\n".repeat(12);
+        let tail = "\x1b[31mstep B\x1b[0m\n".repeat(12);
+        let cut = rendered_output(stream(100_000, head.as_bytes(), tail.as_bytes()), stream(0, b"", b""), None, false);
+        let (rendered, truncated) = render_process_output(&cut, 2_000);
+        assert!(truncated);
+        assert!(!rendered.contains('\x1b'), "ANSI leaked in truncated output: {rendered:?}");
+        assert!(rendered.contains("step A\n[repeated 11 more times]\n"), "{rendered}");
+        assert!(rendered.contains("step B\n[repeated 10 more times]\n"), "{rendered}");
+        assert!(
+            rendered.contains("[… 99632 bytes omitted …]\n"),
+            "omitted bytes must account for full raw head (192) + trimmed raw tail (176): {rendered}"
+        );
+
+        // Whole stream cut to a small share with ANSI codes also counts exact raw omitted bytes.
+        let ansi_lines: String = (0..20).map(|i| format!("\x1b[32mline-{i:03}\x1b[0m\n")).collect();
+        let raw_line_len = "\x1b[32mline-000\x1b[0m\n".len();
+        let whole_ansi = rendered_output(
+            stream(ansi_lines.len() as u64, ansi_lines.as_bytes(), ansi_lines.as_bytes()),
+            stream(0, b"", b""),
+            None,
+            false,
+        );
+        let (cut_whole, truncated) = render_process_output(&whole_ansi, 100);
+        assert!(truncated);
+        let (_, body) = cut_whole.split_once('\n').unwrap();
+        let (kept_h, rest) = body.split_once("[… ").expect(body);
+        let (omitted_s, kept_t) = rest.split_once(" bytes omitted …]\n").expect(body);
+        let kept_lines = kept_h.lines().count() + kept_t.lines().count();
+        assert_eq!(
+            omitted_s.parse::<usize>().unwrap(),
+            (20 - kept_lines) * raw_line_len,
+            "whole ANSI cut must report exact raw omitted bytes: {body}"
+        );
+    }
+
+    /// Hygiene cleans the rendered bash output returned to the model while the
+    /// raw spill log saved on disk retains every original ANSI and repeated byte.
+    #[tokio::test]
+    async fn bash_hygiene_preserves_raw_spill_log_on_disk() {
+        let root = temp_project();
+        let caps = OutputCaps { command_bytes: 2_000, images: false, idle_watch: IdleWatch::Off };
+        let cmd = "for i in $(seq 1 200); do printf '\\033[32mpolling status\\033[0m\\n'; done";
+        let out = bash_tool(&root.join("data"), &root, &json!({"command": cmd}), caps, Arc::new(CancelToken::default())).await;
+        assert!(out.ok, "{}", out.output);
+        assert!(!out.output.contains('\x1b'), "ANSI should be stripped: {:?}", out.output);
+        assert!(out.output.contains("polling status\n[repeated "), "{}", out.output);
+        let log = out
+            .output
+            .split("bounded output log saved to ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .expect(&out.output);
+        let raw = std::fs::read_to_string(log).unwrap();
+        assert_eq!(raw, "\x1b[32mpolling status\x1b[0m\n".repeat(200));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A command whose output the result cuts names a log that holds all of
