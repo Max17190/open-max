@@ -255,9 +255,23 @@ pub(crate) fn notes_messages(client: &ChatClient, sent: &[ChatMessage]) -> Vec<C
     messages
 }
 
-/// Model handoff notes asked before a cut by extending `sent` with `NOTES_ASK`
-/// and unchanged tools (keeping the prompt cache warm). Retries once on tool
-/// call or silent length cut; never stores the exchange and bills the ledger.
+/// The notes the session's own model writes before a cut. The request is
+/// `sent`, the transcript the next request would send, and `NOTES_ASK`, with
+/// the turn's tools: it extends the request before it, so a prompt cache
+/// serves all of it but the newest results and the ask. Only the
+/// reply's text is taken, or, when a reply that ended on its own has no
+/// text and no call, its reasoning. A call never runs, and a reply with one gives no notes, text or not: on the
+/// reset's first ask (`first`) it is asked once more, ending in `NOTES_ONLY`, which spends the reset's asks.
+/// Nothing of this exchange is stored or shown. An empty reply, an error, a cancel, a cut stream or a request
+/// the spend ceiling refuses gives no notes too: the error says which, so a cut can report why it had none.
+///
+/// Like every turn request it has no overall deadline, only the client's
+/// silence timeout: the notes are a full reply at the reply limit, which a
+/// slow route takes minutes to write, and a deadline there would trade the
+/// notes for the digest on every slow route.
+///
+/// The request is billed like any other: a ledger that advertises what each
+/// request cost cannot omit the one the harness makes on its own behalf.
 async fn summarize_compaction(
     ctx: &CompactionCtx<'_>,
     sent: &[ChatMessage],
@@ -1309,6 +1323,7 @@ impl TurnCompaction {
                     && prices.tier_mult(tier.saturating_add(1)) > 1.0
                     && self.tier_resets < MAX_TIER_RESETS
                     && c.saturating_add(headroom) >= tier
+                    && q.saturating_add(a) < tier
                     && c > q.saturating_add(16_000)
                     && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
             });
@@ -3988,6 +4003,16 @@ pub(crate) mod tests {
         }
         let (_, _, capped) = tc_tier.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier, est);
         assert!(!capped, "tier lookahead must stop after MAX_TIER_RESETS={MAX_TIER_RESETS}");
+
+        // 5. Tier lookahead does not fire when irreducible post-cut size (q + a) cannot drop below tier.
+        let mut huge_pinned = vec![ChatMessage::system("s".repeat(1_120_000)), ChatMessage::user("task")];
+        for _ in 0..20 {
+            huge_pinned.push(msg("user", 4_000));
+            huge_pinned.push(msg("assistant", 4_000));
+        }
+        let mut tc_pinned = TurnCompaction::default();
+        let (_, _, pinned_due) = tc_pinned.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &huge_pinned, est);
+        assert!(!pinned_due, "tier lookahead must not fire when post-cut size stays >= tier (q={})", tc_pinned.last_rebuilt);
     }
 
     #[tokio::test]
