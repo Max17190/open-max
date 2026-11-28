@@ -77,11 +77,13 @@ enum Kind {
     Other,
 }
 
-/// Every file, link and directory under a root, by path relative to it.
+/// Every file, link and directory under a root, by path relative to it,
+/// together with saved Unix modes for directories (including the root).
 #[derive(Default)]
 struct Tree {
     entries: BTreeMap<PathBuf, Kind>,
-    dirs: BTreeSet<PathBuf>,
+    dirs: BTreeMap<PathBuf, u32>,
+    root_mode: Option<u32>,
 }
 
 #[cfg(unix)]
@@ -110,7 +112,11 @@ fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
 #[cold]
 #[inline(never)]
 fn scan_walk(root: &Path, skip: &[PathBuf], limit: usize, strict: bool) -> Option<Tree> {
-    let (mut tree, mut todo) = (Tree::default(), vec![root.to_path_buf()]);
+    let mut tree = Tree {
+        root_mode: std::fs::symlink_metadata(root).ok().map(|m| mode(&m)),
+        ..Tree::default()
+    };
+    let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
         for entry in std::fs::read_dir(&dir).ok()? {
             let path = entry.ok()?.path();
@@ -120,7 +126,7 @@ fn scan_walk(root: &Path, skip: &[PathBuf], limit: usize, strict: bool) -> Optio
             let meta = std::fs::symlink_metadata(&path).ok()?;
             let rel = path.strip_prefix(root).ok()?.to_path_buf();
             if meta.is_dir() {
-                tree.dirs.insert(rel);
+                tree.dirs.insert(rel, mode(&meta));
                 todo.push(path);
             } else if meta.file_type().is_symlink() {
                 tree.entries.insert(rel, Kind::Link(std::fs::read_link(&path).ok()?));
@@ -360,23 +366,65 @@ fn remove(path: &Path) {
     }
 }
 
+/// Set a directory's Unix mode via `fchmod` (no new libSystem imports) with a
+/// fixed `/bin/chmod` fallback if the directory was locked against opening.
+#[cold]
+#[inline(never)]
+fn set_dir_mode(path: &Path, dir_mode: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if let Ok(file) = std::fs::File::open(path) {
+            if file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(dir_mode)).is_ok() {
+                return true;
+            }
+        }
+        let chmod = system_tool(&["/bin/chmod", "/usr/bin/chmod"], "/bin/chmod");
+        std::process::Command::new(chmod)
+            .arg(format!("{:o}", dir_mode & 0o7777))
+            .arg("--")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, dir_mode);
+        true
+    }
+}
+
 /// Put the project back as `snap` holds it: directories first, parents
 /// before children, so nothing is written through a link or a file put in a
-/// directory's place; then everything the snapshot lacks goes, and every
-/// file or link whose bytes, mode, time or target differ is written back.
+/// directory's place; then everything the snapshot lacks goes, every file or
+/// link whose bytes, mode or target differ is written back, and finally every
+/// directory's saved permissions (including the project root) are restored.
 /// The paths it changed, and those it could not put back.
 #[cold]
 #[inline(never)]
 fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<String>) {
     let (mut fixed, mut failed) = (BTreeSet::new(), Vec::new());
     let shown = |rel: &Path| rel.display().to_string();
-    for dir in &snap.tree.dirs {
+    // Temporarily ensure the root is traversable/writable while restoring.
+    if let Some(was) = snap.tree.root_mode {
+        if std::fs::symlink_metadata(root).is_ok_and(|m| mode(&m) != was) {
+            let _ = set_dir_mode(root, was | 0o700);
+        }
+    }
+    for (dir, &was) in &snap.tree.dirs {
         let path = root.join(dir);
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-            continue;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.is_dir() {
+                if mode(&meta) != was {
+                    let _ = set_dir_mode(&path, was | 0o700);
+                }
+                continue;
+            }
         }
         remove(&path);
-        match std::fs::create_dir_all(&path) {
+        match ensure_private_dir(&path) {
             Ok(()) => drop(fixed.insert(shown(dir))),
             Err(_) => failed.push(shown(dir)),
         }
@@ -389,7 +437,7 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
         remove(&root.join(rel));
         fixed.insert(shown(rel));
     }
-    for rel in now.dirs.iter().filter(|rel| !snap.tree.dirs.contains(*rel)) {
+    for rel in now.dirs.keys().filter(|rel| !snap.tree.dirs.contains_key(*rel)) {
         if std::fs::symlink_metadata(root.join(rel)).is_ok() {
             remove(&root.join(rel));
             fixed.insert(shown(rel));
@@ -486,6 +534,28 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
             fixed.insert(shown(rel));
         } else {
             failed.push(shown(rel));
+        }
+    }
+    // Restore saved directory permissions deepest-first, then the project root,
+    // so read-only directories cannot block file restoration and widened modes
+    // (e.g. `chmod 777`) never persist after the check.
+    for (dir, &was) in snap.tree.dirs.iter().rev() {
+        let path = root.join(dir);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && mode(&m) != was) {
+            if set_dir_mode(&path, was) {
+                fixed.insert(shown(dir));
+            } else {
+                failed.push(shown(dir));
+            }
+        }
+    }
+    if let Some(was) = snap.tree.root_mode {
+        if std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && mode(&m) != was) {
+            if set_dir_mode(root, was) {
+                fixed.insert(".".into());
+            } else {
+                failed.push(".".into());
+            }
         }
     }
     (fixed.into_iter().collect(), failed)
@@ -1432,6 +1502,20 @@ mod tests {
             assert!(failed.is_empty(), "{failed:?}");
             assert_eq!(std::fs::read_to_string(&link_a).unwrap(), "orig");
             assert_eq!(file_id(&std::fs::symlink_metadata(&link_a).unwrap()), file_id(&std::fs::symlink_metadata(&link_b).unwrap()));
+
+            // 4. Widened directory modes (including root) are restored to original modes.
+            let priv_dir = dir.join("private_sub");
+            ensure_private_dir(&priv_dir).unwrap();
+            assert!(set_dir_mode(&dir, 0o700));
+            let snap_modes_dir = dir.join("snap_modes");
+            let tree_modes = scan(&dir, std::slice::from_ref(&snap_modes_dir), MAX_FILES).unwrap();
+            let snap_modes = snapshot(&dir, tree_modes, snap_modes_dir.clone()).unwrap();
+            assert!(set_dir_mode(&priv_dir, 0o755));
+            assert!(set_dir_mode(&dir, 0o755));
+            let (_, failed) = restore(&dir, &snap_modes, std::slice::from_ref(&snap_modes_dir));
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(std::fs::symlink_metadata(&priv_dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
