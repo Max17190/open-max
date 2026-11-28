@@ -238,19 +238,42 @@ fn complete(value: &Value) -> Result<CompletionResult, String> {
 
 /// A reply the output limit cut (`response.incomplete` for `max_output_tokens`), as Chat Completions reports one:
 /// finish `length` with the text that arrived, so the turn continues. No call in it is kept, since the cut one is
-/// unfinished and the model sends the rest again. A reasoning item is kept only when it finished.
+/// unfinished and the model sends the rest again. Completed reasoning and message phase/order are kept for replay.
 fn cut(items: Value, streamed: String, usage: &Value) -> CompletionResult {
     let mut result = CompletionResult { finish_reason: "length".into(), usage: parse_usage(usage), ..cancelled_response() };
-    let mut reasoning = Vec::new();
+    let mut replay = Vec::new();
+    let (mut has_reasoning, mut has_phase, mut interleaved, mut stage) = (false, false, false, 0u8);
     for item in items.as_array().into_iter().flatten() {
         match item["type"].as_str() {
-            Some("message") => item["content"].as_array().into_iter().flatten().for_each(|part| result.content.push_str(part["text"].as_str().or(part["refusal"].as_str()).unwrap_or_default())),
-            Some("reasoning") if item.get("status").is_none_or(|s| s.is_null() || s == "completed") => reasoning.push(item.clone()),
+            Some("message") => {
+                let Some(parts) = item["content"].as_array() else { continue };
+                let before = result.content.len();
+                for part in parts {
+                    let key = match part["type"].as_str() { Some("output_text") => "text", Some("refusal") => "refusal", _ => continue };
+                    result.content.push_str(part[key].as_str().unwrap_or_default());
+                }
+                if result.content.len() > before {
+                    has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
+                    if stage >= 1 { interleaved = true; }
+                    stage = 1;
+                    replay.push(replay_message(item));
+                }
+            }
+            Some("reasoning") if item.get("status").is_none_or(|s| s.is_null() || s == "completed") => {
+                has_reasoning = true;
+                if stage > 0 { interleaved = true; }
+                replay.push(item.clone());
+            }
             _ => {}
         }
     }
-    if result.content.len() < streamed.len() { result.content = streamed; }
-    result.reasoning_details = (!reasoning.is_empty()).then(|| serde_json::value::to_raw_value(&reasoning).ok()).flatten();
+    if result.content.len() < streamed.len() {
+        result.content = streamed;
+        replay.retain(|item| item["type"] == "reasoning");
+    }
+    result.reasoning_details = ((has_reasoning || has_phase || interleaved) && !replay.is_empty())
+        .then(|| serde_json::value::to_raw_value(&replay).ok())
+        .flatten();
     result
 }
 
@@ -890,5 +913,72 @@ mod tests {
         assert!(err.contains("rate_limit_exceeded"), "{err}");
         assert_eq!(requests.lock().unwrap().len(), 1 + CUT_RETRIES as usize);
         assert_eq!(retries, vec![(2, 3), (3, 3)]);
+    }
+
+    #[tokio::test]
+    async fn capped_incomplete_reply_preserves_phase_and_order_without_unfinished_calls() {
+        let r1 = json!({"type":"reasoning","id":"rs_1","status":"completed","summary":[],"encrypted_content":"enc-1"});
+        let r2 = json!({"type":"reasoning","id":"rs_2","status":"completed","summary":[],"encrypted_content":"enc-2"});
+        let r_open = json!({"type":"reasoning","id":"rs_3","status":"in_progress","summary":[],"encrypted_content":"enc-open"});
+        let commentary = json!({"id":"msg_1","type":"message","role":"assistant","status":"completed","phase":"commentary",
+            "content":[{"type":"output_text","text":"Checking step 1."}]});
+        let partial_msg = json!({"id":"msg_2","type":"message","role":"assistant","status":"incomplete","phase":"commentary",
+            "content":[{"type":"output_text","text":" Still checking"}]});
+        let unfinished_call = json!({"id":"fc_1","type":"function_call","status":"incomplete",
+            "call_id":"call-1","name":"write_file","arguments":"{\"path\":\"a"});
+        let incomplete = format!(
+            "data: {}\n\n",
+            json!({"type":"response.incomplete","response":{"status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"},
+                "output":[commentary, r1, partial_msg, r2, r_open, unfinished_call],
+                "usage":{"input_tokens":12,"output_tokens":4096}}})
+        );
+        let (client, _, job) = endpoint(vec![(200, incomplete)]).await;
+        let response = reqwest::Client::new().post(client.endpoint()).body("{}").send().await.unwrap();
+        let (done, unfinished) = read(response, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}, &mut false).await;
+        job.await.unwrap();
+        assert!(unfinished.is_none());
+        assert_eq!((done.finish_reason.as_str(), done.content.as_str(), done.tool_calls.len()), ("length", "Checking step 1. Still checking", 0));
+
+        let mut assistant = ChatMessage::assistant(Some(done.content), None);
+        assistant.reasoning_details = done.reasoning_details;
+        assistant.reasoning_origin = Some(client.origin());
+        let body: Value = serde_json::from_slice(&serialize(&client, &[assistant], client.reply_reserve, "[]").unwrap()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4, "{input:?}");
+        assert_eq!(input[0], json!({"type":"message","role":"assistant","status":"completed","phase":"commentary",
+            "content":[{"type":"output_text","text":"Checking step 1."}]}));
+        assert_eq!(input[1], r1);
+        assert_eq!(input[2], json!({"type":"message","role":"assistant","phase":"commentary",
+            "content":[{"type":"output_text","text":" Still checking"}]}));
+        assert_eq!(input[3], r2);
+        assert!(!body.to_string().contains("enc-open") && !body.to_string().contains("function_call"));
+
+        // Phase-only incomplete message (no reasoning) also keeps phase when text came from output items.
+        let phase_only = cut(
+            json!([{"id":"msg_3","type":"message","role":"assistant","status":"incomplete","phase":"commentary",
+                "content":[{"type":"output_text","text":"partial note"}]}, unfinished_call]),
+            "partial note".into(),
+            &json!({"input_tokens":10,"output_tokens":100}),
+        );
+        let mut msg = ChatMessage::assistant(Some(phase_only.content), None);
+        msg.reasoning_details = phase_only.reasoning_details;
+        msg.reasoning_origin = Some(client.origin());
+        let body: Value = serde_json::from_slice(&serialize(&client, &[msg], client.reply_reserve, "[]").unwrap()).unwrap();
+        assert_eq!(body["input"], json!([{"type":"message","role":"assistant","phase":"commentary",
+            "content":[{"type":"output_text","text":"partial note"}]}]));
+
+        // When streamed deltas exceed the incomplete output item, fall back to completed reasoning + streamed text.
+        let longer = cut(
+            json!([r1, {"id":"msg_4","type":"message","role":"assistant","status":"incomplete","phase":"commentary",
+                "content":[{"type":"output_text","text":"partial"}]}]),
+            "partial streamed text".into(),
+            &json!({"input_tokens":10,"output_tokens":100}),
+        );
+        let mut msg = ChatMessage::assistant(Some(longer.content), None);
+        msg.reasoning_details = longer.reasoning_details;
+        msg.reasoning_origin = Some(client.origin());
+        let body: Value = serde_json::from_slice(&serialize(&client, &[msg], client.reply_reserve, "[]").unwrap()).unwrap();
+        assert_eq!(body["input"], json!([r1, {"role":"assistant","content":"partial streamed text"}]));
     }
 }

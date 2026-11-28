@@ -1755,12 +1755,9 @@ pub fn is_credential_header(name: &str) -> bool {
         .any(|word| name.contains(word))
 }
 
-/// The redirect policy of the shared HTTP client: follow a redirect only
-/// within the server the request was sent to (scheme, host, and port). The
-/// HTTP client drops Authorization and cookies on a move to another host but
-/// keeps every other header and, on a 307 or 308, the body, so following one
-/// would hand a key in X-API-Key, and the transcript, to a server nobody
-/// configured, or move them onto plain http.
+/// Follow redirects only within the original scheme, host, and port so custom
+/// credential headers (like X-API-Key) and request bodies never leak to another
+/// server or drop onto plain HTTP.
 fn same_server_redirect(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
     let server = |url: &reqwest::Url| (url.scheme().to_string(), url.host_str().map(str::to_string), url.port_or_known_default());
     let next = server(attempt.url());
