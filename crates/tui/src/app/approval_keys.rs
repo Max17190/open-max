@@ -6,7 +6,8 @@
 //! [`SETTLE`] before it. Every other letter goes to the draft, so nothing
 //! typed is lost. Widening the project to auto is a step of its own, held to
 //! the same rule, so it takes two deliberate keys. Keys that are not letters,
-//! such as Esc, and clicks on a card that has settled answer at once.
+//! such as Esc, answer at once; a click answers a card that has settled when
+//! it is not part of a double click.
 
 use std::time::{Duration, Instant};
 

@@ -250,6 +250,35 @@ async fn approval_keys_and_clicks_answer_the_waiting_turn() {
     }
 }
 
+/// Auto for the project by mouse takes two clicks of their own: a double
+/// click on the auto choice, whose second click lands on the confirmation,
+/// only asks, however long the card was up.
+#[tokio::test]
+async fn a_double_click_on_auto_for_project_only_asks() {
+    let (mut app, dir) = app_fixture();
+    app.core.set_project_approval_mode(&app.project, open_max_core::config::ApprovalMode::Ask).unwrap();
+    let mut turn = waiting_turn(&app, "ap");
+    app.on_agent_event(approval("ap", "bash"));
+    app.approval_keys.settle();
+    let (rows, _) = frame(&mut app, 60, 20);
+    let row = rows.iter().position(|row| row.contains("Auto for project")).unwrap();
+    let column = rows[row][..rows[row].find("Auto for project").unwrap()].chars().count() as u16;
+    click(&mut app, column, row as u16).await;
+    assert!(app.approval_keys.step() == super::approval_keys::Step::ConfirmAuto);
+    let (rows, _) = frame(&mut app, 60, 20);
+    assert!(rows[row].contains("Confirm auto for project"), "{rows:#?}");
+    app.approval_keys.settle();
+    click(&mut app, column, row as u16).await;
+    assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    assert_eq!(app.core.approval_mode(&app.project), open_max_core::config::ApprovalMode::Ask);
+    // The same click as a gesture of its own confirms.
+    app.last_click = None;
+    click(&mut app, column, row as u16).await;
+    assert_eq!(turn.try_recv(), Ok(true));
+    assert_eq!(app.core.approval_mode(&app.project), open_max_core::config::ApprovalMode::Auto);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn ctrl_t_flips_thinking_and_says_so_only_between_turns() {
     let (mut app, dir) = app_fixture();

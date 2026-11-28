@@ -1260,16 +1260,20 @@ impl App {
             }
             TermEvent::Mouse(m) if self.mode == Mode::Chat => match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
+                    // No click in the multi-click window before this one, so
+                    // it starts a gesture of its own.
+                    let lone = self.last_click.is_none_or(|(_, _, at, _)| at.elapsed() > MULTI_CLICK_WINDOW);
                     let clicks = self.count_click(m.column, m.row);
                     if let Some(choice) = self
                         .approval_hits
                         .iter()
                         .position(|hit| hit.is_some_and(|rect| rect_contains(rect, m.column, m.row)))
                     {
-                        // A click lands on a card that has settled, so a
-                        // double click cannot answer the step it opens.
+                        // A click answers a card that has settled, and only as
+                        // a gesture of its own: the clicks of a double or
+                        // triple click cannot answer the step the first opens.
                         let step = self.approval_keys.step();
-                        if self.approval_keys.settled(Instant::now()) {
+                        if lone && self.approval_keys.settled(Instant::now()) {
                             if let Some(answer) = approval_keys::click_answer(step, choice) {
                                 self.answer_approval(answer);
                             }
