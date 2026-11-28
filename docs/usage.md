@@ -233,7 +233,7 @@ requests) using a folder of its own under the temporary directory
 there. With no model call, Open Max then stops every process the check started,
 however it detached, and puts every file and link of the project back as the
 run left it, from a copy taken when the run ended; a project of more than
-20,000 files or 512 MiB is not checked. It drops each objection whose quote is
+50,000 files or 2 GiB is not checked. It drops each objection whose quote is
 not in the prompt or whose command passes when Open Max runs it again itself
 (for at most 60 seconds, through the project's permission rules and
 `pre_tool_use` hooks), keeps a difference of reading aside as information, and

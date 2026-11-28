@@ -37,9 +37,9 @@ const HANDBACK: &str = include_str!("../check-handback.txt");
 
 /// The most files a project may hold for its run to be checked: past it the
 /// copy that guarantees the restore costs too much.
-pub(crate) const MAX_FILES: usize = 20_000;
+pub(crate) const MAX_FILES: usize = 50_000;
 /// The most bytes the project's files may hold, for the same reason.
-const MAX_BYTES: u64 = 512 << 20;
+const MAX_BYTES: u64 = 2u64 << 30;
 /// Files up to this size are read when the run starts, up to `TEXT_TOTAL`
 /// in all, so the checker can be shown what the author changed in them.
 const TEXT_FILE: u64 = 64 << 10;
@@ -1742,5 +1742,16 @@ mod tests {
             assert!(!matches_lifeline_ps_line("42 openmax --lifeline /tmp/run/42.groups bad", 42));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn checker_prompt_and_limits_enforce_independent_verification() {
+        assert_eq!(MAX_FILES, 50_000);
+        assert_eq!(MAX_BYTES, 2u64 << 30);
+        assert!(RUN.contains("unverified claim"), "{RUN}");
+        assert!(RUN.contains("do not reuse or trust the author's own test scripts"), "{RUN}");
+        assert!(RUN.contains("7 to 8 requests"), "{RUN}");
+        assert!(RUN.contains("{dir}/objections.jsonl"), "{RUN}");
+        assert!(!RUN.contains("speculative"), "{RUN}");
     }
 }
