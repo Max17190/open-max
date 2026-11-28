@@ -5,7 +5,7 @@ name = "notes"
 description = "Call a notes MCP server tool; the notes skill lists names and arguments"
 command = "sh"
 # The words after "mcp" are the server command, run from the project root.
-args = ["-c", "exec \"$OPENMAX_BIN\" --mcp-call -- \"$@\"", "mcp", "python3", "scripts/notes_server.py", "notes"]
+args = ["-c", "exec \"$OPENMAX_BIN\" --mcp-call -- \"$@\"", "mcp", "sh", "scripts/notes_server.sh", "notes"]
 # A tool's environment is scrubbed, and the server gets only what the tool
 # does: name each credential it reads, as in env = ["NOTES_TOKEN"].
 # Covers starting the server and the call.

@@ -70,8 +70,7 @@ and decline the rest.
 ## Test
 
 ```sh
-cargo build -p openmax
-python3 examples/plan-template/test_plan_template.py target/debug/openmax
+cargo test -p openmax --test examples plan_template
 ```
 
 It copies the template into throwaway repositories and drives the binary

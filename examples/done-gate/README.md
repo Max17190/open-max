@@ -121,8 +121,7 @@ out refuses, so lower it to a little over your check's time.
 ## Test
 
 ```sh
-cargo build -p openmax
-python3 examples/done-gate/test_done_gate.py target/debug/openmax
+cargo test -p openmax --test examples done_gate
 ```
 
 It copies these files into throwaway repositories as above and drives the
