@@ -1038,7 +1038,7 @@ arg_regex = "^src/"
 
         // A human approves that exact content, and the allow is authority.
         let sha = crate::ledger::sha256_hex(&std::fs::read(&project).unwrap());
-        crate::ledger::approve_capability(&data, &root, &project, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &root, &project, &[sha], None).unwrap();
         let perms = Permissions::from_files(&root, &files, &data);
         assert_eq!(
             perms.evaluate("bash", &json!({"command": "cargo test"})),
@@ -1074,7 +1074,7 @@ arg_regex = "^src/"
         write_perms(&project, approved);
         // A human approved exactly these bytes.
         let sha = crate::ledger::sha256_hex(approved.as_bytes());
-        crate::ledger::approve_capability(&data, &root, &project, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &root, &project, &[sha], None).unwrap();
 
         // The rules and the hash both come from this one read of the approved
         // bytes.
@@ -1121,7 +1121,7 @@ arg_regex = "^src/"
         assert_eq!(perms.notices().len(), 1, "{:?}", perms.notices());
 
         let sha = crate::ledger::sha256_hex(&std::fs::read(&global).unwrap());
-        crate::ledger::approve_capability(&data, &root, &global, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &root, &global, &[sha], None).unwrap();
         assert_eq!(
             Permissions::from_files(&root, files, &data).evaluate("bash", &args),
             PermissionDecision::Allow
@@ -1188,7 +1188,7 @@ arg_regex = "^cargo (test|check|build)"
 "#,
         );
         let sha = crate::ledger::sha256_hex(&std::fs::read(&path).unwrap());
-        crate::ledger::approve_capability(&data, &tmp, &path, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &tmp, &path, &[sha], None).unwrap();
         let perms = Permissions::discover(&tmp, &data);
         assert_eq!(
             perms.evaluate("bash", &json!({"command": "cargo test -p foo"})),

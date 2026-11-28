@@ -22,7 +22,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -124,9 +124,7 @@ pub(crate) fn local_path(root: &Path, path: &Path) -> Option<PathBuf> {
     (target.starts_with(root) && (path == target || path.metadata().is_ok())).then_some(target)
 }
 
-pub fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
+pub use crate::sessions::unix_now;
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()

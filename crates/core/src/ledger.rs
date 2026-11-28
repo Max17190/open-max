@@ -803,31 +803,18 @@ pub(crate) fn approve_hash(data_dir: &Path, project_root: &Path, sha: &str) -> R
 }
 
 /// Record a human approval of a capability file: the hashes they blessed, and
-/// the path they blessed them at.
+/// the path they blessed them at. `session_id` names the session whose card a
+/// human just answered, so the record carries it (actor `Session`) and the
+/// turn-start reconciliation does not tell that session its own approval was
+/// "activity outside this session"; the CLI `--approve` path has none.
 pub fn approve_capability(
     data_dir: &Path,
     project_root: &Path,
     path: &Path,
     shas: &[String],
+    session_id: Option<&str>,
 ) -> Result<(), String> {
-    approve(data_dir, project_root, shas, Some(path), None)
-}
-
-/// Approve a capability the way a human at THIS session's card just did, so
-/// the record carries the session id (actor `Session`). The turn-start
-/// reconciliation excludes a session's own grants by that id; without it, the
-/// session would be told the next turn that its own card approval was
-/// "activity outside this session". The no-session
-/// `approve_capability` stays for the CLI `--approve` path, which has no
-/// session to attribute the act to.
-pub fn approve_capability_in_session(
-    data_dir: &Path,
-    project_root: &Path,
-    path: &Path,
-    shas: &[String],
-    session_id: &str,
-) -> Result<(), String> {
-    approve(data_dir, project_root, shas, Some(path), Some(session_id))
+    approve(data_dir, project_root, shas, Some(path), session_id)
 }
 
 /// One approval act, as one chained record: every hash it blessed, the path it
@@ -1794,7 +1781,7 @@ mod tests {
         std::fs::write(&m1, "name = \"a\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n")
             .unwrap();
         let sha1 = sha256_hex(&std::fs::read(&m1).unwrap());
-        approve_capability(&data, &root, &m1, std::slice::from_ref(&sha1)).unwrap();
+        approve_capability(&data, &root, &m1, std::slice::from_ref(&sha1), None).unwrap();
         // A verified read populates the cache.
         assert!(approved_hashes(&data, &root).unwrap().contains(&sha1));
 
@@ -1839,9 +1826,9 @@ mod tests {
         let sha1 = sha256_hex(&std::fs::read(&m1).unwrap());
         let sha2 = sha256_hex(&std::fs::read(&m2).unwrap());
         let dir = project_dir(&data, &root);
-        approve_capability(&data, &root, &m1, std::slice::from_ref(&sha1)).unwrap();
+        approve_capability(&data, &root, &m1, std::slice::from_ref(&sha1), None).unwrap();
         let head1 = std::fs::read_to_string(chain_head_path(&dir)).unwrap();
-        approve_capability(&data, &root, &m2, std::slice::from_ref(&sha2)).unwrap();
+        approve_capability(&data, &root, &m2, std::slice::from_ref(&sha2), None).unwrap();
         let head2 = std::fs::read_to_string(chain_head_path(&dir)).unwrap();
 
         // Rewind: the log holds both records, the pin vouches only the first,
@@ -1876,7 +1863,7 @@ mod tests {
         std::fs::write(&m1, "name = \"a\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n")
             .unwrap();
         let sha1 = sha256_hex(&std::fs::read(&m1).unwrap());
-        approve_capability(&data, &root, &m1, std::slice::from_ref(&sha1)).unwrap();
+        approve_capability(&data, &root, &m1, std::slice::from_ref(&sha1), None).unwrap();
         assert_eq!(approval_events(&data, &root).unwrap().len(), 1);
 
         // A tail with no pending pin is tampering, not a crash.
@@ -1928,7 +1915,7 @@ mod tests {
         std::fs::write(&manifest, "name = \"t\"\ndescription = \"d\"\ncommand = \"./run.sh\"\n").unwrap();
         let manifest_sha = sha256_hex(&std::fs::read(&manifest).unwrap());
         let script_sha = sha256_hex(&std::fs::read(&script).unwrap());
-        approve_capability(&data, &root, &manifest, &[manifest_sha.clone(), script_sha.clone()]).unwrap();
+        approve_capability(&data, &root, &manifest, &[manifest_sha.clone(), script_sha.clone()], None).unwrap();
         assert!(is_approved(&data, &root, &manifest_sha) && is_approved(&data, &root, &script_sha));
         assert!(
             !project_dir(&data, &root).join("objects").exists(),
@@ -1990,7 +1977,7 @@ mod tests {
         let script_sha = sha256_hex(&std::fs::read(&script).unwrap());
         // The script changes AFTER the card, BEFORE approve.
         std::fs::write(&script, "echo B\n").unwrap();
-        let err = approve_capability(&data, &root, &manifest, &[manifest_sha, script_sha])
+        let err = approve_capability(&data, &root, &manifest, &[manifest_sha, script_sha], None)
             .expect_err("a changed bound file must be rejected");
         assert!(err.contains("changed") && err.contains("nothing was approved"), "{err}");
         assert!(
@@ -2020,7 +2007,7 @@ mod tests {
         std::fs::create_dir_all(&objects).unwrap();
         std::fs::write(objects.join(&script_sha), b"echo A\n").unwrap();
         std::fs::write(&script, "echo B\n").unwrap();
-        let err = approve_capability(&data, &root, &manifest, &[manifest_sha, script_sha.clone()])
+        let err = approve_capability(&data, &root, &manifest, &[manifest_sha, script_sha.clone()], None)
             .expect_err("a stored copy must not vouch for changed bytes");
         assert!(err.contains("nothing was approved"), "{err}");
         assert!(history(&data, &root).unwrap().is_empty());
@@ -2267,7 +2254,7 @@ mod tests {
         // gate.sh's bytes are b"script", so its sha is the second vouched hash.
         std::fs::write(root.join("gate.sh"), "script").unwrap();
         let shas = vec![sha256_hex(body.as_bytes()), sha256_hex(b"script")];
-        approve_capability(&data, &root, &manifest, &shas).unwrap();
+        approve_capability(&data, &root, &manifest, &shas, None).unwrap();
 
         let recorded = approvals(&data, &root).unwrap();
         assert!(recorded.contains(&shas[0]) && recorded.contains(&shas[1]));
@@ -2295,7 +2282,7 @@ mod tests {
         std::fs::write(&manifest, body).unwrap();
         std::fs::write(root.join("gate.sh"), "script").unwrap();
         let shas = vec![sha256_hex(body.as_bytes()), sha256_hex(b"script")];
-        approve_capability(&data, &root, &manifest, &shas).unwrap();
+        approve_capability(&data, &root, &manifest, &shas, None).unwrap();
 
         let records = history(&data, &root).unwrap();
         assert_eq!(records.len(), 1, "one act, one record");
@@ -2306,14 +2293,14 @@ mod tests {
 
         // Nothing new means no record, so re-approving unchanged content does
         // not grow the log.
-        approve_capability(&data, &root, &manifest, &shas).unwrap();
+        approve_capability(&data, &root, &manifest, &shas, None).unwrap();
         assert_eq!(history(&data, &root).unwrap().len(), 1);
 
         // A rewritten script is a new hash, so it takes a new act - and the
         // chain records that too.
         std::fs::write(root.join("gate.sh"), "rewritten script").unwrap();
         let rewritten = vec![shas[0].clone(), sha256_hex(b"rewritten script")];
-        approve_capability(&data, &root, &manifest, &rewritten).unwrap();
+        approve_capability(&data, &root, &manifest, &rewritten, None).unwrap();
         let records = history(&data, &root).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[1].prev, sha256_hex(first_line(&data, &root).as_bytes()));
@@ -2339,7 +2326,7 @@ mod tests {
         let manifest = root.join("gate.toml");
         let gate_body = "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n";
         std::fs::write(&manifest, gate_body).unwrap();
-        approve_capability(&data, &root, &manifest, &[sha256_hex(gate_body.as_bytes())]).unwrap();
+        approve_capability(&data, &root, &manifest, &[sha256_hex(gate_body.as_bytes())], None).unwrap();
 
         let records = history(&data, &root).unwrap();
         assert_eq!(records[0].event.as_deref(), Some("pre_tool_use"), "the shape is in the line");
@@ -2358,14 +2345,14 @@ mod tests {
 
         // A human who means it re-approves, and the new shape replaces the old
         // one rather than stacking behind it.
-        approve_capability(&data, &root, &manifest, &[sha256_hex(observer_body.as_bytes())]).unwrap();
+        approve_capability(&data, &root, &manifest, &[sha256_hex(observer_body.as_bytes())], None).unwrap();
         let approved = approvals(&data, &root).unwrap();
         assert_eq!(approved.approved_hook(&manifest).unwrap().event(), "post_tool_use");
         assert!(!approved.approved_hook(&manifest).unwrap().is_gate());
 
         // Re-approving the same shape and hashes again records nothing.
         let before = history(&data, &root).unwrap().len();
-        approve_capability(&data, &root, &manifest, &[sha256_hex(observer_body.as_bytes())]).unwrap();
+        approve_capability(&data, &root, &manifest, &[sha256_hex(observer_body.as_bytes())], None).unwrap();
         assert_eq!(history(&data, &root).unwrap().len(), before);
 
         // Retiring the path retires the shape with it: a path nobody expects
@@ -2463,20 +2450,20 @@ mod tests {
 
         // Swapped inside the interval: same path, observer shape.
         std::fs::write(&manifest, "event = \"post_tool_use\"\ncommand = \"./gate.sh\"\n").unwrap();
-        let err = approve_capability(&data, &root, &manifest, &shas).unwrap_err();
+        let err = approve_capability(&data, &root, &manifest, &shas, None).unwrap_err();
         assert!(err.contains("changed after it was shown"), "{err}");
         assert!(history(&data, &root).unwrap().is_empty(), "a refused act records nothing");
 
         // A deleted manifest is the same problem: no bytes on disk are the
         // bytes vouched for, so there is nothing the record can describe.
         std::fs::remove_file(&manifest).unwrap();
-        assert!(approve_capability(&data, &root, &manifest, &shas).is_err());
+        assert!(approve_capability(&data, &root, &manifest, &shas, None).is_err());
         assert!(history(&data, &root).unwrap().is_empty());
 
         // Restoring the vouched bytes lets the same act land, with the shape
         // those bytes declare.
         std::fs::write(&manifest, gate_body).unwrap();
-        approve_capability(&data, &root, &manifest, &shas).unwrap();
+        approve_capability(&data, &root, &manifest, &shas, None).unwrap();
         let approved = approvals(&data, &root).unwrap();
         let hook = approved.approved_hook(&manifest).expect("the shape is remembered");
         assert!(hook.is_gate(), "the remembered shape is the vouched bytes' shape");
@@ -2536,14 +2523,14 @@ mod tests {
 
         // Swapped inside the interval: the same hashes, one word short.
         std::fs::write(&manifest, "event = \"turn_end\"\ncommand = \"./verify.sh\"\n").unwrap();
-        let err = approve_capability(&data, &root, &manifest, &shas).unwrap_err();
+        let err = approve_capability(&data, &root, &manifest, &shas, None).unwrap_err();
         assert!(err.contains("changed after it was shown"), "{err}");
         assert!(history(&data, &root).unwrap().is_empty(), "a refused act records nothing");
 
         // The vouched bytes back on disk, and the shape they declare is what
         // the chain carries.
         std::fs::write(&manifest, gate_body).unwrap();
-        approve_capability(&data, &root, &manifest, &shas).unwrap();
+        approve_capability(&data, &root, &manifest, &shas, None).unwrap();
         let records = history(&data, &root).unwrap();
         assert!(records[0].blocking, "the flag rides the record");
         assert_eq!(records[0].event.as_deref(), Some("turn_end"));
@@ -2577,7 +2564,7 @@ mod tests {
             std::fs::write(&manifest, body).unwrap();
             let mut shas = vec![sha256_hex(body.as_bytes())];
             shas.extend(manifest_code_source(&manifest, &std::fs::read_to_string(&manifest).unwrap(), &root).into_iter().filter_map(|c| c.sha256));
-            approve_capability(&data, &root, &manifest, &shas).unwrap();
+            approve_capability(&data, &root, &manifest, &shas, None).unwrap();
         };
         let is_gate = || {
             approvals(&data, &root).unwrap().approved_hook(&manifest).unwrap().is_gate()
@@ -2948,7 +2935,7 @@ mod tests {
         let gate = root.join(".openmax/hooks/gate.toml");
         std::fs::write(&gate, "event = \"pre_tool_use\"\ncommand = \"/usr/bin/true\"\n").unwrap();
         let sha = sha256_hex(&std::fs::read(&gate).unwrap());
-        approve_capability(&data, &root, &gate, std::slice::from_ref(&sha)).unwrap();
+        approve_capability(&data, &root, &gate, std::slice::from_ref(&sha), None).unwrap();
         assert!(approvals(&data, &root).unwrap().was_live(&gate));
 
         std::fs::remove_file(&gate).unwrap();

@@ -2418,7 +2418,7 @@ mod tests {
                     .into_iter()
                     .filter_map(|c| c.sha256),
             );
-            crate::ledger::approve_capability(&data, &root, &manifest, &shas).unwrap();
+            crate::ledger::approve_capability(&data, &root, &manifest, &shas, None).unwrap();
         };
         approve(".openmax/tools/deploy.toml");
         approve(".openmax/hooks/gate.toml");
@@ -2487,7 +2487,7 @@ mod tests {
             let path = root.join(format!(".openmax/hooks/gate-{i:03}.toml"));
             write(path.clone(), body);
             let sha = crate::ledger::sha256_hex(&std::fs::read(&path).unwrap());
-            crate::ledger::approve_capability(&data, &root, &path, &[sha]).unwrap();
+            crate::ledger::approve_capability(&data, &root, &path, &[sha], None).unwrap();
         }
 
         let findings = check_at(&root, &data);
@@ -2570,7 +2570,7 @@ mod tests {
         // finding from the one under test.
         write(hook.clone(), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n");
         let sha = crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap());
-        crate::ledger::approve_capability(&data, &root, &hook, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &root, &hook, &[sha], None).unwrap();
         assert!(!has_errors(&check_at(&root, &data)), "{:?}", check_at(&root, &data));
 
         std::fs::remove_file(&hook).unwrap();
@@ -3273,7 +3273,7 @@ mod tests {
             crate::ledger::sha256_hex(&std::fs::read(&manifest).unwrap()),
             crate::ledger::sha256_hex(&std::fs::read(&script).unwrap()),
         ];
-        crate::ledger::approve_capability(&data, &root, &manifest, &shas).unwrap();
+        crate::ledger::approve_capability(&data, &root, &manifest, &shas, None).unwrap();
 
         let approved = examples(&root, &data).await.unwrap();
         let v = verdict(&approved, "scripted");
@@ -3906,7 +3906,7 @@ mod tests {
         let hook = root.join(evil);
         write(hook.clone(), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n");
         let sha = crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap());
-        crate::ledger::approve_capability(&data, &root, &hook, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &root, &hook, &[sha], None).unwrap();
         write(hook.clone(), "event = \"pre_tool_use\ncommand = broken");
         let reason = match &find(&local_at(&root, &data), "gate$(touch pwned)").status {
             Status::Err(reason) => reason.clone(),
@@ -3967,7 +3967,7 @@ mod tests {
         let hook = root.join(".openmax/hooks/gate.toml");
         write(hook.clone(), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n");
         let sha = crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap());
-        crate::ledger::approve_capability(&data, &root, &hook, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &root, &hook, &[sha], None).unwrap();
         // Broken in place: the bytes no longer parse, the approval stands.
         write(hook.clone(), "event = \"pre_tool_use\ncommand = broken");
         let findings = local_at(&root, &data);
@@ -4254,6 +4254,7 @@ mod tests {
             &root,
             &gate,
             &[crate::ledger::sha256_hex(gate_body.as_bytes())],
+            None,
         )
         .unwrap();
 
@@ -4302,6 +4303,7 @@ mod tests {
             &root,
             &watch,
             &[crate::ledger::sha256_hex(&watch_body)],
+            None,
         )
         .unwrap();
         assert!(
@@ -5144,7 +5146,7 @@ mod tests {
         let hook = root.join(".openmax/hooks/gate.toml");
         write(hook.clone(), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n");
         let sha = crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap());
-        crate::ledger::approve_capability(&data, &root, &hook, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &root, &hook, &[sha], None).unwrap();
         let quoted = shell_quote(&hook);
         write(hook.clone(), &format!("event = \"pre_tool_use\"\ncommand = \"cat {quoted}\" oops\n"));
         let reason = |for_report| match &find(&check_with(&root, &data, for_report), "gate.toml").status {
@@ -5172,7 +5174,7 @@ mod tests {
         let approve = |path: &Path, code: &[&Path]| {
             let mut shas = vec![crate::ledger::sha256_hex(&std::fs::read(path).unwrap())];
             shas.extend(code.iter().map(|c| crate::ledger::sha256_hex(&std::fs::read(c).unwrap())));
-            crate::ledger::approve_capability(&data, &root, path, &shas).unwrap();
+            crate::ledger::approve_capability(&data, &root, path, &shas, None).unwrap();
         };
         // An unapproved tool, shadowing a global one of the same name.
         write(root.join(".openmax/tools/t.toml"), "name = \"t\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n");

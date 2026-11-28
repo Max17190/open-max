@@ -620,7 +620,7 @@ async fn a_revoked_gate_write_receipt_says_calls_are_blocked() {
     // The human approves the gate.
     std::fs::create_dir_all(&data).unwrap();
     let sha = open_max_core::ledger::sha256_hex(&std::fs::read(&hook_path).unwrap());
-    open_max_core::ledger::approve_capability(&data, &project, &hook_path, &[sha]).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &hook_path, &[sha], None).unwrap();
 
     // The agent then edits the approved gate.
     let (base_url, bodies) = recording_endpoint(vec![
@@ -681,7 +681,7 @@ async fn an_out_of_session_approval_is_named_at_the_next_turn() {
     drive_turn(&core, &mut rx, "outside", &project, "one").await;
     // A human at another terminal approves the tool (no session_id).
     let sha = open_max_core::ledger::sha256_hex(&std::fs::read(&manifest).unwrap());
-    open_max_core::ledger::approve_capability(&data, &project, &manifest, &[sha]).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &manifest, &[sha], None).unwrap();
     // Turn two: the session names the approval it did not witness.
     drive_turn(&core, &mut rx, "outside", &project, "two").await;
     let bodies = bodies.lock().unwrap();
@@ -792,7 +792,7 @@ async fn editing_an_approved_gates_script_is_named_on_the_writing_call() {
             .into_iter()
             .filter_map(|c| c.sha256),
     );
-    open_max_core::ledger::approve_capability(&data, &project, &hook, &shas).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &hook, &shas, None).unwrap();
     let (base_url, bodies) = recording_endpoint(vec![
         completion_with_tool_call(
             "write_file",
@@ -897,7 +897,7 @@ async fn an_unverifiable_ledger_blocks_the_turn_and_names_the_repair() {
     // A human approval is what writes the chain.
     let manifest = project.join(".openmax/tools/docsearch.toml");
     let sha = open_max_core::ledger::sha256_hex(&std::fs::read(&manifest).unwrap());
-    open_max_core::ledger::approve_capability(&data, &project, &manifest, &[sha]).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &manifest, &[sha], None).unwrap();
     let (base_url, bodies) = recording_endpoint(vec![completion_with_text("turn one")]).await;
     write_config(&data, &base_url, &project);
     let (core, mut rx) = Core::new(data.clone()).unwrap();
@@ -967,7 +967,7 @@ async fn a_cached_approval_does_not_survive_an_in_place_ledger_rewrite() {
     // A human approval is what writes the chain.
     let manifest = project.join(".openmax/tools/docsearch.toml");
     let sha = open_max_core::ledger::sha256_hex(&std::fs::read(&manifest).unwrap());
-    open_max_core::ledger::approve_capability(&data, &project, &manifest, &[sha]).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &manifest, &[sha], None).unwrap();
     // Two completions on purpose: the second must never be requested. If the
     // stale cache passes the gate, turn two consumes it and the assertions
     // below catch the second body.

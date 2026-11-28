@@ -2115,7 +2115,7 @@ pub(crate) mod tests {
         let path = hooks_dir.join("audit.toml");
         std::fs::write(&path, "event = \"post_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
         let sha = crate::ledger::sha256_hex(&std::fs::read(&path).unwrap());
-        crate::ledger::approve_capability(&data, &tmp, &path, &[sha]).unwrap();
+        crate::ledger::approve_capability(&data, &tmp, &path, &[sha], None).unwrap();
         assert_eq!(Hooks::discover(&tmp, &data).post_count(), 1);
         let _ = std::fs::remove_dir_all(tmp);
     }
@@ -2575,7 +2575,7 @@ pub(crate) mod tests {
                 .into_iter()
                 .filter_map(|c| c.sha256),
         );
-        let _ = crate::ledger::approve_capability(data, project, path, &shas);
+        let _ = crate::ledger::approve_capability(data, project, path, &shas, None);
     }
 
     fn write_hook_toml(dir: &Path, name: &str, content: &str) {

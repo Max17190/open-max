@@ -153,7 +153,7 @@ pub(crate) fn parse_template_source(path: &Path, text: &str) -> Result<TemplateS
     if body_of(text).trim().is_empty() {
         return Err("template body is empty".into());
     }
-    let mut description = frontmatter_description(text).unwrap_or_default();
+    let mut description = raw_description(text).unwrap_or_default();
     if description.chars().count() > MAX_TEMPLATE_DESC_CHARS {
         description =
             description.chars().take(MAX_TEMPLATE_DESC_CHARS).collect::<String>() + "…";
@@ -179,14 +179,10 @@ fn body_of(text: &str) -> &str {
 /// cap clamps it. `openmax --check` reads it from the same bytes the parse
 /// used, so a report can say the written line is longer than the shown one
 /// without a second read of the file (mirrors `skills::raw_description`).
-pub(crate) fn raw_description(text: &str) -> Option<String> {
-    frontmatter_description(text)
-}
-
 /// Same reader as SKILL.md (`skills::frontmatter_descriptions`): bare,
 /// single- or double-quoted, or a `>`/`|` block scalar folded to one line.
 /// Templates keep the first `description:` key, as they always have.
-fn frontmatter_description(text: &str) -> Option<String> {
+pub(crate) fn raw_description(text: &str) -> Option<String> {
     let rest = text.strip_prefix("---")?;
     let end = frontmatter_end(text)?;
     crate::skills::frontmatter_descriptions(&rest[..end]).into_iter().next()

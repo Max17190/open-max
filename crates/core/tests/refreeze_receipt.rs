@@ -411,7 +411,7 @@ async fn a_script_only_edit_announces_the_revocation_on_the_writing_call() {
             .into_iter()
             .filter_map(|c| c.sha256),
     );
-    open_max_core::ledger::approve_capability(&data, &project, &manifest_path, &shas).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &manifest_path, &shas, None).unwrap();
 
     let (base_url, bodies) = recording_endpoint(vec![
         completion_with_tool_call(
@@ -459,7 +459,7 @@ async fn a_refreeze_receipt_is_not_repeated_as_a_revocation_on_the_next_call() {
     std::fs::write(&manifest_path, "name = \"echoer\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\nmutating = false\n").unwrap();
     std::fs::create_dir_all(&data).unwrap();
     let sha = open_max_core::ledger::sha256_hex(&std::fs::read(&manifest_path).unwrap());
-    open_max_core::ledger::approve_capability(&data, &project, &manifest_path, &[sha]).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &manifest_path, &[sha], None).unwrap();
 
     let (base_url, bodies) = recording_endpoint(vec![
         completion_with_tool_call(
@@ -737,7 +737,7 @@ async fn removing_an_approved_tool_names_the_file_as_removed() {
     std::fs::write(&manifest_path, "name = \"echoer\"\ndescription = \"d\"\ncommand = \"/bin/echo\"\n").unwrap();
     std::fs::create_dir_all(&data).unwrap();
     let sha = open_max_core::ledger::sha256_hex(&std::fs::read(&manifest_path).unwrap());
-    open_max_core::ledger::approve_capability(&data, &project, &manifest_path, &[sha]).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &manifest_path, &[sha], None).unwrap();
     let (base_url, bodies) = recording_endpoint(vec![
         completion_with_tool_call(
             "bash",
@@ -835,7 +835,7 @@ async fn a_turn_start_approval_note_reaches_the_wire_as_a_harness_note() {
     // A human approves the tool at ANOTHER terminal (actor External: no
     // session_id), landing a ledger event this session has not seen.
     let sha = open_max_core::ledger::sha256_hex(&std::fs::read(&manifest).unwrap());
-    open_max_core::ledger::approve_capability(&data, &project, &manifest, &[sha]).unwrap();
+    open_max_core::ledger::approve_capability(&data, &project, &manifest, &[sha], None).unwrap();
 
     // Turn 2: the turn-start out-of-session note must reach the wire.
     open_max_core::agent::start_turn(

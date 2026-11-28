@@ -736,6 +736,17 @@ enum IndexRead {
     Damaged(String),
 }
 
+impl IndexRead {
+    /// The sessions listed, none when the index is missing, or the reason it is damaged.
+    fn checked(self) -> Result<Vec<SessionMeta>, String> {
+        match self {
+            Self::Loaded(metas) => Ok(metas),
+            Self::Missing => Ok(Vec::new()),
+            Self::Damaged(reason) => Err(reason),
+        }
+    }
+}
+
 fn read_index(core: &Core) -> IndexRead {
     read_index_at(&index_path(core))
 }
@@ -780,11 +791,7 @@ fn load_index(core: &Core) -> Vec<SessionMeta> {
 /// nothing saying where their history went.
 fn load_index_checked(core: &Core) -> Result<Vec<SessionMeta>, String> {
     let _store = lock_store(core)?;
-    match read_index(core) {
-        IndexRead::Loaded(metas) => Ok(metas),
-        IndexRead::Missing => Ok(Vec::new()),
-        IndexRead::Damaged(reason) => Err(reason),
-    }
+    read_index(core).checked()
 }
 
 /// Whether the session still exists, i.e. whether writing a sidecar for it is
@@ -812,11 +819,7 @@ fn indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> Result<bool, Strin
     if memo.listed.contains_key(id) {
         return Ok(true);
     }
-    match read_index(core) {
-        IndexRead::Loaded(metas) => Ok(metas.iter().any(|m| m.id == id)),
-        IndexRead::Missing => Ok(false),
-        IndexRead::Damaged(reason) => Err(reason),
-    }
+    Ok(read_index(core).checked()?.iter().any(|m| m.id == id))
 }
 
 fn still_indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> bool {
@@ -915,11 +918,7 @@ pub(crate) fn raw_flock(path: &std::path::Path) -> Option<FileLock> {
 /// read into permanent, silent data loss.
 fn with_index<R>(core: &Core, f: impl FnOnce(&mut Vec<SessionMeta>) -> R) -> Result<R, String> {
     let _store = lock_store(core)?;
-    let mut metas = match read_index(core) {
-        IndexRead::Loaded(metas) => metas,
-        IndexRead::Missing => Vec::new(),
-        IndexRead::Damaged(reason) => return Err(reason),
-    };
+    let mut metas = read_index(core).checked()?;
     let result = f(&mut metas);
     save_index(core, &metas)?;
     Ok(result)
@@ -1380,17 +1379,9 @@ pub fn create(core: &Core, project: String) -> Result<SessionMeta, String> {
 /// using the same checked index and cut calculation as a rewind.
 pub fn rewind_history(core: &Core, id: &str) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
     let (_memo, _flock) = lock_store(core)?;
-    let metas = read_fork_index(core)?;
+    let metas = read_index(core).checked()?;
     let parent = metas.iter().find(|m| m.id == id).ok_or_else(|| format!("no session {id} to rewind"))?;
     fork_history(core, parent)
-}
-
-fn read_fork_index(core: &Core) -> Result<Vec<SessionMeta>, String> {
-    match read_index(core) {
-        IndexRead::Loaded(metas) => Ok(metas),
-        IndexRead::Missing => Ok(Vec::new()),
-        IndexRead::Damaged(reason) => Err(reason),
-    }
 }
 
 fn fork_history(core: &Core, parent: &SessionMeta) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
@@ -1420,7 +1411,7 @@ pub enum ForkAt {
 /// before it is refused, since that branch would have no history at all.
 pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, String> {
     let (_memo, _flock) = lock_store(core)?;
-    let metas = read_fork_index(core)?;
+    let metas = read_index(core).checked()?;
     let parent = metas
         .iter()
         .find(|m| m.id == parent_id)
@@ -1659,13 +1650,9 @@ fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
     if only_if_empty && backed(core, id) {
         return Ok(false);
     }
-    let mut metas = match read_index(core) {
-        IndexRead::Loaded(metas) => metas,
-        IndexRead::Missing => Vec::new(),
-        // Deleting one session must not cost every other session its
-        // metadata; repair the index first.
-        IndexRead::Damaged(reason) => return Err(reason),
-    };
+    // Deleting one session must not cost every other session its metadata
+    // when the index is damaged; repair the index first.
+    let mut metas = read_index(core).checked()?;
     metas.retain(|m| m.id != id);
     save_index(core, &metas)?;
     // Gone from the index, so gone for every write still in flight here,

@@ -25,7 +25,7 @@ fn default_compaction_tokens(context_tokens: usize) -> usize {
 }
 
 /// Wire quirks for picky OpenAI-compatible servers.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompatFlags {
     /// When true, send `max_completion_tokens` instead of `max_tokens`.
@@ -40,26 +40,15 @@ pub struct CompatFlags {
     pub reports_cuts: bool,
 }
 
-// serde default for send_stream_options is false via Default; we want true when
-// the field is omitted from JSON. Custom deserialize via Option merge on load.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct CompatFlagsFile {
-    use_max_completion_tokens: Option<bool>,
-    send_stream_options: Option<bool>,
-    omit_temperature: Option<bool>,
-    prefer_reasoning_details: Option<bool>,
-    reports_cuts: Option<bool>,
-}
-
-impl From<CompatFlagsFile> for CompatFlags {
-    fn from(f: CompatFlagsFile) -> Self {
+/// An omitted flag is off, except `send_stream_options`, which is on.
+impl Default for CompatFlags {
+    fn default() -> Self {
         Self {
-            use_max_completion_tokens: f.use_max_completion_tokens.unwrap_or(false),
-            send_stream_options: f.send_stream_options.unwrap_or(true),
-            omit_temperature: f.omit_temperature.unwrap_or(false),
-            prefer_reasoning_details: f.prefer_reasoning_details.unwrap_or(false),
-            reports_cuts: f.reports_cuts.unwrap_or(false),
+            use_max_completion_tokens: false,
+            send_stream_options: true,
+            omit_temperature: false,
+            prefer_reasoning_details: false,
+            reports_cuts: false,
         }
     }
 }
@@ -143,53 +132,50 @@ impl Prices {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct ProviderConfigFile {
-    base_url: String,
-    #[serde(default)]
-    wire_api: WireApi,
-    #[serde(default)]
-    chatgpt_account: Option<String>,
-    #[serde(default)]
-    api_key: Option<String>,
-    /// Env var name, or list of names (first non-empty wins).
-    #[serde(default)]
-    api_key_env: Option<ApiKeyEnv>,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
-    #[serde(default)]
-    models: Vec<ProviderModel>,
-    #[serde(default)]
-    compat: CompatFlagsFile,
-    #[serde(default)]
-    idle_timeout_secs: Option<u64>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 enum ApiKeyEnv {
     One(String),
     Many(Vec<String>),
 }
 
-#[derive(Clone, Debug)]
+/// `api_key_env` as the file writes it, an env var name or a list of names, trimmed, with the empty ones dropped.
+fn api_key_env<'de, D: serde::Deserializer<'de>>(names: D) -> Result<Vec<String>, D::Error> {
+    let names = match Option::<ApiKeyEnv>::deserialize(names)? {
+        Some(ApiKeyEnv::One(s)) => vec![s],
+        Some(ApiKeyEnv::Many(v)) => v,
+        None => Vec::new(),
+    };
+    Ok(names.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProviderConfig {
     pub base_url: String,
+    #[serde(default)]
     pub wire_api: WireApi,
+    #[serde(default)]
     pub chatgpt_account: Option<String>,
+    #[serde(default)]
     pub api_key: Option<String>,
+    /// Env var names; the first non-empty one wins.
+    #[serde(default, deserialize_with = "api_key_env")]
     pub api_key_env: Vec<String>,
+    #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default)]
     pub models: Vec<ProviderModel>,
+    #[serde(default)]
     pub compat: CompatFlags,
     /// Seconds the endpoint may send nothing before an attempt is given up;
     /// unset means the client's default.
+    #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct ProvidersFile {
     #[serde(default)]
-    providers: BTreeMap<String, ProviderConfigFile>,
+    providers: BTreeMap<String, ProviderConfig>,
 }
 
 /// Resolved endpoint used for one completion request.
@@ -367,33 +353,10 @@ fn parse_providers_file(text: &str) -> Result<BTreeMap<String, ProviderConfig>, 
     // A provider with an empty base_url is kept, not dropped: it still shows
     // up in listings and fails loudly at resolve time (MissingEndpoint)
     // instead of silently vanishing from the picker.
-    let map = file
-        .providers
-        .into_iter()
-        .map(|(name, raw)| {
-            let base_url = raw.base_url.trim().to_string();
-            let api_key_env = match raw.api_key_env {
-                Some(ApiKeyEnv::One(s)) => vec![s],
-                Some(ApiKeyEnv::Many(v)) => v,
-                None => Vec::new(),
-            };
-            let api_key_env = api_key_env.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            (
-                name,
-                ProviderConfig {
-                    base_url,
-                    wire_api: raw.wire_api,
-                    chatgpt_account: raw.chatgpt_account,
-                    api_key: raw.api_key,
-                    api_key_env,
-                    headers: raw.headers,
-                    models: raw.models,
-                    compat: raw.compat.into(),
-                    idle_timeout_secs: raw.idle_timeout_secs,
-                },
-            )
-        })
-        .collect();
+    let mut map = file.providers;
+    for provider in map.values_mut() {
+        provider.base_url = provider.base_url.trim().to_string();
+    }
     Ok(map)
 }
 
@@ -413,6 +376,8 @@ pub(crate) fn check_file(path: &Path) -> Option<Result<(usize, Vec<String>), Str
         Ok(file) => file,
         Err(e) => return Some(Err(format!("invalid JSON: {e}"))),
     };
+    // Any `api_key_env` the file writes, an empty one too, is a credential to judge here.
+    let raw: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     for (name, provider) in &file.providers {
         if name.trim().is_empty() {
             return Some(Err("provider name cannot be empty".into()));
@@ -424,7 +389,7 @@ pub(crate) fn check_file(path: &Path) -> Option<Result<(usize, Vec<String>), Str
         }
         if provider.chatgpt_account.is_some() {
             if let Err(e) = validate_chatgpt(&provider.base_url, provider.wire_api,
-                provider.api_key.is_some() || provider.api_key_env.is_some() || !provider.headers.is_empty()) {
+                provider.api_key.is_some() || !raw["providers"][name]["api_key_env"].is_null() || !provider.headers.is_empty()) {
                 return Some(Err(e));
             }
         }
@@ -873,7 +838,7 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
             .unwrap_or_else(|| default_compaction_tokens(context_tokens)),
         temperature: settings.temperature,
         reasoning_effort: settings.reasoning_effort,
-        compat: CompatFlagsFile::default().into(),
+        compat: CompatFlags::default(),
         idle_timeout_secs: None,
         key_hint: None,
         image_input: settings.image_input.unwrap_or(false),
