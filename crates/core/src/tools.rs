@@ -121,18 +121,13 @@ impl ToolOutcome {
     pub(crate) fn err(output: impl Into<String>) -> Self {
         Self { ok: false, output: output.into(), ..Self::default() }
     }
-    /// A result that carries none of the process output: the user cancelled
-    /// the call, so what it printed is deliberately not spent back into the
-    /// context. The fields still record that the output happened, so a hook
-    /// can tell a quiet command from a silenced one.
+    /// Cancelled process result: omits process text from context while keeping output metadata.
     pub(crate) fn from_killed_process(output: impl Into<String>, process: &ProcessOutput) -> Self {
         let produced = process.stdout.total_bytes.saturating_add(process.stderr.total_bytes);
         Self::from_process(false, output.into(), process, produced > 0)
     }
 
-    /// Record what the process behind this result produced, so a
-    /// `post_tool_use` hook can tell a quiet command from a clipped one
-    /// without parsing the truncation notice out of the text.
+    /// Record process output metadata for `post_tool_use` hooks.
     pub(crate) fn from_process(
         ok: bool,
         output: String,
@@ -325,12 +320,7 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !canon.starts_with(&root_canon) {
         return Err(format!("path escapes the project root: {rel}"));
     }
-    // The OS refuses `notes.txt/`, or a link whose target is `notes.txt/`,
-    // because the separator demands a directory. The resolved path has lost
-    // that separator (and canonicalization ignores it on some platforms), so
-    // without this a write would reach `notes.txt` itself. The OS's own
-    // lookup decides for an entry that exists; the flag covers one that a
-    // write would create.
+    // Reject trailing-separator paths targeting non-directories (canonicalization drops trailing `/`).
     let os_refuses = std::fs::metadata(&joined).is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory);
     if os_refuses || (names_dir && !canon.is_dir()) {
         return Err(format!("not a directory: {rel}"));
@@ -712,11 +702,7 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> O
     Some((out_mime, out, [nw, nh, ew, eh]))
 }
 
-/// The variable naming the folder an external tool may put images in, set
-/// only when `image_input` is on. Each file there, in name order, reaches the
-/// model as an image part of that call's result, and the folder is removed
-/// after the call, so the picture needs no file the model reads back and no
-/// extra round. The MCP bridge writes a server's image results there.
+/// Env var naming the per-call image drop dir for external tools when `image_input` is on.
 pub const IMAGE_DIR_ENV: &str = "OPENMAX_IMAGE_DIR";
 
 /// Sniff, downscale oversized PNG/JPEG images to `MAX_IMAGE_DIM`, and hold to 5 MiB.
@@ -930,13 +916,9 @@ fn read_all(mut file: std::fs::File) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// Replace the regular file at `path` with `bytes`, creating it if absent.
-///
-/// Opens non-blocking to reject pipes/devices, then writes atomically via a
-/// sibling temp file preserving owner, group, ACL and mode (minus setuid/setgid).
-/// Falls back to `write_in_place` (with rollback) for hard links, uncopyable
-/// ownership/ACLs, non-writable directories, bind-mounted files or append-only
-/// directories, leaving the file unchanged on storage errors.
+/// Atomically replace regular file `path` via a sibling temp file preserving
+/// owner/group/ACL/mode (minus setuid/setgid), falling back to `write_in_place`
+/// with rollback when needed. Rejects pipes/devices non-blocking.
 fn write_regular(path: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let unchanged = |e: std::io::Error| format!("cannot write {rel}: {e}; {rel} is unchanged");
     // Also the check a write in place makes: a rename needs only the
@@ -1003,11 +985,7 @@ fn has_other_links(meta: &std::fs::Metadata) -> bool {
     linked
 }
 
-/// Give the temp file that replaces `target`, whose metadata is `meta`,
-/// that file's owner, access control list and mode. Only the superuser can
-/// give a file to another user, or to a group it is not in, so for anyone
-/// else such a file fails here. Setuid and setgid stay off, as a write in
-/// place by anyone but the superuser clears them.
+/// Copy `target`'s owner, group, ACL and mode (clearing setuid/setgid) to `tmp`.
 fn take_identity(tmp: &std::fs::File, target: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<()> {
     #[cfg(unix)]
     let mode = {
@@ -1085,12 +1063,8 @@ fn get_xattr(file: &std::fs::File, name: &std::ffi::CStr) -> std::io::Result<Vec
     Ok(value)
 }
 
-/// macOS keeps a file's access control list in an extended attribute that
-/// only the superuser may read and only an entitled process may write or
-/// remove, so the list is neither copied to the temp file nor stripped from
-/// it that way. A file that has a list, or whose temp file took one from
-/// its directory's inheritable entries, fails this step and is written in
-/// place, which keeps its list as it is.
+/// On macOS, ACL xattrs require entitlements to copy, so any file or temp file
+/// with an ACL fails here and falls back to write-in-place.
 #[cfg(target_vendor = "apple")]
 fn take_acl(tmp: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
     if has_acl(target)? || has_acl(tmp)? {
@@ -1099,11 +1073,7 @@ fn take_acl(tmp: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Whether `file` has an access control list with entries in it, read
-/// through getattrlist, which needs no entitlement. The reply holds its
-/// length, then a reference to the list (the list's offset from the
-/// reference, and its length, 0 for a file with no list), then the list: a
-/// magic number, two 16-byte GUIDs and the entry count, which is read.
+/// Check via `getattrlist` (no entitlement needed) whether `file` has ACL entries.
 #[cfg(target_vendor = "apple")]
 fn has_acl(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
@@ -1865,11 +1835,8 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
     outcome
 }
 
-/// Strip uniform consecutive `read_file` or `grep` line-number prefixes
-/// (`12 `, `12: `, `12| `) from every non-empty line, returning the stripped
-/// text plus its first line number and delimiter. Rejects empty stripped text.
-/// When `expected` is provided, only strips if every non-empty line uses the
-/// same delimiter and starts consecutively from the expected first line number.
+/// Strip uniform consecutive line-number prefixes (`12 `, `12: `, `12| `) from
+/// non-empty lines, returning `(stripped, first_line, delim)` when valid.
 fn strip_line_number_prefixes(text: &str, expected: Option<(usize, &str)>) -> Option<(String, usize, &'static str)> {
     const DELIMS: [&str; 6] = [": ", "| ", " ", "\t", ":", "|"];
     let mut out = String::with_capacity(text.len());
@@ -1918,11 +1885,8 @@ fn strip_line_number_prefixes(text: &str, expected: Option<(usize, &str)>) -> Op
     (expected.is_some() || !out.is_empty()).then_some((out, first, d))
 }
 
-/// Shared walker for glob and grep from `walk_root` inside `root_canon`.
-/// Searches hidden paths (for `.openmax`, `.agents`, `.github`), skips `.git`,
-/// and inside a repo uses standard gitignore scoping; outside a repo it applies
-/// project `.gitignore` files via `ProjectGitignores` so ancestor rules outside
-/// the project cannot hide files.
+/// Shared glob/grep walker: searches hidden paths, skips `.git`, and outside a
+/// repo scopes `.gitignore` rules to `root_canon` via `ProjectGitignores`.
 fn project_walker(root_canon: &Path, walk_root: &Path) -> ignore::WalkBuilder {
     // The markers the walker itself checks, on the canonical ancestors.
     let canon = walk_root.canonicalize().unwrap_or_else(|_| walk_root.to_path_buf());
@@ -2073,9 +2037,7 @@ fn glob_tool(root: &Path, args: &Value) -> ToolOutcome {
         return ToolOutcome::err("missing required argument: pattern");
     };
     let pattern = normalize_pattern(pattern);
-    // "", "/", "./" and friends all normalize to nothing. An empty glob can
-    // never match, and answering "no files matched" would read as a fact
-    // about the project rather than about the pattern.
+    // Reject patterns that normalize to empty (e.g. "", "/", "./").
     if pattern.is_empty() {
         return ToolOutcome::err("empty glob pattern; give a pattern like \"**/*.rs\"");
     }
@@ -2341,11 +2303,8 @@ fn omission_marker(omitted: u64) -> String {
     format!("[… {omitted} bytes omitted …]\n")
 }
 
-/// One stream within `share` bytes, and whether its head survived the cut.
-/// `text` is the stream's rendering. A stream over its share keeps its tail,
-/// plus a head of up to `1/HEAD_SHARE_DIVISOR` of the share when its capture
-/// kept one (bash does; external tools capture no head). The cut between
-/// them names the bytes it dropped and is counted inside the share.
+/// Keep one stream within `share` bytes (tail plus optional `1/HEAD_SHARE_DIVISOR`
+/// head around a counted omission marker), returning `(text, head_kept)`.
 fn kept_stream(stream: &execution::CapturedStream, text: &str, share: usize) -> (String, bool) {
     let whole = !stream_was_truncated(stream);
     if whole && text.len() <= share {
@@ -2355,45 +2314,42 @@ fn kept_stream(stream: &execution::CapturedStream, text: &str, share: usize) -> 
     if head_budget == 0 {
         return (format!("…{}", kept_tail(text, share)), false);
     }
-    // A truncated capture renders a supervisor marker between its head and
-    // tail, and the capture cut both mid-line: take the two apart and trim
-    // each to whole lines.
-    let (rendered, head_raw, tail_raw);
-    let (head_bytes, head_text, tail_bytes, tail_text, tail_prefix_drop) = match whole {
-        true => {
-            rendered = stream.rendered_bytes();
-            (&rendered[..], Cow::Borrowed(text), &rendered[..], Cow::Borrowed(text), 0usize)
-        }
-        false => {
-            head_raw = String::from_utf8_lossy(&stream.head);
-            tail_raw = String::from_utf8_lossy(&stream.tail);
-            let tail_trim = from_a_line_start(&tail_raw);
-            (
-                &stream.head[..],
-                clean_output(to_a_line_end(&head_raw)),
-                &stream.tail[..],
-                clean_output(tail_trim),
-                tail_raw.len() - tail_trim.len(),
-            )
-        }
+    let rendered;
+    let (head_raw, tail_raw);
+    let (head_clean, tail_clean);
+    let (head_bytes, head_str, head_map, tail_bytes, tail_str, tail_map, tail_prefix_drop) = if whole {
+        rendered = stream.rendered_bytes();
+        head_raw = String::from_utf8_lossy(&rendered);
+        head_clean = clean_runs(&head_raw, true, true);
+        (&rendered[..], &*head_clean.0, &head_clean.1[..], &rendered[..], &*head_clean.0, &head_clean.1[..], 0)
+    } else {
+        head_raw = String::from_utf8_lossy(&stream.head);
+        tail_raw = String::from_utf8_lossy(&stream.tail);
+        let tail_trim = from_a_line_start(&tail_raw);
+        head_clean = clean_runs(to_a_line_end(&head_raw), true, true);
+        tail_clean = clean_runs(tail_trim, true, true);
+        (
+            &stream.head[..],
+            &*head_clean.0,
+            &head_clean.1[..],
+            &stream.tail[..],
+            &*tail_clean.0,
+            &tail_clean.1[..],
+            tail_raw.len() - tail_trim.len(),
+        )
     };
-    let head = kept_head(&head_text, head_budget);
+    let head = kept_head(head_str, head_budget);
     let separator = if head.ends_with('\n') { "" } else { "\n" };
-    // The count cannot exceed the stream's total, so this bounds the marker.
     let reserved = head.len() + separator.len() + omission_marker(stream.total_bytes).len();
-    let tail = kept_tail(&tail_text, share.saturating_sub(reserved));
-    // `head` starts its decoding and `tail` ends its own, so each maps back
-    // to the bytes the command printed.
-    let kept = printed_len(head_bytes, head.len()) + tail_bytes.len()
-        - printed_len(tail_bytes, tail_prefix_drop + (tail_text.len() - tail.len()));
+    let tail = kept_tail(tail_str, share.saturating_sub(reserved));
+    let raw_head = map_clean_to_raw(head_map, head.len());
+    let raw_tail_drop = tail_prefix_drop + map_clean_to_raw(tail_map, tail_str.len() - tail.len());
+    let kept = printed_len(head_bytes, raw_head) + tail_bytes.len() - printed_len(tail_bytes, raw_tail_drop);
     let omitted = stream.total_bytes.saturating_sub(kept as u64);
     (format!("{head}{separator}{}{tail}", omission_marker(omitted)), true)
 }
 
-/// How many of `printed` decode to the first `shown` bytes of its lossy
-/// decoding. Each invalid sequence shows as one three-byte U+FFFD, so a
-/// count taken from the decoding understates what output that is not UTF-8
-/// dropped.
+/// Raw bytes in `printed` that decode to the first `shown` lossy UTF-8 bytes.
 fn printed_len(printed: &[u8], shown: usize) -> usize {
     let (mut printed_len, mut shown_len) = (0, 0);
     for chunk in printed.utf8_chunks() {
@@ -2456,47 +2412,92 @@ fn strip_ansi(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Collapse runs of >= 4 consecutive identical lines (ignoring trailing `\r`)
-/// into the first occurrence followed by `[repeated N more times]`.
-fn collapse_repeated_lines(text: &str) -> Cow<'_, str> {
+/// Map a cleaned byte offset back to its raw offset using `[c0, c1, r0, r1]` spans.
+fn map_clean_to_raw(spans: &[[usize; 4]], off: usize) -> usize {
+    if spans.is_empty() || off == 0 {
+        return off;
+    }
+    let idx = spans.partition_point(|s| s[1] < off);
+    let Some(&[c0, c1, r0, r1]) = spans.get(idx) else {
+        return spans.last().map_or(off, |s| s[3]);
+    };
+    if off <= c0 {
+        r0
+    } else if off >= c1 {
+        r1
+    } else {
+        r0 + ((off - c0) as u64 * (r1 - r0) as u64 / (c1 - c0) as u64) as usize
+    }
+}
+
+/// Optionally strip ANSI sequences, collapse runs of >= 4 identical lines when
+/// shorter in bytes, and optionally record `[c0, c1, r0, r1]` raw-byte spans.
+fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4]>) {
     use std::fmt::Write;
-    let (mut out, mut copied, mut pos) = (String::new(), 0, 0);
-    let (mut key, mut first_end, mut n, mut nl) = ("", 0, 0usize, false);
-    for item in text.split_inclusive('\n').map(Some).chain([None]) {
-        let cur = item.map(|r| strip_line_ending(r).trim_end_matches('\r'));
-        if n > 0 && cur == Some(key) {
+    fn line_key(s: &str) -> &str {
+        strip_line_ending(s).trim_end_matches('\r')
+    }
+    let ansi = strip && raw.contains('\x1b');
+    let flush_range = |out: &mut String, spans: &mut Vec<[usize; 4]>, from: usize, to: usize| {
+        if map {
+            let mut r0 = from;
+            for r in raw[from..to].split_inclusive('\n') {
+                let c0 = out.len();
+                out.push_str(&if ansi { strip_ansi(r) } else { Cow::Borrowed(r) });
+                spans.push([c0, out.len(), r0, r0 + r.len()]);
+                r0 += r.len();
+            }
+        } else if ansi {
+            out.push_str(&strip_ansi(&raw[from..to]));
+        } else {
+            out.push_str(&raw[from..to]);
+        }
+    };
+    let (mut out, mut spans, mut copied, mut pos) = (String::new(), Vec::new(), 0usize, 0usize);
+    let (mut first_clean, mut run_r0, mut clean_len, mut n, mut nl) =
+        (Cow::Borrowed(""), 0usize, 0usize, 0usize, false);
+    for item in raw.split_inclusive('\n').map(Some).chain([None]) {
+        let cleaned = item.map(|r| if ansi { strip_ansi(r) } else { Cow::Borrowed(r) });
+        let same = cleaned.as_deref().is_some_and(|s| n > 0 && line_key(s) == line_key(&first_clean));
+        if same {
+            clean_len += cleaned.as_deref().map_or(0, str::len);
             n += 1;
         } else {
-            if n >= 4 {
-                out.push_str(&text[copied..first_end]);
+            if n >= 4 && 23 + (n - 1).ilog10() as usize + usize::from(nl) < clean_len - first_clean.len() {
+                flush_range(&mut out, &mut spans, copied, run_r0);
+                let c0 = out.len();
+                out.push_str(&first_clean);
                 let s = if nl { "\n" } else { "" };
                 let _ = write!(out, "[repeated {} more times]{s}", n - 1);
+                if map {
+                    spans.push([c0, out.len(), run_r0, pos]);
+                }
                 copied = pos;
             }
-            if let (Some(raw), Some(k)) = (item, cur) {
-                (key, first_end, n) = (k, pos + raw.len(), 1);
+            if let Some(c) = cleaned {
+                clean_len = c.len();
+                (first_clean, run_r0, n) = (c, pos, 1);
             }
         }
-        if let Some(raw) = item {
-            nl = raw.ends_with('\n');
-            pos += raw.len();
+        if let Some(r) = item {
+            nl = r.ends_with('\n');
+            pos += r.len();
         }
     }
-    if copied == 0 {
-        return Cow::Borrowed(text);
+    if copied == 0 && !ansi {
+        return (Cow::Borrowed(raw), spans);
     }
-    out.push_str(&text[copied..]);
-    Cow::Owned(out)
+    flush_range(&mut out, &mut spans, copied, raw.len());
+    (Cow::Owned(out), spans)
+}
+
+#[cfg(test)]
+fn collapse_repeated_lines(text: &str) -> Cow<'_, str> {
+    clean_runs(text, false, false).0
 }
 
 fn clean_output(text: &str) -> Cow<'_, str> {
-    match strip_ansi(text) {
-        Cow::Borrowed(s) => collapse_repeated_lines(s),
-        Cow::Owned(s) => match collapse_repeated_lines(&s) {
-            Cow::Borrowed(_) => Cow::Owned(s),
-            Cow::Owned(c) => Cow::Owned(c),
-        },
-    }
+    clean_runs(text, true, false).0
 }
 
 fn captured_text(stream: &execution::CapturedStream) -> String {
@@ -2559,21 +2560,13 @@ fn bash_shell() -> &'static str {
     .unwrap_or("/bin/sh")
 }
 
-/// Pass bash command text via `OPENMAX_COMMAND` and `eval` after `unset` so the
-/// command text never sits in the shell's argv (preventing `pkill -f`/`pgrep -f`
-/// from matching the wrapper shell on Linux) and is never exported to children
-/// even under `allexport`. See `docs/execution.md` for `eval` edge semantics.
+/// Pass bash command text via `OPENMAX_COMMAND` + `unset`/`eval` so it stays
+/// out of shell argv and child environments. See `docs/execution.md`.
 const COMMAND_VAR: &str = "OPENMAX_COMMAND";
 const RUN_COMMAND: &str = r#"eval "unset OPENMAX_COMMAND; $OPENMAX_COMMAND""#;
 
-/// Seconds a bash call may run when the model sets no `timeout_secs`: long
-/// enough for a typical cold test run or dependency fetch, which a shorter
-/// default killed mid-way and then had to be rerun with a deadline.
+/// Default and maximum seconds a bash call may run.
 pub(crate) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
-/// The longest one bash call may run. A larger request is held to this, and
-/// a command that then times out is told so: when the result named only the
-/// ceiling, nothing said the request had been cut, and a retry asked for the
-/// same deadline and was held again.
 pub(crate) const BASH_MAX_TIMEOUT_SECS: u64 = 600;
 
 /// The deadline a bash call runs under, and the request it was held down
@@ -6589,14 +6582,31 @@ mod tests {
         assert_eq!(strip_ansi("before\x1b]0;unterminated\nafter"), "before\x1b]0;unterminated\nafter");
         assert_eq!(strip_ansi("lone\x1b"), "lone\x1b");
 
-        // Repeated line collapsing: 1-3 verbatim, >= 4 collapsed with exact count and newline handling.
+        // Repeated line collapsing: 1-3 verbatim, short repeats that would grow stay verbatim,
+        // and >= 4 runs that strictly shrink collapse with exact count and newline handling.
         assert_eq!(collapse_repeated_lines("x\nx\nx\n"), "x\nx\nx\n");
-        assert_eq!(collapse_repeated_lines("poll\npoll\npoll\npoll\n"), "poll\n[repeated 3 more times]\n");
-        assert_eq!(collapse_repeated_lines("ok\nok\nok\nok\nok"), "ok\n[repeated 4 more times]");
-        assert_eq!(collapse_repeated_lines("wait\r\nwait\nwait\r\nwait\n"), "wait\r\n[repeated 3 more times]\n");
+        let short_four = "x\n".repeat(4);
+        assert!(matches!(collapse_repeated_lines(&short_four), Cow::Borrowed(s) if s == short_four));
+        assert_eq!(collapse_repeated_lines(&"x\n".repeat(20)), "x\n[repeated 19 more times]\n");
+        let short_out = rendered_output(stream(short_four.len() as u64, b"", short_four.as_bytes()), stream(0, b"", b""), None, false);
+        assert_eq!(render_process_output(&short_out, 12), (short_four, false));
         assert_eq!(
-            clean_output("\x1b[31mwarn\x1b[0m\n\x1b[32mwarn\x1b[0m\n\x1b[33mwarn\x1b[0m\n\x1b[34mwarn\x1b[0m\n"),
-            "warn\n[repeated 3 more times]\n"
+            collapse_repeated_lines("polling...\npolling...\npolling...\npolling...\n"),
+            "polling...\n[repeated 3 more times]\n"
+        );
+        assert_eq!(
+            collapse_repeated_lines("status ok\nstatus ok\nstatus ok\nstatus ok\nstatus ok"),
+            "status ok\n[repeated 4 more times]"
+        );
+        assert_eq!(
+            collapse_repeated_lines("waiting...\r\nwaiting...\nwaiting...\r\nwaiting...\n"),
+            "waiting...\r\n[repeated 3 more times]\n"
+        );
+        assert_eq!(
+            clean_output(
+                "\x1b[31mwarning line\x1b[0m\n\x1b[32mwarning line\x1b[0m\n\x1b[33mwarning line\x1b[0m\n\x1b[34mwarning line\x1b[0m\n"
+            ),
+            "warning line\n[repeated 3 more times]\n"
         );
 
         // Raw output past max_bytes only due to ANSI + repeats fits without truncation.
@@ -6612,7 +6622,7 @@ mod tests {
         assert!(!truncated, "cleaned output should fit without truncation: {text}");
         assert_eq!(text, "compiling target\n[repeated 59 more times]\n");
 
-        // Truncated capture cleans both kept head and tail without orphaned repeat lines.
+        // Truncated capture cleans both kept head and tail and reports exact raw omitted bytes.
         let head = "\x1b[33mstep A\x1b[0m\n".repeat(12);
         let tail = "\x1b[31mstep B\x1b[0m\n".repeat(12);
         let cut = rendered_output(stream(100_000, head.as_bytes(), tail.as_bytes()), stream(0, b"", b""), None, false);
@@ -6621,6 +6631,31 @@ mod tests {
         assert!(!rendered.contains('\x1b'), "ANSI leaked in truncated output: {rendered:?}");
         assert!(rendered.contains("step A\n[repeated 11 more times]\n"), "{rendered}");
         assert!(rendered.contains("step B\n[repeated 10 more times]\n"), "{rendered}");
+        assert!(
+            rendered.contains("[… 99632 bytes omitted …]\n"),
+            "omitted bytes must account for full raw head (192) + trimmed raw tail (176): {rendered}"
+        );
+
+        // Whole stream cut to a small share with ANSI codes also counts exact raw omitted bytes.
+        let ansi_lines: String = (0..20).map(|i| format!("\x1b[32mline-{i:03}\x1b[0m\n")).collect();
+        let raw_line_len = "\x1b[32mline-000\x1b[0m\n".len();
+        let whole_ansi = rendered_output(
+            stream(ansi_lines.len() as u64, ansi_lines.as_bytes(), ansi_lines.as_bytes()),
+            stream(0, b"", b""),
+            None,
+            false,
+        );
+        let (cut_whole, truncated) = render_process_output(&whole_ansi, 100);
+        assert!(truncated);
+        let (_, body) = cut_whole.split_once('\n').unwrap();
+        let (kept_h, rest) = body.split_once("[… ").expect(body);
+        let (omitted_s, kept_t) = rest.split_once(" bytes omitted …]\n").expect(body);
+        let kept_lines = kept_h.lines().count() + kept_t.lines().count();
+        assert_eq!(
+            omitted_s.parse::<usize>().unwrap(),
+            (20 - kept_lines) * raw_line_len,
+            "whole ANSI cut must report exact raw omitted bytes: {body}"
+        );
     }
 
     /// Hygiene cleans the rendered bash output returned to the model while the
