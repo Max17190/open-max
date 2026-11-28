@@ -1493,6 +1493,86 @@ mod first_frame {
         assert!(shown.contains("fixture reply"), "{shown}");
     }
 
+    /// A reply streamed faster than a display refreshes paints at most 120
+    /// frames a second: frames that show only the agent's work wait for that
+    /// cap, so the ones between two refreshes of a 120 Hz display, which
+    /// nobody sees, are never drawn. At the 5.5 ms cap every frame had before,
+    /// this stream painted 157 and 160 frames a second in two runs on an
+    /// Apple M5, and 103 to 111 at the cap.
+    ///
+    /// Method: a local endpoint holds its reply until the prompt's own frames
+    /// have painted, then streams 600 deltas a millisecond apart. The span
+    /// runs from just before the first delta is sent to the read that brings
+    /// the frame showing the last one, so it is at least as long as the
+    /// stream of frames it counts, whatever the machine's load: a slow
+    /// machine paints fewer frames, never more. A count, so it asserts in
+    /// every build.
+    #[test]
+    fn a_streamed_reply_paints_at_most_120_frames_a_second() {
+        const BOUND: u32 = 120;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let length = String::from_utf8_lossy(&head)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            let _ = stream.read_exact(&mut vec![0u8; length]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            let _ = asked_tx.send(());
+            let _ = go_rx.recv();
+            for i in 0..600 {
+                let text = if i == 599 { "streamend".to_string() } else { format!("w{i} ") };
+                let chunk = serde_json::json!({"choices": [{"index": 0, "delta": {"content": text}}]});
+                let _ = stream.write_all(format!("data: {chunk}\n\n").as_bytes());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let fin = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":600}}"#;
+            let _ = stream.write_all(format!("data: {fin}\n\ndata: [DONE]\n\n").as_bytes());
+        });
+        let settings = serde_json::json!({"base_url": base, "model": "stub-model", "context_tokens": 32768}).to_string();
+        let mut s = Session::spawn_with("agent-frame-cap", 100, 30, &settings);
+        let wait = Duration::from_secs(5);
+        let probe = s.wait_for(KEYBOARD_QUERY, 0, wait).expect("keyboard probe");
+        s.write(ANSWER);
+        s.wait_for(KEYBOARD_PUSH, probe, wait).expect("keyboard ready");
+        s.write(b"go\r");
+        let deadline = Instant::now() + wait;
+        while asked.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the endpoint got no request: {}", s.context());
+            s.pump(Duration::from_millis(5));
+        }
+        // The prompt's own frames paint, then only the spinner's.
+        s.pump_for(Duration::from_millis(100));
+        let from = s.out.len();
+        let started = Instant::now();
+        go.send(()).unwrap();
+        let last = s.wait_for(b"streamend", from, wait).unwrap_or_else(|| panic!("the stream never showed its end: {}", s.context()));
+        let shown = s.wait_for(FRAME_END, last, wait).expect("the frame showing the end") + FRAME_END.len();
+        let span = s.arrived(shown - 1) - started;
+        server.join().unwrap();
+        let frames = s.out[from..shown].windows(FRAME_END.len()).filter(|w| *w == FRAME_END).count() as u32;
+        // One frame may have been on its way when the span began, and the
+        // span holds one more frame than the gaps between them.
+        let allowed = (span.as_secs_f64() * f64::from(BOUND)).floor() as u32 + 2;
+        let rate = f64::from(frames) / span.as_secs_f64();
+        println!(
+            "MEASURE a_streamed_reply_paints_at_most_120_frames_a_second frames={frames} in {span:?} ({rate:.0} a second), allowed {allowed} at {BOUND} a second"
+        );
+        assert!(frames <= allowed, "{frames} frames in {span:?}, over {allowed} at {BOUND} a second");
+    }
+
     #[test]
     fn help_starts_at_its_heading_and_names_the_scroll_keys() {
         let mut s = Session::spawn("help-at-top", 60, 20);

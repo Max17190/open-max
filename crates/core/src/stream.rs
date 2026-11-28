@@ -60,14 +60,14 @@ impl TokenBatcher {
                 return;
             }
         }
-        if self.last_flush.elapsed() >= FLUSH_INTERVAL {
+        let stale = self.last_flush.elapsed() >= FLUSH_INTERVAL;
+        if stale {
             self.flush();
-        } else if was_empty {
-            if let Some(wake) = &self.buffering {
-                // Full means a wake is already pending; the flusher reads
-                // the window when it takes that wake, so it covers this one.
-                let _ = wake.try_send(());
-            }
+        }
+        // A new batch arms the flusher's deadline, and a flush voids it. Full
+        // means a wake is already pending, which covers this one.
+        if let Some(wake) = self.buffering.as_ref().filter(|_| stale != was_empty) {
+            let _ = wake.try_send(());
         }
     }
 
@@ -76,13 +76,14 @@ impl TokenBatcher {
     /// deltas stop - the model switching to tool-call arguments (which emit
     /// no deltas), or a stalled endpoint - stays invisible until the whole
     /// response ends: for a large write_file call, many seconds after the
-    /// text was received.
-    pub(crate) fn flush_if_stale(&mut self) {
-        if (!self.content.is_empty() || !self.thinking.is_empty())
-            && self.last_flush.elapsed() >= FLUSH_INTERVAL
-        {
+    /// text was received. Returns when the batch still buffered goes stale.
+    pub(crate) fn flush_if_stale(&mut self) -> Option<tokio::time::Instant> {
+        let buffered = !self.content.is_empty() || !self.thinking.is_empty();
+        if buffered && self.last_flush.elapsed() >= FLUSH_INTERVAL {
             self.flush();
+            return None;
         }
+        buffered.then(|| self.last_flush + FLUSH_INTERVAL)
     }
 
     pub(crate) fn flush(&mut self) {
@@ -96,16 +97,24 @@ impl TokenBatcher {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The stale flusher's timer fires on this thread that found no batch
+    /// to flush: a test holds the flusher to firing only for work with it.
+    pub(crate) static IDLE_FIRES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Flush each buffered batch when its window ends, for the lifetime of one
 /// streaming request; the caller aborts the task as soon as the stream
 /// returns. Abort can only land at an await point, so it never interrupts a
 /// flush half way, and a wake racing the caller's final flush finds the
 /// buffers already drained and does nothing.
 ///
-/// The task sleeps toward a deadline only while a batch is buffered. Most of
-/// a request has nothing to show (the model thinking before its first token,
-/// or streaming tool-call arguments), and a fixed tick at the batch window
-/// would wake the process 250 times a second through all of it.
+/// The task sleeps toward a deadline only while a batch is buffered, and a
+/// push that flushes the batch first takes it away. Most of a request has
+/// nothing to show (the model thinking before its first token, or streaming
+/// tool-call arguments), and a fixed tick at the batch window would wake the
+/// process 250 times a second through all of it.
 ///
 /// The task holds the batcher weakly: a panicking turn unwinds past the
 /// caller's abort, and dropping a JoinHandle detaches rather than aborts, so
@@ -117,13 +126,21 @@ pub(crate) fn spawn_stale_flusher(batcher: &Arc<StdMutex<TokenBatcher>>) -> toki
     batcher.lock().unwrap().buffering = Some(wake);
     let batcher = Arc::downgrade(batcher);
     tokio::spawn(async move {
-        while buffering.recv().await.is_some() {
+        let mut due = None;
+        loop {
+            tokio::select! {
+                biased;
+                woke = buffering.recv() => if woke.is_none() { return },
+                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                    #[cfg(test)]
+                    if let Some(strong) = batcher.upgrade() {
+                        let batch = strong.lock().unwrap();
+                        IDLE_FIRES.with(|n| n.set(n.get() + usize::from(batch.content.is_empty() && batch.thinking.is_empty())));
+                    }
+                }
+            }
             let Some(strong) = batcher.upgrade() else { return };
-            let due = strong.lock().unwrap().last_flush + FLUSH_INTERVAL;
-            drop(strong);
-            tokio::time::sleep_until(due).await;
-            let Some(strong) = batcher.upgrade() else { return };
-            strong.lock().unwrap().flush_if_stale();
+            due = strong.lock().unwrap().flush_if_stale();
         }
     })
 }
