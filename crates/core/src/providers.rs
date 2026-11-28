@@ -94,6 +94,52 @@ pub struct ProviderModel {
     /// turn it off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_input: bool,
+    /// Declared token prices for this model, enabling zero-LLM priced cliff
+    /// compaction once cached-input rent on droppable history pays for a cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prices: Option<Prices>,
+}
+
+/// A model's prices per million tokens, in any one currency.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Prices {
+    pub input: f64,
+    pub cached_input: f64,
+    pub output: f64,
+    /// A prompt prefix written to the cache; unset bills it as input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+    /// Context size in tokens above which long-context pricing applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_above: Option<usize>,
+    /// Multiplier applied above `long_above` (defaults to 2.0 when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_multiplier: Option<f64>,
+}
+
+impl Prices {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.input.is_finite()
+            && self.input >= 0.0
+            && self.cached_input.is_finite()
+            && self.cached_input > 0.0
+            && self.output.is_finite()
+            && self.output >= 0.0
+            && self.cache_write.is_none_or(|c| c.is_finite() && c >= 0.0)
+            && self.long_multiplier.is_none_or(|m| m.is_finite() && m >= 1.0)
+    }
+
+    pub(crate) fn tier_mult(&self, context: usize) -> f64 {
+        if self.long_above.is_some_and(|a| a > 0 && context > a) {
+            self.long_multiplier.filter(|m| m.is_finite() && *m >= 1.0).unwrap_or(2.0)
+        } else {
+            1.0
+        }
+    }
+
+    pub(crate) fn new_input(&self) -> f64 {
+        self.cache_write.unwrap_or(self.input)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -179,6 +225,8 @@ pub struct ActiveEndpoint {
     /// Whether tool results show this model images: settings' `image_input`
     /// when set, else what the model entry declares, else off.
     pub image_input: bool,
+    /// The model entry's declared prices for priced cliff compaction.
+    pub prices: Option<Prices>,
 }
 
 /// The reply limit (leaving 2048 tokens of window) and the input budget's reserve: it, at most max(4096, window/8).
@@ -464,10 +512,18 @@ fn unknown_key_warnings(text: &str) -> Vec<String> {
             let id = model.get("id").and_then(|v| v.as_str()).unwrap_or("?");
             unknown_keys(
                 model,
-                &["id", "name", "context_tokens", "max_tokens", "compaction_tokens", "image_input"],
+                &["id", "name", "context_tokens", "max_tokens", "compaction_tokens", "image_input", "prices"],
                 &format!("in provider '{name}' model '{id}'"),
                 &mut out,
             );
+            if let Some(prices) = model.get("prices").and_then(|v| v.as_object()) {
+                unknown_keys(
+                    prices,
+                    &["input", "cached_input", "output", "cache_write", "long_above", "long_multiplier"],
+                    &format!("in provider '{name}' model '{id}' prices"),
+                    &mut out,
+                );
+            }
         }
     }
     out
@@ -764,6 +820,7 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
             idle_timeout_secs: p.idle_timeout_secs,
             key_hint,
             image_input: settings.image_input.unwrap_or(model_entry.is_some_and(|m| m.image_input)),
+            prices: model_entry.and_then(|m| m.prices),
         });
     }
 
@@ -809,6 +866,7 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
         idle_timeout_secs: None,
         key_hint: None,
         image_input: settings.image_input.unwrap_or(false),
+        prices: None,
     })
 }
 
@@ -1811,6 +1869,43 @@ mod tests {
         ] {
             assert!(found.contains(&(label.to_string(), value.to_string())), "{label}={value} missing from {found:?}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prices_validate_scale_and_warn_on_unknown_nested_keys() {
+        let base = Prices { input: 0.15, cached_input: 0.03, output: 0.5, cache_write: None, long_above: Some(200_000), long_multiplier: None };
+        assert!(base.is_valid());
+        assert_eq!(base.new_input(), 0.15);
+        assert_eq!(base.tier_mult(200_000), 1.0);
+        assert_eq!(base.tier_mult(200_001), 2.0);
+        let tiered = Prices { cache_write: Some(0.2), long_multiplier: Some(1.5), ..base };
+        assert!(tiered.is_valid());
+        assert_eq!(tiered.new_input(), 0.2);
+        assert_eq!(tiered.tier_mult(250_000), 1.5);
+        for bad in [
+            Prices { cached_input: 0.0, ..base },
+            Prices { input: -0.1, ..base },
+            Prices { output: f64::NAN, ..base },
+            Prices { cache_write: Some(-1.0), ..base },
+            Prices { long_multiplier: Some(0.9), ..base },
+        ] {
+            assert!(!bad.is_valid(), "{bad:?}");
+        }
+        let dir = std::env::temp_dir().join(format!("omx-prices-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("providers.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":{"p":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"m","context_tokens":131072,"prices":{"input":0.15,"cached_input":0.03,"output":0.5,"cache_writ":0.15}}]}}}"#,
+        ).unwrap();
+        let (count, warnings) = check_file(&path).unwrap().unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("'cache_writ'") && warnings[0].contains("did you mean 'cache_write'"), "{}", warnings[0]);
+        let s = Settings { provider: Some("p".into()), model: "m".into(), ..Default::default() };
+        let ep = resolve_endpoint(&s, &dir).unwrap();
+        assert_eq!(ep.prices, Some(Prices { input: 0.15, cached_input: 0.03, output: 0.5, cache_write: None, long_above: None, long_multiplier: None }));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

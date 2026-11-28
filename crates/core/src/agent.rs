@@ -436,7 +436,7 @@ async fn run_compact(
     let should_cut = tokens_before > cut_target(trigger, keep, schema_tokens, guard.messages(), &estimate);
     let compacted_messages = if should_cut {
         let hooks = Hooks::discover_for_mode(project_root, &core.data_dir, core.approval_mode(project_root));
-        let ctx = CompactionCtx { core, session_id, project_root, client: &client, estimate: &estimate, hooks: &hooks, cancelled, schemas: &schemas_wire, factor, keep, waited: false };
+        let ctx = CompactionCtx { core, session_id, project_root, client: &client, estimate: &estimate, hooks: &hooks, cancelled, schemas: &schemas_wire, factor, keep, waited: false, cliff: false };
         compact_messages(&ctx, guard.messages(), trigger, budget, schema_tokens, true, &mut RequestSpend::new(settings.max_agent_tokens)).await
     } else {
         Ok(0)
@@ -745,13 +745,11 @@ async fn run_loop(
             report_schemas_over_budget(core, session_id, guard.messages(), schema_real, window_budget)
                 .await;
         }
-        let keep = requested_keep(settings.compaction_keep_tokens, prompt_ratio);
-        let trigger = tc.trigger(&endpoint, budget, schema_tokens, keep, factor, prompt_ratio, edited, guard.messages(), &estimate);
         let forced = size_steps.cut.take();
+        let (trigger, keep, cliff) = tc.plan(&endpoint, &settings, budget, schema_tokens, factor, prompt_ratio, edited, forced.is_some(), guard.messages(), &estimate);
         let before = forced.is_some().then(|| schema_tokens + guard.messages().iter().map(&estimate).sum::<usize>());
-        let keep = if forced.is_some() { crate::compaction::size_keep(keep, guard.messages(), &estimate) } else { keep };
         let ctx = CompactionCtx {
-            core, session_id, project_root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep, waited: tc.soft_spent.is_some(),
+            core, session_id, project_root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep, waited: tc.soft_spent.is_some(), cliff,
         };
         let dropped = match compact_messages(&ctx, guard.messages(), trigger, budget, schema_tokens, forced.is_some(), &mut spend).await {
             Ok(dropped) if dropped > 0 || forced.is_none() => dropped,
@@ -761,12 +759,12 @@ async fn run_loop(
                 break 'turns;
             }
         };
-        if dropped > 0 { tc.on_cut(forced.is_some()); }
+        if dropped > 0 { tc.on_cut(forced.is_some(), cliff); }
         let used = schema_tokens
             + guard.messages().iter().map(&estimate).sum::<usize>();
         // A forced cut is reported as the trigger's is: compaction leaves that to the caller, which `/compact` does on release.
         if let Some(before) = before.filter(|_| dropped > 0) { core.send_agent(session_id, AgentEvent::Compacted { tokens_before: to_real(before, factor), tokens_after: to_real(used, factor), compacted_messages: dropped }); }
-        if used > trigger { tc.soft_spent = Some(used) }
+        if !cliff && used > trigger { tc.soft_spent = Some(used) }
         let used_real = to_real(used, factor);
         // The ceiling refuses the request it cannot afford, not just the one
         // after it: what the turn has spent plus the request-side size of the
@@ -874,6 +872,7 @@ async fn run_loop(
         // Charged in the units admission used, so a reply without usage pays
         // the calibrated estimate rather than a raw one that undercounts it.
         spend.record(core, session_id, retry.map_or(used_real, |(input, _)| input), &result);
+        tc.on_response(endpoint.prices, result.usage, &result.tool_calls, edited);
 
         // Only the API tool_calls field carries executable calls.
         let mut content = result.content.clone();
@@ -1418,6 +1417,7 @@ async fn run_loop(
                     // A command that ran after a file change, whatever its exit, sets a paced budget.
                     ran |= edited && name == "bash" && args["command"].is_string();
                     edited |= outcome.ok && matches!(name, "edit_file" | "write_file");
+                    tc.note_executed(name, &args, outcome.ok);
                 }
                 if executed && registry.is_mutating(name) {
                     // Any executed mutating call may have changed extension

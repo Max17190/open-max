@@ -344,6 +344,11 @@ and the run that writes a key already uses it.
   A smaller value makes the requests after a cut cheaper and leaves the model
   less of its recent work to continue from.
 
+- `compaction_max_resets` (default unset, meaning 2) caps how many priced cliff
+  compactions run in a single turn when the active model entry declares
+  `prices`. Setting `0` disables priced cliff compaction without removing
+  `prices` from `providers.json`.
+
 - `temperature` (default unset): sent only when set, so otherwise the
   server's own default applies. Leave it unset for OpenAI reasoning models,
   which reject any value but 1. Server defaults differ: Ollama's
@@ -745,6 +750,18 @@ requests.
 Add `"image_input": true` to a model object for a model that takes images:
 tool results then show it images unless settings set `image_input` to
 `false`. A model without it sends exactly the requests it did before.
+
+Add `"prices": {"input": 0.15, "cached_input": 0.03, "output": 0.5}` to a
+model object, in any one currency per million tokens, with optional
+`"cache_write"` (unset bills cache writes at `"input"`), `"long_above"` (context
+size in tokens where long-context pricing starts), and `"long_multiplier"`
+(multiplier above `"long_above"`, default `2.0`). Once the turn has edited the
+workspace and accumulated cached-input rent on droppable history reaches the
+estimated cost of rebuilding the prefix and any follow-up reads, Open Max runs a
+deterministic zero-LLM cliff compaction that replaces dropped history with a
+compact action skeleton instead of sending a summary request. Up to
+`compaction_max_resets` (default `2`, `0` to disable) priced cliff cuts run per
+turn. A model without `"prices"` cuts only at `compaction_tokens`.
 
 Add `"compaction_tokens": 220000` to a model object to set that model's
 compaction cap. Without one, the cap is four fifths of that model's

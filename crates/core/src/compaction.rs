@@ -15,7 +15,7 @@
 //! from the first byte that diverges, so between cuts the transcript stays
 //! append-only and the cache warm.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ use crate::notes::report_hook_failures;
 use crate::sessions;
 use crate::state::{CancelToken, Core};
 use crate::transcript::save_messages;
-use crate::types::{estimate_tokens, AgentEvent, ChatMessage};
+use crate::types::{estimate_tokens, AgentEvent, ChatMessage, ToolCall};
 
 pub(crate) const DIGEST_PREFIX: &str = "[context note:";
 
@@ -442,6 +442,9 @@ pub(crate) struct CompactionCtx<'a> {
     /// The most a cut keeps of the newest exchanges (`requested_keep`).
     pub(crate) keep: usize,
     pub(crate) waited: bool, // A cut this turn already waited for notes that did not come: the next one cuts without them.
+    /// Zero-LLM priced cliff cut: skips the model summary ask and formats a
+    /// deterministic action skeleton from the dropped exchanges.
+    pub(crate) cliff: bool,
 }
 
 /// A failed archive or transcript write must not discard the live history.
@@ -504,20 +507,33 @@ pub(crate) async fn compact_messages(
     {
         return Err("compaction refused: the session transcript or its replay boundaries could not be saved".into());
     }
-    let mut first = !ctx.waited && total <= budget; // A cut that can wait for notes waits once a turn, and only within the budget.
-    let sent = if total <= budget { &messages[..] } else { &messages[..slot + digest.message_count] }; // Over the budget, up to the cut: the whole may not fit beside the reply.
-    let summary = match summarize_compaction(ctx, sent, &mut first, spend).await {
-        Ok(notes) => Some(notes),
-        Err(reason) => {
-            if !ctx.cancelled.is_cancelled() { ctx.core.send_agent(ctx.session_id, AgentEvent::CompactionSkipped { reason }); }
-            if !force && (first || (ctx.cancelled.is_cancelled() && total <= budget)) { return Ok(0); }
-            None // A hard limit, a spent second ask or a manual cut still cuts, on the deterministic digest.
+    if ctx.cliff && ctx.cancelled.is_cancelled() {
+        return Ok(0);
+    }
+    let summary = if ctx.cliff {
+        None
+    } else {
+        let mut first = !ctx.waited && total <= budget; // A cut that can wait for notes waits once a turn, and only within the budget.
+        let sent = if total <= budget { &messages[..] } else { &messages[..slot + digest.message_count] }; // Over the budget, up to the cut: the whole may not fit beside the reply.
+        match summarize_compaction(ctx, sent, &mut first, spend).await {
+            Ok(notes) => Some(notes),
+            Err(reason) => {
+                if !ctx.cancelled.is_cancelled() { ctx.core.send_agent(ctx.session_id, AgentEvent::CompactionSkipped { reason }); }
+                if !force && (first || (ctx.cancelled.is_cancelled() && total <= budget)) { return Ok(0); }
+                None // A hard limit, a spent second ask or a manual cut still cuts, on the deterministic digest.
+            }
         }
     };
     if let Some(prior) = sessions::last_compaction(ctx.core, ctx.session_id) {
         digest.absorb_prior(&prior);
     }
-    let summary = summary.map(|(notes, cut)| cap_notes(&notes, cut, MAX_SUMMARY_BYTES.saturating_sub(digest.prompts_room())));
+    let cap = MAX_SUMMARY_BYTES.saturating_sub(digest.prompts_room());
+    let summary = if ctx.cliff {
+        let skeleton = build_cliff_skeleton(&digest.dropped, cap);
+        (!skeleton.is_empty()).then_some(skeleton)
+    } else {
+        summary.map(|(notes, cut)| cap_notes(&notes, cut, cap))
+    };
     let text = digest.format(summary.as_deref(), Some(&sessions::archive_display(ctx.core, ctx.session_id)));
     if candidate.get(slot).is_some_and(is_digest_message) {
         candidate[slot] = ChatMessage::note(text.clone());
@@ -772,36 +788,582 @@ pub(crate) fn turn_ceiling(configured: usize, context_tokens: usize, resets: u32
     base.saturating_mul(1usize << shift).min(default.max(base))
 }
 
+/// Default cap on priced cliff compactions per turn when `compaction_max_resets` is unset.
+const DEFAULT_MAX_PRICED_RESETS: u32 = 2;
+
+/// Default tail keep target (real tokens) for a priced cliff cut when
+/// `compaction_keep_tokens` is unset.
+const CLIFF_KEEP_TOKENS: usize = 6_000;
+
+fn clip_one_line(s: &str, max_chars: usize) -> String {
+    let flat = crate::text::one_line(s);
+    let trimmed = flat.trim();
+    match trimmed.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}...", &trimmed[..idx]),
+        None => trimmed.to_string(),
+    }
+}
+
+fn clip_bash_output(res: &str) -> String {
+    let flat = crate::text::one_line(res);
+    let trimmed = flat.trim();
+    let total_chars = res.chars().count();
+    let flat_chars = trimmed.chars().count();
+    if flat_chars <= 200 {
+        return trimmed.to_string();
+    }
+    let head_end = trimmed.char_indices().nth(70).map_or(trimmed.len(), |(i, _)| i);
+    let tail_start = trimmed.char_indices().nth(flat_chars.saturating_sub(110)).map_or(0, |(i, _)| i);
+    format!("{} ... {} ([{total_chars} chars])", &trimmed[..head_end], &trimmed[tail_start..])
+}
+
+fn looks_like_read_error(res: &str) -> bool {
+    let first = res.lines().next().unwrap_or("").trim();
+    if first.is_empty()
+        || first.as_bytes()[0].is_ascii_digit()
+        || ["offset ", "[image", "(empty"].iter().any(|p| first.starts_with(p))
+    {
+        return false;
+    }
+    ["cannot ", "missing ", "path ", "error", "Error", "permission ", "tool "].iter().any(|p| first.starts_with(p))
+        || ["is a directory", "not a UTF-8", "not a regular file", "escapes the project root", "No such file"]
+            .iter()
+            .any(|s| first.contains(s))
+}
+
+/// Build a compact deterministic action skeleton from dropped exchanges for
+/// zero-LLM cliff compaction. Skips prior context notes (never nests), never
+/// reads reasoning fields, and always fits within `max_bytes` UTF-8 bytes.
+pub(crate) fn build_cliff_skeleton(dropped: &[ChatMessage], max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let results: HashMap<&str, &str> = dropped
+        .iter()
+        .filter(|m| m.role == "tool" && !is_digest_message(m))
+        .filter_map(|m| Some((m.tool_call_id.as_deref()?, m.content.as_deref().unwrap_or(""))))
+        .collect();
+    let mut modified: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for msg in dropped {
+        if is_digest_message(msg) || msg.role != "assistant" {
+            continue;
+        }
+        if let Some(calls) = msg.tool_calls.as_deref().filter(|c| !c.is_empty()) {
+            for call in calls {
+                let name = call.function.name.as_str();
+                let res = results.get(call.id.as_str()).copied().unwrap_or("");
+                let parsed = serde_json::from_str::<Value>(&call.function.arguments).ok();
+                let arg_str = |key: &str| {
+                    parsed.as_ref().and_then(|v| v.get(key)).and_then(Value::as_str).unwrap_or("")
+                };
+                let line = match name {
+                    "read_file" => {
+                        let path = clip_one_line(arg_str("path"), 120);
+                        if looks_like_read_error(res) {
+                            format!("read_file({path}) -> {}", clip_one_line(res, 140))
+                        } else {
+                            format!("read_file({path}) -> [omitted {} chars; re-read if needed]", res.chars().count())
+                        }
+                    }
+                    "edit_file" | "write_file" => {
+                        let path = clip_one_line(arg_str("path"), MAX_DIGEST_PATH_BYTES);
+                        if !path.is_empty() && !modified.iter().any(|p| p == &path) {
+                            modified.push(path.clone());
+                        }
+                        format!("{name}({path}) -> {}", clip_one_line(res, 140))
+                    }
+                    "grep" | "glob" => {
+                        let pat = arg_str("pattern");
+                        let path = arg_str("path");
+                        let q = if path.is_empty() { pat.to_string() } else { format!("{pat} in {path}") };
+                        format!("{name}({}) -> {}", clip_one_line(&q, 60), clip_one_line(res, 120))
+                    }
+                    "bash" => {
+                        let cmd = arg_str("command");
+                        let cmd = if cmd.is_empty() { call.function.arguments.as_str() } else { cmd };
+                        format!("bash({}) -> {}", clip_one_line(cmd, 80), clip_bash_output(res))
+                    }
+                    _ => format!(
+                        "{name}({}) -> {}",
+                        clip_one_line(&call.function.arguments, 60),
+                        clip_one_line(res, 120)
+                    ),
+                };
+                lines.push(line);
+            }
+        } else if let Some(raw) = msg.content.as_deref() {
+            let cleaned = crate::client::strip_leading_think(raw).unwrap_or_else(|| raw.to_string());
+            let text = clip_one_line(&cleaned, 160);
+            if !text.is_empty() {
+                lines.push(format!("assistant: {text}"));
+            }
+        }
+    }
+    let header = if modified.is_empty() {
+        String::new()
+    } else {
+        let raw = format!("Modified files: {}", modified.join(", "));
+        if raw.len() > max_bytes / 2 {
+            take_note_bytes(&raw, max_bytes / 2).to_string()
+        } else {
+            raw
+        }
+    };
+    let join_parts = |hdr: &str, marker: Option<&str>, body: &[String]| -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if !hdr.is_empty() {
+            parts.push(hdr);
+        }
+        if let Some(m) = marker {
+            parts.push(m);
+        }
+        parts.extend(body.iter().map(String::as_str));
+        parts.join("\n")
+    };
+    let full = join_parts(&header, None, &lines);
+    if full.len() <= max_bytes {
+        return full;
+    }
+    const MARKER: &str = "... (earlier steps in archive)";
+    let prefix_len = if header.is_empty() { 0 } else { header.len() + 1 } + MARKER.len() + 1;
+    if prefix_len >= max_bytes {
+        return take_note_bytes(&full, max_bytes).to_string();
+    }
+    let mut budget = max_bytes - prefix_len;
+    let mut kept: Vec<String> = Vec::new();
+    for line in lines.iter().rev() {
+        let need = line.len() + usize::from(!kept.is_empty());
+        if need <= budget {
+            budget -= need;
+            kept.push(line.clone());
+        } else {
+            if kept.is_empty() {
+                kept.push(take_note_bytes(line, budget).to_string());
+            }
+            break;
+        }
+    }
+    kept.reverse();
+    join_parts(&header, Some(MARKER), &kept)
+}
+
+fn bash_command(args: &str) -> Option<String> {
+    serde_json::from_str::<Value>(args).ok()?.get("command")?.as_str().map(str::to_string)
+}
+
+/// Split a shell command into `(raw, unquoted)` segments on unquoted separators
+/// (`;`, `|`, `||`, `&&`, newline). Quoted regions become a single `_` token in
+/// `unquoted` so operators inside strings are ignored while quoted destinations
+/// (such as `> "out file.txt"`) remain visible as non-empty arguments.
+fn split_shell_segments(cmd: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (mut raw, mut unq) = (String::new(), String::new());
+    let chars: Vec<char> = cmd.chars().collect();
+    let (mut i, mut quote) = (0, None::<char>);
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            raw.push(c);
+            if q == '"' && c == '\\' && i + 1 < chars.len() {
+                i += 1;
+                raw.push(chars[i]);
+            } else if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            raw.push(c);
+            raw.push(chars[i + 1]);
+            unq.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            raw.push(c);
+            unq.push('_');
+            i += 1;
+            continue;
+        }
+        let sep = if matches!(c, '\n' | ';') {
+            1
+        } else if c == '|' {
+            if chars.get(i + 1) == Some(&'|') { 2 } else { 1 }
+        } else if c == '&' && chars.get(i + 1) == Some(&'&') {
+            2
+        } else {
+            0
+        };
+        if sep > 0 {
+            if !raw.trim().is_empty() {
+                out.push((std::mem::take(&mut raw), std::mem::take(&mut unq)));
+            } else {
+                raw.clear();
+                unq.clear();
+            }
+            i += sep;
+            continue;
+        }
+        raw.push(c);
+        unq.push(c);
+        i += 1;
+    }
+    if !raw.trim().is_empty() {
+        out.push((raw, unq));
+    }
+    out
+}
+
+fn has_file_redirect(unquoted: &str) -> bool {
+    let bytes = unquoted.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'>' {
+            let mut j = i + 1;
+            if bytes.get(j) == Some(&b'>') {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'&') {
+                let rest = unquoted[j..].trim_start();
+                let null_dev = rest.strip_prefix("/dev/null").is_some_and(|after| {
+                    after.is_empty()
+                        || after.starts_with(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')'))
+                });
+                if !rest.is_empty() && !null_dev {
+                    return true;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn segment_prog_and_args(unquoted: &str) -> Option<(&str, Vec<&str>)> {
+    let mut toks = unquoted.split_whitespace().peekable();
+    while let Some(&tok) = toks.peek() {
+        let is_env = tok.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+        if is_env || matches!(tok, "sudo" | "command" | "env") {
+            toks.next();
+            continue;
+        }
+        break;
+    }
+    let prog = toks.next()?;
+    let prog = prog.rsplit('/').next().unwrap_or(prog);
+    Some((prog, toks.collect()))
+}
+
+fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a);
+    }
+    None
+}
+
+fn in_word_list(list: &str, word: &str) -> bool {
+    list.split_whitespace().any(|w| w == word)
+}
+
+/// True when a shell command appears to mutate workspace files (redirections
+/// other than `/dev/null` or fd dups, in-place editors, file mutators, git
+/// writes, heredoc cat, or inline scripts writing files).
+pub(crate) fn is_workspace_write_cmd(cmd: &str) -> bool {
+    const WRITE_PROGS: &str = "tee patch mv cp rm rmdir mkdir touch chmod chown ln install truncate dd";
+    const WRITE_GIT: &str = "apply checkout switch restore reset revert cherry-pick merge rebase stash clean rm mv am commit add";
+    const PY_FS: &str = ".write_text( .write_bytes( shutil. os.remove os.unlink os.rename os.replace os.makedirs .unlink( .mkdir( .rename(";
+    const NODE_FS: &str = "writeFile appendFile createWriteStream unlink renameSync mkdirSync rmSync cpSync";
+    for (raw, unq) in split_shell_segments(cmd) {
+        if has_file_redirect(&unq) {
+            return true;
+        }
+        let Some((prog, args)) = segment_prog_and_args(&unq) else { continue };
+        let short_i = |a: &&str| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i');
+        if in_word_list(WRITE_PROGS, prog)
+            || (prog == "cat" && unq.contains("<<"))
+            || (prog == "sed" && args.iter().any(|a| *a == "--in-place" || a.starts_with("--in-place=") || short_i(a)))
+            || (prog == "perl" && args.iter().any(short_i))
+            || (prog == "git" && git_subcommand(&args).is_some_and(|sub| in_word_list(WRITE_GIT, sub)))
+        {
+            return true;
+        }
+        if matches!(prog, "python" | "python3") {
+            let writes_open = raw.contains("open(")
+                && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| raw.contains(m));
+            if writes_open || PY_FS.split_whitespace().any(|m| raw.contains(m)) {
+                return true;
+            }
+        }
+        if prog == "node" && NODE_FS.split_whitespace().any(|m| raw.contains(m)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_build_or_test_cmd(cmd: &str) -> bool {
+    const BUILD_PROGS: &str = "cargo rustc make cmake ninja npm yarn pnpm bun pytest go mvn gradle pip pip3 uv poetry docker gcc g++ clang cc ctest tox";
+    const PY_MODS: &str = "pytest unittest pip build venv";
+    for (raw, unq) in split_shell_segments(cmd) {
+        let Some((prog, args)) = segment_prog_and_args(&unq) else { continue };
+        if in_word_list(BUILD_PROGS, prog)
+            || (matches!(prog, "python" | "python3") && args.windows(2).any(|w| w[0] == "-m" && in_word_list(PY_MODS, w[1])))
+            || (prog == "node" && raw.contains("--test"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True for read-only exploration tool calls (used for dropped-read counting
+/// and post-cliff aftermath tracking).
+pub(crate) fn is_readonly_tool_call(name: &str, args: &str) -> bool {
+    if matches!(name, "read_file" | "glob" | "grep" | "list_dir" | "ls") {
+        return true;
+    }
+    if name == "bash" {
+        return bash_command(args)
+            .is_some_and(|cmd| !is_workspace_write_cmd(&cmd) && !is_build_or_test_cmd(&cmd));
+    }
+    false
+}
+
+fn is_shell_file_read(cmd: &str) -> bool {
+    split_shell_segments(cmd).into_iter().any(|(_, unq)| {
+        let Some((prog, args)) = segment_prog_and_args(&unq) else { return false };
+        matches!(prog, "cat" | "head" | "tail" | "nl" | "less" | "more")
+            || (prog == "sed" && args.iter().any(|a| *a == "-n" || *a == "--quiet" || *a == "--silent"))
+    })
+}
+
+/// Estimated tokens of `read_file` results and read-only shell file-viewing
+/// commands in `messages[head..protected_tail_start(messages, head)]`.
+pub(crate) fn dropped_reads(messages: &[ChatMessage], estimate: &dyn Fn(&ChatMessage) -> usize) -> usize {
+    let head = pinned_head(messages).min(messages.len());
+    let span = &messages[head..protected_tail_start(messages, head).max(head)];
+    let calls: BTreeSet<&str> = span
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .filter(|c| {
+            c.function.name == "read_file"
+                || (c.function.name == "bash"
+                    && is_readonly_tool_call("bash", &c.function.arguments)
+                    && bash_command(&c.function.arguments).is_some_and(|cmd| is_shell_file_read(&cmd)))
+        })
+        .map(|c| c.id.as_str())
+        .collect();
+    span.iter()
+        .filter(|m| m.tool_call_id.as_deref().is_some_and(|id| calls.contains(id)))
+        .map(estimate)
+        .sum()
+}
+
+fn can_prune(messages: &[ChatMessage]) -> bool {
+    let head = pinned_head(messages).min(messages.len());
+    let protected = messages.len().saturating_sub(protected_tail_start(messages, head));
+    let has_note = messages.get(head).is_some_and(is_digest_message);
+    messages.len() > head + protected + usize::from(has_note)
+        && messages.len() > (head + 4).max(head + protected)
+}
+
+/// Rent-vs-buy decision for zero-LLM cliff compaction (`N = 0`), in real tokens.
+pub(crate) fn reset_due(
+    prices: &crate::providers::Prices,
+    rent: f64,
+    context: usize,
+    rebuilt: usize,
+    re_read: usize,
+    extra_reqs: f64,
+    mean_output: f64,
+) -> bool {
+    if !prices.is_valid() {
+        return false;
+    }
+    let m = prices.tier_mult(context);
+    let gain = context.saturating_sub(rebuilt.saturating_add(re_read)) as f64 * prices.cached_input * m;
+    if gain <= 0.0 {
+        return false;
+    }
+    let cost = rebuilt.saturating_add(re_read) as f64 * prices.new_input() * m
+        + extra_reqs * ((rebuilt as f64 + re_read as f64 * 0.5) * prices.cached_input * m + mean_output * prices.output);
+    rent >= cost
+}
+
+#[derive(Default)]
+struct CliffAftermath {
+    pre_mean_growth: usize,
+    reqs: u32,
+    growth: usize,
+    awaiting_first_prompt: bool,
+}
+
 /// Turn-scoped compaction state: tracks deferred soft-cut waits, automatic cut
-/// count for exponential growth, and whether the turn began under its ceiling.
+/// count for exponential growth, pre-edit allowance, and priced cliff rent.
 #[derive(Default)]
 pub(crate) struct TurnCompaction {
     pub soft_spent: Option<usize>,
     pub resets: u32,
     pub pre_edit_room: Option<bool>,
+    pub priced_resets: u32,
+    pub has_edit: bool,
+    rent: f64,
+    last_rebuilt: usize,
+    last_a: usize,
+    reqs: u32,
+    prev_prompt: Option<usize>,
+    total_growth: usize,
+    growth_steps: u32,
+    total_output: usize,
+    learned: Option<(usize, f64)>,
+    aftermath: Option<CliffAftermath>,
 }
 
 impl TurnCompaction {
+    fn mean_growth(&self) -> f64 {
+        if self.growth_steps > 0 { self.total_growth as f64 / self.growth_steps as f64 } else { 2_000.0 }
+    }
+
+    fn mean_output(&self) -> f64 {
+        if self.reqs > 0 { self.total_output as f64 / self.reqs as f64 } else { 0.0 }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn trigger(
+    pub fn plan(
         &mut self,
         endpoint: &crate::providers::ActiveEndpoint,
+        settings: &crate::config::Settings,
         budget: usize,
         schema_tokens: usize,
-        keep: usize,
         factor: f64,
         prompt_ratio: Option<f64>,
         edited: bool,
+        forced: bool,
         messages: &[ChatMessage],
         estimate: &dyn Fn(&ChatMessage) -> usize,
-    ) -> usize {
+    ) -> (usize, usize, bool) {
+        let keep = requested_keep(settings.compaction_keep_tokens, prompt_ratio);
+        self.has_edit |= edited;
         let pre_edit = *self.pre_edit_room.get_or_insert_with(|| {
             to_real(schema_tokens + messages.iter().map(estimate).sum::<usize>(), factor) <= endpoint.turn_ceiling(0, false)
         }) && !edited;
         let base = compaction_trigger(budget, schema_tokens, endpoint.turn_ceiling(self.resets, pre_edit), keep, prompt_ratio, messages, estimate);
-        self.soft_spent.map_or(base, |at| at.saturating_add((base / 4).min(keep)).max(base).min(budget))
+        let trigger = self.soft_spent.map_or(base, |at| at.saturating_add((base / 4).min(keep)).max(base).min(budget));
+        if forced {
+            return (trigger, size_keep(keep, messages, estimate), false);
+        }
+        let max_resets = settings.compaction_max_resets.unwrap_or(DEFAULT_MAX_PRICED_RESETS);
+        if let Some(prices) = endpoint.prices.filter(|p| p.is_valid()) {
+            if self.priced_resets < max_resets {
+                let before = schema_tokens + messages.iter().map(estimate).sum::<usize>();
+                let c = to_real(before, factor);
+                let cliff_keep = if settings.compaction_keep_tokens.is_some() {
+                    keep
+                } else {
+                    keep.min(to_estimate(CLIFF_KEEP_TOKENS, setting_factor(prompt_ratio)))
+                };
+                let q = to_real(cut_target(before, cliff_keep, schema_tokens, messages, estimate), factor);
+                let (a, e) = match self.learned {
+                    Some(pair) => pair,
+                    None => {
+                        let d = to_real(dropped_reads(messages, estimate), factor);
+                        (d, d as f64 / self.mean_growth().max(500.0))
+                    }
+                };
+                (self.last_rebuilt, self.last_a) = (q, a);
+                if self.has_edit
+                    && self.soft_spent.is_none()
+                    && before > 1
+                    && can_prune(messages)
+                    && reset_due(&prices, self.rent, c, q, a, e, self.mean_output())
+                {
+                    return (trigger.min(before - 1), cliff_keep, true);
+                }
+            }
+        }
+        (trigger, keep, false)
     }
-    pub fn on_cut(&mut self, forced: bool) { (self.soft_spent, self.resets) = (None, self.resets + u32::from(!forced)); }
+
+    pub fn on_response(
+        &mut self,
+        prices: Option<crate::providers::Prices>,
+        usage: Option<crate::client::Usage>,
+        tool_calls: &[ToolCall],
+        edited: bool,
+    ) {
+        self.has_edit |= edited;
+        let mut step_growth = 0usize;
+        if let Some(u) = usage {
+            let pt = u.prompt_tokens as usize;
+            if let Some(prev) = self.prev_prompt {
+                step_growth = pt.saturating_sub(prev);
+                self.total_growth = self.total_growth.saturating_add(step_growth);
+                self.growth_steps = self.growth_steps.saturating_add(1);
+            }
+            self.prev_prompt = Some(pt);
+            self.reqs = self.reqs.saturating_add(1);
+            self.total_output = self.total_output.saturating_add(u.output_tokens as usize);
+            if let Some(p) = prices.filter(|p| p.is_valid()) {
+                let net = pt.saturating_sub(self.last_rebuilt.saturating_add(self.last_a));
+                self.rent += net as f64 * p.cached_input * p.tier_mult(pt);
+            }
+        }
+        if let Some(mut af) = self.aftermath.take() {
+            if af.awaiting_first_prompt {
+                af.awaiting_first_prompt = false;
+            } else {
+                af.growth = af.growth.saturating_add(step_growth.saturating_sub(af.pre_mean_growth));
+            }
+            let readonly = !tool_calls.is_empty()
+                && tool_calls.iter().all(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments));
+            if readonly {
+                af.reqs = af.reqs.saturating_add(1);
+                self.aftermath = Some(af);
+            } else {
+                self.learned = Some((af.growth, af.reqs as f64));
+            }
+        }
+    }
+
+    /// Record a tool call that actually executed (excluding denied or declined calls).
+    pub fn note_executed(&mut self, name: &str, args: &Value, ok: bool) {
+        self.has_edit |= (ok && matches!(name, "edit_file" | "write_file"))
+            || (name == "bash" && args.get("command").and_then(Value::as_str).is_some_and(is_workspace_write_cmd));
+    }
+
+    pub fn on_cut(&mut self, forced: bool, cliff: bool) {
+        self.soft_spent = None;
+        self.rent = 0.0;
+        self.prev_prompt = None;
+        if cliff {
+            self.priced_resets = self.priced_resets.saturating_add(1);
+            self.aftermath = Some(CliffAftermath {
+                pre_mean_growth: self.mean_growth().round() as usize,
+                reqs: 0,
+                growth: 0,
+                awaiting_first_prompt: true,
+            });
+        } else if !forced {
+            self.resets = self.resets.saturating_add(1);
+        }
+    }
 }
 
 /// Real tokens per estimated token for a compaction setting: the observed
@@ -1130,7 +1692,7 @@ pub(crate) mod tests {
     use std::time::Duration;
     use crate::notes::execution_policy_note;
     use crate::config::ApprovalMode;
-    use crate::types::{ToolCall, ToolCallFunction};
+    use crate::types::ToolCallFunction;
 
     pub(crate) fn msg(role: &str, len: usize) -> ChatMessage {
         ChatMessage { role: role.into(), content: Some("x".repeat(len)), tool_calls: None, tool_call_id: None, reasoning_content: None, reasoning: None, reasoning_details: None, reasoning_origin: None, effort: None, harness_note: false, archived_tool_output: None, images: None }
@@ -1183,6 +1745,7 @@ pub(crate) mod tests {
             factor: 1.0,
             keep: KEEP_RECENT_TOKENS,
             waited: false,
+            cliff: false,
         };
         assert!(sessions::save_messages(&core, &session_id, &messages, &mut 0, true));
         let mut spend = RequestSpend::new(None);
@@ -1311,7 +1874,7 @@ pub(crate) mod tests {
         let client = ChatClient::from_endpoint(&endpoint);
         let hooks = Hooks::discover(&project, &core.data_dir);
         let cancelled = Arc::new(CancelToken::default());
-        let ctx = CompactionCtx { core: &core, session_id: &id, project_root: &project, client: &client, estimate: &ChatMessage::estimated_tokens, hooks: &hooks, cancelled: &cancelled, schemas: SCHEMAS, factor: 1.0, keep: KEEP_RECENT_TOKENS, waited: false };
+        let ctx = CompactionCtx { core: &core, session_id: &id, project_root: &project, client: &client, estimate: &ChatMessage::estimated_tokens, hooks: &hooks, cancelled: &cancelled, schemas: SCHEMAS, factor: 1.0, keep: KEEP_RECENT_TOKENS, waited: false, cliff: false };
         let budget = 16_000;
         // At the window, so the cut is made without notes.
         compact_messages(&ctx, &mut messages, budget, budget, 0, false, &mut RequestSpend::new(None)).await.unwrap();
@@ -1354,7 +1917,7 @@ pub(crate) mod tests {
             ));
             let client = ChatClient::new(url, None, "fixture".into(), None, 512);
             let (hooks, cancelled) = (Hooks::default(), Arc::new(CancelToken::default()));
-            let ctx = CompactionCtx { core: &core, session_id: &id, project_root: &dir, client: &client, estimate: &ChatMessage::estimated_tokens, hooks: &hooks, cancelled: &cancelled, schemas: SCHEMAS, factor: 1.0, keep: KEEP_RECENT_TOKENS, waited: false };
+            let ctx = CompactionCtx { core: &core, session_id: &id, project_root: &dir, client: &client, estimate: &ChatMessage::estimated_tokens, hooks: &hooks, cancelled: &cancelled, schemas: SCHEMAS, factor: 1.0, keep: KEEP_RECENT_TOKENS, waited: false, cliff: false };
             // Small messages, so the cut stops just under its target.
             let mut messages = vec![ChatMessage::system("rules"), ChatMessage::user("Find the build result.")];
             messages.extend((0..300).map(|_| msg("assistant", 400)));
@@ -2060,6 +2623,7 @@ pub(crate) mod tests {
                 factor: 1.0,
                 keep: KEEP_RECENT_TOKENS,
                 waited: false,
+                cliff: false,
             }
         }
 
@@ -2841,5 +3405,260 @@ pub(crate) mod tests {
         assert_eq!(turn_ceiling(0, 1_000_000, 1, false), 40_000);
         assert_eq!(turn_ceiling(10_000, 1_000_000, 0, true), 40_000);
         assert_eq!(turn_ceiling(10_000, 1_000_000, 1, false), 40_000);
+    }
+
+    #[test]
+    fn reset_due_handles_pricing_tiers_and_invalid_prices() {
+        use crate::providers::Prices;
+        // Low cached-input tier (0.15 / 0.03 / 0.50): rebuilt 8,000 + re_read 2,000, e = 1.0, o = 400.
+        // cost = 10,000 * 0.15 + 1.0 * ((8,000 + 1,000) * 0.03 + 400 * 0.50) = 1,500 + 270 + 200 = 1,970.
+        let low = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
+        assert!(!reset_due(&low, 1_969.0, 40_000, 8_000, 2_000, 1.0, 400.0));
+        assert!(reset_due(&low, 1_971.0, 40_000, 8_000, 2_000, 1.0, 400.0));
+        // High input/cached ratio (0.28 / 0.028 / 0.42): requires more cached rent to justify reset.
+        let high_ratio = Prices { input: 0.28, cached_input: 0.028, output: 0.42, cache_write: None, long_above: None, long_multiplier: None };
+        assert!(!reset_due(&high_ratio, 2_200.0, 40_000, 8_000, 0, 0.0, 0.0));
+        assert!(reset_due(&high_ratio, 2_241.0, 40_000, 8_000, 0, 0.0, 0.0));
+        // Long-context tier multiplier above `long_above` (2.0 / 0.5 / 12.0, long_above 200k, 2x).
+        let tiered = Prices { input: 2.0, cached_input: 0.5, output: 12.0, cache_write: Some(2.5), long_above: Some(200_000), long_multiplier: Some(2.0) };
+        // At 150k (m=1): cost = 10k * 2.5 = 25,000. At 250k (m=2): cost = 10k * 2.5 * 2 = 50,000.
+        assert!(reset_due(&tiered, 26_000.0, 150_000, 10_000, 0, 0.0, 0.0));
+        assert!(!reset_due(&tiered, 49_000.0, 250_000, 10_000, 0, 0.0, 0.0));
+        assert!(reset_due(&tiered, 50_001.0, 250_000, 10_000, 0, 0.0, 0.0));
+        // No gain when rebuilt + re_read covers context, and invalid prices never fire.
+        assert!(!reset_due(&low, 999_999.0, 10_000, 8_000, 2_000, 0.0, 0.0));
+        let free_cache = Prices { cached_input: 0.0, ..low };
+        assert!(!reset_due(&free_cache, 999_999.0, 40_000, 8_000, 0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn is_workspace_write_cmd_and_readonly_classify_shell_commands() {
+        for write_cmd in [
+            "echo hi > out.txt",
+            "echo hi >> out.txt",
+            "printf x | tee out.txt",
+            "sed -i 's/a/b/' a.txt",
+            "sed -i '' 's/a/b/' a.txt",
+            "perl -pi -e 's/a/b/' a.txt",
+            "patch -p1 < fix.patch",
+            "git apply fix.patch",
+            "git -C sub restore a.txt",
+            "mv a.txt b.txt",
+            "cp a.txt b.txt",
+            "rm a.txt",
+            "mkdir -p dir",
+            "touch f.txt",
+            "chmod +x run.sh",
+            "cat <<EOF\nhello\nEOF",
+            "printf x > \"out file.txt\"",
+            "printf x >> 'out file.txt'",
+            "python3 -c \"open('a.txt', 'w').write('x')\"",
+            "python3 -c \"from pathlib import Path; Path('a.txt').write_text('x')\"",
+            "node -e \"require('fs').writeFileSync('a.txt', 'x')\"",
+        ] {
+            assert!(is_workspace_write_cmd(write_cmd), "expected write: {write_cmd}");
+            let args = serde_json::json!({ "command": write_cmd }).to_string();
+            assert!(!is_readonly_tool_call("bash", &args), "write cmd must not be readonly: {write_cmd}");
+        }
+        for ro_cmd in [
+            "ls -la",
+            "ls 2>/dev/null",
+            "cat src/lib.rs",
+            "head -n 40 src/lib.rs",
+            "tail -n 20 src/lib.rs",
+            "nl -ba src/lib.rs",
+            "sed -n '1,50p' src/lib.rs",
+            "grep -n 'a > b' src/lib.rs 2>/dev/null",
+            "rg \"x => y\" src/",
+            "find . -name '*.rs' 2>&1",
+            "wc -l src/lib.rs",
+            "pwd",
+            "git status",
+            "git diff HEAD 2>&1",
+            "git log -n 5",
+            "stat src/lib.rs",
+            "file src/lib.rs",
+            "which rg",
+            "env",
+        ] {
+            assert!(!is_workspace_write_cmd(ro_cmd), "expected non-write: {ro_cmd}");
+            let args = serde_json::json!({ "command": ro_cmd }).to_string();
+            assert!(is_readonly_tool_call("bash", &args), "expected readonly: {ro_cmd}");
+        }
+        assert!(!is_readonly_tool_call("bash", r#"{"command":"cargo test"}"#));
+        assert!(!is_readonly_tool_call("bash", r#"{"command":"python3 -m pytest"}"#));
+        assert!(is_readonly_tool_call("read_file", r#"{"path":"a.rs"}"#));
+        assert!(is_readonly_tool_call("glob", r#"{"pattern":"*.rs"}"#));
+        assert!(is_readonly_tool_call("grep", r#"{"pattern":"fn"}"#));
+        assert!(is_readonly_tool_call("list_dir", r#"{"path":"."}"#));
+        assert!(!is_readonly_tool_call("edit_file", r#"{"path":"a.rs"}"#));
+    }
+
+    #[test]
+    fn dropped_reads_counts_read_file_and_readonly_shell_views_in_dropped_span() {
+        let make = |name: &str, args: &str, id: &str, len: usize| {
+            let mut call = assistant_with_tools(name, args);
+            call.tool_calls.as_mut().unwrap()[0].id = id.into();
+            [call, ChatMessage::tool(id, "x".repeat(len))]
+        };
+        let mut messages = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        messages.extend(make("read_file", r#"{"path":"a.rs"}"#, "c1", 400));
+        messages.extend(make("bash", r#"{"command":"sed -n '1,30p' b.rs"}"#, "c2", 800));
+        messages.extend(make("bash", r#"{"command":"cat c.rs > out.rs"}"#, "c3", 1_200));
+        messages.extend(make("grep", r#"{"pattern":"foo"}"#, "c4", 1_600));
+        messages.extend(make("bash", r#"{"command":"cargo test | tail -n 10"}"#, "c5", 2_000));
+        // Tail exchange: protected, must not be counted.
+        messages.extend(make("read_file", r#"{"path":"tail.rs"}"#, "c6", 4_000));
+        messages.push(ChatMessage::assistant(Some("done".into()), None));
+        let est = &ChatMessage::estimated_tokens;
+        let expected = est(&messages[3]) + est(&messages[5]);
+        assert_eq!(dropped_reads(&messages, est), expected);
+    }
+
+    #[test]
+    fn build_cliff_skeleton_summarizes_actions_evicts_reasoning_and_never_nests() {
+        let prior_note = ChatMessage::note("[context note: 5 earlier messages were compacted. Summary: OLD_NESTED_NOTE]");
+
+        let mut c_read = assistant_with_tools("read_file", r#"{"path":"src/lib.rs"}"#);
+        c_read.tool_calls.as_mut().unwrap()[0].id = "r1".into();
+        c_read.reasoning_content = Some("SECRET_REASONING_CONTENT".into());
+        c_read.reasoning = Some("SECRET_REASONING_PLAIN".into());
+        c_read.reasoning_details = Some(serde_json::value::RawValue::from_string(r#"[{"text":"SECRET_DETAILS"}]"#.into()).unwrap());
+
+        let mut c_read_err = assistant_with_tools("read_file", r#"{"path":"missing.rs"}"#);
+        c_read_err.tool_calls.as_mut().unwrap()[0].id = "r2".into();
+
+        let mut c_edit = assistant_with_tools("edit_file", r#"{"path":"src/lib.rs"}"#);
+        c_edit.tool_calls.as_mut().unwrap()[0].id = "e1".into();
+
+        let mut c_bash_short = assistant_with_tools("bash", r#"{"command":"echo ok-42"}"#);
+        c_bash_short.tool_calls.as_mut().unwrap()[0].id = "b1".into();
+
+        let mut c_bash_long = assistant_with_tools("bash", r#"{"command":"seq 1 500"}"#);
+        c_bash_long.tool_calls.as_mut().unwrap()[0].id = "b2".into();
+
+        let long_out = format!("HEAD_MARKER_{}_TAIL_MARKER", "m".repeat(300));
+        let dropped = vec![
+            prior_note,
+            c_read,
+            ChatMessage::tool("r1", "1 fn main() {}\n2 // body\n"),
+            c_read_err,
+            ChatMessage::tool("r2", "cannot read missing.rs: No such file or directory"),
+            c_edit.clone(),
+            ChatMessage::tool("e1", "edited src/lib.rs (+2 −1)"),
+            c_bash_short,
+            ChatMessage::tool("b1", "ok-42\n"),
+            c_bash_long,
+            ChatMessage::tool("b2", long_out.clone()),
+            ChatMessage::assistant(Some("<think>HIDDEN_THINK</think>Verified the parser.".into()), None),
+        ];
+        let skel = build_cliff_skeleton(&dropped, 4_000);
+        assert!(skel.starts_with("Modified files: src/lib.rs\n"), "{skel}");
+        assert!(skel.contains("read_file(src/lib.rs) -> [omitted 25 chars; re-read if needed]"), "{skel}");
+        assert!(skel.contains("read_file(missing.rs) -> cannot read missing.rs"), "{skel}");
+        assert!(skel.contains("edit_file(src/lib.rs) -> edited src/lib.rs (+2 −1)"), "{skel}");
+        assert!(skel.contains("bash(echo ok-42) -> ok-42"), "{skel}");
+        assert!(skel.contains("HEAD_MARKER_") && skel.contains(" ... ") && skel.contains("_TAIL_MARKER") && skel.contains(&format!("([{} chars])", long_out.chars().count())), "{skel}");
+        assert!(skel.contains("assistant: Verified the parser."), "{skel}");
+        for forbidden in ["OLD_NESTED_NOTE", "SECRET_REASONING_CONTENT", "SECRET_REASONING_PLAIN", "SECRET_DETAILS", "HIDDEN_THINK"] {
+            assert!(!skel.contains(forbidden), "skeleton leaked {forbidden}: {skel}");
+        }
+
+        // Byte cap retains Modified files header, archive marker, and newest lines cleanly on UTF-8 boundary.
+        let mut many = Vec::new();
+        for i in 0..40 {
+            let mut c = assistant_with_tools("bash", &format!(r#"{{"command":"echo step-{i} €€€"}}"#));
+            c.tool_calls.as_mut().unwrap()[0].id = format!("s{i}");
+            many.push(c);
+            many.push(ChatMessage::tool(format!("s{i}"), format!("done-{i} €€€")));
+        }
+        many.push(c_edit);
+        many.push(ChatMessage::tool("e1", "edited src/lib.rs (+1 −1)"));
+        let capped = build_cliff_skeleton(&many, 320);
+        assert!(capped.len() <= 320, "len={}: {capped}", capped.len());
+        assert!(capped.contains("Modified files: src/lib.rs"), "{capped}");
+        assert!(capped.contains("... (earlier steps in archive)"), "{capped}");
+        assert!(capped.contains("edit_file(src/lib.rs)"), "newest step survives: {capped}");
+
+        // Full digest with a max-size skeleton fits inside DIGEST_NOTE_ALLOWANCE_TOKENS.
+        let mut digest = CompactionDigest { message_count: 99, ..Default::default() };
+        for i in 0..MAX_DIGEST_PATHS {
+            digest.paths.push(format!("{}{i:02}", "p".repeat(MAX_DIGEST_PATH_BYTES - 2)));
+        }
+        digest.prompts.push("q".repeat(MAX_DIGEST_PROMPT_BYTES * 2));
+        let cap = MAX_SUMMARY_BYTES.saturating_sub(digest.prompts_room());
+        let big = build_cliff_skeleton(&many, cap);
+        assert!(big.len() <= cap);
+        let note = digest.format(Some(&big), Some(&"a".repeat(200)));
+        assert!(ChatMessage::user(note).estimated_tokens() <= DIGEST_NOTE_ALLOWANCE_TOKENS);
+    }
+
+    #[test]
+    fn turn_compaction_tracks_aftermath_and_respects_pre_edit_and_max_resets() {
+        use crate::providers::Prices;
+        let prices = Prices { input: 0.10, cached_input: 0.04, output: 0.50, cache_write: Some(0.05), long_above: None, long_multiplier: None };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(262_144), ..Default::default() };
+        let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
+        ep.prices = Some(prices);
+
+        let mut messages = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        for _ in 0..16 {
+            messages.push(msg("user", 4_000));
+            messages.push(msg("assistant", 4_000));
+        }
+        let est = &ChatMessage::estimated_tokens;
+        let mut tc = TurnCompaction::default();
+        let usage = |pt: u64, out: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: out, output_tokens: out, ..Default::default() });
+        let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() }, extra_content: None }];
+        let bash_write = vec![ToolCall { id: "w1".into(), kind: "function".into(), function: ToolCallFunction { name: "bash".into(), arguments: r#"{"command":"echo x > a.rs"}"#.into() }, extra_content: None }];
+
+        // Pre-edit: even after large rent (or an unexecuted write request), cliff does not fire.
+        let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
+        assert!(!cliff);
+        tc.on_response(ep.prices, usage(32_000, 100), &ro_call, false);
+        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
+        assert!(!cliff, "must not fire before any edit");
+
+        // An executed workspace-writing bash call unlocks cliff.
+        tc.on_response(ep.prices, usage(34_000, 100), &bash_write, false);
+        tc.note_executed("bash", &serde_json::json!({"command": "echo x > a.rs"}), true);
+        assert!(tc.has_edit);
+        let disabled = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };
+        let (_, _, cliff_off) = tc.plan(&ep, &disabled, 200_000, 500, 1.0, None, false, false, &messages, est);
+        assert!(!cliff_off, "compaction_max_resets=0 disables cliff");
+
+        let (_, cliff_keep, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
+        assert!(cliff && cliff_keep == CLIFF_KEEP_TOKENS);
+        tc.on_cut(false, true);
+        assert_eq!((tc.priced_resets, tc.resets), (1, 0));
+
+        // Aftermath: two read-only calls after cliff adding +5,000 then +3,000 above pre-cliff mean growth (2,000),
+        // finalized when an edit call lands.
+        tc.on_response(ep.prices, usage(8_000, 50), &ro_call, true);
+        tc.on_response(ep.prices, usage(13_000, 50), &ro_call, true);
+        tc.on_response(ep.prices, usage(16_000, 50), &bash_write, true);
+        assert_eq!(tc.learned, Some((4_000, 2.0)));
+    }
+
+    #[tokio::test]
+    async fn cliff_compaction_commits_without_model_request_or_skip_event() {
+        let fixture = Fixture::new("http://127.0.0.1:9");
+        let mut messages = session(30, 2_000);
+        let mut edit = assistant_with_tools("edit_file", r#"{"path":"src/main.rs"}"#);
+        edit.tool_calls.as_mut().unwrap()[0].id = "edit_1".into();
+        messages.insert(4, edit);
+        messages.insert(5, ChatMessage::tool("edit_1", "edited src/main.rs (+1 −1)"));
+        assert!(sessions::save_messages(&fixture.core, &fixture.id, &messages, &mut 0, true));
+        let ctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..fixture.ctx() };
+        let mut spend = RequestSpend::new(None);
+        let dropped = compact_messages(&ctx, &mut messages, 10_000, 100_000, 0, false, &mut spend).await.unwrap();
+        assert!(dropped > 0);
+        assert_eq!(spend.tokens, 0, "zero-LLM cliff spends no request tokens");
+        assert!(fixture.skipped().is_empty(), "zero-LLM cliff emits no CompactionSkipped");
+        let note = messages[pinned_head(&messages)].content.clone().unwrap();
+        assert!(note.contains("Modified files: src/main.rs"), "{note}");
+        assert!(note.contains("edit_file(src/main.rs) -> edited src/main.rs (+1 −1)"), "{note}");
+        assert!(fixture.committed());
     }
 }

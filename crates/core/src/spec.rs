@@ -751,9 +751,12 @@ Shape: `{"providers": {"<name>": { ... }}}`. Per provider:
   gets no key, and a 401 from it names how to give the provider its own.
 - `headers` (optional): extra HTTP headers as a string map.
 - `models` (optional): list of `{"id", "name"?, "context_tokens"?,
-  "max_tokens"?, "compaction_tokens"?, "image_input"?}`. Ids are sent
-  unchanged; order is preserved in `/model`. `"image_input": true` turns
-  image input on for that model unless settings turn it off.
+  "max_tokens"?, "compaction_tokens"?, "image_input"?, "prices"?}`. Ids are
+  sent unchanged; order is preserved in `/model`. `"image_input": true` turns
+  image input on for that model unless settings turn it off. `"prices"`
+  (`{"input", "cached_input", "output", "cache_write"?, "long_above"?,
+  "long_multiplier"?}` per million tokens) enables zero-LLM priced cliff
+  compaction once re-reading droppable history has cost more than resetting it.
 - `compat` (optional): wire quirks for picky servers:
   `{"use_max_completion_tokens": false, "send_stream_options": true}` are the
   defaults.
@@ -896,6 +899,8 @@ Fields (all optional in JSON; an empty `base_url`/`model` or a missing
 - `compaction_keep_tokens`: optional most a cut keeps of the newest
   exchanges, note included. Unset keeps 20,000; floored at 4,000; at most a
   quarter of the trigger.
+- `compaction_max_resets`: optional cap on priced cliff compactions per turn
+  when the model entry declares `prices`. Unset defaults to 2; 0 disables them.
 - `max_agent_tokens`: per-turn spend ceiling, admission-enforced, including
   compaction notes. Unaffordable notes leave the history uncut unless the
   window forces a prune.
