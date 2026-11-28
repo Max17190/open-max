@@ -586,18 +586,21 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    /// Count `chunk` (empty when due, or when the stream `closed`), not showing a line the last read ended in (`mid`); send, or say when.
+    /// Count `chunk` (empty when due, or when the stream `closed`), redacted whole so a value that spans lines goes
+    /// whole, not showing a line the last read ended in (`mid`); send, or say when.
     fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<tokio::time::Instant> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let (sent, lines, last, grew) = &mut *seen;
-        let end = |b: &u8| matches!(b, b'\n' | b'\r');
-        let ends = chunk.iter().filter(|b| end(b)).count();
-        let whole = chunk.split(end).take(ends).skip(usize::from(*mid));
-        let text = whole.map(String::from_utf8_lossy);
-        let text = text.filter(|t| !t.trim().is_empty()).last();
-        *last = text.map_or(std::mem::take(last), |text| text.trim().into());
+        let text = String::from_utf8_lossy(chunk);
+        let text = crate::providers::redact(&text, &self.found);
+        let end = |c: char| matches!(c, '\n' | '\r');
+        let ends = text.matches(end).count();
+        let whole = text.split(end).take(ends).skip(usize::from(*mid));
+        let shown = whole.filter(|t| !t.trim().is_empty()).last();
+        *last = shown.map_or(std::mem::take(last), |t| t.trim().into());
         *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
-        (*grew, *mid) = (*grew || ends > 0, chunk.last().map_or(*mid, |b| !end(b)));
+        *mid = text.chars().last().map_or(*mid, |c| !end(c));
+        *grew |= ends > 0;
         let next = sent.map(|at| at + Duration::from_millis(250));
         if !*grew || next.is_some_and(|next| !closed && tokio::time::Instant::now() < next) {
             return next.filter(|_| *grew);
@@ -605,7 +608,7 @@ impl Progress {
         let (session_id, call_id) = self.ids.clone();
         let event = AgentEvent::ToolProgress {
             call_id,
-            line: crate::providers::redact(last, &self.found).into_owned(),
+            line: last.clone(),
             lines: *lines,
         };
         let _ = self.events.send(AgentEventEnvelope { session_id, event });
@@ -3994,7 +3997,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn progress_shows_whole_lines_and_sends_at_most_every_250_ms() {
         let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let found = vec![("TOKEN".to_string(), "secret-value-1234".to_string())];
+        let found = vec![("TOKEN".to_string(), "secret-value-1234".to_string()), ("PEM_KEY".to_string(), "first-secret-half\nend".to_string())];
         let progress = Progress { events, ids: ("s".into(), "c".into()), found, seen: Mutex::default() };
         let mut sent = || std::iter::from_fn(|| rx.try_recv().ok()).map(|envelope| match envelope.event {
             AgentEvent::ToolProgress { line, lines, .. } => (line, lines),
@@ -4019,6 +4022,9 @@ mod tests {
         let due = progress.saw(b"last words\n", &mut mid, false).expect("too soon after the last");
         assert_eq!((progress.saw(&[], &mut mid, true), sent()), (None, vec![("last words".to_string(), 6)]), "a closing stream sends what is due");
         assert!(due > tokio::time::Instant::now());
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(b"key first-secret-half\nend\n", &mut mid, false), None);
+        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 8)], "a value that spans lines goes whole, its short last line too");
     }
 
     #[tokio::test]

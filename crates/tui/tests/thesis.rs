@@ -724,8 +724,8 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // to 36,728. A running bash call's progress event (the drain's last
     // line and line count, sent at most four times a second), with one SSE
     // event reader for the Responses and native Messages wires and one
-    // reader of a Responses message's text, raises it to 36,792.
-    const BASELINE: usize = 36_792;
+    // reader of a Responses message's text, raises it to 36,795.
+    const BASELINE: usize = 36_795;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
