@@ -88,6 +88,16 @@ pub fn running_line(name: &str, summary: &str) -> Line<'static> {
     ])
 }
 
+/// The dim row under a running command: how many lines it has printed and
+/// the last one, clipped to `width` cells, its escape sequences and other
+/// control characters gone so the row stays one row.
+pub fn progress_line(line: &str, lines: u64, width: usize) -> Line<'static> {
+    let count = if lines == 1 { "1 line".to_string() } else { format!("{lines} lines") };
+    let line: String = super::text::strip_escapes(line).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let text = if line.trim().is_empty() { count } else { format!("{count} · {}", line.trim()) };
+    Line::from(Span::styled(format!("  └ {}", clip(&text, width.saturating_sub(4))), Style::default().fg(theme::DIM)))
+}
+
 pub fn human_name(name: &str) -> String {
     match name {
         "read_file" => "Read".into(),

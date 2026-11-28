@@ -28,7 +28,7 @@ Open Max is one Rust binary: an agent loop, seven tools, a terminal UI that stre
 
 **Better with use, as files.** The agent keeps what it learns as files the next session loads: memories under `.openmax/memory/`, and the tools and skills it wrote. `/memory` shows each memory and when it was last used, and `openmax --recall "<query>"` searches past sessions.
 
-**Held to your checks.** [examples/run-task](examples/run-task/README.md) runs one task in your repository and refuses the end of the turn while a command you name fails, sending its output back to the model; after three refusals the turn ends `unverified`. Once Open Max has exited, the script runs your commands again itself and prints one JSON result: each check before and after the work, the patch, and a command that replays every step offline from one file, byte for byte.
+**Held to your checks.** [examples/run-task](examples/run-task/README.md) runs one task in your repository and refuses the end of the turn while a command you name fails, sending its output back to the model; after three refusals the turn ends `unverified`. Once Open Max has exited, the script runs your commands again itself and prints one JSON result: each check before and after the work, the patch, and a command that replays every step offline from one file, byte for byte (a running command's progress lines aside).
 
 ## Install
 

@@ -229,6 +229,8 @@ pub enum AgentEvent {
     Usage { prompt_tokens: u64, completion_tokens: u64, cached_tokens: Option<u64> },
     ToolStart { call_id: String, name: String, args: serde_json::Value },
     ToolEnd { call_id: String, ok: bool, output: String, #[serde(default)] duration_ms: Option<u64> },
+    /// A running bash call's last complete output line (credentials redacted) and its line count, at most four a second and only when output grew. Display only: not in the transcript, any request or the event log.
+    ToolProgress { call_id: String, line: String, lines: u64 },
     /// A harness-authored note the MODEL reads in its transcript (a refreeze
     /// receipt, a policy/providers/settings/approval notice), surfaced on the
     /// wire so a custom frontend can render what the model sees. `call_id`
@@ -414,7 +416,7 @@ mod tests {
     /// exactly as `--stdio` and `--print --json` emit it: both write
     /// `to_json_line`, which this pins, and crates/tui/tests/cli.rs checks
     /// that one turn comes out of the two in the same bytes. These strings
-    /// are the `openmax-stdio/13` contract: session_id first, then the `type`
+    /// are the `openmax-stdio/14` contract: session_id first, then the `type`
     /// discriminator, then variant fields in declaration order. A change here
     /// is a protocol break and must bump `PROTO_VERSION`.
     /// `every_agent_event_variant_is_pinned_here` fails to compile if a variant
@@ -598,6 +600,10 @@ mod tests {
             r#"{"session_id":"s1","type":"steer_blocked","text":"use the v2 API","reason":"no v2 here"}"#
         );
         assert_eq!(
+            env(AgentEvent::ToolProgress { call_id: "c1".into(), line: "Compiling core".into(), lines: 42 }),
+            r#"{"session_id":"s1","type":"tool_progress","call_id":"c1","line":"Compiling core","lines":42}"#
+        );
+        assert_eq!(
             env(AgentEvent::Done { stop_reason: "stop".into() }),
             r#"{"session_id":"s1","type":"done","stop_reason":"stop"}"#
         );
@@ -661,6 +667,7 @@ mod tests {
                 AgentEvent::Usage { .. } => {}
                 AgentEvent::ToolStart { .. } => {}
                 AgentEvent::ToolEnd { .. } => {}
+                AgentEvent::ToolProgress { .. } => {}
                 AgentEvent::HarnessNote { .. } => {}
                 AgentEvent::Retry { .. } => {}
                 AgentEvent::Diff { .. } => {}

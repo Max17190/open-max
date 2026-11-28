@@ -28,7 +28,7 @@ else is real. The demo makes a throwaway repository whose check fails, runs
 `run_task.py` on it, and prints, in order: the check failing before the work,
 the turn's end being refused and the message the model was sent, the fix, the
 JSON result, and the replay command printing the run's output again byte for
-byte with the server stopped. It works in a private temporary home, where it
+byte, a running command's `tool_progress` lines aside, with the server stopped. It works in a private temporary home, where it
 grants trust to the throwaway repository as a person does at setup, so it
 never reads or writes your `~/.openmax`, and it removes that home at the end.
 
@@ -160,8 +160,9 @@ print run wrote), `checks.json` (the gate's list) and the copies of
 ## Replay
 
 The `replay` command reads `events.jsonl` and nothing else: no endpoint,
-settings, trust or tool. It prints the run's stdout byte for byte, one JSON
-event on each line, in the fields [stdio protocol](../../docs/stdio-protocol.md)
+settings, trust or tool. It prints the run's stdout byte for byte, less any
+`tool_progress` lines (a running command's progress, which the log does not
+keep), one JSON event on each line, in the fields [stdio protocol](../../docs/stdio-protocol.md)
 gives. The log can be copied to another machine and replayed there.
 
 ## Exit codes
