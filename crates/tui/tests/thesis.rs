@@ -5884,7 +5884,7 @@ fn the_tui_report_runs_the_steady_state_gates() {
         assert!(stated.contains(&format!("`{short}`")), "docs/development.md does not name {short}");
     }
     assert!(stated.contains("`scripts/tui-report.sh [--runs N]`"), "docs/development.md does not give the script's usage");
-    for args in [&["--runs", "0"][..], &["--runs", "two"], &["--jobs"]] {
+    for args in [&["--runs", "0"][..], &["--runs", "00"], &["--runs", "two"], &["--jobs"]] {
         let (code, printed) = ran(script("scripts/tui-report.sh").args(args));
         assert_eq!(code, Some(2), "scripts/tui-report.sh {args:?} did not refuse its arguments: {printed}");
     }

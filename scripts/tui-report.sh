@@ -36,8 +36,11 @@ if [ "${1:-}" = --runs ]; then
   shift $(($# < 2 ? $# : 2))
 fi
 case "$runs" in
-  '' | *[!0-9]* | 0) echo "usage: $0 [--runs N], N a whole number from 1" >&2; exit 2 ;;
+  '' | *[!0-9]*) echo "usage: $0 [--runs N], N a whole number from 1" >&2; exit 2 ;;
 esac
+# In decimal, so a leading zero does not read as octal.
+runs=$((10#$runs))
+[ "$runs" -ge 1 ] || { echo "usage: $0 [--runs N], N a whole number from 1" >&2; exit 2; }
 [ $# -eq 0 ] || { echo "usage: $0 [--runs N]" >&2; exit 2; }
 cd "$(dirname "$0")/.." || exit 2
 
