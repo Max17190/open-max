@@ -15,26 +15,27 @@ This directory is that pattern worked through for one server:
 
 | File | Copy to | What it is |
 | --- | --- | --- |
-| `notes_server.py` | `scripts/notes_server.py` | A tiny stdio MCP server (Python 3, no packages) serving the `.md` files of `notes/` through `list_notes` and `read_note`. Stands in for your server. |
+| `notes_server.sh` | `scripts/notes_server.sh` | A tiny stdio MCP server in POSIX sh and its standard tools (no packages) serving the `.md` files of `notes/` through `list_notes` and `read_note`. It reads the one-line requests an MCP client sends and is not a general JSON parser. Stands in for your server. |
 | `notes.toml` | `.openmax/tools/notes.toml` | The proxy tool. |
 | `SKILL.md` | `.agents/skills/notes/SKILL.md` | The skill, as the command below generates it. |
 
 ## Try it
 
-From the root of a project, with `~/open-max` your clone of this repository:
+From the root of a project, with `~/open-max` your clone of this repository.
+The commands need nothing but the `openmax` binary and a POSIX shell:
 
 ```sh
 mkdir -p scripts .openmax/tools notes
-cp ~/open-max/examples/mcp-tool/notes_server.py scripts/
+cp ~/open-max/examples/mcp-tool/notes_server.sh scripts/
 cp ~/open-max/examples/mcp-tool/notes.toml .openmax/tools/
 printf 'Deploys are frozen on Fridays.\n' > notes/deploy.md
 
 # Ask the server for its tools, and write them as the skill's body.
-tools=$(openmax --mcp-list -- python3 scripts/notes_server.py notes) && mkdir -p .agents/skills/notes &&
+tools=$(openmax --mcp-list -- sh scripts/notes_server.sh notes) && mkdir -p .agents/skills/notes &&
 printf '%s\n' '---' 'name: notes' 'description: Tools of the notes MCP server; call them with the notes tool' '---' "$tools" > .agents/skills/notes/SKILL.md
 
 # One call through the bridge, the way the proxy tool makes it.
-echo '{"tool":"read_note","arguments":{"name":"deploy"}}' | openmax --mcp-call -- python3 scripts/notes_server.py notes
+echo '{"tool":"read_note","arguments":{"name":"deploy"}}' | openmax --mcp-call -- sh scripts/notes_server.sh notes
 
 openmax --check
 ```
@@ -51,7 +52,7 @@ call in `ask` raises an approval card, or approve it ahead of time:
 openmax --approve .openmax/tools/notes.toml
 ```
 
-That approves the manifest and `scripts/notes_server.py`, the project file it
+That approves the manifest and `scripts/notes_server.sh`, the project file it
 runs, and an edit to either revokes it. A server started from outside the
 project, such as a command on `PATH`, is covered by the manifest alone.
 
@@ -85,15 +86,18 @@ A server that needs a persistent session is not supported yet.
 ## Test
 
 ```sh
-cargo build -p openmax
-python3 examples/mcp-tool/test_mcp_tool.py target/debug/openmax
+cargo test -p openmax --test examples mcp_tool
 ```
 
-It copies the files into a throwaway project, checks that the command above
-generates exactly the committed `SKILL.md`, calls the server through
-`--mcp-call` (a missing note exits 1 with the server's reason), and drives a
-session against a scripted model on 127.0.0.1 that reads the skill and calls
-the proxy tool. It asserts that every request's tools array holds the proxy's
-`{tool, arguments}` schema and none of the server's own tools, that the system
-prompt holds the skill's line but not its tool list, and that the note's text
-comes back as the tool result.
+It runs the commands under "Try it" in a throwaway project, with only the
+binary and the system's own directories on `PATH`, and checks that they copy
+the files, generate exactly the committed `SKILL.md`, print the note, and list
+the tool and the skill. It calls the server through `--mcp-call` (a note's
+bytes come back unchanged, and a missing note, or a name outside `notes/`,
+exits 1 with the server's reason), checks
+that `openmax --approve` covers `scripts/notes_server.sh` with the manifest,
+and drives a session against a scripted model on 127.0.0.1 that reads the
+skill and calls the proxy tool. It asserts that every request's tools array
+holds the proxy's `{tool, arguments}` schema and none of the server's own
+tools, that the system prompt holds the skill's line but not its tool list,
+and that the note's text comes back as the tool result.
