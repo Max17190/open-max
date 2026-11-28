@@ -50,6 +50,15 @@ async fn run(
     max_resets: Option<u32>,
     replies: Vec<WireReply>,
 ) -> (Vec<Value>, Vec<AgentEvent>) {
+    run_with_model("fixture", prices, max_resets, replies).await
+}
+
+async fn run_with_model(
+    model_id: &str,
+    prices: Option<Value>,
+    max_resets: Option<u32>,
+    replies: Vec<WireReply>,
+) -> (Vec<Value>, Vec<AgentEvent>) {
     let (url, requests) = common::recording_http_script(replies).await;
     let dir = std::env::temp_dir().join(format!("openmax-priced-cliff-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
@@ -57,7 +66,7 @@ async fn run(
     std::fs::create_dir_all(&data).unwrap();
     let mut settings = json!({
         "provider": "fixture",
-        "model": "fixture",
+        "model": model_id,
         "max_tokens": 4096,
         "max_agent_iterations": 12
     });
@@ -65,7 +74,7 @@ async fn run(
         settings["compaction_max_resets"] = json!(cap);
     }
     sessions::write_atomic(&data.join("settings.json"), settings.to_string()).unwrap();
-    let mut model = json!({"id": "fixture", "context_tokens": WINDOW});
+    let mut model = json!({"id": model_id, "context_tokens": WINDOW});
     if let Some(prices) = prices {
         model["prices"] = prices;
     }
@@ -182,4 +191,67 @@ async fn without_declared_prices_the_turn_makes_the_requests_it_made() {
     assert_eq!(asks(&requests), Vec::<usize>::new());
     assert_eq!(requests.len(), 5);
     assert_eq!(compacted_count(&events), 0);
+}
+
+/// Pre-edit cut-reply continuations accrue zero rent, so edit #1 never fires a
+/// premature cliff; only post-edit rent triggers the cliff on a later request.
+#[tokio::test]
+async fn pre_edit_cut_replies_accrue_zero_rent_and_do_not_cliff_on_first_edit() {
+    let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let replies = vec![
+        reply(json!({"reasoning_content": "thinking-1"}), "length", 30_000),
+        reply(json!({"reasoning_content": "thinking-2"}), "length", 32_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 34_000),
+        tool_reply("b1", "bash", json!({"command": "echo after-edit-1"}), 34_000),
+        text_reply("done", 9_000),
+    ];
+    let (requests, events) = run(Some(prices), None, replies).await;
+    assert_eq!(asks(&requests), Vec::<usize>::new());
+    assert_eq!(requests.len(), 5);
+    assert!(!requests[3].to_string().contains("[context note:"), "must not cliff immediately after edit #1");
+    assert!(requests[4].to_string().contains("[context note:"), "cliff fires once post-edit rent accrues");
+    assert_eq!(compacted_count(&events), 1);
+}
+
+/// Cliff compaction strips dead kept-tail reasoning on non-DeepSeek models and
+/// preserves it intact on DeepSeek models.
+#[tokio::test]
+async fn cliff_strips_tail_reasoning_except_on_deepseek() {
+    let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let big_thought = "r".repeat(64_000);
+    let make_replies = || {
+        vec![
+            tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 28_000),
+            reply(
+                json!({
+                    "reasoning_content": big_thought,
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "b1",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": json!({"command": "echo step-2"}).to_string()}
+                    }]
+                }),
+                "tool_calls",
+                28_000,
+            ),
+            text_reply("done", 8_000),
+        ]
+    };
+
+    let (requests, events) = run_with_model("fixture", Some(prices.clone()), None, make_replies()).await;
+    assert_eq!(asks(&requests), Vec::<usize>::new());
+    assert_eq!(requests.len(), 3);
+    assert_eq!(compacted_count(&events), 1);
+    let after = events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
+    assert!(after < 10_000, "non-DeepSeek cliff must strip kept-tail reasoning: tokens_after={after}");
+    assert!(!requests[2].to_string().contains("reasoning_content"), "wire tail must omit stripped reasoning");
+
+    let (ds_requests, ds_events) = run_with_model("deepseek-ai/DeepSeek-V4.1-Flash", Some(prices), None, make_replies()).await;
+    assert_eq!(asks(&ds_requests), Vec::<usize>::new());
+    assert_eq!(ds_requests.len(), 3);
+    assert_eq!(compacted_count(&ds_events), 1);
+    let ds_after = ds_events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
+    assert!(ds_after > 15_000, "DeepSeek cliff must keep tail reasoning: tokens_after={ds_after}");
+    assert!(ds_requests[2].to_string().contains("reasoning_content"), "DeepSeek wire tail must preserve reasoning_content");
 }
