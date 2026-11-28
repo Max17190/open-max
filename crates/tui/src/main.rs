@@ -1003,6 +1003,8 @@ fn session(cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
         prompt: cli.prompts.into_iter().next(), quit: quit.clone(),
     };
     let (result, warnings, summary) = runtime.block_on(app::run(terminal, core.clone(), core_rx, args));
+    // An update resumes the session itself, and names the command on failure.
+    let summary = if update::requested() { Default::default() } else { summary };
     restore_terminal();
     runtime.block_on(open_max_core::chatgpt::finish_refreshes());
     let code = end_session(result, warnings, granted);

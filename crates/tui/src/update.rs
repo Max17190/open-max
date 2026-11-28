@@ -146,6 +146,8 @@ static REQUESTED: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::n
 }
 
 #[cold] pub fn request(session: Option<String>) { *REQUESTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(session) }
+/// Whether `/update` ended the session, so [`relaunch`] resumes it and names the command that does.
+pub fn requested() -> bool { REQUESTED.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
 
 /// Run this install's update command on the restored terminal; Ok when it succeeded.
 #[cold] fn install(data_dir: &Path) -> Result<(), i32> {
