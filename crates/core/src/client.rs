@@ -688,6 +688,10 @@ impl ChatClient {
                 .is_ok_and(|url| url.host_str() == Some("openrouter.ai")))
     }
 
+    pub(crate) fn allows_cliff_reasoning_strip(&self) -> bool {
+        !format!("{} {}", self.model, self.base_url).to_ascii_lowercase().contains("deepseek")
+    }
+
     /// Key calibration by the replay format as well as the route. Changing
     /// a proxy's compatibility setting changes the estimate, but stored
     /// reasoning still belongs to the same endpoint.

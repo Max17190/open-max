@@ -755,8 +755,9 @@ Shape: `{"providers": {"<name>": { ... }}}`. Per provider:
   sent unchanged; order is preserved in `/model`. `"image_input": true` turns
   image input on for that model unless settings turn it off. `"prices"`
   (`{"input", "cached_input", "output", "cache_write"?, "long_above"?,
-  "long_multiplier"?}` per million tokens) enables zero-LLM priced cliff
-  compaction once re-reading droppable history has cost more than resetting it.
+  "long_multiplier"?}` per million tokens) enables priced cliff compaction once
+  cached-input rent on droppable history reaches the cost of summarizing and
+  resetting it.
 - `compat` (optional): wire quirks for picky servers:
   `{"use_max_completion_tokens": false, "send_stream_options": true}` are the
   defaults.

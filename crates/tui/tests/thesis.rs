@@ -714,17 +714,18 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // crates/tui as written. The raises before it are in the git history.
     // Sending a request refused for its size again after each step that
     // changes it, least lost first, with the steps beside the cut in
-    // compaction.rs, adds 105. Priced zero-LLM cliff compaction, warm-cache
-    // closing verification, waking foreground `sleep` polls early when tracked
-    // detached processes exit, and pure-Rust ingestion-time downscaling of
-    // oversized PNG and JPEG images raise the baseline to 36,718 and the
-    // ceiling to 36,740.
-    const BASELINE: usize = 36_718;
+    // compaction.rs, adds 105. Priced cliff compaction (with cached-prefix
+    // handoff notes, post-edit rent gating, floor/cooldown guards, and dead
+    // tail reasoning stripping), warm-cache closing verification, waking
+    // foreground `sleep` polls early when tracked detached processes exit, and
+    // pure-Rust ingestion-time downscaling of oversized PNG and JPEG images
+    // raise the baseline to 36,776 and the ceiling to 36,800.
+    const BASELINE: usize = 36_776;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 36_740;
+    const CEILING: usize = 36_800;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
