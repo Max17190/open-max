@@ -104,9 +104,11 @@ fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
 }
 
 /// The tree under `root`, `.git` included and `skip` left out; None past
-/// `limit` files or when a directory or entry cannot be read. When `strict` is
-/// true, unsupported file types (named pipes, sockets) return None; when false
-/// (cleanup walk), they are recorded as `Kind::Other` so restore removes them.
+/// `limit` files or, when `strict` is true, when a directory, entry or
+/// unsupported file type (named pipe, socket) cannot be read. When `strict` is
+/// false (cleanup walk), unreadable directories are unlocked (`0700`) and
+/// retried, and any entry that still cannot be read is skipped rather than
+/// discarding the rest of the listing.
 #[cold]
 #[inline(never)]
 fn scan_walk(root: &Path, skip: &[PathBuf], limit: usize, strict: bool) -> Option<Tree> {
@@ -116,18 +118,44 @@ fn scan_walk(root: &Path, skip: &[PathBuf], limit: usize, strict: bool) -> Optio
     };
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
-        for entry in std::fs::read_dir(&dir).ok()? {
-            let path = entry.ok()?.path();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) if strict => return None,
+            Err(_) => {
+                let _ = set_dir_mode(&dir, 0o700);
+                match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(_) => continue,
+                }
+            }
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(_) if strict => return None,
+                Err(_) => continue,
+            };
             if skip.contains(&path) {
                 continue;
             }
-            let meta = std::fs::symlink_metadata(&path).ok()?;
-            let rel = path.strip_prefix(root).ok()?.to_path_buf();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) if strict => return None,
+                Err(_) => continue,
+            };
+            let Some(rel) = path.strip_prefix(root).ok().map(Path::to_path_buf) else {
+                if strict { return None; }
+                continue;
+            };
             if meta.is_dir() {
                 tree.dirs.insert(rel, mode(&meta));
                 todo.push(path);
             } else if meta.file_type().is_symlink() {
-                tree.entries.insert(rel, Kind::Link(std::fs::read_link(&path).ok()?));
+                match std::fs::read_link(&path) {
+                    Ok(target) => drop(tree.entries.insert(rel, Kind::Link(target))),
+                    Err(_) if strict => return None,
+                    Err(_) => drop(tree.entries.insert(rel, Kind::Other)),
+                }
             } else if meta.file_type().is_file() {
                 tree.entries.insert(rel, Kind::File {
                     size: meta.len(),
@@ -353,14 +381,41 @@ fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize>
     Ok(filled)
 }
 
-/// Remove whatever is at `path`, a directory with all it holds included,
-/// without following a link.
+/// Make a directory tree owner-readable/writable/searchable without following
+/// symlinks so locked checker-created directories can be removed cleanly.
 #[cold]
-fn remove(path: &Path) {
+fn unlock_dir_tree(root: &Path) {
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let _ = set_dir_mode(&dir, 0o700);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    todo.push(path);
+                }
+            }
+        }
+    }
+}
+
+/// Remove whatever is at `path`, a directory with all it holds included,
+/// without following a link. Returns whether `path` is gone afterward.
+#[cold]
+fn remove(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => drop(std::fs::remove_dir_all(path)),
-        Ok(_) => drop(std::fs::remove_file(path)),
-        Err(_) => {}
+        Ok(meta) if meta.is_dir() => {
+            if std::fs::remove_dir_all(path).is_err() {
+                unlock_dir_tree(path);
+                let _ = std::fs::remove_dir_all(path);
+            }
+            std::fs::symlink_metadata(path).is_err()
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+            std::fs::symlink_metadata(path).is_err()
+        }
+        Err(_) => true,
     }
 }
 
@@ -416,16 +471,14 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
         fixed.insert(".".into());
     }
     // Temporarily ensure the root is traversable/writable while restoring.
-    if let Some(was) = snap.tree.root_mode {
-        if std::fs::symlink_metadata(root).is_ok_and(|m| mode(&m) != was) {
-            let _ = set_dir_mode(root, was | 0o700);
-        }
+    if std::fs::symlink_metadata(root).is_ok_and(|m| mode(&m) & 0o700 != 0o700) {
+        let _ = set_dir_mode(root, snap.tree.root_mode.unwrap_or(0o700) | 0o700);
     }
     for (dir, &was) in &snap.tree.dirs {
         let path = root.join(dir);
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             if meta.is_dir() {
-                if mode(&meta) != was {
+                if mode(&meta) & 0o700 != 0o700 {
                     let _ = set_dir_mode(&path, was | 0o700);
                 }
                 continue;
@@ -437,18 +490,25 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
             Err(_) => failed.push(shown(dir)),
         }
     }
-    // A listing that fails leaves what the check added, but every file the
-    // author left is still compared and written back. Cleanup walk records
-    // unsupported entries (sockets, pipes) instead of aborting the listing.
+    // Cleanup walk unlocks locked directories, skips unreadable entries instead
+    // of aborting, and records unsupported file types (sockets, pipes) so every
+    // checker-added file or directory is still discovered and removed.
     let now = scan_walk(root, skip, usize::MAX, false).unwrap_or_default();
     for rel in now.entries.keys().filter(|rel| !snap.tree.entries.contains_key(*rel)) {
-        remove(&root.join(rel));
-        fixed.insert(shown(rel));
-    }
-    for rel in now.dirs.keys().filter(|rel| !snap.tree.dirs.contains_key(*rel)) {
-        if std::fs::symlink_metadata(root.join(rel)).is_ok() {
-            remove(&root.join(rel));
+        if remove(&root.join(rel)) {
             fixed.insert(shown(rel));
+        } else {
+            failed.push(shown(rel));
+        }
+    }
+    for rel in now.dirs.keys().rev().filter(|rel| !snap.tree.dirs.contains_key(*rel)) {
+        let path = root.join(rel);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            if remove(&path) {
+                fixed.insert(shown(rel));
+            } else {
+                failed.push(shown(rel));
+            }
         }
     }
     #[cfg(unix)]
@@ -1616,7 +1676,23 @@ mod tests {
             assert_eq!(std::fs::read_to_string(ext_target.join("untouched.txt")).unwrap(), "outside");
             assert!(!ext_target.join("keep.txt").exists());
 
-            // 6. Own `--lifeline` watcher is matched and excluded from checker cleanup.
+            // 6. Locked (000) checker-created directories and sibling files are cleaned up.
+            let blocked = dir.join("blocked");
+            let locked_inner = dir.join("locked").join("inner");
+            let stray_outside = dir.join("stray_outside.txt");
+            std::fs::create_dir_all(&blocked).unwrap();
+            std::fs::write(blocked.join("hidden.txt"), "x").unwrap();
+            std::fs::create_dir_all(&locked_inner).unwrap();
+            std::fs::write(locked_inner.join("deep.txt"), "y").unwrap();
+            std::fs::write(&stray_outside, "z").unwrap();
+            assert!(set_dir_mode(&blocked, 0o000));
+            assert!(set_dir_mode(&locked_inner, 0o000));
+            assert!(set_dir_mode(&dir.join("locked"), 0o000));
+            let (_, failed_blocked) = restore(&dir, &snap_modes, std::slice::from_ref(&snap_modes_dir));
+            assert!(failed_blocked.is_empty(), "{failed_blocked:?}");
+            assert!(!blocked.exists() && !dir.join("locked").exists() && !stray_outside.exists());
+
+            // 7. Own `--lifeline` watcher is matched and excluded from checker cleanup.
             assert!(matches_lifeline_argv(&["openmax", "--lifeline", "/tmp/data dir/run/42.groups", "99"], 42));
             assert!(!matches_lifeline_argv(&["openmax", "--lifeline", "/tmp/run/99.groups", "99"], 42));
             assert!(!matches_lifeline_argv(&["bash", "--lifeline", "/tmp/run/42.groups", "99"], 42));
