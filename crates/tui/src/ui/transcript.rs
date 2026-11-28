@@ -140,10 +140,9 @@ fn line_cells(line: &Line<'_>) -> usize {
     // Graphemes can join across span boundaries, so measure the joined line
     // exactly as the wrapper splits it.
     let plain: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
-    plain
-        .graphemes(true)
-        .map(|grapheme| cell_width(grapheme).min(TAB_WIDTH))
-        .sum()
+    let mut cells = 0;
+    for_each_grapheme(&plain, |_, grapheme| cells += grapheme_cells(grapheme).min(TAB_WIDTH));
+    cells
 }
 
 /// Columns a block's source lines wrap to at transcript width `width`.
@@ -1911,20 +1910,105 @@ fn wrap_lines_mapped(
     lines: &[Line<'static>],
     width: u16,
 ) -> (Vec<Line<'static>>, Vec<Option<CachedLineMap>>) {
-    let width = width.max(8) as usize;
     let mut out = Vec::new();
     let mut maps = Vec::new();
+    wrap_lines_into(lines, width, (0, 0), &mut out, &mut maps);
+    (out, maps)
+}
+
+/// One grapheme of a line the wrapper splits: where it starts in the line,
+/// in chars and bytes, the cells it paints, and whether it is whitespace a
+/// row may break after.
+#[derive(Clone, Copy)]
+struct Unit {
+    char_start: usize,
+    byte_start: usize,
+    width: usize,
+    space: bool,
+}
+
+/// Call `f` with each grapheme of `text` and its byte offset, exactly as
+/// `text.graphemes(true)` splits it, without running the segmenter over
+/// ASCII. Between two ASCII bytes there is always a grapheme boundary except
+/// inside CR LF: no ASCII character extends, prepends to, or joins another
+/// character, and every rule that looks back past one character (emoji
+/// sequences, regional indicator pairs, Indic conjuncts) looks back only
+/// through non-ASCII characters. So such a boundary splits the text into
+/// pieces the segmenter splits the same way on their own, and an ASCII byte
+/// with an ASCII byte (or the end) after it is a grapheme by itself.
+fn for_each_grapheme(text: &str, mut f: impl FnMut(usize, &str)) {
+    let bytes = text.as_bytes();
+    // Whether a boundary between bytes `at - 1` and `at` holds whatever
+    // surrounds them.
+    let splits = |at: usize| {
+        at == bytes.len() || (bytes[at - 1].is_ascii() && bytes[at].is_ascii() && bytes[at - 1..=at] != *b"\r\n")
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii() && splits(at + 1) {
+            f(at, &text[at..=at]);
+            at += 1;
+            continue;
+        }
+        let mut end = at + 1;
+        while !splits(end) {
+            end += 1;
+        }
+        for (offset, grapheme) in text[at..end].grapheme_indices(true) {
+            f(at + offset, grapheme);
+        }
+        at = end;
+    }
+}
+
+/// [`cell_width`] of one grapheme, with an ASCII byte measured directly.
+fn grapheme_cells(grapheme: &str) -> usize {
+    match grapheme.as_bytes() {
+        [byte] if byte.is_ascii() => ascii_cells(*byte),
+        _ => cell_width(grapheme),
+    }
+}
+
+/// Cells an ASCII character paints: a tab as [`TAB_WIDTH`], a control as
+/// none, anything else as one.
+fn ascii_cells(byte: u8) -> usize {
+    match byte {
+        b'\t' => TAB_WIDTH,
+        0x20..=0x7e => 1,
+        _ => 0,
+    }
+}
+
+/// Wrap `lines` onto the end of `out` and `maps`, their text starting at
+/// `start` (chars, bytes) in the block's selectable text. Each line wraps
+/// on its own, so a block can be wrapped a run of lines at a time.
+fn wrap_lines_into(
+    lines: &[Line<'static>],
+    width: u16,
+    start: (usize, usize),
+    out: &mut Vec<Line<'static>>,
+    maps: &mut Vec<Option<CachedLineMap>>,
+) {
+    let width = width.max(8) as usize;
     // Where this line starts in the joined plain text, in chars and bytes.
-    let mut logical_start = 0usize;
-    let mut logical_byte = 0usize;
+    let (mut logical_start, mut logical_byte) = start;
+    // Reused across lines: the text of a line of several spans, and the
+    // graphemes of a line that is not all ASCII.
+    let mut joined = String::new();
+    let mut units: Vec<Unit> = Vec::new();
     for line in lines {
-        let chars: Vec<(char, Style)> = line
-            .spans
-            .iter()
-            .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
-            .collect();
-        let line_bytes: usize = line.spans.iter().map(|s| s.content.len()).sum();
-        if chars.is_empty() {
+        let plain: &str = match line.spans.as_slice() {
+            [] => "",
+            [span] => &span.content,
+            spans => {
+                joined.clear();
+                for span in spans {
+                    joined.push_str(&span.content);
+                }
+                &joined
+            }
+        };
+        if plain.is_empty() {
             out.push(Line::default());
             maps.push(Some(CachedLineMap {
                 start: logical_start,
@@ -1937,7 +2021,7 @@ fn wrap_lines_mapped(
             logical_byte += 1;
             continue;
         }
-        let indent = hanging_indent(&chars, width);
+        let indent = hanging_indent(plain, width);
         // A fence line's continuation keeps the rail glyph itself, in the
         // rail's own style, so a wrapped code block still reads as one block
         // at narrow widths instead of dissolving into prose. Rail detection
@@ -1947,34 +2031,32 @@ fn wrap_lines_mapped(
         // space indent like any other line. The rail is non-ASCII, so only
         // the Unicode path below ever sees one.
         let rail = is_rail_line(line);
-        if chars.iter().all(|(ch, _)| ch.is_ascii()) {
-            // Coding-agent transcripts are overwhelmingly ASCII. Preserve the
-            // original scalar loop here so Unicode safety has no tax on the
-            // common resize and streaming paths.
+        let line_chars;
+        if plain.is_ascii() {
+            // Coding-agent transcripts are overwhelmingly ASCII: a char is
+            // a byte, and is measured alone.
+            let bytes = plain.as_bytes();
+            line_chars = bytes.len();
             let mut start = 0usize;
             let mut first_row = true;
-            while start < chars.len() {
+            while start < bytes.len() {
                 let avail = if first_row { width } else { width - indent };
                 let mut used = 0usize;
                 let mut end = start;
                 let mut last_space: Option<usize> = None;
-                while end < chars.len() {
-                    let ch = chars[end].0;
-                    let width_here = if ch == '\t' {
-                        TAB_WIDTH
-                    } else {
-                        ch.width().unwrap_or(0)
-                    };
+                while end < bytes.len() {
+                    let byte = bytes[end];
+                    let width_here = ascii_cells(byte);
                     if used + width_here > avail {
                         break;
                     }
-                    if ch == ' ' || ch == '\t' {
+                    if byte == b' ' || byte == b'\t' {
                         last_space = Some(end);
                     }
                     used += width_here;
                     end += 1;
                 }
-                let cut = if end == chars.len() {
+                let cut = if end == bytes.len() {
                     end
                 } else {
                     match last_space {
@@ -1982,12 +2064,11 @@ fn wrap_lines_mapped(
                         _ => end.max(start + 1),
                     }
                 };
-                let mut row = rebuild(&chars[start..cut]);
+                let mut row = rebuild(line, start, cut);
                 if !first_row && indent > 0 {
                     row.spans.insert(0, Span::raw(" ".repeat(indent)));
                 }
                 out.push(row);
-                // ASCII: a char is a byte.
                 maps.push(Some(CachedLineMap {
                     start: logical_start + start,
                     end: logical_start + cut,
@@ -1999,39 +2080,41 @@ fn wrap_lines_mapped(
                 first_row = false;
             }
         } else {
-            let plain: String = chars.iter().map(|(ch, _)| ch).collect();
-            let mut graphemes = Vec::new();
-            let mut char_start = 0usize;
-            for (byte_start, grapheme) in plain.grapheme_indices(true) {
-                let char_end = char_start + grapheme.chars().count();
-                graphemes.push((
-                    char_start,
-                    cell_width(grapheme),
-                    grapheme.chars().all(char::is_whitespace),
-                    byte_start,
-                ));
-                char_start = char_end;
-            }
+            units.clear();
+            let mut chars = 0usize;
+            for_each_grapheme(plain, |byte_start, grapheme| {
+                let (width, space, len) = match grapheme.as_bytes() {
+                    [byte] if byte.is_ascii() => (ascii_cells(*byte), (*byte as char).is_whitespace(), 1),
+                    _ => (
+                        cell_width(grapheme),
+                        grapheme.chars().all(char::is_whitespace),
+                        grapheme.chars().count(),
+                    ),
+                };
+                units.push(Unit { char_start: chars, byte_start, width, space });
+                chars += len;
+            });
+            line_chars = chars;
 
             let mut start = 0usize;
             let mut first_row = true;
-            while start < graphemes.len() {
+            while start < units.len() {
                 let avail = if first_row { width } else { width - indent };
                 let mut used = 0usize;
                 let mut end = start;
                 let mut last_space: Option<usize> = None;
-                while end < graphemes.len() {
-                    let (_, width_here, is_space, _) = graphemes[end];
-                    if used + width_here > avail {
+                while end < units.len() {
+                    let unit = units[end];
+                    if used + unit.width > avail {
                         break;
                     }
-                    if is_space {
+                    if unit.space {
                         last_space = Some(end);
                     }
-                    used += width_here;
+                    used += unit.width;
                     end += 1;
                 }
-                let cut = if end == graphemes.len() {
+                let cut = if end == units.len() {
                     end
                 } else {
                     match last_space {
@@ -2039,13 +2122,12 @@ fn wrap_lines_mapped(
                         _ => end.max(start + 1),
                     }
                 };
-                let (from_char, from_byte) = (graphemes[start].0, graphemes[start].3);
-                let (to_char, to_byte) = if cut == graphemes.len() {
-                    (chars.len(), plain.len())
-                } else {
-                    (graphemes[cut].0, graphemes[cut].3)
+                let (from_char, from_byte) = (units[start].char_start, units[start].byte_start);
+                let (to_char, to_byte) = match units.get(cut) {
+                    Some(unit) => (unit.char_start, unit.byte_start),
+                    None => (chars, plain.len()),
                 };
-                let mut row = rebuild(&chars[from_char..to_char]);
+                let mut row = rebuild(line, from_byte, to_byte);
                 if !first_row && indent > 0 {
                     if rail && indent >= 2 {
                         row.spans.insert(0, Span::raw(" ".repeat(indent - 2)));
@@ -2066,33 +2148,33 @@ fn wrap_lines_mapped(
                 first_row = false;
             }
         }
-        logical_start += chars.len() + 1;
-        logical_byte += line_bytes + 1;
+        logical_start += line_chars + 1;
+        logical_byte += plain.len() + 1;
     }
-    (out, maps)
 }
 
 /// Continuation indent for a wrapped line: its leading whitespace plus any
 /// list marker. Without it the second row of a long bullet starts in the
 /// marker column and reads as a separate item. Measured in cells, so a
 /// tab-indented line hangs as deep as it is drawn.
-fn hanging_indent(chars: &[(char, Style)], width: usize) -> usize {
-    let mut i = 0;
-    let mut leading = 0;
-    while i < chars.len() && matches!(chars[i].0, ' ' | '\t') {
-        leading += if chars[i].0 == '\t' { TAB_WIDTH } else { 1 };
-        i += 1;
-    }
-    let marker = match chars.get(i).map(|c| c.0) {
-        Some('•' | '-' | '*') if chars.get(i + 1).map(|c| c.0) == Some(' ') => 2,
+fn hanging_indent(text: &str, width: usize) -> usize {
+    let rest = text.trim_start_matches([' ', '\t']);
+    let leading: usize = text.as_bytes()[..text.len() - rest.len()]
+        .iter()
+        .map(|&byte| if byte == b'\t' { TAB_WIDTH } else { 1 })
+        .sum();
+    let mut chars = rest.chars();
+    let marker = match (chars.next(), chars.next()) {
+        (Some('•' | '-' | '*'), Some(' ')) => 2,
         // The code-fence rail: continuations stay inside the fence column,
         // under the code's own indent, or just inside the rail when that
         // indent would swallow half the line.
-        Some('│') if chars.get(i + 1).map(|c| c.0) == Some(' ') => {
-            let code: usize = chars[i + 2..]
-                .iter()
-                .take_while(|(ch, _)| matches!(ch, ' ' | '\t'))
-                .map(|(ch, _)| if *ch == '\t' { TAB_WIDTH } else { 1 })
+        (Some('│'), Some(' ')) => {
+            let code: usize = chars
+                .as_str()
+                .bytes()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .map(|byte| if byte == b'\t' { TAB_WIDTH } else { 1 })
                 .sum();
             let indent = leading + 2 + code;
             return if indent < width / 2 {
@@ -2103,13 +2185,10 @@ fn hanging_indent(chars: &[(char, Style)], width: usize) -> usize {
                 0
             };
         }
-        Some(d) if d.is_ascii_digit() => {
-            let mut j = i;
-            while j < chars.len() && chars[j].0.is_ascii_digit() {
-                j += 1;
-            }
-            match (chars.get(j).map(|c| c.0), chars.get(j + 1).map(|c| c.0)) {
-                (Some('.' | ')'), Some(' ')) => j + 2 - i,
+        (Some(d), _) if d.is_ascii_digit() => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            match rest.as_bytes().get(digits..digits + 2) {
+                Some([b'.' | b')', b' ']) => digits + 2,
                 _ => 0,
             }
         }
@@ -2201,30 +2280,38 @@ fn char_offset_to_display_column(text: &str, offset: usize) -> usize {
     text[..byte].graphemes(true).map(cell_width).sum()
 }
 
-fn rebuild(chars: &[(char, Style)]) -> Line<'static> {
+/// The row holding bytes `from..to` of `line`'s text: its spans cut to that
+/// range, neighbors of one style joined into one span, and each tab drawn
+/// as the spaces it occupies, since the renderer would drop it.
+fn rebuild(line: &Line<'static>, from: usize, to: usize) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut buf = String::new();
     let mut style: Option<Style> = None;
-    // A tab becomes the spaces it occupies; the renderer would drop it.
-    let push = |buf: &mut String, c: char| {
-        if c == '\t' {
-            buf.extend(std::iter::repeat_n(' ', TAB_WIDTH));
-        } else {
-            buf.push(c);
+    let mut span_start = 0usize;
+    for span in &line.spans {
+        let span_end = span_start + span.content.len();
+        let (lo, hi) = (from.max(span_start), to.min(span_end));
+        if lo < hi {
+            if style.is_some_and(|current| current != span.style) {
+                spans.push(Span::styled(std::mem::take(&mut buf), style.unwrap_or_default()));
+            }
+            style = Some(span.style);
+            let text = &span.content[lo - span_start..hi - span_start];
+            if text.contains('\t') {
+                for ch in text.chars() {
+                    if ch == '\t' {
+                        buf.extend(std::iter::repeat_n(' ', TAB_WIDTH));
+                    } else {
+                        buf.push(ch);
+                    }
+                }
+            } else {
+                buf.push_str(text);
+            }
         }
-    };
-    for (c, s) in chars {
-        match style {
-            Some(current) if current == *s => push(&mut buf, *c),
-            Some(current) => {
-                spans.push(Span::styled(std::mem::take(&mut buf), current));
-                push(&mut buf, *c);
-                style = Some(*s);
-            }
-            None => {
-                push(&mut buf, *c);
-                style = Some(*s);
-            }
+        span_start = span_end;
+        if span_start >= to {
+            break;
         }
     }
     if let Some(current) = style.filter(|_| !buf.is_empty()) {
@@ -2234,8 +2321,81 @@ fn rebuild(chars: &[(char, Style)]) -> Line<'static> {
 }
 
 #[cfg(test)]
+mod wrap_reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small deterministic generator, so a failing input can be rebuilt
+    /// from its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Pieces of text the wrapper must split as the segmenter does: ASCII
+    /// words, spaces, tabs and list markers; wide characters; combining
+    /// marks after ASCII and after wide characters; emoji with modifiers,
+    /// variation selectors and joiners; regional indicator pairs; Hangul
+    /// syllables built from jamo; an Arabic prepended mark before ASCII; an
+    /// Indic conjunct; controls, CR LF and non-breaking spaces.
+    const PIECES: &[&str] = &[
+        "a", "word", "x1", " ", " ", "\t", "- ", "* ", "• ", "│ ", "12. ", "3) ", ".", ")", "`", "漢", "かな", "e\u{301}",
+        "\u{308}", "漢\u{301}", "\u{200d}", "🦀", "👩\u{200d}💻", "👍\u{1f3fd}", "❤\u{fe0f}", "🇺🇸", "🇫", "\u{1100}\u{1161}\u{11a8}",
+        "\u{600}1", "\u{915}\u{94d}\u{937}", "\u{903}", "\r", "\n", "\r\n", "\u{1b}", "\u{0}", "\u{7f}", "\u{a0}", "\u{85}",
+        "\u{3000}", "path/to/file.rs:214",
+    ];
+
+    fn random_line(rng: &mut Rng) -> Line<'static> {
+        let styles = [
+            Style::default(),
+            Style::default().fg(theme::DIM),
+            Style::default().fg(theme::CODE),
+            Style::default().add_modifier(Modifier::BOLD),
+        ];
+        let mut spans = Vec::new();
+        if rng.below(6) == 0 {
+            // A fence line, whose rail the wrapper repeats on every row.
+            spans.push(Span::styled("│ ", styles[1]));
+        }
+        for _ in 0..rng.below(4) {
+            let mut text = String::new();
+            for _ in 0..rng.below(24) {
+                text.push_str(PIECES[rng.below(PIECES.len())]);
+            }
+            spans.push(Span::styled(text, styles[rng.below(styles.len())]));
+        }
+        Line::from(spans)
+    }
+
+    #[test]
+    fn the_wrapper_splits_every_line_as_the_segmenter_wraps_it() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..3_000 {
+            let lines: Vec<Line<'static>> = (0..1 + rng.below(4)).map(|_| random_line(&mut rng)).collect();
+            for line in &lines {
+                assert_eq!(line_cells(line), wrap_reference::line_cells(line), "case {case}: {line:?}");
+            }
+            for width in [1, 8, 9, 10, 13, 17, 24, 40, 60, 80, 120] {
+                assert_eq!(
+                    wrap_lines_mapped(&lines, width),
+                    wrap_reference::wrap_lines_mapped(&lines, width),
+                    "case {case} at width {width}: {lines:?}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn anchor_finds_the_same_block_after_a_rewrap() {
