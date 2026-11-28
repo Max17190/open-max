@@ -1506,13 +1506,14 @@ impl App {
             letter && self.approval_keys.letter(Instant::now()) && key.kind != KeyEventKind::Repeat;
         // The card owns the keys until answered, but a letter answers it only
         // when pressed deliberately; any other letter goes to the draft, so
-        // text typed ahead of the card answers nothing and is kept.
+        // text typed ahead of the card answers nothing and is kept, and so do
+        // the keys that correct it within its line.
         if self.pending_approval.is_some() {
             let answer = approval_keys::key_answer(self.approval_keys.step(), &key)
                 .filter(|_| deliberate || !letter);
             match answer {
                 Some(answer) => self.answer_approval(answer),
-                None if letter => {
+                None if letter || approval_keys::edits_draft(&key) => {
                     self.composer.handle_key(key);
                     self.sync_completion();
                     self.dirty.mark_chrome();

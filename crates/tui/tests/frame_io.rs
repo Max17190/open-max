@@ -2294,7 +2294,8 @@ mod first_frame {
 
     /// A sentence typed on, a key every 120 ms, while the approval card
     /// comes up answers nothing, though it holds each of the card's letters:
-    /// every letter goes to the draft, which holds the whole sentence once a
+    /// every letter goes to the draft, and so does the Backspace correcting
+    /// a typo in it, so the draft holds the sentence as meant once a
     /// deliberate key answers the card.
     #[test]
     fn a_sentence_typed_ahead_of_an_approval_card_answers_nothing_and_stays_in_the_draft() {
@@ -2303,7 +2304,9 @@ mod first_frame {
         s.write(b"write the note\r");
         let sentence = "yes and now note any next step";
         let mut last_key = Instant::now();
-        for byte in sentence.bytes() {
+        // A typo, corrected with Backspace before the sentence goes on.
+        let typed = "yes and now nx\x7fote any next step";
+        for byte in typed.bytes() {
             last_key = s.write(&[byte]);
             s.pump_for(Duration::from_millis(120));
         }

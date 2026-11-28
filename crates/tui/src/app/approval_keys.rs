@@ -105,6 +105,13 @@ pub(super) fn is_letter(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char(_)) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
+/// Whether the key edits the draft within its line, as a correction to text
+/// typed ahead of the card does: those go to the draft too.
+pub(super) fn edits_draft(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End)
+        && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 /// The answer `key` gives at `step`, if any.
 pub(super) fn key_answer(step: Step, key: &KeyEvent) -> Option<Answer> {
     let KeyCode::Char(c) = key.code else {
