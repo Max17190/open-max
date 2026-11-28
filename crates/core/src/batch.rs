@@ -119,6 +119,8 @@ pub(crate) struct ReadonlyBatchCtx<'a> {
     pub(crate) parallelism: usize,
     /// Turn-local usage accumulator, flushed once at turn end.
     pub(crate) usage: &'a std::sync::Mutex<TurnUsage>,
+    /// Set when any call in the batch actually executes.
+    pub(crate) executed: &'a mut bool,
 }
 
 pub(crate) fn parallel_tool_limit(configured: usize) -> usize {
@@ -266,6 +268,7 @@ pub(crate) async fn execute_readonly_batch(
         let name = call.function.name.as_str();
         let args = &parsed[i];
         if *ran {
+            *ctx.executed = true;
             count_usage(ctx.usage, ctx.registry, ctx.project_root, name, args, outcome.ok);
             let failures = ctx
                 .hooks

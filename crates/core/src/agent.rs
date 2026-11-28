@@ -52,9 +52,10 @@ use crate::compaction::{
 use crate::config::{ApprovalMode, Settings};
 use crate::hooks::{Hooks, PreToolResult};
 use crate::notes::{
-    append_and_emit_note, hook_clause, insert_note, insert_startup_note, narrate_approval_policy, narrate_outside_approvals,
-    narrate_permissions_reload, novel_policy_notices, repeated_result_note, report_hook_failures, report_schemas_over_budget,
-    settings_drift_note, store_note, ChangeWatch, RepeatTracker, NOTICE_JOINER, POLICY_NOTE_PREFIX, REPEAT_NOTE_AT,
+    append_and_emit_note, hook_clause, insert_startup_note, maybe_closing_check, narrate_approval_policy,
+    narrate_outside_approvals, narrate_permissions_reload, novel_policy_notices, report_hook_failures,
+    report_schemas_over_budget, save_note, settings_drift_note, store_note, ChangeWatch, ClosingCheck, RepeatTracker,
+    NOTICE_JOINER, POLICY_NOTE_PREFIX,
 };
 use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
 pub use crate::refreeze::reload_session;
@@ -707,7 +708,7 @@ async fn run_loop(
     // The soft request budget: said before the prompt, or set from the turn's pace (`request_budget_cycles`, unless `request_budget` is set, 0 included) on the first round that runs a command after a file change, then at its marks. Both count the loop's requests, as the marks always have: a retry of one request is not another. It ends nothing.
     let (mut request_budget, mut budget_noted, mut edited, mut ran) = (settings.request_budget.filter(|&budget| budget > 0), 0, false, false);
     if let Some(budget) = request_budget { insert_startup_note(core, session_id, guard.messages(), crate::notes::request_budget_start_note(budget, 0, &mut budget_noted)); }
-    let mut repeats = RepeatTracker::default();
+    let (mut repeats, mut closing) = (RepeatTracker::default(), ClosingCheck::default());
     let mut text_calls = 0;
     // Cut replies with no call since the last uncut reply, and a silent reply asked again.
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
@@ -975,9 +976,7 @@ async fn run_loop(
                 .then(|| crate::notes::written_call_recovery(&content, registry.tool_schemas_json())).flatten();
             text_calls = written_call.as_ref().map_or(0, |_| text_calls + 1);
             if let Some(note) = written_call.take_if(|_| text_calls <= 2 && iteration + 1 < max_iterations) {
-                let at = guard.messages().len();
-                insert_note(core, session_id, guard.messages(), at, note);
-                save_messages(core, session_id, guard.messages(), false).await;
+                save_note(core, session_id, guard.messages(), note).await;
                 continue 'turns;
             }
             // Cut while still thinking or writing, before any call: not an
@@ -992,12 +991,11 @@ async fn run_loop(
             let up = cs.should_raise(capped, thought, no_room).then(|| endpoint.next_raise(next, cs.raise, cs.cuts, cs.floor, thought)).flatten();
             if let Some(up) = up { cs.raise = up } else if capped && cs.cuts > 1 { cs.stalled += 1 }
             if (capped && cs.stalled < MAX_CUT_CONTINUATIONS || silent && !capped && !asked) && iteration + 1 < max_iterations {
-                let at = guard.messages().len();
                 room = grant.filter(|_| kind != crate::notes::CutKind::Thought);
                 let ask = room.into_iter().chain(up.map(|_| endpoint.raised_limit(next, cs.raise))).max();
-                let note = if capped { crate::notes::reply_cut_note(limit, kind, ask) } else { asked = true; "[empty reply: it had no text and no tool call. Continue the task: call a tool, or give the final answer.]".into() };
-                insert_note(core, session_id, guard.messages(), at, note);
-                save_messages(core, session_id, guard.messages(), false).await; continue 'turns;
+                let note = crate::notes::continuation_note(capped, &mut asked, limit, kind, ask);
+                save_note(core, session_id, guard.messages(), note).await;
+                continue 'turns;
             }
             if silent && !capped {
                 core.send_agent(session_id, AgentEvent::Error { message: result.empty_reply_error() });
@@ -1019,6 +1017,22 @@ async fn run_loop(
             if cancelled.is_cancelled() {
                 stop_reason = "cancelled".into();
                 break 'turns;
+            }
+            if !capped
+                && !silent
+                && written_call.is_none()
+                && maybe_closing_check(
+                    &mut closing,
+                    core,
+                    session_id,
+                    guard.messages(),
+                    iteration,
+                    max_iterations,
+                    policy_mode == ApprovalMode::Readonly,
+                )
+                .await
+            {
+                continue 'turns;
             }
             // The one exit a hook may refuse. The model says it is done, so an
             // approved blocking turn_end gets to check the world before that
@@ -1125,7 +1139,7 @@ async fn run_loop(
         // it. Not a gate hole: outside auto, whatever such a tool writes is
         // unapproved content, which asks on its own first call, and under
         // auto nothing asks.
-        let mut extensions_touched = false;
+        let (mut extensions_touched, mut batch_executed) = (false, false);
         // The memory accesses this iteration's calls add after these: a
         // memory written with the file tools refreshes the note below.
         let memory_seen = turn_usage.lock().unwrap_or_else(|e| e.into_inner()).memory.len();
@@ -1173,6 +1187,7 @@ async fn run_loop(
                     policy_mode: &mut policy_mode,
                     parallelism: parallel_tool_limit(settings.max_parallel_tools),
                     usage: &turn_usage,
+                    executed: &mut batch_executed,
                 };
                 if execute_readonly_batch(
                     &mut batch_ctx,
@@ -1419,6 +1434,7 @@ async fn run_loop(
                     edited |= outcome.ok && matches!(name, "edit_file" | "write_file");
                     tc.note_executed(name, &args, outcome.ok);
                 }
+                closing.record(name, executed, !outcome.ok, args["path"].as_str());
                 if executed && registry.is_mutating(name) {
                     // Any executed mutating call may have changed extension
                     // bytes, a FAILED one included: a bash command can persist
@@ -1460,10 +1476,8 @@ async fn run_loop(
 
         // Every call above executed; this only annotates the reply the model
         // reads next when the iteration repeated the previous one exactly.
-        let streak = repeats.observe(&tool_calls, guard.messages());
-        if streak >= REPEAT_NOTE_AT {
-            append_and_emit_note(core, session_id, guard.messages(), &repeated_result_note(streak));
-        }
+        closing.end_round(batch_executed);
+        repeats.note_if_repeating(core, session_id, &tool_calls, guard.messages());
         let paced = settings.request_budget_cycles.filter(|&cycles| cycles > 0.0 && settings.request_budget.is_none() && ran);
         if let Some(text) = crate::notes::round_budget_note(&mut request_budget, paced, iteration + 1, &mut budget_noted) {
             append_and_emit_note(core, session_id, guard.messages(), &text);
@@ -1802,7 +1816,7 @@ mod tests {
     use crate::compaction::{is_digest_message, DIGEST_PREFIX, KEEP_RECENT_TOKENS, MAX_DIGEST_SNIPPET_BYTES};
     use crate::notes::{
         canonical_notice, execution_policy_note, outside_approval_note, policy_notice_hash, rehydrate_policy_notices,
-        REPEAT_NOTE_MARK,
+        repeated_result_note, REPEAT_NOTE_MARK,
     };
     use crate::state::SessionData;
     use crate::stream::FLUSH_INTERVAL;
