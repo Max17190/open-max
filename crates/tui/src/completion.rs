@@ -120,7 +120,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     command("usage", "", "tokens this session sent, of which cached, and received", true),
     command("cost", "", "alias for /usage (tokens only, no prices)", true),
     command("update", "", "update to the latest release and resume this session", true),
-    command("quit", "", "exit (/exit does the same)", true),
+    command("quit", "", "exit, leaving a saved session's last answer and resume command (/exit too)", true),
 ];
 
 /// Built-ins a prompt template of the same name takes over. /diff pointed to

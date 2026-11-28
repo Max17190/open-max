@@ -108,6 +108,20 @@ pub fn summary<'a>(
     lines
 }
 
+/// The count of changed files the shell keeps once the session ends, from
+/// what `/diff` lists: None when the edit and write tools changed no line.
+pub fn exit_line<'a>(changes: impl Iterator<Item = (&'a FileChange, Option<&'a str>)>, compacted: bool) -> Option<String> {
+    let (files, _) = by_file(changes);
+    if files.is_empty() {
+        return None;
+    }
+    let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
+    let noun = if files.len() == 1 { "file" } else { "files" };
+    let bound = if files.iter().any(File::upper_bound) { "at most " } else { "" };
+    let before = if compacted { "; edits from before its compaction are not counted" } else { "" };
+    Some(format!("the edit and write tools changed {} {noun}, {bound}+{added} −{removed}{before}", files.len()))
+}
+
 /// Said when the session was compacted before it was resumed: the edits
 /// the compaction dropped left no tool block to read.
 const COMPACTED: &str = "edits from before this session's compaction are not listed";

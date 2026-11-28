@@ -71,7 +71,7 @@ while it does.
 | `/status` | Endpoint, cache, token totals, performance, privacy, and network details, and the processes commands left running |
 | `/usage` · `/cost` | What this session has spent in tokens: tokens in, of which cached, and tokens out, summed from the usage the provider reported for each request. They are read from the usage record the session keeps, one line for each request whose reply reported usage, so a resumed session shows everything it spent, each request once, and `/new` starts them again. If the record could not take a request's line (a full disk, say), a note under the totals says how many requests that arrived in this sitting they leave out. A provider that reports no usage shows "not reported", not zero. Tokens only: Open Max has no price table, so it shows no prices |
 | `/update` | Update to the latest release, then resume this session in it |
-| `/quit` · `/exit` | Exit |
+| `/quit` · `/exit` | Exit. The session runs on the alternate screen, so once it has saved a session it prints on the shell the last answer as plain text (up to 20 rows of the terminal, then how many lines it left out; `/export` in the resumed session writes them all), how many files the edit and write tools changed with their lines added and removed, as `/diff` counts them, then any processes the session's commands left running, and last the command that resumes the session. A session that saved nothing prints none of these |
 
 Turn `n` of `/rewind` is the `n`th prompt you sent that ran and stayed in
 the transcript, cut where it finished: a completion gate's refusal and

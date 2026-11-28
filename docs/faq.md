@@ -62,6 +62,15 @@ session. To keep work running on purpose, start it in a named tmux session.
 See [native execution](execution.md#signals-and-cancellation) and
 [what a session leaves running](execution.md#what-a-session-leaves-running).
 
+## What is left on the screen when a session ends?
+
+The terminal UI runs on the alternate screen, so the conversation leaves with
+it. Once a session has saved anything, ending it prints on the shell the last
+answer as plain text (up to 20 rows, with a pointer to `/export` for the rest),
+how many files the edit and write tools changed, any processes its commands
+left running, and last the command that resumes it, such as
+`openmax --session <id>`. A session that saved nothing prints none of these.
+
 ## How much memory does it use, and how fast does it start?
 
 [Development](development.md) states each target, the ratchet CI holds in its

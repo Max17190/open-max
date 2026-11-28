@@ -7761,6 +7761,108 @@ fn a_listener_held_for_the_tui_test() {
     std::thread::sleep(std::time::Duration::from_secs(60));
 }
 
+/// Run the TUI at a 60-column pty, type `keys` once its input starts, wait
+/// for each of `waits` to show, then /quit; what the shell shows once the
+/// alternate screen is left, and the exit status.
+fn tui_until_quit(project: &Path, home: &Path, keys: &[u8], waits: &[&[u8]]) -> (String, Option<i32>) {
+    let (pty, terminal) = pseudo_terminal();
+    let size = libc::winsize { ws_row: 24, ws_col: 60, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: TIOCSWINSZ reads one winsize from a live descriptor.
+    unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&terminal), libc::TIOCSWINSZ, &size) };
+    let mut child = cmd(project, home)
+        .arg("--trust-project")
+        .env("TERM", "xterm-256color")
+        .stdin(terminal.try_clone().unwrap())
+        .stdout(terminal.try_clone().unwrap())
+        .stderr(terminal)
+        .spawn()
+        .unwrap();
+    let screen = Arc::new(Mutex::new(Vec::new()));
+    let mut reader = pty.try_clone().unwrap();
+    let drained = screen.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            drained.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    let shown = |bytes: &[u8]| screen.lock().unwrap().windows(bytes.len()).any(|w| w == bytes);
+    let wait_for = |what: &[u8], child: &mut std::process::Child| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !shown(what) {
+            if std::time::Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{} never showed: {}", String::from_utf8_lossy(what), String::from_utf8_lossy(&screen.lock().unwrap()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    wait_for(b"\x1b[?u", &mut child);
+    let mut input = pty.try_clone().unwrap();
+    input.write_all(b"\x1b[?62c").unwrap();
+    input.write_all(keys).unwrap();
+    for what in waits {
+        wait_for(what, &mut child);
+    }
+    input.write_all(b"/quit\r").unwrap();
+    let status = finish_with_deadline(child).status.code();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let screen_text = String::from_utf8_lossy(&screen.lock().unwrap()).into_owned();
+    drop(pty);
+    let after = screen_text.rsplit_once("\x1b[?1049l").map(|(_, rest)| rest.to_string());
+    (after.unwrap_or_else(|| panic!("the alternate screen was never left: {screen_text:?}")), status)
+}
+
+/// The session runs on the alternate screen, so its conversation leaves with
+/// it. Once it has saved a session, the shell keeps the last answer as plain
+/// text, the count of files the edit and write tools changed, and, last, the
+/// command that resumes it. A session that saved nothing leaves nothing.
+#[test]
+fn the_tui_leaves_its_last_answer_and_resume_command_on_the_shell() {
+    let (project, home) = fresh_dirs("exit-summary-tui");
+    let answer = "Wrote the notes.\n\n\u{1b}]0;title\u{7}Read them with `cat notes.md`.";
+    let (base_url, _requests, _server) = spawn_scripted_server(vec![
+        (sse_tool_call("write_file", serde_json::json!({ "path": "notes.md", "content": "a\nb\nc\n" })), true),
+        (sse_text(answer), true),
+    ]);
+    write_settings_with_mode(&home, &base_url, "auto");
+
+    // Nothing typed: no session was saved, and nothing is added on exit to
+    // the line the trust grant prints.
+    let (shell, status) = tui_until_quit(&project, &home, b"", &[]);
+    assert_eq!(status, Some(0), "{shell:?}");
+    let added: Vec<&str> = shell.lines().filter(|l| l.contains("openmax:") && !l.contains("openmax: trusted project")).collect();
+    assert!(added.is_empty(), "{shell:?}");
+
+    let (shell, status) = tui_until_quit(&project, &home, b"write the notes\r", &[b"notes.md."]);
+    let sessions = home.join(".openmax").join("sessions");
+    let ids: Vec<String> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".messages.json").map(str::to_string))
+        .collect();
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+    assert_eq!(status, Some(0), "{shell:?}");
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let shell = shell.split_once("openmax: the last answer:").map_or("", |(_, rest)| rest);
+    assert!(!shell.contains('\u{1b}') && !shell.contains('\u{7}'), "escapes reached the shell: {shell:?}");
+    let lines: Vec<&str> = shell.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "Wrote the notes.",
+            "Read them with cat notes.md.",
+            "openmax: the edit and write tools changed 1 file, +3 −0",
+            &format!("openmax: resume this session: {} --session {}", openmax_bin(), ids[0]),
+        ],
+        "{shell:?}"
+    );
+}
+
 /// A fresh install has no endpoint, model or window. One run must name all
 /// three, because settings are read at launch: reported one at a time, each
 /// field costs an edit and a restart. It names the commands that connect a
