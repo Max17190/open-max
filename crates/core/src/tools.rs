@@ -353,16 +353,8 @@ pub fn tool_schemas() -> &'static Value {
 }
 
 /// Resolve a model-supplied path, refusing escapes from the project root.
-///
-/// A ROOT-ABSOLUTE path names itself, not a path relative to the root.
-/// Stripping its leading `/` re-rooted it: under root `/app`, `/app/x` became
-/// `/app/app/x`, and the call still reported success, so `read_file` said "No
-/// such file" for a file that existed and `write_file` landed bytes at a path
-/// the model never named. `Path::join` already does the right thing here (an
-/// absolute argument replaces the root), and the escape check below is what
-/// decides the path is allowed: absolute paths under the root resolve to
-/// themselves, and one outside is refused as an escape instead of being
-/// silently rewritten into the project.
+/// Root-absolute paths under `root` resolve to themselves via `Path::join`,
+/// while paths outside `root` or trailing-slash non-directories are rejected.
 pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel = rel.trim();
     let joined = if rel.is_empty() || rel == "." { root.to_path_buf() } else { root.join(rel) };
@@ -384,22 +376,9 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
-/// Where a file operation on `path` lands, for paths that may not exist yet
-/// (write_file targets): the deepest existing ancestor canonicalized, plus the
-/// missing tail, so traversal via `..` is caught.
-///
-/// An ancestor counts as existing when its directory holds the entry, even as
-/// a dangling symlink. `Path::exists` follows links and is false for a
-/// dangling one, so its name used to join the unresolved tail and pass the
-/// root check, and the write then followed it and created the target outside
-/// the project. A dangling link is resolved to its target instead, which is
-/// where anything created through it lands.
-///
-/// A trailing separator or `.` makes lstat follow the final link, so a link
-/// probed as `link/` looked missing and its bare name joined the tail. Each
-/// hop probes the lexically normalized path, which also covers link targets
-/// that end in a separator. Normalizing drops the separator's demand for a
-/// directory, so the returned flag reports whether any hop made it.
+/// Canonicalize the deepest existing ancestor of `path` (following dangling
+/// symlinks so writes cannot escape the root through them) plus any missing
+/// tail, and report whether any hop ended in a directory separator.
 fn canonical_target(mut path: PathBuf) -> Result<(PathBuf, bool), String> {
     // Bounds a chain or loop of dangling links, as the OS bounds link hops.
     const MAX_LINK_HOPS: usize = 40;
@@ -520,7 +499,7 @@ pub(crate) async fn execute_in_session(
             "list_dir" => list_dir(&root, &args),
             "read_file" => read_file(&root, &args, caps, &task_cancel),
             "write_file" => write_file(&root, &args),
-            "edit_file" => edit_file(&root, &args),
+            "edit_file" => edit_file(&root, &args, &task_cancel),
             "glob" => glob_tool(&root, &args),
             "grep" => grep_tool(&root, &args),
             other => ToolOutcome::err(format!(
@@ -1561,11 +1540,12 @@ fn similarity_ceiling(text: &str, key: &str, key_bytes: &[u32; 256]) -> f64 {
     }
 }
 
-fn closest_line_hint(content: &str, old_string: &str) -> String {
-    closest_line_hint_until(content, old_string, Instant::now() + DIFF_BUDGET)
-}
-
-fn closest_line_hint_until(content: &str, old_string: &str, deadline: Instant) -> String {
+fn closest_line_hint_until(
+    content: &str,
+    old_string: &str,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> String {
     let needle = old_string.lines().next().unwrap_or(old_string);
     let key = hint_text(needle);
     let key_bytes = byte_counts(key);
@@ -1575,7 +1555,7 @@ fn closest_line_hint_until(content: &str, old_string: &str, deadline: Instant) -
     for (i, line) in content.lines().enumerate() {
         // Every line before `i` was compared by diff or ceiling, so the hint names
         // at least one even when no line shares a byte with the needle.
-        if i > 0 && Instant::now() > deadline {
+        if i > 0 && (cancel.is_cancelled() || Instant::now() > deadline) {
             cut_at = Some(i);
             break;
         }
@@ -1607,25 +1587,33 @@ fn strip_line_ending(s: &str) -> &str {
 }
 
 /// Anchor a multiline edit miss on a unique line (line 1 first, then the longest
-/// unique line in the block) and show the differing source lines for direct retry.
-fn anchored_edit_hint(content: &str, old_string: &str) -> Option<String> {
-    let expected: Vec<&str> = old_string.split_inclusive('\n').collect();
-    if expected.len() < 2 {
+/// unique line in the block) in O(N + M) time under a shared deadline and cancel token.
+fn anchored_hint(content: &str, old: &str, until: Instant, cancel: &CancelToken) -> Option<String> {
+    let expected: Vec<&str> = old.split_inclusive('\n').collect();
+    if expected.len() < 2 || cancel.is_cancelled() || Instant::now() >= until {
         return None;
     }
+    let stopped = |i: usize| i & 1023 == 0 && (cancel.is_cancelled() || Instant::now() >= until);
     let actual: Vec<&str> = content.split_inclusive('\n').collect();
     let first = expected[0];
-    let mut first_ambiguous = false;
-    let mut start = None;
+    let (mut first_ambiguous, mut start) = (false, None);
     if !first.trim().is_empty() {
-        let mut hits = actual.iter().enumerate().filter(|&(_, &l)| l.ends_with(first));
-        if let Some((idx, &line)) = hits.next() {
-            if hits.next().is_some() || line.trim() != first.trim() {
-                first_ambiguous = true;
-            } else if line == first {
-                start = Some(idx);
+        let mut hit = None;
+        for (idx, &line) in actual.iter().enumerate() {
+            if stopped(idx) {
+                return None;
             }
+            if !line.ends_with(first) {
+                continue;
+            }
+            if hit.is_some() || line.trim() != first.trim() {
+                first_ambiguous = true;
+                hit = None;
+                break;
+            }
+            hit = Some((idx, line));
         }
+        start = hit.and_then(|(idx, line)| (line == first).then_some(idx));
     }
     if start.is_none() {
         let mut cands: Vec<(usize, &str)> = expected
@@ -1635,20 +1623,47 @@ fn anchored_edit_hint(content: &str, old_string: &str) -> Option<String> {
             .filter(|&(ei, exp)| !exp.trim().is_empty() && !(ei == 0 && first_ambiguous))
             .collect();
         cands.sort_by_key(|&(ei, exp)| (std::cmp::Reverse(exp.trim().len()), ei));
-        let find_anchor = |exact: bool| {
-            cands.iter().find_map(|&(ei, exp)| {
-                let needle = if exact { strip_line_ending(exp) } else { exp.trim() };
-                let mut hits = actual.iter().enumerate().filter(|&(_, &l)| {
-                    if exact { strip_line_ending(l) == needle } else { l.trim() == needle }
+        use std::collections::HashMap;
+        let mut exact: HashMap<&str, Option<Option<usize>>> = HashMap::with_capacity(cands.len());
+        let mut trimmed: HashMap<&str, Option<Option<usize>>> = HashMap::with_capacity(cands.len());
+        for (i, &(_, exp)) in cands.iter().enumerate() {
+            if stopped(i) {
+                return None;
+            }
+            exact.insert(strip_line_ending(exp), None);
+            trimmed.insert(exp.trim(), None);
+        }
+        if !exact.is_empty() {
+            for (fi, &line) in actual.iter().enumerate() {
+                if stopped(fi) {
+                    return None;
+                }
+                let raw = strip_line_ending(line);
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                for (map, key) in [(&mut exact, raw), (&mut trimmed, t)] {
+                    if let Some(s) = map.get_mut(key) {
+                        *s = Some(s.is_none().then_some(fi));
+                    }
+                }
+            }
+            start = [&exact, &trimmed]
+                .into_iter()
+                .zip([strip_line_ending as fn(&str) -> &str, str::trim])
+                .find_map(|(map, key)| {
+                    cands
+                        .iter()
+                        .find_map(|&(ei, exp)| map.get(key(exp)).copied().flatten().flatten()?.checked_sub(ei))
                 });
-                let (fi, _) = hits.next()?;
-                if hits.next().is_none() { fi.checked_sub(ei) } else { None }
-            })
-        };
-        start = find_anchor(true).or_else(|| find_anchor(false));
+        }
     }
     let start = start?;
     for (k, &exp) in expected.iter().enumerate() {
+        if stopped(k) {
+            return None;
+        }
         let line_no = start + k;
         let Some(&line) = actual.get(line_no) else {
             return Some(format!(
@@ -1737,7 +1752,7 @@ fn replacements(args: &Value) -> Result<Vec<(String, String, bool)>, String> {
 /// same changes nothing, so it is left out and named, and the call is refused
 /// only when every one is such. The result is the summary line, as
 /// write_file's is: it resends none of the file.
-fn edit_file(root: &Path, args: &Value) -> ToolOutcome {
+fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
     let Some(rel) = file_path_arg(args) else {
         return ToolOutcome::err("missing required argument: path");
     };
@@ -1840,9 +1855,19 @@ fn edit_file(root: &Path, args: &Value) -> ToolOutcome {
             ));
         }
         if count == 0 {
+            let deadline = Instant::now() + DIFF_BUDGET;
             let mixed_endings = crlf > 0 && crlf < lf && old_string.contains('\n');
-            let anchored = if mixed_endings { None } else { anchored_edit_hint(&old, old_string) };
-            let mut hint = anchored.unwrap_or_else(|| closest_line_hint(&old, old_string));
+            let anchored = (!mixed_endings)
+                .then(|| anchored_hint(&old, old_string, deadline, cancel))
+                .flatten();
+            let mut hint = if cancel.is_cancelled() {
+                return ToolOutcome::err("tool cancelled by user");
+            } else {
+                anchored.unwrap_or_else(|| closest_line_hint_until(&old, old_string, deadline, cancel))
+            };
+            if cancel.is_cancelled() {
+                return ToolOutcome::err("tool cancelled by user");
+            }
             if mixed_endings {
                 hint.push_str(&format!(
                     " Note: {rel} mixes CRLF and LF line endings, which read_file does not show, so a multi-line old_string must match each line ending exactly; edit one line at a time or rewrite the file with write_file."
@@ -3534,6 +3559,11 @@ mod tests {
     /// read_file in a call nothing cancels.
     fn read_file(root: &Path, args: &Value) -> ToolOutcome {
         super::read_file(root, args, OutputCaps::default(), &CancelToken::default())
+    }
+
+    /// edit_file in a call nothing cancels.
+    fn edit_file(root: &Path, args: &Value) -> ToolOutcome {
+        super::edit_file(root, args, &CancelToken::default())
     }
 
     /// A bash call in a session of its own, which no result has yet told
@@ -5914,6 +5944,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Anchored miss diagnostics run in O(N + M) time on large stale blocks and
+    /// stop immediately on cancellation or an expired shared deadline.
+    #[test]
+    fn anchored_edit_hint_scales_linearly_and_honors_cancel_and_deadline() {
+        let big_file: String = (0..5_000).map(|i| format!("let file_line_{i} = {i};\n")).collect();
+        let big_stale: String = (0..500).map(|i| format!("let stale_line_{i} = {i};\n")).collect();
+        let active = CancelToken::default();
+
+        let t0 = Instant::now();
+        let none = anchored_hint(&big_file, &big_stale, Instant::now() + Duration::from_secs(5), &active);
+        assert!(none.is_none());
+        assert!(t0.elapsed() < Duration::from_millis(250), "5000x500 stale scan took {:?}", t0.elapsed());
+
+        let mut with_tail_anchor = big_stale.clone();
+        with_tail_anchor.push_str("let file_line_4999 = 4999;\n");
+        let t1 = Instant::now();
+        let hit = anchored_hint(&big_file, &with_tail_anchor, Instant::now() + Duration::from_secs(5), &active);
+        assert!(t1.elapsed() < Duration::from_millis(250), "5000x501 anchored scan took {:?}", t1.elapsed());
+        let hit = hit.expect("unique trailing anchor should align block");
+        assert!(hit.starts_with("old_string not found. First difference at line 4500."), "{hit}");
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert!(anchored_hint(&big_file, &with_tail_anchor, expired, &active).is_none());
+
+        let cancelled = CancelToken::default();
+        cancelled.cancel();
+        assert!(
+            anchored_hint(&big_file, &with_tail_anchor, Instant::now() + Duration::from_secs(5), &cancelled)
+                .is_none()
+        );
+        let root = temp_project();
+        std::fs::write(root.join("big.rs"), &big_file).unwrap();
+        let out = super::edit_file(
+            &root,
+            &json!({"path": "big.rs", "old_string": with_tail_anchor, "new_string": "x"}),
+            &cancelled,
+        );
+        assert!(!out.ok && out.output == "tool cancelled by user", "{}", out.output);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A character diff is quadratic in line length, so scoring a whole
     /// megabyte line on an edit miss runs for minutes inside a call that
     /// cancellation waits for. Each line is scored on a bounded prefix,
@@ -5956,10 +6027,11 @@ mod tests {
     fn a_closest_match_scan_past_its_deadline_names_the_lines_it_compared() {
         let content = "fn alpha() {}\nfn beta() {}\nfn almost_match() {}\n";
         let needle = "fn almost_matched() {}";
-        let hint = closest_line_hint_until(content, needle, Instant::now() + Duration::from_secs(60));
+        let none = CancelToken::default();
+        let hint = closest_line_hint_until(content, needle, Instant::now() + Duration::from_secs(60), &none);
         assert!(hint.contains("Closest match is at line 3"), "{hint}");
         let expired = Instant::now() - Duration::from_millis(1);
-        let hint = closest_line_hint_until(content, needle, expired);
+        let hint = closest_line_hint_until(content, needle, expired, &none);
         assert!(hint.contains("Closest match in lines 1-1 is at line 1"), "{hint}");
         assert!(hint.contains("Read the file around that line"), "{hint}");
     }
@@ -5972,8 +6044,9 @@ mod tests {
     fn a_closest_match_scan_stops_at_its_deadline_when_no_line_shares_a_byte() {
         let content: String = (0..1_000).map(|i| format!("fn f{i}() {{}}\n")).collect();
         let expired = Instant::now() - Duration::from_millis(1);
+        let none = CancelToken::default();
         for needle in ["   \nfn missing() {}", "日本語"] {
-            let hint = closest_line_hint_until(&content, needle, expired);
+            let hint = closest_line_hint_until(&content, needle, expired, &none);
             assert!(hint.contains("Closest match in lines 1-1 is at line 1"), "{needle:?}: {hint}");
         }
     }
@@ -6652,7 +6725,7 @@ mod tests {
         let file = root.join("sample.rs");
         std::fs::write(&file, "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n").unwrap();
         // Model copies `read_file` numbered lines into both old_string and new_string.
-        let out = super::edit_file(
+        let out = edit_file(
             &root,
             &json!({
                 "path": "sample.rs",
@@ -6663,7 +6736,7 @@ mod tests {
         assert!(out.ok, "{}", out.output);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {\n    let x = 2;\n    println!(\"{x}\");\n}\n");
         // Also works with `grep`-style `N: ` prefixes when new_string has no prefixes.
-        let out2 = super::edit_file(
+        let out2 = edit_file(
             &root,
             &json!({
                 "path": "sample.rs",
@@ -6674,7 +6747,7 @@ mod tests {
         assert!(out2.ok, "{}", out2.output);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {\n    let x = 3;\n    println!(\"{x}\");\n}\n");
         // Empty stripped old_string is rejected even under replace_all.
-        let empty = super::edit_file(
+        let empty = edit_file(
             &root,
             &json!({
                 "path": "sample.rs",
@@ -6687,7 +6760,7 @@ mod tests {
         // Unnumbered replacement starting with a real number preserves that number.
         let report = root.join("report.txt");
         std::fs::write(&report, "old\n").unwrap();
-        let out3 = super::edit_file(
+        let out3 = edit_file(
             &root,
             &json!({
                 "path": "report.txt",
@@ -6698,7 +6771,7 @@ mod tests {
         assert!(out3.ok, "{}", out3.output);
         assert_eq!(std::fs::read_to_string(&report).unwrap(), "2026 report\n");
         // Numbered empty replacement clears the line rather than writing the prefix.
-        let out4 = super::edit_file(
+        let out4 = edit_file(
             &root,
             &json!({
                 "path": "report.txt",
