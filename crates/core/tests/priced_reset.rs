@@ -33,6 +33,15 @@ fn tool_reply(id: &str, name: &str, arguments: Value, prompt_tokens: usize) -> W
     reply(call, "tool_calls", prompt_tokens)
 }
 
+fn parallel_readonly(prefix: &str, name: &str, args: Value, prompt_tokens: usize) -> WireReply {
+    let args = args.to_string();
+    let call = json!({"tool_calls":[
+        {"index":0,"id":format!("{prefix}a"),"type":"function","function":{"name":name,"arguments":args}},
+        {"index":1,"id":format!("{prefix}b"),"type":"function","function":{"name":name,"arguments":args}}
+    ]});
+    reply(call, "tool_calls", prompt_tokens)
+}
+
 fn text_reply(content: &str, prompt_tokens: usize) -> WireReply {
     reply(json!({"content":content}), "stop", prompt_tokens)
 }
@@ -89,6 +98,7 @@ async fn run_seeded(
     sessions::write_atomic(&data.join("providers.json"), providers.to_string()).unwrap();
     open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
     sessions::write_atomic(&project.join("a.txt"), "old-value\n").unwrap();
+    sessions::write_atomic(&project.join("big.txt"), format!("{}\n", "z".repeat(160)).repeat(180)).unwrap();
     let (core, mut rx) = Core::new(data).unwrap();
     let id = sessions::create(&core, project.display().to_string()).unwrap().id;
     assert!(sessions::save_messages(&core, &id, &messages, &mut 0, true));
@@ -301,4 +311,28 @@ async fn cliff_strips_tail_reasoning_except_on_deepseek() {
     let ds_after = ds_events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
     assert!(ds_after > 15_000, "DeepSeek cliff must keep tail reasoning: tokens_after={ds_after}");
     assert!(ds_requests[4].to_string().contains("reasoning_content"), "DeepSeek wire tail must preserve reasoning_content");
+}
+
+/// Concurrent read-only batches (2x read_file / 2x grep in one response) settle
+/// rent after an edit and advance cooldown once per round (never zero, never twice).
+#[tokio::test]
+async fn parallel_readonly_batches_settle_rent_and_advance_cooldown_once_per_round() {
+    let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let mut turns = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 60_000),
+        parallel_readonly("r1_", "read_file", json!({"path": "a.txt"}), 60_000),
+        parallel_readonly("r2_", "read_file", json!({"path": "a.txt"}), 60_000),
+        text_reply("Notes 1: after parallel reads.", 60_000),
+    ];
+    // 8 pure parallel read-only rounds (each running 2x grep on big.txt so context grows past
+    // the 48k floor without inflating dropped_reads) must advance cooldown once per round
+    // (not 0 and not 2), firing cut #2 right after round 8.
+    for i in 0..8 {
+        turns.push(parallel_readonly(&format!("c{i}_"), "grep", json!({"pattern": "zzzz", "path": "big.txt"}), 65_000));
+    }
+    turns.push(text_reply("Notes 2: after 8 parallel readonly rounds.", 65_000));
+    turns.push(text_reply("done", 12_000));
+    let (requests, events) = run(Some(prices), None, turns).await;
+    assert_eq!(asks(&requests), vec![3, 12], "parallel batches accrue rent for cut #1 and tick cooldown once per round for cut #2");
+    assert_eq!(compacted_count(&events), 2);
 }

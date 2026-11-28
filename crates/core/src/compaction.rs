@@ -1364,12 +1364,26 @@ impl TurnCompaction {
         }
     }
 
-    /// Record a tool call that actually executed (excluding denied or declined calls).
-    pub fn note_executed(&mut self, name: &str, args: &Value, ok: bool) {
-        self.rent += std::mem::take(&mut self.pending_rent);
-        if std::mem::take(&mut self.pending_round) { self.cooldown = self.cooldown.saturating_sub(1); }
-        self.has_edit |= (ok && matches!(name, "edit_file" | "write_file"))
+    /// Record a serial tool call that actually executed (excluding denied or
+    /// declined calls). Returns true if a file-editing tool succeeded.
+    pub fn note_executed(&mut self, name: &str, args: &Value, ok: bool) -> bool {
+        self.end_round(true);
+        let file_edit = ok && matches!(name, "edit_file" | "write_file");
+        self.has_edit |= file_edit
             || (name == "bash" && args.get("command").and_then(Value::as_str).is_some_and(is_workspace_write_cmd));
+        file_edit
+    }
+
+    /// Settle pending cliff rent and cooldown once any call in the round executed
+    /// (covering both serial execution and concurrent read-only batches).
+    pub fn end_round(&mut self, executed: bool) {
+        if !executed {
+            return;
+        }
+        self.rent += std::mem::take(&mut self.pending_rent);
+        if std::mem::take(&mut self.pending_round) {
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
     }
 
     pub fn on_cut(&mut self, forced: bool, cliff: bool) {

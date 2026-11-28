@@ -719,13 +719,13 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // tail reasoning stripping), warm-cache closing verification, waking
     // foreground `sleep` polls early when tracked detached processes exit, and
     // pure-Rust ingestion-time downscaling of oversized PNG and JPEG images
-    // raise the baseline to 36,764 and the ceiling to 36,785.
-    const BASELINE: usize = 36_764;
+    // raise the baseline to 36,776 and the ceiling to 36,800.
+    const BASELINE: usize = 36_776;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 36_785;
+    const CEILING: usize = 36_800;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

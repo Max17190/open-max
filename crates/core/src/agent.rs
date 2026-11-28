@@ -1431,8 +1431,7 @@ async fn run_loop(
                     count_usage(&turn_usage, &registry, project_root, name, &args, outcome.ok);
                     // A command that ran after a file change, whatever its exit, sets a paced budget.
                     ran |= edited && name == "bash" && args["command"].is_string();
-                    edited |= outcome.ok && matches!(name, "edit_file" | "write_file");
-                    tc.note_executed(name, &args, outcome.ok);
+                    edited |= tc.note_executed(name, &args, outcome.ok);
                 }
                 closing.record(name, executed, !outcome.ok, args["path"].as_str());
                 if executed && registry.is_mutating(name) {
@@ -1477,6 +1476,7 @@ async fn run_loop(
         // Every call above executed; this only annotates the reply the model
         // reads next when the iteration repeated the previous one exactly.
         closing.end_round(batch_executed);
+        tc.end_round(batch_executed);
         repeats.note_if_repeating(core, session_id, &tool_calls, guard.messages());
         let paced = settings.request_budget_cycles.filter(|&cycles| cycles > 0.0 && settings.request_budget.is_none() && ran);
         if let Some(text) = crate::notes::round_budget_note(&mut request_budget, paced, iteration + 1, &mut budget_noted) {
