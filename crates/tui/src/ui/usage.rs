@@ -72,6 +72,19 @@ impl Totals {
     }
 }
 
+/// What the totals leave out, when that can be known: the core writes the
+/// record best effort (a full disk drops a line, and a session no longer
+/// indexed takes none), so a sitting that received usage for more of the
+/// session's requests than the record holds names the shortfall rather
+/// than pass the record's sums off as complete.
+pub fn shortfall(recorded: u64, received: u64) -> Option<String> {
+    let missing = received.checked_sub(recorded).filter(|missing| *missing > 0)?;
+    let requests = if missing == 1 { "request" } else { "requests" };
+    Some(format!(
+        "the session's usage record lacks at least {missing} {requests} whose usage arrived in this sitting, so these totals leave them out"
+    ))
+}
+
 /// A token count with thousands separators: `1,234,567`.
 pub fn exact(n: u64) -> String {
     let digits = n.to_string();
@@ -112,5 +125,9 @@ mod tests {
         assert_eq!(restored.rows()[1].1, "40 (10%)");
         assert_eq!(restored.rows()[2].1, "12");
         assert_eq!(exact(1_234_567), "1,234,567");
+        assert_eq!(shortfall(3, 3), None);
+        assert_eq!(shortfall(5, 2), None, "requests from before this sitting are in the record only");
+        assert!(shortfall(1, 2).unwrap().contains("at least 1 request whose"));
+        assert!(shortfall(0, 3).unwrap().contains("at least 3 requests whose"));
     }
 }

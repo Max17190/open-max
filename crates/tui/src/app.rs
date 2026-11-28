@@ -392,6 +392,10 @@ pub struct App {
     budget: Option<(usize, usize)>,
     /// Prompt-cache hit rate of the last completion, from server usage.
     cache_pct: Option<u8>,
+    /// How many usage events this app has received for a session, keyed
+    /// by its id: never added to the totals, only held against the usage
+    /// record to tell when the record lacks a request.
+    usage_received: Option<(String, u64)>,
     quit_armed: bool,
     spinner_i: usize,
     tick_i: u64,
@@ -819,6 +823,7 @@ impl App {
             last_assistant_response: None,
             budget: None,
             cache_pct: None,
+            usage_received: None,
             quit_armed: false,
             spinner_i: 0,
             tick_i: 0,
@@ -887,18 +892,25 @@ impl App {
         }
     }
 
-    /// What the open session has spent, summed from its usage record when
-    /// /usage, /cost or /status asks (one small read per command, never on
-    /// the frame path); nothing before a session exists. The record alone,
-    /// never live usage events on top of it: the core writes a request's
-    /// line before it sends that request's event, so adding events to a
-    /// record read at resume counted twice each request whose event had not
-    /// reached the app yet.
-    fn session_tokens(&self) -> usage::Totals {
-        self.session_id
-            .as_deref()
-            .map(|id| usage::Totals::from_records(&sessions::load_usage(&self.core, id)))
-            .unwrap_or_default()
+    /// What the open session has spent, as /usage, /cost and /status show
+    /// it: summed from its usage record when the command runs (one small
+    /// read per command, never on the frame path); nothing before a session
+    /// exists. The record alone, never live usage events on top of it: the
+    /// core writes a request's line before it sends that request's event, so
+    /// adding events to a record read at resume counted twice each request
+    /// whose event had not reached the app yet. The events only tell when
+    /// the record lacks a request, which a dim line then says.
+    fn session_token_lines(&self) -> Vec<Line<'static>> {
+        let Some(id) = self.session_id.as_deref() else {
+            return usage::Totals::default().rows().iter().map(|(label, value)| kv(label, value)).collect();
+        };
+        let totals = usage::Totals::from_records(&sessions::load_usage(&self.core, id));
+        let mut lines: Vec<Line<'static>> = totals.rows().iter().map(|(label, value)| kv(label, value)).collect();
+        let received = self.usage_received.as_ref().filter(|(seen, _)| seen == id).map_or(0, |(_, n)| *n);
+        if let Some(note) = usage::shortfall(totals.requests, received) {
+            lines.push(Line::from(Span::styled(format!("  {note}"), Style::default().fg(theme::DIM))));
+        }
+        lines
     }
 
     /// Re-render a persisted session compactly on --continue.
@@ -2811,7 +2823,7 @@ impl App {
                     ),
                     kv("cache", &cache),
                 ];
-                block.extend(self.session_tokens().rows().iter().map(|(label, value)| kv(label, value)));
+                block.extend(self.session_token_lines());
                 block.extend([
                     kv("ttft", &ttft),
                     kv("throughput", &throughput),
@@ -2842,8 +2854,7 @@ impl App {
                 Err(why) => self.note(&why),
             },
             "usage" | "cost" => {
-                let mut block: Vec<Line<'static>> =
-                    self.session_tokens().rows().iter().map(|(label, value)| kv(label, value)).collect();
+                let mut block = self.session_token_lines();
                 block.push(Line::from(Span::styled(
                     "  summed from the usage the provider reported for each request of this session; no prices, since Open Max has no price table",
                     Style::default().fg(theme::DIM),
@@ -3137,6 +3148,12 @@ impl App {
                 self.dirty.mark_chrome();
             }
             AgentEvent::Usage { prompt_tokens, cached_tokens, .. } => {
+                if let Some(id) = self.session_id.as_deref() {
+                    match &mut self.usage_received {
+                        Some((seen, received)) if seen == id => *received += 1,
+                        slot => *slot = Some((id.to_string(), 1)),
+                    }
+                }
                 self.cache_pct = match cached_tokens {
                     Some(c) if prompt_tokens > 0 => {
                         Some(((c as f64 / prompt_tokens as f64) * 100.0).round() as u8)

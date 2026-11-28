@@ -66,7 +66,7 @@ while it does.
 | `/export [path]` | Write the transcript as markdown (default `openmax-<session>.md` in the project) |
 | `/<template> [args]` | Run a prompt template from `.agents/prompts/` |
 | `/status` | Endpoint, cache, token totals, performance, privacy, and network details, and the processes commands left running |
-| `/usage` · `/cost` | What this session has spent in tokens: tokens in, of which cached, and tokens out, summed from the usage the provider reported for each request. They are read from the usage record the session keeps, one line for each request whose reply reported usage, so a resumed session shows everything it spent, each request once, and `/new` starts them again. A provider that reports no usage shows "not reported", not zero. Tokens only: Open Max has no price table, so it shows no prices |
+| `/usage` · `/cost` | What this session has spent in tokens: tokens in, of which cached, and tokens out, summed from the usage the provider reported for each request. They are read from the usage record the session keeps, one line for each request whose reply reported usage, so a resumed session shows everything it spent, each request once, and `/new` starts them again. If the record could not take a request's line (a full disk, say), a note under the totals says how many requests that arrived in this sitting they leave out. A provider that reports no usage shows "not reported", not zero. Tokens only: Open Max has no price table, so it shows no prices |
 | `/update` | Update to the latest release, then resume this session in it |
 | `/quit` · `/exit` | Exit |
 
