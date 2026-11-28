@@ -708,7 +708,7 @@ async fn run_loop(
     // The soft request budget: said before the prompt, or set from the turn's pace (`request_budget_cycles`, unless `request_budget` is set, 0 included) on the first round that runs a command after a file change, then at its marks. Both count the loop's requests, as the marks always have: a retry of one request is not another. It ends nothing.
     let (mut request_budget, mut budget_noted, mut edited, mut ran) = (settings.request_budget.filter(|&budget| budget > 0), 0, false, false);
     if let Some(budget) = request_budget { insert_startup_note(core, session_id, guard.messages(), crate::notes::request_budget_start_note(budget, 0, &mut budget_noted)); }
-    let (mut repeats, mut closing) = (RepeatTracker::default(), ClosingCheck::default());
+    let (mut repeats, mut closing) = (RepeatTracker::default(), ClosingCheck::new(project_root));
     let mut text_calls = 0;
     // Cut replies with no call since the last uncut reply, and a silent reply asked again.
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
