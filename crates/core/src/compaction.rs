@@ -26,23 +26,14 @@ pub(crate) const DIGEST_PREFIX: &str = "[context note:";
 const MAX_DIGEST_PATHS_FRESH: usize = 8;
 const MAX_DIGEST_PATHS: usize = 12;
 const MAX_DIGEST_TOOLS: usize = 16;
-/// Per-entry caps on what those fields accept, enforced at record and absorb
-/// time: anything longer is not a real path or tool name (the registry caps
-/// names at 64 ASCII chars), and one pathological call must not blow the
-/// note past `DIGEST_NOTE_ALLOWANCE_TOKENS`, which is derived from these
-/// caps. Denominated in BYTES, like every cap feeding the note: the token
-/// estimator is bytes/4, so a char-denominated cap would let multibyte
-/// fields cost up to four times what the allowance reserves.
+/// Byte caps on recorded paths and tool names (matching the bytes/4 token estimator
+/// so multibyte values cannot exceed `DIGEST_NOTE_ALLOWANCE_TOKENS`).
 const MAX_DIGEST_PATH_BYTES: usize = 256;
 const MAX_DIGEST_TOOL_BYTES: usize = 64;
 /// Byte cap on one recorded user-goal snippet, same denomination as above.
 pub(crate) const MAX_DIGEST_SNIPPET_BYTES: usize = 120;
-/// Byte cap on the prompts of later turns a note carries word for word, all
-/// of them together: the newest that fit, oldest dropped first, and a newest
-/// one past the cap is cut short and marked. Instructions given after the
-/// original request are what a summary loses most often, and the archive the
-/// note names keeps every byte of the rest. They take their room from the
-/// notes' cap (`prompts_room`), so the note's bound does not move.
+/// Total byte cap for verbatim later user prompts in a context note (newest fit
+/// first, drawn from `prompts_room`; the archive retains everything dropped).
 const MAX_DIGEST_PROMPT_BYTES: usize = 1_000;
 /// What introduces those prompts in the note.
 const PROMPTS_LABEL: &str = "Later requests from the user, word for word, oldest first: ";
@@ -121,11 +112,8 @@ impl CompactionDigest {
         }
     }
 
-    /// Deterministic carry-forward: a later prune drops the previous digest
-    /// note, and its prose would otherwise be the only carrier of the paths
-    /// and tools it condensed. Unioning the structured fields from the
-    /// previous compaction record keeps addresses intact across any number of
-    /// prunes by code, not through the summarizer, which paraphrases.
+    /// Union structured paths/tools/prompts from a dropped prior digest so
+    /// addresses survive across prunes without relying on summary prose.
     fn absorb_prior(&mut self, prior: &sessions::CompactionRecord) {
         // Older than anything this cut removed. Uncapped here: the note's
         // cap keeps the newest, and the record keeps what the note shows.
@@ -255,23 +243,10 @@ pub(crate) fn notes_messages(client: &ChatClient, sent: &[ChatMessage]) -> Vec<C
     messages
 }
 
-/// The notes the session's own model writes before a cut. The request is
-/// `sent`, the transcript the next request would send, and `NOTES_ASK`, with
-/// the turn's tools: it extends the request before it, so a prompt cache
-/// serves all of it but the newest results and the ask. Only the
-/// reply's text is taken, or, when a reply that ended on its own has no
-/// text and no call, its reasoning. A call never runs, and a reply with one gives no notes, text or not: on the
-/// reset's first ask (`first`) it is asked once more, ending in `NOTES_ONLY`, which spends the reset's asks.
-/// Nothing of this exchange is stored or shown. An empty reply, an error, a cancel, a cut stream or a request
-/// the spend ceiling refuses gives no notes too: the error says which, so a cut can report why it had none.
-///
-/// Like every turn request it has no overall deadline, only the client's
-/// silence timeout: the notes are a full reply at the reply limit, which a
-/// slow route takes minutes to write, and a deadline there would trade the
-/// notes for the digest on every slow route.
-///
-/// The request is billed like any other: a ledger that advertises what each
-/// request cost cannot omit the one the harness makes on its own behalf.
+/// Request handoff notes from the model on the same cached prefix (`sent` +
+/// `NOTES_ASK` + tools) before a cut. Retries once with `NOTES_ONLY` if the
+/// first reply attempts a tool call; billed like any turn request, using only
+/// the client's silence timeout, and returns an error reason on any failure.
 async fn summarize_compaction(
     ctx: &CompactionCtx<'_>,
     sent: &[ChatMessage],
@@ -734,28 +709,17 @@ fn restored_prompt<'a>(kept: &[ChatMessage], dropped: &'a [ChatMessage]) -> Opti
     if kept.iter().any(|m| m.effort.is_some()) { None } else { dropped.iter().rev().find(|m| m.effort.is_some()) }
 }
 
-/// True when the frozen schemas fill the window on their own. The schema cost
-/// is constant per request, so here no transcript fits, not even an empty
-/// one. Pruning is pure loss: it would drop history to the floor, emit a
-/// digest, pay a summarization request, and still be over, every single turn.
+/// True when frozen tool schemas alone fill the request budget.
 pub(crate) fn schemas_exceed_budget(budget: usize, schema_tokens: usize) -> bool {
     schema_tokens >= budget
 }
 
-/// True when the frozen schemas reach PRUNE_TARGET_PCT of the budget. Below
-/// the window they still leave room for a transcript, so compaction keeps
-/// working; what is gone is the room a cut leaves for the turns after it.
-/// Either way the session is degraded and says so once.
+/// True when frozen tool schemas reach `PRUNE_TARGET_PCT` of the request budget.
 pub(crate) fn schemas_outgrow_budget(budget: usize, schema_tokens: usize) -> bool {
     schema_tokens >= budget * PRUNE_TARGET_PCT / 100
 }
 
-/// Floor for the `compaction_tokens` setting. A cut keeps at most a quarter
-/// of the trigger, so the gap after it is most of the trigger; below this
-/// floor the gap is too small to buy append-only turns, and the session would
-/// cut again (and pay another notes request) every few iterations. In the
-/// setting's own real tokens, like the conversation the gap has to hold; see
-/// `requested_trigger`.
+/// Real-token floor for `compaction_tokens` so each cut buys append-only turns.
 const COMPACTION_TOKENS_FLOOR: usize = 20_000;
 
 /// The trigger a `compaction_tokens` setting asks for, in estimator units:
@@ -776,7 +740,7 @@ pub(crate) fn turn_ceiling(configured: usize, context_tokens: usize, resets: u32
 }
 
 /// Default cap on priced cliff compactions per turn when `compaction_max_resets` is unset.
-const DEFAULT_MAX_PRICED_RESETS: u32 = 2;
+const DEFAULT_MAX_PRICED_RESETS: u32 = 3;
 /// Hard cap on pre-tier-cliff compactions per turn when `long_above` is configured.
 const MAX_TIER_RESETS: u32 = 4;
 /// Default tail keep target (real tokens) for a priced cliff cut when `compaction_keep_tokens` is unset.
@@ -1229,6 +1193,9 @@ pub(crate) struct TurnCompaction {
     rent: f64,
     pending_rent: f64,
     pending_round: bool,
+    round_executed: bool,
+    round_failed: bool,
+    consec_fail_rounds: u8,
     cooldown: u32,
     last_rebuilt: usize,
     last_a: usize,
@@ -1331,6 +1298,7 @@ impl TurnCompaction {
                 && self.has_edit
                 && self.cooldown == 0
                 && c >= CLIFF_MIN_TOKENS
+                && (self.consec_fail_rounds == 0 || self.consec_fail_rounds >= 3 || c >= CLIFF_MIN_TOKENS * 2)
                 && reset_due(&prices, self.rent, c, q, pinned, a, e, self.mean_output());
             if (tier_due || rent_due) && !self.in_cut_retry && self.soft_spent.is_none() && before > 1 && can_prune(messages) {
                 self.tier_cut_pending = tier_due;
@@ -1349,7 +1317,7 @@ impl TurnCompaction {
     ) {
         self.has_edit |= edited;
         let active = !self.in_cut_retry && !tool_calls.is_empty();
-        (self.pending_rent, self.pending_round) = (0.0, active);
+        (self.pending_rent, self.pending_round, self.round_executed, self.round_failed) = (0.0, active, false, false);
         let mut step_growth = 0usize;
         if let Some(u) = usage {
             let pt = u.prompt_tokens as usize;
@@ -1383,26 +1351,33 @@ impl TurnCompaction {
         }
     }
 
-    /// Record a serial tool call that actually executed (excluding denied or
-    /// declined calls). Returns true if a file-editing tool succeeded.
+    fn settle_pending(&mut self) {
+        self.rent += std::mem::take(&mut self.pending_rent);
+        if std::mem::take(&mut self.pending_round) {
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+    }
+
+    /// Record an executed serial tool call. Returns true if a file-editing tool succeeded.
     pub fn note_executed(&mut self, name: &str, args: &Value, ok: bool) -> bool {
-        self.end_round(true);
+        self.round_executed = true;
+        self.round_failed |= !ok;
+        self.settle_pending();
         let file_edit = ok && matches!(name, "edit_file" | "write_file");
         self.has_edit |= file_edit
             || (name == "bash" && args.get("command").and_then(Value::as_str).is_some_and(is_workspace_write_cmd));
         file_edit
     }
 
-    /// Settle pending cliff rent and cooldown once any call in the round executed
-    /// (covering both serial execution and concurrent read-only batches).
-    pub fn end_round(&mut self, executed: bool) {
+    /// Settle pending cliff rent, cooldown, and consecutive failure rounds once any call executed.
+    pub fn end_round(&mut self, batch_executed: bool, batch_failed: bool) {
+        let executed = std::mem::take(&mut self.round_executed) || batch_executed;
+        let failed = std::mem::take(&mut self.round_failed) || batch_failed;
         if !executed {
             return;
         }
-        self.rent += std::mem::take(&mut self.pending_rent);
-        if std::mem::take(&mut self.pending_round) {
-            self.cooldown = self.cooldown.saturating_sub(1);
-        }
+        self.settle_pending();
+        self.consec_fail_rounds = if failed { self.consec_fail_rounds.saturating_add(1) } else { 0 };
     }
 
     pub fn on_cut(&mut self, forced: bool, cliff: bool) {
@@ -3998,7 +3973,7 @@ pub(crate) mod tests {
             assert!(!immediate, "cooldown > 6 blocks immediate repeat tier cut");
             for _ in 0..2 {
                 tc_tier.on_response(tier_ep.prices, usage(20_000, 20), &ro_call, false);
-                tc_tier.end_round(true);
+                tc_tier.end_round(true, false);
             }
         }
         let (_, _, capped) = tc_tier.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier, est);
@@ -4013,6 +3988,88 @@ pub(crate) mod tests {
         let mut tc_pinned = TurnCompaction::default();
         let (_, _, pinned_due) = tc_pinned.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &huge_pinned, est);
         assert!(!pinned_due, "tier lookahead must not fire when post-cut size stays >= tier (q={})", tc_pinned.last_rebuilt);
+    }
+
+    #[test]
+    fn turn_compaction_defers_rent_during_failure_rounds_and_defaults_to_three_resets() {
+        use crate::providers::Prices;
+        let prices = Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
+        ep.prices = Some(prices);
+        let est = &ChatMessage::estimated_tokens;
+        let usage = |pt: u64, out: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: out, output_tokens: out, ..Default::default() });
+        let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "bash".into(), arguments: r#"{"command":"test"}"#.into() }, extra_content: None }];
+        let mut mid = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        for _ in 0..26 {
+            mid.push(msg("user", 4_000));
+            mid.push(msg("assistant", 4_000));
+        }
+        let mut big = mid.clone();
+        for _ in 0..14 {
+            big.push(msg("user", 4_000));
+            big.push(msg("assistant", 4_000));
+        }
+
+        // Default max priced resets is 3.
+        assert_eq!(DEFAULT_MAX_PRICED_RESETS, 3);
+        let mut tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
+        for expected in 1..=3 {
+            let (_, _, cliff) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
+            assert!(cliff, "default cap allows priced reset #{expected}");
+            tc.on_cut(false, true);
+            tc.cooldown = 0;
+            tc.rent = 50_000.0;
+        }
+        let (_, _, fourth) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
+        assert!(!fourth, "default cap stops after 3 priced resets");
+
+        // Failing rounds 1 and 2 defer rent_due below 2 * CLIFF_MIN_TOKENS (72k), while >= 72k still allows it.
+        let mut guard_tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
+        for fail_round in 1..=2 {
+            guard_tc.on_response(ep.prices, usage(55_000, 50), &ro_call, true);
+            guard_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
+            guard_tc.end_round(false, false);
+            assert_eq!(guard_tc.consec_fail_rounds, fail_round);
+            let (_, _, deferred) = guard_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
+            assert!(!deferred, "failing round #{fail_round} defers rent_due at ~52k");
+            let (_, _, large_ok) = guard_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est);
+            assert!(large_ok, "context >= 72k still allows rent_due during failing round #{fail_round}");
+        }
+
+        // Third consecutive failing round unlocks rent_due to recover stuck turns.
+        guard_tc.on_response(ep.prices, usage(55_000, 50), &ro_call, true);
+        guard_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
+        guard_tc.end_round(false, false);
+        assert_eq!(guard_tc.consec_fail_rounds, 3);
+        let (_, _, stuck_ok) = guard_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
+        assert!(stuck_ok, "3 consecutive failing rounds unlock rent_due");
+
+        // A clean round resets consec_fail_rounds to 0 and unlocks rent_due.
+        let mut clean_tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
+        clean_tc.on_response(ep.prices, usage(55_000, 50), &ro_call, true);
+        clean_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
+        clean_tc.end_round(false, false);
+        let (_, _, deferred) = clean_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
+        assert!(!deferred);
+        clean_tc.on_response(ep.prices, usage(55_000, 50), &ro_call, true);
+        clean_tc.note_executed("bash", &serde_json::json!({"command": "test"}), true);
+        clean_tc.end_round(false, false);
+        assert_eq!(clean_tc.consec_fail_rounds, 0);
+        let (_, _, resumed) = clean_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
+        assert!(resumed, "clean round resets failure guard and allows rent_due");
+
+        // Pre-long_above tier lookahead stays unblocked during failing rounds.
+        let mut tier_ep = ep.clone();
+        tier_ep.prices = Some(Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) });
+        let mut near_tier = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        for _ in 0..134 {
+            near_tier.push(msg("user", 4_000));
+            near_tier.push(msg("assistant", 4_000));
+        }
+        let mut tier_tc = TurnCompaction { consec_fail_rounds: 1, ..Default::default() };
+        let (_, _, tier_due) = tier_tc.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier, est);
+        assert!(tier_due && tier_tc.tier_cut_pending, "tier lookahead is never blocked by failing rounds");
     }
 
     #[tokio::test]
