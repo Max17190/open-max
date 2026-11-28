@@ -431,7 +431,22 @@ async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room(
     assert!(thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
     // A cut tool call still receives full 4x reply_room (65,536) for one retry, then returns to 16,384.
-    let (call_limits, call_events) = run(vec![cut_call, ok_call, done]).await;
+    let (call_limits, call_events) = run(vec![cut_call, ok_call.clone(), done.clone()]).await;
     assert_eq!(call_limits, vec![16_384, 65_536, 16_384]);
     assert!(call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+
+    // Switching from cut text (escalated to 131,072) to a cut pure thought clamps the next ask back to 32,768.
+    let cut_text = |used: u64| json_reply(json!({
+        "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "x".repeat(used as usize * 4)}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": 0}}
+    }));
+    let (mixed_limits, mixed_events) = run(vec![
+        cut_text(16_384),
+        cut_text(65_536),
+        cut_thought(131_072),
+        ok_call,
+        done,
+    ]).await;
+    assert_eq!(mixed_limits, vec![16_384, 65_536, 131_072, 32_768, 16_384]);
+    assert!(mixed_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }

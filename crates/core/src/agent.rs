@@ -988,8 +988,7 @@ async fn run_loop(
             let next = to_real(schema_tokens + guard.messages().iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
             let thought = kind == crate::notes::CutKind::Thought;
-            let up = cs.should_raise(capped, thought, no_room).then(|| endpoint.next_raise(next, cs.raise, cs.cuts, cs.floor, thought)).flatten();
-            if let Some(up) = up { cs.raise = up } else if capped && cs.cuts > 1 { cs.stalled += 1 }
+            let up = cs.advance(&endpoint, next, capped, thought, no_room);
             if (capped && cs.stalled < MAX_CUT_CONTINUATIONS || silent && !capped && !asked) && iteration + 1 < max_iterations {
                 room = grant.filter(|_| kind != crate::notes::CutKind::Thought);
                 let ask = room.into_iter().chain(up.map(|_| endpoint.raised_limit(next, cs.raise))).max();
