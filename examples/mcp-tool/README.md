@@ -94,10 +94,10 @@ binary and the system's own directories on `PATH`, and checks that they copy
 the files, generate exactly the committed `SKILL.md`, print the note, and list
 the tool and the skill. It calls the server through `--mcp-call` (a note's
 bytes come back unchanged, and a missing note, or a name outside `notes/`,
-exits 1 with the server's reason), checks
-that `openmax --approve` covers `scripts/notes_server.sh` with the manifest,
-and drives a session against a scripted model on 127.0.0.1 that reads the
-skill and calls the proxy tool. It asserts that every request's tools array
-holds the proxy's `{tool, arguments}` schema and none of the server's own
-tools, that the system prompt holds the skill's line but not its tool list,
-and that the note's text comes back as the tool result.
+exits 1 with the server's reason), checks that `openmax --approve` covers
+`scripts/notes_server.sh` with the manifest, and drives a session against a
+scripted model on 127.0.0.1 that reads the skill and calls the proxy tool. It
+asserts that every request's tools array holds the proxy's `{tool, arguments}`
+schema and none of the server's own tools, that the system prompt holds the
+skill's line but not its tool list, and that the note's text comes back as the
+tool result.
