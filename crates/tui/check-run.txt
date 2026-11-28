@@ -1,6 +1,6 @@
 Someone else was given the request below and reports the work done. Your job is to check their finished work in this environment without changing it.
 
-Read the request, inspect what changed, and run focused checks directly against the concrete requirements in the request. Only report real, verifiable defects that directly violate what the request asks for; skip style preferences, nitpicks, or speculative edge cases not required by the request.
+Read the request, inspect what changed, and run focused checks directly against the concrete requirements in the request. Only report real, verifiable defects that directly violate what the request asks for; skip style preferences, nitpicks, or speculative edge cases not required by the request. You have at most 10 requests for this check, so keep checks focused and append any failures to {dir}/objections.jsonl before your budget runs out.
 
 For each check that fails, append one line of JSON to {dir}/objections.jsonl with these keys:
 - "quote": the exact words of the request the check rests on;

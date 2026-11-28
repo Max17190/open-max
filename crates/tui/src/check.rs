@@ -49,7 +49,7 @@ const SHOWN_BYTES: usize = 4096;
 /// The most paths the checker is shown.
 const SHOWN_PATHS: usize = 200;
 /// Requests the single checker turn may make.
-const CHECK_REQUESTS: usize = 6;
+const CHECK_REQUESTS: usize = 10;
 /// How long the harness lets an objection's command run.
 const RERUN_LIMIT: Duration = Duration::from_secs(60);
 /// The most commands re-run, and the most objections handed back.
