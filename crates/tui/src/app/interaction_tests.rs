@@ -397,10 +397,22 @@ async fn terminal_events_reach_only_the_surface_they_belong_to() {
     app.on_term_event(TermEvent::Paste("pasted".into())).await.unwrap();
     assert_eq!(app.composer.text(), "pasted");
 
-    // A waiting approval owns the keyboard, pastes included.
+    // A waiting approval owns the keys, but a paste is the draft's: it
+    // answers nothing and is still there once the card is answered.
+    let mut turn = waiting_turn(&app, "ap");
     app.on_agent_event(approval("ap", "bash"));
+    app.on_term_event(TermEvent::Paste(" y".into())).await.unwrap();
+    assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    press(&mut app, key(KeyCode::Char('n'))).await;
+    assert_eq!(turn.try_recv(), Ok(false));
+    assert_eq!(app.composer.text(), "pasted y");
+
+    // So is one that arrives while a picker is open.
+    app.mode = Mode::ModelPicker;
     app.on_term_event(TermEvent::Paste(" more".into())).await.unwrap();
-    assert_eq!(app.composer.text(), "pasted");
+    press(&mut app, key(KeyCode::Esc)).await;
+    assert!(app.mode == Mode::Chat);
+    assert_eq!(app.composer.text(), "pasted y more");
 
     app.dirty = Dirty::default();
     app.on_term_event(TermEvent::Resize(80, 24)).await.unwrap();
@@ -603,32 +615,60 @@ async fn sessions_panel_moves_deletes_and_closes() {
     }
     press(&mut app, key(KeyCode::Up)).await;
     assert_eq!(at(&app), 1);
-    press(&mut app, key(KeyCode::Char('k'))).await;
+    press(&mut app, key(KeyCode::Up)).await;
     assert_eq!(at(&app), 0);
+
+    // Letters only filter: x and y, which once asked and confirmed a
+    // delete, ask nothing, and Backspace takes them back off.
+    let panel = |app: &App| app.sessions_panel.as_ref().unwrap().items.len();
+    for c in ['x', 'y', 'q', 'k'] {
+        press(&mut app, key(KeyCode::Char(c))).await;
+    }
+    assert!(app.mode == Mode::Sessions && panel(&app) == 3);
+    assert!(app.sessions_panel.as_ref().unwrap().confirm_delete.is_none());
+    assert!(app.sessions_panel.as_ref().unwrap().filtered.is_empty());
+    for _ in 0..4 {
+        press(&mut app, key(KeyCode::Backspace)).await;
+    }
+    assert_eq!(app.sessions_panel.as_ref().unwrap().filtered.len(), 3);
 
     // Deleting the open session leaves the app without one.
     let doomed = app.sessions_panel.as_ref().unwrap().items[0].id.clone();
     let kept = app.sessions_panel.as_ref().unwrap().items[1].id.clone();
     app.session_id = Some(doomed.clone());
-    press(&mut app, key(KeyCode::Char('x'))).await;
+    press(&mut app, ctrl('d')).await;
     assert_eq!(app.sessions_panel.as_ref().unwrap().confirm_delete.as_deref(), Some(doomed.as_str()));
+    // A letter on the question keeps the session and filters.
     press(&mut app, key(KeyCode::Char('y'))).await;
+    assert!(app.sessions_panel.as_ref().unwrap().confirm_delete.is_none() && panel(&app) == 3);
+    press(&mut app, key(KeyCode::Backspace)).await;
+    // A shortcut on the question keeps the session too: Enter after it
+    // resumes nothing and deletes nothing.
+    for shortcut in [ctrl('c'), ctrl('t'), ctrl('o')] {
+        press(&mut app, ctrl('d')).await;
+        press(&mut app, shortcut).await;
+        assert!(app.sessions_panel.as_ref().unwrap().confirm_delete.is_none(), "{shortcut:?} left the delete armed");
+    }
+    assert!(panel(&app) == 3);
+    press(&mut app, key(KeyCode::Delete)).await;
+    press(&mut app, key(KeyCode::Enter)).await;
     let left: Vec<String> =
         app.sessions_panel.as_ref().unwrap().items.iter().map(|s| s.id.clone()).collect();
     assert_eq!(left.len(), 2);
     assert!(!left.contains(&doomed) && left.iter().all(|id| ids.contains(id)));
     assert_eq!(app.session_id, None);
+    assert!(app.mode == Mode::Sessions, "the question's Enter resumed a session");
 
     // Deleting another session keeps the open one.
     app.session_id = Some(kept.clone());
     let other = left.iter().find(|id| **id != kept).unwrap().clone();
-    let row = left.iter().position(|id| *id == other).unwrap();
+    let row = app.sessions_panel.as_ref().unwrap().filtered.iter().position(|i| left[*i] == other).unwrap();
     app.sessions_panel.as_mut().unwrap().selected = row;
-    press(&mut app, key(KeyCode::Char('x'))).await;
-    press(&mut app, key(KeyCode::Char('y'))).await;
+    press(&mut app, ctrl('d')).await;
+    press(&mut app, key(KeyCode::Enter)).await;
     assert_eq!(app.session_id.as_deref(), Some(kept.as_str()));
 
-    press(&mut app, key(KeyCode::Char('q'))).await;
+    press(&mut app, key(KeyCode::Esc)).await;
     assert!(app.mode == Mode::Chat && app.sessions_panel.is_none());
     app.handle_submit("/resume".into()).await.unwrap();
     press(&mut app, key(KeyCode::Esc)).await;

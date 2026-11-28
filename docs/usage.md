@@ -33,6 +33,8 @@ headless and stdio trust.
 | **Shift+Tab** | Request the next reasoning effort level up, for this session only: from the model's default the first press requests `high`, and after the highest level it returns to default. Nothing is saved, and switching sessions restores the previous setting. `/effort` saves a level unless the endpoint is a temporary launch override. Inside the model picker or a completion list, select the previous row |
 | **Esc** | Clear selection · close menu · cancel turn · return to composer |
 | **Ctrl+R** | Search this project's prompt history (each project keeps its own) |
+| Paste | Lands in the prompt, line breaks kept whether they are LF, CRLF or a lone CR. A paste while an approval card or a picker is open answers nothing and is still in the prompt after it closes |
+| In `/resume` | Typing filters the sessions by title and **Backspace** edits the filter; **↑**/**↓** move, **Enter** resumes. **Ctrl+D** or **Delete** asks to delete the selected session by name: **Enter** deletes it, **Esc** keeps it. Each row shows the session's turns where its index records them, and its age |
 | **Ctrl+C** | Clear the current prompt when idle; press again to quit. Typing another key or pasting resets the quit confirmation |
 
 When a model request has streamed no reply text or thinking for 15 seconds,
@@ -55,7 +57,7 @@ while it does.
 | `/logout [provider]` | Disconnect a provider |
 | `/permissions [auto\|ask\|readonly]` | Pick or save this project's permission mode. New trust grants default to `auto`; explicit `ask` and `readonly` choices are preserved |
 | `/approvals auto\|ask\|readonly` | Alias for `/permissions` |
-| `/new` · `/resume` | Fresh session (`/clear` does the same) · pick an earlier one |
+| `/new` · `/resume` | Fresh session (`/clear` does the same) · pick an earlier one, typing to filter by title |
 | `/fork` · `/rewind [n]` | Branch this session into a new one at its end · at the end of turn `n`, and switch to the branch; `/rewind` alone lists the turns with their numbers. The original is not changed; `/resume` lists the branch as a fork of it. Files are not changed either: edits made after the cut stay on disk |
 | `/reload` | Force a re-freeze now and rebuild the system prompt and the tools array, so the changes the note carried and an `AGENTS.md` edit move into them (the prompt cache re-prefills once). Extension changes re-freeze automatically and leave the prompt and the tools array as they are |
 | `/tools` · `/skills` · `/context` | Session tools, skills, token budget. Your own tools show the calls and failures this project recorded, your skills how often their body was read |
