@@ -168,7 +168,7 @@ async fn another_vendors_server_keeps_the_silent_cut_rules_on_every_wire() {
     let long = |limits: &[u64], notes| (limits.to_vec(), notes, "length".to_string());
     let mut got = Vec::new();
     for wire in ["chat_completions", "responses", "anthropic"] {
-        got.push(other_server_turn(wire, 2869, false).await);
+        got.push(other_server_turn(wire, 2872, false).await);
         for reports in [false, true] { got.push(other_server_turn(wire, u64::MAX / 4, reports).await); }
     }
     let finished = (vec![4096, 4096, 16384], 2, "stop".to_string());
@@ -192,7 +192,7 @@ async fn a_server_declared_to_report_cuts_gets_the_vendor_rules_on_responses_and
     let mut got = Vec::new();
     for wire in ["responses", "anthropic", "chat_completions"] {
         for declared in [false, true] {
-            for needed in [2869, 4096] { got.push(server_turn(wire, needed, true, declared).await); }
+            for needed in [2872, 4096] { got.push(server_turn(wire, needed, true, declared).await); }
             got.push(server_turn(wire, u64::MAX / 4, true, declared).await);
         }
     }
@@ -287,4 +287,52 @@ async fn non_consecutive_cuts_in_a_turn_raise_base_limit_without_breaking_single
     common::drive_turn(&core, &mut rx, "non-consec", &scratch.0.join("project"), "go").await;
     let limits: Vec<u64> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap()).collect();
     assert_eq!(limits, vec![4096, 4096, 4096, 4096, 8192]);
+}
+
+/// Substantial finished summaries and visible-text-heavy replies on non-reporting
+/// Chat Completions endpoints are not intercepted as near-limit cut thoughts.
+#[tokio::test]
+async fn substantial_finished_summary_is_not_intercepted_as_near_cut() {
+    let summary = format!("Completed all requested edits and checks. {}", "Verified module output. ".repeat(14));
+    assert!(summary.len() >= 256);
+    let cases = [
+        (4096usize, json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":summary}}],"usage":{"prompt_tokens":100,"completion_tokens":3500,"completion_tokens_details":{"reasoning_tokens":3200}}})),
+        (4096usize, json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":summary}}],"usage":{"prompt_tokens":100,"completion_tokens":3500}})),
+        (200usize, json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"x".repeat(200)}}],"usage":{"prompt_tokens":100,"completion_tokens":180}})),
+    ];
+    for (limit, reply) in cases {
+        let (url, bodies) = common::recording_endpoint(vec![reply]).await;
+        let scratch = Scratch::new(&url, "chat_completions");
+        std::fs::write(scratch.0.join("data/settings.json"), json!({"provider":"test","model":"thinker","context_tokens":131072,"max_tokens":limit}).to_string()).unwrap();
+        let (core, mut rx) = Core::new(scratch.0.join("data")).unwrap();
+        let events = common::drive_turn(&core, &mut rx, "summary", &scratch.0.join("project"), "go").await;
+        assert_eq!(bodies.lock().unwrap().len(), 1, "must not add a continuation turn at limit {limit}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:"))));
+        assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
+    }
+}
+
+/// Non-JSON XML tool-call leaks recover cleanly, and malformed JSON arguments
+/// past column 80 report a snippet centered on the error offset.
+#[tokio::test]
+async fn xml_tool_call_leak_recovers_and_malformed_json_slices_error_column() {
+    let bad_args = format!(r#"{{"path":"big.txt","content":"{}\q{}"}}"#, "a".repeat(200), "b".repeat(120));
+    let xml_leak = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"<tool_call>bash\n<arg_key>command</arg_key><arg_value>echo ok</arg_value>\n</tool_call>"}}],"usage":{"prompt_tokens":10,"completion_tokens":20}});
+    let bad_call = json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"write_file","arguments":bad_args}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":90}});
+    let done = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":10,"completion_tokens":10}});
+    let (url, bodies) = common::recording_endpoint(vec![xml_leak, bad_call, done]).await;
+    let scratch = Scratch::new(&url, "chat_completions");
+    let (core, mut rx) = Core::new(scratch.0.join("data")).unwrap();
+    let events = common::drive_turn(&core, &mut rx, "recover", &scratch.0.join("project"), "go").await;
+    let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    assert_eq!(bodies.len(), 3);
+    let second_last = bodies[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(second_last["role"], "user");
+    assert!(second_last["content"].as_str().unwrap().contains("[tool call written as text: nothing ran. The arguments were not valid JSON."));
+    let tool_err = events.iter().find_map(|e| match e {
+        AgentEvent::ToolEnd { ok: false, output, .. } => Some(output.as_str()),
+        _ => None,
+    }).expect("malformed tool call produces an error ToolEnd");
+    assert!(tool_err.contains("invalid JSON") && tool_err.contains("Arguments sent: ...") && tool_err.contains(r"\q") && !tool_err.contains("big.txt"), "{tool_err}");
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
 }

@@ -274,26 +274,9 @@ pub(crate) fn outside_approval_note(fresh: &[String]) -> String {
     )
 }
 
-/// Approvals recorded outside this running session (#199): a human at
-/// another terminal ran `openmax --approve`, and that reaches the session
-/// through no other channel - the refreeze receipt names FILE changes, not
-/// approvals, so a tool that asked yesterday just silently stops asking.
-/// Name any approval/retire event this session has not yet seen, skipping
-/// ones it recorded itself (the model watched those on the card).
-///
-/// Auto never asks: its calls run without content approval, so a grant
-/// changes nothing it does, and reading the chain every turn was pure cost
-/// on the common path. A session that first reads the chain here (one built
-/// in auto) takes what is on record as seen and narrates nothing: those
-/// grants predate anything this turn could have been told.
-///
-/// An unverifiable ledger never reaches this point in a turn: the hook
-/// layer fails closed on the same state first and blocks the input entirely
-/// ("input blocked: the capability ledger cannot be read...", naming
-/// --ledger-repair), and the approvals cache that gate reads is keyed on the
-/// log's content hash, so a rewrite cannot serve it a stale pass. The Result
-/// keeps the API honest for callers that must not mistake "unreadable" for
-/// "no activity".
+/// Narrate ledger approval/retire events recorded outside this session.
+/// Skipped in auto mode (which never prompts); first read seeds `seen_ledger_events`
+/// without narrating pre-existing grants. Unreadable ledgers are blocked earlier.
 pub(crate) async fn narrate_outside_approvals(
     core: &Arc<Core>,
     session_id: &str,
@@ -360,18 +343,8 @@ pub(crate) async fn report_schemas_over_budget(
             schema_tokens,
             budget_tokens,
         });
-        // The frontend is not the party that can act on this. The AGENT
-        // installed these tools, `--spec usage` prices them one by one, and
-        // retiring one is a file it can delete - but until now the advisory
-        // existed only as a wire event, so the human saw it and the agent
-        // never did. It goes in the transcript for the same reason every
-        // other receipt does: the reader who can fix a thing has to be told.
-        //
-        // Written straight into the transcript rather than through
-        // `insert_startup_note`, which would also emit a HarnessNote: the wire
-        // already carries this as the structured SchemasOverBudget event, and
-        // a note beside it renders the same advisory twice (the same reason
-        // the post-approval receipt rides `outcome.output`).
+        // Write directly to the transcript (the structured event already went on the wire)
+        // and append at the tail so tool-call/reply adjacency stays intact.
         let note = crate::text::one_line(&format!(
             "[tool schemas cost ~{schema_tokens} tokens of the \
              ~{budget_tokens} this context window can spend on a request. They are resent \
@@ -380,14 +353,6 @@ pub(crate) async fn report_schemas_over_budget(
              using (delete its .toml; the tools array drops it at /reload or in a new \
              session), or raise context_tokens for this model.]"
         ));
-        // APPENDED, never inserted before the tail. `insert_startup_note`
-        // inserts at len-1 because at turn start the tail is the user's own
-        // message; here the tail is `assistant(tool_calls)` followed by its
-        // `tool` replies, and putting a user message between a tool call and
-        // its reply is a transcript the provider rejects outright. This runs
-        // at the top of an iteration, where the previous iteration's replies
-        // are all appended, so the sequence is complete and the note lands
-        // after it.
         msgs.push(ChatMessage::note(note));
     }
 }
@@ -550,17 +515,19 @@ pub(crate) struct ClosingCheck<'a> {
     executed_rounds: usize,
     round_executed: bool,
     ran_bash: bool,
+    edited_ever: bool,
     edited_since_bash: bool,
+    passed_after_edit: bool,
     last_bash_failed: bool,
     asked: bool,
 }
 
 impl<'a> ClosingCheck<'a> {
     pub(crate) fn new(root: &'a Path) -> Self {
-        Self { root, executed_rounds: 0, round_executed: false, ran_bash: false, edited_since_bash: false, last_bash_failed: false, asked: false }
+        Self { root, executed_rounds: 0, round_executed: false, ran_bash: false, edited_ever: false, edited_since_bash: false, passed_after_edit: false, last_bash_failed: false, asked: false }
     }
 
-    pub(crate) fn record(&mut self, name: &str, ran: bool, err: bool, path: Option<&str>) {
+    pub(crate) fn record(&mut self, name: &str, ran: bool, err: bool, path: Option<&str>, empty_exit_one: bool) {
         if !ran {
             return;
         }
@@ -568,10 +535,15 @@ impl<'a> ClosingCheck<'a> {
         match name {
             "bash" => {
                 self.ran_bash = true;
-                (self.edited_since_bash, self.last_bash_failed) = (false, err);
+                if !err {
+                    (self.edited_since_bash, self.last_bash_failed) = (false, false);
+                    self.passed_after_edit |= self.edited_ever;
+                } else if !(empty_exit_one && self.passed_after_edit && !self.edited_since_bash) {
+                    (self.edited_since_bash, self.last_bash_failed, self.passed_after_edit) = (false, true, false);
+                }
             }
             "edit_file" | "write_file" if !err && !path.is_some_and(|p| is_harness_meta_path(self.root, p)) => {
-                self.edited_since_bash = true;
+                (self.edited_ever, self.edited_since_bash, self.passed_after_edit) = (true, true, false);
             }
             _ => {}
         }
@@ -587,10 +559,10 @@ impl<'a> ClosingCheck<'a> {
         if self.asked || ro || self.executed_rounds < 3 || iter + 1 >= max {
             return None;
         }
-        let note = if self.last_bash_failed {
-            "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
-        } else if self.ran_bash && self.edited_since_bash {
+        let note = if self.ran_bash && self.edited_since_bash {
             "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]"
+        } else if self.last_bash_failed {
+            "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
         } else {
             return None;
         };
@@ -926,6 +898,27 @@ pub(crate) fn cut_off_call_error(max_tokens: usize, room: Option<usize>) -> Stri
     format!("Not run: your reply reached the output limit (max_tokens = {max_tokens}) while writing this call, so its arguments were cut off. {advice}")
 }
 
+/// Preview malformed or cut tool arguments: head when cut or near the start,
+/// otherwise a 120-byte UTF-8-safe window centered on the JSON error offset.
+pub(crate) fn malformed_args_snippet(raw: &str, err: Option<&serde_json::Error>) -> String {
+    let offset = err.map_or(0, |e| {
+        let line_start: usize = raw.split_inclusive('\n').take(e.line().saturating_sub(1)).map(str::len).sum();
+        line_start.saturating_add(e.column().saturating_sub(1)).min(raw.len())
+    });
+    if offset < 80 || raw.len() <= 120 {
+        let head = crate::compaction::take_note_bytes(raw, 120);
+        return if head.len() < raw.len() { format!("{head}...") } else { head.to_owned() };
+    }
+    let mut start = offset.saturating_sub(60).min(raw.len().saturating_sub(120));
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    let slice = crate::compaction::take_note_bytes(&raw[start..], 120);
+    let prefix = if start > 0 { "..." } else { "" };
+    let suffix = if start + slice.len() < raw.len() { "..." } else { "" };
+    format!("{prefix}{slice}{suffix}")
+}
+
 /// What a reply the output limit cut before any tool call was writing, by
 /// what its usage accounts for. A provider that sends a tool call only when
 /// it is complete drops a call the limit cuts, so the reply can arrive with
@@ -976,14 +969,18 @@ pub(crate) fn written_call_recovery(text: &str, schemas: &serde_json::Value) -> 
         // The frame identifies the call. Parsing the body only selects the note.
         static CALLEE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"^\{\s*("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")"#).unwrap());
         let body = body.trim();
-        let (_, [key, name]) = CALLEE.captures(body)?.extract();
-        if serde_json::from_str::<String>(key).ok()? != "name" { return None; }
-        let name: String = serde_json::from_str(name).ok()?;
-        if names.clone().any(|offered| offered == name) {
-            return Some(written_call_note(serde_json::from_str::<Value>(body).is_ok()));
+        if let Some(caps) = CALLEE.captures(body) {
+            let (_, [key, name]) = caps.extract();
+            if serde_json::from_str::<String>(key).ok()? != "name" { return None; }
+            let name: String = serde_json::from_str(name).ok()?;
+            if names.clone().any(|offered| offered == name) {
+                return Some(written_call_note(serde_json::from_str::<Value>(body).is_ok()));
+            }
+            let available = names.collect::<Vec<_>>().join(", ");
+            return Some(format!("[tool call written as text: nothing ran; that tool was not offered, and the available tools are {available}. Use the API if the task requires a tool.]"));
         }
-        let available = names.collect::<Vec<_>>().join(", ");
-        return Some(format!("[tool call written as text: nothing ran; that tool was not offered, and the available tools are {available}. Use the API if the task requires a tool.]"));
+        let head = body.split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or_default();
+        return (body.contains(['<', '\n']) && names.any(|offered| offered == head)).then(|| written_call_note(false));
     }
     let json = if let Some(fence) = text.strip_prefix("```") {
         let (info, body) = fence.split_once('\n')?;
@@ -1017,7 +1014,7 @@ fn written_call_note(valid: bool) -> String {
 /// the limit leaves no more room) the note asks for the content in parts,
 /// and cut text gets the note a cut thought does, byte for byte. A cut
 /// thought with `room`, the raised limit after cuts in a row, is told it.
-pub(crate) fn reply_cut_note(max_tokens: usize, kind: CutKind, room: Option<usize>) -> String {
+pub(crate) fn reply_cut_note(max_tokens: usize, kind: CutKind, room: Option<usize>, kept: bool) -> String {
     let next = |ask: &str| room.map(|room| format!("The next reply alone may be up to {room} tokens: {ask}"));
     match kind {
         CutKind::Lost => match next("send that call again now, whole.") {
@@ -1029,16 +1026,18 @@ pub(crate) fn reply_cut_note(max_tokens: usize, kind: CutKind, room: Option<usiz
             None => format!("[reply cut: it reached max_tokens ({max_tokens}) and nothing of the reply arrived here: either thinking that is not shown, or a tool call larger than the limit, which did not run. If it was a call, written again whole it will be cut the same way. {SPLIT_ADVICE}]"),
         },
         CutKind::Text => format!("[reply cut: it reached max_tokens ({max_tokens}) while writing text. {}]", next("continue the text from exactly where it stopped, without repeating any of it.").unwrap_or_else(|| "Continue the text from exactly where it stopped, without repeating any of it.".into())),
-        CutKind::Thought => match room {
-            Some(room) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; the next reply may be up to {room} tokens: continue from where it stopped, then act.]"),
-            None => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; continue from where it stopped: think briefly, then act.]"),
+        CutKind::Thought => match (kept, room) {
+            (true, Some(room)) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; the next reply may be up to {room} tokens: continue from where it stopped, then act.]"),
+            (true, None) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; continue from where it stopped: think briefly, then act.]"),
+            (false, Some(room)) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call and was not retained; the next reply may be up to {room} tokens: skip long deliberation and act now.]"),
+            (false, None) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call and was not retained; skip long deliberation and act now.]"),
         },
     }
 }
 
-pub(crate) fn continuation_note(capped: bool, asked: &mut bool, limit: usize, kind: CutKind, ask: Option<usize>) -> String {
+pub(crate) fn continuation_note(capped: bool, asked: &mut bool, limit: usize, kind: CutKind, ask: Option<usize>, kept: bool) -> String {
     if capped {
-        reply_cut_note(limit, kind, ask)
+        reply_cut_note(limit, kind, ask, kept)
     } else {
         *asked = true;
         "[empty reply: it had no text and no tool call. Continue the task: call a tool, or give the final answer.]".into()
@@ -1117,6 +1116,15 @@ mod tests {
             (tag(r#"{"name":"bash" anything goes"#), Some(false)),
             (format!("```json\n{string_args}\n```"), None),
             (format!("{valid}\n{valid}"), Some(false)),
+            ("<tool_call>bash\n<arg_key>command</arg_key><arg_value>ls</arg_value>\n</tool_call>".into(), Some(false)),
+            ("<tool_call>\nbash\n<arg_key>command</arg_key><arg_value>ls</arg_value>\n</tool_call>".into(), Some(false)),
+            ("<tool_call>bash<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>".into(), Some(false)),
+            ("First, inspect:\n<tool_call>\nbash\n<arg_key>command</arg_key><arg_value>ls</arg_value>\n</tool_call>".into(), Some(false)),
+            ("Example:\n<tool_call>\nbash\n<arg_key>command</arg_key><arg_value>ls</arg_value>\n</tool_call>".into(), None),
+            ("```xml\n<tool_call>\nbash\n<arg_key>command</arg_key><arg_value>ls</arg_value>\n</tool_call>".into(), None),
+            ("<tool_call>bash</tool_call>".into(), None),
+            ("<tool_call>\nbash\n</tool_call>".into(), None),
+            ("<tool_call>\nunknown_tool\n<arg_key>x</arg_key><arg_value>1</arg_value>\n</tool_call>".into(), None),
         ] {
             assert_eq!(written_call_recovery(&reply, registry.tool_schemas_json()), expected.map(written_call_note), "{reply:?}");
         }
@@ -1175,7 +1183,7 @@ mod tests {
             // With no room to offer, a cut thought and a lost call get the notes they got before, and cut text is
             // asked to go on from where it stopped.
             let kind = cut_kind(4_096, &reply);
-            let note = reply_cut_note(4_096, kind, None);
+            let note = reply_cut_note(4_096, kind, None, true);
             let got = if note == before { "before" } else if note == "[reply cut: it reached max_tokens (4096) while writing text. Continue the text from exactly where it stopped, without repeating any of it.]" { "text" } else if note.contains("did not arrive here") { "lost" } else if note.contains("nothing of the reply arrived") { "unshown" } else { "other" };
             assert_eq!(got, want, "{case}: {note}");
             if want != "before" && want != "text" {
@@ -1183,7 +1191,7 @@ mod tests {
             }
             // With room, a cut thought, raised after cuts in a row, is told the next limit and to act, and anything
             // else is asked for whole, not in parts.
-            let roomy = reply_cut_note(4_096, kind, Some(16_384));
+            let roomy = reply_cut_note(4_096, kind, Some(16_384), true);
             match kind {
                 CutKind::Thought => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped, then act.]", "{case}"),
                 CutKind::Text => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) while writing text. The next reply alone may be up to 16384 tokens: continue the text from exactly where it stopped, without repeating any of it.]", "{case}"),
@@ -1191,6 +1199,14 @@ mod tests {
             }
             assert_eq!(kind == CutKind::Text, want == "text", "{case}");
         }
+        assert_eq!(
+            reply_cut_note(16_384, CutKind::Thought, Some(32_768), false),
+            "[reply cut: it reached max_tokens (16384) before any tool call and was not retained; the next reply may be up to 32768 tokens: skip long deliberation and act now.]"
+        );
+        assert_eq!(
+            reply_cut_note(16_384, CutKind::Thought, None, false),
+            "[reply cut: it reached max_tokens (16384) before any tool call and was not retained; skip long deliberation and act now.]"
+        );
     }
 
     /// A note at each of 50, 75, 90 and 100 percent, once each, and none
@@ -1274,20 +1290,20 @@ mod tests {
         assert_eq!(check.note_if_due(3, 10, false), None, "no executed rounds or state");
 
         // Fewer than 3 executed rounds never triggers, even at high iteration numbers.
-        check.record("bash", true, false, None);
+        check.record("bash", true, false, None, false);
         check.end_round(false);
-        check.record("write_file", true, false, Some("src/lib.rs"));
+        check.record("write_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
         assert_eq!(check.note_if_due(5, 10, false), None, "only 2 executed rounds");
 
         // A third executed round enables checks, subject to readonly and max_iterations.
-        check.record("read_file", true, false, Some("src/lib.rs"));
+        check.record("read_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
         assert_eq!(check.note_if_due(3, 10, true), None, "never in readonly mode");
         assert_eq!(check.note_if_due(9, 10, false), None, "never on the last iteration");
         assert_eq!(check.note_if_due(10, 10, false), None, "never past the last iteration");
 
-        check.record("bash", true, false, None);
+        check.record("bash", true, false, None, false);
         check.end_round(false);
         assert_eq!(check.note_if_due(4, 10, false), None, "cleared after bash succeeds");
     }
@@ -1296,9 +1312,9 @@ mod tests {
     fn closing_check_fires_once_on_failed_bash() {
         let mut check = ClosingCheck::new(Path::new("/repo"));
         check.end_round(true);
-        check.record("write_file", true, false, Some("src/lib.rs"));
+        check.record("write_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
-        check.record("bash", true, true, None);
+        check.record("bash", true, true, None, false);
         check.end_round(false);
         let note = check.note_if_due(3, 10, false).expect("failed bash triggers closing check");
         assert_eq!(
@@ -1306,9 +1322,9 @@ mod tests {
             "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
         );
         assert_eq!(check.note_if_due(4, 10, false), None, "does not fire a second time");
-        check.record("bash", true, true, None);
+        check.record("bash", true, true, None, false);
         check.end_round(false);
-        check.record("edit_file", true, false, Some("src/lib.rs"));
+        check.record("edit_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
         assert_eq!(check.note_if_due(5, 10, false), None, "asked latches for the turn");
     }
@@ -1318,22 +1334,22 @@ mod tests {
         let root = Path::new("/repo");
         let mut check = ClosingCheck::new(root);
         for _ in 0..3 {
-            check.record("write_file", true, false, Some("notes.md"));
+            check.record("write_file", true, false, Some("notes.md"), false);
             check.end_round(false);
         }
         assert_eq!(check.note_if_due(3, 10, false), None, "edits without any bash check stay silent");
 
-        check.record("bash", true, false, None);
+        check.record("bash", true, false, None, false);
         check.end_round(false);
-        check.record("write_file", true, false, Some(".openmax/tools/wordfreq.toml"));
+        check.record("write_file", true, false, Some(".openmax/tools/wordfreq.toml"), false);
         check.end_round(false);
-        check.record("write_file", true, false, Some("./.agents/skills/lint/SKILL.md"));
+        check.record("write_file", true, false, Some("./.agents/skills/lint/SKILL.md"), false);
         check.end_round(false);
-        check.record("edit_file", true, true, Some("src/main.rs"));
+        check.record("edit_file", true, true, Some("src/main.rs"), false);
         check.end_round(false);
         assert_eq!(check.note_if_due(6, 10, false), None, "meta writes and failed edits stay silent");
 
-        check.record("edit_file", true, false, Some(".openmax/../src/main.rs"));
+        check.record("edit_file", true, false, Some(".openmax/../src/main.rs"), false);
         check.end_round(false);
         let note = check.note_if_due(7, 10, false).expect("normalized project edit after bash triggers closing check");
         assert_eq!(
@@ -1347,22 +1363,22 @@ mod tests {
     fn closing_check_ignores_unexecuted_refusals_and_cut_rounds() {
         let root = Path::new("/repo");
         let mut check = ClosingCheck::new(root);
-        check.record("bash", false, true, None);
+        check.record("bash", false, true, None, false);
         check.end_round(false);
-        check.record("write_file", false, false, Some("src/lib.rs"));
+        check.record("write_file", false, false, Some("src/lib.rs"), false);
         check.end_round(false);
-        check.record("bash", true, true, None);
+        check.record("bash", true, true, None, false);
         check.end_round(false);
         assert_eq!(check.note_if_due(5, 10, false), None, "refused rounds do not count toward executed_rounds");
 
         let mut check = ClosingCheck::new(root);
-        check.record("bash", true, false, None);
+        check.record("bash", true, false, None, false);
         check.end_round(false);
-        check.record("read_file", true, true, Some("missing.rs"));
+        check.record("read_file", true, true, Some("missing.rs"), false);
         check.end_round(false);
-        check.record("write_file", true, false, Some("src/lib.rs"));
+        check.record("write_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
-        check.record("bash", false, true, None);
+        check.record("bash", false, true, None, false);
         check.end_round(false);
         let note = check.note_if_due(4, 10, false).expect("refused bash keeps edited_since_bash");
         assert!(note.contains("files were edited after the last command check"), "{note}");
@@ -1373,5 +1389,72 @@ mod tests {
         assert!(!is_harness_meta_path(Path::new("/tmp/.agents/repo"), "/tmp/.agents/repo/src/main.rs"));
         assert!(!is_harness_meta_path(root, ".openmax_notes.txt"));
         assert!(!is_harness_meta_path(root, "src/main.rs"));
+    }
+
+    #[test]
+    fn closing_check_ignores_post_pass_empty_exit_one_and_prioritizes_unverified_edits() {
+        let root = Path::new("/repo");
+        let mut check = ClosingCheck::new(root);
+        check.record("write_file", true, false, Some("src/lib.rs"), false);
+        check.end_round(false);
+        check.record("bash", true, false, None, false);
+        check.end_round(false);
+        check.record("bash", true, true, None, true);
+        check.end_round(false);
+        check.record("bash", true, true, None, true);
+        check.end_round(false);
+        assert_eq!(check.note_if_due(4, 10, false), None, "empty exit 1 probes after passing bash stay silent");
+
+        // A real failure after passing bash still triggers the failing-bash note.
+        check.record("bash", true, true, None, false);
+        check.end_round(false);
+        let note = check.note_if_due(5, 10, false).expect("non-empty bash failure still triggers");
+        assert!(note.contains("the last bash command failed"), "{note}");
+
+        // An empty exit 1 right after an edit (before any passing bash) still triggers.
+        let mut unverified = ClosingCheck::new(root);
+        unverified.end_round(true);
+        unverified.record("write_file", true, false, Some("src/lib.rs"), false);
+        unverified.end_round(false);
+        unverified.record("bash", true, true, None, true);
+        unverified.end_round(false);
+        let note = unverified.note_if_due(3, 10, false).expect("empty exit 1 without prior passing bash triggers");
+        assert!(note.contains("the last bash command failed"), "{note}");
+
+        // Editing after a failed bash prioritizes the unverified-edit note.
+        let mut edited_after_fail = ClosingCheck::new(root);
+        edited_after_fail.end_round(true);
+        edited_after_fail.record("bash", true, true, None, false);
+        edited_after_fail.end_round(false);
+        edited_after_fail.record("edit_file", true, false, Some("src/lib.rs"), false);
+        edited_after_fail.end_round(false);
+        let note = edited_after_fail.note_if_due(3, 10, false).expect("edit after failed bash triggers");
+        assert!(note.contains("files were edited after the last command check"), "{note}");
+    }
+
+    #[test]
+    fn malformed_args_snippet_centers_on_deep_error_column_safely() {
+        let short = r#"{"path":"a.txt",}"#;
+        let err = serde_json::from_str::<serde_json::Value>(short).unwrap_err();
+        assert_eq!(malformed_args_snippet(short, Some(&err)), short);
+        assert_eq!(malformed_args_snippet(&"x".repeat(200), None), format!("{}...", "x".repeat(120)));
+
+        let deep = format!(r#"{{"path":"big.txt","content":"{}\q{}"}}"#, "a".repeat(200), "b".repeat(120));
+        let err = serde_json::from_str::<serde_json::Value>(&deep).unwrap_err();
+        let snippet = malformed_args_snippet(&deep, Some(&err));
+        assert!(snippet.starts_with("...") && snippet.ends_with("..."), "{snippet}");
+        assert!(snippet.contains(r"\q") && !snippet.contains("big.txt"), "{snippet}");
+        assert!(snippet.len() <= 126, "{snippet}");
+
+        let utf8 = format!(r#"{{"content":"{}\q{}"}}"#, "é".repeat(120), "🎉".repeat(40));
+        let err = serde_json::from_str::<serde_json::Value>(&utf8).unwrap_err();
+        let snippet = malformed_args_snippet(&utf8, Some(&err));
+        assert!(snippet.starts_with("...") && snippet.contains(r"\q"), "{snippet}");
+        assert!(snippet.len() <= 126, "{snippet}");
+
+        let multi = format!("{{\n  \"a\": \"{}\",\n  \"b\": {}\n}}", "z".repeat(150), "bad_token");
+        let err = serde_json::from_str::<serde_json::Value>(&multi).unwrap_err();
+        let snippet = malformed_args_snippet(&multi, Some(&err));
+        assert!(snippet.starts_with("...") && snippet.contains("bad_token"), "{snippet}");
     }
 }

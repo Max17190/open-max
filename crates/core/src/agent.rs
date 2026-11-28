@@ -46,7 +46,7 @@ use crate::batch::{batchable_call, execute_readonly_batch, parallel_tool_limit, 
 use crate::client::{ChatClient, TRUNCATED};
 use crate::compaction::{
     compact_messages, cut_target, over_budget_error_context, refusal_ratio,
-    request_overhead, requested_keep, requested_trigger, route_ratio, schemas_exceed_budget, schemas_outgrow_budget, take_note_bytes,
+    request_overhead, requested_keep, requested_trigger, route_ratio, schemas_exceed_budget, schemas_outgrow_budget,
     to_estimate, to_real, token_factor, updated_prompt_ratio, drop_images, CompactionCtx, RequestSpend, SizeSteps,
 };
 use crate::config::{ApprovalMode, Settings};
@@ -896,11 +896,12 @@ async fn run_loop(
         // An empty reply where an earlier one stopped met an unreported cap; any other is no answer (it exited 0). A vendor's own server reports each cut, so a reply it finished, calls and all, may spend the whole limit. Elsewhere, one with no call that ended on its own after 70% of the limit or more went to its thought (reasoning, else output) was stopped by the budget, not done: a cut thought, where the route sends the limit (subscription Responses does not). A refusal is its own end, never a cut.
         let (silent, repeated) = (content.trim().is_empty() && tool_calls.is_empty(), result.repeats_a_stop(&mut stops, limit));
         let hit = result.hit_output_cap(if endpoint.reports_cuts { usize::MAX } else { limit });
-        let near = !endpoint.reports_cuts && endpoint.chatgpt.is_none() && tool_calls.is_empty() && !hit && !matches!(result.finish_reason.as_str(), "cancelled" | TRUNCATED) && result.usage.is_some_and(|u| u.reasoning_tokens.unwrap_or(u.completion_tokens) * 10 >= limit as u64 * 7);
+        let near = !endpoint.reports_cuts && endpoint.chatgpt.is_none() && tool_calls.is_empty() && !hit && content.trim().len() < 256 && !matches!(result.finish_reason.as_str(), "cancelled" | TRUNCATED) && result.usage.is_some_and(|u| u.reasoning_tokens.unwrap_or_else(|| u.completion_tokens.saturating_sub(2 * crate::types::estimate_tokens(content.len()) as u64)) * 10 >= limit as u64 * 7);
         let capped = result.finish_reason != "refusal" && (hit || (silent && repeated) || near);
         let cut_thought = capped
             && (result.reasoning_content.is_some() || result.reasoning.is_some() || result.reasoning_details.is_some());
-        if !content.is_empty() || !tool_calls.is_empty() || cut_thought {
+        let kept = cut_thought || !content.is_empty();
+        if kept || !tool_calls.is_empty() {
             // A call whose arguments are not JSON (a model's slip, or a call a
             // cancel or a cut stream left unfinished) is recorded with `{}`:
             // servers that re-parse the history refuse every later request
@@ -988,11 +989,11 @@ async fn run_loop(
             let next = to_real(schema_tokens + guard.messages().iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
             let thought = kind == crate::notes::CutKind::Thought;
-            let up = cs.advance(&endpoint, next, capped, thought, no_room);
+            let up = cs.advance(&endpoint, next, capped, thought, no_room, kept);
             if (capped && cs.stalled < MAX_CUT_CONTINUATIONS || silent && !capped && !asked) && iteration + 1 < max_iterations {
                 room = grant.filter(|_| kind != crate::notes::CutKind::Thought);
                 let ask = room.into_iter().chain(up.map(|_| endpoint.raised_limit(next, cs.raise))).max();
-                let note = crate::notes::continuation_note(capped, &mut asked, limit, kind, ask);
+                let note = crate::notes::continuation_note(capped, &mut asked, limit, kind, ask, kept);
                 save_note(core, session_id, guard.messages(), note).await;
                 continue 'turns;
             }
@@ -1218,12 +1219,8 @@ async fn run_loop(
                 let args: Value = match parsed {
                     Ok(v) => v,
                     Err(e) => {
-                        // The transcript can hold this call with `{}`, so the
-                        // reply is the model's only view of what it sent.
-                        let mut sent = take_note_bytes(&call.function.arguments, 120).to_owned();
-                        if sent.len() < call.function.arguments.len() {
-                            sent.push_str("...");
-                        }
+                        // The transcript can hold this call with `{}`, so the reply is the model's only view of what it sent.
+                        let sent = crate::notes::malformed_args_snippet(&call.function.arguments, e.as_ref());
                         let cause = match e {
                             None => crate::notes::cut_off_call_error(limit, room),
                             Some(e) => format!("invalid JSON in tool arguments: {e}. The call did not run."),
@@ -1432,38 +1429,15 @@ async fn run_loop(
                     ran |= edited && name == "bash" && args["command"].is_string();
                     edited |= tc.note_executed(name, &args, outcome.ok);
                 }
-                closing.record(name, executed, !outcome.ok, args["path"].as_str());
+                let empty_exit_one = name == "bash" && !outcome.ok && outcome.output.strip_prefix("exit code 1\n").is_some_and(|rest| matches!(rest.trim(), "" | "(no output)"));
+                closing.record(name, executed, !outcome.ok, args["path"].as_str(), empty_exit_one);
                 if executed && registry.is_mutating(name) {
-                    // Any executed mutating call may have changed extension
-                    // bytes, a FAILED one included: a bash command can persist
-                    // a tool or skill file and still exit nonzero,
-                    // the same reason the permissions reload just below is
-                    // unconditional. The between-iterations refreeze is
-                    // fingerprint-gated (a no-op when nothing on disk moved),
-                    // so this is safe to set eagerly; gating it on `outcome.ok`
-                    // instead left a written-then-failed file inactive until
-                    // the next turn start.
+                    // Any executed mutating call (including a failed bash write) may have touched extensions or policy files.
                     extensions_touched = true;
-                    // Reload here, not at iteration end: one assistant
-                    // response can carry the policy write and the call
-                    // the policy denies, and the later call must already
-                    // see the rule. Concurrent batches hold read-only
-                    // calls only, so this serial point covers every
-                    // mutation - including a failed one, because a bash
-                    // command can persist the policy file and still exit
-                    // nonzero. TurnPermissions keeps each observed
-                    // snapshot as a floor, so a reload can narrow policy
-                    // but never widen it; `deny`/`ask` need no approval,
-                    // and unapproved `allow` rules are dropped at load.
+                    // Reload per serial mutating call so later calls in the same response see new rules; snapshots only narrow within a turn.
                     let current = Permissions::discover_for_mode(project_root, &core.data_dir, core.approval_mode_canonical(&canonical_root));
                     let inert: Vec<String> = current.notices().to_vec();
-                    // A mutation that leaves permissions.toml malformed
-                    // bricks EVERY tool call for the rest of this turn
-                    // (the snapshot floors it), and only the notices path
-                    // spoke - a wall of denies with no cause, and the
-                    // prescribed `openmax --check` needs bash, which is
-                    // now denied. Say it on the writing call, once, with
-                    // the parse reason and the turn-scoped rule.
+                    // Malformed permissions.toml fails closed for the rest of the turn; report it once on the writing call.
                     let fail_closed_now = current.fail_closed_reason().map(str::to_string);
                     permissions.reload(current);
                     narrate_permissions_reload(core, session_id, project_root, &permissions, fail_closed_now, inert, guard.messages()).await;
