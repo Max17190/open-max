@@ -75,6 +75,17 @@ async fn run_seeded(
     messages: Vec<ChatMessage>,
     replies: Vec<WireReply>,
 ) -> (Vec<Value>, Vec<AgentEvent>) {
+    run_seeded_window(model_id, WINDOW, prices, max_resets, messages, replies).await
+}
+
+async fn run_seeded_window(
+    model_id: &str,
+    window: usize,
+    prices: Option<Value>,
+    max_resets: Option<u32>,
+    messages: Vec<ChatMessage>,
+    replies: Vec<WireReply>,
+) -> (Vec<Value>, Vec<AgentEvent>) {
     let (url, requests) = common::recording_http_script(replies).await;
     let dir = std::env::temp_dir().join(format!("openmax-priced-cliff-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
@@ -90,7 +101,7 @@ async fn run_seeded(
         settings["compaction_max_resets"] = json!(cap);
     }
     sessions::write_atomic(&data.join("settings.json"), settings.to_string()).unwrap();
-    let mut model = json!({"id": model_id, "context_tokens": WINDOW});
+    let mut model = json!({"id": model_id, "context_tokens": window});
     if let Some(prices) = prices {
         model["prices"] = prices;
     }
@@ -347,4 +358,85 @@ async fn parallel_readonly_batches_settle_rent_and_advance_cooldown_once_per_rou
     let (requests, events) = run(Some(prices), None, turns).await;
     assert_eq!(asks(&requests), vec![3, 12], "parallel batches accrue rent for cut #1 and tick cooldown once per round for cut #2");
     assert_eq!(compacted_count(&events), 2);
+}
+
+/// A read-heavy transcript (>50% dropped file reads) still triggers cut #1
+/// under the 10% re-read prior once post-edit rent covers handoff + rebuild.
+#[tokio::test]
+async fn read_heavy_dropped_reads_trigger_cliff_with_ten_percent_prior() {
+    use open_max_core::types::{ToolCall, ToolCallFunction};
+    let mut messages = vec![ChatMessage::system("Rules."), ChatMessage::user(TASK)];
+    for i in 0..16 {
+        let id = format!("rf_{i}");
+        let call = ToolCall {
+            id: id.clone(),
+            kind: "function".into(),
+            function: ToolCallFunction { name: "read_file".into(), arguments: format!(r#"{{"path":"src/f{i}.rs"}}"#) },
+            extra_content: None,
+        };
+        messages.push(ChatMessage::assistant(None, Some(vec![call])));
+        messages.push(ChatMessage::tool(id, "x".repeat(10_000)));
+    }
+    for _ in 0..6 {
+        messages.push(ChatMessage::user("q ".repeat(2_000)));
+        messages.push(ChatMessage::assistant(Some("a ".repeat(2_000)), None));
+    }
+    let prices = json!({"input": 0.10, "cached_input": 0.03, "output": 0.0, "cache_write": 0.10});
+    let replies = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 57_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 59_000),
+        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 61_000),
+        text_reply("Notes: read-heavy handoff summary.", 61_000),
+        text_reply("done", 12_000),
+    ];
+    let (requests, events) = run_seeded("fixture", Some(prices), None, messages, replies).await;
+    assert_eq!(asks(&requests), vec![4], "read-heavy session cliffs once 10% prior cost is paid");
+    assert_eq!(compacted_count(&events), 1);
+    assert!(requests.last().unwrap().to_string().contains("read-heavy handoff summary"));
+}
+
+/// When observed server prompt_tokens are well below the char/4 estimate
+/// (`prompt_ratio < 1.0`), `plan()` aligns real tokens with server units so
+/// sub-36k real context does not cliff prematurely.
+#[tokio::test]
+async fn low_prompt_ratio_aligns_cliff_floor_with_server_tokens() {
+    let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let replies = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 26_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 26_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 26_000),
+        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 26_000),
+        text_reply("done", 26_000),
+    ];
+    let (requests, events) = run_seeded("fixture", Some(prices), None, seed(26), replies).await;
+    assert_eq!(asks(&requests), Vec::<usize>::new(), "26k real prompt must not cliff despite 52k char estimate");
+    assert_eq!(compacted_count(&events), 0);
+}
+
+/// Pre-`long_above` tier lookahead triggers a priced cliff right before crossing
+/// the 272k tier threshold even before any workspace edit or accumulated rent,
+/// and stays disabled when `compaction_max_resets` is 0.
+#[tokio::test]
+async fn pre_tier_lookahead_triggers_cliff_before_long_above_threshold() {
+    let prices = json!({
+        "input": 0.10,
+        "cached_input": 0.01,
+        "output": 0.50,
+        "cache_write": 0.125,
+        "long_above": 272_000,
+        "long_multiplier": 2.0
+    });
+    let replies = vec![
+        text_reply("Notes: pre-tier handoff before 272k.", 269_000),
+        text_reply("done", 10_000),
+    ];
+    let (requests, events) = run_seeded_window("fixture", 400_000, Some(prices.clone()), None, seed(134), replies).await;
+    assert_eq!(asks(&requests), vec![0], "pre-tier lookahead cliffs before crossing 272k");
+    assert_eq!(compacted_count(&events), 1);
+    assert!(requests[1].to_string().contains("pre-tier handoff before 272k"));
+
+    let (off_reqs, off_events) = run_seeded_window("fixture", 400_000, Some(prices), Some(0), seed(134), vec![text_reply("done", 269_000)]).await;
+    assert_eq!(asks(&off_reqs), Vec::<usize>::new(), "max_resets=0 disables tier lookahead");
+    assert_eq!(compacted_count(&off_events), 0);
 }
