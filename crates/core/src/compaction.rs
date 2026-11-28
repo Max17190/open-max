@@ -438,16 +438,10 @@ pub(crate) async fn compact_messages(
     if !force && schemas_exceed_budget(trigger, schema_tokens + room) {
         return Ok(0);
     }
-    // Once the archive lands the digest note gains its address, the paths the
-    // last record carries forward, and either a summary at its cap or the
-    // carried tools (a summary replaces the tool list), each field within
-    // `absorb_prior`'s caps; 100 bytes cover the labels, separators aside,
-    // and the estimate's rounding. The prune keeps that much room too.
+    // Reserve room for archive path, carried paths/tools/prompts, and summary cap (+100B labels).
     let carried = |fields: &[String], count: usize, cap: usize| {
         fields.iter().filter(|field| field.len() <= cap).map(|field| field.len() + 2).sum::<usize>().min(count * (cap + 2))
     };
-    // Earlier cuts' prompts join the note too, within their cap and its label
-    // (with notes they share the notes' room, so this over-reserves there).
     let (paths, tools, prompts) = sessions::last_compaction(ctx.core, ctx.session_id).map_or((0, 0, 0), |prior| {
         let prompts = if prior.prompts.is_empty() { 0 } else { prior.prompts.iter().map(|p| p.len() + 3).sum::<usize>().min(MAX_DIGEST_PROMPT_BYTES) + PROMPTS_LABEL.len() };
         (carried(&prior.paths, MAX_DIGEST_PATHS, MAX_DIGEST_PATH_BYTES), carried(&prior.tools, MAX_DIGEST_TOOLS, MAX_DIGEST_TOOL_BYTES), prompts)
@@ -473,10 +467,7 @@ pub(crate) async fn compact_messages(
     };
     let digest = prune_transcript(&mut candidate, trigger, ctx.keep, schema_tokens + room, prune_total, growth, &est);
     let Some(mut digest) = digest else { return Ok(0) };
-    // A hydration repair still waiting for a save lands first, with its
-    // boundary edits: the commit moves the boundaries as if they already
-    // measured this transcript, and once it lands the edits no longer fit.
-    // So the prune waits while either one fails to land.
+    // Flush any pending hydration boundary edits before compaction shifts replay boundaries.
     let pending = || async {
         ctx.core.sessions.lock().await
             .get(ctx.session_id)
@@ -578,11 +569,7 @@ fn protected_tail_start(messages: &[ChatMessage], head: usize) -> usize {
         .unwrap_or(tail)
 }
 
-/// The total (schemas plus transcript) one cut aims for: the schemas, the
-/// pinned head, and the newest exchanges with the note in their place, at
-/// most a quarter of `budget` and at most `keep` (`requested_keep`), and never
-/// past `budget`, which a cut must reach however the schemas and the opening
-/// crowd it. A quarter leaves a gap so the turns after a cut append.
+/// Target total after a cut: schemas + pinned head + `min(budget / 4, keep)`, capped at `budget`.
 pub(crate) fn cut_target(
     budget: usize,
     keep: usize,
@@ -594,32 +581,21 @@ pub(crate) fn cut_target(
     (schema_tokens + messages[..head].iter().map(estimate).sum::<usize>() + (budget / 4).min(keep)).min(budget)
 }
 
-/// What a cut that answers a refusal for size keeps of the newest exchanges:
-/// at most half of what follows the pinned opening, and never more than
-/// `keep`. A refusal for size says nothing of tokens, so a history under the
-/// usual target still loses an older exchange whenever one can go.
+/// Kept tail for a 413 size-refusal cut: at most half of post-head history and at most `keep`.
 pub(crate) fn size_keep(keep: usize, messages: &[ChatMessage], estimate: &dyn Fn(&ChatMessage) -> usize) -> usize {
     let head = pinned_head(messages).min(messages.len());
     keep.min(messages[head..].iter().map(estimate).sum::<usize>() / 2)
 }
 
-/// How far one request refused for its size (HTTP 413) has gone. It goes
-/// again after each step that changes it, least lost first: each image a tool
-/// returned before the latest reply becomes a line, then each image a tool
-/// has just returned, then the history is cut (`size_keep`) while a cut drops
-/// something, five resends at most. A reply starts it over.
+/// Progressive retry state for HTTP 413 size refusals: drop older images, then newest images, then cut history (up to 5 resends).
 #[derive(Default)]
 pub(crate) struct SizeSteps {
     step: u8,
     resends: u32,
-    /// The refusal the next cut answers, taken where the turn compacts.
     pub(crate) cut: Option<String>,
 }
 
 impl SizeSteps {
-    /// Takes the next step for `refusal`, if one is left: an image step
-    /// changes `messages` in place, and the cut is set up for the next round.
-    /// The retry event to send, and whether `messages` changed.
     pub(crate) fn next(&mut self, messages: &mut [ChatMessage], refusal: &str) -> Option<(AgentEvent, bool)> {
         let (step, done) = if self.step < 1 && drop_images(messages, refusal, true) {
             (1, "each image from before the latest reply is now a line")
@@ -658,21 +634,14 @@ fn images_as_lines(m: &mut ChatMessage, why: &str) {
     m.content.get_or_insert_with(String::new).push_str(&lines);
 }
 
-/// The base64 bytes of images a request carries before the oldest become lines, unless settings' `image_bytes` says
-/// otherwise. Each byte is sent again with every later request and slows its first token; a body past a server's
-/// limit is refused whole.
+/// Default cap on base64 image bytes per request before older images become placeholder lines.
 pub const IMAGE_BYTES: usize = 8 << 20;
 
-/// The base64 bytes of the images `messages` carry.
 pub(crate) fn image_bytes(messages: &[ChatMessage]) -> usize {
     messages.iter().flat_map(|m| m.images.iter().flatten()).map(|image| image.data.len()).sum()
 }
 
-/// Bounds the images the next request carries by settings' `image_bytes`, or by less once a request refused for its
-/// size showed what the route takes (`learn_image_bytes`). Past it, the oldest results a tool returned before the latest
-/// reply have their images turned into lines until at most half of it is left, so the prefix a cache holds breaks once a
-/// batch and not on every image; what a tool has just returned stays. It says how many, and the next save writes the
-/// file whole, so a reopened session sends the lines.
+/// Bound request image bytes by setting or learned route limit, dropping oldest pre-reply images to half budget.
 pub(crate) async fn bound_session_images(core: &Core, session_id: &str, messages: &mut [ChatMessage], setting: Option<usize>) {
     let mut sessions = core.sessions.lock().await;
     let Some(data) = sessions.get_mut(session_id) else { return };
@@ -972,6 +941,18 @@ fn split_shell_segments(cmd: &str) -> Vec<(String, String)> {
     out
 }
 
+fn is_non_ws_target(target: &str) -> bool {
+    let t = target.trim_matches(|c| matches!(c, '\'' | '"'));
+    !t.is_empty()
+        && !t.split('/').any(|seg| seg == "..")
+        && (matches!(t, "/tmp" | "/var/tmp" | "$TMPDIR" | "${TMPDIR}")
+            || t.starts_with("/dev/")
+            || t.starts_with("/tmp/")
+            || t.starts_with("/var/tmp/")
+            || t.starts_with("$TMPDIR/")
+            || t.starts_with("${TMPDIR}/"))
+}
+
 fn has_file_redirect(unquoted: &str) -> bool {
     let bytes = unquoted.as_bytes();
     let mut i = 0;
@@ -982,10 +963,7 @@ fn has_file_redirect(unquoted: &str) -> bool {
             if bytes.get(j) != Some(&b'&') {
                 let rest = unquoted[j..].trim_start();
                 let target = rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '<' | '>')).next().unwrap_or("");
-                let non_ws = !target.split('/').any(|seg| seg == "..")
-                    && (target.starts_with("/dev/") || target.starts_with("/tmp/") || target.starts_with("/var/tmp/")
-                        || target.starts_with("$TMPDIR/") || target.starts_with("${TMPDIR}/"));
-                if !target.is_empty() && !non_ws { return true; }
+                if !target.is_empty() && !is_non_ws_target(target) { return true; }
             }
             i = j;
             continue;
@@ -1033,41 +1011,63 @@ fn in_word_list(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
 }
 
-/// True when a shell command appears to mutate workspace files (redirections
-/// other than `/dev/null` or fd dups, in-place editors, file mutators, git
-/// writes, heredoc cat, or inline scripts writing files).
-pub(crate) fn is_workspace_write_cmd(cmd: &str) -> bool {
-    const WRITE_PROGS: &str = "tee patch mv cp rm rmdir mkdir touch chmod chown ln install truncate dd";
-    const WRITE_GIT: &str = "apply checkout switch restore reset revert cherry-pick merge rebase stash clean rm mv am commit add";
-    const PY_FS: &str = ".write_text( .write_bytes( shutil. os.remove os.unlink os.rename os.replace os.makedirs .unlink( .mkdir( .rename(";
-    const NODE_FS: &str = "writeFile appendFile createWriteStream unlink renameSync mkdirSync rmSync cpSync";
-    for (raw, unq) in split_shell_segments(cmd) {
-        if has_file_redirect(&unq) {
-            return true;
+/// True when a shell command mutates files; when `include_cleanup` is false
+/// (used for `has_edit` cliff gating), scratch cleanup (`rm`, `mkdir`, `touch`,
+/// `chmod`, `cp`/`mv`/`tee` targeting `/tmp` or `/dev`) does not count as authoring code.
+fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
+    const CLEANUP_PROGS: &str = "rm rmdir mkdir touch chmod chown ln truncate";
+    const TARGET_PROGS: &str = "tee mv cp install dd";
+    const EDIT_GIT: &str = "apply revert cherry-pick merge rebase am commit";
+    const CLEANUP_GIT: &str = "checkout switch restore reset stash clean rm mv add";
+    const PY_EDIT: &str = ".write_text( .write_bytes( shutil.copy shutil.move";
+    const PY_CLEANUP: &str = "shutil. os.remove os.unlink os.rename os.replace os.makedirs .unlink( .mkdir( .rename(";
+    const NODE_EDIT: &str = "writeFile appendFile createWriteStream";
+    const NODE_CLEANUP: &str = "unlink renameSync mkdirSync rmSync cpSync";
+    let targets_ws = |prog: &str, args: &[&str]| -> bool {
+        if prog == "dd" {
+            return args.iter().filter_map(|a| a.strip_prefix("of=")).any(|t| !is_non_ws_target(t));
         }
+        let mut target_dir = None;
+        let mut i = 0;
+        while i < args.len() {
+            if let Some(d) = args[i].strip_prefix("--target-directory=") { target_dir = Some(d); }
+            else if matches!(args[i], "-t" | "--target-directory") { i += 1; target_dir = args.get(i).copied(); }
+            i += 1;
+        }
+        if let Some(d) = target_dir { return !is_non_ws_target(d); }
+        let paths: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
+        if prog == "tee" { paths.iter().any(|t| !is_non_ws_target(t)) } else { paths.last().is_some_and(|dst| !is_non_ws_target(dst)) }
+    };
+    for (raw, unq) in split_shell_segments(cmd) {
+        if has_file_redirect(&unq) { return true; }
         let Some((prog, args)) = segment_prog_and_args(&unq) else { continue };
         let short_i = |a: &&str| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i');
-        if in_word_list(WRITE_PROGS, prog)
-            || (prog == "cat" && unq.contains("<<"))
+        let git_match = |sub: &str| in_word_list(EDIT_GIT, sub) || (include_cleanup && in_word_list(CLEANUP_GIT, sub));
+        if prog == "patch"
+            || (include_cleanup && in_word_list(CLEANUP_PROGS, prog))
+            || (in_word_list(TARGET_PROGS, prog) && (include_cleanup || targets_ws(prog, &args)))
+            || (include_cleanup && prog == "cat" && unq.contains("<<"))
             || (prog == "sed" && args.iter().any(|a| *a == "--in-place" || a.starts_with("--in-place=") || short_i(a)))
             || (prog == "perl" && args.iter().any(short_i))
-            || (prog == "git" && git_subcommand(&args).is_some_and(|sub| in_word_list(WRITE_GIT, sub)))
+            || (prog == "git" && git_subcommand(&args).is_some_and(git_match))
         {
             return true;
         }
         if matches!(prog, "python" | "python3") {
-            let writes_open = raw.contains("open(")
-                && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| raw.contains(m));
-            if writes_open || PY_FS.split_whitespace().any(|m| raw.contains(m)) {
+            let writes_open = raw.contains("open(") && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| raw.contains(m));
+            if writes_open || PY_EDIT.split_whitespace().any(|m| raw.contains(m)) || (include_cleanup && PY_CLEANUP.split_whitespace().any(|m| raw.contains(m))) {
                 return true;
             }
         }
-        if prog == "node" && NODE_FS.split_whitespace().any(|m| raw.contains(m)) {
+        if prog == "node" && (NODE_EDIT.split_whitespace().any(|m| raw.contains(m)) || (include_cleanup && NODE_CLEANUP.split_whitespace().any(|m| raw.contains(m)))) {
             return true;
         }
     }
     false
 }
+
+pub(crate) fn is_workspace_write_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, true) }
+pub(crate) fn is_workspace_edit_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, false) }
 
 fn is_build_or_test_cmd(cmd: &str) -> bool {
     const BUILD_PROGS: &str = "cargo rustc make cmake ninja npm yarn pnpm bun pytest go mvn gradle pip pip3 uv poetry docker gcc g++ clang cc ctest tox";
@@ -1365,7 +1365,7 @@ impl TurnCompaction {
         self.settle_pending();
         let file_edit = ok && matches!(name, "edit_file" | "write_file");
         self.has_edit |= file_edit
-            || (name == "bash" && args.get("command").and_then(Value::as_str).is_some_and(is_workspace_write_cmd));
+            || (ok && name == "bash" && args.get("command").and_then(Value::as_str).is_some_and(is_workspace_edit_cmd));
         file_edit
     }
 
@@ -1404,18 +1404,10 @@ fn setting_factor(ratio: Option<f64>) -> f64 {
     ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(1.0, |r| r.min(MAX_TOKEN_FACTOR))
 }
 
-/// Floor for the `compaction_keep_tokens` setting: the digest note at its cap
-/// (`DIGEST_NOTE_ALLOWANCE_TOKENS`) and about as much again of the newest work.
-/// Below it a cut cannot keep the note and the exchange in flight, so its
-/// trigger would fall back to the window budget on nearly every request.
+/// Real-token floor for `compaction_keep_tokens` (digest note allowance plus recent exchange).
 const COMPACTION_KEEP_FLOOR: usize = 4_000;
 
-/// The most a cut keeps of the newest exchanges, in estimator units: the
-/// `compaction_keep_tokens` setting, floored in its real tokens and then
-/// converted like the trigger, or `KEEP_RECENT_TOKENS` when it is unset. A
-/// cut still keeps at most a quarter of its trigger (`cut_target`). At a high
-/// learned ratio the converted value can fall below the note's allowance; the
-/// cut then ends at the drop floor, and `compaction_trigger` still fires it.
+/// Estimator-unit tail keep target: floored `compaction_keep_tokens` converted via `setting_factor`, or `KEEP_RECENT_TOKENS`.
 pub(crate) fn requested_keep(requested: Option<usize>, ratio: Option<f64>) -> usize {
     requested.map_or(KEEP_RECENT_TOKENS, |keep| to_estimate(keep.max(COMPACTION_KEEP_FLOOR), setting_factor(ratio)))
 }
@@ -1458,15 +1450,7 @@ pub(crate) fn compaction_trigger(
     }
 }
 
-/// The context joined to a provider error when the request that failed was
-/// already over budget by local accounting before it went out. A request can
-/// leave here oversized on purpose: `context_tokens` is the user's setting,
-/// not ground truth about the endpoint, so refusing locally would brick
-/// sessions whenever it is stale or conservative for requests the provider
-/// accepts. The price of sending anyway is owed here, where the bet failed:
-/// a raw provider error names nothing the user can act on, and the once-per-
-/// session advisory may be hundreds of turns gone. Phrased as context, not
-/// diagnosis - a dead network also lands in this branch.
+/// Actionable context appended to a provider error when the failed request was already over local budget.
 pub(crate) fn over_budget_error_context(
     used_tokens: usize,
     schema_tokens: usize,
@@ -1497,17 +1481,7 @@ pub(crate) fn updated_prompt_ratio(
         .or(previous.filter(|&ratio| ratio >= 1.0))
 }
 
-/// The ratio a refusal for length proves, when it proves more than `factor`
-/// (the one the request was budgeted with). The provider refused a request
-/// estimated at `estimated` because it did not fit what the window leaves
-/// beside the reply reserve, `fits` real tokens, so the real ratio is at
-/// least `fits / estimated`. Budgeting the next request with that floor makes
-/// compaction fire where the plain estimate never would: a transcript the
-/// estimate puts under the budget, but which the provider counts over the
-/// window, is otherwise refused on every turn. A floor past
-/// [`MAX_TOKEN_FACTOR`] is not an estimation error (no tokenizer is that far
-/// from bytes/4), so it teaches nothing, and neither does a refusal that
-/// does not read as one for length.
+/// Real-to-estimated token ratio floor proved by a length refusal (`fits / estimated`, up to `MAX_TOKEN_FACTOR`).
 pub(crate) fn refusal_ratio(message: &str, estimated: usize, fits: usize, factor: f64) -> Option<f64> {
     refused_for_length(message).then(|| counted_prompt_ratio(estimated, fits, factor)).flatten()
 }
@@ -1555,16 +1529,7 @@ pub(crate) fn route_ratio(stored: Option<&(String, f64)>, origin: &str) -> Optio
     stored.filter(|(taught_by, _)| taught_by == origin).map(|&(_, ratio)| ratio)
 }
 
-/// How many real tokens one estimated token is worth on this endpoint: the
-/// last observed ratio (or the floor a refusal for length proved, see
-/// `refusal_ratio`), or 1.0 (the plain estimate) before there is one. It
-/// only ever tightens. Below 1.0 the estimator over-counts, which is today's
-/// behavior and stays as is; a server that counts only the uncached part of
-/// the prompt lands there too, and must not loosen the budget past the
-/// window. Above 4.0 the report is not a tokenizer's: none emits much more
-/// than one token per byte, so a bytes/4 estimate is short by at most ~4x
-/// plus template overhead, and the cap keeps a gateway reporting nonsense
-/// from collapsing the budget.
+/// Real tokens per estimated token for budget enforcement, clamped to `[1.0, MAX_TOKEN_FACTOR]`.
 pub(crate) fn token_factor(ratio: Option<f64>) -> f64 {
     ratio.map_or(1.0, |ratio| ratio.clamp(1.0, MAX_TOKEN_FACTOR))
 }
@@ -3510,6 +3475,47 @@ pub(crate) mod tests {
         assert!(is_readonly_tool_call("grep", r#"{"pattern":"fn"}"#));
         assert!(is_readonly_tool_call("list_dir", r#"{"path":"."}"#));
         assert!(!is_readonly_tool_call("edit_file", r#"{"path":"a.rs"}"#));
+        for non_edit_cleanup in [
+            "rm -f image.ppm",
+            "rmdir empty_dir",
+            "mkdir -p build",
+            "touch stamp",
+            "chmod +x run.sh",
+            "cp image.ppm /tmp",
+            "cp image.ppm /tmp/ref.ppm",
+            "cp -t /tmp a.ppm b.ppm",
+            "cp --target-directory=/tmp a.ppm",
+            "mv out.ppm /var/tmp/old.ppm",
+            "printf x | tee /tmp/run.log",
+            "dd if=in.bin of=/dev/null bs=1 count=4",
+            "cat <<EOF\nhello\nEOF",
+            "cat > /tmp/probe.py <<'EOF'\nprint(1)\nEOF",
+            "git checkout -- a.txt",
+        ] {
+            assert!(!is_workspace_edit_cmd(non_edit_cleanup), "cleanup must not set has_edit: {non_edit_cleanup}");
+        }
+        for real_edit in [
+            "echo hi > out.txt",
+            "cp /tmp/ref.ppm out.ppm",
+            "cp -t src /tmp/ref.ppm",
+            "cp --target-directory=src /tmp/ref.ppm",
+            "mv /tmp/new.rs src/lib.rs",
+            "printf x | tee out.txt",
+            "cat > solver.py <<'EOF'\nprint(1)\nEOF",
+            "sed -i 's/a/b/' a.txt",
+            "patch -p1 < fix.patch",
+            "git apply fix.patch",
+            "python3 -c \"open('a.txt', 'w').write('x')\"",
+        ] {
+            assert!(is_workspace_edit_cmd(real_edit), "real edit must set has_edit: {real_edit}");
+        }
+        let mut tc = TurnCompaction::default();
+        assert!(!tc.note_executed("bash", &serde_json::json!({"command": "rm -f image.ppm"}), true));
+        assert!(!tc.has_edit, "cleanup bash command must not arm has_edit");
+        assert!(!tc.note_executed("bash", &serde_json::json!({"command": "echo hi > out.txt"}), false));
+        assert!(!tc.has_edit, "failed bash edit must not arm has_edit");
+        assert!(!tc.note_executed("bash", &serde_json::json!({"command": "echo hi > out.txt"}), true));
+        assert!(tc.has_edit, "successful workspace bash edit must arm has_edit");
     }
 
     #[test]

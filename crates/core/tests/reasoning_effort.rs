@@ -419,15 +419,14 @@ async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room(
         (limits, events)
     };
 
-    // Pure thought cuts stay at 16,384 once, double at most once to 32,768, and return to 16,384 after acting.
+    // Kept pure-thought cuts stay at 16,384 (never doubling to 32,768 when cut thinking is retained) and recover cleanly.
     let (thought_limits, thought_events) = run(vec![
         cut_thought(16_384),
         cut_thought(16_384),
-        cut_thought(32_768),
         ok_call.clone(),
         done.clone(),
     ]).await;
-    assert_eq!(thought_limits, vec![16_384, 16_384, 32_768, 32_768, 16_384]);
+    assert_eq!(thought_limits, vec![16_384, 16_384, 16_384, 16_384]);
     assert!(thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
     // A cut tool call still receives full 4x reply_room (65,536) for one retry, then returns to 16,384.
@@ -435,7 +434,7 @@ async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room(
     assert_eq!(call_limits, vec![16_384, 65_536, 16_384]);
     assert!(call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
-    // Switching from cut text (escalated to 131,072) to a cut pure thought clamps the next ask back to 32,768.
+    // Switching from cut text (escalated to 131,072) to a kept cut pure thought clamps the next ask back to 16,384.
     let cut_text = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "x".repeat(used as usize * 4)}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": 0}}
@@ -447,7 +446,7 @@ async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room(
         ok_call,
         done,
     ]).await;
-    assert_eq!(mixed_limits, vec![16_384, 65_536, 131_072, 32_768, 16_384]);
+    assert_eq!(mixed_limits, vec![16_384, 65_536, 131_072, 16_384, 16_384]);
     assert!(mixed_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }
 
