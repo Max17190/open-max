@@ -15,7 +15,6 @@ use futures_util::StreamExt;
 use open_max_core::state::Core;
 use open_max_core::types::{AgentEvent, AgentEventEnvelope};
 use open_max_core::{agent, config, prompt, registry, sessions};
-use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -27,6 +26,7 @@ use crate::clipboard;
 use crate::completion;
 use crate::input::{Composer, ComposerAction};
 use crate::theme;
+use crate::ui::screen::ShadowBackend;
 use crate::ui::sessions as sessions_ui;
 use crate::ui::diff as diff_ui;
 use crate::ui::tool_card::{self, DiffText};
@@ -803,7 +803,7 @@ async fn preview_registry(core: &Core, project: &std::path::Path) -> registry::R
 /// within its 256 KiB buffer reaches the terminal in one write(2), the one
 /// `flush_ms` times.
 fn draw_frame<W: std::io::Write>(
-    terminal: &mut Terminal<CrosstermBackend<crate::FrameWriter<W>>>,
+    terminal: &mut Terminal<ShadowBackend<crate::FrameWriter<W>>>,
     app: &mut App,
     frame_interval: Duration,
 ) -> std::io::Result<()> {
@@ -4668,7 +4668,7 @@ fn draw_composer(
 /// a new session, that row. One synchronized update, like every frame (see
 /// `draw_frame`).
 pub fn draw_shell<W: std::io::Write>(
-    terminal: &mut Terminal<CrosstermBackend<crate::FrameWriter<W>>>,
+    terminal: &mut Terminal<ShadowBackend<crate::FrameWriter<W>>>,
     project: &std::path::Path,
 ) -> std::io::Result<()> {
     use std::io::Write;
@@ -5030,6 +5030,8 @@ mod interaction_tests;
 
 #[cfg(test)]
 mod thesis_frames;
+#[cfg(test)]
+mod screen_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5536,7 +5538,7 @@ mod tests {
     /// leaves whole by the time the draw returns: the hold never strands one.
     #[test]
     fn each_frame_reaches_the_terminal_in_one_write() {
-        use ratatui::backend::CrosstermBackend;
+        use ratatui::layout::Size;
         use ratatui::{TerminalOptions, Viewport};
         use std::sync::{Arc, Mutex};
 
@@ -5555,7 +5557,8 @@ mod tests {
         let (mut app, dir) = app_fixture();
         let writes = Writes::default();
         let terminal_over = |capacity| {
-            let backend = CrosstermBackend::new(crate::FrameWriter::new(writes.clone(), capacity));
+            let writer = crate::FrameWriter::new(writes.clone(), capacity);
+            let backend = crate::ui::screen::ShadowBackend::fixed(writer, Size::new(80, 24), true);
             // A fixed viewport: a fullscreen one asks the real terminal its size.
             let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 24));
             Terminal::with_options(backend, TerminalOptions { viewport }).unwrap()

@@ -431,7 +431,8 @@ fn streamed_reply(n: usize, bytes: usize) -> String {
 #[test]
 fn streaming_tail_frame_p99_at_10k_lines() {
     use open_max_core::types::AgentEvent;
-    use ratatui::backend::CrosstermBackend;
+    use crate::ui::screen::ShadowBackend;
+    use ratatui::layout::Size;
     use ratatui::{TerminalOptions, Viewport};
     use std::cell::Cell;
     use std::rc::Rc;
@@ -460,7 +461,8 @@ fn streaming_tail_frame_p99_at_10k_lines() {
 
     let (mut app, dir) = app_fixture();
     let written = Rc::new(Cell::new(0));
-    let backend = CrosstermBackend::new(crate::FrameWriter::new(Sink(written.clone()), 256 * 1024));
+    let size = Size::new(WIDTH, HEIGHT);
+    let backend = ShadowBackend::fixed(crate::FrameWriter::new(Sink(written.clone()), 256 * 1024), size, true);
     let viewport = Viewport::Fixed(Rect::new(0, 0, WIDTH, HEIGHT));
     let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
     let mut blocks = 0;
@@ -799,3 +801,140 @@ fn a_20k_line_message_shows_and_resizes_in_under_4_ms() {
     );
 }
 
+/// What a frame writes at 120x40, the binary's own `draw_frame` over a
+/// sink that counts its bytes, as the conversation gains a row and as a
+/// wheel step moves it; with `scrolls` off, the plain diff it wrote before
+/// the terminal moved rows itself.
+///
+/// The app holds at least 600 rows of the 100,000-line test's history
+/// (`push_long_history`) under a turn that is running. Each appended-row
+/// frame takes one token that completes a list item of the reply, a row of
+/// its own, as the core sends it; each wheel frame moves the view 3 rows
+/// (`WHEEL_LINES`), as the mouse wheel does, 40 frames toward older output
+/// and 40 back. Returns the bytes of each frame of both, and how many of
+/// them the backend wrote with a scroll.
+fn scrolling_bytes(scrolls: bool) -> (Vec<usize>, Vec<usize>, u64) {
+    use crate::ui::screen::ShadowBackend;
+    use open_max_core::types::AgentEvent;
+    use ratatui::layout::Size;
+    use ratatui::{TerminalOptions, Viewport};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Counts the bytes a frame writes.
+    struct Sink(Rc<Cell<usize>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.set(self.0.get() + buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (mut app, dir) = app_fixture();
+    let written = Rc::new(Cell::new(0));
+    let size = Size::new(120, 40);
+    let backend = ShadowBackend::fixed(crate::FrameWriter::new(Sink(written.clone()), 256 * 1024), size, scrolls);
+    let viewport = Viewport::Fixed(Rect::new(0, 0, size.width, size.height));
+    let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
+    while app.transcript.len() < 600 {
+        push_long_history(&mut app, 50);
+        super::draw_frame(&mut terminal, &mut app, super::MIN_DRAW_INTERVAL).unwrap();
+    }
+    app.dirty.clear();
+    app.running = true;
+    app.turn_started = Some(Instant::now());
+    app.on_agent_event(AgentEvent::Token { text: "The ledger closes each period in turn:\n\n".into() });
+    super::draw_frame(&mut terminal, &mut app, super::MIN_DRAW_INTERVAL).unwrap();
+    let frame = |app: &mut App, terminal: &mut Terminal<_>| {
+        let bytes = written.get();
+        super::draw_frame(terminal, app, super::MIN_DRAW_INTERVAL).unwrap();
+        app.dirty.clear();
+        written.get() - bytes
+    };
+    let rows = |app: &App| app.transcript.len() + app.last_tail_len;
+    let mut appended = Vec::new();
+    for n in 0..60 {
+        let before = rows(&app);
+        let item = format!("- period {n} books refund {} against order {} and carries {} cents forward\n", n * 7, n * 13, n * 31);
+        app.on_agent_event(AgentEvent::Token { text: item });
+        appended.push(frame(&mut app, &mut terminal));
+        assert_eq!(rows(&app), before + 1, "token {n} of the reply appended one row");
+    }
+    let text = app.stream_text.clone();
+    app.on_agent_event(AgentEvent::MessageDone { text });
+    frame(&mut app, &mut terminal);
+    let mut wheel = Vec::new();
+    for up in [true, false] {
+        for _ in 0..40 {
+            if up {
+                app.transcript.scroll_up(super::WHEEL_LINES);
+            } else {
+                app.transcript.scroll_down(super::WHEEL_LINES);
+            }
+            app.dirty.mark_chat();
+            wheel.push(frame(&mut app, &mut terminal));
+        }
+    }
+    let scrolled = terminal.backend().scrolled();
+    let _ = std::fs::remove_dir_all(dir);
+    (appended, wheel, scrolled)
+}
+
+fn median(mut values: Vec<usize>) -> usize {
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
+/// A frame that appends a row to the conversation at 120x40 writes under
+/// 270 bytes: the terminal moves the rows in view up with a scroll region
+/// (`ui::screen::ShadowBackend`), and the frame writes the new row and what
+/// else changed, where the plain diff rewrote every cell that moved.
+///
+/// Method: `scrolling_bytes`, 60 frames that each append one row of a
+/// streaming reply. Asserted in every build, a count: the median frame's
+/// bytes under the ratchet, and a scroll in every frame. Measured on this
+/// tree: a median of 241 bytes (234 to 242), where the plain diff wrote a
+/// median of 1,747 (2,182 at most); the ratchet is that median plus a
+/// tenth, rounded up to 10 bytes. Prints both.
+#[test]
+fn an_appended_row_writes_under_270_bytes_at_120_by_40() {
+    const RATCHET: usize = 270;
+    let (appended, wheel, scrolled) = scrolling_bytes(true);
+    let (plain, _, _) = scrolling_bytes(false);
+    let (bytes, most) = (median(appended.clone()), appended.iter().max().copied().unwrap_or(0));
+    println!(
+        "MEASURE an_appended_row_writes_under_270_bytes_at_120_by_40 bytes={bytes} max={most} plain-diff median={} max={} (n={}, ratchet {RATCHET})",
+        median(plain.clone()),
+        plain.iter().max().copied().unwrap_or(0),
+        appended.len()
+    );
+    assert!(bytes < RATCHET, "an appended row wrote a median of {bytes} bytes, not under {RATCHET}: {appended:?}");
+    assert!(scrolled as usize >= appended.len() + wheel.len(), "{scrolled} scrolls for {} frames that shift the rows", appended.len() + wheel.len());
+}
+
+/// A wheel step over the conversation at 120x40 writes under 380 bytes:
+/// the terminal moves the rows the step keeps in view, and the frame writes
+/// the rows it brings in and the scroll marker.
+///
+/// Method: `scrolling_bytes`, 40 wheel steps toward older output and 40
+/// back. Asserted in every build, a count: the median frame's bytes under
+/// the ratchet. Measured on this tree: a median of 345 bytes (140 to 723),
+/// where the plain diff wrote a median of 2,182 (2,681 at most); the ratchet
+/// is that median plus a tenth, rounded up to 10 bytes. Prints both.
+#[test]
+fn a_wheel_step_writes_under_380_bytes_at_120_by_40() {
+    const RATCHET: usize = 380;
+    let (_, wheel, _) = scrolling_bytes(true);
+    let (_, plain, _) = scrolling_bytes(false);
+    let (bytes, most) = (median(wheel.clone()), wheel.iter().max().copied().unwrap_or(0));
+    println!(
+        "MEASURE a_wheel_step_writes_under_380_bytes_at_120_by_40 bytes={bytes} max={most} plain-diff median={} max={} (n={}, ratchet {RATCHET})",
+        median(plain.clone()),
+        plain.iter().max().copied().unwrap_or(0),
+        wheel.len()
+    );
+    assert!(bytes < RATCHET, "a wheel step wrote a median of {bytes} bytes, not under {RATCHET}: {wheel:?}");
+}

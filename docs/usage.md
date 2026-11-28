@@ -516,6 +516,13 @@ The trust question, and a refusal to start (a trust or settings file that does
 not parse, a trust grant asked for from an agent session), then show on your
 shell, which the interface hands back for them.
 
+When the conversation scrolls, as a reply gains a row or a wheel step moves
+it, Open Max has the terminal move the rows already on screen with a scroll
+region and writes only what the move does not bring, so a scrolling frame
+sends the terminal, tmux or an SSH connection a fraction of the bytes it
+would otherwise. On a terminal that mishandles scroll regions, set
+`OPENMAX_NO_SCROLL_REGION=1` to write every frame cell by cell instead.
+
 The interface uses your terminal's own foreground and background colors. The
 palette's gray (color 8) marks secondary text, selection, and every border
 except the focused prompt's and the approval card's. There is no color

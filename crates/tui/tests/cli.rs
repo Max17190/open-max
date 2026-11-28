@@ -7695,6 +7695,23 @@ fn the_tui_names_what_its_commands_left_running_when_it_ends() {
         }
     });
     let shown = |bytes: &[u8]| screen.lock().unwrap().windows(bytes.len()).any(|w| w == bytes);
+    // Text the screen shows, read without the control sequences between its
+    // cells or the blanks a frame does not write: a row the terminal's own
+    // scroll cleared gets only its nonblank cells.
+    let shown_text = |text: &str| {
+        let screen = screen.lock().unwrap();
+        let mut visible = Vec::new();
+        let mut bytes = screen.iter().copied().peekable();
+        while let Some(byte) = bytes.next() {
+            if byte == 0x1b && bytes.next_if_eq(&b'[').is_some() {
+                while bytes.next().is_some_and(|b| !(0x40..=0x7e).contains(&b)) {}
+            } else if byte != b' ' {
+                visible.push(byte);
+            }
+        }
+        let text: Vec<u8> = text.bytes().filter(|&b| b != b' ').collect();
+        visible.windows(text.len()).any(|w| w == text)
+    };
     let holder = || -> Option<(i32, u16)> {
         let text = std::fs::read_to_string(&held).ok()?;
         let (pid, port) = text.trim().split_once(' ')?;
@@ -7723,7 +7740,7 @@ fn the_tui_names_what_its_commands_left_running_when_it_ends() {
     // `/status` lists it during the session, off the event loop.
     keys.write_all(b"/status\r").unwrap();
     let stop = format!("kill {pid}");
-    wait_for("/status never listed what was left running", &|| shown(stop.as_bytes()), &mut child);
+    wait_for("/status never listed what was left running", &|| shown_text(&stop), &mut child);
 
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     let output = finish_with_deadline(child);

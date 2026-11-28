@@ -1331,14 +1331,16 @@ mod first_frame {
     }
 
     /// The screen a terminal shows after `out`, row by row: cursor moves,
-    /// erases and printed characters applied to a `cols` by `rows` grid, and
-    /// every other sequence skipped. A frame is a diff against the one before
+    /// erases, the scroll region and scrolls within it, and printed
+    /// characters applied to a `cols` by `rows` grid, and every other
+    /// sequence skipped. A frame is a diff against the one before
     /// it, so the bytes of one line need not arrive together; a person reads
     /// whole frames, so `out` ends where a frame does.
     fn screen(out: &[u8], cols: usize, rows: usize) -> Vec<String> {
         let blank = || vec![vec![' '; cols]; rows];
         let mut grid = blank();
         let (mut row, mut col) = (0usize, 0usize);
+        let (mut top, mut bottom) = (0usize, rows.saturating_sub(1));
         let text = String::from_utf8_lossy(out);
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
@@ -1372,6 +1374,31 @@ mod first_frame {
                             Some('K') => {
                                 if let Some(line) = grid.get_mut(row) {
                                     line[col.min(cols)..].fill(' ');
+                                }
+                            }
+                            // The scroll region (DECSTBM), which moves the
+                            // cursor home, and a scroll of its rows (SU, SD).
+                            Some('r') => {
+                                (top, bottom) = (0, rows.saturating_sub(1));
+                                if let [from, to] = n[..] {
+                                    if from < to && to <= rows {
+                                        (top, bottom) = (from.max(1) - 1, to - 1);
+                                    }
+                                }
+                                (row, col) = (0, 0);
+                            }
+                            Some(scroll @ ('S' | 'T')) if bottom < grid.len() => {
+                                let band = &mut grid[top..=bottom];
+                                let moved = n.first().copied().unwrap_or(1).max(1).min(band.len());
+                                let cleared = if scroll == 'S' {
+                                    band.rotate_left(moved);
+                                    band.len() - moved..band.len()
+                                } else {
+                                    band.rotate_right(moved);
+                                    0..moved
+                                };
+                                for line in &mut band[cleared] {
+                                    line.fill(' ');
                                 }
                             }
                             _ => {}

@@ -48,8 +48,7 @@ jobs:
   # missed a target in 54 of its 80 thesis jobs. The frame with a reply
   # streaming into its tail over 10,000 lines, a p99 of 0.14 to 0.24 ms on
   # the M5 against the same 0.5 ms, is held on ubuntu-latest and reported
-  # on macos-latest beside the other frames, whose runner builds no release
-  # copy of the binary's unit-test harness to gate it.
+  # on macos-latest beside the other frames.
   thesis-reports:
     name: Thesis reports (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

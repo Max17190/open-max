@@ -16,7 +16,6 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::prelude::CrosstermBackend;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Terminal;
@@ -28,8 +27,9 @@ use crate::ui::text::{cell_width, paint_line, push_stripped, strip_escapes, Sele
 /// Frames go through one large buffer per flush: bare `Stdout` is
 /// line-buffered at 1 KiB, which turns a busy streaming frame into dozens of
 /// write(2) calls. `FrameWriter` also keeps a mid-panic partial frame from
-/// flushing over the restored shell.
-pub type Term = Terminal<CrosstermBackend<crate::FrameWriter<std::io::Stdout>>>;
+/// flushing over the restored shell. `ShadowBackend` moves rows with the
+/// terminal's own scroll where a frame shifts them.
+pub type Term = Terminal<crate::ui::screen::ShadowBackend<crate::FrameWriter<std::io::Stdout>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {

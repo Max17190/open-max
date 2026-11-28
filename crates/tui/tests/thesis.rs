@@ -6194,13 +6194,15 @@ mod live {
 
     /// The screen that `out` leaves on a 120x40 terminal, a row a string with
     /// its trailing blanks cut: printable text at the cursor, cursor
-    /// positioning, and the erasures and alternate screen the session uses.
-    /// Every other sequence moves nothing on it.
+    /// positioning, the scroll region and scrolls within it, and the
+    /// erasures and alternate screen the session uses. Every other sequence
+    /// moves nothing on it.
     pub fn screen(out: &[u8]) -> Vec<String> {
         let (cols, rows) = (usize::from(COLS), usize::from(ROWS));
         let blank = || vec![vec![' '; cols]; rows];
         let mut grid = blank();
         let (mut row, mut col) = (0usize, 0usize);
+        let (mut top, mut bottom) = (0usize, rows - 1);
         let text = String::from_utf8_lossy(out);
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
@@ -6219,6 +6221,31 @@ mod live {
                         let n: Vec<usize> = params.split(';').map(|p| p.parse().unwrap_or(1)).collect();
                         let first = n.first().copied().unwrap_or(1).max(1);
                         match last {
+                            // The scroll region (DECSTBM), which moves the
+                            // cursor home, and a scroll of its rows (SU, SD).
+                            Some('r') => {
+                                (top, bottom) = (0, rows - 1);
+                                if let [from, to] = n[..] {
+                                    if from < to && to <= rows {
+                                        (top, bottom) = (from.max(1) - 1, to - 1);
+                                    }
+                                }
+                                (row, col) = (0, 0);
+                            }
+                            Some(scroll @ ('S' | 'T')) => {
+                                let band = &mut grid[top..=bottom];
+                                let moved = first.min(band.len());
+                                let cleared = if scroll == 'S' {
+                                    band.rotate_left(moved);
+                                    band.len() - moved..band.len()
+                                } else {
+                                    band.rotate_right(moved);
+                                    0..moved
+                                };
+                                for line in &mut band[cleared] {
+                                    line.fill(' ');
+                                }
+                            }
                             Some('H') => {
                                 row = first - 1;
                                 col = n.get(1).copied().unwrap_or(1).max(1) - 1;
