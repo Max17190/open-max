@@ -362,15 +362,76 @@ async fn high_effort_raises_default_first_ask_and_falls_back_to_reserve_on_refus
         (limits, events)
     };
 
-    // High effort opens at 131,072; Medium stays at 4096; a 400 refusal falls back to 4096.
+    // High effort opens at 16,384; Medium stays at 4096; a 400 refusal falls back to 4096.
     let (high_limits, high_events) = run_case(Some("high"), vec![sse_ok.clone()]).await;
-    assert_eq!(high_limits, vec![131_072]);
+    assert_eq!(high_limits, vec![16_384]);
     assert!(high_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
     let (med_limits, _) = run_case(Some("medium"), vec![sse_ok.clone()]).await;
     assert_eq!(med_limits, vec![4096]);
 
     let (fallback_limits, fallback_events) = run_case(Some("max"), vec![refused, sse_ok]).await;
-    assert_eq!(fallback_limits, vec![131_072, 4096]);
+    assert_eq!(fallback_limits, vec![16_384, 4096]);
     assert!(fallback_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+}
+
+#[tokio::test]
+async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room() {
+    use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
+
+    let json_reply = |body: Value| (200u16, "application/json", body.to_string());
+    let cut_thought = |used: u64| json_reply(json!({
+        "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": "thinking..."}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": used - 1}}
+    }));
+    let cut_call = json_reply(json!({
+        "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"a.txt\",\"content\":\"cut"}}]}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 16_384}
+    }));
+    let ok_call = json_reply(json!({
+        "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"}}]}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 50}
+    }));
+    let done = json_reply(json!({
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10}
+    }));
+
+    let run = |replies: Vec<(u16, &'static str, String)>| async move {
+        let (url, requests) = common::recording_http_script(replies).await;
+        let scratch = Scratch::new();
+        let (data, project) = (scratch.0.join("data"), scratch.0.join("project"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        sessions::write_atomic(&data.join("settings.json"), json!({"provider": "fixture", "model": "m", "max_tokens": 4096, "reasoning_effort": "high"}).to_string()).unwrap();
+        sessions::write_atomic(
+            &data.join("providers.json"),
+            json!({"providers":{"fixture":{"base_url":url,"api_key":"fixture-key","models":[{"id":"m","context_tokens":1_048_576,"max_tokens":131_072}]}}}).to_string(),
+        ).unwrap();
+        open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+        let (core, mut rx) = Core::new(data).unwrap();
+        let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+        let events = common::drive_turn(&core, &mut rx, &id, &project, "solve").await;
+        common::close(&core, &id).await;
+        let limits: Vec<u64> = requests.lock().unwrap().iter()
+            .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
+            .collect();
+        (limits, events)
+    };
+
+    // Pure thought cuts stay at 16,384 once, double at most once to 32,768, and return to 16,384 after acting.
+    let (thought_limits, thought_events) = run(vec![
+        cut_thought(16_384),
+        cut_thought(16_384),
+        cut_thought(32_768),
+        ok_call.clone(),
+        done.clone(),
+    ]).await;
+    assert_eq!(thought_limits, vec![16_384, 16_384, 32_768, 32_768, 16_384]);
+    assert!(thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+
+    // A cut tool call still receives full 4x reply_room (65,536) for one retry, then returns to 16,384.
+    let (call_limits, call_events) = run(vec![cut_call, ok_call, done]).await;
+    assert_eq!(call_limits, vec![16_384, 65_536, 16_384]);
+    assert!(call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }

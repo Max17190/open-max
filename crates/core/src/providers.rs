@@ -235,9 +235,8 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
     (limit, limit.min((context / 8).max(4096)))
 }
 
-/// Maximum initial reply ask when reasoning effort is High, XHigh, or Max and
-/// `settings.max_tokens` is at its default, avoiding 4096-token multi-cut cascades.
-const HIGH_EFFORT_FIRST_ASK_CAP: usize = 131_072;
+/// Maximum initial reply ask at High, XHigh, or Max effort when `settings.max_tokens` is at its default.
+const HIGH_EFFORT_FIRST_ASK_CAP: usize = 16_384;
 
 /// First ask, reserve, room after a cut call or text (four times the ask, within the ceiling) and ceiling, each within what a `context`-token window leaves (`reply_limits`). The entry's `max_tokens`, the model's longest reply, is the ceiling, and the first ask only where under settings'; one chosen in settings is both, within the entry's. When `settings.max_tokens` is at its default and reasoning effort is High, XHigh, or Max, the first ask starts up to `HIGH_EFFORT_FIRST_ASK_CAP` within the ceiling while `reply_reserve` keeps the default fallback floor.
 /// With neither, the ceiling bounds a thought that never ends: four times the default, or on a vendor's own server a quarter of the window if larger (setup's cap on a maximum a catalog reports).
@@ -265,11 +264,14 @@ impl ActiveEndpoint {
     }
     /// The limit of the one request after a reply the limit cut inside a tool call or its text: the room, within what a `prompt`-token prompt leaves.
     pub(crate) fn reply_room(&self, prompt: usize) -> usize { self.context_tokens.saturating_sub(1024 + prompt).clamp(self.reply_limit(prompt), self.reply_room.max(self.max_tokens)) }
-    /// Next doubling exponent after a cut reply: on a second consecutive cut from the base ask, jump straight to `reply_room`.
+    /// True when the base ask starts at or above `HIGH_EFFORT_FIRST_ASK_CAP`.
+    pub(crate) fn keeps_base_ask(&self) -> bool { self.max_tokens >= HIGH_EFFORT_FIRST_ASK_CAP }
+    /// Next doubling exponent after a cut reply (pure thinking at or above `HIGH_EFFORT_FIRST_ASK_CAP` doubles at most once).
     pub(crate) fn next_raise(&self, prompt: usize, raise: u32, cuts: usize, floor: usize, thought: bool) -> Option<u32> {
+        let cap = (thought && self.keeps_base_ask()).then(|| self.max_tokens.saturating_mul(2));
         let mut min = self.raised_limit(prompt, raise).max(if thought { 0 } else { floor });
-        if raise == 0 && cuts > 1 { min = min.max(self.reply_room(prompt).saturating_sub(1)); }
-        (raise + 1..raise + 32).find(|&r| self.raised_limit(prompt, r) > min)
+        if raise == 0 && cuts > 1 && cap.is_none() { min = min.max(self.reply_room(prompt).saturating_sub(1)); }
+        (raise + 1..raise + 32).find(|&r| { let lim = self.raised_limit(prompt, r); lim > min && cap.is_none_or(|c| lim <= c) })
     }
     /// Turn-scoped compaction ceiling (doubles per automatic cut; waits up to 2x before the first edit on a fresh turn).
     pub(crate) fn turn_ceiling(&self, resets: u32, pre_edit: bool) -> usize { crate::compaction::turn_ceiling(self.compaction_tokens, self.context_tokens, resets, pre_edit) }
@@ -1708,17 +1710,23 @@ mod tests {
         assert_eq!((1..=7).map(|raise| entry.raised_limit(1_000, raise)).collect::<Vec<_>>(), [8192, 16_384, 32_768, 65_536, 131_072, 262_144, 393_216]);
         let chosen = resolve(&Settings { provider: Some("p".into()), model: "m".into(), max_tokens: 8000, ..Default::default() }, &dir).unwrap();
         assert_eq!((chosen.max_tokens, chosen.reply_ceiling), (8000, 8000), "a limit chosen in settings is its own ceiling");
-        // High, XHigh, and Max reasoning effort raise the default first ask up to 131,072 within the ceiling
+        // High, XHigh, and Max reasoning effort raise the default first ask up to 16,384 within the ceiling
         // while keeping reply_reserve at 4096 as the refusal fallback floor; lower efforts and explicit max_tokens stay untouched.
         for effort in [crate::config::ReasoningEffort::High, crate::config::ReasoningEffort::XHigh, crate::config::ReasoningEffort::Max] {
             let high = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, &dir).unwrap();
-            assert_eq!((high.max_tokens, high.reply_reserve, high.reply_room, high.reply_ceiling), (131_072, 4096, 393_216, 393_216));
+            assert_eq!((high.max_tokens, high.reply_reserve, high.reply_room, high.reply_ceiling), (16_384, 4096, 65_536, 393_216));
+            assert!(high.keeps_base_ask());
+            assert_eq!(high.next_raise(1_000, 0, 2, 0, true), Some(1));
+            assert_eq!(high.next_raise(1_000, 1, 3, 0, true), None);
+            assert_eq!(high.next_raise(1_000, 0, 2, 65_536, false), Some(3));
             let pinned_high = resolve(&Settings { provider: Some("p".into()), model: "m".into(), max_tokens: 8000, reasoning_effort: Some(effort), ..Default::default() }, &dir).unwrap();
             assert_eq!((pinned_high.max_tokens, pinned_high.reply_reserve, pinned_high.reply_ceiling), (8000, 8000, 8000));
+            assert!(!pinned_high.keeps_base_ask());
         }
         for effort in [crate::config::ReasoningEffort::None, crate::config::ReasoningEffort::Low, crate::config::ReasoningEffort::Medium] {
             let low = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, &dir).unwrap();
             assert_eq!((low.max_tokens, low.reply_reserve, low.reply_room, low.reply_ceiling), (4096, 4096, 16_384, 393_216));
+            assert!(!low.keeps_base_ask());
         }
         // Without a declared model max_tokens on an unvalidated server, High effort uses the 16,384 ceiling with 4096 reserve.
         let unval = resolve(&Settings { base_url: "http://t/v1".into(), model: "m".into(), context_tokens: Some(131_072), reasoning_effort: Some(crate::config::ReasoningEffort::High), ..Default::default() }, &dir.join("none")).unwrap();

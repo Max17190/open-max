@@ -965,7 +965,7 @@ async fn run_loop(
         // model can split the work. The client keeps its raw arguments even
         // when the cut lands before the first byte. Then the room the next request may carry, when this reply was cut and was not itself the one given room.
         let kind = if near { crate::notes::CutKind::Thought } else { crate::notes::cut_kind(limit, &result) };
-        if !capped { cs.on_uncut(no_room); } else { cs.on_cut(); if roomy.is_some() && (!tool_calls.is_empty() || kind != crate::notes::CutKind::Thought) { (spent, cs.floor) = (true, cs.floor.max(limit)) } }
+        if !capped { cs.on_uncut(no_room || endpoint.keeps_base_ask()); } else { cs.on_cut(); if roomy.is_some() && (!tool_calls.is_empty() || kind != crate::notes::CutKind::Thought) { (spent, cs.floor) = (true, cs.floor.max(limit)) } }
         let grant = (capped && roomy.is_none() && !no_room && !spent && iteration + 1 < max_iterations).then(|| endpoint.reply_room(used_real + limit)).filter(|&room| room > limit);
         if !tool_calls.is_empty() { room = grant; cs.stalled += usize::from(capped && spent); }
         if tool_calls.is_empty() {
