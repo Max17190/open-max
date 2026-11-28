@@ -1453,10 +1453,60 @@ fn output_has(output: &str, out: Option<&Path>, needle: &str) -> bool {
     output.contains(needle) || out.is_some_and(|p| file_contains(p, needle))
 }
 
+/// If `line` starts with a top-level `bash:` / `.../bash:` or `sh:` / `.../sh:`
+/// diagnostic prefix, return `(is_bash, rest_after_colon_trimmed_start)`.
+#[cold]
+fn strip_shell_prefix(line: &str) -> Option<(bool, &str)> {
+    let (prog, rest) = line.split_once(':')?;
+    if prog.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let is_bash = prog == "bash" || prog.ends_with("/bash");
+    let is_sh = prog == "sh" || prog.ends_with("/sh");
+    if !is_bash && !is_sh {
+        return None;
+    }
+    Some((is_bash, rest.trim_start()))
+}
+
+#[cold]
+fn strip_line_number_prefix(rest: &str) -> Option<&str> {
+    let rest = rest.strip_prefix("line ")?;
+    let (num, after) = rest.split_once(':')?;
+    (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then(|| after.trim_start())
+}
+
+#[cold]
+fn is_shell_not_found_line(line: &str) -> bool {
+    let Some((is_bash, rest)) = strip_shell_prefix(line) else { return false };
+    let mut rest = rest.trim_end();
+    if is_bash {
+        if let Some(after) = rest.strip_prefix("eval:").or_else(|| rest.strip_prefix("-c:")) {
+            rest = after.trim_start();
+        }
+        if let Some(after) = strip_line_number_prefix(rest) {
+            rest = after;
+        }
+        let Some(cmd) = rest.strip_suffix(": command not found") else { return false };
+        !cmd.is_empty() && !cmd.contains(':') && !cmd.chars().any(char::is_whitespace)
+    } else {
+        if let Some(after) = rest
+            .split_once(':')
+            .filter(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(_, after)| after.trim_start())
+        {
+            rest = after;
+        }
+        let Some(cmd) = rest.strip_suffix(": not found") else { return false };
+        !cmd.is_empty() && !cmd.contains(':') && !cmd.chars().any(char::is_whitespace)
+    }
+}
+
 /// True when a non-zero rerun did not reproduce `observed` and instead failed
 /// with an unambiguous checker-side invocation error (a missing path among
-/// checker-created files removed during restore, top-level shell `command not
-/// found` at exit 127, or top-level `bash:` syntax error).
+/// checker-created files removed during restore, or untruncated output
+/// consisting solely of top-level `rerun()` shell `command not found` /
+/// `syntax error` diagnostics).
 #[cold]
 #[inline(never)]
 fn is_checker_side_error(ran: &Ran, observed: &str, out: Option<&Path>, checker_removed: &[String]) -> bool {
@@ -1475,40 +1525,46 @@ fn is_checker_side_error(ran: &Ran, observed: &str, out: Option<&Path>, checker_
     {
         return true;
     }
+    let full_output = out.is_none_or(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= OUTPUT_BYTES as u64));
+    if !full_output {
+        return false;
+    }
+    let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return false;
+    }
     if *code == Some(127)
-        && ((output_has(output, out, "bash:") && output_has(output, out, "command not found"))
-            || (output_has(output, out, "sh:") && output_has(output, out, "not found")))
         && !obs.contains("command not found")
         && !obs.contains("127")
+        && lines.iter().copied().all(is_shell_not_found_line)
     {
         return true;
     }
     if matches!(*code, Some(1 | 2))
-        && output_has(output, out, "bash:")
-        && output_has(output, out, "syntax error")
         && !obs.contains("syntax error")
+        && lines.iter().all(|l| {
+            strip_shell_prefix(l)
+                .is_some_and(|(_, rest)| rest.starts_with("-c:") || rest.starts_with("eval:"))
+        })
+        && lines.iter().any(|l| l.contains("syntax error"))
     {
         return true;
     }
     false
 }
 
-/// Whether a command that ran shows its objection again: it failed (without an
-/// unambiguous checker-side invocation mistake), or it printed what the checker
-/// observed (checked against the full output file when present so shortened
-/// excerpts never hide a match in the middle).
+/// Whether a command that ran shows its objection again: it printed what the
+/// checker observed (checked against the full output file when present so
+/// shortened excerpts never hide a match in the middle), or it exited non-zero
+/// without an unambiguous checker-side invocation mistake.
 #[cold]
 fn reproduced(ran: &Ran, observed: &str, out: Option<&Path>, checker_removed: &[String]) -> bool {
-    if is_checker_side_error(ran, observed, out, checker_removed) {
-        return false;
-    }
+    let Ran::Exited(code, output) = ran else { return false };
     let needle = observed.trim();
-    match ran {
-        Ran::Exited(code, output) => {
-            *code != Some(0) || (!needle.is_empty() && output_has(output, out, needle))
-        }
-        _ => false,
+    if !needle.is_empty() && output_has(output, out, needle) {
+        return true;
     }
+    *code != Some(0) && !is_checker_side_error(ran, observed, out, checker_removed)
 }
 
 /// Whether the project's permission rules and `pre_tool_use` hooks let the
@@ -2296,25 +2352,42 @@ mod tests {
         assert!(reproduced(&exit127, "missing_bin: command not found", None, &removed));
         assert!(!final_passed(&exit127, "expected 42, got 41", None), "exit 127 never counts as passing");
 
-        // Author scripts that match `observed` are never dropped even if exit 127 or printing `syntax error`.
+        // Author scripts that match `observed` or include program output are never dropped.
         let author_127_matched = Ran::Exited(Some(127), "bash: helper: command not found\nscript exit=127\n".into());
         assert!(!is_checker_side_error(&author_127_matched, "script exit=127", None, &removed));
         assert!(reproduced(&author_127_matched, "script exit=127", None, &removed));
+        assert!(!is_checker_side_error(&author_127_matched, "author helper failed", None, &removed));
+        assert!(reproduced(&author_127_matched, "author helper failed", None, &removed));
+
+        let author_script_127 = Ran::Exited(Some(127), "bash: ./author.sh: line 2: helper: command not found\n".into());
+        assert!(!is_checker_side_error(&author_script_127, "author helper failed", None, &removed));
+        assert!(reproduced(&author_script_127, "author helper failed", None, &removed));
 
         let author_syntax_matched = Ran::Exited(Some(2), "bash: -c: line 1: syntax error\nscript exit=2\n".into());
         assert!(!is_checker_side_error(&author_syntax_matched, "script exit=2", None, &removed));
         assert!(reproduced(&author_syntax_matched, "script exit=2", None, &removed));
 
+        let author_script_syntax = Ran::Exited(Some(2), "bash: ./author.sh: line 2: syntax error\n".into());
+        assert!(!is_checker_side_error(&author_script_syntax, "script failed", None, &removed));
+        assert!(reproduced(&author_script_syntax, "script failed", None, &removed));
+
         let non_bash_syntax = Ran::Exited(Some(1), "sqlite3.OperationalError: near \"FROM\": syntax error\n".into());
         assert!(!is_checker_side_error(&non_bash_syntax, "query failed", None, &removed));
         assert!(reproduced(&non_bash_syntax, "query failed", None, &removed));
+
+        let top_level_127 = Ran::Exited(Some(127), "/bin/bash: nonexistent_tool: command not found\n".into());
+        assert!(is_checker_side_error(&top_level_127, "expected 42, got 41", None, &removed));
+        assert!(!reproduced(&top_level_127, "expected 42, got 41", None, &removed));
 
         let syntax = Ran::Exited(Some(2), "bash: -c: line 1: syntax error near unexpected token `)'\n".into());
         assert!(is_checker_side_error(&syntax, "wrong sum", None, &removed));
         assert!(!reproduced(&syntax, "wrong sum", None, &removed));
         assert!(reproduced(&syntax, "syntax error in output", None, &removed));
 
-        let syntax_eval = Ran::Exited(Some(1), "/bin/bash: eval: line 0: syntax error near unexpected token `)'\n".into());
+        let syntax_eval = Ran::Exited(
+            Some(1),
+            "/bin/bash: eval: line 0: syntax error near unexpected token `)'\n/bin/bash: eval: line 0: `unset OPENMAX_COMMAND; echo )'\n".into(),
+        );
         assert!(is_checker_side_error(&syntax_eval, "wrong sum", None, &removed));
         assert!(!reproduced(&syntax_eval, "wrong sum", None, &removed));
 
@@ -2330,6 +2403,10 @@ mod tests {
         let kept = std::env::temp_dir().join(format!("openmax-check-clean-{}-{nanos}", std::process::id()));
         let copy = kept.join("author-end");
         std::fs::create_dir_all(&copy).unwrap();
+        let big_out = kept.join("big.out");
+        std::fs::write(&big_out, format!("{}\n{}", "log line\n".repeat(300), "/bin/bash: nonexistent_tool: command not found\n")).unwrap();
+        assert!(!is_checker_side_error(&top_level_127, "expected 42", Some(&big_out), &removed));
+        assert!(reproduced(&top_level_127, "expected 42", Some(&big_out), &removed));
         std::fs::write(copy.join("big.bin"), "payload").unwrap();
         std::fs::write(kept.join("record.json"), "{}").unwrap();
         {
