@@ -1,0 +1,184 @@
+#![allow(clippy::disallowed_methods)]
+mod common;
+
+use std::path::Path;
+
+use common::{drive_turn, recording_endpoint};
+use open_max_core::{sessions, state::Core, types::AgentEvent};
+use serde_json::{json, Value};
+
+const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
+const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
+
+fn call(id: &str, name: &str, args: Value) -> Value {
+    json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": args.to_string() }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })
+}
+
+fn text(reply: &str) -> Value {
+    json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": reply },
+            "finish_reason": "stop"
+        }]
+    })
+}
+
+fn configure(data: &Path, project: &Path, url: &str) {
+    std::fs::create_dir_all(data).unwrap();
+    std::fs::write(
+        data.join("settings.json"),
+        json!({
+            "base_url": url,
+            "model": "scripted",
+            "approval_mode": "auto",
+            "context_tokens": 32768
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("trust.json"),
+        json!({ "version": 1, "projects": [project.to_string_lossy()] }).to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failing_bash_in_long_turn_triggers_closing_check_once() {
+    let dir = std::env::temp_dir().join(format!("omx-closing-bash-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "before\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let (url, bodies) = recording_endpoint(vec![
+        call("c1", "read_file", json!({ "path": "a.txt" })),
+        call("c2", "write_file", json!({ "path": "a.txt", "content": "after\n" })),
+        call("c3", "bash", json!({ "command": "exit 1" })),
+        text("initial stop"),
+        call("c4", "bash", json!({ "command": "true" })),
+        text("verified and done"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "update a.txt and verify").await;
+
+    let bodies = bodies.lock().unwrap().clone();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(bodies.len(), 6, "3 tool rounds, 1 intercepted stop, 1 fix round, 1 clean stop");
+    let fifth: Value = serde_json::from_str(&bodies[4]).unwrap();
+    let last_msg = fifth["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_msg["role"], "user");
+    assert_eq!(last_msg["content"], FAILING_BASH_NOTE);
+
+    let closing_notes: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::HarnessNote { text, .. } if text == FAILING_BASH_NOTE => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closing_notes.len(), 1, "closing check emits once: {closing_notes:?}");
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unverified_edit_after_bash_triggers_closing_check_once() {
+    let dir = std::env::temp_dir().join(format!("omx-closing-edit-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "v1\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let (url, bodies) = recording_endpoint(vec![
+        call("c1", "bash", json!({ "command": "true" })),
+        call("c2", "write_file", json!({ "path": "a.txt", "content": "v2\n" })),
+        call("c3", "edit_file", json!({ "path": "a.txt", "old_string": "v2", "new_string": "v3" })),
+        text("edits done"),
+        text("confirmed done"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "update a.txt").await;
+
+    let bodies = bodies.lock().unwrap().clone();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(bodies.len(), 5, "3 tool rounds, 1 intercepted stop, 1 final stop");
+    let fifth: Value = serde_json::from_str(&bodies[4]).unwrap();
+    let last_msg = fifth["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_msg["role"], "user");
+    assert_eq!(last_msg["content"], UNVERIFIED_EDIT_NOTE);
+
+    let closing_notes: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closing_notes.len(), 1, "closing check emits once: {closing_notes:?}");
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_two_round_turn_and_meta_writes_never_trigger_closing_check() {
+    let dir = std::env::temp_dir().join(format!("omx-closing-short-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let (url, bodies) = recording_endpoint(vec![
+        call("c1", "write_file", json!({ "path": "a.txt", "content": "quick\n" })),
+        text("done"),
+        call("c2", "bash", json!({ "command": "true" })),
+        call("c3", "write_file", json!({ "path": ".openmax/memory/note.md", "content": "# memo\n" })),
+        call("c4", "write_file", json!({ "path": ".agents/skills/demo/SKILL.md", "content": "---\nname: demo\ndescription: demo\n---\n" })),
+        text("meta done"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let mut events = drive_turn(&core, &mut rx, &id, &project, "write a.txt").await;
+    events.extend(drive_turn(&core, &mut rx, &id, &project, "save harness notes").await);
+
+    let bodies = bodies.lock().unwrap().clone();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(bodies.len(), 6, "short turn and meta-only writes finish without closing check");
+    let closing_notes: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::HarnessNote { text, .. }
+                if text == FAILING_BASH_NOTE || text == UNVERIFIED_EDIT_NOTE =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(closing_notes.is_empty(), "emits no closing check: {closing_notes:?}");
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}

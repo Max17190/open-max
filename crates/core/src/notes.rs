@@ -504,6 +504,13 @@ impl RepeatTracker {
         self.last = Some(key);
         self.streak
     }
+
+    pub(crate) fn note_if_repeating(&mut self, core: &Arc<Core>, session_id: &str, calls: &[ToolCall], messages: &mut [ChatMessage]) {
+        let streak = self.observe(calls, messages);
+        if streak >= REPEAT_NOTE_AT {
+            append_and_emit_note(core, session_id, messages, &repeated_result_note(streak));
+        }
+    }
 }
 
 /// The advisory for the n-th identical call-and-result pair in a row. It
@@ -512,6 +519,96 @@ impl RepeatTracker {
 /// finished exit and lets the model pick.
 pub(crate) fn repeated_result_note(n: usize) -> String {
     format!("{REPEAT_NOTE_MARK}, {n} times in a row. If you are waiting on something, keep waiting. If the task is complete, stop calling tools and reply with a short plain-text summary now.]")
+}
+
+/// True when `path` resolves under `<project_root>/.openmax/` or `<project_root>/.agents/`.
+pub(crate) fn is_harness_meta_path(project_root: &Path, path: &str) -> bool {
+    use std::path::Component;
+    let p = Path::new(path);
+    let rel = if p.is_absolute() {
+        let Ok(stripped) = p.strip_prefix(project_root) else { return false };
+        stripped
+    } else {
+        p
+    };
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => { if parts.pop().is_none() { return false; } }
+            Component::Normal(s) => parts.push(s),
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    parts.first().is_some_and(|c| *c == ".openmax" || *c == ".agents")
+}
+
+/// Tracks unverified edits or a failing bash command across executed rounds so
+/// the harness can append one warm-cache closing check note per turn.
+pub(crate) struct ClosingCheck<'a> {
+    root: &'a Path,
+    executed_rounds: usize,
+    round_executed: bool,
+    ran_bash: bool,
+    edited_since_bash: bool,
+    last_bash_failed: bool,
+    asked: bool,
+}
+
+impl<'a> ClosingCheck<'a> {
+    pub(crate) fn new(root: &'a Path) -> Self {
+        Self { root, executed_rounds: 0, round_executed: false, ran_bash: false, edited_since_bash: false, last_bash_failed: false, asked: false }
+    }
+
+    pub(crate) fn record(&mut self, name: &str, ran: bool, err: bool, path: Option<&str>) {
+        if !ran {
+            return;
+        }
+        self.round_executed = true;
+        match name {
+            "bash" => {
+                self.ran_bash = true;
+                (self.edited_since_bash, self.last_bash_failed) = (false, err);
+            }
+            "edit_file" | "write_file" if !err && !path.is_some_and(|p| is_harness_meta_path(self.root, p)) => {
+                self.edited_since_bash = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn end_round(&mut self, batch_executed: bool) {
+        if std::mem::take(&mut self.round_executed) || batch_executed {
+            self.executed_rounds += 1;
+        }
+    }
+
+    pub(crate) fn note_if_due(&mut self, iter: usize, max: usize, ro: bool) -> Option<String> {
+        if self.asked || ro || self.executed_rounds < 3 || iter + 1 >= max {
+            return None;
+        }
+        let note = if self.last_bash_failed {
+            "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
+        } else if self.ran_bash && self.edited_since_bash {
+            "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]"
+        } else {
+            return None;
+        };
+        self.asked = true;
+        Some(note.into())
+    }
+}
+
+pub(crate) async fn save_note(core: &Arc<Core>, id: &str, m: &mut Vec<ChatMessage>, note: String) {
+    let at = m.len();
+    insert_note(core, id, m, at, note);
+    crate::transcript::save_messages(core, id, m, false).await;
+}
+
+pub(crate) async fn maybe_closing_check(closing: &mut ClosingCheck<'_>, core: &Arc<Core>, session_id: &str, messages: &mut Vec<ChatMessage>, iteration: usize, max_iterations: usize, readonly: bool) -> bool {
+    let Some(note) = closing.note_if_due(iteration, max_iterations, readonly) else { return false };
+    save_note(core, session_id, messages, note).await;
+    true
 }
 
 /// The opening of every request budget note (`Settings::request_budget`).
@@ -939,6 +1036,15 @@ pub(crate) fn reply_cut_note(max_tokens: usize, kind: CutKind, room: Option<usiz
     }
 }
 
+pub(crate) fn continuation_note(capped: bool, asked: &mut bool, limit: usize, kind: CutKind, ask: Option<usize>) -> String {
+    if capped {
+        reply_cut_note(limit, kind, ask)
+    } else {
+        *asked = true;
+        "[empty reply: it had no text and no tool call. Continue the task: call a tool, or give the final answer.]".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1266,112 @@ mod tests {
         empty[3].content = None;
         store_note(&mut empty, Some(&first));
         assert_eq!(empty[3].content.as_deref(), Some(format!("{NOTE_SEPARATOR}{first}").as_str()), "a result with no text carries it");
+    }
+
+    #[test]
+    fn closing_check_respects_guards_and_clean_state() {
+        let mut check = ClosingCheck::new(Path::new("/repo"));
+        assert_eq!(check.note_if_due(3, 10, false), None, "no executed rounds or state");
+
+        // Fewer than 3 executed rounds never triggers, even at high iteration numbers.
+        check.record("bash", true, false, None);
+        check.end_round(false);
+        check.record("write_file", true, false, Some("src/lib.rs"));
+        check.end_round(false);
+        assert_eq!(check.note_if_due(5, 10, false), None, "only 2 executed rounds");
+
+        // A third executed round enables checks, subject to readonly and max_iterations.
+        check.record("read_file", true, false, Some("src/lib.rs"));
+        check.end_round(false);
+        assert_eq!(check.note_if_due(3, 10, true), None, "never in readonly mode");
+        assert_eq!(check.note_if_due(9, 10, false), None, "never on the last iteration");
+        assert_eq!(check.note_if_due(10, 10, false), None, "never past the last iteration");
+
+        check.record("bash", true, false, None);
+        check.end_round(false);
+        assert_eq!(check.note_if_due(4, 10, false), None, "cleared after bash succeeds");
+    }
+
+    #[test]
+    fn closing_check_fires_once_on_failed_bash() {
+        let mut check = ClosingCheck::new(Path::new("/repo"));
+        check.end_round(true);
+        check.record("write_file", true, false, Some("src/lib.rs"));
+        check.end_round(false);
+        check.record("bash", true, true, None);
+        check.end_round(false);
+        let note = check.note_if_due(3, 10, false).expect("failed bash triggers closing check");
+        assert_eq!(
+            note,
+            "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
+        );
+        assert_eq!(check.note_if_due(4, 10, false), None, "does not fire a second time");
+        check.record("bash", true, true, None);
+        check.end_round(false);
+        check.record("edit_file", true, false, Some("src/lib.rs"));
+        check.end_round(false);
+        assert_eq!(check.note_if_due(5, 10, false), None, "asked latches for the turn");
+    }
+
+    #[test]
+    fn closing_check_requires_prior_bash_and_ignores_meta_paths() {
+        let root = Path::new("/repo");
+        let mut check = ClosingCheck::new(root);
+        for _ in 0..3 {
+            check.record("write_file", true, false, Some("notes.md"));
+            check.end_round(false);
+        }
+        assert_eq!(check.note_if_due(3, 10, false), None, "edits without any bash check stay silent");
+
+        check.record("bash", true, false, None);
+        check.end_round(false);
+        check.record("write_file", true, false, Some(".openmax/tools/wordfreq.toml"));
+        check.end_round(false);
+        check.record("write_file", true, false, Some("./.agents/skills/lint/SKILL.md"));
+        check.end_round(false);
+        check.record("edit_file", true, true, Some("src/main.rs"));
+        check.end_round(false);
+        assert_eq!(check.note_if_due(6, 10, false), None, "meta writes and failed edits stay silent");
+
+        check.record("edit_file", true, false, Some(".openmax/../src/main.rs"));
+        check.end_round(false);
+        let note = check.note_if_due(7, 10, false).expect("normalized project edit after bash triggers closing check");
+        assert_eq!(
+            note,
+            "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]"
+        );
+        assert_eq!(check.note_if_due(8, 10, false), None, "does not fire a second time");
+    }
+
+    #[test]
+    fn closing_check_ignores_unexecuted_refusals_and_cut_rounds() {
+        let root = Path::new("/repo");
+        let mut check = ClosingCheck::new(root);
+        check.record("bash", false, true, None);
+        check.end_round(false);
+        check.record("write_file", false, false, Some("src/lib.rs"));
+        check.end_round(false);
+        check.record("bash", true, true, None);
+        check.end_round(false);
+        assert_eq!(check.note_if_due(5, 10, false), None, "refused rounds do not count toward executed_rounds");
+
+        let mut check = ClosingCheck::new(root);
+        check.record("bash", true, false, None);
+        check.end_round(false);
+        check.record("read_file", true, true, Some("missing.rs"));
+        check.end_round(false);
+        check.record("write_file", true, false, Some("src/lib.rs"));
+        check.end_round(false);
+        check.record("bash", false, true, None);
+        check.end_round(false);
+        let note = check.note_if_due(4, 10, false).expect("refused bash keeps edited_since_bash");
+        assert!(note.contains("files were edited after the last command check"), "{note}");
+
+        assert!(is_harness_meta_path(root, ".openmax/tools/a.toml"));
+        assert!(is_harness_meta_path(root, "/repo/.agents/skills/x/SKILL.md"));
+        assert!(!is_harness_meta_path(root, ".openmax/../src/main.rs"));
+        assert!(!is_harness_meta_path(Path::new("/tmp/.agents/repo"), "/tmp/.agents/repo/src/main.rs"));
+        assert!(!is_harness_meta_path(root, ".openmax_notes.txt"));
+        assert!(!is_harness_meta_path(root, "src/main.rs"));
     }
 }

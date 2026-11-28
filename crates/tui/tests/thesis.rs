@@ -714,16 +714,14 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // crates/tui as written. The raises before it are in the git history.
     // Sending a request refused for its size again after each step that
     // changes it, least lost first, with the steps beside the cut in
-    // compaction.rs, adds 105. Priced zero-LLM cliff compaction (declared model
-    // prices, deterministic action skeleton, shell write/read classification,
-    // and post-cliff aftermath learning) raises the baseline to 35,920 and the
-    // ceiling to 35,940.
-    const BASELINE: usize = 35_920;
+    // compaction.rs, adds 105. Priced zero-LLM cliff compaction and warm-cache
+    // closing verification raise the baseline to 36,072 and the ceiling to 36,100.
+    const BASELINE: usize = 36_072;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 35_940;
+    const CEILING: usize = 36_100;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
