@@ -628,17 +628,21 @@ pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     Some(size).filter(|&(w, h)| w > 0 && h > 0)
 }
 
-/// Per-call image budget (5 MiB raw, 8 images) after downscaling to `MAX_IMAGE_DIM`.
+/// Per-call image budget (5 MiB raw, 8 images) after downscaling to `MAX_IMAGE_DIM` / `MAX_IMAGE_AREA`.
 const IMAGE_BUDGET: u64 = 5 * 1024 * 1024;
 const MAX_IMAGES: usize = 8;
 const MAX_IMAGE_DIM: u32 = 1568;
+const MAX_IMAGE_AREA: u64 = 1_200_000;
 const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
 #[cold]
 #[inline(never)]
 fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> Option<(&'static str, Vec<u8>, [u32; 4])> {
-    if w0.max(h0) <= MAX_IMAGE_DIM || u64::from(w0) * u64::from(h0) > MAX_IMAGE_PIXELS {
+    let needs_work = |w: u32, h: u32| {
+        w.max(h) > MAX_IMAGE_DIM || u64::from(w) * u64::from(h) > MAX_IMAGE_AREA || bytes.len() as u64 > budget
+    };
+    if !needs_work(w0, h0) || u64::from(w0) * u64::from(h0) > MAX_IMAGE_PIXELS {
         return None;
     }
     let (raw, sw, sh, ch, orient) = match mime {
@@ -647,7 +651,7 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> O
             dec.read_info().ok()?;
             let info = dec.info()?;
             let (sw, sh) = (u32::from(info.width), u32::from(info.height));
-            if sw == 0 || sh == 0 || sw.max(sh) <= MAX_IMAGE_DIM || u64::from(sw) * u64::from(sh) > MAX_IMAGE_PIXELS { return None; }
+            if sw == 0 || sh == 0 || !needs_work(sw, sh) || u64::from(sw) * u64::from(sh) > MAX_IMAGE_PIXELS { return None; }
             let pix = dec.decode().ok()?;
             let rgb = match info.pixel_format {
                 jpeg_decoder::PixelFormat::RGB24 => pix,
@@ -677,7 +681,7 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> O
             let mut r = dec.read_info().ok()?;
             let info = r.info();
             let (sw, sh) = (info.width, info.height);
-            if sw == 0 || sh == 0 || sw.max(sh) <= MAX_IMAGE_DIM || u64::from(sw) * u64::from(sh) > MAX_IMAGE_PIXELS { return None; }
+            if sw == 0 || sh == 0 || !needs_work(sw, sh) || u64::from(sw) * u64::from(sh) > MAX_IMAGE_PIXELS { return None; }
             let mut buf = vec![0u8; r.output_buffer_size()];
             let frame = r.next_frame(&mut buf).ok()?;
             buf.truncate(frame.buffer_size());
@@ -694,71 +698,74 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> O
     };
     if raw.len() < sw as usize * sh as usize * ch { return None; }
     let (ew, eh) = if orient >= 5 { (sh, sw) } else { (sw, sh) };
-    let l = u64::from(ew.max(eh));
-    let fit = |n| ((u64::from(n) * u64::from(MAX_IMAGE_DIM) + l / 2) / l).max(1) as u32;
-    let (nw, nh) = (fit(ew), fit(eh));
-    let mut dst = vec![0u8; nw as usize * nh as usize * ch];
-    for oy in 0..nh {
-        let ry0 = (u64::from(oy) * u64::from(eh) / u64::from(nh)) as u32;
-        let ry1 = ((u64::from(oy + 1) * u64::from(eh) / u64::from(nh)) as u32).max(ry0 + 1).min(eh);
-        for ox in 0..nw {
-            let rx0 = (u64::from(ox) * u64::from(ew) / u64::from(nw)) as u32;
-            let rx1 = ((u64::from(ox + 1) * u64::from(ew) / u64::from(nw)) as u32).max(rx0 + 1).min(ew);
-            let (mut s, mut n) = ([0u64; 4], 0u64);
-            for ry in ry0..ry1 {
-                for rx in rx0..rx1 {
-                    let (sx, sy) = match orient {
-                        2 => (sw - 1 - rx, ry), 3 => (sw - 1 - rx, sh - 1 - ry), 4 => (rx, sh - 1 - ry),
-                        5 => (ry, rx), 6 => (ry, sh - 1 - rx), 7 => (sw - 1 - ry, sh - 1 - rx), 8 => (sw - 1 - ry, rx),
-                        _ => (rx, ry),
-                    };
-                    let p = (sy as usize * sw as usize + sx as usize) * ch;
-                    if ch == 4 {
-                        let a = u64::from(raw[p + 3]);
-                        for c in 0..3 { s[c] += u64::from(raw[p + c]) * a; }
-                        s[3] += a;
-                    } else {
-                        for c in 0..3 { s[c] += u64::from(raw[p + c]); }
+    let scale = (f64::from(MAX_IMAGE_DIM) / f64::from(ew.max(eh)))
+        .min((MAX_IMAGE_AREA as f64 / (f64::from(ew) * f64::from(eh))).sqrt())
+        .min(1.0);
+    let nw = ((f64::from(ew) * scale + 1e-9).floor() as u32).clamp(1, MAX_IMAGE_DIM);
+    let nh = ((f64::from(eh) * scale + 1e-9).floor() as u32).clamp(1, MAX_IMAGE_DIM);
+    let dst = if nw == ew && nh == eh && orient == 1 {
+        raw
+    } else {
+        let mut dst = vec![0u8; nw as usize * nh as usize * ch];
+        for oy in 0..nh {
+            let ry0 = (u64::from(oy) * u64::from(eh) / u64::from(nh)) as u32;
+            let ry1 = ((u64::from(oy + 1) * u64::from(eh) / u64::from(nh)) as u32).max(ry0 + 1).min(eh);
+            for ox in 0..nw {
+                let rx0 = (u64::from(ox) * u64::from(ew) / u64::from(nw)) as u32;
+                let rx1 = ((u64::from(ox + 1) * u64::from(ew) / u64::from(nw)) as u32).max(rx0 + 1).min(ew);
+                let (mut s, mut n) = ([0u64; 4], 0u64);
+                for ry in ry0..ry1 {
+                    for rx in rx0..rx1 {
+                        let (sx, sy) = match orient {
+                            2 => (sw - 1 - rx, ry), 3 => (sw - 1 - rx, sh - 1 - ry), 4 => (rx, sh - 1 - ry),
+                            5 => (ry, rx), 6 => (ry, sh - 1 - rx), 7 => (sw - 1 - ry, sh - 1 - rx), 8 => (sw - 1 - ry, rx),
+                            _ => (rx, ry),
+                        };
+                        let p = (sy as usize * sw as usize + sx as usize) * ch;
+                        if ch == 4 {
+                            let a = u64::from(raw[p + 3]);
+                            for c in 0..3 { s[c] += u64::from(raw[p + c]) * a; }
+                            s[3] += a;
+                        } else {
+                            for c in 0..3 { s[c] += u64::from(raw[p + c]); }
+                        }
+                        n += 1;
                     }
-                    n += 1;
                 }
-            }
-            let o = (oy as usize * nw as usize + ox as usize) * ch;
-            if ch == 4 {
-                dst[o + 3] = ((s[3] + n / 2) / n) as u8;
-                for c in 0..3 {
-                    if let Some(v) = (s[c] + s[3] / 2).checked_div(s[3]) { dst[o + c] = v as u8; }
+                let o = (oy as usize * nw as usize + ox as usize) * ch;
+                if ch == 4 {
+                    dst[o + 3] = ((s[3] + n / 2) / n) as u8;
+                    for c in 0..3 {
+                        if let Some(v) = (s[c] + s[3] / 2).checked_div(s[3]) { dst[o + c] = v as u8; }
+                    }
+                } else {
+                    for c in 0..3 { dst[o + c] = ((s[c] + n / 2) / n) as u8; }
                 }
-            } else {
-                for c in 0..3 { dst[o + c] = ((s[c] + n / 2) / n) as u8; }
             }
         }
-    }
-    let mut out = Vec::new();
-    let out_mime = if mime == "image/jpeg" {
-        jpeg_encoder::Encoder::new(&mut out, 85).encode(&dst, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).ok()?;
+        dst
+    };
+    let pix = &dst[..nw as usize * nh as usize * ch];
+    let encode_jpg = || -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 85).encode(pix, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).ok()?;
         if out.len() as u64 > budget {
             out.clear();
-            jpeg_encoder::Encoder::new(&mut out, 65).encode(&dst, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).ok()?;
+            jpeg_encoder::Encoder::new(&mut out, 65).encode(pix, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).ok()?;
         }
-        "image/jpeg"
+        Some(out)
+    };
+    let (out_mime, out) = if mime == "image/jpeg" {
+        ("image/jpeg", encode_jpg()?)
     } else {
+        let mut out = Vec::new();
         let mut enc = png::Encoder::new(&mut out, nw, nh);
         enc.set_color(if ch == 4 { png::ColorType::Rgba } else { png::ColorType::Rgb });
         enc.set_depth(png::BitDepth::Eight);
-        enc.write_header().ok()?.write_image_data(&dst).ok()?;
-        if ch == 3 && out.len() as u64 > budget {
-            let mut jpg = Vec::new();
-            if jpeg_encoder::Encoder::new(&mut jpg, 85).encode(&dst, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).is_ok()
-                && jpg.len() < out.len()
-            {
-                out = jpg;
-                "image/jpeg"
-            } else {
-                "image/png"
-            }
-        } else {
-            "image/png"
+        enc.write_header().ok()?.write_image_data(pix).ok()?;
+        match (ch == 3 && out.len() as u64 > budget).then(encode_jpg).flatten() {
+            Some(jpg) if jpg.len() < out.len() => ("image/jpeg", jpg),
+            _ => ("image/png", out),
         }
     };
     Some((out_mime, out, [nw, nh, ew, eh]))
@@ -795,8 +802,11 @@ pub(crate) fn prepare_images(files: &[(String, PathBuf)], orig: &mut Option<(u32
                     (Some(mut mime), Some((mut w, mut h))) => {
                         let left = IMAGE_BUDGET - spent;
                         if let Some((out_mime, b, [nw, nh, ow, oh])) = downscale_image(mime, &bytes, w, h, left) {
-                            if b.len() as u64 <= left || bytes.len() as u64 > left {
-                                (mime, len, bytes, w, h, *orig) = (out_mime, b.len() as u64, b, nw, nh, Some((ow, oh)));
+                            if b.len() as u64 <= left || (bytes.len() as u64 > left && b.len() < bytes.len()) {
+                                (mime, len, bytes, w, h) = (out_mime, b.len() as u64, b, nw, nh);
+                                if (nw, nh) != (ow, oh) {
+                                    *orig = Some((ow, oh));
+                                }
                             }
                         }
                         if bytes.len() as u64 > left {
@@ -923,17 +933,9 @@ impl NotRegular {
     }
 }
 
-/// Open the regular file at `path` for reading, with its metadata.
-///
-/// Opening a named pipe waits for a writer, and reading a pipe or a device
-/// takes whatever arrives for as long as it keeps coming, so a file tool
-/// sent to one could wait indefinitely: a started mutation is waited for,
-/// so Esc could not end the turn, and the process waits on the blocked
-/// thread at exit, so neither could /quit. Opening one at all is not free
-/// either: a writer blocked on a pipe wakes, then loses its reader at the
-/// close. So the kind is looked up before the open, and read again from
-/// the descriptor the open returns, which does not wait, so a path swapped
-/// in between cannot slip into the read.
+/// Open the regular file at `path` non-blocking for reading with its metadata,
+/// rejecting directories, pipes, sockets and devices before and after open so
+/// a swapped path cannot block a tool call or shutdown.
 pub(crate) fn open_regular(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), NotRegular> {
     if let Some(kind) = std::fs::metadata(path).ok().as_ref().and_then(not_regular) {
         return Err(kind);
@@ -987,47 +989,13 @@ fn read_all(mut file: std::fs::File) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// Make `bytes` the contents of the regular file at `path`, creating it if
-/// absent.
+/// Replace the regular file at `path` with `bytes`, creating it if absent.
 ///
-/// A write in place truncates first, so one that failed partway (a full
-/// disk, a quota, a file size limit) left a prefix of the new contents under
-/// the old name while the tool reported only that it could not write. The
-/// bytes go to a temp file beside it instead, which takes its place once
-/// they are all written, so a failure leaves the file as it was. The temp
-/// file needs room for the whole new file beside the old one, so on a full
-/// disk even a write that would shrink the file is refused, and the file is
-/// left unchanged.
-///
-/// The replacement gets the file's permissions less setuid and setgid, its
-/// owner and group, and its access control list, not the default list of
-/// its directory; it does not get the file's other extended attributes or
-/// its file flags. A file is written in place instead, with its old
-/// contents written back if that fails, when it has other hard links, which
-/// a new file would split from; when this user cannot give a new file its
-/// owner or group (only the superuser can give a file to another user or to
-/// a group it is not in); when its access control list cannot be given to
-/// a new file (on macOS, where no list is copied, a file that has a list,
-/// or whose directory's inheritable entries would give the new file one);
-/// when its directory takes no new file from this user; when the
-/// rename over it is refused (a file mounted on its own); or when its path
-/// leaves no room for the longer path of a temp file beside it. Such a file
-/// whose contents cannot be read first is not written at all, since there
-/// would be nothing to write back. In a directory flagged append-only,
-/// which refuses both the rename and the removal of the temp file, the file
-/// is written in place and the temp file, holding the new contents, is left
-/// beside it.
-///
-/// A replacement is a new file under the old name, so whatever holds the
-/// old file keeps it: a mount of the file itself (a container's single-file
-/// bind mount) and another process's open descriptor or inode watch go on
-/// seeing the old contents, so mount or watch the directory instead.
-///
-/// The file tools read a path before they write it, and a named pipe
-/// swapped in between would hold a plain write's open waiting for a reader,
-/// in a mutation Esc cannot cancel. So the open here neither waits nor
-/// truncates, and nothing is written until the descriptor shows a regular
-/// file.
+/// Opens non-blocking to reject pipes/devices, then writes atomically via a
+/// sibling temp file preserving owner, group, ACL and mode (minus setuid/setgid).
+/// Falls back to `write_in_place` (with rollback) for hard links, uncopyable
+/// ownership/ACLs, non-writable directories, bind-mounted files or append-only
+/// directories, leaving the file unchanged on storage errors.
 fn write_regular(path: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let unchanged = |e: std::io::Error| format!("cannot write {rel}: {e}; {rel} is unchanged");
     // Also the check a write in place makes: a rename needs only the
@@ -1121,17 +1089,9 @@ fn take_identity(tmp: &std::fs::File, target: &std::fs::File, meta: &std::fs::Me
     tmp.set_permissions(mode)
 }
 
-/// Give the temp file `tmp` the access control list of `target`, the file
-/// it replaces, or none when that file has none. Created in the file's
-/// directory, the temp file starts with that directory's default list, and
-/// the mode `take_identity` sets next would let the list's named entries
-/// in: a 0640 file with no list of its own would come out readable by a
-/// user the default names, while its mode still read 0640. Linux keeps the
-/// list in one extended attribute, so copying the attribute copies the
-/// list, and the file's mode, set after it, agrees with it. A file system
-/// that keeps no lists (ENOTSUP) counts as no list on either side; any
-/// other error fails this step, so the file is written in place, which
-/// keeps its list.
+/// Copy `target`'s POSIX access ACL onto `tmp`, or strip any default ACL
+/// inherited from the directory when `target` has none (treating ENOTSUP as
+/// no ACL). Any other error fails so the caller falls back to write-in-place.
 #[cfg(target_os = "linux")]
 fn take_acl(tmp: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -1251,19 +1211,9 @@ thread_local! {
     static CREATED_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// Write `bytes` over the regular `file`, open at `path` with metadata
-/// `meta`. It is truncated first, so if the write then fails its old
-/// contents are written back, and the result says whether they were. A file
-/// whose old contents cannot be read first is left alone: truncated, it
-/// would have nothing to put back.
-///
-/// Each write is synced before it counts. A file system that takes a write
-/// into its cache may refuse it only when it flushes it (a network file
-/// system on close, a FUSE file system on writeback), and the close that
-/// drops the file discards its error. Unsynced, a full disk or a quota
-/// there would leave the file truncated while the result said the write
-/// landed; synced, the refusal fails the write, so the old contents go back
-/// and the result names it.
+/// Overwrite regular `file` in place and sync before returning, restoring its
+/// pre-read bytes if writing or flushing fails. Refuses if the original bytes
+/// cannot be read first so nothing is truncated without rollback.
 fn write_in_place(
     path: &Path,
     mut file: std::fs::File,
@@ -1623,16 +1573,12 @@ fn closest_line_hint_until(content: &str, old_string: &str, deadline: Instant) -
     let mut best_score = 0.0f64;
     let mut cut_at = None;
     for (i, line) in content.lines().enumerate() {
-        // Every line before `i` has been compared, by its diff or by a ceiling
-        // that ruled it out, so the hint always names the best of at least
-        // one. Waiting for a diff instead never stops a scan in which no
-        // line shares a byte with the copied text.
+        // Every line before `i` was compared by diff or ceiling, so the hint names
+        // at least one even when no line shares a byte with the needle.
         if i > 0 && Instant::now() > deadline {
             cut_at = Some(i);
             break;
         }
-        // A line whose ceiling cannot beat the best score would not replace
-        // it, so skipping its diff leaves the result unchanged.
         if similarity_ceiling(hint_text(line), key, &key_bytes) <= best_score {
             continue;
         }
@@ -1642,53 +1588,108 @@ fn closest_line_hint_until(content: &str, old_string: &str, deadline: Instant) -
             best_idx = i;
         }
     }
-    let closest = content.lines().nth(best_idx).unwrap_or("");
-    // A scan cut short must say so, or the model reads the best of the lines
-    // compared as the best of the file.
     let scope = cut_at.map(|n| format!(" in lines 1-{n}")).unwrap_or_default();
-    format!(
-        "old_string not found. Closest match{scope} is at line {}: '{}'. Read the file around that line and retry with the exact text.",
-        best_idx + 1,
-        truncate(closest, 120)
-    )
+    let tail = "Read the file around that line if needed and retry with the exact text.";
+    let mut hint = format!("old_string not found. Closest match{scope} is at line {}:\n", best_idx + 1);
+    for (shown, (idx, line)) in content.lines().enumerate().skip(best_idx).take(old_string.lines().count().clamp(1, 8)).enumerate() {
+        let entry = numbered_line(idx + 1, line, line.len());
+        if shown > 0 && hint.len() + entry.len() + tail.len() > 1_500 {
+            break;
+        }
+        hint.push_str(&entry);
+    }
+    hint.push_str(tail);
+    hint
 }
 
-/// When the first complete line uniquely anchors a multiline edit, show the
-/// first difference and nearby source so the caller can retry with exact text.
-fn anchored_edit_hint(content: &str, old_string: &str) -> Option<String> {
-    let (first, rest) = old_string.split_at(old_string.find('\n')? + 1);
-    if first.trim().is_empty() || rest.is_empty() {
-        return None;
-    }
-    let mut lines = content.split_inclusive('\n').enumerate();
-    // An exact edit may start inside a line. A suffix match elsewhere is
-    // another possible anchor, even if only one complete line matches.
-    let (anchor, line) = lines.find(|&(_, line)| line.ends_with(first))?;
-    let mut actual = lines.clone();
-    if line != first || lines.any(|(_, line)| line.ends_with(first)) {
-        return None;
-    }
+fn strip_line_ending(s: &str) -> &str {
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
+}
 
-    for (i, expected) in rest.split_inclusive('\n').enumerate() {
-        let Some((line_no, line)) = actual.next() else {
+/// Anchor a multiline edit miss on a unique line (line 1 first, then the longest
+/// unique line in the block) and show the differing source lines for direct retry.
+fn anchored_edit_hint(content: &str, old_string: &str) -> Option<String> {
+    let expected: Vec<&str> = old_string.split_inclusive('\n').collect();
+    if expected.len() < 2 {
+        return None;
+    }
+    let actual: Vec<&str> = content.split_inclusive('\n').collect();
+    let first = expected[0];
+    let mut first_ambiguous = false;
+    let mut start = None;
+    if !first.trim().is_empty() {
+        let mut hits = actual.iter().enumerate().filter(|&(_, &l)| l.ends_with(first));
+        if let Some((idx, &line)) = hits.next() {
+            if hits.next().is_some() || line.trim() != first.trim() {
+                first_ambiguous = true;
+            } else if line == first {
+                start = Some(idx);
+            }
+        }
+    }
+    if start.is_none() {
+        let mut cands: Vec<(usize, &str)> = expected
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(ei, exp)| !exp.trim().is_empty() && !(ei == 0 && first_ambiguous))
+            .collect();
+        cands.sort_by_key(|&(ei, exp)| (std::cmp::Reverse(exp.trim().len()), ei));
+        let find_anchor = |exact: bool| {
+            cands.iter().find_map(|&(ei, exp)| {
+                let needle = if exact { strip_line_ending(exp) } else { exp.trim() };
+                let mut hits = actual.iter().enumerate().filter(|&(_, &l)| {
+                    if exact { strip_line_ending(l) == needle } else { l.trim() == needle }
+                });
+                let (fi, _) = hits.next()?;
+                if hits.next().is_none() { fi.checked_sub(ei) } else { None }
+            })
+        };
+        start = find_anchor(true).or_else(|| find_anchor(false));
+    }
+    let start = start?;
+    for (k, &exp) in expected.iter().enumerate() {
+        let line_no = start + k;
+        let Some(&line) = actual.get(line_no) else {
             return Some(format!(
-                "old_string not found. The file ends at line {} before the requested block ends.",
-                anchor + i + 1,
+                "old_string not found. The file ends at line {line_no} before the requested block ends.",
             ));
         };
-        if line == expected {
+        let is_last = k + 1 == expected.len();
+        let matched = if is_last && !exp.ends_with('\n') { line.starts_with(exp) } else { line == exp };
+        if matched {
             continue;
         }
-        let mut hint = format!(
-            "old_string not found. First difference at line {}. Current text:\n",
-            line_no + 1
-        );
-        for (line_no, raw) in std::iter::once((line_no, line)).chain(actual).take(3) {
-            let line = raw.lines().next().unwrap_or_default();
-            hint.push_str(&numbered_line(line_no + 1, line, line.len()));
-            if !raw.ends_with('\n') {
-                hint.push_str("[no newline at end of file]\n");
+        let (a, e) = (strip_line_ending(line), strip_line_ending(exp));
+        let ws_note = if a != e && a.trim() == e.trim() {
+            fn lead(s: &str) -> &str {
+                &s[..s.len() - s.trim_start().len()]
             }
+            let (al, el) = (lead(a), lead(e));
+            if al != el && ((al.contains('\t') && el.contains(' ')) || (el.contains('\t') && al.contains(' '))) {
+                " Leading indentation differs (tabs vs spaces)."
+            } else if al != el {
+                " Leading indentation differs."
+            } else {
+                " Trailing whitespace differs."
+            }
+        } else {
+            ""
+        };
+        let mut hint = format!(
+            "old_string not found. First difference at line {}.{ws_note} Current text:\n",
+            line_no + 1,
+        );
+        for (idx, &raw) in actual[line_no..].iter().enumerate().take((expected.len() - k).clamp(3, 12)) {
+            let text = strip_line_ending(raw);
+            let mut entry = numbered_line(line_no + idx + 1, text, text.len());
+            if !raw.ends_with('\n') {
+                entry.push_str("[no newline at end of file]\n");
+            }
+            if idx > 0 && hint.len() + entry.len() > 2_000 {
+                break;
+            }
+            hint.push_str(&entry);
         }
         return Some(hint);
     }
@@ -1825,9 +1826,17 @@ fn edit_file(root: &Path, args: &Value) -> ToolOutcome {
             }
         }
         if count > 1 && !*replace_all {
+            let (mut at, mut line, mut nums) = (0usize, 1usize, Vec::with_capacity(count.min(8)));
+            for (pos, _) in old.match_indices(old_string.as_str()).take(8) {
+                line += old.as_bytes()[at..pos].iter().filter(|&&b| b == b'\n').count();
+                at = pos;
+                nums.push(line.to_string());
+            }
+            let more = if count > 8 { ", ..." } else { "" };
             return ToolOutcome::err(format!(
-                "{}old_string matches {count} times; provide a longer unique string or set replace_all to true",
-                label(i)
+                "{}old_string matches {count} times (at lines {}{more}); provide a longer unique string or set replace_all to true",
+                label(i),
+                nums.join(", ")
             ));
         }
         if count == 0 {
@@ -1940,25 +1949,11 @@ fn strip_line_number_prefixes(text: &str, expected: Option<(usize, &str)>) -> Op
     (expected.is_some() || !out.is_empty()).then_some((out, first, d))
 }
 
-/// The walk glob and grep share, from `walk_root` in the project whose
-/// canonical root is `root_canon`.
-///
-/// Hidden files are searchable: the agent's own extension surface lives in
-/// dot-directories (`.openmax/tools`, `.agents`, `.github`), and a walker
-/// that skips them makes the agent blind to the capabilities it wrote.
-/// `.git` alone is excluded by name; gitignore rules still apply.
-///
-/// The walker reads .gitignore only inside a repository by default, which in
-/// a project without one sent glob and grep through the node_modules and
-/// build output it ignores. Inside a repository the default stays: it reads
-/// them up to the repository's root and no further, so a .gitignore above
-/// it, such as a home directory kept in git that ignores `*`, cannot hide
-/// the project. Outside one nothing marks where to stop: told to read them
-/// anyway, the walker reads every .gitignore up to the filesystem root,
-/// ones git never applies there, and the user's global excludes, which git
-/// applies only inside a repository. So outside a repository the walker
-/// reads .ignore files alone, from every ancestor as it always has, and
-/// `ProjectGitignores` applies the project's .gitignore files.
+/// Shared walker for glob and grep from `walk_root` inside `root_canon`.
+/// Searches hidden paths (for `.openmax`, `.agents`, `.github`), skips `.git`,
+/// and inside a repo uses standard gitignore scoping; outside a repo it applies
+/// project `.gitignore` files via `ProjectGitignores` so ancestor rules outside
+/// the project cannot hide files.
 fn project_walker(root_canon: &Path, walk_root: &Path) -> ignore::WalkBuilder {
     // The markers the walker itself checks, on the canonical ancestors.
     let canon = walk_root.canonicalize().unwrap_or_else(|_| walk_root.to_path_buf());
@@ -1982,17 +1977,9 @@ fn project_walker(root_canon: &Path, walk_root: &Path) -> ignore::WalkBuilder {
     walker
 }
 
-/// The .gitignore files of a project outside a repository, applied to what
-/// the walker passes.
-///
-/// They apply from the project's root down, and rank as the walker ranks the
-/// files it reads: the nearest file that names an entry decides, and every
-/// .ignore, from any ancestor, outranks every .gitignore. The walker has
-/// applied the .ignore files before an entry gets here, so none of them
-/// ignores it, but one may whitelist it, and then no .gitignore drops it.
-/// Pruning on a .gitignore the walker read itself, before any .ignore above
-/// the walk root was consulted, made a scoped glob or grep miss a file the
-/// unscoped one found.
+/// Project-scoped `.gitignore` rules applied outside a git repository.
+/// Nearest rule wins, while `.ignore` whitelists already accepted by the walker
+/// outrank any `.gitignore` entry.
 struct ProjectGitignores {
     /// The project's canonical root; no .gitignore above it applies.
     root: PathBuf,
@@ -2546,36 +2533,10 @@ fn bash_shell() -> &'static str {
     .unwrap_or("/bin/sh")
 }
 
-/// The variable a bash call's command text reaches its shell in, and the
-/// script the shell runs with `-c` to run it. Passed as the `-c` argument
-/// itself, the text sat in the shell's argument list, where on Linux a
-/// `pkill -f` or `pgrep -f` pattern taken from the command matched the shell
-/// running it (macOS's leave out their own ancestors unless given `-a`):
-/// `pkill -f 'node server'; node server.js &` killed itself before the
-/// restart, and `ps | grep` listed the shell as the process it looked for.
-/// The script hands the text to `eval` in the shell itself, behind an
-/// `unset` of the variable that `eval` runs before the command's first
-/// word, so nothing the command starts inherits the text, with `allexport`
-/// on or off: the script assigns no variable for `allexport` to export, and
-/// bash gives each child its own `_`, although `$_` holds the text once the
-/// text has run. A `BASH_ENV` file runs before the `unset` and still sees
-/// the variable, and a value the harness's own environment gives
-/// `OPENMAX_COMMAND` is overwritten for the call. Only a pattern that also
-/// occurs in the shell's own argument list (its path, `-c` and this fixed
-/// script, so `bash`, `eval` or `OPENMAX_COMMAND`) still matches the shell.
-/// `$0` stays the shell's path and there are no positional parameters, as
-/// under `-c`; docs/execution.md lists what `eval` changes that a command can see
-/// (`set -x` lines, `$_`, `BASH_EXECUTION_STRING`, syntax error text).
-/// Two exit statuses change, in bash and in dash as `/bin/sh`. A syntax
-/// error is reported by `eval` where it was by `-c`, and bash 3.2 exits 1
-/// for it where `-c` exited 2 (bash 5.3 and dash exit 2 either way). And
-/// the shell no longer execs a command in its own place: under `-c`, bash
-/// and dash exec'd a lone simple command, and dash and bash 5.1 and later
-/// also the last command of a list, but none of them does inside `eval`,
-/// whose text is a nested parse. Such a command killed by a signal now
-/// reads as the shell's exit of 128 plus the signal's number instead of as
-/// the signal; the shell's own stderr line names most signals (not SIGINT
-/// or SIGPIPE).
+/// Pass bash command text via `OPENMAX_COMMAND` and `eval` after `unset` so the
+/// command text never sits in the shell's argv (preventing `pkill -f`/`pgrep -f`
+/// from matching the wrapper shell on Linux) and is never exported to children
+/// even under `allexport`. See `docs/execution.md` for `eval` edge semantics.
 const COMMAND_VAR: &str = "OPENMAX_COMMAND";
 const RUN_COMMAND: &str = r#"eval "unset OPENMAX_COMMAND; $OPENMAX_COMMAND""#;
 
@@ -5396,9 +5357,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Oversized PNG and JPEG images downscale proportionally so the longest
-    /// edge is MAX_IMAGE_DIM, shrink in bytes, and report both resized and
-    /// original dimensions in read_file output.
+    /// Oversized PNG and JPEG images downscale proportionally under MAX_IMAGE_DIM
+    /// and MAX_IMAGE_AREA, shrink in bytes, and report both resized and original
+    /// dimensions in read_file output.
     #[test]
     fn large_png_and_jpeg_downscale_to_max_dim_and_report_original_size() {
         use base64::Engine;
@@ -5417,15 +5378,16 @@ mod tests {
             let out = super::read_file(&root, &json!({"path": name}), on, &CancelToken::default());
             assert!(out.ok, "{name}: {}", out.output);
             assert_eq!(out.images.len(), 1);
-            assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), (mime, 1568, 1176));
+            assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), (mime, 1264, 948));
+            assert!(u64::from(out.images[0].width) * u64::from(out.images[0].height) <= MAX_IMAGE_AREA);
             let decoded = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
             assert_eq!(image_mime(&decoded), Some(mime));
-            assert_eq!(image_size(&decoded), Some((1568, 1176)));
+            assert_eq!(image_size(&decoded), Some((1264, 948)));
             assert!(decoded.len() < orig_bytes.len(), "{name}: {} not < {}", decoded.len(), orig_bytes.len());
             assert_eq!(
                 out.output,
                 format!(
-                    "{name}: {mime}, 1568x1176 (resized from 3200x2400), {} bytes, shown to you as an image",
+                    "{name}: {mime}, 1264x948 (resized from 3200x2400), {} bytes, shown to you as an image",
                     decoded.len()
                 )
             );
@@ -5433,7 +5395,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Portrait images cap their height at MAX_IMAGE_DIM, EXIF orientation 6
+    /// Portrait images respect MAX_IMAGE_DIM and MAX_IMAGE_AREA, EXIF orientation 6
     /// rotates upright while downscaling, RGBA PNGs keep transparency, and
     /// oversized source files above 5 MiB succeed when their downscaled bytes fit.
     #[test]
@@ -5447,11 +5409,11 @@ mod tests {
         std::fs::write(root.join("portrait.jpg"), &portrait_jpg).unwrap();
         let out = super::read_file(&root, &json!({"path": "portrait.jpg"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].width, out.images[0].height), (1176, 1568));
-        assert!(out.output.contains("1176x1568 (resized from 1200x1600)"), "{}", out.output);
+        assert_eq!((out.images[0].width, out.images[0].height), (948, 1264));
+        assert!(out.output.contains("948x1264 (resized from 1200x1600)"), "{}", out.output);
 
         // EXIF orientation 6 (Rotate90 CW): a raw 1600x1200 image whose top-left
-        // quadrant is red becomes 1176x1568 upright with red in the top-right.
+        // quadrant is red becomes 948x1264 upright with red in the top-right.
         let mut rot_buf = Vec::with_capacity(1600 * 1200 * 3);
         for y in 0..1200u32 {
             for x in 0..1600u32 {
@@ -5471,14 +5433,14 @@ mod tests {
         std::fs::write(root.join("rotated.jpg"), &rot_jpg).unwrap();
         let out = super::read_file(&root, &json!({"path": "rotated.jpg"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].width, out.images[0].height), (1176, 1568));
-        assert!(out.output.contains("1176x1568 (resized from 1200x1600)"), "{}", out.output);
+        assert_eq!((out.images[0].width, out.images[0].height), (948, 1264));
+        assert!(out.output.contains("948x1264 (resized from 1200x1600)"), "{}", out.output);
         let rot_decoded = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
         let mut jdec = jpeg_decoder::Decoder::new(rot_decoded.as_slice());
         let rot_px = jdec.decode().unwrap();
         let rw = usize::from(jdec.info().unwrap().width);
         let px = |x: usize, y: usize| &rot_px[(y * rw + x) * 3..(y * rw + x) * 3 + 3];
-        assert!(px(1000, 100)[0] > 200 && px(1000, 100)[1] < 40, "top-right should be red: {:?}", px(1000, 100));
+        assert!(px(800, 100)[0] > 200 && px(800, 100)[1] < 40, "top-right should be red: {:?}", px(800, 100));
         assert!(px(100, 100)[0] < 60, "top-left should stay dark: {:?}", px(100, 100));
 
         // RGBA PNG with opaque red left, semi-transparent green middle, fully transparent right.
@@ -5493,16 +5455,17 @@ mod tests {
         std::fs::write(root.join("alpha.png"), &alpha_png).unwrap();
         let out = super::read_file(&root, &json!({"path": "alpha.png"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), ("image/png", 1568, 1176));
+        assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), ("image/png", 1264, 948));
         let decoded = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
         let mut pdec = png::Decoder::new(std::io::Cursor::new(decoded)).read_info().unwrap();
         let mut pbuf = vec![0u8; pdec.output_buffer_size()];
         let pinfo = pdec.next_frame(&mut pbuf).unwrap();
         assert_eq!(pinfo.color_type, png::ColorType::Rgba);
-        let apx = |x: usize, y: usize| &pbuf[(y * 1568 + x) * 4..(y * 1568 + x) * 4 + 4];
+        let pw = pinfo.width as usize;
+        let apx = |x: usize, y: usize| &pbuf[(y * pw + x) * 4..(y * pw + x) * 4 + 4];
         assert_eq!(apx(100, 500), &[220, 20, 20, 255], "opaque region preserved");
-        assert_eq!(apx(780, 500), &[20, 200, 40, 128], "semi-transparent region preserved");
-        assert_eq!(apx(1400, 500)[3], 0, "fully transparent region preserved");
+        assert_eq!(apx(630, 500), &[20, 200, 40, 128], "semi-transparent region preserved");
+        assert_eq!(apx(1100, 500)[3], 0, "fully transparent region preserved");
 
         let mut raw_buf = Vec::with_capacity(2400 * 1800 * 3);
         for y in 0..1800u32 {
@@ -5516,10 +5479,77 @@ mod tests {
         std::fs::write(root.join("raw.jpg"), &over_five_mib).unwrap();
         let out = super::read_file(&root, &json!({"path": "raw.jpg"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].width, out.images[0].height), (1568, 1176));
+        assert_eq!((out.images[0].width, out.images[0].height), (1264, 948));
         let sent = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
         assert!((sent.len() as u64) < IMAGE_BUDGET);
-        assert!(out.output.contains("1568x1176 (resized from 2400x1800)"), "{}", out.output);
+        assert!(out.output.contains("1264x948 (resized from 2400x1800)"), "{}", out.output);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Square images under MAX_IMAGE_DIM still downscale to MAX_IMAGE_AREA,
+    /// wide banners cap their longest edge at MAX_IMAGE_DIM, and sub-1568px
+    /// opaque PNGs over the remaining byte budget re-encode as compact JPEG.
+    #[test]
+    fn image_area_cap_and_sub_dim_over_budget_png_reencode() {
+        use base64::Engine;
+        let root = temp_project();
+        let on = OutputCaps { images: true, ..OutputCaps::default() };
+
+        // 1400x1400 is under MAX_IMAGE_DIM (1568) but over MAX_IMAGE_AREA (1.20 MP).
+        let sq = synthetic_rgb(1400, 1400);
+        let sq_png = encode_png_rgb(&sq);
+        let sq_jpg = encode_jpeg_rgb(&sq, 85);
+        std::fs::write(root.join("sq.png"), &sq_png).unwrap();
+        std::fs::write(root.join("sq.jpg"), &sq_jpg).unwrap();
+        for (name, mime, orig_bytes) in [("sq.png", "image/png", &sq_png), ("sq.jpg", "image/jpeg", &sq_jpg)] {
+            let out = super::read_file(&root, &json!({"path": name}), on, &CancelToken::default());
+            assert!(out.ok, "{name}: {}", out.output);
+            assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), (mime, 1095, 1095));
+            assert!(u64::from(out.images[0].width) * u64::from(out.images[0].height) <= MAX_IMAGE_AREA);
+            let decoded = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
+            assert!(decoded.len() < orig_bytes.len(), "{name}: {} not < {}", decoded.len(), orig_bytes.len());
+            assert!(out.output.contains("1095x1095 (resized from 1400x1400)"), "{}", out.output);
+        }
+
+        // Wide banner 3200x600 stays capped by MAX_IMAGE_DIM (1568x294 = 460,992 px).
+        let banner = synthetic_rgb(3200, 600);
+        std::fs::write(root.join("banner.png"), encode_png_rgb(&banner)).unwrap();
+        let out = super::read_file(&root, &json!({"path": "banner.png"}), on, &CancelToken::default());
+        assert!(out.ok, "{}", out.output);
+        assert_eq!((out.images[0].width, out.images[0].height), (1568, 294));
+        assert!(out.output.contains("1568x294 (resized from 3200x600)"), "{}", out.output);
+
+        // Sub-1568px, sub-1.2MP noisy opaque PNG over the remaining byte budget
+        // re-encodes as compact JPEG at the original 1000x800 dimensions.
+        let mut noisy_buf = Vec::with_capacity(1000 * 800 * 3);
+        for y in 0..800u32 {
+            for x in 0..1000u32 {
+                let h = x.wrapping_mul(2654435761) ^ y.wrapping_mul(2246822519);
+                let r = ((x * 240 / 1000) + ((h >> 16) & 15)) as u8;
+                let g = ((y * 240 / 800) + ((h >> 8) & 15)) as u8;
+                let b = (((x + y) * 120 / 1800) + (h & 15)) as u8;
+                noisy_buf.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let noisy_png = encode_png_bytes(1000, 800, png::ColorType::Rgb, &noisy_buf);
+        let spent_before = 3_800_000usize;
+        let remaining = IMAGE_BUDGET - spent_before as u64;
+        assert!(noisy_png.len() as u64 > remaining, "fixture PNG ({}) must exceed remaining budget ({remaining})", noisy_png.len());
+        std::fs::write(root.join("a_filler.png"), png(10, 10, spent_before)).unwrap();
+        std::fs::write(root.join("b_noisy.png"), &noisy_png).unwrap();
+        let mut orig = None;
+        let files = vec![
+            ("a_filler.png".to_string(), root.join("a_filler.png")),
+            ("b_noisy.png".to_string(), root.join("b_noisy.png")),
+        ];
+        let (images, omitted) = prepare_images(&files, &mut orig);
+        assert!(omitted.is_empty(), "re-encoded PNG should fit budget: {omitted:?}");
+        assert_eq!(images.len(), 2);
+        assert_eq!((images[1].mime.as_str(), images[1].width, images[1].height), ("image/jpeg", 1000, 800));
+        assert_eq!(orig, None, "re-encoding at identical dimensions must not mark resized");
+        let sent = base64::engine::general_purpose::STANDARD.decode(&images[1].data).unwrap();
+        assert_eq!(image_mime(&sent), Some("image/jpeg"));
+        assert!(sent.len() as u64 <= remaining, "sent {} > remaining {remaining}", sent.len());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -5740,6 +5770,147 @@ mod tests {
         assert!(out.output.contains("Closest match is at line 1"), "{}", out.output);
         assert!(out.output.contains("almost_match"), "{}", out.output);
         assert!(out.output.contains("Read the file around that line"), "{}", out.output);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Edit misses report duplicate match line numbers, anchor on unique
+    /// mid-block lines with expanded snippets and whitespace clues, and emit a
+    /// bounded multi-line snippet for closest-line fallbacks.
+    #[test]
+    fn edit_file_actionable_diagnostics_for_duplicates_anchors_and_closest_match() {
+        let root = temp_project();
+
+        // 1. Duplicate match line numbers (exact list up to 8, ellipsis past 8).
+        std::fs::write(root.join("dup2.rs"), "header\ntarget()\nmid\nother\ntarget()\n").unwrap();
+        let out = edit_file(&root, &json!({"path": "dup2.rs", "old_string": "target()", "new_string": "fixed()"}));
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.contains("matches 2 times (at lines 2, 5)"), "{}", out.output);
+
+        let ten = "dup()\n".repeat(10);
+        std::fs::write(root.join("dup10.rs"), &ten).unwrap();
+        let out = edit_file(&root, &json!({"path": "dup10.rs", "old_string": "dup()", "new_string": "x()"}));
+        assert!(!out.ok, "{}", out.output);
+        assert!(
+            out.output.contains("matches 10 times (at lines 1, 2, 3, 4, 5, 6, 7, 8, ...)"),
+            "{}",
+            out.output
+        );
+        assert!(!out.output.contains(", 9"), "{}", out.output);
+
+        // 2. Mid-block unique anchor aligns backwards and expands snippet past 3 lines.
+        let mid_src = concat!(
+            "fn common() {\n",
+            "    let a = 1;\n",
+            "}\n",
+            "fn common() {\n",
+            "    let b = 2;\n",
+            "    let unique_anchor_value = compute_something();\n",
+            "    let c = 3;\n",
+            "    let d = 4;\n",
+            "    let e = 5;\n",
+            "}\n",
+        );
+        std::fs::write(root.join("mid.rs"), mid_src).unwrap();
+        let out = edit_file(
+            &root,
+            &json!({
+                "path": "mid.rs",
+                "old_string": "fn common() {\n    let b = 999;\n    let unique_anchor_value = compute_something();\n    let c = 3;\n    let d = 4;\n    let e = 5;\n}",
+                "new_string": "fn common() {}"
+            }),
+        );
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.starts_with("old_string not found. First difference at line 5."), "{}", out.output);
+        assert!(out.output.contains("5     let b = 2;\n"), "{}", out.output);
+        assert!(out.output.contains("9     let e = 5;\n"), "{}", out.output);
+
+        // 3. Trim-equal anchor and whitespace clues (tabs vs spaces, indent, trailing).
+        std::fs::write(root.join("tabs.rs"), "\tlet alpha = 1;\n\tlet unique_tab_anchor = 2;\n").unwrap();
+        let out = edit_file(
+            &root,
+            &json!({
+                "path": "tabs.rs",
+                "old_string": "    let alpha = 1;\n    let unique_tab_anchor = 2;",
+                "new_string": "    let alpha = 9;"
+            }),
+        );
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.starts_with("old_string not found. First difference at line 1."), "{}", out.output);
+        assert!(out.output.contains("tabs vs spaces"), "{}", out.output);
+        assert!(out.output.contains("1 \tlet alpha = 1;\n"), "{}", out.output);
+
+        std::fs::write(root.join("indent.rs"), "    let beta = 1;\n    let unique_indent_anchor = 2;\n").unwrap();
+        let out = edit_file(
+            &root,
+            &json!({
+                "path": "indent.rs",
+                "old_string": "  let beta = 1;\n  let unique_indent_anchor = 2;",
+                "new_string": "  let beta = 9;"
+            }),
+        );
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.contains("Leading indentation differs."), "{}", out.output);
+
+        std::fs::write(root.join("trail.rs"), "fn trail() {  \n    let unique_trail_anchor = 3;\n").unwrap();
+        let out = edit_file(
+            &root,
+            &json!({
+                "path": "trail.rs",
+                "old_string": "fn trail() {\n    let unique_trail_anchor = 3;",
+                "new_string": "fn trail() {}"
+            }),
+        );
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.contains("Trailing whitespace differs."), "{}", out.output);
+
+        // 4. Closest-line fallback emits multi-line numbered snippet up to MAX_LINE_CHARS and <= 1500 bytes.
+        let wide_line = format!("let prefix_match = \"{}\";", "a".repeat(180));
+        std::fs::write(
+            root.join("close.rs"),
+            format!("{wide_line}\nlet second_line = 2;\nlet third_line = 3;\nlet fourth_line = 4;\n"),
+        )
+        .unwrap();
+        let out = edit_file(
+            &root,
+            &json!({
+                "path": "close.rs",
+                "old_string": format!("let prefix_matched = \"{}\";\nwrong2\nwrong3\nwrong4", "a".repeat(180)),
+                "new_string": "x"
+            }),
+        );
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.contains("Closest match is at line 1:"), "{}", out.output);
+        assert!(out.output.contains(&wide_line), "must not truncate at 120 chars: {}", out.output);
+        assert!(out.output.contains("2 let second_line = 2;\n"), "{}", out.output);
+        assert!(out.output.contains("4 let fourth_line = 4;\n"), "{}", out.output);
+        assert!(out.output.len() <= 1_500, "snippet must stay <= 1500 bytes: {}", out.output.len());
+
+        let long_block = format!("{}\n", "z".repeat(600)).repeat(6);
+        std::fs::write(root.join("bounded.rs"), &long_block).unwrap();
+        let out = edit_file(
+            &root,
+            &json!({
+                "path": "bounded.rs",
+                "old_string": "zzz_missing\n2\n3\n4\n5\n6",
+                "new_string": "x"
+            }),
+        );
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.contains("Closest match is at line 1:"), "{}", out.output);
+        assert!(out.output.len() <= 1_500, "bounded snippet exceeded 1500 bytes: {}", out.output.len());
+
+        // 5. Anchor earlier in the file than its index in old_string never underflows.
+        std::fs::write(root.join("early.rs"), "let unique_top_anchor = 1;\n").unwrap();
+        let out = edit_file(
+            &root,
+            &json!({
+                "path": "early.rs",
+                "old_string": "let missing_before_1 = 0;\nlet missing_before_2 = 0;\nlet unique_top_anchor = 1;",
+                "new_string": "x"
+            }),
+        );
+        assert!(!out.ok, "{}", out.output);
+        assert!(out.output.contains("Closest match is at line 1:"), "{}", out.output);
         let _ = std::fs::remove_dir_all(root);
     }
 
