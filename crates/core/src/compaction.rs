@@ -934,8 +934,11 @@ fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
             if op == '>' {
                 if chars.get(i) == Some(&'>') || chars.get(i) == Some(&'|') { i += 1; }
                 else if chars.get(i) == Some(&'&') { i += 1; is_out = false; }
+            } else if chars.get(i) == Some(&'>') {
+                i += 1;
+                is_out = true;
             } else {
-                while matches!(chars.get(i), Some('<' | '>' | '&')) { i += 1; }
+                while matches!(chars.get(i), Some('<' | '&')) { i += 1; }
             }
             if let Some(target) = read_shell_word(&chars, &mut i) {
                 if is_out && !target.is_empty() && !is_non_ws_target(&target) { ws_redirect = true; }
@@ -3443,6 +3446,7 @@ pub(crate) mod tests {
             "dd if=in.bin \"of=/tmp/out.bin\" bs=1 count=4",
             "cat <<EOF\nhello\nEOF",
             "cat > /tmp/probe.py <<'EOF'\nprint(1)\nEOF",
+            "exec 3<>/tmp/state.txt",
             "git checkout -- a.txt",
         ] {
             assert!(!is_workspace_edit_cmd(non_edit_cleanup), "cleanup must not set has_edit: {non_edit_cleanup}");
@@ -3450,6 +3454,7 @@ pub(crate) mod tests {
         for real_edit in [
             "echo hi > out.txt",
             "echo hi > \"out file.txt\"",
+            "exec 3<>state.txt",
             "cp /tmp/ref.ppm out.ppm",
             "cp /tmp/ref.ppm \"out file.ppm\"",
             "cp /tmp/ref.ppm out.ppm > /dev/null",
