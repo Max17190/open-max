@@ -25,7 +25,7 @@
 # script reports how far there is to go and passes.
 set -u -o pipefail
 
-linux_floor=2051
+linux_floor=2056
 macos_floor=2037
 target=2000
 

@@ -1,6 +1,7 @@
 //! Instruments for the transcript repaint metric: frame time with 100,000
-//! and with 1,000,000 transcript lines live, and the memory the longer
-//! transcript holds. They sit under `app` rather than in `tests/` because
+//! and with 1,000,000 transcript lines live, the memory the longer
+//! transcript holds, and frame time and allocations with a reply streaming
+//! into the tail over 10,000 lines. They sit under `app` rather than in `tests/` because
 //! the binary has no library target, and a frame needs the `App` the draw
 //! path renders.
 
@@ -351,6 +352,236 @@ fn transcript_frame_p99_at_1m_lines() {
                 "{phase} frame p99 {p99s:.3?}ms at {rows} lines is past its {BOUND_MS}ms bound (target {TARGET_MS}ms) in each measurement"
             );
         }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A reply of at least `bytes` bytes, the `n`th of a session: markdown a
+/// model streams, with a paragraph that wraps, a list with inline code and
+/// emphasis, and a code fence.
+fn streamed_reply(n: usize, bytes: usize) -> String {
+    let mut reply = String::new();
+    let mut step = 0;
+    while reply.len() < bytes {
+        reply.push_str(&format!(
+            "Step {n}.{step}: the refund path in `reconcile_day` subtracts each refund from the gross total and then \
+             subtracts it again when the ledger closes the period, so a refunded order is counted twice.\n\n\
+             - `reconcile_day` stops adjusting for refunds and returns the gross amount it summed\n\
+             - the regression test replays the refund that exposed this, with **bold** and *italic*\n\n\
+             ```rust\nlet gross = reconcile_day(&entries)?;\nlet net = ledger.close_period(gross, &adjustments)?;\n```\n\n"
+        ));
+        step += 1;
+    }
+    reply
+}
+
+/// Frame time and allocations while a reply streams into the live tail
+/// over 10,000 rows of history.
+///
+/// Method: the 100,000-line test's history (`push_long_history`), pushed
+/// 100 blocks at a time until the transcript counts at least 10,000 rows
+/// at 140x45, under a turn that is running, so the tail ends in its spinner
+/// line. Each frame takes one token of 12 bytes of a markdown reply
+/// (`streamed_reply`) through `on_agent_event`, as the core sends it, and
+/// draws with `draw_frame`, the binary's own frame: the synchronized update
+/// and the cell diff encoded by crossterm into the frame writer, here over
+/// a sink that counts the bytes, on a fixed viewport that asks no terminal
+/// its size. Every 100 tokens the reply finishes (`MessageDone`, untimed,
+/// with its frame) and the next one starts, as a turn's steps do, so the
+/// view keeps history above a tail of at most about 20 rows. After 50
+/// warmup frames, 1,000 frames (101 in debug) are timed, each from the
+/// token's arrival to the frame's flush. Prints n, median, p99 and bytes a
+/// frame.
+///
+/// Then, over as many frames, where the allocations go. Before each draw
+/// the tail is rebuilt on its own (`rebuild_tail` at the drawn width, the
+/// token included), which counts the tail's own allocations; the frame then
+/// rebuilds only the spinner line, whose allocations a second rebuild after
+/// the frame counts. The frame is `draw_frame`'s, with `App::draw` counted
+/// on its own: its allocations less the spinner line's are the app's
+/// outside the tail, and the rest of the frame's are the terminal's.
+/// Asserted in every build: the app's outside the tail are at most 11 in
+/// release, all of them chrome redrawn from its caches and none of them the
+/// history: the path header's cached line, whose render clones its 2 spans
+/// (ratatui's `Line` render clips through owned spans), the composer's rows
+/// rebuilt as lines and laid out by a `Paragraph` (6), and the status
+/// line's render (3). A debug build counts 4 more, the composer checking
+/// its wrap cache by wrapping again on each of its 2 reads
+/// (`Composer::ensure_rows`), so it holds 15. The terminal's are at most
+/// 17, one for each change of text attributes the frame writes: crossterm
+/// formats each one's SGR number into a `String` (`Attribute::sgr`), so a
+/// frame that changes a few cells pays one, for the reset that ends it, and
+/// one that moves the whole view up a row as the tail grows pays one for
+/// each bold, italic and dim run it repaints. Prints both and the tail's
+/// own, which are its work: the spinner line is formatted anew each frame,
+/// and a token that completes a line renders it.
+///
+/// Target 0.5 ms, the transcript frame's (`transcript_frame_p99_at_100k_lines`).
+/// Measured on this tree on an Apple M5 with other builds running, in six
+/// release runs at load averages of 6 to 41: median 0.085 to 0.128 ms, p99
+/// 0.140 to 0.239 ms, 82 bytes a frame by median and 6,838 at most; 11
+/// allocations of the app outside the tail each frame (15 in debug), and 1
+/// to 17 of the terminal; the tail's own, a median of 51. A release build
+/// asserts the target on the p99; a p99 over it is measured again, 3 times
+/// in all, and fails only when each is over. A debug build asserts the 20x
+/// sanity bound on the median.
+#[test]
+fn streaming_tail_frame_p99_at_10k_lines() {
+    use open_max_core::types::AgentEvent;
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::{TerminalOptions, Viewport};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const TARGET_MS: f64 = 0.5;
+    const ROWS: usize = 10_000;
+    const TOKEN: usize = 12;
+    const TOKENS_A_REPLY: usize = 100;
+    // A streaming frame's allocations outside the tail's rebuild, the app's
+    // and the terminal's (above).
+    const OUTSIDE_TAIL: u64 = if cfg!(debug_assertions) { 15 } else { 11 };
+    const TERMINAL: u64 = 17;
+    const ATTEMPTS: usize = if cfg!(debug_assertions) { 1 } else { 3 };
+
+    /// Counts the bytes a frame writes.
+    struct Sink(Rc<Cell<usize>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.set(self.0.get() + buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (mut app, dir) = app_fixture();
+    let written = Rc::new(Cell::new(0));
+    let backend = CrosstermBackend::new(crate::FrameWriter::new(Sink(written.clone()), 256 * 1024));
+    let viewport = Viewport::Fixed(Rect::new(0, 0, WIDTH, HEIGHT));
+    let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
+    let mut blocks = 0;
+    loop {
+        super::draw_frame(&mut terminal, &mut app, super::MIN_DRAW_INTERVAL).unwrap();
+        if app.transcript.len() >= ROWS {
+            break;
+        }
+        assert!(blocks == 0 || app.transcript.len() > 0, "a frame drew {blocks} blocks and the transcript counts no rows");
+        assert!(blocks < ROWS, "{blocks} blocks pushed, and the transcript counts {} rows", app.transcript.len());
+        push_long_history(&mut app, 100);
+        blocks += 100;
+    }
+    let rows = app.transcript.len();
+    app.dirty.clear();
+    app.running = true;
+    app.turn_started = Some(Instant::now());
+    let replies: Vec<String> = (0..8).map(|n| streamed_reply(n, TOKEN * TOKENS_A_REPLY)).collect();
+    let mut sent = 0;
+    // The next token of the reply streaming, finishing it first, with a
+    // frame, once it has had its tokens.
+    let mut next_token = |app: &mut App, terminal: &mut _| {
+        if app.stream_text.len() >= TOKEN * TOKENS_A_REPLY {
+            let text = app.stream_text.clone();
+            app.on_agent_event(AgentEvent::MessageDone { text });
+            super::draw_frame(terminal, app, super::MIN_DRAW_INTERVAL).unwrap();
+            app.dirty.clear();
+            sent += 1;
+        }
+        let reply = &replies[sent % replies.len()];
+        let at = app.stream_text.len();
+        AgentEvent::Token { text: reply[at..at + TOKEN].to_string() }
+    };
+    let mut frame = |app: &mut App, terminal: &mut Terminal<_>| {
+        let token = next_token(app, terminal);
+        let bytes = written.get();
+        let started = Instant::now();
+        app.on_agent_event(token);
+        super::draw_frame(terminal, app, super::MIN_DRAW_INTERVAL).unwrap();
+        let ms = started.elapsed().as_secs_f64() * 1e3;
+        app.dirty.clear();
+        (ms, written.get() - bytes)
+    };
+    for _ in 0..50 {
+        frame(&mut app, &mut terminal);
+    }
+    let build = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let mut p99s = Vec::new();
+    let mut medians = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let samples: Vec<(f64, usize)> = (0..FRAMES).map(|_| frame(&mut app, &mut terminal)).collect();
+        let mut bytes: Vec<usize> = samples.iter().map(|sample| sample.1).collect();
+        bytes.sort_unstable();
+        let mut times: Vec<f64> = samples.into_iter().map(|sample| sample.0).collect();
+        times.sort_by(f64::total_cmp);
+        let (median, p99) = (quantile(&times, 0.5), quantile(&times, 0.99));
+        println!(
+            "MEASURE streaming_tail_frame_p99_at_10k_lines n={} median={median:.3}ms p99={p99:.3}ms bytes/frame median={} max={} ({blocks} blocks, {rows} rows; target {TARGET_MS}ms, {build})",
+            times.len(),
+            bytes[bytes.len() / 2],
+            bytes[bytes.len() - 1]
+        );
+        p99s.push(p99);
+        medians.push(median);
+        if p99 <= TARGET_MS {
+            break;
+        }
+    }
+    // Where a frame's allocations go (above): the frame is `draw_frame`'s,
+    // with the app's draw counted on its own.
+    let (mut tail, mut outside, mut diff) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..FRAMES {
+        let token = next_token(&mut app, &mut terminal);
+        let before = crate::allocations();
+        app.on_agent_event(token);
+        let width = app.last_content_w;
+        app.rebuild_tail(width);
+        let rebuilt = crate::allocations();
+        let mut drawn = 0;
+        crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate).unwrap();
+        terminal
+            .draw(|f| {
+                let started = crate::allocations();
+                app.draw(f);
+                drawn = crate::allocations() - started;
+            })
+            .unwrap();
+        crossterm::queue!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate).unwrap();
+        std::io::Write::flush(terminal.backend_mut()).unwrap();
+        let framed = crate::allocations() - rebuilt;
+        let respun = crate::allocations();
+        app.rebuild_tail(width);
+        let spinner = crate::allocations() - respun;
+        tail.push(rebuilt - before + spinner);
+        outside.push(drawn - spinner);
+        diff.push(framed - drawn);
+        app.dirty.clear();
+    }
+    diff.sort_unstable();
+    tail.sort_unstable();
+    outside.sort_unstable();
+    let (most_outside, most_terminal) = (outside[outside.len() - 1], diff[diff.len() - 1]);
+    println!(
+        "MEASURE streaming_tail_frame_p99_at_10k_lines allocations/frame outside-tail max={most_outside} (bound {OUTSIDE_TAIL}) terminal median={} max={most_terminal} (bound {TERMINAL}) tail median={} max={} (n={}, {build})",
+        diff[diff.len() / 2],
+        tail[tail.len() / 2],
+        tail[tail.len() - 1],
+        tail.len()
+    );
+    assert!(
+        most_outside <= OUTSIDE_TAIL,
+        "a streaming frame's draw allocated {most_outside} times outside the tail's rebuild, over {OUTSIDE_TAIL}: {outside:?}"
+    );
+    assert!(
+        most_terminal <= TERMINAL,
+        "a streaming frame's terminal write allocated {most_terminal} times, over {TERMINAL}: {diff:?}"
+    );
+    if cfg!(debug_assertions) {
+        assert!(medians[0] < TARGET_MS * 20.0, "debug streaming frame median {:.3}ms is past the 20x sanity bound", medians[0]);
+    } else {
+        assert!(
+            p99s.iter().any(|&p99| p99 <= TARGET_MS),
+            "streaming frame p99 {p99s:.3?}ms over {rows} rows is past the {TARGET_MS}ms target in each measurement"
+        );
     }
     let _ = std::fs::remove_dir_all(dir);
 }
