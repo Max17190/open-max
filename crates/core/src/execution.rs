@@ -257,15 +257,13 @@ pub(crate) struct ProcessOutput {
     pub left_running: Option<LeftRunning>,
     /// Signal sent to end a `sleep` early once all tracked detached processes exited.
     pub woke_sleep: Option<i32>,
+    /// Detached `(pid, start_time)` processes left running outside the call's group.
+    pub detached_pids: Vec<(u32, u64)>,
 }
 
 /// The group members a stop ended, and what they started outside it that still runs (Linux), as `name (pid)`.
 #[derive(Debug, Default)]
-pub(crate) struct LeftRunning {
-    pub stopped: Vec<String>,
-    pub detached: Vec<String>,
-    pub detached_pids: Vec<(u32, u64)>,
-}
+pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<String> }
 
 #[derive(Debug)]
 pub(crate) enum ProcessError {
@@ -939,6 +937,15 @@ pub(crate) async fn run_process_watching(
             command.env("OPENMAX_BIN", exe);
         }
     }
+    #[cfg(target_os = "linux")]
+    let call_tag = (request.self_link && request.sandbox.is_none() && request.env_allowlist.is_none()).then(|| {
+        static CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let tag = format!("{}-{}", std::process::id(), CALL_SEQ.fetch_add(1, Ordering::Relaxed));
+        command.env("OPENMAX_CALL_ID", &tag);
+        tag
+    });
+    #[cfg(not(target_os = "linux"))]
+    let call_tag: Option<String> = None;
     match request.stdin {
         StdinMode::Null => {
             command.stdin(std::process::Stdio::null());
@@ -960,6 +967,7 @@ pub(crate) async fn run_process_watching(
     };
     let (mut child, group) = GroupGuard::spawn(&mut command)?;
     let pid = child.id();
+    let leader_start = pid.and_then(start_time);
     let stdout = child.stdout.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stdout pipe unavailable")))?;
     let stderr = child.stderr.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stderr pipe unavailable")))?;
 
@@ -981,9 +989,12 @@ pub(crate) async fn run_process_watching(
         }),
     };
 
-    let (termination, left_running, woke_sleep) =
+    let (termination, left_running, mut detached_pids, woke_sleep) =
         supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit).await?;
     group.settled();
+    if let Some(tag) = call_tag.as_deref() {
+        detached_pids.extend(detached_with_tag(tag, leader_start));
+    }
 
     if let Some(task) = stdin_task {
         finish_stdin_task(task).await;
@@ -996,7 +1007,7 @@ pub(crate) async fn run_process_watching(
         && stdout.stream.total_bytes <= retained_limit && stderr.stream.total_bytes <= retained_limit && combined_total > retained_limit;
     let log_path = combine_logs(&request.capture.spill_dir, stdout.spill_path, stderr.spill_path, &stdout.stream, &stderr.stream, force_combined_log).await?;
 
-    Ok(ProcessOutput { termination, stdout: stdout.stream, stderr: stderr.stream, log_path, log_truncated, left_running, woke_sleep })
+    Ok(ProcessOutput { termination, stdout: stdout.stream, stderr: stderr.stream, log_path, log_truncated, left_running, woke_sleep, detached_pids })
 }
 
 async fn finish_stdin_task(mut task: tokio::task::JoinHandle<io::Result<()>>) {
@@ -1139,7 +1150,7 @@ async fn supervise_child(
     (idle_watch, memory): (IdleWatch, Option<(PathBuf, u64)>),
     cancel: &CancelToken,
     wake_on_exit: Vec<(u32, u64)>,
-) -> Result<(Termination, Option<LeftRunning>, Option<i32>), ProcessError> {
+) -> Result<(Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>), ProcessError> {
     let stuck = async {
         let Some(pid) = pid else { return std::future::pending().await };
         let after = match (idle_watch, memory) {
@@ -1165,7 +1176,8 @@ async fn supervise_child(
         result = child.wait() => {
             let status = result.map_err(ProcessError::Wait)?;
             let woke = match woke_sleep.load(Ordering::Acquire) { 0 => None, sig => Some(sig) };
-            return Ok((Termination::Exited(status), stop_what_was_left_running(pid).await, woke));
+            let (left, detached) = stop_what_was_left_running(pid).await;
+            return Ok((Termination::Exited(status), left, detached, woke));
         }
         _ = cancel.cancelled() => Termination::Cancelled,
         _ = tokio::time::sleep(timeout) => Termination::TimedOut,
@@ -1176,7 +1188,7 @@ async fn supervise_child(
         flush_trailing_filter(leader, cancel).await;
     }
     terminate_process_group(child, pid).await?;
-    Ok((termination, None, None))
+    Ok((termination, None, Vec::new(), None))
 }
 
 #[inline(never)]
@@ -1400,20 +1412,40 @@ async fn terminate_process_group(child: &mut Child, pid: Option<u32>) -> Result<
 /// background processes were cut short, when it had started none. Members
 /// that exited and wait for a parent to collect them run nothing either
 /// ([`group_has_running_member`]).
-async fn stop_what_was_left_running(pid: Option<u32>) -> Option<LeftRunning> {
+async fn stop_what_was_left_running(pid: Option<u32>) -> (Option<LeftRunning>, Vec<(u32, u64)>) {
     let deadline = tokio::time::Instant::now() + LEFT_RUNNING_AFTER;
     while group_has_running_member(pid) {
         if tokio::time::Instant::now() >= deadline {
             let (stopped, mut detached) = pid.map(members_and_their_children_outside).unwrap_or_default();
-            terminate_remaining_group(pid).await.then_some(())?;
+            if !terminate_remaining_group(pid).await {
+                return (None, Vec::new());
+            }
             detached.retain(|(pid, start, _)| started(*pid) == Some((*start, false)));
             let detached_pids = detached.iter().map(|(pid, start, _)| (*pid, *start)).collect();
-            return Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.2).collect(), detached_pids });
+            return (Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.2).collect() }), detached_pids);
         }
         tokio::time::sleep(GROUP_EXIT_POLL).await;
     }
-    None
+    (None, Vec::new())
 }
+
+/// Live processes carrying `OPENMAX_CALL_ID=<tag>` (started no earlier than
+/// `min_start`), catching direct `setsid ... &` launches whose shell exited
+/// cleanly without leaving a group member behind.
+#[cfg(target_os = "linux")]
+fn detached_with_tag(tag: &str, min_start: Option<u64>) -> Vec<(u32, u64)> {
+    let (needle, me) = (format!("OPENMAX_CALL_ID={tag}"), std::process::id());
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
+        let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+        let (start, zombie) = (pid != me).then(|| started(pid))??;
+        if zombie || min_start.is_some_and(|min| start < min) { return None; }
+        let env = std::fs::read(e.path().join("environ")).ok()?;
+        env.split(|b| *b == 0).any(|v| v == needle.as_bytes()).then_some((pid, start))
+    }).collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detached_with_tag(_: &str, _: Option<u64>) -> Vec<(u32, u64)> { Vec::new() }
 
 /// The running members of `group`, and the running children they have outside
 /// it, read from `/proc`: none where there is no `/proc`. Members include the session's other groups.
@@ -2417,7 +2449,7 @@ mod tests {
     use super::*;
 
     async fn stopped_any(pid: Option<u32>) -> bool {
-        stop_what_was_left_running(pid).await.is_some()
+        stop_what_was_left_running(pid).await.0.is_some()
     }
 
     /// A name Linux allows but UTF-8 does not still reads, so the process is
@@ -2519,7 +2551,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(1), &mut supervise).await.is_err());
         assert!(dir.join("fifo").exists());
         set(4);
-        let (termination, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
+        let (termination, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
         assert!(matches!(termination, Termination::Stuck { after_memory_kill: true, running, .. }
             if running.iter().any(|name| name.starts_with("cat ("))));
         group.settled();

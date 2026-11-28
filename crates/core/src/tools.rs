@@ -2535,9 +2535,39 @@ fn sleep_wake_policy(command: &str) -> SleepWake {
     };
     let only_closers = |j: usize| tokens[j..].iter().all(|&t| [";", "\n", ")", "}"].contains(&t));
     fn unquote(s: &str, q: char) -> Option<&str> { s.strip_prefix(q)?.strip_suffix(q) }
+    enum Block { Then, CondDo, PlainDo }
+    let (mut blocks, mut group_depth, mut neg_depth): (Vec<Block>, usize, Option<usize>) = (Vec::new(), 0, None);
     let (mut trailing_sleep, mut other_sleep) = (false, false);
     for (k, &tok) in tokens.iter().enumerate() {
         let prev = k.checked_sub(1).map(|p| tokens[p]);
+        let cmd_pos = prev.is_none_or(|p| sep(p) || cond(p));
+        match tok {
+            "(" => group_depth += 1,
+            "{" if cmd_pos => group_depth += 1,
+            ")" | "}" => {
+                group_depth = group_depth.saturating_sub(1);
+                if neg_depth.is_some_and(|d| group_depth < d) { neg_depth = None; }
+            }
+            ";" | "\n" | "&&" | "||" | "&" | "then" | "do" | "else" | "elif" | "fi" | "done"
+                if neg_depth == Some(group_depth) => { neg_depth = None; }
+            _ => {}
+        }
+        if cmd_pos {
+            match tok {
+                "if" | "elif" => blocks.push(Block::Then),
+                "while" | "until" => blocks.push(Block::CondDo),
+                "for" | "select" => blocks.push(Block::PlainDo),
+                "!" if neg_depth.is_none() => neg_depth = Some(group_depth),
+                _ => {}
+            }
+        }
+        if prev.is_none_or(sep)
+            && ((tok == "then" && matches!(blocks.last(), Some(Block::Then)))
+                || (tok == "do" && matches!(blocks.last(), Some(Block::CondDo | Block::PlainDo))))
+        {
+            blocks.pop();
+        }
+        let in_cond = blocks.iter().any(|b| matches!(b, Block::Then | Block::CondDo)) || neg_depth.is_some();
         let args = tokens[k + 1..].iter().copied().take_while(|&a| !sep(a));
         let errexit_flag = |o: usize, a: &str| {
             (a == "-o" && tokens.get(k + 2 + o) == Some(&"errexit")) || short_flag(a, 'e')
@@ -2568,7 +2598,7 @@ fn sleep_wake_policy(command: &str) -> SleepWake {
             }
             if nested_trailing {
                 let j = k + 1 + args.clone().count();
-                if prev.is_some_and(cond) || matches!(next_op(j), Some("&&" | "||")) {
+                if in_cond || prev.is_some_and(cond) || matches!(next_op(j), Some("&&" | "||" | "|")) {
                     return SleepWake::Off;
                 }
                 if only_closers(j) { trailing_sleep = true; } else { other_sleep = true; }
@@ -2576,7 +2606,7 @@ fn sleep_wake_policy(command: &str) -> SleepWake {
         }
         if (tok == "sleep" || tok.ends_with("/sleep")) && prev.is_none_or(prefix) {
             let j = k + 1 + args.count();
-            if prev.is_some_and(cond) || matches!(next_op(j), Some("&&" | "||")) {
+            if in_cond || prev.is_some_and(cond) || matches!(next_op(j), Some("&&" | "||" | "|")) {
                 return SleepWake::Off;
             }
             if only_closers(j) { trailing_sleep = true; } else { other_sleep = true; }
@@ -2615,9 +2645,8 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
         // the honest message should that ever change.
         Err(e @ ProcessError::SandboxUnavailable(_)) => ToolOutcome::err(e.to_string()),
         Ok(output) => {
-            let added = output.left_running.as_ref().map_or(&[][..], |l| l.detached_pids.as_slice());
-            if !added.is_empty() || output.woke_sleep.is_some() {
-                execution::track_detached(&background.detached, added);
+            if !output.detached_pids.is_empty() || output.woke_sleep.is_some() {
+                execution::track_detached(&background.detached, &output.detached_pids);
             }
             render_bash_result(&output, deadline, caps.command_bytes, &background.noted, policy == SleepWake::TrailingSleep)
         }
@@ -4038,6 +4067,7 @@ mod tests {
             // background anything.
             left_running: None,
             woke_sleep: None,
+            detached_pids: Vec::new(),
         }
     }
 
@@ -6162,6 +6192,14 @@ mod tests {
             "bash -c \"$CMD\"",
             "bash -c 'set '\"$FLAG\"'; sleep 30'",
             "bash -c 'sleep 30' && echo ready",
+            "if true && sleep 30; then echo ready; else echo failed; fi",
+            "if true; sleep 30; then echo ready; fi",
+            "if true; then echo a; elif false || sleep 30; then echo b; fi",
+            "while true && sleep 30; do echo a; done",
+            "if for x in 1; do true; done && sleep 30; then echo a; fi",
+            "! (true; sleep 30)",
+            "sleep 30 | cat",
+            "if true && bash -c 'sleep 30'; then echo ready; fi",
         ] {
             assert!(!can_wake_sleep(unsafe_cmd), "expected unsafe to wake: {unsafe_cmd}");
         }
@@ -6180,6 +6218,8 @@ mod tests {
             "sleep 30; sh -c 'kill -PIPE $$'",
             "sleep 30; sh -c 'kill -PIPE $$' && sleep 1",
             "for i in 1 2; do sleep 30; done",
+            "while ! grep -q done run.log; do sleep 5; done",
+            "if true; then sleep 30; fi",
         ] {
             assert_eq!(sleep_wake_policy(keep_exit), SleepWake::KeepExit, "{keep_exit}");
         }
@@ -6269,38 +6309,31 @@ mod tests {
         let root = temp_project();
         let data = root.join("data");
         let caps = OutputCaps::default();
-        let state = SessionBackground::default();
-        let launch = execute_in_session(
-            "bash",
-            &json!({"command": "cd . && setsid sh -c 'sleep 0.6' </dev/null >/dev/null 2>&1 &"}),
-            &data,
-            &root,
-            caps,
-            Arc::new(CancelToken::default()),
-            &state,
-        )
-        .await;
-        assert!(launch.ok, "{}", launch.output);
-        assert!(launch.output.contains("outside the group are still running"), "{}", launch.output);
-        assert!(!state.detached.lock().unwrap().is_empty(), "detached pid must be recorded");
+        for (label, cmd, expect_note) in [
+            ("with lingering subshell", "cd . && setsid sh -c 'sleep 0.6' </dev/null >/dev/null 2>&1 &", true),
+            ("direct setsid launch", "setsid sh -c 'sleep 0.6' </dev/null >/dev/null 2>&1 &", false),
+        ] {
+            let state = SessionBackground::default();
+            let launch = execute_in_session(
+                "bash", &json!({"command": cmd}), &data, &root, caps, Arc::new(CancelToken::default()), &state,
+            ).await;
+            assert!(launch.ok, "{label}: {}", launch.output);
+            if expect_note {
+                assert!(launch.output.contains("outside the group are still running"), "{label}: {}", launch.output);
+            }
+            assert!(!state.detached.lock().unwrap().is_empty(), "{label}: detached pid must be recorded");
 
-        let t0 = Instant::now();
-        let poll = execute_in_session(
-            "bash",
-            &json!({"command": "sleep 30; echo poll-done"}),
-            &data,
-            &root,
-            caps,
-            Arc::new(CancelToken::default()),
-            &state,
-        )
-        .await;
-        let elapsed = t0.elapsed();
+            let t0 = Instant::now();
+            let poll = execute_in_session(
+                "bash", &json!({"command": "sleep 30; echo poll-done"}), &data, &root, caps, Arc::new(CancelToken::default()), &state,
+            ).await;
+            let elapsed = t0.elapsed();
+            assert!(elapsed < Duration::from_secs(3), "{label}: sleep 30 did not wake after setsid job exited: {elapsed:?}");
+            assert!(poll.ok, "{label}: {}", poll.output);
+            assert!(poll.output.contains("poll-done"), "{label}: {}", poll.output);
+            assert!(poll.output.contains(WAKE_SLEEP_NOTE), "{label}: {}", poll.output);
+            assert!(state.detached.lock().unwrap().is_empty(), "{label}");
+        }
         let _ = std::fs::remove_dir_all(root);
-        assert!(elapsed < Duration::from_secs(3), "sleep 30 did not wake after setsid job exited: {elapsed:?}");
-        assert!(poll.ok, "{}", poll.output);
-        assert!(poll.output.contains("poll-done"), "{}", poll.output);
-        assert!(poll.output.contains(WAKE_SLEEP_NOTE), "{}", poll.output);
-        assert!(state.detached.lock().unwrap().is_empty());
     }
 }
