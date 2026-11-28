@@ -392,9 +392,10 @@ pub struct App {
     budget: Option<(usize, usize)>,
     /// Prompt-cache hit rate of the last completion, from server usage.
     cache_pct: Option<u8>,
-    /// Tokens this session has spent: restored from its usage record on
-    /// resume, then summed from each usage event; reset on /new.
-    tokens: usage::Totals,
+    /// How many usage events this app has received for a session, keyed
+    /// by its id: never added to the totals, only held against the usage
+    /// record to tell when the record lacks a request.
+    usage_received: Option<(String, u64)>,
     quit_armed: bool,
     spinner_i: usize,
     tick_i: u64,
@@ -822,7 +823,7 @@ impl App {
             last_assistant_response: None,
             budget: None,
             cache_pct: None,
-            tokens: usage::Totals::default(),
+            usage_received: None,
             quit_armed: false,
             spinner_i: 0,
             tick_i: 0,
@@ -891,6 +892,27 @@ impl App {
         }
     }
 
+    /// What the open session has spent, as /usage, /cost and /status show
+    /// it: summed from its usage record when the command runs (one small
+    /// read per command, never on the frame path); nothing before a session
+    /// exists. The record alone, never live usage events on top of it: the
+    /// core writes a request's line before it sends that request's event, so
+    /// adding events to a record read at resume counted twice each request
+    /// whose event had not reached the app yet. The events only tell when
+    /// the record lacks a request, which a dim line then says.
+    fn session_token_lines(&self) -> Vec<Line<'static>> {
+        let Some(id) = self.session_id.as_deref() else {
+            return usage::Totals::default().rows().iter().map(|(label, value)| kv(label, value)).collect();
+        };
+        let totals = usage::Totals::from_records(&sessions::load_usage(&self.core, id));
+        let mut lines: Vec<Line<'static>> = totals.rows().iter().map(|(label, value)| kv(label, value)).collect();
+        let received = self.usage_received.as_ref().filter(|(seen, _)| seen == id).map_or(0, |(_, n)| *n);
+        if let Some(note) = usage::shortfall(totals.requests, received) {
+            lines.push(Line::from(Span::styled(format!("  {note}"), Style::default().fg(theme::DIM))));
+        }
+        lines
+    }
+
     /// Re-render a persisted session compactly on --continue.
     fn replay(&mut self, session_id: &str) {
         // The resumed /context sentence is replay's own observation. What
@@ -911,9 +933,6 @@ impl App {
             self.error(&e);
             return;
         }
-        // The core appends a record for every usage event it sends, so the
-        // record is what this session spent before this sitting.
-        self.tokens = usage::Totals::from_records(&sessions::load_usage(&self.core, session_id));
         let messages = match sessions::load_messages(&self.core, session_id) {
             Ok(Some(messages)) => messages,
             Ok(None) => return,
@@ -1085,7 +1104,6 @@ impl App {
         self.last_assistant_response = None;
         self.budget = None;
         self.cache_pct = None;
-        self.tokens = usage::Totals::default();
         self.completion = None;
         self.history_search = None;
         self.scroll_search = None;
@@ -2204,9 +2222,6 @@ impl App {
                         panel.selected = panel.selected.min(panel.items.len().saturating_sub(1));
                         if self.session_id.as_deref() == Some(id.as_str()) {
                             self.session_id = None;
-                            // The next prompt starts a new session, which
-                            // has spent nothing yet.
-                            self.tokens = usage::Totals::default();
                             self.core.reset_session_effort();
                             self.created_session = false;
                             self.resumed_awaiting_hydration = false;
@@ -2808,7 +2823,7 @@ impl App {
                     ),
                     kv("cache", &cache),
                 ];
-                block.extend(self.tokens.rows().iter().map(|(label, value)| kv(label, value)));
+                block.extend(self.session_token_lines());
                 block.extend([
                     kv("ttft", &ttft),
                     kv("throughput", &throughput),
@@ -2839,8 +2854,7 @@ impl App {
                 Err(why) => self.note(&why),
             },
             "usage" | "cost" => {
-                let mut block: Vec<Line<'static>> =
-                    self.tokens.rows().iter().map(|(label, value)| kv(label, value)).collect();
+                let mut block = self.session_token_lines();
                 block.push(Line::from(Span::styled(
                     "  summed from the usage the provider reported for each request of this session; no prices, since Open Max has no price table",
                     Style::default().fg(theme::DIM),
@@ -3133,8 +3147,13 @@ impl App {
                 self.budget = Some((used_tokens, context_tokens));
                 self.dirty.mark_chrome();
             }
-            AgentEvent::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
-                self.tokens.add(prompt_tokens, completion_tokens, cached_tokens);
+            AgentEvent::Usage { prompt_tokens, cached_tokens, .. } => {
+                if let Some(id) = self.session_id.as_deref() {
+                    match &mut self.usage_received {
+                        Some((seen, received)) if seen == id => *received += 1,
+                        slot => *slot = Some((id.to_string(), 1)),
+                    }
+                }
                 self.cache_pct = match cached_tokens {
                     Some(c) if prompt_tokens > 0 => {
                         Some(((c as f64 / prompt_tokens as f64) * 100.0).round() as u8)
@@ -4129,7 +4148,6 @@ impl App {
                     short_model,
                     self.budget,
                     self.cache_pct,
-                    self.tokens.status_segment().as_deref(),
                     &approvals,
                     width,
                 )
@@ -4312,13 +4330,11 @@ enum Presence {
 /// The widest status tier: the labeled metrics and the approval mode are the
 /// point of the tier, so the tail is built first and the model id gives way,
 /// clipped to the width the tail leaves over. Rendering the full id let a
-/// long model name push ctx, cache, the session's token totals, and the
-/// approval mode off the row.
+/// long model name push ctx, cache, and the approval mode off the row.
 fn wide_status_right(
     short_model: &str,
     budget: Option<(usize, usize)>,
     cache_pct: Option<u8>,
-    tokens: Option<&str>,
     approvals: &str,
     width: usize,
 ) -> String {
@@ -4329,9 +4345,6 @@ fn wide_status_right(
     }
     if let Some(cache) = cache_pct {
         tail.push_str(&format!("  cache {cache}%"));
-    }
-    if let Some(tokens) = tokens {
-        tail.push_str(&format!("  {tokens}"));
     }
     tail.push_str(&format!("  {approvals} "));
     let model_max = width.saturating_sub(crate::ui::text::width(&tail));
@@ -8786,14 +8799,14 @@ mod tests {
         let long =
             "org/some-preview-model-with-an-extremely-long-identifier-2026-08-26-instruct";
         let right =
-            wide_status_right(long, Some((50_000, 100_000)), Some(93), Some("in 1.2M out 34k"), "auto", 100);
+            wide_status_right(long, Some((50_000, 100_000)), Some(93), "auto", 100);
         assert!(crate::ui::text::width(&right) <= 100, "fits the row: {right}");
-        for label in ["ctx 50%", "cache 93%", "in 1.2M out 34k", "auto"] {
+        for label in ["ctx 50%", "cache 93%", "auto"] {
             assert!(right.contains(label), "{label} survives: {right}");
         }
         // A short id is untouched: the tier's historical shape holds.
         let short =
-            wide_status_right("gpt-x", Some((50_000, 100_000)), Some(93), None, "auto", 100);
+            wide_status_right("gpt-x", Some((50_000, 100_000)), Some(93), "auto", 100);
         assert!(short.starts_with("gpt-x  ctx 50%"), "{short}");
     }
 
@@ -8813,7 +8826,8 @@ mod tests {
         let status = rows(&buffer).into_iter().rev().find(|r| r.contains("ctx")).unwrap();
         assert!(status.contains("ctx 25%"), "status: {status}");
         assert!(status.contains("cache 87%"), "status: {status}");
-        assert!(status.contains("in 10k out 16.8k"), "status: {status}");
+        // The session's token totals live in /usage, not on the status line.
+        assert!(!status.contains("10k") && !status.contains("16.8k") && !status.contains(" out "), "status: {status}");
         // A second usage report moves the cache meter.
         app.on_agent_event(AgentEvent::Usage {
             prompt_tokens: 12_000,
@@ -8823,11 +8837,10 @@ mod tests {
         let buffer = render_app(&mut app, 120, 12);
         let status = rows(&buffer).into_iter().rev().find(|r| r.contains("ctx")).unwrap();
         assert!(status.contains("cache 100%"), "status: {status}");
-        assert!(status.contains("in 22k out 17k"), "the totals sum both reports: {status}");
         // The historical 78-column tier keeps its unlabeled shape.
         let buffer = render_app(&mut app, 80, 12);
         let narrow = rows(&buffer).concat();
-        assert!(!narrow.contains("cache") && !narrow.contains("out "), "narrow: {narrow}");
+        assert!(!narrow.contains("cache"), "narrow: {narrow}");
         fs::remove_dir_all(dir).unwrap();
     }
 

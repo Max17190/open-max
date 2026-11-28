@@ -606,13 +606,10 @@ async fn sessions_panel_moves_deletes_and_closes() {
     press(&mut app, key(KeyCode::Char('k'))).await;
     assert_eq!(at(&app), 0);
 
-    // Deleting the open session leaves the app without one, and without
-    // the tokens it spent, so the next session's totals start from nothing.
+    // Deleting the open session leaves the app without one.
     let doomed = app.sessions_panel.as_ref().unwrap().items[0].id.clone();
     let kept = app.sessions_panel.as_ref().unwrap().items[1].id.clone();
     app.session_id = Some(doomed.clone());
-    app.on_agent_event(AgentEvent::Usage { prompt_tokens: 900, completion_tokens: 40, cached_tokens: None });
-    assert!(app.tokens.status_segment().is_some());
     press(&mut app, key(KeyCode::Char('x'))).await;
     assert_eq!(app.sessions_panel.as_ref().unwrap().confirm_delete.as_deref(), Some(doomed.as_str()));
     press(&mut app, key(KeyCode::Char('y'))).await;
@@ -621,8 +618,6 @@ async fn sessions_panel_moves_deletes_and_closes() {
     assert_eq!(left.len(), 2);
     assert!(!left.contains(&doomed) && left.iter().all(|id| ids.contains(id)));
     assert_eq!(app.session_id, None);
-    assert_eq!(app.tokens.status_segment(), None, "the deleted session's tokens are gone");
-    assert!(app.tokens.rows().iter().all(|(_, value)| value == "not reported"));
 
     // Deleting another session keeps the open one.
     app.session_id = Some(kept.clone());
@@ -933,7 +928,7 @@ fn small_pure_rules_hold_at_their_edges() {
     assert!(!rect_contains(rect, 1, 3) && !rect_contains(rect, 2, 2));
     assert_eq!(elapsed_label(Duration::from_millis(9_940)), "9.9s");
     assert_eq!(elapsed_label(Duration::from_secs(10)), "10s");
-    assert_eq!(wide_status_right("model", None, None, None, "ask", 100), "model  ask ");
+    assert_eq!(wide_status_right("model", None, None, "ask", 100), "model  ask ");
 }
 
 #[test]
@@ -1222,9 +1217,9 @@ async fn a_resumed_session_replays_its_prompts_and_leaves_nothing_to_discard() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// What a session spent shows in /usage, /cost and /status: restored from
-/// the session's usage record on resume, summed with each usage event after
-/// it, and back to "not reported" on /new.
+/// What a session spent shows in /usage, /cost and /status: summed from
+/// the session's usage record, on resume and after it, and back to "not
+/// reported" on /new.
 #[tokio::test]
 async fn session_token_totals_survive_resume_and_reset_on_new() {
     use open_max_core::sessions::{self, TokenUsage};
@@ -1250,6 +1245,10 @@ async fn session_token_totals_survive_resume_and_reset_on_new() {
     assert!(shown.contains("6,000 (67%), reported by 1 of 2 requests"), "{shown}");
     assert!(shown.contains("tokens out 1,000") && shown.contains("no price table"), "{shown}");
     assert!(!shown.contains("not a command"), "{shown}");
+    // A request after the resume, as the core charges it: its line in the
+    // record, then its event, which adds nothing the record does not hold.
+    let record = TokenUsage { ts: 2, prompt_tokens: 5_000, completion_tokens: 25, cached_tokens: Some(5_000), ..Default::default() };
+    sessions::append_usage(&core, &id, &record);
     app.on_agent_event(AgentEvent::Usage { prompt_tokens: 5_000, completion_tokens: 25, cached_tokens: Some(5_000) });
     app.handle_submit("/status".into()).await.unwrap();
     let shown = app.transcript.export_text();
@@ -1258,6 +1257,146 @@ async fn session_token_totals_survive_resume_and_reset_on_new() {
     app.handle_submit("/cost".into()).await.unwrap();
     let shown = app.transcript.export_text();
     assert!(shown.contains("tokens in  not reported") && shown.contains("tokens out not reported"), "{shown}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A scripted endpoint that answers every request with one chat completion
+/// reporting 20 prompt and 5 completion tokens, and stops when dropped.
+struct UsageEndpoint {
+    addr: std::net::SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UsageEndpoint {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let reply = serde_json::json!({"id": "r", "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 5}})
+                .to_string();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            }
+        });
+        Self { addr, stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for UsageEndpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wakes the accept the thread waits in, so it sees the stop.
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A session resumed while the usage event of its last request is still on
+/// its way counts that request once. The turn runs against a scripted
+/// endpoint and settles before the app reads any of its events; the app
+/// leaves the session and resumes it, and only then do the turn's events,
+/// its usage event among them, reach the app, which already read the
+/// request from the session's record. A request whose line the record
+/// could not take is left out of the totals, and /usage says so.
+#[tokio::test]
+async fn a_session_resumed_before_its_usage_event_arrives_counts_the_request_once() {
+    use open_max_core::sessions;
+    let dir = crate::test_temp_dir("openmax-usage-resume");
+    let (core, mut core_rx) = open_max_core::state::Core::new(dir.clone()).unwrap();
+    open_max_core::trust::trust_project(&dir, &dir).unwrap();
+    let (files_tx, _files_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(core.clone(), dir.clone(), files_tx);
+    let endpoint = UsageEndpoint::start();
+    {
+        let mut settings = core.settings.lock().unwrap();
+        settings.base_url = format!("http://{}/v1", endpoint.addr);
+        settings.model = "test-model".into();
+        settings.context_tokens = Some(32_768);
+    }
+    // Waits without reading the app's events, so they stay on their way.
+    async fn settled(core: &open_max_core::state::Core, id: &str, requests: usize) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while core.is_running(id) || sessions::load_usage(core, id).len() < requests {
+            assert!(Instant::now() < deadline, "the turn never settled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    app.handle_submit("hello".into()).await.unwrap();
+    let id = app.session_id.clone().unwrap();
+    settled(&core, &id, 1).await;
+    app.handle_submit("/new".into()).await.unwrap();
+    app.handle_submit("/resume".into()).await.unwrap();
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert_eq!(app.session_id.as_deref(), Some(id.as_str()));
+    let mut usage_events = 0;
+    while let Ok(env) = core_rx.try_recv() {
+        usage_events += usize::from(env.session_id == id && matches!(env.event, AgentEvent::Usage { .. }));
+        app.on_core_event(env).await;
+    }
+    assert_eq!(usage_events, 1, "the request's usage event reached the app after the resume");
+    app.handle_submit("/usage".into()).await.unwrap();
+    let shown = app.transcript.export_text();
+    assert!(shown.contains("tokens in  20 over 1 request\n") && shown.contains("tokens out 5\n"), "{shown}");
+    assert!(!shown.contains("usage record lacks"), "{shown}");
+
+    // The next turn's request adds once to what the resume read.
+    app.handle_submit("again".into()).await.unwrap();
+    settled(&core, &id, 2).await;
+    while let Ok(env) = core_rx.try_recv() {
+        app.on_core_event(env).await;
+    }
+    app.handle_submit("/cost".into()).await.unwrap();
+    let shown = app.transcript.export_text();
+    assert!(shown.contains("tokens in  40 over 2 requests") && shown.contains("tokens out 10\n"), "{shown}");
+    assert!(!shown.contains("usage record lacks"), "{shown}");
+
+    // A record that cannot take the next line: the request's usage still
+    // arrives, and /status names the request the totals leave out.
+    let record = core.data_dir.join("sessions").join(format!("{id}.usage.jsonl"));
+    let mut permissions = std::fs::metadata(&record).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&record, permissions).unwrap();
+    // A user the permission does not bind (root) still writes the line.
+    if std::fs::OpenOptions::new().append(true).open(&record).is_err() {
+        app.handle_submit("once more".into()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut done = false;
+        while !done {
+            let env = tokio::time::timeout_at(deadline.into(), core_rx.recv()).await.expect("the turn never settled").unwrap();
+            done = env.session_id == id && matches!(env.event, AgentEvent::Done { .. });
+            app.on_core_event(env).await;
+        }
+        app.handle_submit("/status".into()).await.unwrap();
+        let shown = app.transcript.export_text();
+        assert!(shown.contains("tokens in  40 over 2 requests"), "{shown}");
+        assert!(shown.contains("usage record lacks at least 1 request whose usage arrived in this sitting"), "{shown}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
