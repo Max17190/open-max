@@ -229,14 +229,17 @@ saved for `.worktrees`, names that directory too, and its command selects
 
 `--second-look`, with one `-p` in `auto`, checks a run whose turn ends with
 status 0. A new session in the same project gets the prompt, the paths the run
-changed, their diff (cut at 4 KB per file and 16 KB overall) and the run's final message, never its
+changed, a short list of commits if git `HEAD` moved, their diff (cut at 4 KB
+per file and 16 KB overall) and the run's final message, never its
 reasoning or its calls, runs focused checks in one bounded turn (at most ten
 requests) using a folder of its own under the temporary directory
 (`openmax-check/<id>`), and appends each concrete failure to `objections.jsonl`
 there. With no model call, Open Max then stops every process the check started,
 however it detached, and puts every file and link of the project back as the
-run left it, from a copy taken when the run ended; a project of more than
-50,000 files or 2 GiB is not checked. It drops each objection whose quote is
+run left it, from a copy taken when the run ended; dependency and cache
+directories (such as `node_modules`, `.venv`, and `__pycache__`) are skipped
+from the snapshot and diff so large repositories can still be checked, while a
+project of more than 50,000 remaining files or 2 GiB is not checked. It drops each objection whose quote is
 not in the prompt or whose command passes when Open Max runs it again itself
 (for at most 120 seconds, through the project's permission rules and
 `pre_tool_use` hooks), keeps a difference of reading aside as information, and
