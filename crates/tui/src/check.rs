@@ -249,6 +249,13 @@ fn copy_file_mode(from: &Path, to: &Path, file_mode: u32) -> std::io::Result<()>
     Ok(())
 }
 
+/// Resolve a system binary from fixed standard locations so a project-controlled
+/// PATH cannot shadow the shell or core utilities.
+#[cold]
+fn system_tool(candidates: &[&'static str], fallback: &'static str) -> &'static str {
+    candidates.iter().copied().find(|p| Path::new(p).is_file()).unwrap_or(fallback)
+}
+
 /// Restore a file whose path still resolves to the author's original inode in
 /// place, preserving hard links, owner, group, and ACLs.
 #[cold]
@@ -258,7 +265,8 @@ fn restore_in_place(from: &Path, to: &Path, file_mode: u32) -> std::io::Result<(
     if let Ok(file) = std::fs::File::open(to) {
         let _ = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(file_mode | 0o200));
     } else {
-        let _ = std::process::Command::new("chmod").args(["u+rw", "--"]).arg(to)
+        let chmod = system_tool(&["/bin/chmod", "/usr/bin/chmod"], "/bin/chmod");
+        let _ = std::process::Command::new(chmod).args(["u+rw", "--"]).arg(to)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     }
     let mut dst = std::fs::OpenOptions::new().write(true).truncate(true).open(to)?;
@@ -274,7 +282,8 @@ fn restore_in_place(from: &Path, to: &Path, file_mode: u32) -> std::io::Result<(
 #[cold]
 #[inline(never)]
 fn relink_file(existing: &Path, link_path: &Path) -> bool {
-    std::process::Command::new("ln")
+    let ln = system_tool(&["/bin/ln", "/usr/bin/ln"], "/bin/ln");
+    std::process::Command::new(ln)
         .arg("--")
         .arg(existing)
         .arg(link_path)
@@ -641,6 +650,15 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
         if how == "removed" || diff.len() >= SHOWN_BYTES {
             continue;
         }
+        let name = rel.display().to_string();
+        match end.entries.get(rel) {
+            Some(Kind::File { .. }) => {}
+            Some(Kind::Link(target)) => {
+                diff.push_str(&format!("{name}: symlink -> {}\n", target.display()));
+                continue;
+            }
+            _ => continue,
+        }
         let old = match how {
             "created" => Some(""),
             _ => start.text.get(rel).map(String::as_str),
@@ -649,7 +667,6 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
         let read_ok = std::fs::File::open(root.join(rel)).and_then(|f| f.take(TEXT_FILE + 1).read_to_end(&mut buf)).is_ok();
         let too_large = read_ok && buf.len() as u64 > TEXT_FILE;
         let new = (read_ok && !too_large).then(|| String::from_utf8(buf).ok().filter(|t| !t.contains('\0'))).flatten();
-        let name = rel.display().to_string();
         diff.push_str(&match (old, new, too_large) {
             (_, _, true) => format!("{name}: changed; over {} KiB\n", TEXT_FILE >> 10),
             (Some(old), Some(new), false) => line_diff(&name, old, &new),
@@ -805,7 +822,12 @@ fn apply_rerun_env(run: &mut tokio::process::Command, out: &Path) {
 async fn rerun(project: &Path, command: &str, mark: &Mark, out: &Path, quit: &Notify) -> Ran {
     let Ok(file) = std::fs::OpenOptions::new().create_new(true).write(true).open(out) else { return Ran::Exited(None, "the harness could not record the output".into()) };
     let Ok(err) = file.try_clone() else { return Ran::Exited(None, "the harness could not record the output".into()) };
-    let mut run = tokio::process::Command::new("bash");
+    let bash = if cfg!(unix) {
+        system_tool(&["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"], "/bin/bash")
+    } else {
+        "bash"
+    };
+    let mut run = tokio::process::Command::new(bash);
     run.args(["-c", r#"eval "unset OPENMAX_COMMAND; $OPENMAX_COMMAND""#]).current_dir(project).stdin(std::process::Stdio::null()).stdout(file).stderr(err)
         .env("OPENMAX_COMMAND", command).env(MARKER, &mark.tag).env("OPENMAX_SESSION", "1").env("GIT_TERMINAL_PROMPT", "0").env_remove("OPENMAX_HUMAN_ATTEST").kill_on_drop(true);
     apply_rerun_env(&mut run, out);
@@ -834,11 +856,47 @@ async fn rerun(project: &Path, command: &str, mark: &Mark, out: &Path, quit: &No
     }
 }
 
+/// Stream `path` in bounded overlapping chunks to check whether it contains
+/// `needle` without loading an arbitrarily large output file into memory.
+#[cold]
+#[inline(never)]
+fn file_contains(path: &Path, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let chunk_size = (64usize << 10).max(needle.len());
+    let overlap = needle.len().saturating_sub(1);
+    let mut buf = Vec::with_capacity(chunk_size + overlap);
+    let mut read_buf = vec![0u8; chunk_size];
+    loop {
+        let Ok(n) = file.read(&mut read_buf) else { return false };
+        if n == 0 {
+            return false;
+        }
+        buf.extend_from_slice(&read_buf[..n]);
+        if buf.windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        if buf.len() > overlap {
+            let keep_from = buf.len() - overlap;
+            buf.drain(..keep_from);
+        }
+    }
+}
+
 /// Whether a command that ran shows its objection again: it failed, or it
-/// printed what the checker observed.
-fn reproduced(ran: &Ran, observed: &str) -> bool {
+/// printed what the checker observed (checked against the full output file
+/// when present so shortened excerpts never hide a match in the middle).
+#[cold]
+fn reproduced(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
+    let needle = observed.trim();
     match ran {
-        Ran::Exited(code, output) => *code != Some(0) || (!observed.trim().is_empty() && output.contains(observed.trim())),
+        Ran::Exited(code, output) => {
+            *code != Some(0)
+                || (!needle.is_empty() && (output.contains(needle) || out.is_some_and(|p| file_contains(p, needle))))
+        }
         _ => false,
     }
 }
@@ -1131,11 +1189,13 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
             "fails" | "missing" | "unrequested" if failures.len() >= KEPT || reruns >= RERUNS => "dropped: past the commands run again".into(),
             "fails" | "missing" | "unrequested" => {
                 let ok = allowed(core, project, author, &command, mark, quit).await;
-                let ran = if ok {
+                let (ran, out_path) = if ok {
                     reruns += 1;
-                    Some(rerun(project, &command, mark, &kept.join(format!("rerun-{reruns}.out")), quit).await)
+                    let out = kept.join(format!("rerun-{reruns}.out"));
+                    let r = rerun(project, &command, mark, &out, quit).await;
+                    (Some(r), Some(out))
                 } else {
-                    None
+                    (None, None)
                 };
                 guarded = true;
                 let (s, fx, fl) = guard_once(mark, project, snap, skip, "re-run").await;
@@ -1147,7 +1207,7 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
                     None => "dropped: a permission rule or hook refuses its command".into(),
                     Some(Ran::Stopped) => break,
                     Some(Ran::TimedOut) => "dropped: its command did not finish".into(),
-                    Some(ran @ Ran::Exited(..)) if !reproduced(&ran, &field(&objection, "observed")) => "dropped: its command passed".into(),
+                    Some(ran @ Ran::Exited(..)) if !reproduced(&ran, &field(&objection, "observed"), out_path.as_deref()) => "dropped: its command passed".into(),
                     Some(Ran::Exited(status, output)) => {
                         failures.push((objection.clone(), status, output));
                         "kept".into()
@@ -1208,8 +1268,8 @@ fn handback(failures: &[Failure], readings: &[Value], ended: &[&(i32, String)]) 
 
 /// Whether a final rerun command genuinely passed (exited cleanly without
 /// reproducing the objection; timeouts and stops are never passing).
-fn final_passed(ran: &Ran, observed: &str) -> bool {
-    matches!(ran, Ran::Exited(..)) && !reproduced(ran, observed)
+fn final_passed(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
+    matches!(ran, Ran::Exited(..)) && !reproduced(ran, observed, out)
 }
 
 /// At the author's second end, run the handed-back commands once more and
@@ -1232,10 +1292,12 @@ async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], 
     for (n, (objection, ..)) in failures.iter().enumerate() {
         let command = field(objection, "command");
         let ok = allowed(core, project, author, &command, mark, quit).await;
-        let ran = if ok {
-            Some(rerun(project, &command, mark, &kept.join(format!("final-{}.out", n + 1)), quit).await)
+        let (ran, out_path) = if ok {
+            let out = kept.join(format!("final-{}.out", n + 1));
+            let r = rerun(project, &command, mark, &out, quit).await;
+            (Some(r), Some(out))
         } else {
-            None
+            (None, None)
         };
         let (s, fx, fl) = guard_once(mark, project, &snap, skip, "last re-run").await;
         all_stopped.extend(s);
@@ -1246,7 +1308,7 @@ async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], 
             None => passing.push(json!({ "command": command, "passes": false, "skipped": "refused by permission rule or hook" })),
             Some(Ran::Stopped) => break,
             Some(ran) => {
-                let passes = final_passed(&ran, &field(objection, "observed"));
+                let passes = final_passed(&ran, &field(objection, "observed"), out_path.as_deref());
                 passing.push(json!({ "command": command, "passes": passes, "timed_out": matches!(ran, Ran::TimedOut) }));
             }
         }
@@ -1291,14 +1353,16 @@ mod tests {
         assert!(diff.contains("-true") && diff.contains("+null"), "{diff}");
 
         let noisy = dir.join("noisy.out");
-        let payload = format!("{}{}{}", "A".repeat(200), "M".repeat(5000), "Z".repeat(200));
+        let payload = format!("{}{}{}{}{}", "A".repeat(200), "M".repeat(2500), "HIDDEN_MIDDLE_ERR", "M".repeat(2500), "Z".repeat(200));
         std::fs::write(&noisy, &payload).unwrap();
         let shown = read_head_tail(&noisy, 100);
-        assert!(shown.starts_with(&"A".repeat(100)) && shown.ends_with(&"Z".repeat(100)) && shown.contains("5200 bytes not shown"), "{shown}");
+        assert!(shown.starts_with(&"A".repeat(100)) && shown.ends_with(&"Z".repeat(100)) && !shown.contains("HIDDEN_MIDDLE_ERR"), "{shown}");
+        assert!(reproduced(&Ran::Exited(Some(0), shown.clone()), "HIDDEN_MIDDLE_ERR", Some(&noisy)));
+        assert!(!final_passed(&Ran::Exited(Some(0), shown), "HIDDEN_MIDDLE_ERR", Some(&noisy)));
 
-        assert!(!final_passed(&Ran::TimedOut, "err"));
-        assert!(!final_passed(&Ran::Stopped, "err"));
-        assert!(final_passed(&Ran::Exited(Some(0), "ok".into()), "err"));
+        assert!(!final_passed(&Ran::TimedOut, "err", None));
+        assert!(!final_passed(&Ran::Stopped, "err", None));
+        assert!(final_passed(&Ran::Exited(Some(0), "ok".into()), "err", None));
 
         #[cfg(unix)]
         {
@@ -1311,6 +1375,17 @@ mod tests {
             let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
             assert!(scan(&dir, &[], MAX_FILES).is_none(), "named pipe must be rejected");
+            // Symlink pointing to an external named pipe must not hang `changes`.
+            let ext_fifo = dir.join("ext_pipe");
+            let ec = std::ffi::CString::new(ext_fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(ec.as_ptr(), 0o600) }, 0);
+            let link_to_fifo = dir.join("fifo_link");
+            std::os::unix::fs::symlink(&ext_fifo, &link_to_fifo).unwrap();
+            let after_link = scan(&dir, &[snap_dir.clone(), fifo.clone(), ext_fifo.clone()], MAX_FILES).unwrap();
+            let (lpaths, ldiff) = changes(&dir, &before, &after_link);
+            assert!(lpaths.iter().any(|p| p == "created: fifo_link") && ldiff.contains("symlink ->"), "{lpaths:?} {ldiff}");
+            let _ = std::fs::remove_file(&link_to_fifo);
+            let _ = std::fs::remove_file(&ext_fifo);
             // Cleanup walk still removes checker-created pipes and stray files.
             std::fs::write(dir.join("stray.txt"), "x").unwrap();
             let (fixed, failed) = restore(&dir, &snap, std::slice::from_ref(&snap_dir));
