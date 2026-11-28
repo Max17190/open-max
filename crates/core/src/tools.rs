@@ -637,7 +637,7 @@ const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
 #[cold]
 #[inline(never)]
-fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32) -> Option<(Vec<u8>, [u32; 4])> {
+fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> Option<(&'static str, Vec<u8>, [u32; 4])> {
     if w0.max(h0) <= MAX_IMAGE_DIM || u64::from(w0) * u64::from(h0) > MAX_IMAGE_PIXELS {
         return None;
     }
@@ -735,15 +735,33 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32) -> Option<(Vec<u8
         }
     }
     let mut out = Vec::new();
-    if mime == "image/jpeg" {
+    let out_mime = if mime == "image/jpeg" {
         jpeg_encoder::Encoder::new(&mut out, 85).encode(&dst, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).ok()?;
+        if out.len() as u64 > budget {
+            out.clear();
+            jpeg_encoder::Encoder::new(&mut out, 65).encode(&dst, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).ok()?;
+        }
+        "image/jpeg"
     } else {
         let mut enc = png::Encoder::new(&mut out, nw, nh);
         enc.set_color(if ch == 4 { png::ColorType::Rgba } else { png::ColorType::Rgb });
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().ok()?.write_image_data(&dst).ok()?;
-    }
-    Some((out, [nw, nh, ew, eh]))
+        if ch == 3 && out.len() as u64 > budget {
+            let mut jpg = Vec::new();
+            if jpeg_encoder::Encoder::new(&mut jpg, 85).encode(&dst, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).is_ok()
+                && jpg.len() < out.len()
+            {
+                out = jpg;
+                "image/jpeg"
+            } else {
+                "image/png"
+            }
+        } else {
+            "image/png"
+        }
+    };
+    Some((out_mime, out, [nw, nh, ew, eh]))
 }
 
 /// The variable naming the folder an external tool may put images in, set
@@ -774,11 +792,13 @@ pub(crate) fn prepare_images(files: &[(String, PathBuf)], orig: &mut Option<(u32
                 Ok(_) => match (image_mime(&bytes), image_size(&bytes)) {
                     (None, _) => "not a PNG, JPEG, GIF or WebP image".into(),
                     (Some(mime), None) => format!("{mime} whose header gives no size"),
-                    (Some(mime), Some((mut w, mut h))) => {
-                        if let Some((b, [nw, nh, ow, oh])) = downscale_image(mime, &bytes, w, h) {
-                            (len, bytes, w, h, *orig) = (b.len() as u64, b, nw, nh, Some((ow, oh)));
-                        }
+                    (Some(mut mime), Some((mut w, mut h))) => {
                         let left = IMAGE_BUDGET - spent;
+                        if let Some((out_mime, b, [nw, nh, ow, oh])) = downscale_image(mime, &bytes, w, h, left) {
+                            if b.len() as u64 <= left || bytes.len() as u64 > left {
+                                (mime, len, bytes, w, h, *orig) = (out_mime, b.len() as u64, b, nw, nh, Some((ow, oh)));
+                            }
+                        }
                         if bytes.len() as u64 > left {
                             format!("over the 5 MiB of images one call shows, {left} bytes of it left")
                         } else {
