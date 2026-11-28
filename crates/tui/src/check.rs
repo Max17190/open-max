@@ -1,17 +1,17 @@
 //! `--second-look`: an independent check of a print run's finished work.
 //!
 //! When the run's one turn ends with status 0, a second session in the same
-//! project checks the work and may not change it. Its first turn plans the
-//! checks from the request alone; its second sees the paths the author
-//! changed, a capped diff and the author's final message, runs the checks and
-//! appends its objections to a file. Then, with no model call, the harness
-//! stops every process the checker started, puts every file of the project
-//! back as the author left it, drops each objection that does not quote the
-//! request or does not fail again when the harness runs its command itself,
-//! and hands what is left to the author's own session once, with the output
-//! the harness just got. The author's second end stands, and the run exits
-//! with the author's status. A signal or a closed output stops the check as
-//! it stops any other work, and the restore still runs.
+//! project checks the work in one bounded turn and may not change it. It sees
+//! the request, the paths the author changed, a capped diff and the author's
+//! final message, runs focused checks and appends its objections to a file.
+//! Then, with no model call, the harness stops every process the checker
+//! started, puts every file of the project back as the author left it, drops
+//! each objection that does not quote the request or does not fail again when
+//! the harness runs its command itself, and hands what is left to the author's
+//! own session once, with the output the harness just got. The author's second
+//! end stands, and the run exits with the author's status. A signal or a closed
+//! output stops the check as it stops any other work, and the restore still
+//! runs.
 //!
 //! Permission rules cannot promise that the checker changes nothing, so the
 //! restore does: every file and link of the project is copied when the author
@@ -32,7 +32,6 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::headless::{run_session, HeadlessArgs};
 
-const PLAN: &str = include_str!("../check-plan.txt");
 const RUN: &str = include_str!("../check-run.txt");
 const HANDBACK: &str = include_str!("../check-handback.txt");
 
@@ -49,9 +48,8 @@ const TEXT_TOTAL: u64 = 2 << 20;
 const SHOWN_BYTES: usize = 4096;
 /// The most paths the checker is shown.
 const SHOWN_PATHS: usize = 200;
-/// Requests each checker turn may make.
-const PLAN_REQUESTS: usize = 6;
-const RUN_REQUESTS: usize = 16;
+/// Requests the single checker turn may make.
+const CHECK_REQUESTS: usize = 6;
 /// How long the harness lets an objection's command run.
 const RERUN_LIMIT: Duration = Duration::from_secs(60);
 /// The most commands re-run, and the most objections handed back.
@@ -1245,19 +1243,20 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     eprintln!("openmax: check: a new session checks the work; its files are in {}, the harness's record in {}", dir.display(), kept.display());
     let mut record = json!({ "author_session": author, "paths": left.paths, "left_running": left.running });
 
-    // The checker: a plan from the request alone, then the checks.
+    // The checker: one bounded independent turn seeing the request, paths, diff and final message.
     let shown = dir.display().to_string();
+    let paths = if left.paths.is_empty() { "(none)".to_string() } else { left.paths.join("\n") };
+    let text = format!(
+        "{}\nThe request:\n{}\n\nThe paths they created, changed or removed:\n{}\n\nWhat changed in their text files, cut short where long:\n{}\n\nTheir final message:\n{}",
+        RUN.replace("{dir}", &shown),
+        left.task.trim_end(),
+        paths,
+        left.diff.trim_end(),
+        left.message.trim_end(),
+    );
     let held = checkers.hold();
-    let (was, mut checker) = (hold_requests(&core, PLAN_REQUESTS), None);
-    let plan = turn(&args, format!("{}{}", PLAN.replace("{dir}", &shown), left.task), None);
-    let planned = run_session(&core, &mut rx, &plan, Some(&mut checker)).await;
-    let _ = copy_file(&dir.join("plan.md"), &kept.join("plan.md"));
-    if let (Some(session), 0 | 4, false) = (&checker, planned, crate::signalled()) {
-        core.settings.lock().unwrap().max_agent_iterations = was.clamp(1, RUN_REQUESTS);
-        let paths = if left.paths.is_empty() { "(none)".to_string() } else { left.paths.join("\n") };
-        let text = RUN.replace("{dir}", &shown).replace("{paths}", &paths).replace("{diff}", left.diff.trim_end()).replace("{message}", left.message.trim_end());
-        run_session(&core, &mut rx, &turn(&args, text, Some(session.clone())), None).await;
-    }
+    let (was, mut checker) = (hold_requests(&core, CHECK_REQUESTS), None);
+    run_session(&core, &mut rx, &turn(&args, text, None), Some(&mut checker)).await;
     core.settings.lock().unwrap().max_agent_iterations = was;
     Mark::release(held);
     // If cancellation left the checker turn settling an in-flight write tool on
@@ -1333,15 +1332,15 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
         let (quote, command, kind) = (field(&objection, "quote"), field(&objection, "command"), field(&objection, "kind"));
         let verdict = match kind.as_str() {
             _ if !objection.is_object() => "dropped: not a JSON object".to_string(),
-            "fails" | "missing" | "unrequested" | "reading" if kind != "unrequested" && !quoted(task, &quote) => "dropped: its quote is not in the request".into(),
+            "fails" | "missing" | "reading" if !quoted(task, &quote) => "dropped: its quote is not in the request".into(),
             "reading" if readings.len() < KEPT => {
                 readings.push(objection.clone());
                 "aside: a reading".into()
             }
             "reading" => "dropped: past the readings kept".into(),
-            "fails" | "missing" | "unrequested" if command.trim().is_empty() || command.contains('\n') => "dropped: its command is not one line".into(),
-            "fails" | "missing" | "unrequested" if failures.len() >= KEPT || reruns >= RERUNS => "dropped: past the commands run again".into(),
-            "fails" | "missing" | "unrequested" => {
+            "fails" | "missing" if command.trim().is_empty() || command.contains('\n') => "dropped: its command is not one line".into(),
+            "fails" | "missing" if failures.len() >= KEPT || reruns >= RERUNS => "dropped: past the commands run again".into(),
+            "fails" | "missing" => {
                 let ok = allowed(core, project, author, &command, mark, quit).await;
                 let (ran, out_path) = if ok {
                     reruns += 1;
@@ -1369,7 +1368,7 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
                     }
                 }
             }
-            _ => "dropped: its kind is not one of the four".into(),
+            _ => "dropped: its kind is not one of the three".into(),
         };
         verdicts.push(json!({ "objection": objection, "verdict": verdict }));
     }
