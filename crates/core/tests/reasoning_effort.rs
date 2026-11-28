@@ -443,11 +443,26 @@ async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room(
         cut_text(16_384),
         cut_text(65_536),
         cut_thought(131_072),
-        ok_call,
-        done,
+        ok_call.clone(),
+        done.clone(),
     ]).await;
     assert_eq!(mixed_limits, vec![16_384, 65_536, 131_072, 16_384, 16_384]);
     assert!(mixed_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+
+    // Hidden reasoning (>70% reasoning tokens, no returned reasoning field) with a short saved text fragment
+    // still counts as unkept thought and doubles once to 32,768 before recovering to 16,384.
+    let cut_hidden_thought_with_text = |used: u64| json_reply(json!({
+        "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Checking..."}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": used.saturating_sub(10)}}
+    }));
+    let (hidden_limits, hidden_events) = run(vec![
+        cut_hidden_thought_with_text(16_384),
+        cut_hidden_thought_with_text(32_768),
+        ok_call,
+        done,
+    ]).await;
+    assert_eq!(hidden_limits, vec![16_384, 32_768, 32_768, 16_384]);
+    assert!(hidden_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }
 
 #[tokio::test]

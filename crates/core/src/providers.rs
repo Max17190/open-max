@@ -282,13 +282,13 @@ impl CutState {
         self.base_raise = self.base_raise.max(if no_room { 0 } else { next });
         (self.cuts, self.stalled, self.raise, self.floor) = (0, 0, self.base_raise, 0);
     }
-    pub fn advance(&mut self, ep: &ActiveEndpoint, prompt: usize, capped: bool, thought: bool, no_room: bool, kept: bool) -> Option<u32> {
+    pub fn advance(&mut self, ep: &ActiveEndpoint, prompt: usize, capped: bool, thought: bool, no_room: bool, kept_thought: bool) -> Option<u32> {
         let cap = thought && ep.keeps_base_ask();
-        if capped && cap { self.raise = self.raise.min(u32::from(!kept)); }
-        let limit = if cap { ep.max_tokens.saturating_mul(1 + usize::from(!kept)) } else { usize::MAX };
+        if capped && cap { self.raise = self.raise.min(u32::from(!kept_thought)); }
+        let limit = if cap { ep.max_tokens.saturating_mul(1 + usize::from(!kept_thought)) } else { usize::MAX };
         let jump = usize::from(self.raise == 0 && self.cuts > 1 && !cap) * ep.reply_room(prompt).saturating_sub(1);
         let min = ep.raised_limit(prompt, self.raise).max(if thought { 0 } else { self.floor }).max(jump);
-        let allow = capped && !no_room && (self.cuts > 1 || self.base_raise > 0 || self.floor > 0 && !thought || !kept && cap && self.cuts >= 1);
+        let allow = capped && !no_room && (self.cuts > 1 || self.base_raise > 0 || self.floor > 0 && !thought || !kept_thought && cap && self.cuts >= 1);
         let up = allow.then(|| (self.raise + 1..self.raise + 32).find(|&r| (min + 1..=limit).contains(&ep.raised_limit(prompt, r)))).flatten();
         self.raise = up.unwrap_or(self.raise);
         self.stalled += usize::from(capped && up.is_none() && self.cuts > 1);

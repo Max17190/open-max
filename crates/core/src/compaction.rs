@@ -20,30 +20,20 @@ use crate::types::{estimate_tokens, AgentEvent, ChatMessage, ToolCall};
 
 pub(crate) const DIGEST_PREFIX: &str = "[context note:";
 
-/// Structured fields survive any number of prunes verbatim (absorb_prior), so
-/// they are bounded: fresh drops may record up to the fresh cap, carry-forward
-/// fills to the total cap, oldest carried entries dropped first.
+/// Digest caps (bytes/4 matches `DIGEST_NOTE_ALLOWANCE_TOKENS`).
 const MAX_DIGEST_PATHS_FRESH: usize = 8;
 const MAX_DIGEST_PATHS: usize = 12;
 const MAX_DIGEST_TOOLS: usize = 16;
-/// Byte caps on recorded paths and tool names (matching the bytes/4 token estimator
-/// so multibyte values cannot exceed `DIGEST_NOTE_ALLOWANCE_TOKENS`).
 const MAX_DIGEST_PATH_BYTES: usize = 256;
 const MAX_DIGEST_TOOL_BYTES: usize = 64;
-/// Byte cap on one recorded user-goal snippet, same denomination as above.
 pub(crate) const MAX_DIGEST_SNIPPET_BYTES: usize = 120;
-/// Total byte cap for verbatim later user prompts in a context note (newest fit
-/// first, drawn from `prompts_room`; the archive retains everything dropped).
 const MAX_DIGEST_PROMPT_BYTES: usize = 1_000;
-/// What introduces those prompts in the note.
 const PROMPTS_LABEL: &str = "Later requests from the user, word for word, oldest first: ";
 
-/// Counts the prompts the cap left out, so the list does not read as complete.
 fn omitted_clause(omitted: usize) -> String {
     if omitted == 0 { String::new() } else { format!("(earlier requests not shown: {omitted}; the archive has every one) ") }
 }
 
-/// Take at most `max_bytes` without splitting a character.
 pub(crate) fn take_note_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..crate::text::floor_char_boundary(s, max_bytes)]
 }
@@ -53,15 +43,9 @@ pub(crate) struct CompactionDigest {
     message_count: usize,
     tools: BTreeSet<String>,
     paths: Vec<String>,
-    /// Short snippets of compacted user goals (not the original first request).
     user_snippets: Vec<String>,
-    /// The prompts of later turns the cut removed, whole, oldest first
-    /// (`MAX_DIGEST_PROMPT_BYTES` applies when the note is written).
     prompts: Vec<String>,
-    /// Prompts earlier notes left out (`CompactionRecord::prompts_omitted`).
     prompts_omitted: usize,
-    /// Every message as dropped, in transcript order, held for the archive
-    /// append.
     dropped: Vec<ChatMessage>,
 }
 
@@ -112,19 +96,14 @@ impl CompactionDigest {
         }
     }
 
-    /// Union structured paths/tools/prompts from a dropped prior digest so
-    /// addresses survive across prunes without relying on summary prose.
+    /// Carry forward structured paths, tools, and prompts from a dropped prior digest.
     fn absorb_prior(&mut self, prior: &sessions::CompactionRecord) {
-        // Older than anything this cut removed. Uncapped here: the note's
-        // cap keeps the newest, and the record keeps what the note shows.
         self.prompts.splice(0..0, prior.prompts.iter().cloned());
         self.prompts_omitted = prior.prompts_omitted;
         for tool in &prior.tools {
             if self.tools.len() >= MAX_DIGEST_TOOLS {
                 break;
             }
-            // Length-capped like fresh entries: records written before the
-            // caps existed must not smuggle oversized fields into new notes.
             if tool.len() <= MAX_DIGEST_TOOL_BYTES {
                 self.tools.insert(tool.clone());
             }
@@ -136,15 +115,12 @@ impl CompactionDigest {
             if path.len() <= MAX_DIGEST_PATH_BYTES
                 && !self.paths.iter().any(|p| p == path)
             {
-                self.paths.push(path.clone());
+                self.paths.push(path.to_string());
             }
         }
     }
 
-    /// The prompts the note carries: the newest within
-    /// `MAX_DIGEST_PROMPT_BYTES` counting each one's separator, in order, and
-    /// when even the newest alone is over it, that one cut short and marked;
-    /// and how many this and earlier notes left out, whose clause the cap pays for.
+    /// Return newest prompts fitting `MAX_DIGEST_PROMPT_BYTES` (oldest first) and omitted count.
     fn shown_prompts(&self) -> (Vec<String>, usize) {
         let fits = self.prompts_omitted == 0 && self.prompts.iter().map(|p| p.len() + 3).sum::<usize>() <= MAX_DIGEST_PROMPT_BYTES;
         let cap = MAX_DIGEST_PROMPT_BYTES - if fits { 0 } else { omitted_clause(usize::MAX).len() };
@@ -167,15 +143,12 @@ impl CompactionDigest {
         (shown, omitted)
     }
 
-    /// The bytes the prompts take in the note, label and separators included.
     fn prompts_room(&self) -> usize {
         let (shown, omitted) = self.shown_prompts();
         if shown.is_empty() { 0 } else { PROMPTS_LABEL.len() + omitted_clause(omitted).len() + shown.iter().map(|p| p.len() + 3).sum::<usize>() }
     }
 
-    /// The note a cut leaves. The model's own notes take the place of the
-    /// tool and goal lists; exact paths stay listed because notes paraphrase
-    /// them.
+    /// Format the compaction note (model summary replaces tools/goals; exact paths stay).
     fn format(&self, summary: Option<&str>, archive: Option<&str>) -> String {
         let mut parts = vec![format!(
             "{DIGEST_PREFIX} {} earlier messages were compacted.",
@@ -232,21 +205,14 @@ pub(crate) const NOTES_ASK: &str = "[context note: everything above this message
 /// What ends the ask the second time, after a reply that made a call.
 const NOTES_ONLY: &str = "[Your reply made a tool call, which did not run: no tool runs for this reply. Reply with the notes alone, in plain text.]";
 
-/// The notes request's messages: `sent`, the transcript it shows, and the
-/// ask. The ask is stamped with the effort in force, as a turn's prompt
-/// is, so where a turn changed the effort and its prompt stays after the cut,
-/// the change rides just ahead of the ask and the effort every earlier request
-/// named at its top stays there: what they sent stays a cached prefix.
+/// Append `NOTES_ASK` stamped with current effort so earlier prompt prefix stays cached.
 pub(crate) fn notes_messages(client: &ChatClient, sent: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut messages = sent.to_vec();
     messages.push(ChatMessage { effort: Some(client.effort_stamp()), ..ChatMessage::user(NOTES_ASK) });
     messages
 }
 
-/// Request handoff notes from the model on the same cached prefix (`sent` +
-/// `NOTES_ASK` + tools) before a cut. Retries once with `NOTES_ONLY` if the
-/// first reply attempts a tool call; billed like any turn request, using only
-/// the client's silence timeout, and returns an error reason on any failure.
+/// Request cached-prefix handoff notes before a cut (one retry on tool call or unwritten cut).
 async fn summarize_compaction(
     ctx: &CompactionCtx<'_>,
     sent: &[ChatMessage],
@@ -255,25 +221,20 @@ async fn summarize_compaction(
 ) -> Result<(String, bool), String> {
     let CompactionCtx { core, session_id, client, cancelled, schemas, factor, .. } = *ctx;
     let mut messages = notes_messages(client, sent);
-    // In real tokens by the session's learned factor, as every request is
-    // admitted, and by the route's estimator, which counts only what it sends.
     let estimated = to_real(messages.iter().map(ctx.estimate).sum::<usize>() + request_overhead(schemas), factor);
     if !spend.admits(estimated) { return Err("the notes request would pass the turn's token ceiling".into()); }
-    // The turn's tools and tool choice go unchanged: a server that renders a prompt from them renders the one it cached. A reply the limit cut before any text is asked again at twice the limit, within the longest reply and the window left.
-    let (mut limit, mut again) = (client.reply_reserve, true); // One more request at most: for the notes alone after a call, or at a higher limit.
+    let (mut limit, mut again) = (client.reply_reserve, true);
     let result = loop {
         let mut resent = Vec::new();
         let outcome = client.stream_chat(&messages, limit, schemas, cancelled.clone(), |delta| {
             if let crate::client::StreamDelta::Usage(usage) = delta { resent.push(usage); }
         }).await;
-        // Paid for however it ended: the client's resends, and without a completed response the reply it asked for.
         for usage in resent { spend.charge(core, session_id, usage); }
         let result = match outcome {
             Ok(result) => result,
             Err(error) => { spend.tokens = spend.tokens.saturating_add(estimated.saturating_add(limit)); return Err(format!("the notes request failed: {}", crate::text::one_line(&error))); }
         };
         spend.record(core, session_id, estimated, &result);
-        // Asked again with the same request up to its last message, which a prompt cache has just stored.
         if !result.tool_calls.is_empty() && again && *first && !cancelled.is_cancelled() && spend.admits(estimated) { (again, *first) = (false, false); if let Some(ask) = messages.last_mut() { ask.content = Some(format!("{NOTES_ASK}\n\n{NOTES_ONLY}")); } continue; }
         let unwritten = result.finish_reason == "length" && crate::client::strip_leading_think(&result.content).unwrap_or_else(|| result.content.clone()).trim().is_empty();
         let room = (limit * 2).min(client.reply_bounds.0).min(client.reply_bounds.1.saturating_sub(1024 + estimated));
@@ -283,9 +244,6 @@ async fn summarize_compaction(
     if result.finish_reason == TRUNCATED || result.finish_reason == "cancelled" { return Err(format!("the notes reply ended {}", result.finish_reason)); }
     let cut = result.finish_reason == "length";
     let mut summary = crate::client::strip_leading_think(&result.content).unwrap_or(result.content);
-    // Some models write the notes in their reasoning and end the reply with
-    // no text. A reply that finished on its own with no call holds nothing
-    // else, so its reasoning is the notes.
     if summary.trim().is_empty() && !cut && result.tool_calls.is_empty() {
         summary = result.reasoning_content.or(result.reasoning).unwrap_or_default();
     }
@@ -296,14 +254,9 @@ async fn summarize_compaction(
     Ok((summary, cut))
 }
 
-/// Said after notes the reply limit cut, so the model does not take them as whole.
 const NOTES_CUT_MARK: &str = "\n[the notes end here: the reply limit cut them off]";
 
-/// The notes within `cap` bytes, with their line breaks. Notes over the cap
-/// end at their last whole line in it, if that keeps at least half, then an
-/// ellipsis; their last part, what is still open, is kept after it when it is
-/// short, since a cut from the end loses it first and models write past any
-/// budget they are given. Notes the reply limit cut end with `NOTES_CUT_MARK`.
+/// Cap notes to `cap` bytes on a line boundary, preserving a short `Open`/`Unresolved` tail and cut mark.
 fn cap_notes(summary: &str, cut: bool, cap: usize) -> String {
     let room = if cut { cap - NOTES_CUT_MARK.len() } else { cap };
     let mut notes = if summary.len() > room {
@@ -321,8 +274,6 @@ fn cap_notes(summary: &str, cut: bool, cap: usize) -> String {
     notes
 }
 
-/// Whether a line of notes starts their open part: `Open` or `Unresolved`,
-/// as a word, after any markup.
 fn opens_open_part(line: &str) -> bool {
     let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
     ["open", "unresolved"].iter().any(|label| {
@@ -336,9 +287,7 @@ pub(crate) fn is_digest_message(msg: &ChatMessage) -> bool {
         && msg.content.as_deref().is_some_and(|c| c.starts_with(DIGEST_PREFIX))
 }
 
-/// A note an earlier release's truncation-only prune wrote, told apart from
-/// a real digest by its fixed opening. Saved transcripts carry this wording,
-/// so it must keep matching them.
+/// Legacy release-2026.10 truncation-only note wording kept for saved transcripts.
 fn is_truncation_only_note(msg: &ChatMessage) -> bool {
     is_digest_message(msg)
         && msg.content.as_deref().and_then(|c| c.strip_prefix(DIGEST_PREFIX)).is_some_and(|rest| {
@@ -387,9 +336,7 @@ impl RequestSpend {
     }
 }
 
-/// What settling a compaction digest needs from its caller. Borrowed whole,
-/// like `batch::ReadonlyBatchCtx`, so the budget path and the forced `/compact`
-/// share one settlement instead of drifting copies.
+/// Borrowed settlement context shared by budget compaction and forced `/compact`.
 pub(crate) struct CompactionCtx<'a> {
     pub(crate) core: &'a Arc<Core>,
     pub(crate) session_id: &'a str,
@@ -398,16 +345,10 @@ pub(crate) struct CompactionCtx<'a> {
     pub(crate) estimate: &'a (dyn Fn(&ChatMessage) -> usize + Sync),
     pub(crate) hooks: &'a Hooks,
     pub(crate) cancelled: &'a Arc<CancelToken>,
-    /// The turn's tool schemas, as every request of the turn sends them.
     pub(crate) schemas: &'a str,
-    /// The session's learned real tokens per estimated token (`token_factor`),
-    /// which the notes request is admitted and charged by, as every request is.
     pub(crate) factor: f64,
-    /// The most a cut keeps of the newest exchanges (`requested_keep`).
     pub(crate) keep: usize,
-    pub(crate) waited: bool, // A cut this turn already waited for notes that did not come: the next one cuts without them.
-    /// Priced cliff cut: requests cached-prefix handoff notes, falling back to
-    /// a deterministic action skeleton if the notes request fails.
+    pub(crate) waited: bool,
     pub(crate) cliff: bool,
 }
 
@@ -953,55 +894,78 @@ fn is_non_ws_target(target: &str) -> bool {
             || t.starts_with("${TMPDIR}/"))
 }
 
-fn has_file_redirect(unquoted: &str) -> bool {
-    let bytes = unquoted.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'>' {
-            let mut j = i + 1;
-            if bytes.get(j) == Some(&b'>') { j += 1; }
-            if bytes.get(j) != Some(&b'&') {
-                let rest = unquoted[j..].trim_start();
-                let target = rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '<' | '>')).next().unwrap_or("");
-                if !target.is_empty() && !is_non_ws_target(target) { return true; }
-            }
-            i = j;
+fn read_shell_word(chars: &[char], i: &mut usize) -> Option<String> {
+    while *i < chars.len() && chars[*i].is_whitespace() { *i += 1; }
+    if *i >= chars.len() || matches!(chars[*i], '<' | '>') { return None; }
+    let (mut word, mut quote) = (String::new(), None::<char>);
+    while *i < chars.len() {
+        let c = chars[*i];
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' && *i + 1 < chars.len() { *i += 1; word.push(chars[*i]); }
+            else if c == q { quote = None; }
+            else { word.push(c); }
+            *i += 1;
             continue;
         }
-        i += 1;
+        if c.is_whitespace() || matches!(c, '<' | '>') { break; }
+        if c == '\\' && *i + 1 < chars.len() { *i += 1; word.push(chars[*i]); *i += 1; continue; }
+        if c == '\'' || c == '"' { quote = Some(c); *i += 1; continue; }
+        word.push(c);
+        *i += 1;
     }
-    false
+    Some(word)
 }
 
-fn segment_prog_and_args(unquoted: &str) -> Option<(&str, Vec<&str>)> {
-    let mut toks = unquoted.split_whitespace().peekable();
-    while let Some(&tok) = toks.peek() {
+/// Parse one shell segment into unquoted argv words (excluding redirections)
+/// and whether any unquoted output redirection targets the workspace.
+fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+    let chars: Vec<char> = raw.chars().collect();
+    let (mut i, mut words, mut ws_redirect) = (0, Vec::new(), false);
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+        if i >= chars.len() { break; }
+        let mut p = i;
+        if chars[p] == '&' && chars.get(p + 1) == Some(&'>') { p += 1; }
+        else { while p < chars.len() && chars[p].is_ascii_digit() { p += 1; } }
+        if matches!(chars.get(p), Some('>' | '<')) {
+            let op = chars[p];
+            i = p + 1;
+            let mut is_out = op == '>';
+            if op == '>' {
+                if chars.get(i) == Some(&'>') || chars.get(i) == Some(&'|') { i += 1; }
+                else if chars.get(i) == Some(&'&') { i += 1; is_out = false; }
+            } else {
+                while matches!(chars.get(i), Some('<' | '>' | '&')) { i += 1; }
+            }
+            if let Some(target) = read_shell_word(&chars, &mut i) {
+                if is_out && !target.is_empty() && !is_non_ws_target(&target) { ws_redirect = true; }
+            }
+            continue;
+        }
+        if let Some(word) = read_shell_word(&chars, &mut i) { words.push(word); }
+    }
+    (words, ws_redirect)
+}
+
+fn prog_and_args(words: &[String]) -> Option<(&str, &[String])> {
+    let mut i = 0;
+    while let Some(tok) = words.get(i).map(String::as_str) {
         let is_env = tok.split_once('=').is_some_and(|(k, _)| {
             !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         });
-        if is_env || matches!(tok, "sudo" | "command" | "env") {
-            toks.next();
-            continue;
-        }
+        if is_env || matches!(tok, "sudo" | "command" | "env") { i += 1; continue; }
         break;
     }
-    let prog = toks.next()?;
-    let prog = prog.rsplit('/').next().unwrap_or(prog);
-    Some((prog, toks.collect()))
+    let prog = words.get(i)?.as_str();
+    Some((prog.rsplit('/').next().unwrap_or(prog), &words[i + 1..]))
 }
 
-fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+fn git_subcommand(args: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < args.len() {
-        let a = args[i];
-        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
-            i += 2;
-            continue;
-        }
-        if a.starts_with('-') {
-            i += 1;
-            continue;
-        }
+        let a = args[i].as_str();
+        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") { i += 2; continue; }
+        if a.starts_with('-') { i += 1; continue; }
         return Some(a);
     }
     None
@@ -1021,35 +985,35 @@ fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
     const CLEANUP_GIT: &str = "checkout switch restore reset stash clean rm mv add";
     const PY_EDIT: &str = ".write_text( .write_bytes( shutil.copy shutil.move";
     const PY_CLEANUP: &str = "shutil. os.remove os.unlink os.rename os.replace os.makedirs .unlink( .mkdir( .rename(";
-    const NODE_EDIT: &str = "writeFile appendFile createWriteStream";
-    const NODE_CLEANUP: &str = "unlink renameSync mkdirSync rmSync cpSync";
-    let targets_ws = |prog: &str, args: &[&str]| -> bool {
+    const NODE_EDIT: &str = "writeFile appendFile createWriteStream cpSync copyFile";
+    const NODE_CLEANUP: &str = "unlink renameSync mkdirSync rmSync";
+    let targets_ws = |prog: &str, args: &[String]| -> bool {
         if prog == "dd" {
             return args.iter().filter_map(|a| a.strip_prefix("of=")).any(|t| !is_non_ws_target(t));
         }
-        let mut target_dir = None;
-        let mut i = 0;
+        let (mut target_dir, mut i) = (None, 0);
         while i < args.len() {
             if let Some(d) = args[i].strip_prefix("--target-directory=") { target_dir = Some(d); }
-            else if matches!(args[i], "-t" | "--target-directory") { i += 1; target_dir = args.get(i).copied(); }
+            else if matches!(args[i].as_str(), "-t" | "--target-directory") { i += 1; target_dir = args.get(i).map(String::as_str); }
             i += 1;
         }
         if let Some(d) = target_dir { return !is_non_ws_target(d); }
-        let paths: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
+        let paths: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
         if prog == "tee" { paths.iter().any(|t| !is_non_ws_target(t)) } else { paths.last().is_some_and(|dst| !is_non_ws_target(dst)) }
     };
     for (raw, unq) in split_shell_segments(cmd) {
-        if has_file_redirect(&unq) { return true; }
-        let Some((prog, args)) = segment_prog_and_args(&unq) else { continue };
-        let short_i = |a: &&str| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i');
+        let (words, ws_redirect) = parse_shell_segment(&raw);
+        if ws_redirect { return true; }
+        let Some((prog, args)) = prog_and_args(&words) else { continue };
+        let short_i = |a: &String| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i');
         let git_match = |sub: &str| in_word_list(EDIT_GIT, sub) || (include_cleanup && in_word_list(CLEANUP_GIT, sub));
         if prog == "patch"
             || (include_cleanup && in_word_list(CLEANUP_PROGS, prog))
-            || (in_word_list(TARGET_PROGS, prog) && (include_cleanup || targets_ws(prog, &args)))
+            || (in_word_list(TARGET_PROGS, prog) && (include_cleanup || targets_ws(prog, args)))
             || (include_cleanup && prog == "cat" && unq.contains("<<"))
-            || (prog == "sed" && args.iter().any(|a| *a == "--in-place" || a.starts_with("--in-place=") || short_i(a)))
+            || (prog == "sed" && args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || short_i(a)))
             || (prog == "perl" && args.iter().any(short_i))
-            || (prog == "git" && git_subcommand(&args).is_some_and(git_match))
+            || (prog == "git" && git_subcommand(args).is_some_and(git_match))
         {
             return true;
         }
@@ -1072,10 +1036,11 @@ pub(crate) fn is_workspace_edit_cmd(cmd: &str) -> bool { classify_write_cmd(cmd,
 fn is_build_or_test_cmd(cmd: &str) -> bool {
     const BUILD_PROGS: &str = "cargo rustc make cmake ninja npm yarn pnpm bun pytest go mvn gradle pip pip3 uv poetry docker gcc g++ clang cc ctest tox";
     const PY_MODS: &str = "pytest unittest pip build venv";
-    for (raw, unq) in split_shell_segments(cmd) {
-        let Some((prog, args)) = segment_prog_and_args(&unq) else { continue };
+    for (raw, _) in split_shell_segments(cmd) {
+        let (words, _) = parse_shell_segment(&raw);
+        let Some((prog, args)) = prog_and_args(&words) else { continue };
         if in_word_list(BUILD_PROGS, prog)
-            || (matches!(prog, "python" | "python3") && args.windows(2).any(|w| w[0] == "-m" && in_word_list(PY_MODS, w[1])))
+            || (matches!(prog, "python" | "python3") && args.windows(2).any(|w| w[0] == "-m" && in_word_list(PY_MODS, &w[1])))
             || (prog == "node" && raw.contains("--test"))
         {
             return true;
@@ -1098,10 +1063,11 @@ pub(crate) fn is_readonly_tool_call(name: &str, args: &str) -> bool {
 }
 
 fn is_shell_file_read(cmd: &str) -> bool {
-    split_shell_segments(cmd).into_iter().any(|(_, unq)| {
-        let Some((prog, args)) = segment_prog_and_args(&unq) else { return false };
+    split_shell_segments(cmd).into_iter().any(|(raw, _)| {
+        let (words, _) = parse_shell_segment(&raw);
+        let Some((prog, args)) = prog_and_args(&words) else { return false };
         matches!(prog, "cat" | "head" | "tail" | "nl" | "less" | "more")
-            || (prog == "sed" && args.iter().any(|a| *a == "-n" || *a == "--quiet" || *a == "--silent"))
+            || (prog == "sed" && args.iter().any(|a| a == "-n" || a == "--quiet" || a == "--silent"))
     })
 }
 
@@ -1576,10 +1542,7 @@ fn enforce_budget(
     prune_transcript(messages, budget, keep, schema_tokens, total, growth, estimate)
 }
 
-/// The cut shared by the budget path and the forced `/compact`.
-/// Drops whole exchanges into the digest until `cut_target` is met with
-/// `growth` tokens to spare for what the digest note gains later. No message
-/// it keeps is changed.
+/// Drop whole exchanges after `pinned_head` until `cut_target` is met with `growth` room.
 fn prune_transcript(
     messages: &mut Vec<ChatMessage>,
     budget: usize,
@@ -1590,17 +1553,11 @@ fn prune_transcript(
     estimate: &dyn Fn(&ChatMessage) -> usize,
 ) -> Option<CompactionDigest> {
     let target = cut_target(budget, keep, schema_tokens, messages, estimate);
-    // Fixed for the whole cut: once an exchange is dropped, later user
-    // messages would join the opening run and pin themselves.
     let head = pinned_head(messages);
     let protected_start = protected_tail_start(messages, head);
     let protected = messages.len().saturating_sub(protected_start);
     let mut digest = CompactionDigest::default();
-    // The slot after the head may hold an earlier cut's note.
     let has_note = messages.get(head).is_some_and(is_digest_message);
-    // Drops the message at `slot` (a call with its results) into the digest
-    // and returns the tokens freed. The turn's prompt frees none: it goes back
-    // after the note (below), so what the cut keeps meets the target with it.
     let drop_exchange = |messages: &mut Vec<ChatMessage>, digest: &mut CompactionDigest, slot: usize| {
         let calls = messages[slot].role == "assistant" && messages[slot].tool_calls.is_some();
         let results = if calls { messages[slot + 1..].iter().take_while(|m| m.role == "tool").count() } else { 0 };
@@ -1611,10 +1568,6 @@ fn prune_transcript(
             if restored { 0 } else { estimate(m) }
         }).sum::<usize>()
     };
-    // Drop whole exchanges starting after the pinned head. Keep tool
-    // replies consistent with the assistant message that requested them.
-    // Leave an existing digest alone if it is the only thing before the
-    // protected tail. Otherwise this cut would only summarize itself.
     let can_drop = messages.len() > head + protected + usize::from(has_note);
     while can_drop && total > target && messages.len() > (head + 4).max(head + protected) {
         total = total.saturating_sub(drop_exchange(messages, &mut digest, head));
@@ -1628,12 +1581,7 @@ fn prune_transcript(
     } else {
         messages.insert(head, note);
     }
-    // The note, and the `growth` it gains later, can push total over the
-    // target; keep dropping exchanges after the digest (head + 1) so the
-    // next turn stays append-only and does not re-mutate history for
-    // another cut. Record dropped messages into the same digest and
-    // refresh the note each time, so it stays a faithful summary of
-    // everything removed and the target check counts it as it is.
+    // Keep dropping after the note until total + growth fits `target`.
     let restored = restored_prompt(&messages[head + 1..], &digest.dropped);
     total = schema_tokens + messages.iter().chain(restored).map(estimate).sum::<usize>();
     while total + growth > target && messages.len() > (head + 4).max(head + 1 + protected) {
@@ -1642,9 +1590,6 @@ fn prune_transcript(
         messages[head] = ChatMessage::note(digest.format(None, None));
         total = total - stale + estimate(&messages[head]);
     }
-    // The turn in progress keeps its prompt: when the cut removed it, it goes
-    // back verbatim, stamp included, right after the note, which then need
-    // not carry it (it was the newest prompt the cut recorded).
     if let Some(prompt) = restored_prompt(&messages[head + 1..], &digest.dropped) {
         messages.insert(head + 1, prompt.clone());
         if digest.prompts.last() == prompt.content.as_ref() {
@@ -3483,11 +3428,19 @@ pub(crate) mod tests {
             "chmod +x run.sh",
             "cp image.ppm /tmp",
             "cp image.ppm /tmp/ref.ppm",
+            "cp image.ppm \"/tmp/ref.ppm\"",
+            "cp image.ppm '/tmp/ref.ppm'",
+            "cp image.ppm \"/tmp/ref.ppm\" 2>/dev/null",
             "cp -t /tmp a.ppm b.ppm",
+            "cp -t \"/tmp\" a.ppm b.ppm",
             "cp --target-directory=/tmp a.ppm",
+            "cp --target-directory=\"/tmp\" a.ppm",
             "mv out.ppm /var/tmp/old.ppm",
             "printf x | tee /tmp/run.log",
+            "printf x | tee \"/tmp/run.log\"",
+            "echo hi > \"/tmp/out.txt\"",
             "dd if=in.bin of=/dev/null bs=1 count=4",
+            "dd if=in.bin \"of=/tmp/out.bin\" bs=1 count=4",
             "cat <<EOF\nhello\nEOF",
             "cat > /tmp/probe.py <<'EOF'\nprint(1)\nEOF",
             "git checkout -- a.txt",
@@ -3496,16 +3449,21 @@ pub(crate) mod tests {
         }
         for real_edit in [
             "echo hi > out.txt",
+            "echo hi > \"out file.txt\"",
             "cp /tmp/ref.ppm out.ppm",
+            "cp /tmp/ref.ppm \"out file.ppm\"",
+            "cp /tmp/ref.ppm out.ppm > /dev/null",
             "cp -t src /tmp/ref.ppm",
             "cp --target-directory=src /tmp/ref.ppm",
             "mv /tmp/new.rs src/lib.rs",
             "printf x | tee out.txt",
+            "printf x | tee \"out file.txt\"",
             "cat > solver.py <<'EOF'\nprint(1)\nEOF",
             "sed -i 's/a/b/' a.txt",
             "patch -p1 < fix.patch",
             "git apply fix.patch",
             "python3 -c \"open('a.txt', 'w').write('x')\"",
+            "node -e \"require('fs').cpSync('/tmp/new.rs', 'src/lib.rs')\"",
         ] {
             assert!(is_workspace_edit_cmd(real_edit), "real edit must set has_edit: {real_edit}");
         }
