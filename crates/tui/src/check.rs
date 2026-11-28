@@ -52,8 +52,10 @@ const PER_FILE_DIFF_BYTES: usize = 4096;
 const SHOWN_PATHS: usize = 200;
 /// Requests the single checker turn may make.
 const CHECK_REQUESTS: usize = 10;
-/// How long the harness lets an objection's command run.
+/// How long the harness lets an objection's command run, and how long a
+/// read-only git inspection command may run before its process group is killed.
 const RERUN_LIMIT: Duration = Duration::from_secs(120);
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most commands re-run, and the most objections handed back.
 const RERUNS: usize = 10;
 const KEPT: usize = 5;
@@ -339,11 +341,103 @@ fn hash_file(path: &Path) -> Option<u64> {
     }
 }
 
-/// Run a read-only `git` command in `root`, capturing at most `max_bytes`
-/// of stdout without buffering arbitrarily large output in memory.
+#[cold]
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            // SAFETY: kills the child's own process group (created via `process_group(0)`).
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Run `cmd` in its own process group, capturing at most `max_bytes` of stdout
+/// within `timeout`. Kills the entire process group before reaping if the
+/// deadline expires, a stop signal arrives, or stdout exceeds `max_bytes`.
 #[cold]
 #[inline(never)]
-fn git_stdout(root: &Path, args: &[&str], extra: Option<&Path>, max_bytes: usize) -> Option<(String, bool)> {
+fn run_bounded_stdout(mut cmd: std::process::Command, max_bytes: usize, timeout: Duration) -> Option<(Vec<u8>, bool)> {
+    if crate::signalled() {
+        return None;
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_process_group(&mut child);
+        let _ = child.wait();
+        return None;
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take((max_bytes + 1) as u64).read_to_end(&mut buf);
+        let _ = done_tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut bytes = loop {
+        if crate::signalled() || std::time::Instant::now() >= deadline {
+            kill_process_group(&mut child);
+            let _ = child.wait();
+            let _ = reader.join();
+            return None;
+        }
+        match done_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(bytes) => break bytes,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let truncated = bytes.len() > max_bytes;
+    if truncated {
+        bytes.truncate(max_bytes);
+        kill_process_group(&mut child);
+        let _ = child.wait();
+        let _ = reader.join();
+        return Some((bytes, true));
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if crate::signalled() || std::time::Instant::now() >= deadline => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let _ = reader.join();
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    Some((bytes, false))
+}
+
+/// Run a read-only `git` command in `root`, capturing at most `max_bytes`
+/// of stdout within `GIT_TIMEOUT` in its own process group.
+#[cold]
+#[inline(never)]
+fn git_bytes(root: &Path, args: &[&str], extra: &[PathBuf], max_bytes: usize) -> Option<(Vec<u8>, bool)> {
     let git = system_tool(
         &["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git", "/run/current-system/sw/bin/git"],
         "git",
@@ -351,40 +445,71 @@ fn git_stdout(root: &Path, args: &[&str], extra: Option<&Path>, max_bytes: usize
     let mut cmd = std::process::Command::new(git);
     cmd.arg("-C")
         .arg(root)
-        .args(["-c", "core.fsmonitor=false", "--no-pager"])
-        .args(args);
-    if let Some(path) = extra {
-        cmd.arg(path);
-    }
-    let mut child = cmd
+        .args([
+            "-c", "core.fsmonitor=false",
+            "-c", "core.autocrlf=false",
+            "-c", "core.hooksPath=/dev/null",
+            "--no-pager",
+        ])
+        .args(args)
+        .args(extra)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take((max_bytes + 1) as u64).read_to_end(&mut buf);
-    }
-    let truncated = buf.len() > max_bytes;
-    if truncated {
-        buf.truncate(max_bytes);
-        let _ = child.kill();
-    }
-    let status = child.wait().ok()?;
-    if !truncated && !status.success() {
+        .env_remove("GIT_EXTERNAL_DIFF");
+    run_bounded_stdout(cmd, max_bytes, GIT_TIMEOUT)
+}
+
+#[cold]
+fn git_stdout(root: &Path, args: &[&str], extra: &[PathBuf], max_bytes: usize) -> Option<(String, bool)> {
+    let (bytes, truncated) = git_bytes(root, args, extra, max_bytes)?;
+    Some((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+}
+
+#[cold]
+fn bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.is_empty() {
         return None;
     }
-    Some((String::from_utf8_lossy(&buf).into_owned(), truncated))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(|s| s.split('/').collect())
+    }
 }
 
 #[cold]
 fn git_head(root: &Path) -> Option<String> {
-    let (out, truncated) = git_stdout(root, &["rev-parse", "--verify", "HEAD"], None, 128)?;
+    let (out, truncated) = git_stdout(root, &["rev-parse", "--verify", "HEAD"], &[], 128)?;
     let sha = out.trim();
     (!truncated && sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha.to_string())
+}
+
+/// Paths under `root` already modified or staged relative to `HEAD` before the
+/// run starts, so `git diff <start_head>` fallbacks never leak pre-existing
+/// uncommitted user edits into the checker's diff. Returns `None` if git fails
+/// or output truncates (in which case git diff fallbacks stay disabled).
+#[cold]
+fn git_dirty_paths(root: &Path) -> Option<HashSet<PathBuf>> {
+    let (bytes, truncated) = git_bytes(
+        root,
+        &["diff", "--name-only", "--relative", "-z", "HEAD", "--", "."],
+        &[],
+        1 << 20,
+    )?;
+    if truncated {
+        return None;
+    }
+    let mut dirty = HashSet::new();
+    for entry in bytes.split(|&b| b == 0) {
+        if let Some(path) = bytes_to_path(entry) {
+            dirty.insert(path);
+        }
+    }
+    Some(dirty)
 }
 
 #[cold]
@@ -394,7 +519,7 @@ fn git_commits_since(root: &Path, start_head: &str) -> Option<String> {
         return None;
     }
     let range = format!("{start_head}..HEAD");
-    if let Some((log, _)) = git_stdout(root, &["log", "--oneline", "-n", "20", &range, "--"], None, MESSAGE_BYTES + 64) {
+    if let Some((log, _)) = git_stdout(root, &["log", "--oneline", "-n", "20", &range, "--"], &[], MESSAGE_BYTES + 64) {
         let trimmed = log.trim();
         if !trimmed.is_empty() {
             return Some(cut(trimmed, MESSAGE_BYTES).trim_end().to_string());
@@ -408,49 +533,40 @@ fn git_commits_since(root: &Path, start_head: &str) -> Option<String> {
 
 #[cold]
 fn git_diff_file(root: &Path, start_head: &str, rel: &Path) -> Option<String> {
-    let scoped = Path::new(".").join(rel);
+    let scoped = [Path::new(".").join(rel)];
     let (raw, _) = git_stdout(
         root,
         &["diff", "--no-ext-diff", "--no-textconv", start_head, "--"],
-        Some(&scoped),
+        &scoped,
         PER_FILE_DIFF_BYTES + 64,
     )?;
     (!raw.trim().is_empty()).then(|| cut(&raw, PER_FILE_DIFF_BYTES))
 }
 
 #[cold]
-fn git_diff_since(root: &Path, start_head: &str) -> Option<String> {
-    let args = [
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        start_head,
-        "--",
-        ".",
-        ":(exclude)Cargo.lock",
-        ":(exclude)package-lock.json",
-        ":(exclude)pnpm-lock.yaml",
-        ":(exclude)yarn.lock",
-        ":(exclude)poetry.lock",
-        ":(exclude)uv.lock",
-        ":(exclude)*.min.js",
-        ":(exclude)*.min.css",
-        ":(exclude)*.bundle.js",
-        ":(exclude)*.js.map",
-        ":(exclude)*.css.map",
-    ];
-    let (raw, _) = git_stdout(root, &args, None, DIFF_BYTES + 64)?;
+fn git_diff_since(root: &Path, start_head: &str, paths: &[PathBuf]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let scoped: Vec<PathBuf> = paths.iter().map(|rel| Path::new(".").join(rel)).collect();
+    let (raw, _) = git_stdout(
+        root,
+        &["diff", "--no-ext-diff", "--no-textconv", start_head, "--"],
+        &scoped,
+        DIFF_BYTES + 64,
+    )?;
     (!raw.trim().is_empty()).then(|| cut(&raw, DIFF_BYTES))
 }
 
 /// The project as it was when the run started: its tree, content hashes for
-/// same-length edit detection, the text of its small files, and git `HEAD` if
-/// inside a git repository.
+/// same-length edit detection, the text of its small files, git `HEAD`, and
+/// pre-existing dirty paths relative to `HEAD` when inside a git repository.
 struct Start {
     tree: Tree,
     hashes: HashMap<PathBuf, u64>,
     text: HashMap<PathBuf, String>,
     head: Option<String>,
+    dirty: Option<HashSet<PathBuf>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,7 +623,8 @@ fn start(root: &Path, skip: &[PathBuf]) -> Option<Start> {
         load_start_file(root, rel, size, true, &mut hashes, &mut text, &mut read, &mut hashed);
     }
     let head = git_head(root);
-    Some(Start { tree, hashes, text, head })
+    let dirty = head.as_deref().and_then(|_| git_dirty_paths(root));
+    Some(Start { tree, hashes, text, head, dirty })
 }
 
 /// The project's files copied when the author ended, the restore's source.
@@ -1177,12 +1294,14 @@ fn alive(_: i32) -> bool {
     true
 }
 
-/// What the checker is shown of the author's work: the paths changed, and
-/// the diff of the text among them, each cut short where long.
+/// What the checker is shown of the author's work: the paths changed, the
+/// author-touched relative paths (up to `SHOWN_PATHS`), and the diff of the
+/// text among them, each cut short where long.
 #[cold]
 #[inline(never)]
-fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
+fn changes_with_touched(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, Vec<PathBuf>, String) {
     let mut paths = Vec::new();
+    let mut touched_paths = Vec::new();
     let mut diff = String::new();
     let (mut git, mut more) = (0, 0);
     let removed = start.tree.entries.keys().filter(|rel| !end.entries.contains_key(*rel)).map(|rel| (rel, "removed"));
@@ -1217,6 +1336,7 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
             continue;
         }
         paths.push(format!("{how}: {}", rel.display()));
+        touched_paths.push(rel.clone());
         if how != "removed" {
             diff_candidates.push((rel, how));
         }
@@ -1247,7 +1367,10 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
         let too_large = read_ok && buf.len() as u64 > TEXT_FILE;
         let new = (read_ok && !too_large).then(|| String::from_utf8(buf).ok().filter(|t| !t.contains('\0'))).flatten();
         let git_fallback = || {
-            let allow_git = !is_lockfile(rel) && !is_minified_or_map(rel) && !is_build_or_vendor(rel);
+            let allow_git = !is_lockfile(rel)
+                && !is_minified_or_map(rel)
+                && !is_build_or_vendor(rel)
+                && start.dirty.as_ref().is_some_and(|dirty| !dirty.contains(rel));
             allow_git
                 .then(|| start.head.as_deref().and_then(|head| git_diff_file(root, head, rel)))
                 .flatten()
@@ -1266,28 +1389,49 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
     if git > 0 {
         paths.push(format!("and {git} under .git"));
     }
-    (paths, cut(&diff, DIFF_BYTES))
+    (paths, touched_paths, cut(&diff, DIFF_BYTES))
+}
+
+#[cfg(test)]
+#[cold]
+fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
+    let (paths, _, diff) = changes_with_touched(root, start, end);
+    (paths, diff)
 }
 
 /// Build the paths, optional git commit summary, and diff shown to the checker.
 /// When git `HEAD` moved since `start`, drops the noisy `and N under .git` path
-/// count and falls back to `git diff --no-ext-diff <start_head>` if the
-/// working-tree diff is empty (for example, committed file deletions).
+/// count and falls back to `git diff --no-ext-diff <start_head>` scoped solely
+/// to non-dirty author-touched paths if the working-tree diff is empty.
 #[cold]
 #[inline(never)]
 fn summarize_changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, Option<String>, String) {
-    let (mut paths, mut diff) = changes(root, start, end);
+    let (mut paths, touched, mut diff) = changes_with_touched(root, start, end);
     let commits = start.head.as_deref().and_then(|head| git_commits_since(root, head));
     if commits.is_some() {
         paths.retain(|p| !(p.starts_with("and ") && p.ends_with(" under .git")));
     }
-    if let Some(fallback) = start
+    if let Some((head, dirty)) = start
         .head
         .as_deref()
-        .filter(|_| diff.trim().is_empty() && (commits.is_some() || !paths.is_empty()))
-        .and_then(|head| git_diff_since(root, head))
+        .zip(start.dirty.as_ref())
+        .filter(|_| diff.trim().is_empty())
     {
-        diff = fallback;
+        let fallback_paths: Vec<PathBuf> = touched
+            .into_iter()
+            .filter(|rel| {
+                !dirty.contains(rel)
+                    && !is_lockfile(rel)
+                    && !is_minified_or_map(rel)
+                    && !is_build_or_vendor(rel)
+            })
+            .collect();
+        if let Some(fallback) = (!fallback_paths.is_empty())
+            .then(|| git_diff_since(root, head, &fallback_paths))
+            .flatten()
+        {
+            diff = fallback;
+        }
     }
     (paths, commits, diff)
 }
@@ -2840,5 +2984,113 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(snap_dir);
+    }
+
+    #[test]
+    fn dirty_preexisting_edits_never_leak_into_git_diff_fallback() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("openmax-check-dirty-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/unrelated.rs"), "pub fn pre() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.join("src/also_dirty.rs"), "pub fn orig() {}\n").unwrap();
+        std::fs::write(dir.join("src/deleted.rs"), "pub fn gone() {}\n").unwrap();
+
+        let git = system_tool(
+            &["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git", "/run/current-system/sw/bin/git"],
+            "git",
+        );
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new(git)
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        // Pre-existing uncommitted edits made by the user BEFORE `start()`.
+        std::fs::write(dir.join("src/unrelated.rs"), "pub fn pre() -> i32 { 999 }\n").unwrap();
+        std::fs::write(dir.join("src/also_dirty.rs"), "pub fn pre_dirty() {}\n").unwrap();
+
+        let mut before = start(&dir, &[]).unwrap();
+        let dirty = before.dirty.as_ref().expect("dirty set recorded for git repo");
+        assert!(dirty.contains(Path::new("src/unrelated.rs")), "{dirty:?}");
+        assert!(dirty.contains(Path::new("src/also_dirty.rs")), "{dirty:?}");
+        assert!(!dirty.contains(Path::new("src/deleted.rs")), "{dirty:?}");
+
+        // Author deletes `src/deleted.rs` and commits; working-tree text diff is empty,
+        // triggering `git_diff_since`, which MUST include only `src/deleted.rs`.
+        run_git(&["rm", "src/deleted.rs"]);
+        run_git(&["commit", "-m", "chore: remove deleted.rs"]);
+        let after_del = scan(&dir, &[], MAX_FILES).unwrap();
+        let (paths, commits, diff) = summarize_changes(&dir, &before, &after_del);
+        assert_eq!(paths, vec!["removed: src/deleted.rs"], "{paths:?}");
+        assert!(commits.as_deref().is_some_and(|c| c.contains("chore: remove deleted.rs")), "{commits:?}");
+        assert!(diff.contains("-pub fn gone() {}"), "{diff}");
+        assert!(!diff.contains("unrelated.rs") && !diff.contains("999"), "pre-existing dirty edit leaked:\n{diff}");
+        assert!(!diff.contains("also_dirty.rs") && !diff.contains("pre_dirty"), "pre-existing dirty edit leaked:\n{diff}");
+
+        // Per-file git fallback must also skip paths that were already dirty at `start()`.
+        before.text.remove(Path::new("src/also_dirty.rs"));
+        std::fs::write(dir.join("src/also_dirty.rs"), "pub fn author_edit() {}\n").unwrap();
+        let after_edit = scan(&dir, &[], MAX_FILES).unwrap();
+        let (_, _, edit_diff) = summarize_changes(&dir, &before, &after_edit);
+        assert!(edit_diff.contains("src/also_dirty.rs: changed; its earlier text was not kept"), "{edit_diff}");
+        assert!(!edit_diff.contains("-pub fn orig() {}"), "dirty file must not diff against HEAD:\n{edit_diff}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_stdout_enforces_deadline_and_kills_hanging_process_group() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("openmax-check-timeout-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let sh = system_tool(&["/bin/bash", "/usr/bin/bash", "/bin/sh"], "/bin/sh");
+
+        // Hanging shell with a sleeping grandchild in the same process group.
+        let mut hang = std::process::Command::new(sh);
+        hang.args(["-c", "sleep 60 & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait", "_"])
+            .arg(&pid_file);
+        let started = std::time::Instant::now();
+        let res = run_bounded_stdout(hang, 1024, Duration::from_millis(500));
+        assert!(res.is_none(), "hanging process group must time out");
+        assert!(started.elapsed() < Duration::from_secs(3), "timeout took {:?}", started.elapsed());
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid should be recorded before timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..25 {
+            if !alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(pid), "grandchild pid {pid} must be killed with its process group");
+
+        // Truncated stdout kills the producer promptly and returns bounded bytes.
+        let mut loud = std::process::Command::new(sh);
+        loud.args(["-c", "i=0; while [ $i -lt 500 ]; do printf '0123456789abcdef'; i=$((i+1)); done"]);
+        let (bytes, truncated) = run_bounded_stdout(loud, 64, Duration::from_secs(2)).expect("bounded read succeeds");
+        assert!(truncated && bytes.len() == 64, "truncated={truncated} len={}", bytes.len());
+
+        // Fast clean command succeeds without truncation.
+        let mut fast = std::process::Command::new(sh);
+        fast.args(["-c", "printf 'ok\\n'"]);
+        let (bytes, truncated) = run_bounded_stdout(fast, 64, Duration::from_secs(2)).expect("fast command succeeds");
+        assert!(!truncated && bytes == b"ok\n", "truncated={truncated} bytes={bytes:?}");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
