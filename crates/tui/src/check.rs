@@ -407,6 +407,16 @@ fn set_dir_mode(path: &Path, dir_mode: u32) -> bool {
 fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<String>) {
     let (mut fixed, mut failed) = (BTreeSet::new(), Vec::new());
     let shown = |rel: &Path| rel.display().to_string();
+    // Recreate the root itself first if the check replaced it with a symlink or
+    // non-directory, so nothing walks or writes into an outside target.
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        remove(root);
+        if ensure_private_dir(root).is_err() {
+            failed.push(".".into());
+            return (fixed.into_iter().collect(), failed);
+        }
+        fixed.insert(".".into());
+    }
     // Temporarily ensure the root is traversable/writable while restoring.
     if let Some(was) = snap.tree.root_mode {
         if std::fs::symlink_metadata(root).is_ok_and(|m| mode(&m) != was) {
@@ -561,6 +571,58 @@ fn restore(root: &Path, snap: &Snapshot, skip: &[PathBuf]) -> (Vec<String>, Vec<
     (fixed.into_iter().collect(), failed)
 }
 
+/// Whether `pid` is this process's own `--lifeline` watcher (`start_lifeline`
+/// uses a `OnceLock` and inherits non-cloexec descriptors, so checker cleanup
+/// must never kill it).
+#[cfg(unix)]
+fn is_own_lifeline(pid: i32, me: i32) -> bool {
+    if cfg!(target_os = "linux") {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+        let Some((_, rest)) = stat.rsplit_once(')') else { return false };
+        let ppid = rest.split_whitespace().nth(1).and_then(|s| s.parse::<i32>().ok());
+        if ppid != Some(me) {
+            return false;
+        }
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+        let mut parts: Vec<&str> = raw.split(|&b| b == 0).filter_map(|p| std::str::from_utf8(p).ok()).collect();
+        if parts.last() == Some(&"") {
+            parts.pop();
+        }
+        matches_lifeline_argv(&parts, me)
+    } else {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "ppid=,command=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok();
+        let Some(text) = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()) else { return false };
+        matches_lifeline_ps_line(text.trim(), me)
+    }
+}
+
+#[cfg(unix)]
+fn matches_lifeline_argv(parts: &[&str], me: i32) -> bool {
+    let [prog, flag, record, start] = parts else { return false };
+    *prog == "openmax"
+        && *flag == open_max_core::execution::LIFELINE_FLAG
+        && record.ends_with(&format!("/{me}.groups"))
+        && start.parse::<u64>().is_ok()
+}
+
+#[cfg(unix)]
+fn matches_lifeline_ps_line(line: &str, me: i32) -> bool {
+    let Some((ppid, cmd)) = line.split_once(char::is_whitespace) else { return false };
+    if ppid.parse::<i32>().ok() != Some(me) {
+        return false;
+    }
+    let Some(rest) = cmd.trim_start().strip_prefix(&format!("openmax {} ", open_max_core::execution::LIFELINE_FLAG)) else {
+        return false;
+    };
+    let Some((record, start)) = rest.trim_end().rsplit_once(char::is_whitespace) else { return false };
+    record.ends_with(&format!("/{me}.groups")) && start.parse::<u64>().is_ok()
+}
+
 /// What marks the processes one part of the run starts, so the harness can
 /// find them however they detach: `MARKER` set to `tag` in their
 /// environment, and, where the OS shows no other process's environment once
@@ -622,7 +684,7 @@ impl Mark {
             let holding = lines("lsof", &["-t".as_ref(), "--".as_ref(), self.file.as_os_str()]).into_iter().filter_map(|line| line.trim().parse().ok());
             shown.chain(holding).collect()
         };
-        let mut pids: Vec<i32> = pids.into_iter().filter(|pid| *pid != me).collect();
+        let mut pids: Vec<i32> = pids.into_iter().filter(|pid| *pid != me && !is_own_lifeline(*pid, me)).collect();
         pids.sort_unstable();
         pids.dedup();
         pids
@@ -982,12 +1044,17 @@ fn reproduced(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
 #[inline(never)]
 async fn allowed(core: &Core, project: &Path, session: &str, command: &str, mark: &Mark, quit: &Arc<Notify>) -> bool {
     use open_max_core::{hooks, permissions};
+    core.refresh_saved_approval_modes();
+    let mode = core.approval_mode(project);
+    if mode != ApprovalMode::Auto {
+        return false;
+    }
     let args = json!({ "command": command });
-    let rules = permissions::Permissions::discover_for_mode(project, &core.data_dir, ApprovalMode::Auto);
+    let rules = permissions::Permissions::discover_for_mode(project, &core.data_dir, mode);
     if matches!(rules.evaluate("bash", &args), permissions::PermissionDecision::Deny { .. } | permissions::PermissionDecision::Ask) {
         return false;
     }
-    let gates = hooks::Hooks::discover_for_mode(project, &core.data_dir, ApprovalMode::Auto);
+    let gates = hooks::Hooks::discover_for_mode(project, &core.data_dir, mode);
     let cancel = Arc::new(open_max_core::state::CancelToken::default());
     if crate::signalled() {
         cancel.cancel();
@@ -1004,7 +1071,8 @@ async fn allowed(core: &Core, project: &Path, session: &str, command: &str, mark
     let res = gates.pre_tool_use(session, "bash", &args, project, &cancel).await;
     watch.abort();
     Mark::release(held);
-    !crate::signalled() && matches!(res, hooks::PreToolResult::Allow)
+    core.refresh_saved_approval_modes();
+    !crate::signalled() && core.approval_mode(project) == ApprovalMode::Auto && matches!(res, hooks::PreToolResult::Allow)
 }
 
 /// A print run's settings held for one checker turn: at most `requests`.
@@ -1121,8 +1189,16 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let mode = core.approval_mode(&project);
     let begun = match mode {
         ApprovalMode::Auto => {
-            let (root, skip) = (project.clone(), skip.clone());
-            match crate::until_stopped(args.quit.notified(), &mut None, move || start(&root, &skip)).await {
+            let (data_dir, root, skip, raw_prompt) = (core.data_dir.clone(), project.clone(), skip.clone(), args.prompts.concat());
+            match crate::until_stopped(args.quit.notified(), &mut None, move || {
+                let begun = start(&root, &skip)?;
+                if crate::signalled() {
+                    return None;
+                }
+                Some((begun, open_max_core::templates::expand_user_input(&data_dir, &root, &raw_prompt)))
+            })
+            .await
+            {
                 Some(begun) if !crate::signalled() => begun,
                 _ => return crate::quit_status(),
             }
@@ -1133,20 +1209,24 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let id = format!("{}-{nanos}", std::process::id());
     let (dir, kept) = (checks.join(&id), core.data_dir.join("checks").join(&id));
     let (authors, checkers) = (Mark::new(&kept, format!("{id}-author")), Mark::new(&kept, id.clone()));
-    let raw_prompt = args.prompts.concat();
-    let expanded_task = open_max_core::templates::expand_user_input(&core.data_dir, &project, &raw_prompt);
     let held = begun.as_ref().and_then(|_| ensure_private_dir(&kept).ok()).and_then(|()| authors.hold());
     let mut author = None;
     let code = run_session(&core, &mut rx, &args, Some(&mut author)).await;
     Mark::release(held);
     let (Some(author), true) = (author, code == 0 && !crate::signalled()) else { return code };
-    let Some(begun) = begun else {
+    let Some((begun, expanded_task)) = begun else {
         match mode {
             ApprovalMode::Auto => eprintln!("openmax: check skipped: the project holds more than {MAX_FILES} files, or one of its directories could not be read"),
             mode => eprintln!("openmax: check skipped: the approval mode is {}, and the check runs commands only in auto", mode.as_str()),
         }
         return code;
     };
+    core.refresh_saved_approval_modes();
+    let live_mode = core.approval_mode(&project);
+    if live_mode != ApprovalMode::Auto {
+        eprintln!("openmax: check skipped: the approval mode is {}, and the check runs commands only in auto", live_mode.as_str());
+        return code;
+    }
 
     let read = {
         let (core, root, skip, mark, author, task, copy) = (core.clone(), project.clone(), skip.clone(), authors.clone(), author.clone(), expanded_task, kept.join("author-end"));
@@ -1516,7 +1596,35 @@ mod tests {
             assert!(failed.is_empty(), "{failed:?}");
             assert_eq!(std::fs::symlink_metadata(&priv_dir).unwrap().permissions().mode() & 0o777, 0o700);
             assert_eq!(std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+            // 5. Replacing the project root with a symlink restores root without touching target.
+            let root_proj = dir.join("proj_root");
+            let ext_target = dir.join("ext_target");
+            let snap_root_dir = dir.join("snap_root");
+            std::fs::create_dir_all(&root_proj).unwrap();
+            std::fs::create_dir_all(&ext_target).unwrap();
+            std::fs::write(root_proj.join("keep.txt"), "inside").unwrap();
+            std::fs::write(ext_target.join("untouched.txt"), "outside").unwrap();
+            let tree_root = scan(&root_proj, &[], MAX_FILES).unwrap();
+            let snap_root = snapshot(&root_proj, tree_root, snap_root_dir).unwrap();
+            std::fs::remove_dir_all(&root_proj).unwrap();
+            std::os::unix::fs::symlink(&ext_target, &root_proj).unwrap();
+            let (fixed_root, failed_root) = restore(&root_proj, &snap_root, &[]);
+            assert!(failed_root.is_empty(), "{failed_root:?}");
+            assert!(fixed_root.iter().any(|p| p == "."), "{fixed_root:?}");
+            assert!(std::fs::symlink_metadata(&root_proj).unwrap().is_dir());
+            assert_eq!(std::fs::read_to_string(root_proj.join("keep.txt")).unwrap(), "inside");
+            assert_eq!(std::fs::read_to_string(ext_target.join("untouched.txt")).unwrap(), "outside");
+            assert!(!ext_target.join("keep.txt").exists());
+
+            // 6. Own `--lifeline` watcher is matched and excluded from checker cleanup.
+            assert!(matches_lifeline_argv(&["openmax", "--lifeline", "/tmp/data dir/run/42.groups", "99"], 42));
+            assert!(!matches_lifeline_argv(&["openmax", "--lifeline", "/tmp/run/99.groups", "99"], 42));
+            assert!(!matches_lifeline_argv(&["bash", "--lifeline", "/tmp/run/42.groups", "99"], 42));
+            assert!(matches_lifeline_ps_line("42 openmax --lifeline /tmp/data dir/run/42.groups 99", 42));
+            assert!(!matches_lifeline_ps_line("43 openmax --lifeline /tmp/run/42.groups 99", 42));
+            assert!(!matches_lifeline_ps_line("42 openmax --lifeline /tmp/run/42.groups bad", 42));
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
