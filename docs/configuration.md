@@ -756,12 +756,13 @@ model object, in any one currency per million tokens, with optional
 `"cache_write"` (unset bills cache writes at `"input"`), `"long_above"` (context
 size in tokens where long-context pricing starts), and `"long_multiplier"`
 (multiplier above `"long_above"`, default `2.0`). Once the turn has edited the
-workspace and accumulated cached-input rent on droppable history reaches the
-estimated cost of rebuilding the prefix and any follow-up reads, Open Max runs a
-deterministic zero-LLM cliff compaction that replaces dropped history with a
-compact action skeleton instead of sending a summary request. Up to
-`compaction_max_resets` (default `2`, `0` to disable) priced cliff cuts run per
-turn. A model without `"prices"` cuts only at `compaction_tokens`.
+workspace, context is large enough to justify a cut, and accumulated
+cached-input rent on droppable history reaches the estimated cost of a
+cached-prefix handoff summary, rebuilding the prefix, and any follow-up reads,
+Open Max runs a priced cliff compaction (falling back to a deterministic action
+skeleton if the summary request fails) and waits a cooldown before cutting
+again. Up to `compaction_max_resets` (default `2`, `0` to disable) priced cliff
+cuts run per turn. A model without `"prices"` cuts only at `compaction_tokens`.
 
 Add `"compaction_tokens": 220000` to a model object to set that model's
 compaction cap. Without one, the cap is four fifths of that model's

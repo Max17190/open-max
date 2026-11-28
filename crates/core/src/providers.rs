@@ -94,8 +94,8 @@ pub struct ProviderModel {
     /// turn it off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_input: bool,
-    /// Declared token prices for this model, enabling zero-LLM priced cliff
-    /// compaction once cached-input rent on droppable history pays for a cut.
+    /// Declared token prices for this model, enabling priced cliff compaction
+    /// once cached-input rent on droppable history pays for summarizing and resetting it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prices: Option<Prices>,
 }

@@ -442,8 +442,8 @@ pub(crate) struct CompactionCtx<'a> {
     /// The most a cut keeps of the newest exchanges (`requested_keep`).
     pub(crate) keep: usize,
     pub(crate) waited: bool, // A cut this turn already waited for notes that did not come: the next one cuts without them.
-    /// Zero-LLM priced cliff cut: skips the model summary ask and formats a
-    /// deterministic action skeleton from the dropped exchanges.
+    /// Priced cliff cut: requests cached-prefix handoff notes, falling back to
+    /// a deterministic action skeleton if the notes request fails.
     pub(crate) cliff: bool,
 }
 
@@ -525,30 +525,24 @@ pub(crate) async fn compact_messages(
     if ctx.cliff && ctx.cancelled.is_cancelled() {
         return Ok(0);
     }
-    let summary = if ctx.cliff {
-        None
-    } else {
-        let mut first = !ctx.waited && total <= budget; // A cut that can wait for notes waits once a turn, and only within the budget.
-        let sent = if total <= budget { &messages[..] } else { &messages[..slot + digest.message_count] }; // Over the budget, up to the cut: the whole may not fit beside the reply.
-        match summarize_compaction(ctx, sent, &mut first, spend).await {
-            Ok(notes) => Some(notes),
-            Err(reason) => {
-                if !ctx.cancelled.is_cancelled() { ctx.core.send_agent(ctx.session_id, AgentEvent::CompactionSkipped { reason }); }
-                if !force && (first || (ctx.cancelled.is_cancelled() && total <= budget)) { return Ok(0); }
-                None // A hard limit, a spent second ask or a manual cut still cuts, on the deterministic digest.
-            }
+    let mut first = ctx.cliff || (!ctx.waited && total <= budget); // A cut that can wait for notes waits once a turn, and only within the budget.
+    let sent = if total <= budget { &messages[..] } else { &messages[..slot + digest.message_count] }; // Over the budget, up to the cut: the whole may not fit beside the reply.
+    let summary = match summarize_compaction(ctx, sent, &mut first, spend).await {
+        Ok(notes) => Some(notes),
+        Err(reason) => {
+            if !ctx.cancelled.is_cancelled() { ctx.core.send_agent(ctx.session_id, AgentEvent::CompactionSkipped { reason }); }
+            if ctx.cliff && ctx.cancelled.is_cancelled() { return Ok(0); }
+            if !ctx.cliff && !force && (first || (ctx.cancelled.is_cancelled() && total <= budget)) { return Ok(0); }
+            None // A priced cliff falls back to its action skeleton; a hard limit, spent second ask or manual cut uses the digest.
         }
     };
     if let Some(prior) = sessions::last_compaction(ctx.core, ctx.session_id) {
         digest.absorb_prior(&prior);
     }
     let cap = MAX_SUMMARY_BYTES.saturating_sub(digest.prompts_room());
-    let summary = if ctx.cliff {
-        let skeleton = build_cliff_skeleton(&digest.dropped, cap);
-        (!skeleton.is_empty()).then_some(skeleton)
-    } else {
-        summary.map(|(notes, cut)| cap_notes(&notes, cut, cap))
-    };
+    let summary = summary.map(|(notes, cut)| cap_notes(&notes, cut, cap)).or_else(|| {
+        ctx.cliff.then(|| build_cliff_skeleton(&digest.dropped, cap)).filter(|s| !s.is_empty())
+    });
     let text = digest.format(summary.as_deref(), Some(&sessions::archive_display(ctx.core, ctx.session_id)));
     if candidate.get(slot).is_some_and(is_digest_message) {
         candidate[slot] = ChatMessage::note(text.clone());
@@ -808,10 +802,14 @@ pub(crate) fn turn_ceiling(configured: usize, context_tokens: usize, resets: u32
 
 /// Default cap on priced cliff compactions per turn when `compaction_max_resets` is unset.
 const DEFAULT_MAX_PRICED_RESETS: u32 = 2;
-
-/// Default tail keep target (real tokens) for a priced cliff cut when
-/// `compaction_keep_tokens` is unset.
-const CLIFF_KEEP_TOKENS: usize = 6_000;
+/// Default tail keep target (real tokens) for a priced cliff cut when `compaction_keep_tokens` is unset.
+const CLIFF_KEEP_TOKENS: usize = 8_000;
+/// Minimum real-token context before a priced cliff cut may fire.
+const CLIFF_MIN_TOKENS: usize = 48_000;
+/// Executed tool rounds required after any cut before another priced cliff may fire.
+const CLIFF_COOLDOWN_REQS: u32 = 8;
+/// Expected output tokens of the cached-prefix handoff notes request.
+const CLIFF_SUMMARY_OUTPUT: f64 = 1_000.0;
 
 pub(crate) fn strip_cliff_reasoning(m: &mut ChatMessage) {
     let has_body = m.content.as_deref().is_some_and(|s| !s.is_empty())
@@ -1037,18 +1035,14 @@ fn has_file_redirect(unquoted: &str) -> bool {
     while i < bytes.len() {
         if bytes[i] == b'>' {
             let mut j = i + 1;
-            if bytes.get(j) == Some(&b'>') {
-                j += 1;
-            }
+            if bytes.get(j) == Some(&b'>') { j += 1; }
             if bytes.get(j) != Some(&b'&') {
                 let rest = unquoted[j..].trim_start();
-                let null_dev = rest.strip_prefix("/dev/null").is_some_and(|after| {
-                    after.is_empty()
-                        || after.starts_with(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')'))
-                });
-                if !rest.is_empty() && !null_dev {
-                    return true;
-                }
+                let target = rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '<' | '>')).next().unwrap_or("");
+                let non_ws = !target.split('/').any(|seg| seg == "..")
+                    && (target.starts_with("/dev/") || target.starts_with("/tmp/") || target.starts_with("/var/tmp/")
+                        || target.starts_with("$TMPDIR/") || target.starts_with("${TMPDIR}/"));
+                if !target.is_empty() && !non_ws { return true; }
             }
             i = j;
             continue;
@@ -1198,7 +1192,8 @@ fn can_prune(messages: &[ChatMessage]) -> bool {
         && messages.len() > (head + 4).max(head + protected)
 }
 
-/// Rent-vs-buy decision for zero-LLM cliff compaction (`N = 0`), in real tokens.
+/// Rent-vs-buy decision for priced cliff compaction (including cached-prefix
+/// handoff summary cost), in real tokens.
 pub(crate) fn reset_due(
     prices: &crate::providers::Prices,
     rent: f64,
@@ -1216,7 +1211,9 @@ pub(crate) fn reset_due(
     if gain <= 0.0 {
         return false;
     }
-    let cost = rebuilt.saturating_add(re_read) as f64 * prices.new_input() * m
+    let summary = context as f64 * prices.cached_input * m + CLIFF_SUMMARY_OUTPUT * prices.output;
+    let cost = summary
+        + rebuilt.saturating_add(re_read) as f64 * prices.new_input() * m
         + extra_reqs * ((rebuilt as f64 + re_read as f64 * 0.5) * prices.cached_input * m + mean_output * prices.output);
     rent >= cost
 }
@@ -1240,6 +1237,9 @@ pub(crate) struct TurnCompaction {
     pub has_edit: bool,
     in_cut_retry: bool,
     rent: f64,
+    pending_rent: f64,
+    pending_round: bool,
+    cooldown: u32,
     last_rebuilt: usize,
     last_a: usize,
     reqs: u32,
@@ -1310,6 +1310,8 @@ impl TurnCompaction {
                 if self.has_edit
                     && !self.in_cut_retry
                     && self.soft_spent.is_none()
+                    && self.cooldown == 0
+                    && c >= CLIFF_MIN_TOKENS
                     && before > 1
                     && can_prune(messages)
                     && reset_due(&prices, self.rent, c, q, a, e, self.mean_output())
@@ -1330,6 +1332,7 @@ impl TurnCompaction {
     ) {
         self.has_edit |= edited;
         let active = !self.in_cut_retry && !tool_calls.is_empty();
+        (self.pending_rent, self.pending_round) = (0.0, active);
         let mut step_growth = 0usize;
         if let Some(u) = usage {
             let pt = u.prompt_tokens as usize;
@@ -1343,20 +1346,16 @@ impl TurnCompaction {
             self.total_output = self.total_output.saturating_add(u.output_tokens as usize);
             if let Some(p) = prices.filter(|p| self.has_edit && active && p.is_valid()) {
                 let net = pt.saturating_sub(self.last_rebuilt.saturating_add(self.last_a));
-                self.rent += net as f64 * p.cached_input * p.tier_mult(pt);
+                self.pending_rent = net as f64 * p.cached_input * p.tier_mult(pt);
             }
         }
-        if !active {
-            return;
-        }
-        if let Some(mut af) = self.aftermath.take() {
+        if let Some(mut af) = active.then(|| self.aftermath.take()).flatten() {
             if af.awaiting_first_prompt {
                 af.awaiting_first_prompt = false;
             } else {
                 af.growth = af.growth.saturating_add(step_growth.saturating_sub(af.pre_mean_growth));
             }
-            let readonly = tool_calls.iter().all(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments));
-            if readonly {
+            if tool_calls.iter().all(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments)) {
                 af.reqs = af.reqs.saturating_add(1);
                 self.aftermath = Some(af);
             } else {
@@ -1367,22 +1366,19 @@ impl TurnCompaction {
 
     /// Record a tool call that actually executed (excluding denied or declined calls).
     pub fn note_executed(&mut self, name: &str, args: &Value, ok: bool) {
+        self.rent += std::mem::take(&mut self.pending_rent);
+        if std::mem::take(&mut self.pending_round) { self.cooldown = self.cooldown.saturating_sub(1); }
         self.has_edit |= (ok && matches!(name, "edit_file" | "write_file"))
             || (name == "bash" && args.get("command").and_then(Value::as_str).is_some_and(is_workspace_write_cmd));
     }
 
     pub fn on_cut(&mut self, forced: bool, cliff: bool) {
-        self.soft_spent = None;
-        self.rent = 0.0;
-        self.prev_prompt = None;
+        (self.soft_spent, self.prev_prompt) = (None, None);
+        (self.rent, self.pending_rent, self.pending_round, self.cooldown) = (0.0, 0.0, false, CLIFF_COOLDOWN_REQS);
         if cliff {
             self.priced_resets = self.priced_resets.saturating_add(1);
-            self.aftermath = Some(CliffAftermath {
-                pre_mean_growth: self.mean_growth().round() as usize,
-                reqs: 0,
-                growth: 0,
-                awaiting_first_prompt: true,
-            });
+            let pre_mean_growth = self.mean_growth().round() as usize;
+            self.aftermath = Some(CliffAftermath { pre_mean_growth, reqs: 0, growth: 0, awaiting_first_prompt: true });
         } else if !forced {
             self.resets = self.resets.saturating_add(1);
         }
@@ -3433,25 +3429,28 @@ pub(crate) mod tests {
     #[test]
     fn reset_due_handles_pricing_tiers_and_invalid_prices() {
         use crate::providers::Prices;
-        // Low cached-input tier (0.15 / 0.03 / 0.50): rebuilt 8,000 + re_read 2,000, e = 1.0, o = 400.
-        // cost = 10,000 * 0.15 + 1.0 * ((8,000 + 1,000) * 0.03 + 400 * 0.50) = 1,500 + 270 + 200 = 1,970.
+        // Low cached-input tier (0.15 / 0.03 / 0.50): context 50,000, rebuilt 8,000 + re_read 2,000, e = 1.0, o = 400.
+        // summary = 50,000 * 0.03 + 1,000 * 0.50 = 2,000; rebuild = 10,000 * 0.15 = 1,500;
+        // extra = 1.0 * ((8,000 + 1,000) * 0.03 + 400 * 0.50) = 470; total = 3,970.
         let low = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
-        assert!(!reset_due(&low, 1_969.0, 40_000, 8_000, 2_000, 1.0, 400.0));
-        assert!(reset_due(&low, 1_971.0, 40_000, 8_000, 2_000, 1.0, 400.0));
-        // High input/cached ratio (0.28 / 0.028 / 0.42): requires more cached rent to justify reset.
+        assert!(!reset_due(&low, 3_969.0, 50_000, 8_000, 2_000, 1.0, 400.0));
+        assert!(reset_due(&low, 3_971.0, 50_000, 8_000, 2_000, 1.0, 400.0));
+        // High input/cached ratio (0.28 / 0.028 / 0.42): context 50,000, rebuilt 8,000 ->
+        // summary = 1,400 + 420 = 1,820; rebuild = 2,240; total = 4,060.
         let high_ratio = Prices { input: 0.28, cached_input: 0.028, output: 0.42, cache_write: None, long_above: None, long_multiplier: None };
-        assert!(!reset_due(&high_ratio, 2_200.0, 40_000, 8_000, 0, 0.0, 0.0));
-        assert!(reset_due(&high_ratio, 2_241.0, 40_000, 8_000, 0, 0.0, 0.0));
+        assert!(!reset_due(&high_ratio, 4_059.0, 50_000, 8_000, 0, 0.0, 0.0));
+        assert!(reset_due(&high_ratio, 4_061.0, 50_000, 8_000, 0, 0.0, 0.0));
         // Long-context tier multiplier above `long_above` (2.0 / 0.5 / 12.0, long_above 200k, 2x).
         let tiered = Prices { input: 2.0, cached_input: 0.5, output: 12.0, cache_write: Some(2.5), long_above: Some(200_000), long_multiplier: Some(2.0) };
-        // At 150k (m=1): cost = 10k * 2.5 = 25,000. At 250k (m=2): cost = 10k * 2.5 * 2 = 50,000.
-        assert!(reset_due(&tiered, 26_000.0, 150_000, 10_000, 0, 0.0, 0.0));
-        assert!(!reset_due(&tiered, 49_000.0, 250_000, 10_000, 0, 0.0, 0.0));
-        assert!(reset_due(&tiered, 50_001.0, 250_000, 10_000, 0, 0.0, 0.0));
+        // At 150k (m=1): summary = 75k + 12k = 87k, rebuild = 25k -> total = 112k.
+        // At 250k (m=2): summary = 250k + 12k = 262k, rebuild = 50k -> total = 312k.
+        assert!(reset_due(&tiered, 112_001.0, 150_000, 10_000, 0, 0.0, 0.0));
+        assert!(!reset_due(&tiered, 311_999.0, 250_000, 10_000, 0, 0.0, 0.0));
+        assert!(reset_due(&tiered, 312_001.0, 250_000, 10_000, 0, 0.0, 0.0));
         // No gain when rebuilt + re_read covers context, and invalid prices never fire.
         assert!(!reset_due(&low, 999_999.0, 10_000, 8_000, 2_000, 0.0, 0.0));
         let free_cache = Prices { cached_input: 0.0, ..low };
-        assert!(!reset_due(&free_cache, 999_999.0, 40_000, 8_000, 0, 0.0, 0.0));
+        assert!(!reset_due(&free_cache, 999_999.0, 50_000, 8_000, 0, 0.0, 0.0));
     }
 
     #[test]
@@ -3475,6 +3474,7 @@ pub(crate) mod tests {
             "cat <<EOF\nhello\nEOF",
             "printf x > \"out file.txt\"",
             "printf x >> 'out file.txt'",
+            "echo hi > /tmp/../a.txt",
             "python3 -c \"open('a.txt', 'w').write('x')\"",
             "python3 -c \"from pathlib import Path; Path('a.txt').write_text('x')\"",
             "node -e \"require('fs').writeFileSync('a.txt', 'x')\"",
@@ -3486,6 +3486,12 @@ pub(crate) mod tests {
         for ro_cmd in [
             "ls -la",
             "ls 2>/dev/null",
+            "cat < /dev/null > /dev/tcp/deb.debian.org/80",
+            "echo probe > /dev/stderr",
+            "echo scratch > /tmp/check.log",
+            "echo scratch > /var/tmp/check.log",
+            "echo scratch > $TMPDIR/check.log",
+            "echo scratch > ${TMPDIR}/check.log",
             "cat src/lib.rs",
             "head -n 40 src/lib.rs",
             "tail -n 20 src/lib.rs",
@@ -3619,13 +3625,18 @@ pub(crate) mod tests {
     #[test]
     fn turn_compaction_tracks_aftermath_and_respects_pre_edit_and_max_resets() {
         use crate::providers::Prices;
-        let prices = Prices { input: 0.10, cached_input: 0.04, output: 0.50, cache_write: Some(0.05), long_above: None, long_multiplier: None };
+        let prices = Prices { input: 0.10, cached_input: 0.04, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
         let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(262_144), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         ep.prices = Some(prices);
 
+        let mut small = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        for _ in 0..8 {
+            small.push(msg("user", 4_000));
+            small.push(msg("assistant", 4_000));
+        }
         let mut messages = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
-        for _ in 0..16 {
+        for _ in 0..26 {
             messages.push(msg("user", 4_000));
             messages.push(msg("assistant", 4_000));
         }
@@ -3635,24 +3646,36 @@ pub(crate) mod tests {
         let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() }, extra_content: None }];
         let bash_write = vec![ToolCall { id: "w1".into(), kind: "function".into(), function: ToolCallFunction { name: "bash".into(), arguments: r#"{"command":"echo x > a.rs"}"#.into() }, extra_content: None }];
 
-        // Pre-edit: even after large rent (or an unexecuted write request), cliff does not fire.
+        // Pre-edit: even after large rent (or a /dev/tcp probe), cliff does not fire.
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff);
-        tc.on_response(ep.prices, usage(32_000, 100), &ro_call, false);
-        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        tc.on_response(ep.prices, usage(54_000, 100), &ro_call, false);
+        tc.note_executed("bash", &serde_json::json!({"command": "cat < /dev/null > /dev/tcp/example.com/80"}), true);
+        assert!(!tc.has_edit, "/dev/tcp redirect must not flip has_edit");
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff, "must not fire before any edit");
 
         // An executed workspace-writing bash call unlocks cliff, but edit #1
         // itself does not trigger immediately because pre-edit turns accrued 0 rent.
-        tc.on_response(ep.prices, usage(34_000, 100), &bash_write, false);
+        tc.on_response(ep.prices, usage(56_000, 100), &bash_write, false);
         tc.note_executed("bash", &serde_json::json!({"command": "echo x > a.rs"}), true);
         assert!(tc.has_edit);
         let (_, _, cliff_immediate) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_immediate, "pre-edit turns must not pre-load rent for edit #1");
 
-        // After one post-edit response accrues rent, cliff fires unless disabled.
-        tc.on_response(ep.prices, usage(36_000, 100), &ro_call, true);
+        // Blocked post-edit calls (no note_executed) do not accrue rent.
+        tc.on_response(ep.prices, usage(58_000, 100), &ro_call, true);
+        let (_, _, cliff_blocked) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
+        assert!(!cliff_blocked, "fully blocked batch must not add rent");
+
+        // Post-edit executed rounds accrue rent, but below CLIFF_MIN_TOKENS never cuts.
+        for pt in [60_000, 62_000] {
+            tc.on_response(ep.prices, usage(pt, 100), &ro_call, true);
+            tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        }
+        let (_, _, cliff_small) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &small, est);
+        assert!(!cliff_small, "context below CLIFF_MIN_TOKENS must not cliff");
+
         let disabled = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };
         let (_, _, cliff_off) = tc.plan(&ep, &disabled, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_off, "compaction_max_resets=0 disables cliff");
@@ -3660,26 +3683,46 @@ pub(crate) mod tests {
         let (_, cliff_keep, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(cliff && cliff_keep == CLIFF_KEEP_TOKENS);
         tc.on_cut(false, true);
-        assert_eq!((tc.priced_resets, tc.resets), (1, 0));
+        assert_eq!((tc.priced_resets, tc.resets, tc.cooldown), (1, 0, CLIFF_COOLDOWN_REQS));
 
         // Aftermath: two read-only calls after cliff adding +5,000 then +3,000 above pre-cliff mean growth (2,000),
-        // finalized when an edit call lands.
+        // finalized when an edit call lands; cooldown requires CLIFF_COOLDOWN_REQS distinct executed rounds.
         tc.on_response(ep.prices, usage(8_000, 50), &ro_call, true);
+        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        tc.note_executed("read_file", &serde_json::json!({"path": "b.rs"}), true); // Same batch: cooldown ticks once.
+        assert_eq!(tc.cooldown, CLIFF_COOLDOWN_REQS - 1);
         tc.on_response(ep.prices, usage(13_000, 50), &ro_call, true);
+        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         tc.on_response(ep.prices, usage(16_000, 50), &bash_write, true);
+        tc.note_executed("bash", &serde_json::json!({"command": "echo x > a.rs"}), true);
         assert_eq!(tc.learned, Some((4_000, 2.0)));
+
+        // Huge rent before cooldown expires must not trigger cut #2; once cooldown hits 0 it does.
+        for i in 0..CLIFF_COOLDOWN_REQS - 3 {
+            tc.on_response(ep.prices, usage(120_000, 50), &ro_call, true);
+            if i + 1 < CLIFF_COOLDOWN_REQS - 3 {
+                tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+                let (_, _, early) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
+                assert!(!early, "cooldown must block second cliff before {CLIFF_COOLDOWN_REQS} executed rounds");
+            } else {
+                tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+            }
+        }
+        assert_eq!(tc.cooldown, 0);
+        let (_, _, second) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
+        assert!(second, "second cliff fires once cooldown expires");
     }
 
     #[test]
     fn turn_compaction_skips_pre_edit_and_cut_reply_rent_and_keeps_aftermath() {
         use crate::providers::Prices;
-        let prices = Prices { input: 0.10, cached_input: 0.04, output: 0.50, cache_write: Some(0.05), long_above: None, long_multiplier: None };
+        let prices = Prices { input: 0.10, cached_input: 0.04, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
         let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(262_144), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         ep.prices = Some(prices);
 
         let mut messages = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
-        for _ in 0..16 {
+        for _ in 0..26 {
             messages.push(msg("user", 4_000));
             messages.push(msg("assistant", 4_000));
         }
@@ -3691,25 +3734,28 @@ pub(crate) mod tests {
 
         // Pre-edit cut-reply retries accrue zero rent and do not trigger on edit #1.
         let _ = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
-        tc.on_response(ep.prices, usage(32_000, 200), &[], false);
+        tc.on_response(ep.prices, usage(60_000, 200), &[], false);
         messages.push(ChatMessage::note("[reply cut: reached output cap]"));
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff && tc.in_cut_retry);
-        tc.on_response(ep.prices, usage(34_000, 200), &write_call, false);
+        tc.on_response(ep.prices, usage(60_000, 200), &write_call, false);
         tc.note_executed("write_file", &serde_json::json!({"path": "a.rs"}), true);
         messages.pop();
         assert_eq!(tc.rent, 0.0, "pre-edit turns and cut retries must accrue zero rent");
         let (_, _, cliff_after_edit1) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_after_edit1, "edit #1 must not immediately fire a cliff");
 
-        // Post-edit normal response accrues rent, but a cut-reply continuation blocks cliff and rent.
-        tc.on_response(ep.prices, usage(36_000, 100), &ro_call, true);
+        // Post-edit executed response accrues rent, but a cut-reply continuation blocks cliff and rent.
+        tc.on_response(ep.prices, usage(90_000, 100), &ro_call, true);
+        assert_eq!(tc.rent, 0.0, "rent stays pending until a tool actually executes");
+        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         assert!(tc.rent > 0.0);
         let rent_before_retry = tc.rent;
         messages.push(ChatMessage::note("[empty reply: try again]"));
         let (_, _, cliff_during_retry) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_during_retry, "cliff must not fire during a cut or empty reply retry");
-        tc.on_response(ep.prices, usage(38_000, 100), &ro_call, true);
+        tc.on_response(ep.prices, usage(90_000, 100), &ro_call, true);
+        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         assert_eq!(tc.rent, rent_before_retry, "cut retry response accrues no rent");
         messages.pop();
         let (_, _, cliff_ready) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
@@ -3807,11 +3853,12 @@ pub(crate) mod tests {
 
         // Non-DeepSeek route strips kept-tail reasoning, keeps recent read_file inside CLIFF_KEEP_TOKENS,
         // preserves origin + extra_content, and archives dropped reasoning verbatim.
+        // Zero spend limit exercises the deterministic skeleton fallback without a live HTTP server.
         let fixture = Fixture::new("http://127.0.0.1:9");
         let mut messages = build_transcript();
         assert!(sessions::save_messages(&fixture.core, &fixture.id, &messages, &mut 0, true));
         let ctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..fixture.ctx() };
-        let mut spend = RequestSpend::new(None);
+        let mut spend = RequestSpend::new(Some(0));
         let dropped = compact_messages(&ctx, &mut messages, 20_000, 100_000, 0, false, &mut spend).await.unwrap();
         assert!(dropped > 0);
         let tail_assistant = messages.iter().rev().find(|m| m.role == "assistant").unwrap();
@@ -3833,7 +3880,7 @@ pub(crate) mod tests {
         let mut ds_messages = build_transcript();
         assert!(sessions::save_messages(&ds_fixture.core, &ds_fixture.id, &ds_messages, &mut 0, true));
         let ds_ctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..ds_fixture.ctx() };
-        let mut ds_spend = RequestSpend::new(None);
+        let mut ds_spend = RequestSpend::new(Some(0));
         let ds_dropped = compact_messages(&ds_ctx, &mut ds_messages, 20_000, 100_000, 0, false, &mut ds_spend).await.unwrap();
         assert!(ds_dropped > 0);
         let ds_tail = ds_messages.iter().rev().find(|m| m.role == "assistant").unwrap();
@@ -3841,7 +3888,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn cliff_compaction_commits_without_model_request_or_skip_event() {
+    async fn cliff_compaction_falls_back_to_action_skeleton_when_notes_cannot_run() {
         let fixture = Fixture::new("http://127.0.0.1:9");
         let mut messages = session(30, 2_000);
         let mut edit = assistant_with_tools("edit_file", r#"{"path":"src/main.rs"}"#);
@@ -3850,11 +3897,11 @@ pub(crate) mod tests {
         messages.insert(5, ChatMessage::tool("edit_1", "edited src/main.rs (+1 −1)"));
         assert!(sessions::save_messages(&fixture.core, &fixture.id, &messages, &mut 0, true));
         let ctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..fixture.ctx() };
-        let mut spend = RequestSpend::new(None);
+        let mut spend = RequestSpend::new(Some(0));
         let dropped = compact_messages(&ctx, &mut messages, 10_000, 100_000, 0, false, &mut spend).await.unwrap();
         assert!(dropped > 0);
-        assert_eq!(spend.tokens, 0, "zero-LLM cliff spends no request tokens");
-        assert!(fixture.skipped().is_empty(), "zero-LLM cliff emits no CompactionSkipped");
+        assert_eq!(spend.tokens, 0, "blocked notes request spends no tokens");
+        assert_eq!(fixture.skipped().len(), 1, "fallback reports why notes were unavailable");
         let note = messages[pinned_head(&messages)].content.clone().unwrap();
         assert!(note.contains("Modified files: src/main.rs"), "{note}");
         assert!(note.contains("edit_file(src/main.rs) -> edited src/main.rs (+1 −1)"), "{note}");
