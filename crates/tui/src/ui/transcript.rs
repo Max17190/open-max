@@ -24,7 +24,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 use crate::theme;
-use crate::ui::text::{cell_width, paint_line, strip_escapes, Selection, TAB_WIDTH};
+use crate::ui::text::{cell_width, paint_line, push_stripped, strip_escapes, Selection, TAB_WIDTH};
 
 /// Frames go through one large buffer per flush: bare `Stdout` is
 /// line-buffered at 1 KiB, which turns a busy streaming frame into dozens of
@@ -55,12 +55,6 @@ struct Block {
     /// The file a write or edit tool changed, read by /diff, whose diff
     /// is this block's `full_output` when `diff_kept` says so.
     change: Option<FileChange>,
-    /// Lowercase plain text for find, built once at push: the find bar
-    /// filters on every keystroke and previews on every list rebuild, and
-    /// rebuilding + lowercasing every block's text made both O(session)
-    /// allocation per key. Fold-independent (it reads compact/full_output/
-    /// raw, never the folded view), so no invalidation path exists.
-    search_lower: String,
     /// Cell widths of `raw` and `compact`, measured once at push: what
     /// sizes the block at a width it has not been wrapped at.
     raw_cells: LineCells,
@@ -73,18 +67,22 @@ struct Block {
     cache: Vec<Line<'static>>,
     cache_maps: Vec<Option<CachedLineMap>>,
     /// Plain text of the source lines shown (`compact` while folded), which
-    /// selection offsets and every wrapped row's map point into.
-    selectable: String,
+    /// selection offsets and every wrapped row's map point into. Built when
+    /// a text selection reaches the block and dropped when the selection
+    /// ends: kept for every block, it was a second copy of the history's
+    /// text that only a selection reads.
+    selectable: Option<String>,
+    /// Characters in that text, counted from the source lines.
     selectable_chars: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CachedLineMap {
-    /// Character offsets into `Block::selectable`.
+    /// Character offsets into the block's selectable text.
     start: usize,
     end: usize,
-    /// The same range in bytes, so a row's text is a slice of `selectable`
-    /// rather than a third copy of the block's text.
+    /// The same range in bytes, so a row's text is a slice of the
+    /// selectable text rather than another copy of the block's text.
     byte_start: usize,
     byte_end: usize,
     /// Terminal column where selectable content starts after UI gutters.
@@ -163,18 +161,8 @@ pub struct TextPoint {
     pub offset: usize,
 }
 
-/// The one place a block's search text is lowered, so the test oracle can
-/// count builds: pushing a block builds exactly one, and no find keystroke
-/// may build any.
-fn lower_for_search(text: &str) -> String {
-    #[cfg(test)]
-    SEARCH_BUILDS.with(|counter| counter.set(counter.get() + 1));
-    text.to_lowercase()
-}
-
 #[cfg(test)]
 thread_local! {
-    static SEARCH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_WRAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -187,9 +175,7 @@ pub(crate) fn block_wraps() -> usize {
 
 impl Block {
     fn new(kind: BlockKind, raw: Vec<Line<'static>>) -> Self {
-        let selectable = lines_to_plain(&raw);
-        let selectable_chars = selectable.chars().count();
-        let search_lower = lower_for_search(&selectable);
+        let selectable_chars = plain_chars(&raw);
         Self {
             kind,
             id: 0,
@@ -200,13 +186,12 @@ impl Block {
             folded: false,
             full_output: None,
             change: None,
-            search_lower,
             height: 0,
             cache_width: 0,
             cache_folded: false,
             cache: Vec::new(),
             cache_maps: Vec::new(),
-            selectable,
+            selectable: None,
             selectable_chars,
         }
     }
@@ -216,19 +201,7 @@ impl Block {
     /// keystroke (the card's one clipped diagnostic line rarely is the
     /// reason). The user can fold either state back by hand.
     fn tool(compact: Vec<Line<'static>>, full_output: String, ok: bool) -> Self {
-        let header_text = lines_to_plain(&compact);
-        // Search covers the compact header plus the whole output, matching
-        // what `search_text_line` reads back out; the folded view is not
-        // part of it. The output is searched as the screen shows it, or a
-        // color code inside a phrase would hide it from find while a query
-        // for the hidden code matched. Stripping never removes a newline, so
-        // line slots still agree with the raw output.
-        let visible = strip_escapes(&full_output);
-        let search_lower = if header_text.is_empty() {
-            lower_for_search(&visible)
-        } else {
-            lower_for_search(&format!("{header_text}\n{visible}"))
-        };
+        let selectable_chars = plain_chars(&compact);
         let mut block = Self {
             kind: BlockKind::Tool,
             id: 0,
@@ -239,14 +212,13 @@ impl Block {
             folded: true,
             full_output: Some(full_output),
             change: None,
-            search_lower,
             height: 0,
             cache_width: 0,
             cache_folded: true,
             cache: Vec::new(),
             cache_maps: Vec::new(),
-            selectable_chars: header_text.chars().count(),
-            selectable: header_text,
+            selectable: None,
+            selectable_chars,
         };
         if !ok {
             block.set_folded(false);
@@ -297,8 +269,37 @@ impl Block {
             self.raw = if folded { Vec::new() } else { open_view(compact, output) };
             self.raw_cells = LineCells::measure(&self.raw);
         }
-        self.selectable = lines_to_plain(self.source_lines());
-        self.selectable_chars = self.selectable.chars().count();
+        self.selectable = None;
+        self.selectable_chars = plain_chars(self.source_lines());
+    }
+
+    /// The plain text of the source lines shown, built on first use.
+    fn selectable(&mut self) -> &str {
+        if self.selectable.is_none() {
+            self.selectable = Some(lines_to_plain(self.source_lines()));
+        }
+        self.selectable.as_deref().unwrap_or_default()
+    }
+
+    /// The text find searches: the compact header and the whole output of
+    /// a tool, as the screen shows it (a color code inside a phrase would
+    /// otherwise hide it from find while a query for the hidden code
+    /// matched); any other block's lines. Written into `out`, so a find
+    /// keystroke reuses one buffer for every block, and nothing is kept.
+    /// Stripping never removes a newline, so line slots agree with the raw
+    /// output, which `search_text_line` reads back out.
+    fn search_text_into(&self, out: &mut String) {
+        out.clear();
+        match &self.full_output {
+            Some(output) => {
+                push_plain(out, self.compact.as_deref().unwrap_or_default());
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                push_stripped(out, output);
+            }
+            None => push_plain(out, &self.raw),
+        }
     }
 
     fn ensure_cache(&mut self, width: u16) {
@@ -310,9 +311,15 @@ impl Block {
         self.cache_width = width;
         self.cache_folded = self.folded;
         let content_width = content_width(self.kind, width);
+        // The old wrap is freed first, so the new one takes the memory it
+        // held: built beside it, a resize held a long block's rows twice.
+        // The new one is held at its own length, where the old vectors kept
+        // the room of the most rows any width had wrapped the block to.
+        self.cache = Vec::new();
+        self.cache_maps = Vec::new();
         let (wrapped, maps) = wrap_lines_mapped(self.source_lines(), content_width);
-        self.cache.clear();
-        self.cache_maps.clear();
+        self.cache.reserve_exact(wrapped.len() + 1);
+        self.cache_maps.reserve_exact(maps.len() + 1);
         for (i, (line, map)) in wrapped.into_iter().zip(maps).enumerate() {
             let (line, x_offset) = decorate_line(self.kind, line, i == 0);
             self.cache.push(line);
@@ -468,6 +475,9 @@ pub struct Transcript {
     unread: usize,
     selected: Option<usize>,
     text_selection: Option<Selection<TextPoint>>,
+    /// Ids of the blocks holding their selectable text, which a text
+    /// selection built; dropped with the selection.
+    selectable_built: Vec<u64>,
     /// Rows and live-tail rows of the viewport the last frame settled.
     view: (usize, usize),
     /// Width changes, each of which re-measures every block. Oracle for the
@@ -585,6 +595,9 @@ impl Transcript {
         };
         self.text_selection =
             self.text_selection.filter(|selection| !selection_contains_block(*selection, i)).map(|s| s.map(retreat));
+        if self.text_selection.is_none() {
+            self.drop_selectables();
+        }
         true
     }
 
@@ -735,6 +748,7 @@ impl Transcript {
             .is_some_and(|selection| selection_contains_block(selection, bi))
         {
             self.text_selection = None;
+            self.drop_selectables();
         }
         self.ensure_wrap(bi);
         let height = self.blocks[bi].measure(self.width);
@@ -1302,18 +1316,20 @@ impl Transcript {
     }
 
     /// Indices of blocks whose search text contains `query`,
-    /// case-insensitive; an empty query matches every block. Runs against
-    /// the per-block cache: one lowercase of the query, no per-block
-    /// allocation, so a find keystroke costs a scan, not a session rebuild.
+    /// case-insensitive (as `to_lowercase` folds both); an empty query
+    /// matches every block. One lowercase of the query and two buffers
+    /// reused for every block: no block keeps a lowercase copy of its text,
+    /// and a find keystroke allocates no more for a long session than for
+    /// its longest block.
     pub fn filter_matches(&self, query: &str) -> Vec<usize> {
         if query.is_empty() {
             return (0..self.blocks.len()).collect();
         }
-        let q = query.to_lowercase();
+        let mut find = Find::new(query);
         self.blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.search_lower.contains(&q))
+            .filter(|(_, b)| find.first_match_line(b).is_some())
             .map(|(i, _)| i)
             .collect()
     }
@@ -1346,25 +1362,27 @@ impl Transcript {
     }
 
     /// One-line preview for find UI. Prefer a line containing `query` when
-    /// set. The match is located in the cached lowercase text and only the
-    /// one line it names is read back in original case: `to_lowercase`
-    /// never maps a char to or from `\n`, so line indices agree between the
-    /// cache and the original.
+    /// set. The match is located in the search text and only the one line
+    /// it names is read back from the block: `to_lowercase` never maps a
+    /// char to or from `\n`, so line indices agree between the lowercase
+    /// text and the original.
     pub fn block_preview(&self, i: usize, query: &str) -> Option<String> {
         let b = self.blocks.get(i)?;
         let q = query.trim();
+        let mut find = Find::new(q);
         if !q.is_empty() {
-            let q_low = q.to_lowercase();
-            if let Some(pos) = b.search_lower.find(&q_low) {
-                let line_idx =
-                    b.search_lower[..pos].bytes().filter(|&c| c == b'\n').count();
+            if let Some(line_idx) = find.first_match_line(b) {
                 if let Some(line) = search_text_line(b, line_idx) {
                     return Some(preview_text(&line));
                 }
             }
+        } else {
+            b.search_text_into(&mut find.text);
         }
-        let first_content = b
-            .search_lower
+        // Lowercasing keeps a char whitespace or not, so the first line with
+        // content is the same line in either case.
+        let first_content = find
+            .text
             .split('\n')
             .position(|l| !l.trim().is_empty());
         let line = first_content
@@ -1395,10 +1413,32 @@ impl Transcript {
     }
 
     pub fn clear_text_selection(&mut self) -> bool {
+        self.drop_selectables();
         self.text_selection.take().is_some()
     }
 
+    /// Drop the selectable text the last selection built.
+    fn drop_selectables(&mut self) {
+        for id in std::mem::take(&mut self.selectable_built) {
+            if let Ok(bi) = self.blocks.binary_search_by_key(&id, |block| block.id) {
+                self.blocks[bi].selectable = None;
+            }
+        }
+    }
+
+    /// Block `bi`'s selectable text, built and recorded on first use.
+    fn selectable(&mut self, bi: usize) -> Option<&str> {
+        let block = self.blocks.get_mut(bi)?;
+        if block.selectable.is_none() {
+            self.selectable_built.push(block.id);
+        }
+        Some(block.selectable())
+    }
+
     pub fn begin_text_selection_at(&mut self, line_idx: usize, x: usize) -> bool {
+        // A selection the press leaves in place builds its text again when
+        // it is next read.
+        self.drop_selectables();
         let Some(point) = self.hit_test(line_idx, x) else {
             return false;
         };
@@ -1426,16 +1466,17 @@ impl Transcript {
         // empty line has no word and no line to take, and leaving the old
         // highlight standing would make it lie about what a copy carries.
         self.text_selection = None;
+        self.drop_selectables();
         let Some(point) = self.hit_test(line_idx, x) else {
             return false;
         };
         // Fall back to what a plain press does, so the gesture still places an
         // anchor a drag can extend from.
         self.text_selection = Some(Selection::press(point));
-        let Some(block) = self.blocks.get(point.block) else {
+        let Some(text) = self.selectable(point.block) else {
             return false;
         };
-        let (start, end) = bounds(&block.selectable, point.offset);
+        let (start, end) = bounds(text, point.offset);
         if start >= end {
             return false;
         }
@@ -1471,6 +1512,9 @@ impl Transcript {
         // A click that never moved is not a selection; a word or line
         // gesture is one even at a single character.
         self.text_selection = self.text_selection.filter(|selection| !selection.is_empty());
+        if self.text_selection.is_none() {
+            self.drop_selectables();
+        }
     }
 
     /// Block and column map of wrapped history line `line_idx`. Rows reach
@@ -1486,8 +1530,8 @@ impl Transcript {
     }
 
     /// A row's text: its slice of the block's selectable text.
-    fn row_text(&self, block: usize, map: CachedLineMap) -> Option<&str> {
-        self.blocks[block].selectable.get(map.byte_start..map.byte_end)
+    fn row_text(&mut self, block: usize, map: CachedLineMap) -> Option<&str> {
+        self.selectable(block)?.get(map.byte_start..map.byte_end)
     }
 
     fn hit_test(&mut self, line_idx: usize, x: usize) -> Option<TextPoint> {
@@ -1508,10 +1552,10 @@ impl Transcript {
         if block < start.block || block > end.block {
             return None;
         }
-        let text = self.row_text(block, map)?;
         // The same chars selected_text copies: the highlight must cover
         // exactly what a copy would carry.
         let (range_start, range_end) = covered_chars(start, end, block, self.blocks.get(block)?.selectable_chars);
+        let text = self.row_text(block, map)?;
         let local_start = range_start.max(map.start).min(map.end);
         let local_end = range_end.min(map.end).max(map.start);
         if local_start >= local_end {
@@ -1533,7 +1577,13 @@ impl Transcript {
         for block_index in start.block..=end.block {
             let block = &self.blocks[block_index];
             let (from, to) = covered_chars(start, end, block_index, block.selectable_chars);
-            parts.push(slice_block_chars(block, from, to));
+            // A block the selection covers whole may never have been hit or
+            // painted, so it has no text built.
+            let text = match &block.selectable {
+                Some(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                None => std::borrow::Cow::Owned(lines_to_plain(block.source_lines())),
+            };
+            parts.push(slice_block_chars(block, &text, from, to));
         }
         Some(parts.join("\n\n"))
     }
@@ -1613,11 +1663,11 @@ fn is_rail_line(line: &Line<'static>) -> bool {
 /// joined text except that the two gutter characters at the start of a fence
 /// line are dropped when the slice covers them. The clipboard carries the
 /// code, never the chrome.
-fn slice_block_chars(block: &Block, from: usize, to: usize) -> String {
+fn slice_block_chars(block: &Block, text: &str, from: usize, to: usize) -> String {
     let rails: Vec<bool> = block.source_lines().iter().map(is_rail_line).collect();
     let mut out = String::new();
     let mut pos = 0usize;
-    for (i, line) in block.selectable.split('\n').enumerate() {
+    for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             // The separating newline occupies one character position.
             if pos >= from && pos < to {
@@ -1647,7 +1697,144 @@ fn copy_text_without_chrome(lines: &[Line<'static>]) -> String {
 }
 
 fn lines_to_plain(lines: &[Line<'static>]) -> String {
-    joined_text(lines, |_| false)
+    let mut out = String::new();
+    push_plain(&mut out, lines);
+    out
+}
+
+/// Append the lines' text, a line each, as [`lines_to_plain`] joins it.
+fn push_plain(out: &mut String, lines: &[Line<'static>]) {
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        for span in &line.spans {
+            out.push_str(&span.content);
+        }
+    }
+}
+
+/// Characters in the text [`lines_to_plain`] joins, counted without
+/// joining it.
+fn plain_chars(lines: &[Line<'static>]) -> usize {
+    let chars: usize = lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .map(|span| span.content.chars().count())
+        .sum();
+    chars + lines.len().saturating_sub(1)
+}
+
+/// A find query, lowercased once, and the two buffers a scan reuses for
+/// every block it reads: one for the block's search text and one for that
+/// text lowercased, which only a query or a text that needs it builds.
+struct Find {
+    needle: String,
+    ascii: bool,
+    text: String,
+    lowered: String,
+}
+
+impl Find {
+    fn new(query: &str) -> Self {
+        let needle = query.to_lowercase();
+        Self { ascii: needle.is_ascii(), needle, text: String::new(), lowered: String::new() }
+    }
+
+    /// The line of block `b`'s search text where the query first occurs in
+    /// it, both lowercased by `to_lowercase`. For an ASCII query, lowering
+    /// only the text's ASCII letters, in place, finds the same matches: a
+    /// match is then a run of ASCII characters, since lowercasing turns no
+    /// other character into ASCII but the two [`lowers_into_ascii`] names.
+    /// A text holding either of those, or any other query, is lowercased
+    /// whole into the second buffer and searched there. Either way the
+    /// first buffer keeps every character whitespace or not, as
+    /// [`Transcript::block_preview`] reads it.
+    fn first_match_line(&mut self, b: &Block) -> Option<usize> {
+        b.search_text_into(&mut self.text);
+        let (text, at) = if self.ascii && !lowers_any_into_ascii(&self.text) {
+            lowercase_ascii(&mut self.text);
+            let at = self.text.find(&self.needle)?;
+            (&self.text, at)
+        } else {
+            lowercase_into(&self.text, &mut self.lowered);
+            let at = self.lowered.find(&self.needle)?;
+            (&self.lowered, at)
+        };
+        Some(text.as_bytes()[..at].iter().filter(|&&byte| byte == b'\n').count())
+    }
+}
+
+/// The characters outside ASCII that `to_lowercase` turns into ASCII ones:
+/// the Kelvin sign into `k`, and a capital I with a dot above into `i`
+/// followed by a combining dot.
+fn lowers_into_ascii(ch: char) -> bool {
+    matches!(ch, '\u{212A}' | '\u{130}')
+}
+
+/// Whether `text` holds a character [`lowers_into_ascii`] names. Each
+/// one's encoding ends in a byte (`B0`, `AA`) that few other characters'
+/// do, so the text is searched for those bytes first, a word at a time,
+/// and nearly every text is ruled out at the speed of reading it.
+fn lowers_any_into_ascii(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.contains(&0xB0) || bytes.contains(&0xAA)) && text.contains(lowers_into_ascii)
+}
+
+/// `text.make_ascii_lowercase()`, eight bytes at a time: the release
+/// build optimizes for size, which leaves the standard one a byte at a
+/// time, and that pass was the larger part of a find keystroke.
+fn lowercase_ascii(text: &mut str) {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    // SAFETY: only the bytes `A` to `Z` change, each into its lowercase
+    // letter, so the text stays UTF-8.
+    let bytes = unsafe { text.as_bytes_mut() };
+    // SAFETY: every bit pattern is a valid u64.
+    let (head, words, tail) = unsafe { bytes.align_to_mut::<u64>() };
+    head.make_ascii_lowercase();
+    for word in words {
+        // Per byte: the high bit of `above_z` is set past `Z`, the high bit
+        // of `from_a` from `A` on, both counted on the low seven bits, which
+        // cannot carry into the next byte; `!word` keeps only ASCII bytes.
+        let low = *word & (ONES * 0x7F);
+        let above_z = low + ONES * u64::from(0x7F - b'Z');
+        let from_a = low + ONES * u64::from(0x80 - b'A');
+        let upper = !*word & from_a & !above_z & (ONES * 0x80);
+        // The high bit moved down two is the case bit, 0x20.
+        *word |= upper >> 2;
+    }
+    tail.make_ascii_lowercase();
+}
+
+/// `text.to_lowercase()`, written into `out` so its buffer is reused.
+/// Lowercasing is a character at a time except for a capital sigma, which
+/// lowers by the letters around it, so a text holding one is lowercased
+/// whole.
+fn lowercase_into(text: &str, out: &mut String) {
+    out.clear();
+    if text.contains('Σ') {
+        out.push_str(&text.to_lowercase());
+        return;
+    }
+    out.reserve(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        // A run of ASCII is copied and lowered at once, and the rest of the
+        // text, if ASCII (`is_ascii` reads a word at a time), as one run.
+        let ascii = if rest.is_ascii() {
+            rest.len()
+        } else {
+            rest.bytes().position(|byte| !byte.is_ascii()).unwrap_or(rest.len())
+        };
+        let start = out.len();
+        out.push_str(&rest[..ascii]);
+        lowercase_ascii(&mut out[start..]);
+        let mut chars = rest[ascii..].chars();
+        if let Some(ch) = chars.next() {
+            out.extend(ch.to_lowercase());
+        }
+        rest = chars.as_str();
+    }
 }
 
 /// The lines' text, a line each, without the first span of every line
@@ -2175,6 +2362,43 @@ mod tests {
         assert_eq!(t.selected_text().unwrap(), "alpha beta gamma");
     }
 
+    /// A selection builds the plain text of the blocks it reaches, which
+    /// its highlight and copy read, and frees it when it ends: no block
+    /// keeps a copy of its text for a selection that is not there. A
+    /// selection that covers a block it never touched copies it just the
+    /// same.
+    #[test]
+    fn a_selection_builds_the_text_it_reads_and_frees_it_when_it_ends() {
+        let built = |t: &Transcript| t.blocks.iter().filter(|block| block.selectable.is_some()).count();
+        let mut t = Transcript::new();
+        t.set_width(60);
+        t.push_assistant(vec![Line::from("alpha beta gamma")]);
+        t.push_assistant(vec![Line::from("delta epsilon")]);
+        t.push_assistant(vec![Line::from("zeta eta theta")]);
+        t.wrap_all();
+        assert_eq!(built(&t), 0, "a block built its text with no selection");
+
+        assert!(t.select_word_at(0, 7));
+        t.end_text_selection_at(0, 7);
+        assert_eq!(t.selected_text().unwrap(), "beta");
+        assert_eq!(built(&t), 1);
+        assert!(t.selection_columns(0).is_some());
+
+        // From the first block's last word to the third block's first: the
+        // second block, never hit or painted, is copied whole.
+        assert!(t.begin_text_selection_at(0, 11));
+        t.end_text_selection_at(4, 3);
+        assert_eq!(t.selected_text().unwrap(), "gamma\n\ndelta epsilon\n\nzeta");
+        assert_eq!(built(&t), 2, "the press dropped the word's text and built the ends' own");
+
+        assert!(t.clear_text_selection());
+        assert_eq!(built(&t), 0, "a cleared selection kept the text it built");
+        assert!(t.begin_text_selection_at(0, 3));
+        t.end_text_selection_at(0, 3);
+        assert!(!t.has_text_selection());
+        assert_eq!(built(&t), 0, "a click that selected nothing kept the text it built");
+    }
+
     /// A gesture the user then actually drags is a drag: the release cell
     /// joins the selection, exactly like any other drag.
     #[test]
@@ -2642,9 +2866,11 @@ mod tests {
             t.push_tool(vec![Line::from("✓ cat notes")], "first\n\tsecond 漢字\n".into(), false);
             t.wrap_all();
             for block in &t.blocks {
-                let chars: Vec<char> = block.selectable.chars().collect();
+                let selectable = lines_to_plain(block.source_lines());
+                assert_eq!(selectable.chars().count(), block.selectable_chars, "width {width}");
+                let chars: Vec<char> = selectable.chars().collect();
                 for map in block.cache_maps.iter().flatten() {
-                    let sliced = &block.selectable[map.byte_start..map.byte_end];
+                    let sliced = &selectable[map.byte_start..map.byte_end];
                     let counted: String = chars[map.start..map.end].iter().collect();
                     assert_eq!(sliced, counted, "width {width}");
                 }
@@ -3139,32 +3365,81 @@ mod tests {
         assert_eq!(t.filter_matches("secret_token"), vec![2]);
     }
 
-    /// A find keystroke may not rebuild any block's search text: the cache
-    /// is built exactly once per pushed block, and filtering plus previews
-    /// run entirely against it.
+    /// Find matches exactly the blocks whose search text, lowercased whole
+    /// by `to_lowercase`, contains the lowercased query: what it matched
+    /// when every block kept that lowercase copy. The texts hold the
+    /// characters that lowercase into ASCII, a capital sigma that lowers
+    /// by its neighbours, and characters whose lowercase is longer.
     #[test]
-    fn find_keystrokes_reuse_cached_search_text() {
+    fn find_matches_what_lowercasing_each_block_matches() {
+        let texts = [
+            "Check the LEDGER totals",
+            "temperature 300 \u{212A} and kelvin",
+            "\u{130}stanbul and istanbul",
+            "ΟΔΟΣ and ΣΟΦΙΑ, Σ alone",
+            "ABΣ CDΣE Σ\u{212A}",
+            "Straße STRASSE ǅemal",
+            "plain ascii only",
+            "",
+        ];
         let mut t = Transcript::new();
         t.set_width(80);
-        let before = SEARCH_BUILDS.with(|c| c.get());
-        t.push_user(vec![Line::from("check the ledger")]);
-        t.push_assistant(vec![Line::from("looking at it")]);
-        t.push_tool(vec![Line::from("✓ bash")], "a very long output\nledger ok".into(), true);
-        assert_eq!(
-            SEARCH_BUILDS.with(|c| c.get()) - before,
-            3,
-            "one build per pushed block"
-        );
-        let filtered = SEARCH_BUILDS.with(|c| c.get());
-        for query in ["l", "le", "led", "ledger", "LEDGER", "zzz"] {
-            std::hint::black_box(t.filter_matches(query));
-            std::hint::black_box(t.block_preview(2, query));
+        for text in texts {
+            t.push_assistant(vec![Line::from(text.to_string())]);
         }
-        assert_eq!(
-            SEARCH_BUILDS.with(|c| c.get()),
-            filtered,
-            "a find keystroke rebuilt a block's search text"
-        );
+        t.push_tool(vec![Line::from("✓ bash")], "\x1b[31mred\x1b[0m K\u{212A}\nnext Line".into(), true);
+        t.push_tool(Vec::new(), "only output, no header".into(), false);
+        let reference = |query: &str| -> Vec<usize> {
+            let q = query.to_lowercase();
+            let mut text = String::new();
+            (0..t.blocks.len())
+                .filter(|&i| {
+                    t.blocks[i].search_text_into(&mut text);
+                    text.to_lowercase().contains(&q)
+                })
+                .collect()
+        };
+        for query in [
+            "k", "K", "kk", "kelvin", "300 k", "i", "is", "İs", "i\u{307}", "\u{307}s", "σ", "ς", "οδος", "οδοσ",
+            "σοφια", "Σ ", "ς,", "bς", "bσ", "dσe", "dςe", "σk", "ςk", "ss", "strasse", "ß", "ǆ", "Ǆemal",
+            "ledger", "LEDGER", "red", "[31m", "k\nnext", "header\nonly", "output, no", "zzz", " ", "\n",
+        ] {
+            assert_eq!(t.filter_matches(query), reference(query), "query {query:?}");
+        }
+    }
+
+    /// Lowercasing ASCII a word at a time changes exactly the bytes the
+    /// standard library's byte-at-a-time pass changes, at any alignment.
+    #[test]
+    fn lowercasing_ascii_by_the_word_matches_the_standard_library() {
+        let mut sample: String = (0u8..128).map(char::from).collect();
+        sample.push_str("ÀÉÎõÜ ΣΑΣ İ \u{212A} 漢字 🦀 ZAza@[`{");
+        for skew in 0..16 {
+            let text = format!("{}{sample}{sample}", "Q".repeat(skew));
+            let mut words = text.clone();
+            lowercase_ascii(&mut words);
+            assert_eq!(words, text.to_ascii_lowercase(), "skew {skew}");
+        }
+    }
+
+    /// Exactly two characters outside ASCII lowercase into ASCII ones,
+    /// which is what lets an ASCII query skip lowercasing every other text;
+    /// and lowercasing keeps every character whitespace or not, which is
+    /// what lets a preview find the first line with content in the
+    /// original text.
+    #[test]
+    fn lowercasing_turns_only_two_characters_into_ascii_and_keeps_whitespace() {
+        let mut into_ascii = Vec::new();
+        for ch in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let lowered = ch.to_lowercase();
+            let into = !ch.is_ascii() && lowered.clone().any(|c| c.is_ascii());
+            if into {
+                into_ascii.push(ch);
+            }
+            assert_eq!(lowers_into_ascii(ch), into, "{ch:?}");
+            assert_eq!(ch.is_whitespace(), lowered.clone().all(char::is_whitespace), "{ch:?}");
+        }
+        assert_eq!(into_ascii, ['\u{130}', '\u{212A}']);
     }
 
     /// Find keystroke cost at session scale. Not a correctness test; run with:
@@ -3187,9 +3462,10 @@ mod tests {
         for _ in 0..n {
             std::hint::black_box(t.filter_matches("ledger"));
         }
-        let cached_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
+        let find_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
 
-        // The old shape: rebuild and lowercase every block's text per call.
+        // A naive shape: build and lowercase a new string of every block's
+        // text per call.
         let t0 = Instant::now();
         for _ in 0..n {
             let texts: Vec<String> = t
@@ -3223,7 +3499,7 @@ mod tests {
         }
         let rebuilt_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
         println!(
-            "1500 blocks (~1 MB): cached {cached_ms:.3} ms per keystroke, rebuild {rebuilt_ms:.3} ms"
+            "1500 blocks (~1 MB): find {find_ms:.3} ms per keystroke, a new lowercase string per block {rebuilt_ms:.3} ms"
         );
     }
 
@@ -3246,7 +3522,15 @@ mod tests {
                 ))]);
                 t.push_tool(vec![Line::from("✓ bash")], output.clone(), true);
             }
-            let bytes: usize = t.blocks.iter().map(|b| b.search_lower.len()).sum();
+            let mut text = String::new();
+            let bytes: usize = t
+                .blocks
+                .iter()
+                .map(|b| {
+                    b.search_text_into(&mut text);
+                    text.len()
+                })
+                .sum();
 
             // A keystroke extending "ledge" to "ledger": filter every block,
             // then rebuild the previews for the popup's visible rows on the
@@ -3270,16 +3554,23 @@ mod tests {
             }
             let miss_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
 
+            // A query outside ASCII lowercases every block's text first.
+            let t0 = Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(t.filter_matches("lédger"));
+            }
+            let wide_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
+
             println!(
-                "MEASURE find keystroke {} blocks / {:.1} MB searched: hit+previews {hit_ms:.3} ms, miss {miss_ms:.3} ms",
+                "MEASURE find keystroke {} blocks / {:.1} MB searched: hit+previews {hit_ms:.3} ms, miss {miss_ms:.3} ms, non-ASCII miss {wide_ms:.3} ms",
                 turns * 3,
                 bytes as f64 / 1e6,
             );
         }
     }
 
-    /// The cached preview path must return exactly what the uncached
-    /// implementation returned: rebuild the full text, lowercase per line,
+    /// The preview must return exactly what the reference implementation
+    /// returns: rebuild the full text, lowercase per line,
     /// prefer the first line containing the query, else the first non-empty
     /// line. Includes unicode whose lowercase changes byte lengths.
     #[test]

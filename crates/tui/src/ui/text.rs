@@ -46,6 +46,12 @@ pub fn strip_escapes(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
+    push_stripped(&mut out, text);
+    Cow::Owned(out)
+}
+
+/// Append `text` to `out` as [`strip_escapes`] returns it.
+pub fn push_stripped(out: &mut String, text: &str) {
     let mut kept = 0usize;
     let mut at = 0usize;
     while let Some(found) = text[at..].find('\u{1b}') {
@@ -60,7 +66,6 @@ pub fn strip_escapes(text: &str) -> Cow<'_, str> {
         }
     }
     out.push_str(&text[kept..]);
-    Cow::Owned(out)
 }
 
 /// Byte length of the complete CSI, OSC, or charset designation sequence

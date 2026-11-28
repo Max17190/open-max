@@ -206,8 +206,8 @@ fn push_marathon(app: &mut App, from: usize, blocks: usize) {
 ///
 /// Also asserted in every build: the conversation's part of an idle frame
 /// allocates nothing; the heap this thread holds after the fill, counted by
-/// the test allocator, is at most 600 bytes a row, the larger of the two
-/// builds' measurements below (571, in debug) plus a twentieth, rounded up
+/// the test allocator, is at most 420 bytes a row, the larger of the two
+/// builds' measurements below (394, in debug) plus a twentieth, rounded up
 /// to 10 bytes; and reading the whole
 /// history once, a page at a time from the top, settled as a frame settles
 /// it but not painted, which wraps every block, adds at most 5 MB, about a
@@ -220,6 +220,9 @@ fn push_marathon(app: &mut App, from: usize, blocks: usize) {
 /// idle median 0.074 to 0.075 ms, p99 0.084 ms; scrolling median 0.095 to
 /// 0.096 ms, p99 0.113 to 0.114 ms; scrolling at the top median 0.094 to
 /// 0.096 ms, p99 0.112 ms; 580.6 MB held, 557 bytes a row, and 584.0 MB
+/// after reading every row, while each block kept a lowercase copy of its
+/// text for find and a plain one for selection. With each block holding its
+/// text once: 394.8 MB held, 379 bytes a row (394 in debug), and 397.6 MB
 /// after reading every row. On the transcript before the
 /// row index, with each folded tool card holding its open view and each
 /// block its wrap, scrolling at the top measured p99 1.329 to 1.430 ms,
@@ -338,7 +341,7 @@ fn transcript_frame_p99_at_1m_lines() {
     let claim = format!("a release build holds it to a ratchet of {LINUX_RATCHET_MS} ms until it meets its target");
     assert!(stated.contains(&claim), "docs/development.md does not say \"{claim}\", which this test holds");
     assert_eq!(chat_allocations, 0, "an idle frame of the conversation allocated");
-    assert!(per_row <= 600.0, "the transcript holds {per_row:.0} bytes a row");
+    assert!(per_row <= 420.0, "the transcript holds {per_row:.0} bytes a row");
     assert!(read - held <= 5_000_000, "reading every row once grew the heap by {:.1} MB", mb(read - held));
     for (phase, _) in phases {
         let measured: Vec<_> = stats.iter().filter(|stat| stat.0 == phase).collect();
