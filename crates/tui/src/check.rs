@@ -761,6 +761,7 @@ enum Ran {
     Exited(Option<i32>, String),
     TimedOut,
     Stopped,
+    Unrun(String),
 }
 
 /// Read at most `cap` head bytes and `cap` tail bytes from `path` without
@@ -820,10 +821,13 @@ fn apply_rerun_env(run: &mut tokio::process::Command, out: &Path) {
 #[cold]
 #[inline(never)]
 async fn rerun(project: &Path, command: &str, mark: &Mark, out: &Path, quit: &Notify) -> Ran {
-    let Ok(file) = std::fs::OpenOptions::new().create_new(true).write(true).open(out) else { return Ran::Exited(None, "the harness could not record the output".into()) };
-    let Ok(err) = file.try_clone() else { return Ran::Exited(None, "the harness could not record the output".into()) };
+    let Ok(file) = std::fs::OpenOptions::new().create_new(true).write(true).open(out) else { return Ran::Unrun("the harness could not record the output".into()) };
+    let Ok(err) = file.try_clone() else { return Ran::Unrun("the harness could not record the output".into()) };
     let bash = if cfg!(unix) {
-        system_tool(&["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"], "/bin/bash")
+        system_tool(
+            &["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash", "/run/current-system/sw/bin/bash"],
+            "/bin/sh",
+        )
     } else {
         "bash"
     };
@@ -836,7 +840,7 @@ async fn rerun(project: &Path, command: &str, mark: &Mark, out: &Path, quit: &No
     let held = mark.open();
     let spawned = run.spawn();
     drop(held);
-    let Ok(mut child) = spawned else { return Ran::Exited(None, "bash could not be started".into()) };
+    let Ok(mut child) = spawned else { return Ran::Unrun("the shell could not be started".into()) };
     let pid = child.id();
     let ran = tokio::select! {
         status = child.wait() => status.ok().map(|s| s.code()),
@@ -1206,6 +1210,7 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
                     None if crate::signalled() => break,
                     None => "dropped: a permission rule or hook refuses its command".into(),
                     Some(Ran::Stopped) => break,
+                    Some(Ran::Unrun(why)) => format!("dropped: {why}"),
                     Some(Ran::TimedOut) => "dropped: its command did not finish".into(),
                     Some(ran @ Ran::Exited(..)) if !reproduced(&ran, &field(&objection, "observed"), out_path.as_deref()) => "dropped: its command passed".into(),
                     Some(Ran::Exited(status, output)) => {
@@ -1307,6 +1312,7 @@ async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], 
             None if crate::signalled() => break,
             None => passing.push(json!({ "command": command, "passes": false, "skipped": "refused by permission rule or hook" })),
             Some(Ran::Stopped) => break,
+            Some(Ran::Unrun(why)) => passing.push(json!({ "command": command, "passes": false, "skipped": why })),
             Some(ran) => {
                 let passes = final_passed(&ran, &field(objection, "observed"), out_path.as_deref());
                 passing.push(json!({ "command": command, "passes": passes, "timed_out": matches!(ran, Ran::TimedOut) }));
