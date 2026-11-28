@@ -318,8 +318,9 @@ and the run that writes a key already uses it.
   providers.json entry to it; when `max_tokens` is at its default in
   settings.json and `reasoning_effort` is `high`, `xhigh`, or `max`, the first
   ask starts up to 16,384 within that ceiling while keeping the 4096 reserve as
-  the refusal fallback floor (pure thinking cuts double at most once to 32,768
-  and return to 16,384 once a reply completes, while cut tool calls and cut text
+  the refusal fallback floor (pure thinking cuts stay at 16,384 when cut
+  thinking is kept in context or double at most once to 32,768 when unkept,
+  returning to 16,384 once a reply completes, while cut tool calls and cut text
   still receive four-times room up to the ceiling). To raise every request's first ask regardless of
   effort, set it in settings.json: the input budget holds back at most the
   larger of 4096 and an eighth of the window for it, and a request asks for
