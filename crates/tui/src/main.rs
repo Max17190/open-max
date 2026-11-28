@@ -2860,6 +2860,13 @@ pub fn heap_bytes() -> (isize, isize) {
     alloc_count::BYTES.with(std::cell::Cell::get)
 }
 
+/// Start the peak [`heap_bytes`] reports over, from what the thread holds
+/// now, so a test can measure the peak of one stretch of its work.
+#[cfg(test)]
+pub fn reset_heap_peak() {
+    alloc_count::BYTES.with(|bytes| bytes.set((bytes.get().0, bytes.get().0)));
+}
+
 #[cfg(test)]
 mod alloc_count {
     use std::alloc::{GlobalAlloc, Layout, System};

@@ -3134,16 +3134,19 @@ impl App {
     /// Drop the live stream, the reasoning shown with it and the tail
     /// stitched from both. With the caches empty, `rebuild_tail` would see no
     /// edge to rebuild on, so the tail goes too, or a finished body would
-    /// still paint under the spinner.
+    /// still paint under the spinner. The buffers are freed, not kept for
+    /// the next reply: kept, they held a long reply's text and two copies of
+    /// its wrapped rows for the rest of the session, beside the block it
+    /// became.
     fn clear_live_tail(&mut self) {
-        self.stream_text.clear();
-        self.stream_wrapped.clear();
+        self.stream_text = String::new();
+        self.stream_wrapped = Vec::new();
         self.stream_stable_len = 0;
         self.stream_md.clear();
         self.clear_thinking();
         self.tail_content_len = 0;
         self.tail_stable_len = 0;
-        self.tail_buf.clear();
+        self.tail_buf = Vec::new();
     }
 
     fn clear_thinking(&mut self) {
@@ -5011,6 +5014,9 @@ fn is_shift_tab(key: &KeyEvent) -> bool {
     key.code == KeyCode::BackTab
         || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
 }
+
+#[cfg(test)]
+mod held_memory_tests;
 
 #[cfg(test)]
 mod interaction_tests;
