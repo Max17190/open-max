@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods)]
+mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -314,4 +315,62 @@ async fn custom_endpoint_rejections_keep_the_backend_error_without_changing_effo
             "high"
         );
     }
+}
+
+#[tokio::test]
+async fn high_effort_raises_default_first_ask_and_falls_back_to_reserve_on_refusal() {
+    use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
+
+    let sse_ok = (
+        200u16,
+        "text/event-stream",
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"done"},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ),
+    );
+    let refused = (
+        400u16,
+        "application/json",
+        json!({"error":{"message":"max_tokens exceeds server limit"}}).to_string(),
+    );
+
+    let run_case = |effort: Option<&'static str>, replies: Vec<(u16, &'static str, String)>| async move {
+        let (url, requests) = common::recording_http_script(replies).await;
+        let scratch = Scratch::new();
+        let (data, project) = (scratch.0.join("data"), scratch.0.join("project"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let mut settings = json!({"provider": "fixture", "model": "m", "max_tokens": 4096});
+        if let Some(level) = effort {
+            settings["reasoning_effort"] = json!(level);
+        }
+        sessions::write_atomic(&data.join("settings.json"), settings.to_string()).unwrap();
+        sessions::write_atomic(
+            &data.join("providers.json"),
+            json!({"providers":{"fixture":{"base_url":url,"api_key":"fixture-key","models":[{"id":"m","context_tokens":1_048_576,"max_tokens":131_072}]}}}).to_string(),
+        ).unwrap();
+        open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+        let (core, mut rx) = Core::new(data).unwrap();
+        let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+        let events = common::drive_turn(&core, &mut rx, &id, &project, "solve").await;
+        common::close(&core, &id).await;
+        let limits: Vec<u64> = requests.lock().unwrap().iter()
+            .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
+            .collect();
+        (limits, events)
+    };
+
+    // High effort opens at 131,072; Medium stays at 4096; a 400 refusal falls back to 4096.
+    let (high_limits, high_events) = run_case(Some("high"), vec![sse_ok.clone()]).await;
+    assert_eq!(high_limits, vec![131_072]);
+    assert!(high_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+
+    let (med_limits, _) = run_case(Some("medium"), vec![sse_ok.clone()]).await;
+    assert_eq!(med_limits, vec![4096]);
+
+    let (fallback_limits, fallback_events) = run_case(Some("max"), vec![refused, sse_ok]).await;
+    assert_eq!(fallback_limits, vec![131_072, 4096]);
+    assert!(fallback_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }
