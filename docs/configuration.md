@@ -650,8 +650,8 @@ it is writes nothing.
 
 `/permissions` opens a picker; `/permissions
 auto|ask|readonly` selects directly. The approval card also offers **Auto for
-project**. A card left unanswered for 10 minutes declines the call as timed
-out, and the model is told to stop and summarize what it was about to do. To
+project**, which asks again: a second **a** saves it. A card left unanswered
+for 10 minutes declines the call as timed out, and the model is told to stop and summarize what it was about to do. To
 stop being asked about one command, such as `cargo test`, add an `allow` rule
 for it in `.openmax/permissions.toml` and approve the file with
 `openmax --approve .openmax/permissions.toml` (see
