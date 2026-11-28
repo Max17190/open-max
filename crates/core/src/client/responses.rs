@@ -151,16 +151,24 @@ fn replay_message(item: &Value) -> Value {
     Value::Object(out)
 }
 
+/// A message's output text and refusals in order, and whether it refused.
+fn message_text(parts: &[Value]) -> (String, bool) {
+    let (mut text, mut refused) = (String::new(), false);
+    for part in parts {
+        let key = match part["type"].as_str() { Some("output_text") => "text", Some("refusal") => "refusal", _ => continue };
+        refused |= key == "refusal";
+        text.push_str(part[key].as_str().unwrap_or_default());
+    }
+    (text, refused)
+}
+
 fn visible_matches(items: &[Value], message: &ChatMessage) -> bool {
     let (mut text, mut calls) = (String::new(), Vec::new());
     for item in items {
         match item["type"].as_str() {
             Some("message") => {
                 let Some(parts) = item["content"].as_array().filter(|_| item["role"] == "assistant") else { return false };
-                for part in parts {
-                    let key = match part["type"].as_str() { Some("output_text") => "text", Some("refusal") => "refusal", _ => continue };
-                    text.push_str(part[key].as_str().unwrap_or_default());
-                }
+                text.push_str(&message_text(parts).0);
             }
             Some("function_call") => calls.push(item),
             Some("reasoning") => {}
@@ -190,10 +198,9 @@ fn complete(value: &Value) -> Result<CompletionResult, String> {
         }
         match item["type"].as_str() {
             Some("message") => {
-                for part in item["content"].as_array().ok_or("invalid Responses message")? {
-                    let key = match part["type"].as_str() { Some("output_text") => "text", Some("refusal") => { result.finish_reason = "refusal".into(); "refusal" } _ => continue };
-                    result.content.push_str(part[key].as_str().unwrap_or_default());
-                }
+                let (text, refused) = message_text(item["content"].as_array().ok_or("invalid Responses message")?);
+                result.content.push_str(&text);
+                if refused { result.finish_reason = "refusal".into(); }
                 has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
                 if stage >= 1 { interleaved = true; }
                 stage = 1;
@@ -247,12 +254,9 @@ fn cut(items: Value, streamed: String, usage: &Value) -> CompletionResult {
         match item["type"].as_str() {
             Some("message") => {
                 let Some(parts) = item["content"].as_array() else { continue };
-                let before = result.content.len();
-                for part in parts {
-                    let key = match part["type"].as_str() { Some("output_text") => "text", Some("refusal") => "refusal", _ => continue };
-                    result.content.push_str(part[key].as_str().unwrap_or_default());
-                }
-                if result.content.len() > before {
+                let text = message_text(parts).0;
+                result.content.push_str(&text);
+                if !text.is_empty() {
                     has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
                     if stage >= 1 { interleaved = true; }
                     stage = 1;
