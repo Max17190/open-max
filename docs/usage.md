@@ -227,7 +227,7 @@ saved for `.worktrees`, names that directory too, and its command selects
 `--second-look`, with one `-p` in `auto`, checks a run whose turn ends with
 status 0. A new session in the same project gets the prompt, the paths the run
 changed, their diff (cut at 4 KB) and the run's final message, never its
-reasoning or its calls, runs focused checks in one bounded turn (at most six
+reasoning or its calls, runs focused checks in one bounded turn (at most ten
 requests) using a folder of its own under the temporary directory
 (`openmax-check/<id>`), and appends each concrete failure to `objections.jsonl`
 there. With no model call, Open Max then stops every process the check started,
