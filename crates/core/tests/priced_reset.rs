@@ -165,7 +165,7 @@ async fn priced_cliff_falls_back_to_action_skeleton_on_summary_error() {
 }
 
 /// Before any workspace edit (including /tmp and /dev/tcp redirects), or below
-/// the 48k token floor, priced cliff never triggers even when rent exceeds cost.
+/// the 36k token floor, priced cliff never triggers even when rent exceeds cost.
 #[tokio::test]
 async fn priced_cliff_respects_edit_gate_and_min_token_floor() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
@@ -179,7 +179,7 @@ async fn priced_cliff_respects_edit_gate_and_min_token_floor() {
     assert_eq!(asks(&requests), Vec::<usize>::new());
     assert_eq!(compacted_count(&events), 0, "non-workspace redirects must not unlock cliff");
 
-    // Below the 48k real-token floor (~24k seeded), even after a real edit + rent, cliff stays off.
+    // Below the 36k real-token floor (~24k seeded), even after a real edit + rent, cliff stays off.
     let small_turn = vec![
         tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 28_000),
         tool_reply("b1", "bash", json!({"command": "echo step-1"}), 28_000),
@@ -187,9 +187,21 @@ async fn priced_cliff_respects_edit_gate_and_min_token_floor() {
         tool_reply("b3", "bash", json!({"command": "echo step-3"}), 28_000),
         text_reply("done", 28_000),
     ];
-    let (small_reqs, small_events) = run_seeded("fixture", Some(prices), None, seed(12), small_turn).await;
+    let (small_reqs, small_events) = run_seeded("fixture", Some(prices.clone()), None, seed(12), small_turn).await;
     assert_eq!(asks(&small_reqs), Vec::<usize>::new());
-    assert_eq!(compacted_count(&small_events), 0, "below 48k floor must not cliff");
+    assert_eq!(compacted_count(&small_events), 0, "below 36k floor must not cliff");
+
+    // Above the 36k real-token floor (~40k seeded), post-edit rent triggers cliff once break-even is reached.
+    let medium_turn = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 40_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 40_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 40_000),
+        text_reply("Notes: a.txt updated in medium context.", 40_000),
+        text_reply("done", 12_000),
+    ];
+    let (med_reqs, med_events) = run_seeded("fixture", Some(prices), None, seed(20), medium_turn).await;
+    assert_eq!(asks(&med_reqs), vec![3], "medium ~40k context above 36k floor should cliff once rent pays for it");
+    assert_eq!(compacted_count(&med_events), 1);
 }
 
 /// `compaction_max_resets` disables priced cliff at 0 and caps it at 1, and a

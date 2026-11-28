@@ -805,7 +805,7 @@ const DEFAULT_MAX_PRICED_RESETS: u32 = 2;
 /// Default tail keep target (real tokens) for a priced cliff cut when `compaction_keep_tokens` is unset.
 const CLIFF_KEEP_TOKENS: usize = 8_000;
 /// Minimum real-token context before a priced cliff cut may fire.
-const CLIFF_MIN_TOKENS: usize = 48_000;
+const CLIFF_MIN_TOKENS: usize = 36_000;
 /// Executed tool rounds required after any cut before another priced cliff may fire.
 const CLIFF_COOLDOWN_REQS: u32 = 8;
 /// Expected output tokens of the cached-prefix handoff notes request.
