@@ -8541,6 +8541,50 @@ echo run >> {}
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The stale flusher's timer fires only for a batch it has to flush. A
+    /// push that flushes the batch first drops the flusher's deadline, so a
+    /// stream steady enough to flush on its own pushes never fires it for
+    /// nothing; it fired for an empty batch whenever a push flushed just
+    /// ahead of it, a third of its fires while a reply streamed at 500
+    /// tokens a second, each a wakeup of the process. Paused time: deltas
+    /// land 0.7 to 1.9 ms apart, irregular the way network reads are, for
+    /// two seconds, and the test counts the fires that found nothing to
+    /// flush. Every delta must still reach the UI.
+    #[tokio::test(start_paused = true)]
+    async fn the_stale_flusher_fires_for_an_empty_batch_zero_times() {
+        use crate::state::Core;
+        use crate::stream::IDLE_FIRES;
+
+        let dir = std::env::temp_dir().join(format!("openmax-idle-fires-{}", uuid::Uuid::new_v4()));
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let batcher = Arc::new(StdMutex::new(TokenBatcher::new(core.clone(), "s".into())));
+        let flusher = spawn_stale_flusher(&batcher);
+        IDLE_FIRES.with(|n| n.set(0));
+        let (mut deltas, mut gap) = (0, 700u64);
+        let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < end {
+            batcher.lock().unwrap().push(StreamDelta::Content("x".into()));
+            deltas += 1;
+            gap = 700 + (gap * 7 + 300) % 1_200;
+            tokio::time::sleep(Duration::from_micros(gap)).await;
+        }
+        // Quiet: the stale tail flushes on the flusher's own deadline.
+        tokio::time::sleep(FLUSH_INTERVAL * 2).await;
+        flusher.abort();
+        let idle = IDLE_FIRES.with(|n| n.get());
+        let (mut streamed, mut events) = (0, 0);
+        while let Ok(env) = rx.try_recv() {
+            if let AgentEvent::Token { text } = env.event {
+                streamed += text.len();
+                events += 1;
+            }
+        }
+        println!("MEASURE the_stale_flusher_fires_for_an_empty_batch_zero_times idle_fires={idle} over {deltas} deltas in {events} batches; bound 0");
+        assert_eq!(streamed, deltas, "every delta reaches the UI");
+        assert_eq!(idle, 0, "the stale flusher fired {idle} times with nothing to flush");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The tail of a streamed reply must not wait for the stream to end: a
     /// delta that lands inside the batch window is flushed only when the next
     /// delta arrives, so when the deltas stop - the model switching to
