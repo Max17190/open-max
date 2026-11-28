@@ -983,7 +983,7 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
 /// the tests whose targets it does not meet with room, listed in its matrix
 /// entry, held here and named in docs/development.md, so moving a test between the
 /// two is a change to this test too: the harness time per tool round on
-/// both runners, and the transcript frame's p99 on macOS. libtest selects
+/// both runners, and the transcript and streaming frames' p99 on macOS. libtest selects
 /// and skips tests by substring, so no other name in a thesis source may
 /// hold a reported one. Every command runs in release, one test at a time,
 /// printing what it measured, under a timeout, and the gate's even when the
@@ -1119,7 +1119,7 @@ fn the_thesis_gates_run_in_release_on_both_runners() {
         reported,
         [
             ("ubuntu-latest", "harness_time_per_tool_round"),
-            ("macos-latest", "harness_time_per_tool_round transcript_frame_p99_at_100k_lines transcript_frame_p99_at_1m_lines"),
+            ("macos-latest", "harness_time_per_tool_round transcript_frame_p99_at_100k_lines transcript_frame_p99_at_1m_lines streaming_tail_frame_p99_at_10k_lines"),
         ],
         "the thesis tests a runner reports instead of gating changed"
     );
@@ -1151,7 +1151,7 @@ fn the_thesis_gates_run_in_release_on_both_runners() {
     let stated = std::fs::read_to_string(repo().join("docs/development.md")).unwrap();
     assert!(
         stated.contains(
-            "`harness_time_per_tool_round` (target 250 us) on both runners and `transcript_frame_p99_at_100k_lines` (target 0.5 ms) and `transcript_frame_p99_at_1m_lines` (target 0.25 ms) on macOS"
+            "`harness_time_per_tool_round` (target 250 us) on both runners and `transcript_frame_p99_at_100k_lines` (target 0.5 ms), `transcript_frame_p99_at_1m_lines` (target 0.25 ms) and `streaming_tail_frame_p99_at_10k_lines` (target 0.5 ms) on macOS"
         ),
         "docs/development.md does not name the thesis tests each runner reports instead of gating"
     );
@@ -4061,7 +4061,7 @@ mod first_frame {
 
     /// A pseudo-terminal of `cols` by `rows`: the controller end the test
     /// keeps and the terminal end the child gets, both close-on-exec.
-    fn pseudo_terminal(cols: u16, rows: u16) -> (File, File) {
+    pub fn pseudo_terminal(cols: u16, rows: u16) -> (File, File) {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
         // ptsname answers in one static buffer.
@@ -5654,4 +5654,604 @@ fn one_command_from_a_fresh_install_answers_locally_in_under_a_second() {
         runs.len()
     );
     assert!(median < bound, "median {median:?}, runs {runs:?}");
+}
+
+/// Key to echo while a reply streams: every key typed into the composer
+/// while the reply streams in at about 500 tokens a second reaches the
+/// screen, and on the reference machine's class its echo is as quick as it
+/// was measured.
+///
+/// Method: the binary (`live::Session`) in a 120x40 pseudo-terminal
+/// that is its controlling terminal, as a terminal emulator starts it,
+/// against a loopback endpoint (`live::endpoint`) whose reply streams 4
+/// bytes of markdown every 2 ms until the test stops it. The test answers
+/// the terminal probe as a terminal without the keyboard protocol does,
+/// waits for the output to stay quiet for 200 ms after it, starts the turn
+/// and waits for the reply's first words on screen. Then it types 300 keys
+/// (60 in debug), `Q`, a letter the reply never holds: each 6 ms after the
+/// echo of the one before it, past the 5.5 ms frame cap, so each is typed
+/// as a person types and not coalesced as a paste is, and each timed from
+/// its write to the read that brings a `Q` back, up to 5 seconds. The reply
+/// is still streaming when the last key is typed, or the test fails. A key
+/// that does not echo within 5 seconds is dropped; once the reply ends, the
+/// screen, replayed from everything the session wrote, must hold exactly as
+/// many `Q`s as keys typed, all in the composer. Asserted in every build:
+/// zero keys dropped. Prints the echo's median, p99 and slowest.
+///
+/// A release build on the reference machine's class, an Apple M5, also
+/// holds the echo's median under a ratchet: the median of the medians of 6
+/// runs on this tree with other builds running (load average 4.2 to 4.5 on
+/// its 10 cores), 130 to 151 us, 140 us, plus a tenth, rounded up to 10 us.
+/// A median over it is measured again, up to 3 measurements in all, and the
+/// echo fails only when each one is over, since a burst of other work slows
+/// a measurement or two where a change that adds work slows every one. The
+/// ratchet reaches a measurement only where the machine had fewer runnable
+/// threads than cores, its 1-minute load average under its core count when
+/// the measurement ended: past that the scheduler, not the session, decides
+/// when a key is read, and the echo is reported and not asserted. The p99
+/// there measured 0.29 to 0.57 ms, which other work on the machine decides,
+/// so it is printed and not asserted.
+#[cfg(unix)]
+#[test]
+fn typing_while_a_reply_streams_drops_zero_keys() {
+    const KEYS: usize = if cfg!(debug_assertions) { 60 } else { 300 };
+    const MEASURED_US: u64 = 140;
+    const RATCHET: Duration = Duration::from_micros((MEASURED_US * 11).div_ceil(10).next_multiple_of(10));
+    const MEASUREMENTS: usize = 3;
+    let stated = std::fs::read_to_string(repo().join("docs/development.md")).unwrap();
+    let claim = format!("holds the echo's median under a ratchet of {} us", RATCHET.as_micros());
+    assert!(stated.contains(&claim), "docs/development.md does not say \"{claim}\", which this test holds");
+    let asserted = first_frame::reference_machine() && !cfg!(debug_assertions);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    // Each measurement's echo median, and whether the ratchet reaches it.
+    let mut measurements = Vec::new();
+    loop {
+        let (dropped, mut echoes) = live::type_while_streaming(KEYS);
+        let mut load = [0f64; 1];
+        // SAFETY: one sample into a buffer of one.
+        let sampled = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1;
+        echoes.sort();
+        let (median, p99) = (echoes[echoes.len() / 2], echoes[(echoes.len() - 1) * 99 / 100]);
+        let reached = sampled && load[0] < cores;
+        measurements.push((median, reached));
+        println!(
+            "MEASURE typing_while_a_reply_streams_drops_zero_keys {dropped} of {KEYS} keys dropped (bound 0); echo \
+             median {median:?} p99 {p99:?} slowest {:?}; ratchet {RATCHET:?} on the median, {} (load average {:.2} \
+             on {cores} cores; {})",
+            echoes[echoes.len() - 1],
+            match (asserted, reached) {
+                (true, true) => "asserted: the reference machine's class in a release build",
+                (true, false) => "not asserted: more runnable threads than cores",
+                (false, _) => "not asserted: not a release build on the reference machine's class",
+            },
+            load[0],
+            if cfg!(debug_assertions) { "debug" } else { "release" }
+        );
+        assert_eq!(dropped, 0, "{dropped} of {KEYS} keys typed while a reply streamed never reached the screen");
+        let holds = |(median, reached): &(Duration, bool)| *reached && *median <= RATCHET;
+        if !asserted || measurements.iter().any(holds) || measurements.len() == MEASUREMENTS {
+            break;
+        }
+    }
+    let reached: Vec<Duration> = measurements.iter().filter(|(_, reached)| *reached).map(|(median, _)| *median).collect();
+    assert!(
+        !asserted || reached.is_empty() || reached.iter().any(|median| *median <= RATCHET),
+        "the echo's median while a reply streams is over its ratchet of {RATCHET:?} in each measurement the ratchet \
+         reaches: {measurements:?}"
+    );
+}
+
+/// An idle session writes nothing and paints nothing, with or without a long
+/// history behind it.
+///
+/// Method: the binary in a 120x40 pseudo-terminal against a
+/// loopback endpoint, as `typing_while_a_reply_streams_drops_zero_keys`
+/// starts it. Once the session has asked the terminal probe, the last thing
+/// it writes as it starts, and its output has stayed quiet for 200 ms after
+/// the answer, the test reads what it writes for 300 ms. Then it starts
+/// a turn whose reply is 5,000 lines of markdown at once, waits for the
+/// endpoint to finish it, then for the output to stay quiet for 200 ms with
+/// the reply's last line on screen and no spinner (which repaints every 120
+/// ms while a turn runs), and reads for 300 ms more. Asserted in every build: zero bytes
+/// written, and so zero frames, in each window. Prints the bytes and frames
+/// (synchronized updates opened) of each.
+#[cfg(unix)]
+#[test]
+fn an_idle_session_writes_zero_bytes_with_or_without_history() {
+    const WINDOW: Duration = Duration::from_millis(300);
+    let reply: String = (0..5_000).map(|n| format!("History line {n} of the reply, with `code` and **bold**.\n\n")).collect();
+    let (base_url, finished) = live::endpoint(vec![live::Reply::Burst(reply)]);
+    let mut session = live::Session::start("idle", &base_url);
+    session.settle(Duration::from_millis(200));
+    let empty = session.window(WINDOW);
+    session.type_keys(b"go\r");
+    let sent = session.read_until(Duration::from_secs(20), |_| finished.load(std::sync::atomic::Ordering::SeqCst) == 1);
+    assert!(sent.is_some(), "the endpoint never finished the reply");
+    // Settled once the screen shows the reply's last line and no spinner.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        session.settle(Duration::from_millis(200));
+        let screen = live::screen(&session.out);
+        if screen.iter().any(|row| row.contains("History line 4999")) && !screen.iter().any(|row| row.contains("esc to cancel")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the turn never ended with the reply's last line on screen: {screen:#?}");
+    }
+    let history = session.window(WINDOW);
+    let (bytes, frames) = (empty.0 + history.0, empty.1 + history.1);
+    println!(
+        "MEASURE an_idle_session_writes_zero_bytes_with_or_without_history {bytes} bytes and {frames} frames in two \
+         {WINDOW:?} windows (bound 0): empty session {} bytes {} frames; after a 5,000-line reply {} bytes {} frames",
+        empty.0, empty.1, history.0, history.1
+    );
+    assert_eq!((bytes, frames), (0, 0), "an idle session wrote to its terminal: empty {empty:?}, with history {history:?}");
+}
+
+/// Enter shows the prompt in the transcript in the first frame after it.
+///
+/// Method: the binary in a 120x40 pseudo-terminal against a
+/// loopback endpoint, as `typing_while_a_reply_streams_drops_zero_keys`
+/// starts it. Once its output has stayed quiet for 200 ms, the test types a
+/// prompt in one write, waits for the composer to show it and the output to
+/// stay quiet for 50 ms, and presses Enter. It then reads frame by frame (each synchronized update
+/// closed), replaying everything the session wrote onto a screen after
+/// each, until a row above the composer holds the prompt. Asserted in every
+/// build: that is the first frame after Enter. Prints the frames and the
+/// time from Enter's write to the read that brought that frame's end.
+#[cfg(unix)]
+#[test]
+fn enter_shows_the_prompt_within_one_frame() {
+    const PROMPT: &str = "trace the refund that is counted twice";
+    let (base_url, _) = live::endpoint(vec![live::Reply::Burst("Found it.".to_string())]);
+    let mut session = live::Session::start("enter", &base_url);
+    session.settle(Duration::from_millis(200));
+    session.type_keys(PROMPT.as_bytes());
+    let typed = |out: &[u8]| live::screen(out).iter().rev().take(3).any(|row| row.contains(PROMPT));
+    assert!(session.read_until(Duration::from_secs(20), typed).is_some(), "the prompt never showed in the composer");
+    session.settle(Duration::from_millis(50));
+    let from = session.out.len();
+    let pressed = Instant::now();
+    session.type_keys(b"\r");
+    let (mut frames, mut shown) = (0, None);
+    let mut scanned = from;
+    while shown.is_none() && frames < 10 {
+        let Some(read) = session.read_until(Duration::from_secs(10), |out| live::find(&out[scanned..], live::FRAME_END).is_some())
+        else {
+            break;
+        };
+        while let Some(at) = live::find(&session.out[scanned..], live::FRAME_END) {
+            scanned += at + live::FRAME_END.len();
+            frames += 1;
+            let screen = live::screen(&session.out[..scanned]);
+            let composer = screen.iter().rposition(|row| row.starts_with('╭')).unwrap_or(screen.len());
+            if screen[..composer].iter().any(|row| row.contains(PROMPT)) {
+                shown = Some(read - pressed);
+                break;
+            }
+        }
+    }
+    let shown = shown.unwrap_or_else(|| {
+        panic!("no frame of {frames} after Enter showed the prompt above the composer: {:?}", live::screen(&session.out))
+    });
+    println!(
+        "MEASURE enter_shows_the_prompt_within_one_frame {frames} frames from Enter to the prompt in the transcript \
+         (bound 1), {shown:?} from Enter's write ({})",
+        if cfg!(debug_assertions) { "debug" } else { "release" }
+    );
+    assert_eq!(frames, 1, "the prompt reached the transcript {frames} frames after Enter");
+}
+
+/// `scripts/tui-report.sh` runs the steady-state gates and prints what they
+/// measured, for a maintainer or a workflow to read on a release build. It
+/// builds release harnesses, so this does not run it to the end: it holds
+/// the gates the script names to the four docs/development.md describes,
+/// each a test of the target the script runs it from (the binary's
+/// `thesis_frames` module, or tests/thesis.rs), and holds that the script
+/// refuses arguments it does not take before it builds anything.
+#[cfg(unix)]
+#[test]
+fn the_tui_report_runs_the_steady_state_gates() {
+    let text = std::fs::read_to_string(repo().join("scripts/tui-report.sh")).unwrap();
+    let gates: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix('"')?.split_once(':'))
+        .filter(|(target, _)| target.starts_with("--"))
+        .collect();
+    let names: Vec<&str> = gates.iter().map(|(_, name)| name.rsplit("::").next().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "streaming_tail_frame_p99_at_10k_lines",
+            "typing_while_a_reply_streams_drops_zero_keys",
+            "an_idle_session_writes_zero_bytes_with_or_without_history",
+            "enter_shows_the_prompt_within_one_frame",
+        ],
+        "scripts/tui-report.sh does not run the steady-state gates"
+    );
+    let source = |path: &str| std::fs::read_to_string(repo().join(path)).unwrap();
+    let stated = source("docs/development.md");
+    for (target, name) in gates {
+        let path = match target {
+            "--bin openmax" => {
+                assert!(name.starts_with("app::thesis_frames::"), "{name} is not in the binary's thesis_frames module");
+                "crates/tui/src/app/thesis_frames.rs"
+            }
+            "--test thesis" => "crates/tui/tests/thesis.rs",
+            other => panic!("scripts/tui-report.sh runs {name} from {other}, a target it does not build"),
+        };
+        let short = name.rsplit("::").next().unwrap();
+        assert!(tests_in(&source(path)).iter().any(|(test, _)| test == short), "{path} has no test {short}");
+        assert!(stated.contains(&format!("`{short}`")), "docs/development.md does not name {short}");
+    }
+    assert!(stated.contains("`scripts/tui-report.sh [--runs N]`"), "docs/development.md does not give the script's usage");
+    for args in [&["--runs", "0"][..], &["--runs", "00"], &["--runs", "two"], &["--jobs"]] {
+        let (code, printed) = ran(script("scripts/tui-report.sh").args(args));
+        assert_eq!(code, Some(2), "scripts/tui-report.sh {args:?} did not refuse its arguments: {printed}");
+    }
+}
+
+/// A session of the binary at a terminal, for the gates above that drive it
+/// as a person does, and the loopback endpoint it talks to.
+#[cfg(unix)]
+mod live {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    pub const FRAME_START: &[u8] = b"\x1b[?2026h";
+    pub const FRAME_END: &[u8] = b"\x1b[?2026l";
+    /// The primary device attributes query, the end of the terminal probe.
+    const DEVICE_QUERY: &[u8] = b"\x1b[c";
+    /// A terminal's answer to it, as one without the keyboard protocol
+    /// answers the whole probe.
+    const DEVICE_ANSWER: &[u8] = b"\x1b[?62;22c";
+    const COLS: u16 = 120;
+    const ROWS: u16 = 40;
+
+    pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// What the endpoint answers a completion request with.
+    pub enum Reply {
+        /// The whole reply in one write.
+        Burst(String),
+        /// The text, 4 bytes every 2 ms and over again from its start,
+        /// until the flag is set.
+        Paced(String, Arc<AtomicBool>),
+    }
+
+    fn chunk(text: &str, finish: Option<&str>) -> String {
+        let chunk = serde_json::json!({"choices": [{"delta": {"content": text}, "finish_reason": finish}]});
+        format!("data: {chunk}\n\n")
+    }
+
+    /// A loopback OpenAI-compatible endpoint that answers the Nth completion
+    /// request with the Nth reply, streamed as server-sent events, and any
+    /// other request with a 404; and the count of replies it has finished.
+    pub fn endpoint(replies: Vec<Reply>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done = finished.clone();
+        let replies = Arc::new(std::sync::Mutex::new(replies.into_iter()));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (replies, done) = (replies.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    let _ = stream.read_exact(&mut vec![0u8; length]);
+                    let reply = if head.starts_with("POST") { replies.lock().unwrap().next() } else { None };
+                    let Some(reply) = reply else {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    };
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                    match reply {
+                        Reply::Burst(text) => {
+                            let _ = stream.write_all(chunk(&text, None).as_bytes());
+                        }
+                        Reply::Paced(text, stop) => {
+                            let started = Instant::now();
+                            let mut sent = 0usize;
+                            while !stop.load(Ordering::SeqCst) {
+                                let at = (sent * 4) % text.len();
+                                if stream.write_all(chunk(&text[at..at + 4], None).as_bytes()).is_err() {
+                                    return;
+                                }
+                                sent += 1;
+                                let due = started + Duration::from_millis(2) * sent as u32;
+                                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                            }
+                        }
+                    }
+                    let finish = format!("{}data: [DONE]\n\n", chunk("", Some("stop")));
+                    let _ = stream.write_all(finish.as_bytes());
+                    done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (base_url, finished)
+    }
+
+    /// The binary at a 120x40 pseudo-terminal that is its controlling
+    /// terminal, with a fresh HOME whose settings name `base_url`, and
+    /// everything it wrote.
+    pub struct Session {
+        child: Child,
+        controller: File,
+        dir: PathBuf,
+        pub out: Vec<u8>,
+        answered: bool,
+    }
+
+    impl Session {
+        pub fn start(tag: &str, base_url: &str) -> Session {
+            use std::os::unix::process::CommandExt;
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("openmax-thesis-live-{tag}-{}-{nonce}", std::process::id()));
+            let (home, project) = (dir.join("home"), dir.join("project"));
+            std::fs::create_dir_all(home.join(".openmax")).unwrap();
+            std::fs::create_dir_all(&project).unwrap();
+            let settings = serde_json::json!({"base_url": base_url, "model": "stub-model", "context_tokens": 1_000_000});
+            std::fs::write(home.join(".openmax/settings.json"), settings.to_string()).unwrap();
+            let (controller, terminal) = super::first_frame::pseudo_terminal(COLS, ROWS);
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_openmax"));
+            cmd.arg("--trust-project")
+                .current_dir(&project)
+                .env("HOME", &home)
+                .env("TERM", "xterm-256color")
+                .env("OPENMAX_NO_UPDATE_CHECK", "1")
+                .env_remove("OPENMAX_API_KEY")
+                .env_remove("OPENMAX_SESSION")
+                .env_remove("OPENMAX_PERF")
+                // --trust-project is a human's grant; the test attests to it.
+                .env("OPENMAX_HUMAN_ATTEST", "1")
+                .stdin(terminal.try_clone().unwrap())
+                .stdout(terminal.try_clone().unwrap())
+                .stderr(Stdio::null());
+            // SAFETY: setsid and the ioctl are async-signal-safe, and the
+            // closure touches nothing else between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().unwrap();
+            drop(cmd);
+            drop(terminal);
+            Session { child, controller, dir, out: Vec::new(), answered: false }
+        }
+
+        /// Read what the session writes until `done` holds for all of it or
+        /// `within` has passed, answering the terminal probe on the way, and
+        /// return when the read that made `done` hold returned.
+        pub fn read_until(&mut self, within: Duration, done: impl Fn(&[u8]) -> bool) -> Option<Instant> {
+            let deadline = Instant::now() + within;
+            loop {
+                if done(&self.out) {
+                    return Some(Instant::now());
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                if let Some(read) = self.read_some(left) {
+                    if done(&self.out) {
+                        return Some(read);
+                    }
+                }
+            }
+        }
+
+        /// One read of what is there within `wait`, and when it returned.
+        fn read_some(&mut self, wait: Duration) -> Option<Instant> {
+            let mut fd = libc::pollfd { fd: self.controller.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ms = wait.as_millis().clamp(1, 1_000) as i32;
+            // SAFETY: one valid pollfd for the duration of the call.
+            if unsafe { libc::poll(&mut fd, 1, ms) } <= 0 {
+                return None;
+            }
+            let mut buf = [0u8; 64 * 1024];
+            let n = self.controller.read(&mut buf).unwrap_or_else(|e| panic!("the session closed its terminal: {e}"));
+            assert!(n > 0, "the session closed its terminal");
+            let read = Instant::now();
+            self.out.extend_from_slice(&buf[..n]);
+            if !self.answered && find(&self.out, DEVICE_QUERY).is_some() {
+                self.answered = true;
+                self.controller.write_all(DEVICE_ANSWER).unwrap();
+            }
+            Some(read)
+        }
+
+        /// Read until the terminal probe, the last thing a session writes as
+        /// it starts (after its first frame, the terminal modes it sets and
+        /// the session's own first frame), has been answered, then until
+        /// nothing has been written for `quiet`, failing past 20 seconds.
+        pub fn settle(&mut self, quiet: Duration) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !self.answered {
+                assert!(Instant::now() < deadline, "no terminal probe: {:?}", String::from_utf8_lossy(&self.out));
+                self.read_some(deadline.saturating_duration_since(Instant::now()));
+            }
+            let mut last = Instant::now();
+            while last.elapsed() < quiet {
+                assert!(Instant::now() < deadline, "the session's output never stayed quiet for {quiet:?}");
+                if self.read_some(quiet.saturating_sub(last.elapsed())).is_some() {
+                    last = Instant::now();
+                }
+            }
+        }
+
+        /// Read for `span`: the bytes written and the frames opened.
+        pub fn window(&mut self, span: Duration) -> (usize, usize) {
+            let from = self.out.len();
+            let end = Instant::now() + span;
+            while Instant::now() < end {
+                self.read_some(end.saturating_duration_since(Instant::now()));
+            }
+            let written = &self.out[from..];
+            (written.len(), written.windows(FRAME_START.len()).filter(|w| *w == FRAME_START).count())
+        }
+
+        pub fn type_keys(&mut self, keys: &[u8]) {
+            self.controller.write_all(keys).unwrap();
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Start a turn whose reply streams, type `keys` keys while it does, and
+    /// return how many never echoed and the echo time of each that did.
+    pub fn type_while_streaming(keys: usize) -> (usize, Vec<Duration>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut text = String::new();
+        for step in 0..20 {
+            text.push_str(&format!(
+                "Step {step}: the refund path in `reconcile_day` subtracts each refund from the gross total and then \
+                 subtracts it again when the ledger closes the period.\n\n- the regression test replays the refund, \
+                 with **bold** and *italic*\n\n```rust\nlet net = ledger.close_period(gross, &adjustments)?;\n```\n\n"
+            ));
+        }
+        while !text.len().is_multiple_of(4) {
+            text.push(' ');
+        }
+        assert!(!text.contains('Q'), "the reply holds the key typed");
+        let (base_url, finished) = endpoint(vec![Reply::Paced(text, stop.clone())]);
+        let mut session = Session::start("typing", &base_url);
+        session.settle(Duration::from_millis(200));
+        session.type_keys(b"go\r");
+        assert!(
+            session.read_until(Duration::from_secs(20), |out| find(out, b"reconcile_day").is_some()).is_some(),
+            "the reply never reached the screen"
+        );
+        let (mut dropped, mut echoes) = (0, Vec::new());
+        for _ in 0..keys {
+            let quiet = Instant::now() + Duration::from_millis(6);
+            while Instant::now() < quiet {
+                session.read_some(quiet.saturating_duration_since(Instant::now()));
+            }
+            let from = session.out.len();
+            let typed = Instant::now();
+            session.type_keys(b"Q");
+            match session.read_until(Duration::from_secs(5), |out| out[from..].contains(&b'Q')) {
+                Some(echoed) => echoes.push(echoed - typed),
+                None => dropped += 1,
+            }
+        }
+        assert_eq!(finished.load(Ordering::SeqCst), 0, "the reply ended before the last key was typed");
+        stop.store(true, Ordering::SeqCst);
+        // The reply's end, and the spinner's last frame after it.
+        assert!(
+            session.read_until(Duration::from_secs(20), |_| finished.load(Ordering::SeqCst) == 1).is_some(),
+            "the reply never ended"
+        );
+        session.settle(Duration::from_millis(200));
+        let screen = screen(&session.out);
+        let composer = screen.iter().rposition(|row| row.starts_with('╭')).expect("no composer on the screen");
+        let shown: usize = screen.iter().map(|row| row.matches('Q').count()).sum();
+        let in_composer: usize = screen[composer..].iter().map(|row| row.matches('Q').count()).sum();
+        assert_eq!(
+            (shown, in_composer),
+            (keys, keys),
+            "{keys} keys typed, and the screen holds {shown} of them, {in_composer} in the composer: {screen:#?}"
+        );
+        (dropped, echoes)
+    }
+
+    /// The screen that `out` leaves on a 120x40 terminal, a row a string with
+    /// its trailing blanks cut: printable text at the cursor, cursor
+    /// positioning, and the erasures and alternate screen the session uses.
+    /// Every other sequence moves nothing on it.
+    pub fn screen(out: &[u8]) -> Vec<String> {
+        let (cols, rows) = (usize::from(COLS), usize::from(ROWS));
+        let blank = || vec![vec![' '; cols]; rows];
+        let mut grid = blank();
+        let (mut row, mut col) = (0usize, 0usize);
+        let text = String::from_utf8_lossy(out);
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\x1b' => match chars.next() {
+                    Some('[') => {
+                        let mut params = String::new();
+                        let mut last = None;
+                        for c in chars.by_ref() {
+                            if ('\x40'..='\x7e').contains(&c) {
+                                last = Some(c);
+                                break;
+                            }
+                            params.push(c);
+                        }
+                        let n: Vec<usize> = params.split(';').map(|p| p.parse().unwrap_or(1)).collect();
+                        let first = n.first().copied().unwrap_or(1).max(1);
+                        match last {
+                            Some('H') => {
+                                row = first - 1;
+                                col = n.get(1).copied().unwrap_or(1).max(1) - 1;
+                            }
+                            Some('J') if params == "2" || params == "3" => grid = blank(),
+                            Some('h') if params == "?1049" => grid = blank(),
+                            Some('K') => {
+                                if let Some(line) = grid.get_mut(row) {
+                                    line[col.min(cols)..].fill(' ');
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // An OSC runs to BEL or to ESC \.
+                    Some(']') => {
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                '\r' => col = 0,
+                '\n' => row += 1,
+                c if c.is_control() => {}
+                c => {
+                    if let Some(cell) = grid.get_mut(row).and_then(|line| line.get_mut(col)) {
+                        *cell = c;
+                    }
+                    col += 1;
+                }
+            }
+        }
+        grid.into_iter().map(|line| line.into_iter().collect::<String>().trim_end().to_string()).collect()
+    }
 }
