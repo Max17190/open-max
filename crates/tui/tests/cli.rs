@@ -7838,7 +7838,7 @@ fn the_tui_leaves_its_last_answer_and_resume_command_on_the_shell() {
     let added: Vec<&str> = shell.lines().filter(|l| l.contains("openmax:") && !l.contains("openmax: trusted project")).collect();
     assert!(added.is_empty(), "{shell:?}");
 
-    let (shell, status) = tui_until_quit(&project, &home, b"write the notes\r", &[b"notes.md."]);
+    let (shell, status) = tui_until_quit(&project, &home, b"write the notes\r", &[b"notes.md`."]);
     let sessions = home.join(".openmax").join("sessions");
     let ids: Vec<String> = std::fs::read_dir(&sessions)
         .unwrap()
@@ -7855,7 +7855,8 @@ fn the_tui_leaves_its_last_answer_and_resume_command_on_the_shell() {
         lines,
         vec![
             "Wrote the notes.",
-            "Read them with cat notes.md.",
+            // Inline code keeps its backticks, on the screen and here.
+            "Read them with `cat notes.md`.",
             "openmax: the edit and write tools changed 1 file, +3 −0",
             &format!("openmax: resume this session: {} --session {}", openmax_bin(), ids[0]),
         ],

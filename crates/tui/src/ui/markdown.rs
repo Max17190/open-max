@@ -6,7 +6,14 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::theme;
+use crate::ui::text::TAB_WIDTH;
 use crate::ui::transcript::wrap_lines;
+
+/// The style of a fenced block's language label, drawn on the gutter above
+/// the code in the gutter's own gray. Code spans never carry it, so the
+/// transcript's copy paths tell the label line from code by it and drop
+/// it: the clipboard carries the code and not the label.
+pub const FENCE_LABEL: Style = Style::new().fg(theme::DIM);
 
 /// Per-line markdown state carried across source lines: fence status. Both the
 /// batch [`render`] and the incremental [`StreamingMarkdown`] drive lines
@@ -25,14 +32,19 @@ impl LineState {
     }
 }
 
-/// Render one source line, advancing `st`. Returns `None` for fence-marker
-/// lines (```` ``` ````), which emit nothing but toggle fence state. Lines
-/// inside a fence render as plain code behind a dim gutter bar.
+/// Render one source line, advancing `st`. A fence marker (```` ``` ````)
+/// toggles fence state and emits nothing, except an opening one that names
+/// a language, which emits that name on the gutter. Lines inside a fence
+/// render as plain code behind a dim gutter bar.
 pub fn render_line(raw: &str, st: &mut LineState) -> Option<Line<'static>> {
     let trimmed = raw.trim_start();
-    if trimmed.starts_with("```") {
+    if let Some(info) = trimmed.strip_prefix("```") {
         st.in_fence = !st.in_fence;
-        return None;
+        let language = info.split_whitespace().next().filter(|_| st.in_fence)?;
+        return Some(Line::from(vec![
+            Span::styled("│ ", Style::default().fg(theme::DIM)),
+            Span::styled(language.to_string(), FENCE_LABEL),
+        ]));
     }
 
     if st.in_fence {
@@ -59,11 +71,11 @@ pub fn render_line(raw: &str, st: &mut LineState) -> Option<Line<'static>> {
         spans.extend(inline(rest, theme::DIM_ITALIC));
         return Some(Line::from(spans));
     }
-    // Bullets keep their indent.
-    let indent_len = raw.len() - trimmed.len();
+    // Bullets keep their indent, a tab as the cells it is drawn in.
+    let indent = indent_cells(&raw[..raw.len() - trimmed.len()]);
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
         let mut spans = vec![
-            Span::raw(" ".repeat(indent_len)),
+            Span::raw(" ".repeat(indent)),
             Span::styled("• ", Style::default().fg(theme::ACCENT)),
         ];
         spans.extend(inline(&trimmed[2..], Style::default()));
@@ -71,8 +83,8 @@ pub fn render_line(raw: &str, st: &mut LineState) -> Option<Line<'static>> {
     }
 
     let mut spans = Vec::new();
-    if indent_len > 0 {
-        spans.push(Span::raw(" ".repeat(indent_len)));
+    if indent > 0 {
+        spans.push(Span::raw(" ".repeat(indent)));
     }
     spans.extend(inline(trimmed, Style::default()));
     Some(Line::from(spans))
@@ -247,8 +259,14 @@ impl StreamingMarkdown {
     }
 }
 
+/// Cells a line's leading whitespace fills: a tab as [`TAB_WIDTH`], the
+/// width the transcript draws a tab at everywhere else.
+fn indent_cells(lead: &str) -> usize {
+    lead.chars().map(|ch| if ch == '\t' { TAB_WIDTH } else { 1 }).sum()
+}
+
 fn strip_heading(line: &str) -> Option<&str> {
-    for prefix in ["#### ", "### ", "## ", "# "] {
+    for prefix in ["###### ", "##### ", "#### ", "### ", "## ", "# "] {
         if let Some(rest) = line.strip_prefix(prefix) {
             return Some(rest);
         }
@@ -274,7 +292,9 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
         if chars[i] == '`' {
             if let Some(close) = find(&chars, i + 1, "`") {
                 flush(&mut buf, &mut spans);
-                let code: String = chars[i + 1..close].iter().collect();
+                // The span keeps its backticks: a mark that reads on a light
+                // or a dark terminal without a fill, and copies as written.
+                let code: String = chars[i..=close].iter().collect();
                 // The terminal's own foreground (which lifts code out of a
                 // dim quote), no plate and no weight. Reverse video paints a
                 // filled block behind every `--flag` and `PLAN.md`, which
@@ -351,18 +371,19 @@ mod tests {
         let texts = plain(&lines);
         assert_eq!(texts[0], "Title");
         assert_eq!(texts[1], "• item one");
-        assert_eq!(texts[2], "│ fn main() {}");
-        assert_eq!(texts[3], "done");
+        assert_eq!(texts[2], "│ rust");
+        assert_eq!(texts[3], "│ fn main() {}");
+        assert_eq!(texts[4], "done");
     }
 
     #[test]
     fn inline_styles_do_not_lose_text() {
         let lines = render("mix of `code`, **bold**, *italic*, and plain");
-        assert_eq!(plain(&lines)[0], "mix of code, bold, italic, and plain");
+        assert_eq!(plain(&lines)[0], "mix of `code`, bold, italic, and plain");
         let code = lines[0]
             .spans
             .iter()
-            .find(|span| span.content == "code")
+            .find(|span| span.content == "`code`")
             .unwrap();
         assert!(code.style.bg.is_none());
         // Inside a dim quote, code keeps the terminal's own foreground.
@@ -370,7 +391,7 @@ mod tests {
         let code = quoted[0]
             .spans
             .iter()
-            .find(|span| span.content == "PLAN.md")
+            .find(|span| span.content == "`PLAN.md`")
             .unwrap();
         assert_ne!(code.style.fg, Some(theme::DIM));
     }
@@ -381,7 +402,7 @@ mod tests {
     #[test]
     fn inline_code_carries_no_plate_or_weight() {
         let lines = render("run `--recall` before reading `PLAN.md`");
-        for name in ["--recall", "PLAN.md"] {
+        for name in ["`--recall`", "`PLAN.md`"] {
             let span = lines[0]
                 .spans
                 .iter()
@@ -394,6 +415,115 @@ mod tests {
                 "{name} carries heavy emphasis: {:?}",
                 span.style,
             );
+        }
+    }
+
+    /// Every heading level drops its hashes, and a tab indent keeps the
+    /// cells it is drawn in rather than collapsing to one space.
+    #[test]
+    fn every_heading_level_drops_its_hashes_and_a_tab_indent_keeps_its_width() {
+        for level in 1..=6 {
+            let lines = render(&format!("{} Title", "#".repeat(level)));
+            assert_eq!(plain(&lines), ["Title"], "level {level}");
+            assert_eq!(lines[0].spans[0].style, theme::ACCENT_BOLD, "level {level}");
+        }
+        assert_eq!(plain(&render("####### seven")), ["####### seven"]);
+        let tab = " ".repeat(TAB_WIDTH);
+        assert_eq!(
+            plain(&render("\tpara\n\t- item\n \tmixed")),
+            [format!("{tab}para"), format!("{tab}• item"), format!(" {tab}mixed")],
+        );
+    }
+
+    /// An opening fence that names a language shows it on the gutter in the
+    /// label's style; a bare fence and every closing fence show nothing.
+    #[test]
+    fn an_opening_fence_shows_its_language_and_a_closing_one_shows_nothing() {
+        let lines = render("```rust ignore\nfn a() {}\n```\n```\nplain\n```");
+        assert_eq!(plain(&lines), ["│ rust", "│ fn a() {}", "│ plain"]);
+        assert_eq!(lines[0].spans[1].style, FENCE_LABEL);
+        assert_ne!(lines[1].spans[1].style, FENCE_LABEL, "code never carries the label's style");
+    }
+
+    /// A reply that uses every construct the renderer draws, as a model
+    /// writes one: headings at each level, inline code in prose, in a list
+    /// and in a quote, tab indents, and fenced blocks with and without a
+    /// language whose long, indented lines wrap.
+    const SNAPSHOT_REPLY: &str = concat!(
+        "# Cache misses on every request\n",
+        "\n",
+        "## Cause\n",
+        "\n",
+        "The key builder calls `normalize_path` twice, so `cache.get(&key)` never finds the entry the previous request stored under the once-normalized key.\n",
+        "\n",
+        "### Where\n",
+        "#### In the builder\n",
+        "##### Details\n",
+        "###### Notes\n",
+        "\n",
+        "- `src/cache/key.rs` builds the key\n",
+        "  - nested: the second call runs inside `with_prefix`\n",
+        "\t- a tab-indented item keeps its indent\n",
+        "\n",
+        "\tA tab-indented paragraph keeps its indent as well, and wraps under it when it runs long.\n",
+        "\n",
+        "> Check `PLAN.md` before changing the key format.\n",
+        "\n",
+        "```rust\n",
+        "fn build_key(path: &Path) -> Key {\n",
+        "    let normalized = normalize_path(&normalize_path(path)).to_string_lossy();\n",
+        "    let entry = Key::new(normalized.into_owned(), CACHE_VERSION, Duration::from_secs(DEFAULT_TTL_SECONDS));\n",
+        "\tentry.with_prefix(CACHE_PREFIX)\n",
+        "}\n",
+        "```\n",
+        "\n",
+        "```\n",
+        "plain block with no language\n",
+        "```\n",
+        "\n",
+        "Run `cargo test -p cache` to confirm.\n",
+    );
+
+    /// The snapshot of [`SNAPSHOT_REPLY`] in the transcript at `width`, a
+    /// row a line with trailing blanks trimmed.
+    fn snapshot_rows(width: u16) -> String {
+        let mut transcript = crate::ui::transcript::Transcript::new();
+        transcript.set_width(width);
+        transcript.push_assistant(render(SNAPSHOT_REPLY));
+        let rows: Vec<String> =
+            plain(&transcript.lines()).iter().map(|row| row.trim_end().to_string()).collect();
+        rows.join("\n") + "\n"
+    }
+
+    /// A rendered reply reads the same as its committed snapshot at 60, 80
+    /// and 120 columns, and streams to the same rows it renders to in one
+    /// pass. `OPENMAX_WRITE_MARKDOWN_SNAPSHOTS=1` rewrites the snapshots
+    /// (`crates/tui/src/ui/snapshots/`), whose diff then shows the change.
+    #[test]
+    fn a_rendered_reply_matches_its_snapshot_at_60_80_and_120_columns() {
+        let snapshots = [
+            (60, include_str!("snapshots/markdown-60.txt")),
+            (80, include_str!("snapshots/markdown-80.txt")),
+            (120, include_str!("snapshots/markdown-120.txt")),
+        ];
+        let write = std::env::var_os("OPENMAX_WRITE_MARKDOWN_SNAPSHOTS").is_some();
+        for (width, committed) in snapshots {
+            let rows = snapshot_rows(width);
+            if write {
+                let path = format!("{}/src/ui/snapshots/markdown-{width}.txt", env!("CARGO_MANIFEST_DIR"));
+                std::fs::write(path, &rows).unwrap();
+                continue;
+            }
+            assert_eq!(rows, committed, "the reply at {width} columns differs from its snapshot:\n{rows}");
+            for chunk in [1, 5, 12] {
+                let mut out = Vec::new();
+                feed(SNAPSHOT_REPLY, chunk, width).copy_into(&mut out);
+                assert_eq!(
+                    sig(&out),
+                    sig(&wrap_lines(&render(SNAPSHOT_REPLY), width)),
+                    "streaming in {chunk}-byte deltas at {width} columns differs from one pass",
+                );
+            }
         }
     }
 
@@ -489,7 +619,9 @@ mod tests {
             "# Title\n\n- one\n- two\n\nsome **bold** and `code` and *italic* text here\n",
             "intro\n```rust\nfn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n```\ndone\n",
             "```\nplain block line one\nno language given here\n```\ntrailing prose\n",
+            "##### five\n###### six\n\tTabbed `code` para\n\t- tab bullet\n```sh\n\tmake all\n```\n",
             "> a quoted line that is long enough to wrap at a narrow width for sure\n",
+            "```rust\n        let value = compute(input, &config).map(|v| v * 2);\n```\n",
         ];
         for text in samples {
             let batch = wrap_lines(&render(text), 30);

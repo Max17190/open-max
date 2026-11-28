@@ -1,0 +1,33 @@
+Cache misses on every request
+
+Cause
+
+The key builder calls `normalize_path` twice, so `cache.get(&key)` never finds
+the entry the previous request stored under the once-normalized key.
+
+Where
+In the builder
+Details
+Notes
+
+• `src/cache/key.rs` builds the key
+  • nested: the second call runs inside `with_prefix`
+    • a tab-indented item keeps its indent
+
+    A tab-indented paragraph keeps its indent as well, and wraps under it when
+    it runs long.
+
+▎Check `PLAN.md` before changing the key format.
+
+│ rust
+│ fn build_key(path: &Path) -> Key {
+│     let normalized = normalize_path(&normalize_path(path)).to_string_lossy();
+│     let entry = Key::new(normalized.into_owned(), CACHE_VERSION,
+│     Duration::from_secs(DEFAULT_TTL_SECONDS));
+│     entry.with_prefix(CACHE_PREFIX)
+│ }
+
+│ plain block with no language
+
+Run `cargo test -p cache` to confirm.
+

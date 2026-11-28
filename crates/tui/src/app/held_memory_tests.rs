@@ -58,14 +58,16 @@ fn long_reply(lines: usize) -> String {
 /// held before them is the resizes' peak, the terminal's own buffers
 /// included.
 ///
-/// Measured on this tree, the same in every build: 691 bytes a line, and a
-/// peak of 2,574,291 bytes. Before it, each block also kept its text twice
-/// more (a plain copy for selection and a lowercase one for find), the live
-/// tail's buffers outlived the reply, and a rewrap built the new wrap beside
-/// the old one and kept the room of the most rows any width had wrapped it
-/// to: 1,135 bytes a line and a peak of 4,204,406 bytes. The bounds are this
-/// tree's measurements plus a twentieth, rounded up to 10 bytes and to
-/// 10 kB.
+/// Measured when the bounds were set, the same in every build: 691 bytes a
+/// line, and a peak of 2,574,291 bytes. Before it, each block also kept its
+/// text twice more (a plain copy for selection and a lowercase one for
+/// find), the live tail's buffers outlived the reply, and a rewrap built the
+/// new wrap beside the old one and kept the room of the most rows any width
+/// had wrapped it to: 1,135 bytes a line and a peak of 4,204,406 bytes. The
+/// bounds are those measurements plus a twentieth, rounded up to 10 bytes
+/// and to 10 kB. Showing each fenced block's language on a line of its own
+/// and inline code's backticks since then measures 719 bytes a line and a
+/// peak of 2,583,519 bytes.
 #[test]
 fn a_long_reply_holds_at_most_730_bytes_a_line() {
     use open_max_core::types::AgentEvent;
