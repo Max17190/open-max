@@ -362,7 +362,7 @@ mod tests {
         let script = open_max_core::ledger::sha256_hex(SCRIPT.as_bytes());
         let written = std::fs::read(&manifest_path).unwrap();
         let shas = [open_max_core::ledger::sha256_hex(&written), script];
-        open_max_core::ledger::approve_capability(&ctx.data_dir, &ctx.project, &manifest_path, &shas).unwrap();
+        open_max_core::ledger::approve_capability(&ctx.data_dir, &ctx.project, &manifest_path, &shas, None).unwrap();
         let shown = text(&run(&ctx, "true"));
         assert!(shown.contains("the gate here is approved and this process cannot approve a change"), "{shown}");
         assert_eq!(std::fs::read(&manifest_path).unwrap(), written);

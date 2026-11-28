@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use futures_util::StreamExt;
@@ -94,9 +94,7 @@ fn plan_enabled(tokens: &Tokens) -> bool {
 }
 const PLAN_DISABLED: &str = "ChatGPT plan use is disabled; run openmax --chatgpt login with this account label to enable it, or select an API-key provider";
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
+use crate::sessions::unix_now as now;
 
 fn http() -> Result<reqwest::Client, String> {
     static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();

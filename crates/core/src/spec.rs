@@ -1678,13 +1678,13 @@ mod tests {
                 .into_iter()
                 .filter_map(|c| c.sha256),
         );
-        crate::ledger::approve_capability(&data, &root, &hook, &shas).unwrap();
+        crate::ledger::approve_capability(&data, &root, &hook, &shas, None).unwrap();
         // The permissions example grants an `allow`, which is inert in a
         // project file until a human approves it; the human stands in here
         // too, so what --check sees is the installed example, not a half of it.
         let perms = root.join(".openmax/permissions.toml");
         let perms_sha = crate::ledger::sha256_hex(&std::fs::read(&perms).unwrap());
-        crate::ledger::approve_capability(&data, &root, &perms, &[perms_sha]).unwrap();
+        crate::ledger::approve_capability(&data, &root, &perms, &[perms_sha], None).unwrap();
         // The tool example too: an unapproved tool loads but --check says
         // its first call stops for approval (a Warn, not Ok), so the human
         // stands in here as well; what this test asserts is that the spec's
@@ -1696,7 +1696,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|c| c.sha256),
         );
-        crate::ledger::approve_capability(&data, &root, &tool, &tool_shas).unwrap();
+        crate::ledger::approve_capability(&data, &root, &tool, &tool_shas, None).unwrap();
 
         let findings: Vec<_> = crate::doctor::check_at(&root, &data)
             .into_iter()

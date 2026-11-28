@@ -697,7 +697,7 @@ async fn concurrent_refresh_rotates_once_and_failure_retains_or_clears_as_requir
     server.await.unwrap();
     assert_eq!(load(&scratch.0).unwrap().accounts["main"].tokens.as_ref().unwrap().refresh, "rotated-refresh");
     let expires = load(&scratch.0).unwrap().accounts["main"].tokens.as_ref().unwrap().expires;
-    assert!(expires > SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+    assert!(expires > now());
     let mut store = load(&scratch.0).unwrap();
     store.accounts.get_mut("main").unwrap().subject = "other-user".into();
     save(&scratch.0, &store).unwrap();

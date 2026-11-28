@@ -1323,12 +1323,12 @@ async fn run_loop(
                             // lie.
                             let recorded = match source {
                                 None => false,
-                                Some(source) => match crate::ledger::approve_capability_in_session(
+                                Some(source) => match crate::ledger::approve_capability(
                                     &core.data_dir,
                                     project_root,
                                     &source.source_path,
                                     &source.shas,
-                                    session_id,
+                                    Some(session_id),
                                 ) {
                                     // approve() records the manifest hash and
                                     // every bound file it could READ. When the
@@ -2086,7 +2086,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|c| c.sha256),
         );
-        crate::ledger::approve_capability(&core.data_dir, project, path, &shas).unwrap();
+        crate::ledger::approve_capability(&core.data_dir, project, path, &shas, None).unwrap();
     }
     use crate::types::{ToolCall, ToolCallFunction};
 
@@ -2134,7 +2134,7 @@ mod tests {
                 .filter_map(|c| c.sha256),
         );
         assert_eq!(shas.len(), 2, "the manifest and the script it runs");
-        crate::ledger::approve_capability(&data, &project, &manifest, &shas).unwrap();
+        crate::ledger::approve_capability(&data, &project, &manifest, &shas, None).unwrap();
         assert!(gated().is_none(), "the approved pair runs unattended");
         assert!(batchable(), "approved read-only tools still batch");
 
@@ -2155,7 +2155,7 @@ mod tests {
 
         // Approving again re-blesses the pair, so the grant covers exactly
         // what the refusal was about.
-        crate::ledger::approve_capability(&data, &project, &source.source_path, &source.shas)
+        crate::ledger::approve_capability(&data, &project, &source.source_path, &source.shas, None)
             .unwrap();
         assert!(gated().is_none(), "approving the prompt clears it");
         let _ = std::fs::remove_dir_all(dir);
@@ -6526,7 +6526,7 @@ mod tests {
         if approved_hook {
             let manifest = root.join(".openmax/hooks/wait.toml");
             let shas = [manifest.clone(), root.join("hook.sh")].map(|path| crate::ledger::sha256_hex(&std::fs::read(path).unwrap()));
-            crate::ledger::approve_capability(&core.data_dir, &root, &manifest, &shas).unwrap();
+            crate::ledger::approve_capability(&core.data_dir, &root, &manifest, &shas, None).unwrap();
         }
         core.set_project_approval_mode(&root, ApprovalMode::Auto).unwrap();
         {

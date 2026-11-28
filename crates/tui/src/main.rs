@@ -518,10 +518,7 @@ fn approve_file(
             return Err(format!("{} is not the file just written; nothing was approved", vouched.display()));
         }
     }
-    match session {
-        Some(id) => open_max_core::ledger::approve_capability_in_session(data_dir, project, file, &shas, id),
-        None => open_max_core::ledger::approve_capability(data_dir, project, file, &shas),
-    }?;
+    open_max_core::ledger::approve_capability(data_dir, project, file, &shas, session)?;
     // The one screen a human reads before vouching for bytes, so
     // no path it lists may forge a line and claim a file the
     // approval does not cover.
