@@ -282,13 +282,13 @@ impl CutState {
         self.base_raise = self.base_raise.max(if no_room { 0 } else { next });
         (self.cuts, self.stalled, self.raise, self.floor) = (0, 0, self.base_raise, 0);
     }
-    pub fn advance(&mut self, ep: &ActiveEndpoint, prompt: usize, capped: bool, thought: bool, no_room: bool) -> Option<u32> {
+    pub fn advance(&mut self, ep: &ActiveEndpoint, prompt: usize, capped: bool, thought: bool, no_room: bool, kept: bool) -> Option<u32> {
         let cap = thought && ep.keeps_base_ask();
         if capped && cap { self.raise = self.raise.min(1); }
         let limit = if cap { ep.max_tokens.saturating_mul(2) } else { usize::MAX };
         let jump = usize::from(self.raise == 0 && self.cuts > 1 && !cap) * ep.reply_room(prompt).saturating_sub(1);
         let min = ep.raised_limit(prompt, self.raise).max(if thought { 0 } else { self.floor }).max(jump);
-        let allow = capped && !no_room && (self.cuts > 1 || self.base_raise > 0 || self.floor > 0 && !thought);
+        let allow = capped && !no_room && (self.cuts > 1 || self.base_raise > 0 || self.floor > 0 && !thought || !kept && cap && self.cuts >= 1);
         let up = allow.then(|| (self.raise + 1..self.raise + 32).find(|&r| (min + 1..=limit).contains(&ep.raised_limit(prompt, r)))).flatten();
         self.raise = up.unwrap_or(self.raise);
         self.stalled += usize::from(capped && up.is_none() && self.cuts > 1);
@@ -1694,15 +1694,21 @@ mod tests {
             let high = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, &dir).unwrap();
             assert_eq!((high.max_tokens, high.reply_reserve, high.reply_room, high.reply_ceiling), (16_384, 4096, 65_536, 393_216));
             assert!(high.keeps_base_ask());
-            let mut cs = CutState { cuts: 2, ..Default::default() };
-            assert_eq!(cs.advance(&high, 1_000, true, true, false), Some(1));
+            let mut cs = CutState { cuts: 1, ..Default::default() };
+            assert_eq!(cs.advance(&high, 1_000, true, true, false, true), None, "kept thought keeps base ask on cut 1");
+            cs.cuts = 2;
+            assert_eq!(cs.advance(&high, 1_000, true, true, false, true), Some(1));
             cs.cuts = 3;
-            assert_eq!(cs.advance(&high, 1_000, true, true, false), None);
+            assert_eq!(cs.advance(&high, 1_000, true, true, false, true), None);
             cs.raise = 3;
-            assert_eq!(cs.advance(&high, 1_000, true, true, false), None);
+            assert_eq!(cs.advance(&high, 1_000, true, true, false, true), None);
             assert_eq!(cs.raise, 1, "switching to pure thought must clamp a higher saved raise");
+            let mut unkept = CutState { cuts: 1, ..Default::default() };
+            assert_eq!(unkept.advance(&high, 1_000, true, true, false, false), Some(1), "unkept thought doubles on cut 1");
+            unkept.cuts = 2;
+            assert_eq!(unkept.advance(&high, 1_000, true, true, false, false), None, "unkept thought stays capped at 2x");
             let mut text_cs = CutState { cuts: 2, floor: 65_536, ..Default::default() };
-            assert_eq!(text_cs.advance(&high, 1_000, true, false, false), Some(3));
+            assert_eq!(text_cs.advance(&high, 1_000, true, false, false, true), Some(3));
             let pinned_high = resolve(&Settings { provider: Some("p".into()), model: "m".into(), max_tokens: 8000, reasoning_effort: Some(effort), ..Default::default() }, &dir).unwrap();
             assert_eq!((pinned_high.max_tokens, pinned_high.reply_reserve, pinned_high.reply_ceiling), (8000, 8000, 8000));
             assert!(!pinned_high.keeps_base_ask());
@@ -1711,6 +1717,8 @@ mod tests {
             let low = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, &dir).unwrap();
             assert_eq!((low.max_tokens, low.reply_reserve, low.reply_room, low.reply_ceiling), (4096, 4096, 16_384, 393_216));
             assert!(!low.keeps_base_ask());
+            let mut cs = CutState { cuts: 1, ..Default::default() };
+            assert_eq!(cs.advance(&low, 1_000, true, true, false, false), None, "default base ask still waits for cut 2");
         }
         // Without a declared model max_tokens on an unvalidated server, High effort uses the 16,384 ceiling with 4096 reserve.
         let unval = resolve(&Settings { base_url: "http://t/v1".into(), model: "m".into(), context_tokens: Some(131_072), reasoning_effort: Some(crate::config::ReasoningEffort::High), ..Default::default() }, &dir.join("none")).unwrap();

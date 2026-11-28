@@ -182,3 +182,80 @@ async fn short_two_round_turn_and_meta_writes_never_trigger_closing_check() {
     assert!(closing_notes.is_empty(), "emits no closing check: {closing_notes:?}");
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
+    let dir = std::env::temp_dir().join(format!("omx-closing-probe-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "v1\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let (url, bodies) = recording_endpoint(vec![
+        call("c1", "write_file", json!({ "path": "a.txt", "content": "v2\n" })),
+        call("c2", "bash", json!({ "command": "true" })),
+        call("c3", "bash", json!({ "command": "exit 1" })),
+        text("verified and clean"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "edit and verify").await;
+
+    let bodies = bodies.lock().unwrap().clone();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(bodies.len(), 4, "post-pass empty exit-1 probe should not trigger an extra turn");
+    let closing_notes: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::HarnessNote { text, .. }
+                if text == FAILING_BASH_NOTE || text == UNVERIFIED_EDIT_NOTE =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(closing_notes.is_empty(), "emits no closing check: {closing_notes:?}");
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_failure_after_passing_bash_and_edit_after_failure_trigger_expected_notes() {
+    let dir = std::env::temp_dir().join(format!("omx-closing-real-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "v1\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let (url, bodies) = recording_endpoint(vec![
+        call("c1", "write_file", json!({ "path": "a.txt", "content": "v2\n" })),
+        call("c2", "bash", json!({ "command": "true" })),
+        call("c3", "bash", json!({ "command": "echo test failed >&2; exit 1" })),
+        text("done"),
+        text("explained"),
+        call("c4", "read_file", json!({ "path": "a.txt" })),
+        call("c5", "bash", json!({ "command": "exit 2" })),
+        call("c6", "edit_file", json!({ "path": "a.txt", "old_string": "v2", "new_string": "v3" })),
+        text("edited"),
+        text("confirmed"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let first = drive_turn(&core, &mut rx, &id, &project, "turn 1").await;
+    let second = drive_turn(&core, &mut rx, &id, &project, "turn 2").await;
+
+    let bodies = bodies.lock().unwrap().clone();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(bodies.len(), 10);
+    assert!(first.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == FAILING_BASH_NOTE)));
+    assert!(second.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)));
+    assert!(matches!(second.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}

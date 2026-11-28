@@ -450,3 +450,70 @@ async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room(
     assert_eq!(mixed_limits, vec![16_384, 65_536, 131_072, 32_768, 16_384]);
     assert!(mixed_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }
+
+#[tokio::test]
+async fn high_effort_unkept_thought_doubles_on_cut_one_with_honest_note() {
+    use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
+
+    let sse = |ev: Value| (200u16, "text/event-stream", format!("data: {ev}\n\n"));
+    let cut_unkept = |used: u64| sse(json!({
+        "type": "response.incomplete",
+        "response": {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [],
+            "usage": {"input_tokens": 100, "output_tokens": used, "output_tokens_details": {"reasoning_tokens": used - 1}}
+        }
+    }));
+    let ok_call = sse(json!({
+        "type": "response.completed",
+        "response": {
+            "status": "completed",
+            "output": [{"type": "function_call", "call_id": "call_1", "name": "list_dir", "arguments": "{\"path\":\".\"}"}],
+            "usage": {"input_tokens": 100, "output_tokens": 50}
+        }
+    }));
+    let done = sse(json!({
+        "type": "response.completed",
+        "response": {
+            "status": "completed",
+            "output": [{"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "done"}]}],
+            "usage": {"input_tokens": 100, "output_tokens": 10}
+        }
+    }));
+
+    let (url, requests) = common::recording_http_script(vec![
+        cut_unkept(16_384),
+        cut_unkept(32_768),
+        ok_call,
+        done,
+    ]).await;
+    let scratch = Scratch::new();
+    let (data, project) = (scratch.0.join("data"), scratch.0.join("project"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    sessions::write_atomic(&data.join("settings.json"), json!({"provider": "fixture", "model": "m", "max_tokens": 4096, "reasoning_effort": "high"}).to_string()).unwrap();
+    sessions::write_atomic(
+        &data.join("providers.json"),
+        json!({"providers":{"fixture":{"base_url":url,"api_key":"fixture-key","wire_api":"responses","models":[{"id":"m","context_tokens":1_048_576,"max_tokens":131_072}]}}}).to_string(),
+    ).unwrap();
+    open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = common::drive_turn(&core, &mut rx, &id, &project, "solve").await;
+    common::close(&core, &id).await;
+
+    let limits: Vec<u64> = requests.lock().unwrap().iter()
+        .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_output_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(limits, vec![16_384, 32_768, 32_768, 16_384]);
+    let notes: Vec<&str> = events.iter().filter_map(|e| match e {
+        AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:") => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(notes, vec![
+        "[reply cut: it reached max_tokens (16384) before any tool call and was not retained; the next reply may be up to 32768 tokens: skip long deliberation and act now.]",
+        "[reply cut: it reached max_tokens (32768) before any tool call and was not retained; skip long deliberation and act now.]",
+    ]);
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+}
