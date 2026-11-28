@@ -238,6 +238,7 @@ pub(super) async fn read(
     cancelled: &crate::state::CancelToken,
     idle: std::time::Duration,
     on_delta: &mut impl FnMut(StreamDelta),
+    partial: &mut bool,
 ) -> (CompletionResult, Option<Unfinished>) {
     let mut reply = cancelled_response();
     reply.finish_reason = TRUNCATED.into();
@@ -368,11 +369,10 @@ pub(super) async fn read(
                                 }
                             }
                             Some("thinking") => {
-                                if !block["thinking"].is_string() {
-                                    return Err("invalid Messages thinking".into());
-                                }
+                                let text = block["thinking"].as_str().ok_or("invalid Messages thinking")?;
+                                *partial |= !text.is_empty();
                             }
-                            Some("redacted_thinking" | "tool_use") => {}
+                            Some("redacted_thinking" | "tool_use") => *partial = true,
                             _ => return Err("unsupported Messages content block".into()),
                         }
                         blocks.push(Block {
@@ -422,6 +422,7 @@ pub(super) async fn read(
                                     on_delta(StreamDelta::Content(value.into()));
                                 }
                                 if key == "thinking" {
+                                    *partial |= !value.is_empty();
                                     on_delta(StreamDelta::Reasoning(value.into()));
                                 }
                             }
