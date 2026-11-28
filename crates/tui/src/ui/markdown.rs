@@ -439,12 +439,7 @@ mod tests {
     /// label's style; a bare fence and every closing fence show nothing.
     #[test]
     fn an_opening_fence_shows_its_language_and_a_closing_one_shows_nothing() {
-        let lines = render("```rust ignore
-fn a() {}
-```
-```
-plain
-```");
+        let lines = render("```rust ignore\nfn a() {}\n```\n```\nplain\n```");
         assert_eq!(plain(&lines), ["│ rust", "│ fn a() {}", "│ plain"]);
         assert_eq!(lines[0].spans[1].style, FENCE_LABEL);
         assert_ne!(lines[1].spans[1].style, FENCE_LABEL, "code never carries the label's style");
