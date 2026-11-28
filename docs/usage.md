@@ -66,7 +66,7 @@ while it does.
 | `/export [path]` | Write the transcript as markdown (default `openmax-<session>.md` in the project) |
 | `/<template> [args]` | Run a prompt template from `.agents/prompts/` |
 | `/status` | Endpoint, cache, token totals, performance, privacy, and network details, and the processes commands left running |
-| `/usage` · `/cost` | What this session has spent in tokens: tokens in, of which cached, and tokens out, summed from the usage the provider reported for each request. Resuming a session restores its totals from the usage record the session keeps, and `/new` starts them again. A provider that reports no usage shows "not reported", not zero. Tokens only: Open Max has no price table, so it shows no prices |
+| `/usage` · `/cost` | What this session has spent in tokens: tokens in, of which cached, and tokens out, summed from the usage the provider reported for each request. They are read from the usage record the session keeps, one line for each request whose reply reported usage, so a resumed session shows everything it spent, each request once, and `/new` starts them again. A provider that reports no usage shows "not reported", not zero. Tokens only: Open Max has no price table, so it shows no prices |
 | `/update` | Update to the latest release, then resume this session in it |
 | `/quit` · `/exit` | Exit |
 
@@ -517,8 +517,7 @@ setting.
 The persistent status line stays short so the transcript remains readable.
 On its right are the model (with the requested reasoning effort, if any),
 context use, the share of prompt tokens served from cache once the provider
-reports it, the session's tokens in and out (`in 1.2M out 34k`) once the
-provider reports usage, and the approval mode. The cache share and the token
-totals show at 100 columns and wider. On its left are the keys for the moment:
-while nothing else is going on, it points to `/help`, which lists every key
-and command. `/status` is where the full runtime detail lives.
+reports it, and the approval mode. The cache share shows at 100 columns and
+wider. The tokens the session has spent are in `/usage`, not on this line.
+On its left are the keys for the moment: while nothing else is going on, it
+points to `/help`, which lists every key and command. `/status` is where the full runtime detail lives.

@@ -26,7 +26,7 @@
 set -u -o pipefail
 
 linux_floor=1988
-macos_floor=1975
+macos_floor=2021
 target=2000
 
 [ $# -eq 0 ] || { echo "usage: $0" >&2; exit 2; }

@@ -21,8 +21,10 @@ pub struct Totals {
 }
 
 impl Totals {
-    /// The session's usage record, which the core appends for every
-    /// request it emits a usage event for.
+    /// The session's usage record, the one source of these totals: the core
+    /// appends a request's line before it sends that request's usage event,
+    /// so summing the events on top of the record would count a request
+    /// twice whenever its event arrives after the record was read.
     pub fn from_records(records: &[TokenUsage]) -> Self {
         let mut totals = Self::default();
         for record in records {
@@ -31,7 +33,7 @@ impl Totals {
         totals
     }
 
-    pub fn add(&mut self, prompt: u64, completion: u64, cached: Option<u64>) {
+    fn add(&mut self, prompt: u64, completion: u64, cached: Option<u64>) {
         self.requests += 1;
         self.prompt = self.prompt.saturating_add(prompt);
         self.completion = self.completion.saturating_add(completion);
@@ -40,13 +42,6 @@ impl Totals {
             self.cached = self.cached.saturating_add(cached);
             self.cached_prompt = self.cached_prompt.saturating_add(prompt);
         }
-    }
-
-    /// The status line's compact form, `in 1.2M out 34k`, once anything
-    /// was reported.
-    pub fn status_segment(&self) -> Option<String> {
-        (self.requests > 0)
-            .then(|| format!("in {} out {}", compact_count(self.prompt), compact_count(self.completion)))
     }
 
     /// The exact rows `/status` and `/usage` show, as (label, value).
@@ -90,21 +85,6 @@ pub fn exact(n: u64) -> String {
     out
 }
 
-/// A token count for the status line: `842`, `16.8k`, `2.4M`, with a
-/// whole `.0` dropped (`17k`, never `17.0k`).
-pub fn compact_count(n: u64) -> String {
-    let (value, suffix) = if n >= 999_950 {
-        (n as f64 / 1e6, "M")
-    } else if n >= 1_000 {
-        (n as f64 / 1e3, "k")
-    } else {
-        return n.to_string();
-    };
-    let s = format!("{value:.1}");
-    let s = s.strip_suffix(".0").unwrap_or(&s);
-    format!("{s}{suffix}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,7 +95,6 @@ mod tests {
     #[test]
     fn totals_report_only_what_the_provider_reported() {
         let mut totals = Totals::default();
-        assert_eq!(totals.status_segment(), None);
         assert!(totals.rows().iter().all(|(_, value)| value == "not reported"));
         totals.add(12_000, 340, None);
         let rows = totals.rows();
@@ -125,7 +104,6 @@ mod tests {
         totals.add(1_000_000, 1_660, Some(750_000));
         assert_eq!(totals.rows()[0].1, "1,012,000 over 2 requests");
         assert_eq!(totals.rows()[1].1, "750,000 (75%), reported by 1 of 2 requests");
-        assert_eq!(totals.status_segment().as_deref(), Some("in 1M out 2k"));
         let records = [
             TokenUsage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: Some(40), ..Default::default() },
             TokenUsage { prompt_tokens: 300, completion_tokens: 7, cached_tokens: Some(0), ..Default::default() },
@@ -133,7 +111,6 @@ mod tests {
         let restored = Totals::from_records(&records);
         assert_eq!(restored.rows()[1].1, "40 (10%)");
         assert_eq!(restored.rows()[2].1, "12");
-        assert_eq!([0, 999, 16_842, 999_949, 999_950, 2_400_000].map(compact_count), ["0", "999", "16.8k", "999.9k", "1M", "2.4M"]);
         assert_eq!(exact(1_234_567), "1,234,567");
     }
 }
