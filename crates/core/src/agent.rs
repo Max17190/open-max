@@ -1165,8 +1165,6 @@ async fn run_loop(
             // serial path can ask about, so a group whose mode has changed
             // since runs serially instead of being declined as a batch.
             if segment.concurrent && policy_mode == batch_mode {
-                let (before, was_exec) = (guard.messages().len(), batch_executed);
-                batch_executed = false;
                 let mut batch_ctx = ReadonlyBatchCtx {
                     core,
                     session_id,
@@ -1181,6 +1179,8 @@ async fn run_loop(
                     parallelism: parallel_tool_limit(settings.max_parallel_tools),
                     usage: &turn_usage,
                     executed: &mut batch_executed,
+                    failed: &mut batch_failed,
+                    failures: &mut closing.failures,
                 };
                 if execute_readonly_batch(
                     &mut batch_ctx,
@@ -1191,11 +1191,6 @@ async fn run_loop(
                 {
                     stop_reason = "cancelled".into();
                     break 'turns;
-                }
-                let seg_exec = batch_executed;
-                batch_executed |= was_exec;
-                if seg_exec {
-                    batch_failed |= closing.failures.note_batch(&guard.messages()[before..]);
                 }
                 continue 'calls;
             }

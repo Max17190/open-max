@@ -481,10 +481,24 @@ impl FailureStreak {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut h);
         args["command"].as_str().or_else(|| args["path"].as_str()).or_else(|| args["pattern"].as_str()).unwrap_or("").hash(&mut h);
+        let is_wrapper = |l: &str| {
+            matches!(l, "[stderr]" | "(no output)")
+                || [
+                    "exit code ",
+                    "killed by signal ",
+                    "[middle of output truncated",
+                    "[start of output truncated",
+                    "[output truncated",
+                    "[… ",
+                    "[openmax:",
+                ]
+                .iter()
+                .any(|&p| l.starts_with(p))
+        };
         let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty());
         let first = lines.next().unwrap_or("");
-        let err_line = if first.starts_with("exit code ") {
-            lines.find(|&l| l != "[stderr]" && l != "(no output)").unwrap_or(first)
+        let err_line = if is_wrapper(first) {
+            lines.find(|&l| !is_wrapper(l)).unwrap_or(first)
         } else {
             first
         };
@@ -496,15 +510,6 @@ impl FailureStreak {
         } else {
             (self.sig, self.count, self.due) = (Some(sig), 1, false);
         }
-    }
-
-    pub(crate) fn note_batch(&mut self, replies: &[ChatMessage]) -> bool {
-        let is_err = |m: &ChatMessage| m.content.as_deref().is_some_and(|c| c.starts_with("Error: "));
-        let any_err = replies.iter().any(|m| m.role == "tool" && is_err(m));
-        if replies.iter().any(|m| m.role == "tool" && !is_err(m)) {
-            (self.sig, self.count, self.due) = (None, 0, false);
-        }
-        any_err
     }
 
     pub(crate) fn take_note(&mut self) -> Option<&'static str> {
@@ -1488,13 +1493,27 @@ mod tests {
         streak.record("bash", &cmd, false, err1);
         assert_eq!(streak.take_note(), None, "success reset the streak");
 
-        // Concurrent batch helper reports errors and resets streak on success.
-        let mut closing = ClosingCheck::new(Path::new("/repo"));
-        closing.failures.record("bash", &cmd, false, err1);
-        closing.failures.record("bash", &cmd, false, err1);
-        assert!(!closing.failures.note_batch(&[ChatMessage::tool("r1", "file content")]));
-        closing.failures.record("bash", &cmd, false, err1);
-        assert_eq!(closing.failures.take_note(), None);
-        assert!(closing.failures.note_batch(&[ChatMessage::tool("r2", "Error: missing")]));
+        // Verbose truncated failures carrying unique per-run log UUIDs still match on the real error line.
+        let mut trunc = FailureStreak::default();
+        for (idx, notice) in [
+            "[middle of output truncated; bounded output log saved to /tmp/omx/cmd-1111.log; tail or grep it with bash]",
+            "[start of output truncated; bounded output log saved to /tmp/omx/cmd-2222.log; tail or grep it with bash]",
+            "[output truncated; full log in /tmp/omx/cmd-3333.log]",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = format!("exit code 1\n{notice}\n[… 4096 bytes omitted …]\n[stderr]\nerror[E0308]: mismatched types\nrun {idx}");
+            trunc.record("bash", &cmd, false, &out);
+            assert_eq!(trunc.take_note(), (idx == 2).then_some(FAILURE_PIVOT_NOTE), "run {idx}");
+        }
+
+        // Signal-killed failures and wrapper-only outputs stay deterministic.
+        let mut sig_streak = FailureStreak::default();
+        for idx in 0..3 {
+            let out = format!("killed by signal 11 (SIGSEGV)\n[openmax: background processes were terminated]\nsegfault in worker\nrun {idx}");
+            sig_streak.record("bash", &cmd, false, &out);
+            assert_eq!(sig_streak.take_note(), (idx == 2).then_some(FAILURE_PIVOT_NOTE));
+        }
     }
 }
