@@ -4252,7 +4252,7 @@ fn a_check_hands_back_once_only_what_fails_again() {
 /// leaves a listener running on a port in a session of its own gets every
 /// file back byte for byte, everything it added removed, and the listener
 /// stopped. With no objection the run ends as the author left it. The
-/// diff the checker reads is cut at 4 KB.
+/// diff the checker reads is cut at 4 KB per file and 16 KB overall.
 #[cfg(unix)]
 #[test]
 fn a_check_puts_back_every_file_and_stops_what_the_checker_started() {
@@ -4285,7 +4285,7 @@ fn a_check_puts_back_every_file_and_stops_what_the_checker_started() {
     assert!(stderr.contains("openmax: check: the work stands as the author left it"), "{stderr}");
     let diff = run.last(2);
     let diff = &diff[diff.find("What changed in their text files").unwrap()..diff.find("Their final message:").unwrap()];
-    assert!(diff.contains("[cut]") && diff.len() < 4096 + 200, "{} bytes: {diff}", diff.len());
+    assert!(diff.contains("[cut]") && diff.contains("+answer") && diff.len() < 16_384 + 200, "{} bytes: {diff}", diff.len());
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 

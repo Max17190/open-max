@@ -4,4 +4,4 @@ The check also read the request differently from you in the places below, and th
 %%
 While the check ran, these processes, which were running when you finished, ended, and nothing was started again in their place. If your work needs them, start them again.
 %%
-Run the commands yourself. If one is wrong, say why in one line and leave your work as it is.
+Inspect each failing command yourself: fix every real defect and re-run the command to confirm it passes. If an objection is wrong, say why in one line and leave your work as it is.
