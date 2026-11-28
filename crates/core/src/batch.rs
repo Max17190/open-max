@@ -19,7 +19,7 @@ use crate::agent::{
 };
 use crate::config::ApprovalMode;
 use crate::hooks::{Hooks, PreToolResult};
-use crate::notes::report_hook_failures;
+use crate::notes::{report_hook_failures, FailureStreak};
 use crate::permissions::{PermissionDecision, TurnPermissions};
 use crate::registry::Registry;
 use crate::state::{CancelToken, Core};
@@ -121,6 +121,10 @@ pub(crate) struct ReadonlyBatchCtx<'a> {
     pub(crate) usage: &'a std::sync::Mutex<TurnUsage>,
     /// Set when any call in the batch actually executes.
     pub(crate) executed: &'a mut bool,
+    /// Set when any executed call in the batch fails.
+    pub(crate) failed: &'a mut bool,
+    /// Tracks consecutive identical executed tool failures across calls.
+    pub(crate) failures: &'a mut FailureStreak,
 }
 
 pub(crate) fn parallel_tool_limit(configured: usize) -> usize {
@@ -269,6 +273,8 @@ pub(crate) async fn execute_readonly_batch(
         let args = &parsed[i];
         if *ran {
             *ctx.executed = true;
+            *ctx.failed |= !outcome.ok;
+            ctx.failures.record(name, args, outcome.ok, &outcome.output);
             count_usage(ctx.usage, ctx.registry, ctx.project_root, name, args, outcome.ok);
             let failures = ctx
                 .hooks

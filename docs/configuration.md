@@ -349,7 +349,7 @@ and the run that writes a key already uses it.
   A smaller value makes the requests after a cut cheaper and leaves the model
   less of its recent work to continue from.
 
-- `compaction_max_resets` (default unset, meaning 2) caps how many priced cliff
+- `compaction_max_resets` (default unset, meaning 3) caps how many priced cliff
   compactions run in a single turn when the active model entry declares
   `prices`. Setting `0` disables priced cliff compaction without removing
   `prices` from `providers.json`.
@@ -766,7 +766,7 @@ cached-input rent on droppable history reaches the estimated cost of a
 cached-prefix handoff summary, rebuilding the prefix, and any follow-up reads,
 Open Max runs a priced cliff compaction (falling back to a deterministic action
 skeleton if the summary request fails) and waits a cooldown before cutting
-again. Up to `compaction_max_resets` (default `2`, `0` to disable) priced cliff
+again. Up to `compaction_max_resets` (default `3`, `0` to disable) priced cliff
 cuts run per turn. A model without `"prices"` cuts only at `compaction_tokens`.
 
 Add `"compaction_tokens": 220000` to a model object to set that model's

@@ -65,12 +65,8 @@ pub(crate) fn insert_note(
     at: usize,
     text: String,
 ) {
-    // The door, not each note. Every turn-start note is one bracketed clause
-    // by construction and several are built from author-controlled bytes (an
-    // approval record's capability path, a provider name read out of
-    // providers.json, a hook stem and its parse reason). Flattening the
-    // parameter here neutralizes all of them at once, and a note added later
-    // inherits the rule instead of reintroducing the class.
+    // Flatten at the single insertion point so author-controlled paths/names
+    // cannot inject newlines or forge clauses in any bracketed note.
     let text = crate::text::one_line(&text);
     msgs.insert(at, ChatMessage::note(text.clone()));
     core.send_agent(session_id, AgentEvent::HarnessNote { call_id: String::new(), text });
@@ -129,13 +125,8 @@ pub(crate) fn store_note(messages: &mut Vec<ChatMessage>, note: Option<&str>) {
     }
 }
 
-/// A settings.json drift note, when the file moved outside this process's
-/// own writes. Settings are launch-frozen by design (base_url/api_key are
-/// credential routing, approval_mode hot-adoption would be self-approval),
-/// so an agent edit is inert for this process - and, unstated, that silence
-/// cost real detours. Valid new bytes: state the launch-read rule and what
-/// this session still runs. Invalid bytes: the brick warning (next launch
-/// exits 2), delivered while the author can still repair the file.
+/// Drift note when `settings.json` changed outside this process (launch-frozen;
+/// invalid edits warn that the next launch will exit 2 until repaired).
 pub(crate) fn settings_drift_note(core: &Arc<Core>) -> Option<String> {
     let changed = core.settings_disk_changed()?;
     Some(match changed {
@@ -164,24 +155,9 @@ pub(crate) fn settings_drift_note(core: &Arc<Core>) -> Option<String> {
     })
 }
 
-/// The one canonical form of a policy notice. A notice is reported once per
-/// session, and that "already said it" set does not persist on its own: on
-/// resume it is rebuilt by parsing the notices back out of the transcript.
-/// Identity therefore has to be taken on exactly the text that gets persisted,
-/// and the text that gets persisted has to survive the round trip, which means
-/// a notice may not spell either of the two things the transcript uses to
-/// delimit it:
-///
-/// - a line break, which would forge a second clause in a user-role message
-///   the model reads as the human's own words; and
-/// - `NOTICE_JOINER`, which separates the notices inside one note. Rehydration
-///   splits on that literal, so a notice containing it was restored as
-///   fragments whose hashes matched nothing, and the session said it again
-///   after every resume. Collapsing it needs no escape/unescape
-///   machinery on this path: the delimiter simply cannot occur in a value.
-///
-/// Identity, persistence and display are all this one text, which is what
-/// makes the once-per-session promise hold across a resume.
+/// Canonical single-line policy notice text. Flattens newlines (preventing
+/// forged clauses in user messages) and replaces `NOTICE_JOINER` so transcript
+/// rehydration hashes match what `novel_policy_notices` recorded.
 pub(crate) fn canonical_notice(notice: &str) -> String {
     crate::text::one_line(notice).replace(NOTICE_JOINER, " / ")
 }
@@ -198,12 +174,8 @@ const PERMISSION_NOTE_PREFIX: &str = "\n[permission notice: ";
 pub(crate) const PERMISSION_NOTE_PREFIX_CLEAN: &str = "[permission notice: ";
 pub(crate) const NOTICE_JOINER: &str = " | ";
 
-/// Rebuild the reported-notice set from a persisted transcript, so a resumed
-/// session (new process, hydrated messages) does not re-narrate every
-/// still-applicable static notice: the transcript already carries them, and
-/// once per SESSION means once across the session's whole life, not once
-/// per process. Notes are split on the joiner they were assembled with, so
-/// the hashes match what novel_policy_notices would compute.
+/// Rebuild the reported-notice hash set from a persisted transcript so resumed
+/// sessions do not re-narrate static notices already recorded in history.
 pub(crate) fn rehydrate_policy_notices(messages: &[ChatMessage]) -> HashSet<u64> {
     let mut seen = HashSet::new();
     for message in messages {
@@ -230,12 +202,8 @@ pub(crate) fn rehydrate_policy_notices(messages: &[ChatMessage]) -> HashSet<u64>
     seen
 }
 
-/// Filter to policy notices this session has not yet narrated to the model,
-/// and mark them reported. Identity is the full notice text - it embeds the
-/// file path, which is the identity that matters - so a static problem notes
-/// once per session while a new or reworded one gets through. The UI channel
-/// (HookFailed events, per turn) is unchanged; this dedupe is only for the
-/// transcript, where repetition is token spend.
+/// Return policy notices not yet narrated in this session and record their
+/// canonical hashes (transcript dedupe only; UI `HookFailed` events still fire).
 pub(crate) async fn novel_policy_notices(
     core: &Arc<Core>,
     session_id: &str,
@@ -256,13 +224,8 @@ pub(crate) async fn novel_policy_notices(
         .collect()
 }
 
-/// The turn-start narration for approval activity this session did not
-/// perform. It must not presume a benign third party: the actor may have
-/// been a human at another terminal OR an agent process stepping around the
-/// session marker from its own shell (the acknowledged ADR-0006 friction
-/// ceiling), and the model reading this note is the only witness that knows
-/// which one it saw. Name both and ask for the confirmation; the old
-/// "outside this session" wording let a self-approval read as a human act.
+/// Turn-start note for approvals recorded outside this session; names both a
+/// human at another terminal and an agent bypassing the session marker.
 pub(crate) fn outside_approval_note(fresh: &[String]) -> String {
     format!(
         "[approval activity this session did not perform: {}. Either a human acted at \
@@ -424,18 +387,8 @@ pub(crate) async fn narrate_approval_policy(
     }
 }
 
-/// Consecutive iterations whose tool calls AND results are byte-identical.
-///
-/// Identical arguments alone say nothing (#225: a `wait`, a `git status`, a
-/// log tail repeat verbatim while their output moves), so nothing here vetoes
-/// a call; every call executes. What this tracks is the pair: the model asked
-/// the same thing and the world answered the same way. That pair is how a
-/// model that has finished fails to stop: its reasoning says the task is
-/// complete, its reply is the same verification call again, with the same
-/// output, until the iteration cap ends the turn. The shape is common enough
-/// to end turns at the cap. From the third identical pair on, the tool
-/// message carries [`repeated_result_note`]: advisory, counted, and it names
-/// the two ways out.
+/// Tracks consecutive iterations with byte-identical calls and results without
+/// blocking execution; from the third repeat, appends [`repeated_result_note`].
 #[derive(Default)]
 pub(crate) struct RepeatTracker {
     last: Option<u64>,
@@ -508,6 +461,62 @@ pub(crate) fn is_harness_meta_path(project_root: &Path, path: &str) -> bool {
     parts.first().is_some_and(|c| *c == ".openmax" || *c == ".agents")
 }
 
+/// One-time pivot tip appended after 3 identical consecutive tool failures.
+pub(crate) const FAILURE_PIVOT_NOTE: &str = "[note: this exact failure repeated 3 times; step back, verify your assumptions, and try a different approach.]";
+
+#[derive(Default)]
+pub(crate) struct FailureStreak {
+    sig: Option<u64>,
+    count: u8,
+    due: bool,
+}
+
+impl FailureStreak {
+    pub(crate) fn record(&mut self, name: &str, args: &serde_json::Value, ok: bool, output: &str) {
+        if ok {
+            (self.sig, self.count, self.due) = (None, 0, false);
+            return;
+        }
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        args["command"].as_str().or_else(|| args["path"].as_str()).or_else(|| args["pattern"].as_str()).unwrap_or("").hash(&mut h);
+        let is_wrapper = |l: &str| {
+            matches!(l, "[stderr]" | "(no output)")
+                || [
+                    "exit code ",
+                    "killed by signal ",
+                    "[middle of output truncated",
+                    "[start of output truncated",
+                    "[output truncated",
+                    "[… ",
+                    "[openmax:",
+                ]
+                .iter()
+                .any(|&p| l.starts_with(p))
+        };
+        let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty());
+        let first = lines.next().unwrap_or("");
+        let err_line = if is_wrapper(first) {
+            lines.find(|&l| !is_wrapper(l)).unwrap_or(first)
+        } else {
+            first
+        };
+        err_line.hash(&mut h);
+        let sig = h.finish();
+        if self.sig == Some(sig) {
+            self.count = self.count.saturating_add(1);
+            self.due |= self.count == 3;
+        } else {
+            (self.sig, self.count, self.due) = (Some(sig), 1, false);
+        }
+    }
+
+    pub(crate) fn take_note(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.due).then_some(FAILURE_PIVOT_NOTE)
+    }
+}
+
 /// Tracks unverified edits or a failing bash command across executed rounds so
 /// the harness can append one warm-cache closing check note per turn.
 pub(crate) struct ClosingCheck<'a> {
@@ -520,11 +529,12 @@ pub(crate) struct ClosingCheck<'a> {
     passed_after_edit: bool,
     last_bash_failed: bool,
     asked: bool,
+    pub(crate) failures: FailureStreak,
 }
 
 impl<'a> ClosingCheck<'a> {
     pub(crate) fn new(root: &'a Path) -> Self {
-        Self { root, executed_rounds: 0, round_executed: false, ran_bash: false, edited_ever: false, edited_since_bash: false, passed_after_edit: false, last_bash_failed: false, asked: false }
+        Self { root, executed_rounds: 0, round_executed: false, ran_bash: false, edited_ever: false, edited_since_bash: false, passed_after_edit: false, last_bash_failed: false, asked: false, failures: FailureStreak::default() }
     }
 
     pub(crate) fn record(&mut self, name: &str, ran: bool, err: bool, path: Option<&str>, empty_exit_one: bool) {
@@ -853,15 +863,8 @@ impl ChangeWatch {
     }
 }
 
-/// Which external tools currently lack an approval covering their exact
-/// bytes (manifest + bound code): each one's name, with its manifest's path
-/// while it does. Diffed after every mutating call so a script edit - which
-/// moves no extension fingerprint and so earns no refreeze receipt - is still
-/// announced the moment it revokes an approval. Empty under auto: auto runs
-/// every external tool without content approval, so there is no revocation
-/// to announce, and the map costs a read of the chain per external tool on
-/// every mutating call. A diff across a mode switch starts from empty and so
-/// announces nothing; the next call's card (or its absence) is accurate.
+/// External tools currently lacking content approval (manifest + bound code),
+/// diffed per mutating call to announce script-edit revocations. Empty in auto.
 fn approval_state(
     core: &Core,
     registry: &Registry,
@@ -1456,5 +1459,61 @@ mod tests {
         let err = serde_json::from_str::<serde_json::Value>(&multi).unwrap_err();
         let snippet = malformed_args_snippet(&multi, Some(&err));
         assert!(snippet.starts_with("...") && snippet.contains("bad_token"), "{snippet}");
+    }
+
+    #[test]
+    fn failure_streak_emits_pivot_once_on_third_identical_failure_and_resets() {
+        let mut streak = FailureStreak::default();
+        let cmd = serde_json::json!({"command": "pytest"});
+        let err1 = "exit code 1\n[stderr]\nAssertionError: expected 2\nrun 1";
+        let err1_diff_tail = "exit code 1\n[stderr]\nAssertionError: expected 2\nrun 2";
+        let err2 = "exit code 1\n[stderr]\nNameError: x not defined";
+
+        streak.record("bash", &cmd, false, err1);
+        assert_eq!(streak.take_note(), None, "no note on strike 1");
+        streak.record("bash", &cmd, false, err1_diff_tail);
+        assert_eq!(streak.take_note(), None, "no note on strike 2");
+        streak.record("bash", &cmd, false, err1);
+        assert_eq!(streak.take_note(), Some(FAILURE_PIVOT_NOTE), "fires on strike 3");
+        streak.record("bash", &cmd, false, err1);
+        assert_eq!(streak.take_note(), None, "fires once per streak (no spam on strike 4)");
+
+        // Different error line under the same exit code resets to 1.
+        streak.record("bash", &cmd, false, err2);
+        assert_eq!(streak.take_note(), None);
+        streak.record("bash", &cmd, false, err2);
+        assert_eq!(streak.take_note(), None);
+        streak.record("bash", &cmd, false, err2);
+        assert_eq!(streak.take_note(), Some(FAILURE_PIVOT_NOTE));
+
+        // Succeeding tool call resets streak cleanly.
+        streak.record("bash", &cmd, false, err1);
+        streak.record("bash", &cmd, false, err1);
+        streak.record("bash", &cmd, true, "ok");
+        streak.record("bash", &cmd, false, err1);
+        assert_eq!(streak.take_note(), None, "success reset the streak");
+
+        // Verbose truncated failures carrying unique per-run log UUIDs still match on the real error line.
+        let mut trunc = FailureStreak::default();
+        for (idx, notice) in [
+            "[middle of output truncated; bounded output log saved to /tmp/omx/cmd-1111.log; tail or grep it with bash]",
+            "[start of output truncated; bounded output log saved to /tmp/omx/cmd-2222.log; tail or grep it with bash]",
+            "[output truncated; full log in /tmp/omx/cmd-3333.log]",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = format!("exit code 1\n{notice}\n[… 4096 bytes omitted …]\n[stderr]\nerror[E0308]: mismatched types\nrun {idx}");
+            trunc.record("bash", &cmd, false, &out);
+            assert_eq!(trunc.take_note(), (idx == 2).then_some(FAILURE_PIVOT_NOTE), "run {idx}");
+        }
+
+        // Signal-killed failures and wrapper-only outputs stay deterministic.
+        let mut sig_streak = FailureStreak::default();
+        for idx in 0..3 {
+            let out = format!("killed by signal 11 (SIGSEGV)\n[openmax: background processes were terminated]\nsegfault in worker\nrun {idx}");
+            sig_streak.record("bash", &cmd, false, &out);
+            assert_eq!(sig_streak.take_note(), (idx == 2).then_some(FAILURE_PIVOT_NOTE));
+        }
     }
 }

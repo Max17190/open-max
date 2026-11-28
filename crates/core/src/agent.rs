@@ -1128,18 +1128,9 @@ async fn run_loop(
         }
 
         text_calls = 0;
-        // True once any mutating call EXECUTED this iteration, a failed one
-        // included (#242: a bash write-then-selftest that exits nonzero still
-        // persisted the file): only then can extension files have changed, so
-        // only then is the fingerprint re-checked before the next request.
-        //
-        // Only the serial path sets this. A batched external tool is host code
-        // that could also write a capability file, so a mid-turn refreeze can
-        // be one iteration late after a pure batch; turn start always catches
-        // it. Not a gate hole: outside auto, whatever such a tool writes is
-        // unapproved content, which asks on its own first call, and under
-        // auto nothing asks.
-        let (mut extensions_touched, mut batch_executed) = (false, false);
+        // True once any serial mutating call executed (including failed ones) so
+        // extension fingerprints re-check before the next request.
+        let (mut extensions_touched, mut batch_executed, mut batch_failed) = (false, false, false);
         // The memory accesses this iteration's calls add after these: a
         // memory written with the file tools refreshes the note below.
         let memory_seen = turn_usage.lock().unwrap_or_else(|e| e.into_inner()).memory.len();
@@ -1188,6 +1179,8 @@ async fn run_loop(
                     parallelism: parallel_tool_limit(settings.max_parallel_tools),
                     usage: &turn_usage,
                     executed: &mut batch_executed,
+                    failed: &mut batch_failed,
+                    failures: &mut closing.failures,
                 };
                 if execute_readonly_batch(
                     &mut batch_ctx,
@@ -1428,6 +1421,7 @@ async fn run_loop(
                     // A command that ran after a file change, whatever its exit, sets a paced budget.
                     ran |= edited && name == "bash" && args["command"].is_string();
                     edited |= tc.note_executed(name, &args, outcome.ok);
+                    closing.failures.record(name, &args, outcome.ok, &outcome.output);
                 }
                 let empty_exit_one = name == "bash" && !outcome.ok && outcome.output.strip_prefix("exit code 1\n").is_some_and(|rest| matches!(rest.trim(), "" | "(no output)"));
                 closing.record(name, executed, !outcome.ok, args["path"].as_str(), empty_exit_one);
@@ -1449,8 +1443,11 @@ async fn run_loop(
         // Every call above executed; this only annotates the reply the model
         // reads next when the iteration repeated the previous one exactly.
         closing.end_round(batch_executed);
-        tc.end_round(batch_executed);
+        tc.end_round(batch_executed, batch_failed);
         repeats.note_if_repeating(core, session_id, &tool_calls, guard.messages());
+        if let Some(note) = closing.failures.take_note() {
+            append_and_emit_note(core, session_id, guard.messages(), note);
+        }
         let paced = settings.request_budget_cycles.filter(|&cycles| cycles > 0.0 && settings.request_budget.is_none() && ran);
         if let Some(text) = crate::notes::round_budget_note(&mut request_budget, paced, iteration + 1, &mut budget_noted) {
             append_and_emit_note(core, session_id, guard.messages(), &text);

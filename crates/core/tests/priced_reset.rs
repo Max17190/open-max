@@ -95,7 +95,7 @@ async fn run_seeded_window(
         "provider": "fixture",
         "model": model_id,
         "max_tokens": 4096,
-        "max_agent_iterations": 20
+        "max_agent_iterations": 40
     });
     if let Some(cap) = max_resets {
         settings["compaction_max_resets"] = json!(cap);
@@ -246,12 +246,19 @@ async fn compaction_max_resets_and_cooldown_bound_priced_cliff() {
     assert_eq!(asks(&reqs_one).len(), 1);
     assert_eq!(compacted_count(&events_one), 1, "max_resets=1 caps priced cliff at 1");
 
-    let mut for_two = long_turn;
-    for_two.push(text_reply("Notes 2: post-cooldown.", 65_000));
-    for_two.push(text_reply("done", 12_000));
-    let (reqs_two, events_two) = run(Some(prices), None, for_two).await;
-    assert_eq!(asks(&reqs_two), vec![3, 12], "second cliff waits for 8 executed cooldown rounds");
-    assert_eq!(compacted_count(&events_two), 2, "unset compaction_max_resets defaults to 2");
+    let mut for_three = long_turn;
+    for_three.push(text_reply("Notes 2: post-cooldown.", 65_000));
+    for i in 0..8 {
+        for_three.push(tool_reply(&format!("d{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+    }
+    for_three.push(text_reply("Notes 3: third cliff.", 65_000));
+    for i in 0..8 {
+        for_three.push(tool_reply(&format!("e{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+    }
+    for_three.push(text_reply("done", 65_000));
+    let (reqs_three, events_three) = run(Some(prices), None, for_three).await;
+    assert_eq!(asks(&reqs_three), vec![3, 12, 21], "second and third cliffs wait for 8 cooldown rounds and default caps at 3");
+    assert_eq!(compacted_count(&events_three), 3, "unset compaction_max_resets defaults to 3");
 }
 
 /// Without declared `prices`, the same turn runs unchanged with no compaction.
@@ -439,4 +446,39 @@ async fn pre_tier_lookahead_triggers_cliff_before_long_above_threshold() {
     let (off_reqs, off_events) = run_seeded_window("fixture", 400_000, Some(prices), Some(0), seed(134), vec![text_reply("done", 269_000)]).await;
     assert_eq!(asks(&off_reqs), Vec::<usize>::new(), "max_resets=0 disables tier lookahead");
     assert_eq!(compacted_count(&off_events), 0);
+}
+
+/// A failing tool round defers priced cliff (`rent_due`) below 72k until a
+/// clean round finishes, while pre-`long_above` tier lookahead stays unblocked.
+#[tokio::test]
+async fn failing_round_defers_priced_cliff_until_clean_round_while_tier_lookahead_runs() {
+    let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let replies = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 55_000),
+        tool_reply("f1", "bash", json!({"command": "echo fail >&2; exit 1"}), 55_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-3"}), 55_000),
+        text_reply("Notes: compacted after recovery.", 55_000),
+        text_reply("done", 10_000),
+    ];
+    let (requests, events) = run(Some(prices), None, replies).await;
+    assert_eq!(asks(&requests), vec![4], "failing round at req 2 defers cliff from req 3 until clean round at req 3");
+    assert_eq!(compacted_count(&events), 1);
+
+    let tiered = json!({
+        "input": 0.10,
+        "cached_input": 0.01,
+        "output": 0.50,
+        "cache_write": 0.125,
+        "long_above": 272_000,
+        "long_multiplier": 2.0
+    });
+    let tier_replies = vec![
+        tool_reply("f1", "bash", json!({"command": "printf '%26000s' '' | tr ' ' e; exit 1"}), 264_000),
+        text_reply("Notes: pre-tier handoff despite failure.", 270_000),
+        text_reply("done", 10_000),
+    ];
+    let (tier_reqs, tier_events) = run_seeded_window("fixture", 400_000, Some(tiered), None, seed(130), tier_replies).await;
+    assert_eq!(asks(&tier_reqs), vec![1], "tier lookahead fires immediately after a failing round");
+    assert_eq!(compacted_count(&tier_events), 1);
 }
