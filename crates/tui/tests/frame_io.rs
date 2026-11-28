@@ -2123,4 +2123,119 @@ mod first_frame {
         assert!(survivors.is_empty(), "the next session left the tool tree running: {survivors:?}");
         assert!(!record_kept, "the record outlived the session that stopped its groups");
     }
+
+    /// A paste whose lines end in a carriage return, alone or before a line
+    /// feed, as some terminals and clipboards send them, keeps every line
+    /// break: each line lands on a row of its own in the draft.
+    #[test]
+    fn a_paste_with_carriage_return_line_breaks_keeps_its_lines() {
+        let (cols, rows) = (80, 24);
+        let mut s = Session::spawn("cr-paste", cols as u16, rows as u16);
+        s.wait_for(FRAME_END, 0, Duration::from_secs(10)).unwrap_or_else(|| panic!("no first frame: {}", s.context()));
+        s.write(ANSWER);
+        s.write(b"\x1b[200~alpha one\rbeta two\r\ngamma three\x1b[201~");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("gamma three"));
+        let row_of = |text: &str| shown.lines().position(|row| row.contains(text));
+        let (a, b, c) = (row_of("alpha one"), row_of("beta two"), row_of("gamma three"));
+        assert!(a.is_some() && b == a.map(|a| a + 1) && c == a.map(|a| a + 2), "the paste lost a line break:\n{shown}");
+        s.write(CTRL_C_TWICE);
+        assert!(s.wait_exit(Duration::from_secs(5)).is_some_and(|status| status.success()), "{}", s.context());
+    }
+
+    /// A paste that arrives while an approval card waits goes to the draft:
+    /// it answers nothing, even holding the card's own letters, and the
+    /// draft still holds it once the card is answered.
+    #[test]
+    fn a_paste_while_an_approval_waits_stays_in_the_draft_after_the_answer() {
+        let write = serde_json::json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": null, "tool_calls": [{"id": "call-1", "type": "function", "function": {
+                "name": "write_file",
+                "arguments": serde_json::json!({"path": "note.txt", "content": "noted\n"}).to_string(),
+            }}],
+        }}]});
+        let base_url = endpoint(vec![write.to_string(), said("all done")]);
+        let (cols, rows) = (100, 30);
+        let mut s = Session::spawn_home("paste-under-card", cols as u16, rows as u16, |home, cmd, _, _| {
+            let settings = serde_json::json!({"base_url": base_url, "model": "stub-model", "context_tokens": 16384});
+            std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+            cmd.args(["--trust-project", "--permissions", "ask"]);
+        });
+        s.wait_for(FRAME_END, 0, Duration::from_secs(10)).unwrap_or_else(|| panic!("no first frame: {}", s.context()));
+        s.write(ANSWER);
+        s.write(b"write the note\r");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("Allow once"));
+        assert!(shown.contains("Allow once"), "no approval card:\n{shown}");
+        s.write(b"\x1b[200~yes, and a next step\x1b[201~");
+        // The card still waits: the paste's y answered nothing.
+        s.pump_for(Duration::from_millis(300));
+        let shown = screen_when(&mut s, cols, rows, Duration::ZERO, |_| true);
+        assert!(shown.contains("Allow once"), "the paste answered the card:\n{shown}");
+        assert!(!s.dir.join("project/note.txt").exists(), "the paste approved the write");
+        s.write(b"y");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(10), |shown| {
+            settled(shown, "all done") && shown.contains("yes, and a next step")
+        });
+        assert!(settled(&shown, "all done"), "the turn did not settle:\n{shown}");
+        assert!(shown.contains("yes, and a next step"), "the paste is not in the draft:\n{shown}");
+        assert!(s.dir.join("project/note.txt").exists(), "the answer did not approve the write");
+        s.write(CTRL_C_TWICE);
+        assert!(s.wait_exit(Duration::from_secs(5)).is_some_and(|status| status.success()), "{}", s.context());
+    }
+
+    /// In the /resume picker typing filters the list by title, so a word
+    /// that holds any letter deletes nothing. Ctrl+D asks to delete the
+    /// selected session by its title, Esc keeps it, and Enter on the
+    /// question deletes it.
+    #[test]
+    fn typing_in_the_resume_picker_filters_and_deleting_takes_ctrl_d_then_enter() {
+        let base_url = endpoint(vec![said("parser fixed"), said("docs written")]);
+        let (cols, rows) = (80, 24);
+        let mut s = Session::spawn_home("resume-filter", cols as u16, rows as u16, |home, cmd, _, _| {
+            let settings = serde_json::json!({"base_url": base_url, "model": "stub-model", "context_tokens": 16384});
+            std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+            cmd.arg("--trust-project");
+        });
+        s.wait_for(FRAME_END, 0, Duration::from_secs(10)).unwrap_or_else(|| panic!("no first frame: {}", s.context()));
+        s.write(ANSWER);
+        s.write(b"fix the parser\r");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(10), |shown| settled(shown, "parser fixed"));
+        assert!(settled(&shown, "parser fixed"), "{shown}");
+        s.write(b"/new\r");
+        screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| !shown.contains("parser fixed"));
+        s.write(b"write the docs\r");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(10), |shown| settled(shown, "docs written"));
+        assert!(settled(&shown, "docs written"), "{shown}");
+
+        s.write(b"/resume\r");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("2 sessions in this project"));
+        assert!(shown.contains("fix the parser") && shown.contains("write the docs"), "{shown}");
+        assert!(shown.contains("1 turn"), "a row does not count its turns:\n{shown}");
+        // A word with x and y in it, the letters that once asked to delete
+        // and confirmed, only filters.
+        s.write(b"xyz yes");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("0 of 2 match"));
+        assert!(shown.contains("xyz yes") && shown.contains("no session title matches"), "{shown}");
+        s.write(&[0x7f; 7]);
+        s.write(b"parser");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("1 of 2 match"));
+        assert!(shown.contains("fix the parser") && !shown.contains("write the docs"), "{shown}");
+        s.write(b"\x04");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("enter delete"));
+        assert!(shown.contains("delete \u{201c}fix the parser\u{201d}?"), "the question does not name the session:\n{shown}");
+        s.write(b"\x1b");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| !shown.contains("enter delete"));
+        assert!(shown.contains("fix the parser") && shown.contains("1 of 2 match"), "esc did not keep it:\n{shown}");
+        s.write(b"\x1b[3~");
+        screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("enter delete"));
+        s.write(b"\r");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("0 of 1 match"));
+        assert!(shown.contains("0 of 1 match"), "enter on the question did not delete:\n{shown}");
+        s.write(&[0x7f; 6]);
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("1 session in this project"));
+        assert!(shown.contains("write the docs") && !shown.contains("fix the parser"), "{shown}");
+        s.write(b"\x1b");
+        screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| !shown.contains("in this project"));
+        s.write(CTRL_C_TWICE);
+        assert!(s.wait_exit(Duration::from_secs(5)).is_some_and(|status| status.success()), "{}", s.context());
+    }
 }

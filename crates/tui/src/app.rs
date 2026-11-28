@@ -1185,13 +1185,14 @@ impl App {
                     self.dirty = Dirty::all();
                 }
             }
+            // A paste always lands in the draft, whatever owns the keys: an
+            // approval card or a picker never takes it as an answer, and the
+            // draft keeps it once the card is answered or the picker closes.
             TermEvent::Paste(text) => {
-                if self.mode == Mode::Chat && self.pending_approval.is_none() {
-                    self.quit_armed = false;
-                    self.composer.insert_paste(&text);
-                    self.sync_completion();
-                    self.dirty.mark_chrome();
-                }
+                self.quit_armed = false;
+                self.composer.insert_paste(&text);
+                self.sync_completion();
+                self.dirty.mark_chrome();
             }
             TermEvent::Mouse(m) if self.mode == Mode::Chat => match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -2206,56 +2207,58 @@ impl App {
         });
     }
 
+    /// A key in the /resume picker. Typing filters the list by title and
+    /// no letter acts on a session: deleting one takes Ctrl+D or Delete,
+    /// then Enter on a confirmation that names it.
     fn on_sessions_key(&mut self, key: KeyEvent) {
         let Some(panel) = &mut self.sessions_panel else {
             self.mode = Mode::Chat;
             return;
         };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-        // Delete confirmation intercepts.
-        if let Some(id) = panel.confirm_delete.clone() {
-            panel.confirm_delete = None;
-            if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                match sessions::delete(&self.core, &id) {
-                    Ok(()) => {
-                        panel.items.retain(|s| s.id != id);
-                        panel.selected = panel.selected.min(panel.items.len().saturating_sub(1));
-                        if self.session_id.as_deref() == Some(id.as_str()) {
-                            self.session_id = None;
-                            self.core.reset_session_effort();
-                            self.created_session = false;
-                            self.resumed_awaiting_hydration = false;
+        // A pending delete takes Enter as its yes and Esc as its no; any
+        // other key keeps the session and then does what it does.
+        if let Some(id) = panel.confirm_delete.take() {
+            match key.code {
+                KeyCode::Enter => {
+                    match sessions::delete(&self.core, &id) {
+                        Ok(()) => {
+                            panel.remove(&id);
+                            if self.session_id.as_deref() == Some(id.as_str()) {
+                                self.session_id = None;
+                                self.core.reset_session_effort();
+                                self.created_session = false;
+                                self.resumed_awaiting_hydration = false;
+                            }
+                            if panel.items.is_empty() {
+                                self.mode = Mode::Chat;
+                                self.sessions_panel = None;
+                                self.note("no sessions left in this project");
+                            }
                         }
-                        if panel.items.is_empty() {
-                            self.mode = Mode::Chat;
-                            self.sessions_panel = None;
-                            self.note("no sessions left in this project");
-                        }
+                        Err(e) => self.error(&sessions::refusal_with_repair(&self.core, e)),
                     }
-                    Err(e) => self.error(&sessions::refusal_with_repair(&self.core, e)),
+                    return;
                 }
+                KeyCode::Esc => return,
+                _ => {}
             }
-            return;
         }
 
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Esc => {
                 self.mode = Mode::Chat;
                 self.sessions_panel = None;
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                panel.selected = panel.selected.saturating_sub(1);
+            KeyCode::Up => panel.prev(),
+            KeyCode::Down => panel.next(),
+            KeyCode::Backspace => panel.backspace(),
+            KeyCode::Delete => panel.confirm_delete = panel.selected_item().map(|s| s.id.clone()),
+            KeyCode::Char('d' | 'D') if ctrl => {
+                panel.confirm_delete = panel.selected_item().map(|s| s.id.clone());
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if panel.selected + 1 < panel.items.len() {
-                    panel.selected += 1;
-                }
-            }
-            KeyCode::Char('x') => {
-                if let Some(item) = panel.selected_item() {
-                    panel.confirm_delete = Some(item.id.clone());
-                }
-            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => panel.push(c),
             KeyCode::Enter => {
                 if let Some(id) = panel.selected_item().map(|s| s.id.clone()) {
                     self.sessions_panel = None;
@@ -4308,7 +4311,9 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("click in the prompt", "put the cursor there in a wrapped draft"),
     ("mouse drag", "select text · ctrl+c copies (y too in the conversation)"),
     ("double / triple click", "select the word · the whole line"),
+    ("paste", "always lands in the prompt, even under an approval or a picker"),
     ("ctrl+o / o", "expand a [pasted #N] under the cursor, else the last tool block"),
+    ("in /resume", "type to filter · ctrl+d or del, then enter, deletes"),
     ("ctrl+t", "show or hide model thinking"),
     ("ctrl+c", "clear prompt; press again to quit (during a turn, cancel)"),
     ("/<template> [args]", "run a prompt template from .agents/prompts/<name>.md"),
@@ -5143,8 +5148,8 @@ mod tests {
         app.handle_submit("/effort low".into()).await.unwrap();
         app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)).await.unwrap();
         app.handle_submit("/resume".into()).await.unwrap();
-        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)).await.unwrap();
-        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)).await.unwrap();
+        app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)).await.unwrap();
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).await.unwrap();
         assert_eq!(app.session_id, None);
         assert_eq!(app.core.settings.lock().unwrap().reasoning_effort, Some(config::ReasoningEffort::Low));
         fs::remove_dir_all(dir).unwrap();

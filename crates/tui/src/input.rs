@@ -31,6 +31,16 @@ const MAX_VISIBLE_ROWS: usize = 6;
 const PASTE_COLLAPSE_LINES: usize = 10;
 const PASTE_COLLAPSE_CHARS: usize = 1000;
 
+/// CRLF and a lone CR as LF, so a paste keeps every line break whichever
+/// convention its source used.
+fn normalize_line_breaks(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\r') {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// The draft stand-in for collapsed paste `index` (1-based). Content-derived
 /// and index-stamped, so two identical pastes still get distinct markers and
 /// a marker matches only while it is intact.
@@ -208,22 +218,19 @@ impl Composer {
         // One splice per logical line, not one per char: inserting char by
         // char re-scans the line prefix for every char, which is quadratic
         // over a single-line paste (a 100 KB minified blob froze the UI for
-        // seconds). `\r` is dropped, matching the char path it replaces.
+        // seconds). A carriage return, alone or before a line feed, is a
+        // line break: some terminals and clipboards end pasted lines with it.
+        let s = normalize_line_breaks(s);
         for (i, seg) in s.split('\n').enumerate() {
             if i > 0 {
                 self.newline();
             }
-            let seg = if seg.contains('\r') {
-                std::borrow::Cow::Owned(seg.replace('\r', ""))
-            } else {
-                std::borrow::Cow::Borrowed(seg)
-            };
             if seg.is_empty() {
                 continue;
             }
             let line = &mut self.lines[self.row];
             let byte = char_to_byte(line, self.col);
-            line.insert_str(byte, &seg);
+            line.insert_str(byte, seg);
             self.col += seg.chars().count();
         }
     }
@@ -236,8 +243,9 @@ impl Composer {
     /// collapsed paste with no way back is worse than no collapse.
     pub fn insert_paste(&mut self, text: &str) {
         // Match what `insert_str` would have produced so expansion is
-        // byte-identical to the never-collapsed draft.
-        let text = text.replace('\r', "");
+        // byte-identical to the never-collapsed draft, and so a paste whose
+        // lines end in carriage returns counts its lines before it collapses.
+        let text = normalize_line_breaks(text).into_owned();
         if text.lines().count() < PASTE_COLLAPSE_LINES
             && text.chars().count() < PASTE_COLLAPSE_CHARS
         {
@@ -1309,11 +1317,11 @@ mod tests {
     }
 
     #[test]
-    fn a_crlf_paste_drops_carriage_returns_and_splits_lines() {
+    fn a_crlf_or_cr_paste_keeps_every_line_break() {
         let mut composer = Composer::new(&std::env::temp_dir(), &std::env::temp_dir());
         composer.insert_str("first\r\nsecond\rhalf\r\n");
-        assert_eq!(composer.text(), "first\nsecondhalf\n");
-        assert_eq!((composer.row, composer.col), (2, 0));
+        assert_eq!(composer.text(), "first\nsecond\nhalf\n");
+        assert_eq!((composer.row, composer.col), (3, 0));
     }
 
     #[test]
