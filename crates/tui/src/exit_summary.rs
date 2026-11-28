@@ -8,7 +8,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ui::diff;
-use crate::ui::text::{cell_width, strip_escapes, width, TAB_WIDTH};
+use crate::ui::text::{cell_width, strip_escapes, TAB_WIDTH};
 use crate::ui::transcript::Transcript;
 
 /// The terminal rows the last answer may fill on the shell.
@@ -31,7 +31,7 @@ impl ExitSummary {
         let Some(id) = saved else { return Self::default() };
         let mut head = Vec::new();
         if let Some(text) = transcript.last_assistant_text() {
-            head.extend(answer(&text, usize::from(columns.max(20)), ANSWER_ROWS));
+            head.extend(answer(&text, usize::from(columns.max(1)), ANSWER_ROWS));
         }
         head.extend(diff::exit_line(transcript.file_changes(), compacted).map(|line| format!("openmax: {line}")));
         Self { head, resume: Some(format!("openmax: resume this session: {} --session {id}", program())) }
@@ -54,11 +54,11 @@ fn answer(text: &str, columns: usize, rows: usize) -> Vec<String> {
     let mut left = rows;
     let mut whole = 0;
     for line in lines {
-        let need = width(line).div_ceil(columns).max(1);
+        let need = rows_of(line, columns);
         if need > left {
             // Its head fills the rows left; the line still counts as not shown.
             if left > 0 {
-                out.push(fit(line, left * columns));
+                out.push(fit(line, columns, left));
             }
             break;
         }
@@ -81,18 +81,35 @@ fn plain(line: &str) -> String {
     line.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// The head of `line` that fills at most `cells` terminal cells.
-fn fit(line: &str, cells: usize) -> String {
-    let mut used = 0;
-    let mut out = String::new();
-    for g in line.graphemes(true) {
-        used += cell_width(g);
-        if used > cells {
-            break;
+/// The terminal rows `line` takes `columns` wide, wrapped a grapheme at a
+/// time as a terminal wraps it: a grapheme wider than the room left on a row
+/// starts the next one. At least one row, an empty line's.
+fn rows_of(line: &str, columns: usize) -> usize {
+    wrap(line, columns, usize::MAX).0
+}
+
+/// The head of `line` that fits in `rows` rows `columns` wide.
+fn fit(line: &str, columns: usize, rows: usize) -> String {
+    line[..wrap(line, columns, rows).1].to_string()
+}
+
+/// Wraps `line` at `columns` until it would need more than `rows` rows: the
+/// rows it took and the byte length of what fit in them.
+fn wrap(line: &str, columns: usize, rows: usize) -> (usize, usize) {
+    let (mut row, mut used, mut end) = (1, 0, 0);
+    for (at, g) in line.grapheme_indices(true) {
+        let cells = cell_width(g);
+        if used + cells > columns && used > 0 {
+            if row == rows {
+                break;
+            }
+            row += 1;
+            used = 0;
         }
-        out.push_str(g);
+        used += cells;
+        end = at + g.len();
     }
-    out
+    (row, end)
 }
 
 /// The program as the shell ran it, so the resume command runs the same
@@ -130,6 +147,17 @@ mod tests {
         assert_eq!(out[1], "short");
         assert_eq!(out[2], "x".repeat(120));
         assert_eq!(out[3], "openmax: 2 more lines of it not shown; /export in the resumed session writes it all");
+
+        // Rows are counted as the terminal wraps: two-cell characters fill
+        // a 61-column row with 30 of them, so 610 of them need 21 rows.
+        let wide = "\u{4e2d}".repeat(610);
+        assert_eq!(rows_of(&wide, 61), 21);
+        let out = answer(&wide, 61, 20);
+        assert_eq!(out[1].chars().count(), 600);
+        assert_eq!(out[2], "openmax: 1 more line of it not shown; /export in the resumed session writes it all");
+        assert_eq!(rows_of("", 61), 1);
+        assert_eq!(rows_of(&"x".repeat(61), 61), 1);
+        assert_eq!(rows_of(&"x".repeat(62), 61), 2);
 
         // Escape sequences and control characters never reach the shell.
         let out = answer("\u{1b}[31mred\u{1b}[0m\u{7}\tend", 80, 20);
