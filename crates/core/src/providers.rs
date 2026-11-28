@@ -29,15 +29,25 @@ fn default_compaction_tokens(context_tokens: usize) -> usize {
 #[serde(default)]
 pub struct CompatFlags {
     /// When true, send `max_completion_tokens` instead of `max_tokens`.
+    #[serde(deserialize_with = "flag::<false, _>")]
     pub use_max_completion_tokens: bool,
     /// When false, omit `stream_options` (some local servers reject unknown fields).
+    #[serde(deserialize_with = "flag::<true, _>")]
     pub send_stream_options: bool,
     /// When true, omit temperature for servers that choose it themselves.
+    #[serde(deserialize_with = "flag::<false, _>")]
     pub omit_temperature: bool,
     /// Omit duplicate plaintext reasoning on compatible Chat Completions routes.
+    #[serde(deserialize_with = "flag::<false, _>")]
     pub prefer_reasoning_details: bool,
     /// Declares that this Responses or native Messages server, such as a pass-through proxy, reports every cut like the vendor's own.
+    #[serde(deserialize_with = "flag::<false, _>")]
     pub reports_cuts: bool,
+}
+
+/// A flag the file sets to `null` reads as one it leaves out, `OMITTED`.
+fn flag<'de, const OMITTED: bool, D: serde::Deserializer<'de>>(flag: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(flag)?.unwrap_or(OMITTED))
 }
 
 /// An omitted flag is off, except `send_stream_options`, which is on.
@@ -1288,6 +1298,11 @@ mod tests {
         let ep = resolve(&s, &dir).unwrap();
         assert_eq!(ep.provider.as_deref(), Some("or"));
         assert_eq!(ep.base_url, "https://openrouter.ai/api/v1");
+        assert!(ep.compat.send_stream_options && !ep.compat.omit_temperature);
+        // A flag written as null reads as one left out.
+        let nulls = r#"{"providers":{"p":{"base_url":"http://x/v1","compat":{"send_stream_options":null,"omit_temperature":null}}}}"#;
+        let compat = &parse_providers_file(nulls).unwrap()["p"].compat;
+        assert!(compat.send_stream_options && !compat.omit_temperature, "{compat:?}");
         assert_eq!(ep.api_key.as_deref(), Some("sk-test"));
         assert_eq!(ep.context_tokens, 64000);
         assert_eq!(ep.max_tokens, 2048);
