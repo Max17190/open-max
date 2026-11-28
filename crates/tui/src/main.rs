@@ -9,6 +9,7 @@ mod check;
 mod headless;
 mod input;
 mod leftover;
+mod exit_summary;
 mod mcp;
 mod stdio;
 mod subagent;
@@ -1001,16 +1002,17 @@ fn session(cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
         continue_session: cli.continue_session, session: cli.session,
         prompt: cli.prompts.into_iter().next(), quit: quit.clone(),
     };
-    let (result, warnings) = runtime.block_on(app::run(terminal, core.clone(), core_rx, args));
+    let (result, warnings, summary) = runtime.block_on(app::run(terminal, core.clone(), core_rx, args));
     restore_terminal();
     runtime.block_on(open_max_core::chatgpt::finish_refreshes());
     let code = end_session(result, warnings, granted);
+    print_lines(&summary.head);
     drop(runtime);
     // The runtime's shutdown has stopped every tool group; what still runs
     // with the session's mark left them (`leftover`). Reported, not stopped.
-    for line in leftover::exit_report(&leftover::left_after_exit(std::time::Duration::from_millis(50))) {
-        let _ = writeln!(std::io::stderr(), "{line}");
-    }
+    print_lines(&leftover::exit_report(&leftover::left_after_exit(std::time::Duration::from_millis(50))));
+    // Last, so the command that resumes the session ends what the shell shows.
+    print_lines(summary.resume.as_slice());
     match update::relaunch(&core) {
         Some(failed) => Ok(std::process::ExitCode::from(u8::try_from(failed).unwrap_or(1))),
         None => code,
@@ -1674,7 +1676,7 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
 
     start_input();
 
-    let (result, warnings) = app::run(
+    let (result, warnings, summary) = app::run(
         terminal,
         core,
         core_rx,
@@ -1683,7 +1685,18 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     .await;
     restore_terminal();
     open_max_core::chatgpt::finish_refreshes().await;
-    end_session(result, warnings, None)
+    let code = end_session(result, warnings, None);
+    print_lines(&summary.head);
+    print_lines(summary.resume.as_slice());
+    code
+}
+
+/// Lines for the restored shell, on stderr with the session's other exit
+/// lines, so they print in the order they are written.
+fn print_lines(lines: &[String]) {
+    for line in lines {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
 }
 
 // Keep input assembly and its errors out of the session runner's stack frame.

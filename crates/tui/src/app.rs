@@ -572,7 +572,7 @@ pub async fn run(
     core: Arc<Core>,
     mut core_rx: mpsc::UnboundedReceiver<AgentEventEnvelope>,
     mut args: Args,
-) -> (std::io::Result<()>, Vec<String>) {
+) -> (std::io::Result<()>, Vec<String>, crate::exit_summary::ExitSummary) {
     let (files_tx, mut files_rx) = mpsc::unbounded_channel();
     let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut app = App::new(core.clone(), project, files_tx);
@@ -589,7 +589,12 @@ pub async fn run(
     drop(args);
     // Every way out of the loop, a failed terminal included, leaves here.
     let warnings = app.discard_created_sessions_on_exit();
-    (result, warnings)
+    // Read once the session is out of the alternate screen's way: what the
+    // shell keeps of it, when it saved any history.
+    let saved = app.session_id.as_deref().filter(|id| sessions::backed(&app.core, id));
+    let columns = crossterm::terminal::size().map_or(80, |(columns, _)| columns);
+    let summary = crate::exit_summary::ExitSummary::of(saved, &app.transcript, app.compacted_before_replay, columns);
+    (result, warnings, summary)
 }
 
 /// The session's one terminal reader, which setup reads its keys from too:
