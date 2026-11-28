@@ -204,8 +204,13 @@ async fn the_approval_card_shows_explicit_actions_not_an_enter_selection() {
     app.on_agent_event(approval("ap", "bash"));
     let (rows, _) = frame(&mut app, 60, 20);
     let actions = rows.iter().find(|row| row.contains("[y] Allow once")).unwrap();
+    app.approval_keys.settle();
     press(&mut app, key(KeyCode::Enter)).await;
     assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    // A key the terminal repeats while it is held answers nothing.
+    press(&mut app, KeyEvent { kind: KeyEventKind::Repeat, ..key(KeyCode::Char('y')) }).await;
+    assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    app.approval_keys.settle();
     press(&mut app, key(KeyCode::Char('y'))).await;
     assert_eq!(turn.try_recv(), Ok(true));
     assert!(!actions.contains('▸'), "{actions}");
@@ -224,6 +229,7 @@ async fn approval_keys_and_clicks_answer_the_waiting_turn() {
         let (mut app, dir) = app_fixture();
         let mut turn = waiting_turn(&app, "ap");
         app.on_agent_event(approval("ap", "bash"));
+        app.approval_keys.settle();
         press(&mut app, answer).await;
         assert_eq!(turn.try_recv(), Ok(approved), "{:?}", answer.code);
         let _ = std::fs::remove_dir_all(dir);
@@ -234,6 +240,7 @@ async fn approval_keys_and_clicks_answer_the_waiting_turn() {
         let (mut app, dir) = app_fixture();
         let mut turn = waiting_turn(&app, "ap");
         app.on_agent_event(approval("ap", "bash"));
+        app.approval_keys.settle();
         let (rows, _) = frame(&mut app, 60, 20);
         let (row, text) = rows
             .iter()
@@ -245,6 +252,35 @@ async fn approval_keys_and_clicks_answer_the_waiting_turn() {
         assert_eq!(turn.try_recv(), Ok(approved), "{label}");
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// Auto for the project by mouse takes two clicks of their own: a double
+/// click on the auto choice, whose second click lands on the confirmation,
+/// only asks, however long the card was up.
+#[tokio::test]
+async fn a_double_click_on_auto_for_project_only_asks() {
+    let (mut app, dir) = app_fixture();
+    app.core.set_project_approval_mode(&app.project, open_max_core::config::ApprovalMode::Ask).unwrap();
+    let mut turn = waiting_turn(&app, "ap");
+    app.on_agent_event(approval("ap", "bash"));
+    app.approval_keys.settle();
+    let (rows, _) = frame(&mut app, 60, 20);
+    let row = rows.iter().position(|row| row.contains("Auto for project")).unwrap();
+    let column = rows[row][..rows[row].find("Auto for project").unwrap()].chars().count() as u16;
+    click(&mut app, column, row as u16).await;
+    assert!(app.approval_keys.step() == super::approval_keys::Step::ConfirmAuto);
+    let (rows, _) = frame(&mut app, 60, 20);
+    assert!(rows[row].contains("Yes, auto for project"), "{rows:#?}");
+    app.approval_keys.settle();
+    click(&mut app, column, row as u16).await;
+    assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    assert_eq!(app.core.approval_mode(&app.project), open_max_core::config::ApprovalMode::Ask);
+    // The same click as a gesture of its own confirms.
+    app.last_click = None;
+    click(&mut app, column, row as u16).await;
+    assert_eq!(turn.try_recv(), Ok(true));
+    assert_eq!(app.core.approval_mode(&app.project), open_max_core::config::ApprovalMode::Auto);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -403,6 +439,7 @@ async fn terminal_events_reach_only_the_surface_they_belong_to() {
     app.on_agent_event(approval("ap", "bash"));
     app.on_term_event(TermEvent::Paste(" y".into())).await.unwrap();
     assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    app.approval_keys.settle();
     press(&mut app, key(KeyCode::Char('n'))).await;
     assert_eq!(turn.try_recv(), Ok(false));
     assert_eq!(app.composer.text(), "pasted y");
@@ -943,9 +980,9 @@ fn the_approval_body_gives_the_env_grant_the_width_first() {
 #[test]
 fn a_two_row_approval_card_shows_the_grant_before_the_call() {
     let env = vec!["TOKEN".to_string()];
-    let lines = |env: &[String], height| lines_text(&compact_approval_lines("bash", "ls", "", env, 60, height));
-    assert_eq!(lines(&env, 2), ["receives env: TOKEN  ls", "[y] Allow once [a] Auto for project [n] Deny"]);
-    assert_eq!(lines(&[], 2)[1], "[y] Allow once [a] Auto for project [n] Deny");
+    let lines = |env: &[String], height| lines_text(&compact_approval_lines(super::approval_keys::Step::Choose, "bash", "ls", "", env, 60, height));
+    assert_eq!(lines(&env, 2), ["receives env: TOKEN  ls", "[y] Allow once [a] Auto for project… [n] Deny"]);
+    assert_eq!(lines(&[], 2)[1], "[y] Allow once [a] Auto for project… [n] Deny");
     assert!(lines(&[], 2)[0].ends_with("ls"));
     assert!(!lines(&[], 2)[0].contains("receives env"));
     let three = lines(&env, 3);
@@ -1684,10 +1721,12 @@ async fn a_compact_approval_card_sits_on_the_bottom_row() {
     let (mut app, dir) = app_fixture();
     let mut turn = waiting_turn(&app, "ap");
     app.on_agent_event(approval("ap", "bash"));
-    // Four rows: the card takes them all and shows its three lines at the
-    // bottom, the choices last.
+    app.approval_keys.settle();
+    // Four rows: the card takes them all, the call first and the choices
+    // last, under the line that says what typing does.
     let (rows, _) = frame(&mut app, 60, 4);
-    assert!(rows[0].trim().is_empty(), "{rows:#?}");
+    assert!(rows[0].contains("Shell"), "{rows:#?}");
+    assert!(rows[2].contains("typing goes to the draft"), "{rows:#?}");
     assert!(rows[3].contains("Allow once"), "{rows:#?}");
     let column = rows[3][..rows[3].find("Allow once").unwrap()].chars().count() as u16;
     click(&mut app, column, 3).await;

@@ -2262,6 +2262,116 @@ mod first_frame {
         assert!(s.wait_exit(Duration::from_secs(5)).is_some_and(|status| status.success()), "{}", s.context());
     }
 
+    /// A model reply that asks to write note.txt, which ask mode puts to an
+    /// approval card.
+    fn write_note() -> String {
+        serde_json::json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": null, "tool_calls": [{"id": "call-1", "type": "function", "function": {
+                "name": "write_file",
+                "arguments": serde_json::json!({"path": "note.txt", "content": "noted\n"}).to_string(),
+            }}],
+        }}]})
+        .to_string()
+    }
+
+    /// A session in ask mode whose first turn asks to write note.txt.
+    fn ask_session(tag: &str, cols: usize, rows: usize) -> Session {
+        let base_url = endpoint(vec![write_note(), said("all done")]);
+        let mut s = Session::spawn_home(tag, cols as u16, rows as u16, |home, cmd, _, _| {
+            let settings = serde_json::json!({"base_url": base_url, "model": "stub-model", "context_tokens": 16384});
+            std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+            cmd.args(["--trust-project", "--permissions", "ask"]);
+        });
+        s.wait_for(FRAME_END, 0, Duration::from_secs(10)).unwrap_or_else(|| panic!("no first frame: {}", s.context()));
+        s.write(ANSWER);
+        s
+    }
+
+    /// The approval mode saved for the session's project.
+    fn saved_mode(s: &Session) -> open_max_core::config::ApprovalMode {
+        open_max_core::state::Core::new(s.dir.join("home/.openmax")).unwrap().0.approval_mode(&s.dir.join("project"))
+    }
+
+    /// A sentence typed on, a key every 120 ms, while the approval card
+    /// comes up answers nothing, though it holds each of the card's letters:
+    /// every letter goes to the draft, and so does the Backspace correcting
+    /// a typo in it, so the draft holds the sentence as meant once a
+    /// deliberate key answers the card.
+    #[test]
+    fn a_sentence_typed_ahead_of_an_approval_card_answers_nothing_and_stays_in_the_draft() {
+        let (cols, rows) = (60, 24);
+        let mut s = ask_session("typed-ahead-card", cols, rows);
+        s.write(b"write the note\r");
+        let sentence = "yes and now note any next step";
+        let mut last_key = Instant::now();
+        // A typo, corrected with Backspace before the sentence goes on.
+        let typed = "yes and now nx\x7fote any next step";
+        for byte in typed.bytes() {
+            last_key = s.write(&[byte]);
+            s.pump_for(Duration::from_millis(120));
+        }
+        let card = find(&s.out, b"Allow once", 0).unwrap_or_else(|| panic!("no approval card: {}", s.context()));
+        assert!(s.arrived(card) < last_key, "the card came up only after the sentence, so this proves nothing");
+        s.pump_for(Duration::from_millis(500));
+        let shown = screen_when(&mut s, cols, rows, Duration::ZERO, |_| true);
+        assert!(shown.contains("Allow once"), "the typing answered the card:\n{shown}");
+        assert!(shown.contains("typing goes to the draft; pause before a key answers"), "{shown}");
+        assert!(!s.dir.join("project/note.txt").exists(), "the typing approved the write");
+        assert_eq!(saved_mode(&s), open_max_core::config::ApprovalMode::Ask, "the typing widened the project to auto");
+        s.write(b"y");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(10), |shown| {
+            settled(shown, "all done") && shown.contains(sentence)
+        });
+        assert!(settled(&shown, "all done"), "a deliberate y did not answer the card:\n{shown}");
+        assert!(shown.contains(sentence), "the draft lost part of the sentence:\n{shown}");
+        assert!(s.dir.join("project/note.txt").exists(), "the answer did not approve the write");
+        assert_eq!(saved_mode(&s), open_max_core::config::ApprovalMode::Ask);
+        s.write(CTRL_C_TWICE);
+        assert!(s.wait_exit(Duration::from_secs(5)).is_some_and(|status| status.success()), "{}", s.context());
+    }
+
+    /// Auto for the project takes a second deliberate key of its own: a
+    /// asks, Esc goes back without saving anything, another a (as a held key
+    /// repeats) confirms nothing, and only y on the confirmation saves auto
+    /// and allows the call.
+    #[test]
+    fn widening_an_approval_to_auto_takes_a_second_deliberate_key() {
+        let (cols, rows) = (120, 30);
+        let mut s = ask_session("auto-confirm", cols, rows);
+        s.write(b"write the note\r");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(10), |shown| shown.contains("Allow once"));
+        assert!(shown.contains("[a] Auto for project…"), "no approval card:\n{shown}");
+        let pause = Duration::from_millis(400);
+        let confirm = |s: &mut Session| {
+            s.pump_for(pause);
+            s.write(b"a");
+            let shown = screen_when(s, cols, rows, Duration::from_secs(5), |shown| shown.contains("Yes, auto"));
+            assert!(shown.contains("[y] Yes, auto for project [esc] Back"), "a did not ask to confirm:\n{shown}");
+            assert!(shown.contains("auto is saved for this project: no call asks again"), "{shown}");
+        };
+        confirm(&mut s);
+        assert_eq!(saved_mode(&s), open_max_core::config::ApprovalMode::Ask, "one a saved auto");
+        assert!(!s.dir.join("project/note.txt").exists(), "one a approved the write");
+        s.pump_for(pause);
+        s.write(b"\x1b");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(5), |shown| shown.contains("Allow once"));
+        assert!(shown.contains("Allow once"), "esc did not go back to the choices:\n{shown}");
+        assert_eq!(saved_mode(&s), open_max_core::config::ApprovalMode::Ask);
+        confirm(&mut s);
+        s.pump_for(pause);
+        s.write(b"a");
+        s.pump_for(pause);
+        assert_eq!(saved_mode(&s), open_max_core::config::ApprovalMode::Ask, "a second a saved auto");
+        assert!(!s.dir.join("project/note.txt").exists(), "a second a approved the write");
+        s.write(b"y");
+        let shown = screen_when(&mut s, cols, rows, Duration::from_secs(10), |shown| settled(shown, "all done"));
+        assert!(settled(&shown, "all done"), "the confirmation did not answer the card:\n{shown}");
+        assert!(s.dir.join("project/note.txt").exists(), "the confirmation did not approve the write");
+        assert_eq!(saved_mode(&s), open_max_core::config::ApprovalMode::Auto, "the confirmation did not save auto");
+        s.write(CTRL_C_TWICE);
+        assert!(s.wait_exit(Duration::from_secs(5)).is_some_and(|status| status.success()), "{}", s.context());
+    }
+
     /// In the /resume picker typing filters the list by title, so a word
     /// that holds any letter deletes nothing. Ctrl+D asks to delete the
     /// selected session by its title, Esc keeps it, and Enter on the

@@ -36,6 +36,8 @@ use crate::ui::transcript::{
 };
 use crate::ui::{context, extensions, markdown, model_picker, usage};
 
+mod approval_keys;
+
 /// Where keyboard focus lives in chat mode.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -545,6 +547,9 @@ pub struct App {
     /// able to grant credential access they could not read. True
     /// when there is no grant to hide.
     approval_grant_fully_shown: bool,
+    /// The card's step, when it was shown and when the latest letter came:
+    /// what decides whether a letter answers the card or goes to the draft.
+    approval_keys: approval_keys::ApprovalKeys,
     perf_layout_ms: f64,
     perf_selection_ms: f64,
     header_line: Line<'static>,
@@ -918,6 +923,7 @@ impl App {
             },
             approval_hits: [None; 3],
             approval_grant_fully_shown: true,
+            approval_keys: approval_keys::ApprovalKeys::default(),
             perf_layout_ms: 0.0,
             perf_selection_ms: 0.0,
             header_line: Line::default(),
@@ -1254,13 +1260,24 @@ impl App {
             }
             TermEvent::Mouse(m) if self.mode == Mode::Chat => match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
+                    // No click in the multi-click window before this one, so
+                    // it starts a gesture of its own.
+                    let lone = self.last_click.is_none_or(|(_, _, at, _)| at.elapsed() > MULTI_CLICK_WINDOW);
                     let clicks = self.count_click(m.column, m.row);
                     if let Some(choice) = self
                         .approval_hits
                         .iter()
                         .position(|hit| hit.is_some_and(|rect| rect_contains(rect, m.column, m.row)))
                     {
-                        self.respond_approval_choice(choice);
+                        // A click answers a card that has settled, and only as
+                        // a gesture of its own: the clicks of a double or
+                        // triple click cannot answer the step the first opens.
+                        let step = self.approval_keys.step();
+                        if lone && self.approval_keys.settled(Instant::now()) {
+                            if let Some(answer) = approval_keys::click_answer(step, choice) {
+                                self.answer_approval(answer);
+                            }
+                        }
                     } else if let Some((cell, row)) = self.composer_position(m.column, m.row) {
                         let area = self.composer_draw_area;
                         self.focus = Focus::Composer;
@@ -1483,35 +1500,25 @@ impl App {
 
     /// A key in chat with no picker or search overlay open.
     async fn on_chat_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
-        // Approval prompt swallows keys until answered.
-        if let Some((id, name, _, _, _)) = self.pending_approval.clone() {
-            // Affirmative approval (y / a) is refused while the card could not
-            // show the whole credential grant: a human must never grant
-            // credential access they could not fully read. Deny is
-            // always allowed. The card wraps the grant, so this only bites a
-            // terminal too small to render it - enlarge and the keys work.
-            let affirmative =
-                matches!(key.code, KeyCode::Char('y' | 'Y' | 'a' | 'A'));
-            if affirmative && !self.approval_grant_fully_shown {
-                self.note(
-                    "enlarge the terminal to read the full credential grant before approving",
-                );
-                return Ok(());
-            }
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.core.respond_approval(&id, true);
-                    // UI clears on ApprovalSettled from the agent.
+        let letter = approval_keys::is_letter(&key);
+        // A key the terminal repeats while it is held is never deliberate.
+        let deliberate =
+            letter && self.approval_keys.letter(Instant::now()) && key.kind != KeyEventKind::Repeat;
+        // The card owns the keys until answered, but a letter answers it only
+        // when pressed deliberately; any other letter goes to the draft, so
+        // text typed ahead of the card answers nothing and is kept, and so do
+        // the keys that correct it within its line.
+        if self.pending_approval.is_some() {
+            let answer = approval_keys::key_answer(self.approval_keys.step(), &key)
+                .filter(|_| deliberate || !letter);
+            match answer {
+                Some(answer) => self.answer_approval(answer),
+                None if letter || approval_keys::edits_draft(&key) => {
+                    self.composer.handle_key(key);
+                    self.sync_completion();
+                    self.dirty.mark_chrome();
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.core.respond_approval(&id, false);
-                }
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    self.respond_approval_choice(1);
-                }
-                _ => {
-                    let _ = name;
-                }
+                None => {}
             }
             return Ok(());
         }
@@ -1865,22 +1872,33 @@ impl App {
         }
     }
 
-    /// Approval hit regions use the fixed order allow once, auto for project,
-    /// deny. Keyboard handling remains the authoritative path.
-    fn respond_approval_choice(&mut self, choice: usize) {
+    /// Answer the pending approval from a key or a click. Affirmative
+    /// answers are refused while the card could not show the whole
+    /// credential grant: a human must never grant credential access they
+    /// could not fully read. Deny is always allowed. The card wraps the
+    /// grant, so this only bites a terminal too small to render it.
+    fn answer_approval(&mut self, answer: approval_keys::Answer) {
+        use approval_keys::{Answer, Step};
         let Some((id, _, _, _, _)) = self.pending_approval.clone() else {
             return;
         };
-        match choice {
-            0 => self.core.respond_approval(&id, true),
-            1 => {
+        if answer.affirmative() && !self.approval_grant_fully_shown {
+            self.note("enlarge the terminal to read the full credential grant before approving");
+            return;
+        }
+        // The card clears on ApprovalSettled from the agent.
+        match answer {
+            Answer::AllowOnce => self.core.respond_approval(&id, true),
+            Answer::Deny => self.core.respond_approval(&id, false),
+            Answer::AskAuto => self.approval_keys.show(Step::ConfirmAuto),
+            Answer::Back => self.approval_keys.show(Step::Choose),
+            Answer::ConfirmAuto => {
                 if self.select_approval_mode(config::ApprovalMode::Auto) {
                     self.core.respond_approval(&id, true);
                 }
             }
-            2 => self.core.respond_approval(&id, false),
-            _ => {}
         }
+        self.dirty.mark_chrome();
     }
 
     fn on_model_picker_key(&mut self, key: KeyEvent) {
@@ -3329,6 +3347,7 @@ impl App {
                 // once, so it stays approvable.
                 self.approval_grant_fully_shown = env.is_empty();
                 self.pending_approval = Some((approval_id, name, summary, detail, env));
+                self.approval_keys.show(approval_keys::Step::Choose);
                 self.set_presence(Presence::NeedsApproval);
                 self.completion = None;
                 self.dirty.mark_chrome();
@@ -3809,8 +3828,12 @@ impl App {
             return;
         };
         let env_empty = env.is_empty();
+        let step = self.approval_keys.step();
+        // The card is on screen from this frame: the time a key needs it up
+        // before it answers starts here.
+        self.approval_keys.drawn(Instant::now());
         if area.height < 5 {
-            let lines = compact_approval_lines(name, summary, detail, env, area.width, area.height);
+            let lines = compact_approval_lines(step, name, summary, detail, env, area.width, area.height);
             let height = (lines.len() as u16).min(area.height);
             let draw_area = Rect {
                 y: area.bottom().saturating_sub(height),
@@ -3819,7 +3842,7 @@ impl App {
             };
             Paragraph::new(lines).render(draw_area, frame.buffer_mut());
             if height > 0 {
-                self.approval_hits = approval_choice_hit_regions(Rect {
+                self.approval_hits = approval_keys::hit_regions(step, Rect {
                     x: draw_area.x,
                     y: draw_area.bottom() - 1,
                     width: draw_area.width,
@@ -3839,7 +3862,12 @@ impl App {
             .title(Span::styled(" Approval ", theme::WARN_BOLD));
         let inner = block.inner(area);
         block.render(area, frame.buffer_mut());
-        let lines = approval_card_lines(name, summary, detail, env, inner.width);
+        let mut lines = approval_card_lines(step, name, summary, detail, env, inner.width);
+        // A card clamped shorter than its content drops the hint above the
+        // choices first, so the choices stay on screen.
+        if lines.len() > inner.height as usize {
+            lines.remove(lines.len() - 2);
+        }
         // The choice line is always last; with a wrapped env grant the card
         // is taller than three lines, so the mouse targets follow the choice
         // line down instead of sitting at a fixed row. If the card was clamped
@@ -3851,7 +3879,7 @@ impl App {
 
         let fully_shown = row_count <= inner.height;
         if row_count >= 3 && fully_shown {
-            self.approval_hits = approval_choice_hit_regions(Rect {
+            self.approval_hits = approval_keys::hit_regions(step, Rect {
                 x: inner.x,
                 y: inner.y + row_count - 1,
                 width: inner.width,
@@ -4269,7 +4297,7 @@ impl App {
         } else if self.transcript.has_text_selection() {
             "ctrl+c copy selection · esc clear"
         } else if self.pending_approval.is_some() {
-            "y allow once · a auto for project · n deny"
+            approval_keys::status_hint(self.approval_keys.step())
         } else if self.history_search.is_some() {
             "↑↓ pick · enter insert · esc close"
         } else if self.scroll_search.is_some() {
@@ -4388,6 +4416,8 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("mouse drag", "select text · ctrl+c copies (y too in the conversation)"),
     ("double / triple click", "select the word · the whole line"),
     ("paste", "always lands in the prompt, even under an approval or a picker"),
+    ("approval card", "y allow once · a, then y, auto for project · n or esc deny"),
+    ("typing under a card", "goes to the prompt; a key answers after a 300 ms pause"),
     ("ctrl+o / o", "expand a [pasted #N] under the cursor, else the last tool block"),
     ("in /resume", "type to filter · ctrl+d or del, then enter, deletes"),
     ("ctrl+t", "show or hide model thinking"),
@@ -4788,17 +4818,6 @@ fn paint_text_selection(
     }
 }
 
-const APPROVAL_LABELS: [&str; 3] =
-    ["[y] Allow once", " [a] Auto for project", " [n] Deny"];
-
-fn approval_choice_line() -> Line<'static> {
-    Line::from(vec![
-        Span::styled(APPROVAL_LABELS[0], theme::WARN_BOLD),
-        Span::styled(APPROVAL_LABELS[1], Style::default().fg(theme::DIM)),
-        Span::styled(APPROVAL_LABELS[2], Style::default().fg(theme::DIM)),
-    ])
-}
-
 /// The card's middle line, with the declared env allowlist given the FIRST
 /// claim on the width. Folding "receives env: …" into the tail of a clipped
 /// detail string let a narrow card drop the credential grant while Allow
@@ -4833,6 +4852,7 @@ fn approval_body_line(detail: &str, env: &[String], width: usize) -> Line<'stati
 }
 
 fn compact_approval_lines(
+    step: approval_keys::Step,
     name: &str,
     summary: &str,
     detail: &str,
@@ -4845,7 +4865,7 @@ fn compact_approval_lines(
     }
     let width = width as usize;
     if height == 1 {
-        return vec![approval_choice_line()];
+        return vec![approval_keys::choice_line(step)];
     }
 
     let body = if detail.is_empty() { summary } else { detail };
@@ -4862,8 +4882,11 @@ fn compact_approval_lines(
         if height >= 3 {
             lines.push(approval_body_line(body, env, width));
         }
+        if height >= 4 {
+            lines.push(approval_keys::hint_line(step, width));
+        }
     }
-    lines.push(approval_choice_line());
+    lines.push(approval_keys::choice_line(step));
     lines
 }
 
@@ -4942,12 +4965,14 @@ fn approval_env_lines(env: &[String], width: usize) -> Vec<Line<'static>> {
 }
 
 /// How many inner rows the full card needs at this width: one summary line,
-/// one line per wrapped env-grant line, one detail line, and the choice line.
+/// one line per wrapped env-grant line, one detail line, the hint and the
+/// choice line.
 fn approval_card_height(env: &[String], inner_width: u16) -> u16 {
-    3 + approval_env_wrap(env, inner_width as usize).len() as u16
+    4 + approval_env_wrap(env, inner_width as usize).len() as u16
 }
 
 fn approval_card_lines(
+    step: approval_keys::Step,
     name: &str,
     summary: &str,
     detail: &str,
@@ -4972,32 +4997,9 @@ fn approval_card_lines(
         clip(body, width),
         Style::default().fg(theme::DIM),
     )));
-    lines.push(approval_choice_line());
+    lines.push(approval_keys::hint_line(step, width));
+    lines.push(approval_keys::choice_line(step));
     lines
-}
-
-fn approval_choice_hit_regions(row: Rect) -> [Option<Rect>; 3] {
-    let mut hits = [None; 3];
-    if row.height == 0 {
-        return hits;
-    }
-    let mut x = row.x;
-    for (index, label) in APPROVAL_LABELS.iter().enumerate() {
-        let width = label
-            .chars()
-            .count()
-            .min(row.right().saturating_sub(x) as usize);
-        if width > 0 {
-            hits[index] = Some(Rect {
-                x,
-                y: row.y,
-                width: width as u16,
-                height: 1,
-            });
-        }
-        x = x.saturating_add(width as u16);
-    }
-    hits
 }
 
 fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
@@ -5027,7 +5029,7 @@ mod thesis_frames;
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_card_lines, approval_choice_hit_regions, command_parts, compact_approval_lines,
+        approval_card_lines, approval_keys, command_parts, compact_approval_lines,
         wrap_str_preserving,
         conversation_layout, elapsed_label, header_path_line, help_line, home_shortened, kv,
         is_shift_tab, paint_text_selection, parse_change_counts, plural,
@@ -6086,16 +6088,17 @@ mod tests {
     #[test]
     fn approval_card_has_focused_default_and_clipped_detail() {
         let lines = approval_card_lines(
+            approval_keys::Step::Choose,
             "bash",
             "run tests",
             "cargo test with a deliberately long trailing argument",
             &[],
             24,
         );
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         assert_eq!(lines[0].spans[0].content.as_ref(), "Shell");
         assert!(lines[0].spans[0].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(lines[2].spans[0].content.as_ref(), "[y] Allow once");
+        assert_eq!(lines[3].spans[0].content.as_ref(), "[y] Allow once");
         let detail: String = lines[1]
             .spans
             .iter()
@@ -6106,12 +6109,12 @@ mod tests {
 
     #[test]
     fn approval_hit_regions_match_each_visible_choice_and_clip_narrowly() {
-        let wide = approval_choice_hit_regions(Rect::new(2, 5, 60, 1));
+        let wide = approval_keys::hit_regions(approval_keys::Step::Choose, Rect::new(2, 5, 60, 1));
         for hit in wide.into_iter().flatten() {
             assert!(rect_contains(hit, hit.x, hit.y));
             assert!(!rect_contains(hit, hit.right(), hit.y));
         }
-        let narrow = approval_choice_hit_regions(Rect::new(0, 0, 12, 1));
+        let narrow = approval_keys::hit_regions(approval_keys::Step::Choose, Rect::new(0, 0, 12, 1));
         assert!(narrow[0].is_some());
         assert!(narrow[1].is_none());
         assert!(narrow[2].is_none());
@@ -6438,9 +6441,21 @@ mod tests {
         app.pending_approval =
             Some(("id".into(), "bash".into(), "sum".into(), "detail".into(), vec![]));
 
-        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
-            .await
-            .unwrap();
+        app.core.set_project_approval_mode(&app.project, config::ApprovalMode::Ask).unwrap();
+        // Widening takes two deliberate presses: a only asks, and a second a
+        // (a held key repeating) confirms nothing; y does.
+        for (step, c) in [
+            (approval_keys::Step::Choose, 'a'),
+            (approval_keys::Step::ConfirmAuto, 'a'),
+            (approval_keys::Step::ConfirmAuto, 'y'),
+        ] {
+            assert_eq!(app.core.approval_mode(&app.project), config::ApprovalMode::Ask);
+            assert_eq!(app.approval_keys.step(), step);
+            app.approval_keys.settle();
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .await
+                .unwrap();
+        }
         assert_eq!(app.core.approval_mode(&app.project), config::ApprovalMode::Auto);
 
         app.persist_model_selection(None, "some/model".into());
@@ -9122,7 +9137,7 @@ mod tests {
 
     #[test]
     fn compact_approval_keeps_keyboard_choices_visible() {
-        let lines = compact_approval_lines("bash", "run tests", "cargo test", &[], 64, 4);
+        let lines = compact_approval_lines(approval_keys::Step::Choose, "bash", "run tests", "cargo test", &[], 64, 4);
         let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(text.contains("Shell"));
         assert!(text.contains("cargo test"));
@@ -9234,6 +9249,7 @@ mod tests {
         });
         // A short terminal cannot fit the wrapped grant.
         let _ = render_app(&mut app, 60, 8);
+        app.approval_keys.settle();
         assert!(
             !app.approval_grant_fully_shown,
             "a clamped grant is not fully shown"
