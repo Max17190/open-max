@@ -103,7 +103,7 @@ pub struct ToolSpec {
 /// Frozen per freeze window: built at session creation and re-frozen only
 /// when extension files change on disk (checked by fingerprint at turn start)
 /// or the user forces /reload. Between freezes it is immutable apart from
-/// `background_noted`, keeping the serialized schema bytes
+/// `background`, keeping the serialized schema bytes
 /// prompt-cache-stable.
 pub struct Registry {
     /// Built-ins first in their fixed order, then external tools sorted by
@@ -184,14 +184,10 @@ pub struct Registry {
     /// exact same tool bytes every iteration without re-serializing Value.
     schemas_wire: Arc<str>,
     by_name: HashMap<String, usize>,
-    /// Set once a result of this session has explained why background
-    /// processes do not outlive a call, so later results say it in a line.
-    /// The one thing about a registry that changes between freezes, and it
-    /// changes only that note in tool results, never the schema bytes; a
-    /// resume or a refreeze starts it over, and explains once more. It is
-    /// set when the result is built, so a result that a cancelled turn
-    /// replaced still counts; the one-line note stands on its own.
-    background_noted: AtomicBool,
+    /// Per-session background state: whether a result has already explained
+    /// why background processes do not outlive a call, and live detached
+    /// processes left outside a group (carried across refreezes).
+    background: tools::SessionBackground,
 }
 
 /// One immutable read generation of every file the registry can activate.
@@ -527,6 +523,8 @@ impl Registry {
         self.schemas_wire = sent.schemas_wire.clone();
         self.prompt_index = sent.prompt_index.clone();
         self.frozen_memory_rows = sent.frozen_memory_rows.clone();
+        *self.background.detached.get_mut().unwrap_or_else(|e| e.into_inner()) =
+            execution::track_detached(&sent.background.detached, &[]);
     }
 
     /// A registry with built-ins only: the shape a session without a
@@ -575,7 +573,7 @@ impl Registry {
             schemas,
             schemas_wire,
             by_name,
-            background_noted: AtomicBool::new(false),
+            background: tools::SessionBackground::default(),
         }
     }
 
@@ -642,11 +640,11 @@ impl Registry {
     ) -> ToolOutcome {
         match self.get(name).map(|s| s.kind.clone()) {
             Some(ToolKind::Builtin) => {
-                let noted = &self.background_noted;
-                tools::execute_in_session(name, args, data_dir, root, caps, cancel, noted).await
+                let bg = &self.background;
+                tools::execute_in_session(name, args, data_dir, root, caps, cancel, bg).await
             }
             Some(ToolKind::External(tool)) => {
-                let noted = &self.background_noted;
+                let noted = &self.background.noted;
                 spawn_external(name, &tool, args, data_dir, root, caps, cancel, None, noted).await
             }
             None => self.unknown_tool_error(name, root),
@@ -671,7 +669,7 @@ impl Registry {
         match self.get(name).map(|s| s.kind.clone()) {
             Some(ToolKind::External(tool)) => {
                 let sandbox = execution::SandboxPolicy { rw_scratch: scratch.to_path_buf() };
-                let noted = &self.background_noted;
+                let noted = &self.background.noted;
                 spawn_external(name, &tool, args, data_dir, root, caps, cancel, Some(sandbox), noted)
                     .await
             }
@@ -1464,7 +1462,7 @@ async fn spawn_external(
             // later) is killed with the group, and the exit is still 0. The
             // shared rendering carries the note that says so.
             Termination::Exited(status) => {
-                tools::exited_outcome(&output, status, caps.command_bytes, background_noted)
+                tools::exited_outcome(&output, status, caps.command_bytes, background_noted, false)
             }
         },
     };
@@ -2704,7 +2702,7 @@ mutatng = true
         // the whole note on top.
         // A session's first note is the full one, and it is the one the cap
         // has to make room for.
-        registry.background_noted.store(false, std::sync::atomic::Ordering::Relaxed);
+        registry.background.noted.store(false, std::sync::atomic::Ordering::Relaxed);
         let tight = tools::OutputCaps { command_bytes: 1_000, images: false, idle_watch: crate::execution::IdleWatch::Off };
         let plain = run("tight_plain", tight).await;
         assert!(plain.output.contains("[start of output truncated"), "{}", plain.output);

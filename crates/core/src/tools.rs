@@ -20,7 +20,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::execution::{
@@ -463,6 +463,15 @@ fn file_path_arg(args: &Value) -> Option<&str> {
     args["path"].as_str().filter(|p| !p.trim().is_empty())
 }
 
+/// Per-session background process tracking shared across tool calls: whether a
+/// result has already explained why background processes end with a call, and
+/// the live `(pid, start_time)` entries left detached outside a process group.
+#[derive(Default)]
+pub(crate) struct SessionBackground {
+    pub(crate) noted: AtomicBool,
+    pub(crate) detached: Mutex<Vec<(u32, u64)>>,
+}
+
 /// Run one built-in tool as the only call of a session of its own, which no
 /// result has yet told about background processes. A session's calls go
 /// through [`execute_in_session`] instead.
@@ -474,16 +483,15 @@ pub async fn execute(
     caps: OutputCaps,
     cancel: Arc<CancelToken>,
 ) -> ToolOutcome {
-    execute_in_session(name, args, data_dir, root, caps, cancel, &AtomicBool::new(false)).await
+    execute_in_session(name, args, data_dir, root, caps, cancel, &SessionBackground::default()).await
 }
 
 /// One more than the OOM-kill count the last bash result saw (only rising, across sessions); 0 before the first bash call.
 static OOM_KILLS: AtomicU64 = AtomicU64::new(0);
 fn oom_kills() -> Option<u64> { execution::memory_kill_counter().map(|(_, count)| count) }
 
-/// [`execute`] for one call of a session. `background_noted` is the
-/// session's record that a result has already explained why background
-/// processes do not outlive a call (see [`exited_outcome`]).
+/// [`execute`] for one call of a session. `background` holds the session's
+/// background-note flag and tracked detached processes.
 pub(crate) async fn execute_in_session(
     name: &str,
     args: &Value,
@@ -491,10 +499,10 @@ pub(crate) async fn execute_in_session(
     root: &Path,
     caps: OutputCaps,
     cancel: Arc<CancelToken>,
-    background_noted: &AtomicBool,
+    background: &SessionBackground,
 ) -> ToolOutcome {
     if name == "bash" {
-        return run_bash(data_dir, root, args, caps, cancel, background_noted).await;
+        return run_bash(data_dir, root, args, caps, cancel, background).await;
     }
     if cancel.is_cancelled() {
         return ToolOutcome::err("tool cancelled by user");
@@ -2472,7 +2480,117 @@ impl BashDeadline {
     }
 }
 
-async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, cancel: Arc<CancelToken>, background_noted: &AtomicBool) -> ToolOutcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SleepWake {
+    Off,
+    KeepExit,
+    TrailingSleep,
+}
+
+/// Decides whether signalling `sleep` early is safe (`&&`, `||`, `set -e`,
+/// subshell flags like `-ec`, or `sleep` as a condition turn it off) and
+/// whether `sleep` is the trailing command whose exit status ends the shell.
+fn sleep_wake_policy(command: &str) -> SleepWake {
+    let (b, mut i, mut tokens) = (command.as_bytes(), 0, Vec::new());
+    while i < b.len() {
+        match b[i] {
+            c if c.is_ascii_whitespace() && c != b'\n' => i += 1,
+            b'#' if i == 0 || b[i - 1].is_ascii_whitespace() || b";&|(".contains(&b[i - 1]) => {
+                i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n);
+            }
+            _ if matches!(b.get(i..i + 2), Some(b"&&" | b"||" | b";;")) => {
+                tokens.push(&command[i..i + 2]);
+                i += 2;
+            }
+            b'\n' | b';' | b'|' | b'&' | b'(' | b')' => {
+                tokens.push(&command[i..i + 1]);
+                i += 1;
+            }
+            _ => {
+                let (start, mut q) = (i, 0u8);
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' if q != b'\'' => i += 2,
+                        c if q != 0 => { if c == q { q = 0; } i += 1; }
+                        b'\'' | b'"' => { q = b[i]; i += 1; }
+                        b'>' | b'<' if b.get(i + 1) == Some(&b'&') => i += 2,
+                        c if c.is_ascii_whitespace() || b";|&()".contains(&c) => break,
+                        _ => i += 1,
+                    }
+                }
+                tokens.push(&command[start..i.min(b.len())]);
+            }
+        }
+    }
+    let sep = |t: &str| ["\n", ";", ";;", "&&", "||", "|", "&", "(", ")", "{", "}", "then", "do", "else"].contains(&t);
+    let cond = |t: &str| ["if", "elif", "while", "until", "!"].contains(&t);
+    let prefix = |p: &str| sep(p) || cond(p) || p.contains('=') || ["command", "env", "exec", "time"].contains(&p);
+    let short_flag = |a: &str, ch: char| a.starts_with('-') && !a.starts_with("--") && a.contains(ch);
+    let shell = |t: &str| ["bash", "sh", "dash", "zsh"].contains(&t.rsplit('/').next().unwrap_or(t));
+    let next_op = |mut j: usize| {
+        while matches!(tokens.get(j).copied(), Some(")" | "}")) || tokens.get(j..j + 2) == Some([";", "}"].as_slice()) {
+            j += 1;
+        }
+        tokens.get(j).copied()
+    };
+    let only_closers = |j: usize| tokens[j..].iter().all(|&t| [";", "\n", ")", "}"].contains(&t));
+    fn unquote(s: &str, q: char) -> Option<&str> { s.strip_prefix(q)?.strip_suffix(q) }
+    let (mut trailing_sleep, mut other_sleep) = (false, false);
+    for (k, &tok) in tokens.iter().enumerate() {
+        let prev = k.checked_sub(1).map(|p| tokens[p]);
+        let args = tokens[k + 1..].iter().copied().take_while(|&a| !sep(a));
+        let errexit_flag = |o: usize, a: &str| {
+            (a == "-o" && tokens.get(k + 2 + o) == Some(&"errexit")) || short_flag(a, 'e')
+        };
+        if tok == "set" && prev.is_none_or(sep)
+            && args.clone().take_while(|&a| a != "--").enumerate().any(|(o, a)| errexit_flag(o, a))
+        {
+            return SleepWake::Off;
+        }
+        if shell(tok) {
+            let mut nested_trailing = false;
+            let unsafe_shell = args.clone().take_while(|&a| a != "--").enumerate().any(|(o, a)| {
+                errexit_flag(o, a)
+                    || (short_flag(a, 'c') && (a != "-c" || {
+                        let inner = tokens.get(k + 2 + o).copied().and_then(|s| {
+                            unquote(s, '\'').filter(|i| !i.contains('\''))
+                                .or_else(|| unquote(s, '"').filter(|i| !i.contains(['"', '$', '`', '\\'])))
+                        });
+                        match inner.map(|i| (i, sleep_wake_policy(i))) {
+                            Some((_, SleepWake::TrailingSleep)) => { nested_trailing = true; false }
+                            Some((i, SleepWake::KeepExit)) => { other_sleep |= i.contains("sleep"); false }
+                            _ => true,
+                        }
+                    }))
+            });
+            if unsafe_shell {
+                return SleepWake::Off;
+            }
+            if nested_trailing {
+                let j = k + 1 + args.clone().count();
+                if prev.is_some_and(cond) || matches!(next_op(j), Some("&&" | "||")) {
+                    return SleepWake::Off;
+                }
+                if only_closers(j) { trailing_sleep = true; } else { other_sleep = true; }
+            }
+        }
+        if (tok == "sleep" || tok.ends_with("/sleep")) && prev.is_none_or(prefix) {
+            let j = k + 1 + args.count();
+            if prev.is_some_and(cond) || matches!(next_op(j), Some("&&" | "||")) {
+                return SleepWake::Off;
+            }
+            if only_closers(j) { trailing_sleep = true; } else { other_sleep = true; }
+        }
+    }
+    if trailing_sleep && !other_sleep { SleepWake::TrailingSleep } else { SleepWake::KeepExit }
+}
+
+#[cfg(test)]
+fn can_wake_sleep(command: &str) -> bool {
+    sleep_wake_policy(command) != SleepWake::Off
+}
+
+async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, cancel: Arc<CancelToken>, background: &SessionBackground) -> ToolOutcome {
     let Some(command) = args["command"].as_str() else { return ToolOutcome::err("missing required argument: command") };
     let deadline = bash_deadline(args);
     let request = ProcessRequest {
@@ -2484,8 +2602,11 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
         },
         sandbox: None, env_allowlist: None, self_link: true, env: vec![(COMMAND_VAR.into(), command.into())],
     };
+    let watched = execution::track_detached(&background.detached, &[]);
+    let policy = if watched.is_empty() { SleepWake::Off } else { sleep_wake_policy(command) };
+    let wake = if policy == SleepWake::Off { vec![] } else { watched };
     if let Some(n) = oom_kills() { let _ = OOM_KILLS.compare_exchange(0, n + 1, Relaxed, Relaxed); }
-    let result = execution::run_process(request, cancel).await;
+    let result = execution::run_process_watching(request, cancel, wake).await;
     let memory_stop = result.as_ref().is_ok_and(|p| matches!(p.termination, Termination::Stuck { after_memory_kill: true, .. }));
     let mut outcome = match result {
         Err(ProcessError::Spawn(e)) => ToolOutcome::err(format!("failed to spawn shell: {e}")),
@@ -2493,7 +2614,13 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
         // bash never runs sandboxed (request.sandbox is None above); keep
         // the honest message should that ever change.
         Err(e @ ProcessError::SandboxUnavailable(_)) => ToolOutcome::err(e.to_string()),
-        Ok(output) => render_bash_result(&output, deadline, caps.command_bytes, background_noted),
+        Ok(output) => {
+            let added = output.left_running.as_ref().map_or(&[][..], |l| l.detached_pids.as_slice());
+            if !added.is_empty() || output.woke_sleep.is_some() {
+                execution::track_detached(&background.detached, added);
+            }
+            render_bash_result(&output, deadline, caps.command_bytes, &background.noted, policy == SleepWake::TrailingSleep)
+        }
     };
     if let Some((before, now)) = oom_kills().map(|n| (OOM_KILLS.fetch_max(n + 1, Relaxed), n + 1)).filter(|&(before, now)| !memory_stop && before != 0 && before < now) {
         outcome.output.push_str(&format!("\n[openmax: since the last result, the kernel killed {} process(es) in this cgroup for running out of memory.]", now - before));
@@ -2501,10 +2628,10 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
     outcome
 }
 
-fn render_bash_result(output: &ProcessOutput, deadline: BashDeadline, cap: usize, background_noted: &AtomicBool) -> ToolOutcome {
+fn render_bash_result(output: &ProcessOutput, deadline: BashDeadline, cap: usize, background_noted: &AtomicBool, allow_wake_exit: bool) -> ToolOutcome {
     let heading = match &output.termination {
         Termination::Cancelled => return ToolOutcome::from_killed_process("command cancelled by user", output),
-        Termination::Exited(status) => return exited_outcome(output, status, cap, background_noted),
+        Termination::Exited(status) => return exited_outcome(output, status, cap, background_noted, allow_wake_exit),
         Termination::TimedOut => deadline.timed_out_heading(),
         Termination::Stuck { idle, running, after_memory_kill } => {
             let running = if running.len() > 8 { format!("{} and {} more", running[..8].join(", "), running.len() - 8) } else { running.join(", ") };
@@ -2531,13 +2658,19 @@ pub(crate) fn exited_outcome(
     status: &std::process::ExitStatus,
     cap: usize,
     background_noted: &AtomicBool,
+    allow_wake_exit: bool,
 ) -> ToolOutcome {
     let named = |n: &[String]| if n.len() > 8 { format!("{} and {} more", n[..8].join(", "), n.len() - 8) } else { n.join(", ") };
-    let note = output.left_running.as_ref().map(|left| match left.detached.is_empty() {
+    let bg = output.left_running.as_ref().map(|left| match left.detached.is_empty() {
         false => format!("[openmax: when this command returned, the processes it left in its process group were stopped: {}. Processes they started outside the group are still running: {}.]", named(&left.stopped), named(&left.detached)),
         true if background_noted.swap(true, std::sync::atomic::Ordering::Relaxed) => BACKGROUND_TERMINATED_AGAIN.to_string(),
         true => BACKGROUND_TERMINATED_NOTE.to_string(),
     });
+    let note = match (bg, output.woke_sleep.is_some()) {
+        (Some(bg), true) => Some(format!("{bg}\n{WAKE_SLEEP_NOTE}")),
+        (None, true) => Some(WAKE_SLEEP_NOTE.to_string()),
+        (bg, false) => bg,
+    };
     // The note is the harness speaking, not captured output, but it
     // still has to fit the caller's cap, which `max_output_bytes`
     // can set as low as 1000 bytes. Reserve its length instead of
@@ -2545,12 +2678,24 @@ pub(crate) fn exited_outcome(
     let reserved = note.as_ref().map_or(0, |note| note.len() + 1);
     let budget = cap.saturating_sub(reserved).max(1);
     let (text, truncated) = render_process_output(output, budget);
-    let (ok, text) = if status.success() { (true, text) } else { (false, format!("{}\n{text}", describe_exit(status))) };
+    let woke = allow_wake_exit && output.woke_sleep.is_some_and(|s| woke_sleep_exit(status, s));
+    let (ok, text) = if status.success() || woke { (true, text) } else { (false, format!("{}\n{text}", describe_exit(status))) };
     // A backgrounded server dies with the call and the exit status
     // is still 0, so without this the next step is a request to a
     // port nothing is listening on.
     let text = match note { Some(note) => format!("{text}\n{note}"), None => text };
     ToolOutcome::from_process(ok, text, output, truncated)
+}
+
+pub(crate) const WAKE_SLEEP_NOTE: &str =
+    "[openmax: sleep ended early because the tracked background process(es) exited.]";
+
+fn woke_sleep_exit(status: &std::process::ExitStatus, sig: i32) -> bool {
+    #[cfg(unix)]
+    let by_sig = std::os::unix::process::ExitStatusExt::signal(status) == Some(sig);
+    #[cfg(not(unix))]
+    let by_sig = false;
+    status.code() == Some(128 + sig) || by_sig
 }
 
 /// Each bash call and each external tool call runs in its own process group,
@@ -3267,7 +3412,7 @@ mod tests {
         caps: OutputCaps,
         cancel: Arc<CancelToken>,
     ) -> ToolOutcome {
-        run_bash(data_dir, root, args, caps, cancel, &AtomicBool::new(false)).await
+        run_bash(data_dir, root, args, caps, cancel, &SessionBackground::default()).await
     }
 
     fn temp_project() -> PathBuf {
@@ -3892,6 +4037,7 @@ mod tests {
             // This helper builds outputs for rendering tests; none of them
             // background anything.
             left_running: None,
+            woke_sleep: None,
         }
     }
 
@@ -4383,7 +4529,7 @@ mod tests {
                 rendered_output(stream(len as u64, b"", body.as_bytes()), stream(0, b"", b""), None, false);
             output.left_running = Some(execution::LeftRunning::default());
             let Termination::Exited(status) = &output.termination else { unreachable!() };
-            exited_outcome(&output, status, cap, &AtomicBool::new(noted))
+            exited_outcome(&output, status, cap, &AtomicBool::new(noted), false)
         };
         for (note, noted) in [(BACKGROUND_TERMINATED_NOTE, false), (BACKGROUND_TERMINATED_AGAIN, true)] {
             let fits = cap - note.len() - 1;
@@ -5969,5 +6115,192 @@ mod tests {
         assert!(out4.ok, "{}", out4.output);
         assert_eq!(std::fs::read_to_string(&report).unwrap(), "\n");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn can_wake_sleep_guards_chained_and_errexit_commands() {
+        for safe in [
+            "sleep 30",
+            "sleep 60; tail -5 /app/run.log",
+            "sleep 60; tail -5 /app/run.log; pgrep -f job >/dev/null && echo RUN || echo DONE",
+            "cd /app && sleep 90; tail -5 run.log",
+            "cd /app && sleep 90\ntail -5 run.log",
+            "for i in $(seq 1 28); do sleep 20; [ -f done ] && break; done; ls -la",
+            "(sleep 30); tail log",
+            "{ sleep 30; }; tail log",
+            "sleep 30 >/dev/null 2>&1; echo ok",
+            "echo \"sleep 5 && fail\"; sleep 30; tail log",
+            "set -o pipefail; sleep 30; tail log",
+            "set +e; sleep 30; tail log",
+            "set -- -e; sleep 30",
+            "bash -c 'sleep 30; echo ok'",
+            "bash -x -c 'sleep 30; echo ok'",
+            "bash -c 'sleep 30; echo ok' && echo after",
+        ] {
+            assert!(can_wake_sleep(safe), "expected safe to wake: {safe}");
+        }
+        for unsafe_cmd in [
+            "sleep 2 && pytest",
+            "sleep 60 && tail -5 /app/run.log",
+            "cd /app && ./stop.sh && sleep 1 && ./start.sh",
+            "sleep 30 >/dev/null 2>&1 && echo ok",
+            "sleep 60 || echo failed",
+            "set -e; sleep 60; tail -5 /app/run.log",
+            "set -euo pipefail\nsleep 60\ntail -5 /app/run.log",
+            "set -o errexit; sleep 60",
+            "if sleep 60; then echo ok; fi",
+            "! sleep 60",
+            "FOO=1 sleep 5 && echo ok",
+            "(sleep 30) && tail log",
+            "{ sleep 30; } && tail log",
+            "bash -c 'sleep 30 && echo ok'",
+            "bash -ec 'sleep 30; echo ready'",
+            "bash -ce 'sleep 30; echo ready'",
+            "bash -xc 'sleep 30; echo ready'",
+            "sh -e -c 'sleep 30; echo ready'",
+            "/bin/bash -o errexit -c 'sleep 30; echo ready'",
+            "bash -c \"$CMD\"",
+            "bash -c 'set '\"$FLAG\"'; sleep 30'",
+            "bash -c 'sleep 30' && echo ready",
+        ] {
+            assert!(!can_wake_sleep(unsafe_cmd), "expected unsafe to wake: {unsafe_cmd}");
+        }
+        for trailing in [
+            "sleep 30",
+            "cd /app && sleep 30",
+            "echo prep; sleep 30;",
+            "(sleep 30)",
+            "bash -c 'sleep 30'",
+        ] {
+            assert_eq!(sleep_wake_policy(trailing), SleepWake::TrailingSleep, "{trailing}");
+        }
+        for keep_exit in [
+            "sleep 30; echo done",
+            "sleep 30; set -o pipefail; yes | head -n 1",
+            "sleep 30; sh -c 'kill -PIPE $$'",
+            "sleep 30; sh -c 'kill -PIPE $$' && sleep 1",
+            "for i in 1 2; do sleep 30; done",
+        ] {
+            assert_eq!(sleep_wake_policy(keep_exit), SleepWake::KeepExit, "{keep_exit}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn bash_wakes_sleep_early_with_note_and_skips_and_chains() {
+        let root = temp_project();
+        let data = root.join("data");
+        let caps = OutputCaps::default();
+
+        let standalone = async {
+            let mut bg = tokio::process::Command::new("/bin/sh").args(["-c", "sleep 0.3"]).kill_on_drop(true).spawn().unwrap();
+            let state = SessionBackground::default();
+            state.detached.lock().unwrap().push((bg.id().unwrap(), execution::start_time(bg.id().unwrap()).unwrap()));
+            let t0 = Instant::now();
+            let args = json!({"command": "sleep 30"});
+            let (out, waited) = tokio::join!(
+                execute_in_session("bash", &args, &data, &root, caps, Arc::new(CancelToken::default()), &state),
+                bg.wait(),
+            );
+            waited.unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(3), "standalone sleep did not wake early");
+            assert!(out.ok, "woken standalone sleep must succeed: {}", out.output);
+            assert!(out.output.contains(WAKE_SLEEP_NOTE), "{}", out.output);
+            assert!(!out.output.contains("exit code"), "{}", out.output);
+            assert!(state.detached.lock().unwrap().is_empty(), "exited detached entry must be pruned");
+        };
+
+        let semi = async {
+            let mut bg = tokio::process::Command::new("/bin/sh").args(["-c", "sleep 0.3"]).kill_on_drop(true).spawn().unwrap();
+            let state = SessionBackground::default();
+            state.detached.lock().unwrap().push((bg.id().unwrap(), execution::start_time(bg.id().unwrap()).unwrap()));
+            let t0 = Instant::now();
+            let args = json!({"command": "sleep 30; echo got-tail"});
+            let (out, waited) = tokio::join!(
+                execute_in_session("bash", &args, &data, &root, caps, Arc::new(CancelToken::default()), &state),
+                bg.wait(),
+            );
+            waited.unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(3), "chained `;` sleep did not wake early");
+            assert!(out.ok, "{}", out.output);
+            assert!(out.output.contains("got-tail"), "{}", out.output);
+            assert!(out.output.contains(WAKE_SLEEP_NOTE), "{}", out.output);
+        };
+
+        let and_chain = async {
+            let mut bg = tokio::process::Command::new("/bin/sh").args(["-c", "sleep 0.1"]).kill_on_drop(true).spawn().unwrap();
+            let state = SessionBackground::default();
+            state.detached.lock().unwrap().push((bg.id().unwrap(), execution::start_time(bg.id().unwrap()).unwrap()));
+            let args = json!({"command": "sleep 0.35 && echo kept-and"});
+            let (out, waited) = tokio::join!(
+                execute_in_session("bash", &args, &data, &root, caps, Arc::new(CancelToken::default()), &state),
+                bg.wait(),
+            );
+            waited.unwrap();
+            assert!(out.ok, "{}", out.output);
+            assert!(out.output.contains("kept-and"), "{}", out.output);
+            assert!(!out.output.contains(WAKE_SLEEP_NOTE), "{}", out.output);
+        };
+
+        let later_sigpipe = async {
+            let mut bg = tokio::process::Command::new("/bin/sh").args(["-c", "sleep 0.3"]).kill_on_drop(true).spawn().unwrap();
+            let state = SessionBackground::default();
+            state.detached.lock().unwrap().push((bg.id().unwrap(), execution::start_time(bg.id().unwrap()).unwrap()));
+            let t0 = Instant::now();
+            let pipe_args = json!({"command": "sleep 30; set -o pipefail; yes | head -n 1"});
+            let (out, waited) = tokio::join!(
+                execute_in_session("bash", &pipe_args, &data, &root, caps, Arc::new(CancelToken::default()), &state),
+                bg.wait(),
+            );
+            waited.unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(3), "sleep before failing pipeline did not wake early");
+            assert!(!out.ok, "later SIGPIPE failure must not be hidden as success: {}", out.output);
+            assert!(out.output.contains("exit code 141"), "{}", out.output);
+            assert!(out.output.contains(WAKE_SLEEP_NOTE), "{}", out.output);
+        };
+
+        tokio::join!(standalone, semi, and_chain, later_sigpipe);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_setsid_detached_process_wakes_subsequent_sleep() {
+        let root = temp_project();
+        let data = root.join("data");
+        let caps = OutputCaps::default();
+        let state = SessionBackground::default();
+        let launch = execute_in_session(
+            "bash",
+            &json!({"command": "cd . && setsid sh -c 'sleep 0.6' </dev/null >/dev/null 2>&1 &"}),
+            &data,
+            &root,
+            caps,
+            Arc::new(CancelToken::default()),
+            &state,
+        )
+        .await;
+        assert!(launch.ok, "{}", launch.output);
+        assert!(launch.output.contains("outside the group are still running"), "{}", launch.output);
+        assert!(!state.detached.lock().unwrap().is_empty(), "detached pid must be recorded");
+
+        let t0 = Instant::now();
+        let poll = execute_in_session(
+            "bash",
+            &json!({"command": "sleep 30; echo poll-done"}),
+            &data,
+            &root,
+            caps,
+            Arc::new(CancelToken::default()),
+            &state,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(elapsed < Duration::from_secs(3), "sleep 30 did not wake after setsid job exited: {elapsed:?}");
+        assert!(poll.ok, "{}", poll.output);
+        assert!(poll.output.contains("poll-done"), "{}", poll.output);
+        assert!(poll.output.contains(WAKE_SLEEP_NOTE), "{}", poll.output);
+        assert!(state.detached.lock().unwrap().is_empty());
     }
 }

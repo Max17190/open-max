@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -255,11 +255,17 @@ pub(crate) struct ProcessOutput {
     /// Callers must surface it, because the caller who backgrounded a server
     /// otherwise sees a clean exit and no server.
     pub left_running: Option<LeftRunning>,
+    /// Signal sent to end a `sleep` early once all tracked detached processes exited.
+    pub woke_sleep: Option<i32>,
 }
 
 /// The group members a stop ended, and what they started outside it that still runs (Linux), as `name (pid)`.
 #[derive(Debug, Default)]
-pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<String> }
+pub(crate) struct LeftRunning {
+    pub stopped: Vec<String>,
+    pub detached: Vec<String>,
+    pub detached_pids: Vec<(u32, u64)>,
+}
 
 #[derive(Debug)]
 pub(crate) enum ProcessError {
@@ -839,6 +845,16 @@ pub(crate) async fn run_process(
     request: ProcessRequest,
     cancel: Arc<CancelToken>,
 ) -> Result<ProcessOutput, ProcessError> {
+    run_process_watching(request, cancel, Vec::new()).await
+}
+
+/// Execute one native process, waking a `sleep` stage early if every process in
+/// `wake_on_exit` exits before it finishes.
+pub(crate) async fn run_process_watching(
+    request: ProcessRequest,
+    cancel: Arc<CancelToken>,
+    wake_on_exit: Vec<(u32, u64)>,
+) -> Result<ProcessOutput, ProcessError> {
     let (program, args) = match &request.sandbox {
         None => (request.program.clone(), request.args.clone()),
         Some(policy) => apply_sandbox(&request, policy)?,
@@ -965,7 +981,8 @@ pub(crate) async fn run_process(
         }),
     };
 
-    let (termination, left_running) = supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel).await?;
+    let (termination, left_running, woke_sleep) =
+        supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit).await?;
     group.settled();
 
     if let Some(task) = stdin_task {
@@ -979,7 +996,7 @@ pub(crate) async fn run_process(
         && stdout.stream.total_bytes <= retained_limit && stderr.stream.total_bytes <= retained_limit && combined_total > retained_limit;
     let log_path = combine_logs(&request.capture.spill_dir, stdout.spill_path, stderr.spill_path, &stdout.stream, &stderr.stream, force_combined_log).await?;
 
-    Ok(ProcessOutput { termination, stdout: stdout.stream, stderr: stderr.stream, log_path, log_truncated, left_running })
+    Ok(ProcessOutput { termination, stdout: stdout.stream, stderr: stderr.stream, log_path, log_truncated, left_running, woke_sleep })
 }
 
 async fn finish_stdin_task(mut task: tokio::task::JoinHandle<io::Result<()>>) {
@@ -1121,7 +1138,8 @@ async fn supervise_child(
     timeout: Duration,
     (idle_watch, memory): (IdleWatch, Option<(PathBuf, u64)>),
     cancel: &CancelToken,
-) -> Result<(Termination, Option<LeftRunning>), ProcessError> {
+    wake_on_exit: Vec<(u32, u64)>,
+) -> Result<(Termination, Option<LeftRunning>, Option<i32>), ProcessError> {
     let stuck = async {
         let Some(pid) = pid else { return std::future::pending().await };
         let after = match (idle_watch, memory) {
@@ -1136,20 +1154,29 @@ async fn supervise_child(
         };
         watch_for_stuck(pid, after).await
     };
+    let woke_sleep = AtomicI32::new(0);
+    let watch_detached = async {
+        if let Some(leader) = pid.filter(|_| !wake_on_exit.is_empty()) {
+            wake_sleep_on_exit(leader, &wake_on_exit, &woke_sleep).await;
+        }
+        std::future::pending::<()>().await
+    };
     let termination = tokio::select! {
         result = child.wait() => {
             let status = result.map_err(ProcessError::Wait)?;
-            return Ok((Termination::Exited(status), stop_what_was_left_running(pid).await));
+            let woke = match woke_sleep.load(Ordering::Acquire) { 0 => None, sig => Some(sig) };
+            return Ok((Termination::Exited(status), stop_what_was_left_running(pid).await, woke));
         }
         _ = cancel.cancelled() => Termination::Cancelled,
         _ = tokio::time::sleep(timeout) => Termination::TimedOut,
         (idle, running) = stuck => Termination::Stuck { idle, running, after_memory_kill: idle_watch == IdleWatch::AfterMemoryKill },
+        _ = watch_detached => unreachable!(),
     };
     if let (Some(leader), Termination::TimedOut | Termination::Stuck { .. }) = (pid, &termination) {
         flush_trailing_filter(leader, cancel).await;
     }
     terminate_process_group(child, pid).await?;
-    Ok((termination, None))
+    Ok((termination, None, None))
 }
 
 #[inline(never)]
@@ -1239,20 +1266,88 @@ fn timed_wait(line: &str) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn session_activity(_: u32) -> Activity { None }
 
+/// Add newly detached `(pid, start_time)` entries, prune exited or reused pids,
+/// and return the live snapshot.
+pub(crate) fn track_detached(tracked: &Mutex<Vec<(u32, u64)>>, added: &[(u32, u64)]) -> Vec<(u32, u64)> {
+    let mut list = tracked.lock().unwrap_or_else(|e| e.into_inner());
+    list.extend_from_slice(added);
+    list.retain(|&(pid, start)| started(pid) == Some((start, false)));
+    list.sort_unstable();
+    list.dedup();
+    list.clone()
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32, was: Option<u64>) -> bool {
+    was.map_or_else(|| unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }, |t| started(pid) == Some((t, false)))
+}
+
+/// Wait until every watched detached process exits, then keep watching
+/// `leader`'s group until the call ends or enters a `sleep`-only wait; when it
+/// does, signal those `sleep` processes once so commands after `;` still run.
+#[cfg(unix)]
+async fn wake_sleep_on_exit(leader: u32, watched: &[(u32, u64)], woke_sleep: &AtomicI32) {
+    let (mut all_exited, mut checks) = (false, 0u8);
+    loop {
+        let interval = if checks >= 10 { 250 } else { 100 };
+        tokio::time::sleep(Duration::from_millis(interval)).await;
+        checks = checks.saturating_add(1);
+        if !all_exited {
+            if watched.iter().any(|&(p, t)| started(p) == Some((t, false))) {
+                continue;
+            }
+            all_exited = true;
+        }
+        let members = tokio::task::spawn_blocking(move || group_members(leader)).await.unwrap_or_default();
+        if members.is_empty() {
+            return;
+        }
+        let allowed = ["sleep", "bash", "sh", "dash", "zsh"];
+        if !members.iter().all(|m| allowed.contains(&m.2.as_str())) {
+            continue;
+        }
+        let sleeps: Vec<_> = members.iter().filter(|m| m.2 == "sleep").map(|m| (m.0, m.1)).collect();
+        if sleeps.is_empty() {
+            continue;
+        }
+        let mut woke = false;
+        for (sig, ms) in [(libc::SIGPIPE, 50), (libc::SIGTERM, 50), (libc::SIGKILL, 0)] {
+            let mut any = false;
+            for &(p, was) in &sleeps {
+                if pid_alive(p, was) && unsafe { libc::kill(p as libc::pid_t, sig) == 0 } {
+                    woke_sleep.store(sig, Ordering::Release);
+                    any = true;
+                    woke = true;
+                }
+            }
+            if !any || ms == 0 { break; }
+            let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+            while sleeps.iter().any(|&(p, was)| pid_alive(p, was)) && tokio::time::Instant::now() < until {
+                tokio::time::sleep(GROUP_EXIT_POLL).await;
+            }
+        }
+        if woke { return; }
+    }
+}
+
+#[cfg(not(unix))]
+async fn wake_sleep_on_exit(_: u32, _: &[(u32, u64)], _: &AtomicI32) {}
+
 /// On a timeout or stuck kill, stop the leader shell and upstream producers
 /// before a trailing `tail` or `head` so the filter flushes without later
 /// shell commands running after the timeout.
 #[cfg(unix)]
 async fn flush_trailing_filter(leader: u32, cancel: &CancelToken) {
-    let (filters, producers): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || group_members(leader)).await.unwrap_or_default().into_iter().partition(|m| m.2);
+    let filter = |n: &str| matches!(n, "tail" | "head");
+    let (filters, producers): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || group_members(leader))
+        .await.unwrap_or_default().into_iter().filter(|m| m.0 != leader || filter(&m.2)).partition(|m| filter(&m.2));
     if cancel.is_cancelled() || filters.is_empty() || producers.is_empty() { return; }
-    let alive = |p: u32, was: Option<u64>| was.map_or_else(|| unsafe { libc::kill(p as libc::pid_t, 0) == 0 }, |t| started(p) == Some((t, false)));
-    let signal = |sig| for &(p, was, _) in &producers { if alive(p, was) { unsafe { libc::kill(p as libc::pid_t, sig) }; } };
-    if !filters.iter().any(|&(p, _, _)| p == leader) { unsafe { libc::kill(leader as libc::pid_t, libc::SIGKILL) }; }
+    let signal = |sig| for (p, was, _) in &producers { if pid_alive(*p, *was) { unsafe { libc::kill(*p as libc::pid_t, sig) }; } };
+    if !filters.iter().any(|(p, _, _)| *p == leader) { unsafe { libc::kill(leader as libc::pid_t, libc::SIGKILL) }; }
     signal(libc::SIGTERM);
     for (pids, ms, kill) in [(&producers, 100, true), (&filters, 150, false)] {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
-        while pids.iter().any(|&(p, was, _)| alive(p, was)) && !cancel.is_cancelled() {
+        while pids.iter().any(|(p, was, _)| pid_alive(*p, *was)) && !cancel.is_cancelled() {
             if tokio::time::Instant::now() >= deadline { if kill { signal(libc::SIGKILL); } break; }
             tokio::time::sleep(GROUP_EXIT_POLL).await;
         }
@@ -1263,13 +1358,12 @@ async fn flush_trailing_filter(leader: u32, cancel: &CancelToken) {
 async fn flush_trailing_filter(_: u32, _: &CancelToken) {}
 
 #[cfg(unix)]
-fn group_members(leader: u32) -> Vec<(u32, Option<u64>, bool)> {
-    let filter = |n: &str| matches!(n, "tail" | "head");
+fn group_members(leader: u32) -> Vec<(u32, Option<u64>, String)> {
     if cfg!(target_os = "linux") {
         std::fs::read_dir("/proc").into_iter().flatten().flatten()
             .filter_map(|e| proc_stat(&e.path()))
-            .filter(|p| !p.2 && (p.4 == leader || p.5 == leader) && (p.0 != leader || filter(&p.1)))
-            .map(|p| (p.0, start_time(p.0), filter(&p.1))).collect()
+            .filter(|p| !p.2 && (p.4 == leader || p.5 == leader))
+            .map(|p| (p.0, start_time(p.0), p.1)).collect()
     } else {
         let text = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,comm="]).output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
@@ -1277,8 +1371,9 @@ fn group_members(leader: u32) -> Vec<(u32, Option<u64>, bool)> {
             let (p, rest) = l.trim().split_once(char::is_whitespace)?;
             let (g, comm) = rest.trim_start().split_once(char::is_whitespace)?;
             let (p, g) = (p.parse().ok()?, g.parse::<u32>().ok()?);
-            let f = filter(Path::new(comm.trim()).file_name()?.to_str()?);
-            (g == leader && (p != leader || f) && !started(p).is_some_and(|(_, z)| z)).then(|| (p, start_time(p), f))
+            let name = Path::new(comm.trim()).file_name()?.to_str()?.to_owned();
+            let s = (g == leader).then(|| started(p))?;
+            s.is_none_or(|(_, z)| !z).then(|| (p, s.map(|(t, _)| t), name))
         }).collect()
     }
 }
@@ -1311,8 +1406,9 @@ async fn stop_what_was_left_running(pid: Option<u32>) -> Option<LeftRunning> {
         if tokio::time::Instant::now() >= deadline {
             let (stopped, mut detached) = pid.map(members_and_their_children_outside).unwrap_or_default();
             terminate_remaining_group(pid).await.then_some(())?;
-            detached.retain(|(pid, _)| proc_stat(&Path::new("/proc").join(pid.to_string())).is_some_and(|s| !s.2));
-            return Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.1).collect() });
+            detached.retain(|(pid, start, _)| started(*pid) == Some((*start, false)));
+            let detached_pids = detached.iter().map(|(pid, start, _)| (*pid, *start)).collect();
+            return Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.2).collect(), detached_pids });
         }
         tokio::time::sleep(GROUP_EXIT_POLL).await;
     }
@@ -1321,13 +1417,16 @@ async fn stop_what_was_left_running(pid: Option<u32>) -> Option<LeftRunning> {
 
 /// The running members of `group`, and the running children they have outside
 /// it, read from `/proc`: none where there is no `/proc`. Members include the session's other groups.
-fn members_and_their_children_outside(group: u32) -> (Vec<String>, Vec<(u32, String)>) {
+fn members_and_their_children_outside(group: u32) -> (Vec<String>, Vec<(u32, u64, String)>) {
     let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     let running: Vec<_> = entries.filter_map(|entry| proc_stat(&entry.path())).filter(|p| !p.2).collect();
     let named = |p: &(u32, String, bool, u32, u32, u32)| format!("{} ({})", p.1, p.0);
     let member = |p: &&(u32, String, bool, u32, u32, u32)| p.4 == group || p.5 == group;
     let members: Vec<_> = running.iter().filter(member).collect();
-    let outside = running.iter().filter(|p| !member(p) && members.iter().any(|m| m.0 == p.3)).map(|p| (p.0, named(p)));
+    let outside = running
+        .iter()
+        .filter(|p| !member(p) && members.iter().any(|m| m.0 == p.3))
+        .filter_map(|p| Some((p.0, start_time(p.0)?, named(p))));
     (members.iter().copied().map(named).collect(), outside.collect())
 }
 
@@ -2089,7 +2188,7 @@ fn started(_: u32) -> Option<(u64, bool)> {
 }
 
 /// When the process `pid` started, whether or not it has exited.
-fn start_time(pid: u32) -> Option<u64> {
+pub(crate) fn start_time(pid: u32) -> Option<u64> {
     started(pid).map(|(start, _)| start)
 }
 
@@ -2415,12 +2514,12 @@ mod tests {
         let pid = child.id();
         let cancel = CancelToken::default();
         let supervise = supervise_child(&mut child, pid, Duration::from_secs(10),
-            (IdleWatch::AfterMemoryKill, Some((counter.clone(), 3))), &cancel);
+            (IdleWatch::AfterMemoryKill, Some((counter.clone(), 3))), &cancel, Vec::new());
         tokio::pin!(supervise);
         assert!(tokio::time::timeout(Duration::from_secs(1), &mut supervise).await.is_err());
         assert!(dir.join("fifo").exists());
         set(4);
-        let (termination, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
+        let (termination, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
         assert!(matches!(termination, Termination::Stuck { after_memory_kill: true, running, .. }
             if running.iter().any(|name| name.starts_with("cat ("))));
         group.settled();
@@ -4609,5 +4708,215 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tracked detached process that exits wakes a subsequent `sleep` early
+    /// so any command chained after `;` runs right away instead of waiting out
+    /// the full sleep, and a standalone `sleep` wakes early too.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn wakes_sleep_when_tracked_detached_process_exits() {
+        let bash_req = |cmd: &str| ProcessRequest {
+            program: "bash".into(),
+            args: vec!["-c".into(), cmd.into()],
+            cwd: std::env::temp_dir(),
+            stdin: StdinMode::Null,
+            timeout: Duration::from_secs(10),
+            idle_watch: IdleWatch::Off,
+            capture: CaptureSpec {
+                head_bytes: 4096,
+                tail_bytes: 4096,
+                spill_dir: None,
+                spill_bytes_per_stream: 0,
+                redraws: false,
+            },
+            sandbox: None,
+            env_allowlist: None,
+            self_link: false,
+            env: Vec::new(),
+        };
+
+        let chained = async {
+            let mut bg = Command::new("/bin/sh").args(["-c", "sleep 0.3"]).kill_on_drop(true).spawn().unwrap();
+            let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
+            let started_at = std::time::Instant::now();
+            let (output, waited) = tokio::join!(
+                run_process_watching(bash_req("sleep 30; echo woke-after"), Arc::new(CancelToken::default()), watched),
+                bg.wait(),
+            );
+            waited.unwrap();
+            let output = output.unwrap();
+            let elapsed = started_at.elapsed();
+            assert!(elapsed < Duration::from_secs(3), "sleep 30 was not woken early: {elapsed:?}");
+            assert!(matches!(output.termination, Termination::Exited(status) if status.success()));
+            assert!(output.woke_sleep.is_some(), "expected woke_sleep to be set");
+            let stdout = String::from_utf8_lossy(&output.stdout.rendered_bytes()).into_owned();
+            assert!(stdout.contains("woke-after"), "command after `;` did not run: {stdout:?}");
+        };
+
+        let standalone = async {
+            let mut bg = Command::new("/bin/sh").args(["-c", "sleep 0.3"]).kill_on_drop(true).spawn().unwrap();
+            let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
+            let started_at = std::time::Instant::now();
+            let (output, waited) = tokio::join!(
+                run_process_watching(bash_req("sleep 30"), Arc::new(CancelToken::default()), watched),
+                bg.wait(),
+            );
+            waited.unwrap();
+            let output = output.unwrap();
+            let elapsed = started_at.elapsed();
+            assert!(elapsed < Duration::from_secs(3), "standalone sleep 30 was not woken early: {elapsed:?}");
+            assert!(matches!(output.termination, Termination::Exited(_)));
+            assert!(output.woke_sleep.is_some(), "expected woke_sleep to be set");
+        };
+
+        let after_prep = async {
+            let mut bg = Command::new("/bin/sh").args(["-c", "sleep 0.1"]).kill_on_drop(true).spawn().unwrap();
+            let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
+            let started_at = std::time::Instant::now();
+            let cmd = "perl -e 'select undef,undef,undef,0.35; print \"prep\\n\"'; sleep 30; echo woke-late";
+            let (output, waited) = tokio::join!(
+                run_process_watching(bash_req(cmd), Arc::new(CancelToken::default()), watched),
+                bg.wait(),
+            );
+            waited.unwrap();
+            let output = output.unwrap();
+            let elapsed = started_at.elapsed();
+            assert!(elapsed >= Duration::from_millis(250), "prep command was interrupted: {elapsed:?}");
+            assert!(elapsed < Duration::from_secs(3), "later sleep 30 was not woken early: {elapsed:?}");
+            assert!(matches!(output.termination, Termination::Exited(status) if status.success()));
+            assert!(output.woke_sleep.is_some(), "expected woke_sleep to be set");
+            let stdout = String::from_utf8_lossy(&output.stdout.rendered_bytes()).into_owned();
+            assert!(stdout.contains("prep") && stdout.contains("woke-late"), "unexpected stdout: {stdout:?}");
+        };
+
+        tokio::join!(chained, standalone, after_prep);
+    }
+
+    /// A still-running detached process never wakes a short `sleep`, waking
+    /// requires every tracked detached process to exit, and non-sleep commands
+    /// are never interrupted.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn does_not_wake_while_detached_runs_or_for_non_sleep_commands() {
+        let make_req = |prog: &str, args: &[&str]| ProcessRequest {
+            program: prog.into(),
+            args: args.iter().map(|a| (*a).into()).collect(),
+            cwd: std::env::temp_dir(),
+            stdin: StdinMode::Null,
+            timeout: Duration::from_secs(10),
+            idle_watch: IdleWatch::Off,
+            capture: CaptureSpec {
+                head_bytes: 4096,
+                tail_bytes: 4096,
+                spill_dir: None,
+                spill_bytes_per_stream: 0,
+                redraws: false,
+            },
+            sandbox: None,
+            env_allowlist: None,
+            self_link: false,
+            env: Vec::new(),
+        };
+
+        let still_running = async {
+            let mut stay = Command::new("/bin/sh").args(["-c", "sleep 30"]).kill_on_drop(true).spawn().unwrap();
+            let watched = vec![(stay.id().unwrap(), start_time(stay.id().unwrap()).unwrap())];
+            let t0 = std::time::Instant::now();
+            let out = run_process_watching(
+                make_req("bash", &["-c", "sleep 0.35; echo still-running"]),
+                Arc::new(CancelToken::default()),
+                watched,
+            )
+            .await
+            .unwrap();
+            let elapsed = t0.elapsed();
+            let _ = stay.start_kill();
+            let _ = stay.wait().await;
+            assert!(elapsed >= Duration::from_millis(250), "sleep woke while detached ran: {elapsed:?}");
+            assert!(out.woke_sleep.is_none());
+            assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
+            assert!(String::from_utf8_lossy(&out.stdout.rendered_bytes()).contains("still-running"));
+        };
+
+        let one_still_running = async {
+            let mut short = Command::new("/bin/sh").args(["-c", "sleep 0.1"]).kill_on_drop(true).spawn().unwrap();
+            let mut long = Command::new("/bin/sh").args(["-c", "sleep 30"]).kill_on_drop(true).spawn().unwrap();
+            let watched = vec![
+                (short.id().unwrap(), start_time(short.id().unwrap()).unwrap()),
+                (long.id().unwrap(), start_time(long.id().unwrap()).unwrap()),
+            ];
+            let t0 = std::time::Instant::now();
+            let (out, short_res) = tokio::join!(
+                run_process_watching(
+                    make_req("bash", &["-c", "sleep 0.35; echo one-left"]),
+                    Arc::new(CancelToken::default()),
+                    watched,
+                ),
+                short.wait(),
+            );
+            short_res.unwrap();
+            let out = out.unwrap();
+            let elapsed = t0.elapsed();
+            let _ = long.start_kill();
+            let _ = long.wait().await;
+            assert!(elapsed >= Duration::from_millis(250), "sleep woke with one detached still live: {elapsed:?}");
+            assert!(out.woke_sleep.is_none());
+            assert!(String::from_utf8_lossy(&out.stdout.rendered_bytes()).contains("one-left"));
+        };
+
+        let non_sleep = async {
+            let mut bg = Command::new("/bin/sh").args(["-c", "sleep 0.1"]).kill_on_drop(true).spawn().unwrap();
+            let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
+            let t0 = std::time::Instant::now();
+            let (out, bg_res) = tokio::join!(
+                run_process_watching(
+                    make_req("perl", &["-e", "select undef,undef,undef,0.35; print \"non-sleep\\n\""]),
+                    Arc::new(CancelToken::default()),
+                    watched,
+                ),
+                bg.wait(),
+            );
+            bg_res.unwrap();
+            let out = out.unwrap();
+            let elapsed = t0.elapsed();
+            assert!(elapsed >= Duration::from_millis(250), "non-sleep command was interrupted: {elapsed:?}");
+            assert!(out.woke_sleep.is_none());
+            assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
+            assert!(String::from_utf8_lossy(&out.stdout.rendered_bytes()).contains("non-sleep"));
+        };
+
+        tokio::join!(still_running, one_still_running, non_sleep);
+    }
+
+    /// `track_detached` deduplicates live entries and prunes zombies, exited
+    /// processes, and entries whose start time no longer matches the pid.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn track_detached_prunes_exited_zombies_and_reused_pids() {
+        let mut live = std::process::Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let mut zombie = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let live_pid = live.id();
+        let live_start = start_time(live_pid).unwrap();
+        let zombie_pid = zombie.id();
+        let zombie_start = start_time(zombie_pid).unwrap();
+        let (mut info, options) = (unsafe { std::mem::zeroed::<libc::siginfo_t>() }, libc::WEXITED | libc::WNOWAIT);
+        assert_eq!(unsafe { libc::waitid(libc::P_PID, zombie_pid as libc::id_t, &mut info, options) }, 0);
+
+        let tracked = Mutex::new(Vec::new());
+        let snapshot = track_detached(
+            &tracked,
+            &[
+                (live_pid, live_start),
+                (live_pid, live_start),
+                (zombie_pid, zombie_start),
+                (live_pid, live_start.wrapping_add(1)),
+            ],
+        );
+        let _ = live.kill();
+        let _ = live.wait();
+        let _ = zombie.wait();
+        assert_eq!(snapshot, vec![(live_pid, live_start)]);
+        assert!(track_detached(&tracked, &[]).is_empty());
     }
 }
