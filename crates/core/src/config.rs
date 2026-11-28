@@ -136,6 +136,10 @@ pub struct Settings {
     /// still keeps at most a quarter of its trigger.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_keep_tokens: Option<usize>,
+    /// Maximum number of priced cliff compactions per turn when the active
+    /// model entry declares `prices`. Unset defaults to 2; 0 disables them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction_max_resets: Option<u32>,
     /// Ceiling on the tokens one turn may spend across the agent requests it
     /// makes, counted as a provider bills them: prompt plus completion, with
     /// cached prompt tokens at full value, because what this bounds is the
@@ -201,6 +205,7 @@ impl Default for Settings {
             image_bytes: None,
             compaction_tokens: None,
             compaction_keep_tokens: None,
+            compaction_max_resets: None,
             max_agent_tokens: None,
             max_agent_iterations: default_max_agent_iterations(),
             max_parallel_tools: default_max_parallel_tools(),
@@ -579,6 +584,18 @@ mod tests {
         let configured: Settings = serde_json::from_str(r#"{"compaction_keep_tokens":5000}"#).unwrap();
         assert_eq!(configured.compaction_keep_tokens, Some(5_000));
         assert!(serde_json::from_str::<Settings>(r#"{"compaction_keep_tokens":-1}"#).is_err());
+    }
+
+    #[test]
+    fn compaction_max_resets_parses_and_defaults_to_none() {
+        let defaulted: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaulted.compaction_max_resets, None);
+        assert!(serde_json::to_value(&defaulted).unwrap().get("compaction_max_resets").is_none());
+        let disabled: Settings = serde_json::from_str(r#"{"compaction_max_resets":0}"#).unwrap();
+        assert_eq!(disabled.compaction_max_resets, Some(0));
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert_eq!(back.compaction_max_resets, Some(0));
+        assert!(serde_json::from_str::<Settings>(r#"{"compaction_max_resets":-1}"#).is_err());
     }
 
     /// Absent from every settings.json that exists today, so the default has

@@ -1353,6 +1353,14 @@ fn check_accepts_all_provider_model_fields() {
         max_tokens: Some(4_096),
         compaction_tokens: Some(12_000),
         image_input: true,
+        prices: Some(open_max_core::providers::Prices {
+            input: 0.15,
+            cached_input: 0.03,
+            output: 0.5,
+            cache_write: Some(0.15),
+            long_above: Some(200_000),
+            long_multiplier: Some(2.0),
+        }),
     };
     let catalog = json!({"providers": {"stub": {
         "base_url": "http://127.0.0.1:9/v1",
