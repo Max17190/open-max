@@ -1,41 +1,14 @@
-//! The HTTP client for OpenAI-compatible chat completions.
+//! Streaming HTTP client for Chat Completions, Responses, and native Messages.
 //!
-//! One streaming call, `stream_chat`, plus the compat knobs real gateways
-//! need: `max_tokens` versus `max_completion_tokens`, optional
-//! `stream_options`, and provider-specific headers. The request body is
-//! serialized once before the retry loop so a retry resends identical bytes.
-//!
-//! Retries cover what can end one request before the reply exists: a transport failure on send, a rate limit or
-//! transient server error (429, 500, 502, 503, 504, 520, 529), and a stream that died, went silent, or carried a data
-//! line this client cannot read, or a stream or reply the server failed with a rate limit, an overload, or a server
-//! fault, before any reply text arrived. Each attempt resends the same bytes after an exponential backoff, stretched
-//! to a server's Retry-After, and tells the caller through [`StreamDelta::Retry`]. A 429 for an exhausted quota, and
-//! a Retry-After longer than a minute, are reported at once: no wait the turn would take lets the request succeed.
-//! Once reply text has streamed, a stream the network cut or a retryable server fault ended is resent at most
-//! [`CUT_RETRIES`] times, the announcement saying the caller's partial text is void; a cut after that, or silence
-//! past the idle deadline, is reported as a truncation. A failure the server reports inside a 200 response (an
-//! `error` object on the chunk or reply or on its choice, or finish_reason `error`) is never a reply, whatever
-//! partial output came with it: unless it is retried, it is an error carrying the server's own message (a bare
-//! finish_reason `error`, with no error object, is resent as a network cut). So is a reply the server finished as
-//! `tool_calls` with no call in it and no text: returned, it would end the turn with nothing done and nothing said. A
-//! cut after the server finished its reply leaves the reply finished. Reasoning deltas do not count: a retried
-//! attempt's reasoning is void, and the result carries only the final attempt's. A stream this client ends on purpose
-//! (the size cap, an out-of-range tool index, cancellation) is never retried: the next attempt would end the same
-//! way. A reply carrying only tool calls has no reply text, so a server that never sends a completion signal costs
-//! the whole budget on such a reply before its truncation is reported.
-//!
-//! There is no overall request timeout. A local or slow endpoint can legitimately take minutes to generate, and a
-//! deadline here would look like a bug in the model rather than a policy in the client. Silence ends an attempt
-//! instead: an endpoint that sends nothing at all (no response headers, no reply bytes, not even an SSE keepalive
-//! comment) for [`IDLE_TIMEOUT`], or its provider's `idle_timeout_secs`, is a connection that failed, under the rules
-//! above. A one-shot JSON reply or a refusal whose body goes silent is an error, as a cut there is. A stream that
-//! ends without `[DONE]` and without a `finish_reason` is reported as truncated rather than treated as a complete
-//! reply.
-//!
-//! A credential never crosses plain http to another machine: a request that would carry the key, a credential header
-//! (Authorization, X-API-Key, or any header named as one, see `is_credential_header`), or user:password from the
-//! base_url that way is refused before it is sent. Nor does a request leave the server the base_url names: a redirect
-//! is followed only on the same scheme, host, and port, and one anywhere else fails the request.
+//! Request bodies are serialized once before retries so every attempt sends identical bytes.
+//! Retries cover transport failures, retryable statuses (429, 500, 502, 503, 504, 520, 529),
+//! and unfinished streams or retryable in-stream errors (up to `MAX_ATTEMPTS`, or
+//! `RATE_LIMIT_ATTEMPTS` on non-quota rate limits). Once any reply content, tool call, or
+//! non-empty reasoning has streamed, retries are capped at [`CUT_RETRIES`]; silence past
+//! [`IDLE_TIMEOUT`] after visible reply text is reported truncated without retrying.
+//! Exhausted quotas, non-retryable errors, and Retry-After values past [`RETRY_AFTER_CAP_SECS`]
+//! are reported immediately. Credentials never cross plain HTTP to remote hosts, and redirects
+//! only stay on the same scheme, host, and port.
 
 mod responses;
 mod anthropic;
@@ -87,21 +60,9 @@ struct StreamOptions {
     include_usage: bool,
 }
 
-/// The transcript as one endpoint receives it, borrowed so a request never
-/// copies it. Each message goes out as it serializes on disk, except that a
-/// reply that called tools loses the whitespace ending its text (`wire_text`),
-/// and that reasoning, `reasoning_details`, and each tool call's `extra_content` go
-/// only to the endpoint that produced them (`origin` matches the message's
-/// `reasoning_origin`), and the stamp itself never goes. Compatible routes
-/// receive unchanged structured blocks without a duplicate plaintext field.
-///
-/// `marks` is for a route that caches a prompt only up to a `cache_control`
-/// marker (`ChatClient::cache_marks`): the system prompt and the newest
-/// stored message then carry one each, so a request reads back the tools
-/// and system prompt every session shares and what the request before it
-/// wrote. A system or user message carries it on its text as one text part,
-/// a tool result or an assistant reply beside its role, where OpenRouter's
-/// own SDK puts them.
+/// Transcript serialized for one endpoint: strips trailing tool-call whitespace
+/// (`wire_text`), gates reasoning and `extra_content` on `reasoning_origin`,
+/// and adds `cache_control` markers on system and tail messages when `marks` is set.
 struct WireMessages<'a> {
     messages: &'a [ChatMessage],
     origin: &'a str,
@@ -300,15 +261,8 @@ struct WireToolCall<'a> {
     extra_content: Option<&'a RawValue>,
 }
 
-/// Serialize the chat-completion request body once. Honors multi-provider
-/// compat: `max_completion_tokens` vs `max_tokens`, optional `stream_options`,
-/// and tools/`tool_choice` only when `tools_wire` is a non-empty JSON array.
-///
-/// `tools_wire` is the frozen registry schema string (exact bytes). It is
-/// injected via `RawValue` so multi-iteration turns keep schema identity for
-/// the server's KV cache without re-walking a `Value` tree. The client's
-/// `origin` decides whose reasoning goes out, and its `cache_marks` whether
-/// the messages carry cache markers.
+/// Serialize the Chat Completions body once, embedding the frozen `tools_wire`
+/// bytes via `RawValue` and applying provider compat, origin, and cache-mark rules.
 fn serialize_chat_request_body(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools_wire: &str) -> Result<Vec<u8>, String> {
     let include_tools = !tools_wire.is_empty() && tools_wire != "[]";
     // Borrow the frozen wire as RawValue: validation only, no Value rebuild.
@@ -338,16 +292,9 @@ fn serialize_chat_request_body(client: &ChatClient, messages: &[ChatMessage], li
 pub enum StreamDelta {
     Content(String),
     Reasoning(String),
-    /// The request is being resent: `attempt` is the one about to go out,
-    /// after `reason` ended the previous one, and `max_attempts` the one the
-    /// request ends on if it keeps failing that way. That is the budget, or,
-    /// while the latest attempts in a row failed to connect or timed out, the
-    /// one that makes [`UNREACHED_ATTEMPTS`] of them (or, after a cut reply,
-    /// spends [`CUT_RETRIES`]) if that comes first, so it rises again when an
-    /// attempt ends any other way. It is announced before the backoff wait,
-    /// which is what the caller is waiting through; a cancellation during the
-    /// wait ends the request instead, and the attempt never goes out.
-    /// Everything streamed for the failed attempt is void.
+    /// Announced before each retry backoff: `attempt` is the resend about to run,
+    /// `max_attempts` the active cap (budget, `UNREACHED_ATTEMPTS`, or `CUT_RETRIES`),
+    /// and everything streamed on the failed attempt is void.
     Retry { attempt: u32, max_attempts: u32, reason: String },
     /// What the server reported for an attempt about to be sent again: paid
     /// for, so the caller charges it, but never the size of this reply.
@@ -363,12 +310,7 @@ pub const TRUNCATED: &str = "truncated";
 // Bound wire input, including reasoning, unterminated lines, and tool arguments.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 128;
-/// How long an endpoint may send nothing at all (no response headers, no
-/// reply bytes, no keepalive comment) before the attempt ends as a transport
-/// fault. Generous, because a local server can spend minutes on a long
-/// prompt before its first byte; a provider's `idle_timeout_secs` sets
-/// another. Without one, an endpoint that took the request and went quiet
-/// held the turn forever.
+/// Default idle silence limit before ending an attempt; overridden by `idle_timeout_secs`.
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How long a Chat Completions stream is waited for after its finish, for the usage chunk and `[DONE]`.
@@ -384,17 +326,10 @@ fn drain(mut stream: impl futures_util::Stream + Send + Unpin + 'static) {
 pub struct CompletionResult {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
-    /// The reply's reasoning under the key the server sent it in, for the
-    /// caller to put on the assistant message stamped with this client's
-    /// `origin` (see `ChatMessage`). At most one is set, possibly to an empty
-    /// string (`reasoning_fields` says which).
+    /// Reply reasoning under the server's key (at most one set; stamped with `origin`).
     pub reasoning_content: Option<String>,
     pub reasoning: Option<String>,
-    /// The reply's `reasoning_details`, for the same message under the same
-    /// stamp: set when the server sent the key as an array with entries. An
-    /// empty one carries no signature, and OpenRouter sends it on every delta
-    /// of a model that does not reason, so it counts as absent: keeping it
-    /// would change the bytes of every such message on disk and on the wire.
+    /// Opaque structured reasoning/output items for same-origin replay (omitted when empty).
     pub reasoning_details: Option<Box<RawValue>>,
     /// The server's reason, or `cancelled` (we stopped reading) or
     /// [`TRUNCATED`] (the server stopped writing without ever finishing).
@@ -526,22 +461,10 @@ struct StreamChunk {
     error: Option<Value>,
 }
 
-/// The usage a reply reports on any wire, or None without a usage object.
-/// Chat Completions counts `prompt_tokens` and `completion_tokens`; Responses
-/// and Messages count `input_tokens` and `output_tokens`, except that
-/// Messages leaves the prompt it read from the cache or wrote to it out of
-/// `input_tokens`, so those are added back. Cache hits come as
-/// `prompt_tokens_details.cached_tokens`, a top-level
-/// `prompt_cache_hit_tokens`, `input_tokens_details.cached_tokens`, or
-/// `cache_read_input_tokens`, the first one present counting; cache writes as
-/// `cache_creation_input_tokens` or `prompt_tokens_details.cache_write_tokens`. Each count is
-/// read on its own, so a value of a shape this client does not expect under
-/// one key costs nothing under the others: a count that is not a whole
-/// number (a string, a fraction, a negative) reads as not reported, and a
-/// whole number typed as a float is the count. Reasoning is billed output:
-/// xAI's Chat Completions counts it beside `completion_tokens`, in
-/// `total_tokens` alone, so it is added where the total shows it there.
-/// The reasoning count can be nested or top-level.
+/// Parse token usage from any wire (`prompt_tokens`/`completion_tokens` or
+/// `input_tokens`/`output_tokens`, adding Messages cache read/write counts back
+/// into `prompt_tokens`). Whole floats count as integers; invalid fields are ignored.
+/// Reasoning billed beside `completion_tokens` (shown by `total_tokens`) joins `output_tokens`.
 fn parse_usage(usage: &Value) -> Option<Usage> {
     if !usage.is_object() {
         return None;
@@ -559,7 +482,8 @@ fn parse_usage(usage: &Value) -> Option<Usage> {
         cached_tokens: ["/prompt_tokens_details/cached_tokens", "/prompt_cache_hit_tokens", "/input_tokens_details/cached_tokens", input[2]]
             .iter().find_map(|k| count(k)),
         reasoning_tokens,
-        cache_write_tokens: count(input[1]).or_else(|| count("/prompt_tokens_details/cache_write_tokens")),
+        cache_write_tokens: [input[1], "/prompt_tokens_details/cache_write_tokens", "/input_tokens_details/cache_write_tokens"]
+            .iter().find_map(|k| count(k)),
     })
 }
 
@@ -665,16 +589,9 @@ impl ChatClient {
         }
     }
 
-    /// Key this client's requests by the conversation that began in session
-    /// `root` (`sessions::conversation_root`): a hash of its id, never the id.
-    /// Requests under different `prompt_cache_key`s share no cache entries,
-    /// so a `/fork` or `/rewind` branch keeps its parent's key. Responses
-    /// requests carry it as `prompt_cache_key`: that translation targets
-    /// OpenAI's Responses API, which defines the key. Chat Completions servers
-    /// vary and some refuse a field they do not know, so there it goes only to
-    /// a provider that routes by it, in its header (see `cache_route`); native
-    /// Messages does not define it. docs/configuration.md covers its effect on
-    /// routing and its costs.
+    /// Key requests by a hash of the conversation's root session id so forks
+    /// and rewinds share cache entries (`prompt_cache_key` on Responses, or
+    /// `cache_route` header on matching Chat Completions providers).
     pub fn for_conversation(mut self, root: &str) -> Self {
         let mut key = crate::ledger::sha256_hex(format!("prompt cache\n{root}").as_bytes());
         key.truncate(16);
@@ -702,12 +619,12 @@ impl ChatClient {
         let images = self.images;
         // A stored image an endpoint does not read is not sent, so not counted.
         let estimate = move |message: &ChatMessage| {
-            let tokens = if chat {
-                let (replay, plain) = chat_replay(message, origin, prefer_details);
-                message.estimated_tokens_with_replay(replay, plain)
+            let (replay, plain) = if chat {
+                chat_replay(message, origin, prefer_details)
             } else {
-                message.estimated_tokens()
+                (message.reasoning_origin.as_deref() == Some(origin), false)
             };
+            let tokens = message.estimated_tokens_with_replay(replay, plain);
             if images { tokens } else { tokens - message.image_tokens() }
         };
         (ratio_origin, estimate)
@@ -783,22 +700,13 @@ impl ChatClient {
                 .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
     }
 
-    /// The stamp for reasoning this endpoint produces: the first 16 hex chars
-    /// of sha256 over the whole route, base_url, model, credential, and
-    /// headers. The model is part of it because a server can reject reasoning
-    /// for one model it accepts for another; the credential and headers
-    /// because two providers sharing a URL and model can still route to
-    /// different backends or accounts, and reasoning one produced must not
-    /// reach the other (encrypted reasoning only decrypts for the account
-    /// that made it). Trailing slashes are dropped as `endpoint` drops them,
-    /// since the request goes to the same URL. A hash, so a session file never
-    /// holds the URL, the key, or a header value.
-    /// The stamp a turn's prompt carries for `effort_plan`: the effort this
-    /// client runs at (`default` or a level) and its route.
+    /// Effort and route stamp for `effort_plan`.
     pub(crate) fn effort_stamp(&self) -> String {
         format!("{} {}", self.reasoning_effort.map_or("default", ReasoningEffort::as_str), self.origin())
     }
 
+    /// 16-hex-char hash of route (normalized base_url, model, wire, credential,
+    /// and headers) so opaque reasoning only returns to the endpoint that made it.
     pub fn origin(&self) -> String {
         let mut key = format!("{}\n{}\n{}", self.base_url.trim_end_matches('/'), self.model, self.api_key.as_deref().unwrap_or(""));
         if self.wire_api == crate::providers::WireApi::Responses { key.push_str("\nresponses"); }
@@ -1008,25 +916,32 @@ impl ChatClient {
                     .map(|reply| reply.normalize_empty_tool_arguments(limit));
             }
 
+            let mut streamed_partial = false;
             let (reply, unfinished) = match self.wire_api {
                 crate::providers::WireApi::Anthropic => {
-                    let (mut reply, unfinished) = Box::pin(anthropic::read(resp, &cancelled, self.idle_timeout, &mut on_delta)).await;
+                    let (mut reply, unfinished) = Box::pin(anthropic::read(resp, &cancelled, self.idle_timeout, &mut on_delta, &mut streamed_partial)).await;
                     anthropic::stamp(&mut reply, &body)?;
                     (reply, unfinished)
                 }
-                crate::providers::WireApi::Responses => Box::pin(responses::read(resp, &cancelled, self.idle_timeout, &mut on_delta)).await,
+                crate::providers::WireApi::Responses => Box::pin(responses::read(resp, &cancelled, self.idle_timeout, &mut on_delta, &mut streamed_partial)).await,
                 crate::providers::WireApi::ChatCompletions => read_sse(resp, &cancelled, self.idle_timeout, &mut on_delta).await,
             };
-            // The restart rules: nothing the caller keeps has streamed yet, and the budget has an attempt
-            // left. A reply the network cut, or a retryable server fault ended, after its text began is asked for
-            // again too, CUT_RETRIES times at most: the caller loses the partial text, where keeping it ends the turn.
+            // Empty replies use the full retry budget; streams that already emitted
+            // content, tool calls, or non-empty reasoning are capped at CUT_RETRIES.
             if let Some(Unfinished::Failed(ServerFailure { limited: true, .. })) = unfinished { budget = RATE_LIMIT_ATTEMPTS; }
-            let restartable = reply.content.is_empty() && attempt < budget;
-            let cut = !restartable && attempt < budget && cuts < CUT_RETRIES;
+            let partial = streamed_partial
+                || !reply.content.is_empty()
+                || !reply.tool_calls.is_empty()
+                || reply.reasoning_content.as_deref().is_some_and(|s| !s.is_empty())
+                || reply.reasoning.as_deref().is_some_and(|s| !s.is_empty())
+                || reply.reasoning_details.is_some();
+            let restartable = !partial && attempt < budget;
+            let cut = partial && attempt < budget && cuts < CUT_RETRIES;
             let (again, cut_last) = (" and is asked for again from its start", budget.min(attempt + CUT_RETRIES - cuts));
             let (reason, wait, last) = match unfinished {
                 // The network cut it: the server's headers never spoke to that.
                 Some(Unfinished::Interrupted(reason) | Unfinished::Silent(reason)) if restartable => (reason, backoff(attempt, None), budget),
+                Some(Unfinished::Silent(reason)) if cut && reply.content.is_empty() => (reason, backoff(attempt, None), cut_last),
                 Some(Unfinished::Interrupted(reason)) if cut => (format!("the reply was cut short ({reason}){again}"), backoff(attempt, None), cut_last),
                 Some(Unfinished::Failed(failure)) if failure.retryable && restartable && beyond_cap.is_none() => {
                     (failure.message, backoff(attempt, asked), budget)
@@ -1377,17 +1292,9 @@ async fn read_sse(
 /// block cost time quadratic in its length.
 type OpenDetails = HashMap<(u64, &'static str), usize>;
 
-/// Fold one streamed `reasoning_details` part into the reply's entries.
-/// OpenRouter streams a text or summary block in parts that share its
-/// `index` and `type`: the text arrives in pieces, and fields such as the
-/// signature arrive null at first and set in a later part. Such a part
-/// continues the latest entry with the same `index` and `type`: its text is
-/// appended, and a value it carries fills a field still null or empty. A
-/// part whose `id` conflicts with that entry's starts a new entry instead,
-/// which later parts of its block continue. Any other part (an encrypted
-/// blob, a type this client does not know, an entry without an index)
-/// arrives whole and is kept as its own entry, since joining two such blobs
-/// would corrupt both.
+/// Fold one streamed `reasoning_details` part into `details`: text/summary parts
+/// with matching `index` and non-conflicting `id` append into the latest entry;
+/// encrypted or unindexed parts stay separate.
 fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part: Value) {
     let text_key = match part["type"].as_str() {
         Some("reasoning.text") => "text",
@@ -1666,16 +1573,8 @@ fn describe_transport(e: &reqwest::Error) -> String {
     truncate(&out, 600)
 }
 
-/// A request that never reached its endpoint, as the one line a user acts
-/// on: the server, the cause, and the repair the final error adds.
-/// reqwest's chain ("error sending request for url (...): client error
-/// (Connect): tcp connect error: Connection refused (os error 61)") buries
-/// that under a URL path no request got to and the layers that wrapped the
-/// cause. None for a fault after a connection existed, which keeps the
-/// chain: there the details are the diagnosis. That includes a timeout
-/// outside the connect phase, such as TCP keepalive giving up on a server
-/// that took the request and then went away. None as well when the client
-/// that sent it went through a proxy (`proxied`, see [`through_proxy`]).
+/// Shorten a direct connect failure to server, cause, and repair hint; returns
+/// None for post-connect faults or proxied requests so their full chain stays.
 fn never_connected(e: &reqwest::Error, proxied: bool) -> Option<(String, &'static str)> {
     use std::error::Error;
     if !e.is_connect() || proxied {
@@ -1750,15 +1649,7 @@ fn thought_requires_text(message: &str) -> bool {
     message.contains("content items of type 'thinking' must be followed by content items of type 'text'")
 }
 
-/// What to do when a server refuses the temperature it was sent. Versions
-/// before temperature became optional wrote `"temperature": 0.2` into
-/// settings.json on every save, so a user who never chose a value can still
-/// be sending one, and reasoning models refuse every request that carries
-/// it. Dropping a saved 0.2 on load would also discard a value someone did
-/// choose, so the refusal names the setting and the fix instead. Only the
-/// server's own error message is read, never the raw body: a backend that
-/// echoes the request beside an unrelated error would otherwise blame a
-/// valid setting for, say, an exhausted quota.
+/// Hint when a server rejects a configured `temperature` (older settings saved 0.2).
 fn temperature_hint(sent: Option<f32>, message: &str) -> Option<String> {
     let sent = sent?;
     message.to_ascii_lowercase().contains("temperature").then(|| {
@@ -1776,56 +1667,25 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// Attempts per request. With [`BACKOFF_UNIT`] doubling up to
-/// [`BACKOFF_CAP`] units, the last attempt goes out about a minute after the
-/// first, later only when a server's Retry-After asks for longer waits, up
-/// to [`RETRY_AFTER_CAP_SECS`] each (see [`backoff`]); a longer ask is
-/// reported instead of retried. A transient fault on the path to an
-/// endpoint (a reset or a TLS alert on send, a stream cut mid-reply) clears
-/// within seconds most times and within a minute at worst, so attempts packed
-/// into one second only observe it. Every wait is announced and cancellable.
+/// Standard transient retry budget (~1 min with exponential backoff up to `BACKOFF_CAP`).
 const MAX_ATTEMPTS: u32 = 8;
-/// Attempts once a 429 that is not an exhausted quota refused one: about five
-/// minutes of waits, since a provider's shared pool can stay saturated that long.
+/// Extended retry budget (~5 min) for non-quota rate limits (429).
 const RATE_LIMIT_ATTEMPTS: u32 = 20;
-/// Attempts in a row that may fail before any connection exists (refused,
-/// unresolvable, a connect timeout, a failed TLS handshake) before the request
-/// gives up early: far more often an address with nothing listening than a
-/// blip, and a user who forgot to start a local server should hear so in
-/// seconds, not a minute (plus the connect timeouts of one that drops packets).
+/// Consecutive pre-connect failures before giving up early.
 const UNREACHED_ATTEMPTS: u32 = 3;
-/// Times in a row a request is sent again after the network cut its reply
-/// once text had streamed, since nothing from that reply ran; a reply cut
-/// this often is reported truncated rather than paid for again.
+/// Maximum retries once a stream has already emitted content, tool calls, or reasoning.
 const CUT_RETRIES: u32 = 2;
 
-/// One second: the step of the backoff and the unit a Retry-After header
-/// counts in.
 #[cfg(not(test))]
 const BACKOFF_UNIT: std::time::Duration = std::time::Duration::from_secs(1);
-/// Tests run every wait in milliseconds: the attempt count and which wait
-/// applies, never seconds of wall clock.
 #[cfg(test)]
 const BACKOFF_UNIT: std::time::Duration = std::time::Duration::from_millis(1);
 const BACKOFF_CAP: u32 = 16;
-/// The longest Retry-After this client waits out, in seconds: a minute, the
-/// window of a per-minute rate limit. A longer ask (a daily quota, a
-/// maintenance window) is reported at once with the server's wait.
+/// Longest Retry-After wait honored (seconds); longer waits fail immediately.
 const RETRY_AFTER_CAP_SECS: u64 = 60;
 
-/// Statuses that say the server could not take the request just now: a rate
-/// limit (429), or an upstream that failed or shed load (500, 502, 503, 504,
-/// 520 when a gateway cannot use the upstream response, and 529 for
-/// overload). Resending is safe: a chat completion changes nothing, tools
-/// run only once the agent loop holds a finished reply, and a refused status
-/// carries no reply text the caller could show twice. A gateway error can
-/// follow work the upstream already did, so a resend may pay twice. The chat
-/// completions API has no idempotency key to collapse the two, and failing
-/// the turn saves nothing: it ends with no reply, and the only way to one
-/// is the same request sent again. A stream cut before any reply text, and
-/// a failure a server reports inside a 200 before any reply text with one
-/// of these codes (see [`server_failure`]), are resent on the same terms. A
-/// 429 for an exhausted quota is excluded by [`quota_exhausted`].
+/// Transient statuses worth retrying: rate limits (excluding exhausted quotas)
+/// and upstream 5xx/gateway/overload errors.
 fn is_retryable_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504 | 520 | 529)
 }
@@ -1846,14 +1706,8 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()
 }
 
-/// The wait after `attempt` (1-based, the one that just failed): the
-/// doubling backoff, or the server's Retry-After (`asked`, in seconds) when
-/// that is longer, up to [`RETRY_AFTER_CAP_SECS`], plus a random quarter of
-/// the backoff at most, so sessions refused together do not retry in step. A
-/// shorter ask never undercuts the backoff, so a server answering 0 to every
-/// client at once cannot pull this one into a tight loop. The unit is
-/// [`BACKOFF_UNIT`], or in a debug binary `OPENMAX_TEST_BACKOFF_UNIT_MS`
-/// milliseconds when set, for the CLI tests that wait a backoff out.
+/// Exponential backoff after 1-based `attempt`, raised to `asked` (capped at
+/// `RETRY_AFTER_CAP_SECS`) plus up to 25% jitter. Debug builds honor `OPENMAX_TEST_BACKOFF_UNIT_MS`.
 fn backoff(attempt: u32, asked: Option<u64>) -> std::time::Duration {
     let set = cfg!(all(debug_assertions, not(test))).then(|| std::env::var("OPENMAX_TEST_BACKOFF_UNIT_MS").ok()?.parse().ok()).flatten();
     let unit = set.map_or(BACKOFF_UNIT, std::time::Duration::from_millis);
@@ -1868,12 +1722,7 @@ fn silence(idle: std::time::Duration) -> String {
     format!("the endpoint sent nothing for {}s", idle.as_secs_f64())
 }
 
-/// Why a request to `base_url` must not carry a credential, or None when it
-/// may. Plain http to another machine puts the key on the network
-/// unencrypted, readable anywhere along the path. Loopback never leaves this
-/// machine, and neither does the unspecified address (0.0.0.0 or ::), which
-/// a local server often prints as its own and which connects here. A
-/// base_url that does not parse is left to the request to fail.
+/// Refuse credentials over plain HTTP to non-loopback hosts (0.0.0.0 / :: allowed as local).
 fn plain_http_refusal(base_url: &str) -> Option<String> {
     let url = reqwest::Url::parse(base_url.trim()).ok()?;
     if url.scheme() != "http" {
@@ -1906,12 +1755,9 @@ pub fn is_credential_header(name: &str) -> bool {
         .any(|word| name.contains(word))
 }
 
-/// The redirect policy of the shared HTTP client: follow a redirect only
-/// within the server the request was sent to (scheme, host, and port). The
-/// HTTP client drops Authorization and cookies on a move to another host but
-/// keeps every other header and, on a 307 or 308, the body, so following one
-/// would hand a key in X-API-Key, and the transcript, to a server nobody
-/// configured, or move them onto plain http.
+/// Follow redirects only within the original scheme, host, and port so custom
+/// credential headers (like X-API-Key) and request bodies never leak to another
+/// server or drop onto plain HTTP.
 fn same_server_redirect(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
     let server = |url: &reqwest::Url| (url.scheme().to_string(), url.host_str().map(str::to_string), url.port_or_known_default());
     let next = server(attempt.url());
@@ -2804,10 +2650,18 @@ pub(crate) mod tests {
             deltas,
             vec![
                 "reasoning:let me".to_string(),
-                format!("retry:2/{MAX_ATTEMPTS}:the stream ended before the reply finished"),
+                format!("retry:2/{}:the reply was cut short (the stream ended before the reply finished) and is asked for again from its start", 1 + CUT_RETRIES),
                 "content:all of it".to_string(),
             ]
         );
+        // An empty stream with no reasoning, content, or tool calls keeps the full budget.
+        let (result, deltas, served) = stream_sequence(vec![
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":null}]}\n\n".into(),
+            FINISHED.into(),
+        ])
+        .await;
+        assert_eq!((result.finish_reason.as_str(), result.content.as_str(), served), ("stop", "all of it", 2));
+        assert_eq!(deltas, vec![format!("retry:2/{MAX_ATTEMPTS}:the stream ended before the reply finished"), "content:all of it".to_string()]);
     }
 
     /// The same interruption as a real server delivers it. Streams are framed
@@ -2831,7 +2685,7 @@ pub(crate) mod tests {
         assert_eq!(served, 2, "the cut stream was started over on a second connection");
         assert_eq!(deltas.len(), 3, "{deltas:?}");
         assert_eq!(deltas[0], "reasoning:let me");
-        assert!(deltas[1].starts_with(&format!("retry:2/{MAX_ATTEMPTS}:")), "{}", deltas[1]);
+        assert!(deltas[1].starts_with(&format!("retry:2/{}:", 1 + CUT_RETRIES)), "{}", deltas[1]);
         assert_eq!(deltas[2], "content:all of it");
     }
 
@@ -3051,9 +2905,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_truncated_stream_still_returns_the_tool_calls_it_carried() {
         let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n";
-        let (result, deltas, served) = stream_sequence(vec![body.to_string(); MAX_ATTEMPTS as usize]).await;
-        assert_eq!(served, MAX_ATTEMPTS as usize, "every attempt in the budget was spent first");
-        assert_eq!(deltas.len(), MAX_ATTEMPTS as usize - 1, "each resend was announced");
+        let (result, deltas, served) = stream_sequence(vec![body.to_string(); 1 + CUT_RETRIES as usize]).await;
+        assert_eq!(served, 1 + CUT_RETRIES as usize, "partial tool-call stream caps at CUT_RETRIES");
+        assert_eq!(deltas.len(), CUT_RETRIES as usize, "each resend was announced");
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].function.name, "read_file");
         assert_eq!(result.finish_reason, TRUNCATED, "an unfinished stream is not a clean tool_calls stop");
@@ -3136,7 +2990,7 @@ pub(crate) mod tests {
         assert!(result.tool_calls.is_empty(), "{:?}", result.tool_calls.iter().map(|c| &c.function.arguments).collect::<Vec<_>>());
         assert_eq!((result.content.as_str(), result.finish_reason.as_str()), ("cleaned", "stop"));
         assert_eq!(deltas.len(), 2, "{deltas:?}");
-        assert!(deltas[0].starts_with(&format!("retry:2/{MAX_ATTEMPTS}:the stream carried a line this client cannot read")), "{}", deltas[0]);
+        assert!(deltas[0].starts_with(&format!("retry:2/{}:the reply was cut short (the stream carried a line this client cannot read", 1 + CUT_RETRIES)), "{}", deltas[0]);
 
         let shown = "data: {\"choices\":[{\"delta\":{\"content\":\"Clearing.\"},\"finish_reason\":null}]}\n\n";
         // After reply text it is a cut like a dropped connection: the reply is
@@ -3863,7 +3717,7 @@ pub(crate) mod tests {
         assert_eq!(served, 2);
         assert_eq!(
             deltas,
-            vec!["reasoning:let me".to_string(), format!("retry:2/{MAX_ATTEMPTS}:{silent}"), "content:all of it".to_string()]
+            vec!["reasoning:let me".to_string(), format!("retry:2/{}:{silent}", 1 + CUT_RETRIES), "content:all of it".to_string()]
         );
     }
 
@@ -4959,6 +4813,7 @@ pub(crate) mod tests {
         let writes = |usage: Value| parse_usage(&usage).map(|u| (u.prompt_tokens, u.cache_write_tokens));
         assert_eq!(writes(json!({"input_tokens":10,"cache_creation_input_tokens":3,"cache_read_input_tokens":4})), Some((17, Some(3))));
         assert_eq!(writes(json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":30}})), Some((100, Some(30))));
+        assert_eq!(writes(json!({"input_tokens":120,"output_tokens":15,"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":25}})), Some((120, Some(25))));
         assert_eq!(writes(json!({"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":60}})), Some((100, None)));
         assert!(parse_usage(&Value::Null).is_none());
     }
@@ -5133,6 +4988,113 @@ pub(crate) mod tests {
             }
             server.abort();
             assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1, "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn non_chat_message_estimator_avoids_double_counting_and_foreign_origin() {
+        let text = "a".repeat(2_000);
+        let args = format!("{{\"content\":\"{}\"}}", "b".repeat(2_000));
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: ToolCallFunction { name: "write_file".into(), arguments: args.clone() },
+            extra_content: None,
+        };
+        let plain_msg = ChatMessage::assistant(Some(text.clone()), Some(vec![call]));
+        let plain_tokens = plain_msg.estimated_tokens();
+
+        // Responses full output array embeds message and function_call: no double counting, foreign origin excluded.
+        let mut resp = ChatClient::new("https://api.openai.com/v1".into(), None, "fixture".into(), None, 64);
+        resp.wire_api = crate::providers::WireApi::Responses;
+        let resp_origin = resp.origin();
+        let (_, resp_est) = resp.message_estimator(&resp_origin);
+        let full_details = json!([
+            {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"c".repeat(400)},
+            {"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":text}]},
+            {"type":"function_call","call_id":"c1","name":"write_file","arguments":args},
+        ]);
+        let mut msg = plain_msg.clone();
+        msg.reasoning_details = Some(RawValue::from_string(full_details.to_string()).unwrap());
+        msg.reasoning_content = Some("d".repeat(2_000));
+        msg.reasoning_origin = Some(resp_origin.clone());
+        let est = resp_est(&msg);
+        // Plain visible is ~1008 tokens; embedded reasoning adds ~100 tokens, not another ~1000 visible or ~500 plain reasoning.
+        assert!(est > plain_tokens && est < plain_tokens + 250, "est={est}, plain={plain_tokens}");
+
+        // Legacy Responses reasoning-only array counts both reasoning and visible payload.
+        let legacy_details = json!([{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"c".repeat(400)}]);
+        let mut legacy = plain_msg.clone();
+        legacy.reasoning_details = Some(RawValue::from_string(legacy_details.to_string()).unwrap());
+        legacy.reasoning_origin = Some(resp_origin.clone());
+        let legacy_est = resp_est(&legacy);
+        assert!(legacy_est >= plain_tokens + 100 && legacy_est < plain_tokens + 200, "legacy={legacy_est}, plain={plain_tokens}");
+
+        // Foreign origin excludes reasoning_details, plain reasoning, and extra_content on non-Chat wires.
+        let mut foreign = msg;
+        foreign.reasoning_origin = Some("other-origin".into());
+        foreign.tool_calls.as_mut().unwrap()[0].extra_content = Some(RawValue::from_string(json!({"sig":"x".repeat(800)}).to_string()).unwrap());
+        assert_eq!(resp_est(&foreign), plain_tokens);
+
+        // Anthropic stamped content blocks embed text and tool_use: no double counting, foreign origin excluded.
+        let mut ant = ChatClient::new("https://api.anthropic.com/v1".into(), None, "fixture".into(), None, 64);
+        ant.wire_api = crate::providers::WireApi::Anthropic;
+        let ant_origin = ant.origin();
+        let (_, ant_est) = ant.message_estimator(&ant_origin);
+        let stamped = json!({"prefix":"0".repeat(64),"content":[
+            {"type":"thinking","thinking":"c".repeat(400),"signature":"sig"},
+            {"type":"text","text":text},
+            {"type":"tool_use","id":"c1","name":"write_file","input":{"content":"b".repeat(2_000)}},
+        ]});
+        let mut ant_msg = plain_msg;
+        ant_msg.reasoning_details = Some(RawValue::from_string(stamped.to_string()).unwrap());
+        ant_msg.reasoning_content = Some("d".repeat(2_000));
+        ant_msg.reasoning_origin = Some(ant_origin.clone());
+        let est = ant_est(&ant_msg);
+        assert!(est > plain_tokens && est < plain_tokens + 250, "ant est={est}, plain={plain_tokens}");
+        ant_msg.reasoning_origin = Some("other-origin".into());
+        assert_eq!(ant_est(&ant_msg), plain_tokens);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_partial_replies_cap_retries_at_cut_retries_across_wires() {
+        // Chat Completions: mid-reasoning EOF and mid-tool-call rate limit both cap at CUT_RETRIES.
+        let reasoning_cut = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":null}]}\n\n".to_string();
+        let (result, deltas, served) = stream_sequence(vec![reasoning_cut; 5]).await;
+        assert_eq!((result.finish_reason.as_str(), served, deltas.iter().filter(|d| d.starts_with("retry:")).count()),
+            (TRUNCATED, 1 + CUT_RETRIES as usize, CUT_RETRIES as usize));
+
+        let call_then_429 = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{}}\"}}}}]}}}}]}}\n\n{}",
+            gateway_error_chunk(json!(429), "rate limited")
+        );
+        let (result, _, served) = try_stream_sequence(vec![call_then_429; 5]).await;
+        assert!(result.err().unwrap().contains("rate limited"));
+        assert_eq!(served, 1 + CUT_RETRIES as usize);
+
+        // Anthropic: mid-thinking EOF and mid-tool_use overloaded error both cap at CUT_RETRIES.
+        let start = format!("data: {}\n\n", json!({"type":"message_start","message":{"role":"assistant","content":[],"usage":{"input_tokens":10}}}));
+        let thinking_cut = format!(
+            "{start}data: {}\n\ndata: {}\n\n",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pondering"}})
+        );
+        let tool_err = format!(
+            "{start}data: {}\n\ndata: {}\n\n",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}),
+            json!({"type":"error","error":{"type":"overloaded_error","message":"busy"}})
+        );
+        for (body, expect_err) in [(thinking_cut, false), (tool_err, true)] {
+            let (url, served) = spawn_sse_sequence(vec![body; 5]);
+            let mut client = ChatClient::new(url, None, "fixture".into(), None, 64);
+            client.wire_api = crate::providers::WireApi::Anthropic;
+            let mut retries = Vec::new();
+            let outcome = client.stream_chat(&[ChatMessage::user("go")], 64, "[]", Arc::new(crate::state::CancelToken::default()), |d| {
+                if let StreamDelta::Retry { attempt, max_attempts, .. } = d { retries.push((attempt, max_attempts)); }
+            }).await;
+            assert_eq!(outcome.is_err(), expect_err);
+            assert_eq!(*served.lock().unwrap(), 1 + CUT_RETRIES as usize);
+            assert_eq!(retries, vec![(2, 3), (3, 3)]);
         }
     }
 }

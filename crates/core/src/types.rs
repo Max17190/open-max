@@ -160,23 +160,28 @@ impl ChatMessage {
     }
 
     pub(crate) fn estimated_tokens_with_replay(&self, replay: bool, plain: bool) -> usize {
-        let mut chars = self.content.as_deref().map(str::len).unwrap_or(0);
+        let mut visible = self.content.as_deref().map(str::len).unwrap_or(0);
+        if let Some(calls) = &self.tool_calls {
+            for c in calls {
+                visible += c.function.name.len() + c.function.arguments.len() + 16;
+            }
+        }
+        let mut chars = 0;
         if plain {
             for reasoning in [&self.reasoning_content, &self.reasoning].into_iter().flatten() {
                 chars += reasoning.len();
             }
         }
+        let embedded = replay && self.reasoning_details.as_deref().is_some_and(details_embed_visible);
         if replay {
             chars += self.reasoning_details.as_deref().map_or(0, |d| d.get().len());
-        }
-        if let Some(calls) = &self.tool_calls {
-            for c in calls {
-                chars += c.function.name.len() + c.function.arguments.len() + 16;
-                if replay {
+            if let Some(calls) = &self.tool_calls {
+                for c in calls {
                     chars += c.extra_content.as_deref().map_or(0, |e| e.get().len());
                 }
             }
         }
+        chars = if embedded { chars.max(visible) } else { chars + visible };
         estimate_tokens(chars) + 8 + self.image_tokens()
     }
 
@@ -184,6 +189,12 @@ impl ChatMessage {
     pub(crate) fn image_tokens(&self) -> usize {
         self.images.iter().flatten().map(Image::tokens).sum()
     }
+}
+
+fn details_embed_visible(raw: &RawValue) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return false };
+    let items = v.as_array().or_else(|| v.get("content").and_then(serde_json::Value::as_array));
+    items.is_some_and(|a| a.iter().any(|b| matches!(b["type"].as_str(), Some("message" | "function_call" | "text" | "tool_use"))))
 }
 
 /// The one token estimator (~4 chars per token) behind every context number:

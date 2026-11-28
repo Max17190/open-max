@@ -11,15 +11,21 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
             input.push(json!({"type":"configuration_update","reasoning":{"effort":level}}));
         }
+        let mut replayed = false;
         if m.role == "assistant" && m.reasoning_origin.as_deref() == Some(&origin) {
             if let Some(raw) = &m.reasoning_details {
                 let items: Vec<Value> =
                     serde_json::from_str(raw.get()).map_err(|_| "invalid stored Responses reasoning")?;
-                for item in items {
-                    if item["type"] != "reasoning" {
-                        return Err("invalid Responses reasoning item".into());
-                    }
-                    input.push(item);
+                if !items.iter().all(|item| matches!(item["type"].as_str(), Some("reasoning" | "message" | "function_call"))) {
+                    return Err("invalid Responses reasoning item".into());
+                }
+                if items.iter().all(|item| item["type"] == "reasoning") {
+                    input.extend(items);
+                } else if visible_matches(&items, m) {
+                    input.extend(items);
+                    replayed = true;
+                } else {
+                    input.extend(items.into_iter().filter(|item| item["type"] == "reasoning"));
                 }
             }
         }
@@ -27,13 +33,15 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
             let images = m.images.iter().flatten().filter(|_| client.images).map(|image| json!({"type":"input_image","image_url":image.data_url()}));
             let output = if client.images && m.images.is_some() { Value::Array(std::iter::once(json!({"type":"input_text","text":content})).chain(images).collect()) } else { json!(content) };
             input.push(json!({"type":"function_call_output","call_id":m.tool_call_id,"output":output}));
-        } else if !content.is_empty() {
-            input.push(json!({"role":if m.role == "system" { "developer" } else { &m.role },"content":content}));
-        }
-        if let Some(calls) = &m.tool_calls {
-            for call in calls {
-                input.push(json!({"type":"function_call","call_id":call.id,"name":call.function.name,
-                    "arguments":call.function.arguments}));
+        } else if !replayed {
+            if !content.is_empty() {
+                input.push(json!({"role":if m.role == "system" { "developer" } else { &m.role },"content":content}));
+            }
+            if let Some(calls) = &m.tool_calls {
+                for call in calls {
+                    input.push(json!({"type":"function_call","call_id":call.id,"name":call.function.name,
+                        "arguments":call.function.arguments}));
+                }
             }
         }
     }
@@ -129,6 +137,44 @@ pub(super) fn http_failure(raw: &str, request_id: Option<&str>) -> String {
     }
 }
 
+fn replay_message(item: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    out.insert("type".into(), json!("message"));
+    out.insert("role".into(), json!(item["role"].as_str().unwrap_or("assistant")));
+    out.insert("content".into(), item["content"].clone());
+    if let Some(phase) = item.get("phase").filter(|v| !v.is_null()) {
+        out.insert("phase".into(), phase.clone());
+    }
+    if let Some(status) = item.get("status").filter(|v| v.as_str() == Some("completed")) {
+        out.insert("status".into(), status.clone());
+    }
+    Value::Object(out)
+}
+
+fn visible_matches(items: &[Value], message: &ChatMessage) -> bool {
+    let (mut text, mut calls) = (String::new(), Vec::new());
+    for item in items {
+        match item["type"].as_str() {
+            Some("message") => {
+                let Some(parts) = item["content"].as_array().filter(|_| item["role"] == "assistant") else { return false };
+                for part in parts {
+                    let key = match part["type"].as_str() { Some("output_text") => "text", Some("refusal") => "refusal", _ => continue };
+                    text.push_str(part[key].as_str().unwrap_or_default());
+                }
+            }
+            Some("function_call") => calls.push(item),
+            Some("reasoning") => {}
+            _ => return false,
+        }
+    }
+    let expected = message.tool_calls.as_deref().unwrap_or(&[]);
+    text == message.content.as_deref().unwrap_or("")
+        && calls.len() == expected.len()
+        && calls.iter().zip(expected).all(|(item, call)| {
+            item["call_id"] == call.id && item["name"] == call.function.name && item["arguments"] == call.function.arguments
+        })
+}
+
 fn complete(value: &Value) -> Result<CompletionResult, String> {
     if value["status"] != "completed" {
         return Err("Responses did not complete successfully".into());
@@ -136,8 +182,8 @@ fn complete(value: &Value) -> Result<CompletionResult, String> {
     let output = value["output"].as_array().ok_or("Responses completed without output")?;
     let mut result = cancelled_response();
     result.finish_reason = "stop".into();
-    let mut reasoning = Vec::new();
-    let mut ids = std::collections::HashSet::new();
+    let (mut replay, mut ids) = (Vec::new(), std::collections::HashSet::new());
+    let (mut has_reasoning, mut has_phase, mut interleaved, mut stage) = (false, false, false, 0u8);
     for item in output {
         if item.get("status").is_some_and(|status| !status.is_null() && status != "completed") {
             return Err("Responses returned an unfinished output item".into());
@@ -148,21 +194,31 @@ fn complete(value: &Value) -> Result<CompletionResult, String> {
                     let key = match part["type"].as_str() { Some("output_text") => "text", Some("refusal") => { result.finish_reason = "refusal".into(); "refusal" } _ => continue };
                     result.content.push_str(part[key].as_str().unwrap_or_default());
                 }
+                has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
+                if stage >= 1 { interleaved = true; }
+                stage = 1;
+                replay.push(replay_message(item));
             }
-            Some("reasoning") => reasoning.push(item.clone()),
+            Some("reasoning") => {
+                has_reasoning = true;
+                if stage > 0 { interleaved = true; }
+                replay.push(item.clone());
+            }
             Some("function_call") => {
                 if result.tool_calls.len() >= MAX_TOOL_CALLS {
                     return Err("Responses exceeded the tool-call limit".into());
                 }
                 let field = |key| item[key].as_str().filter(|s| !s.is_empty()).ok_or("invalid Responses function call");
-                let id = field("call_id")?;
+                let (id, name, arguments) = (field("call_id")?, field("name")?, field("arguments")?);
                 if !ids.insert(id) || item.get("namespace").is_some_and(|n| !n.is_null()) {
                     return Err("Responses returned a duplicate call or unknown tool namespace".into());
                 }
+                stage = 2;
+                replay.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":arguments}));
                 result.tool_calls.push(ToolCall {
                     id: id.into(),
                     kind: "function".into(),
-                    function: ToolCallFunction { name: field("name")?.into(), arguments: field("arguments")?.into() },
+                    function: ToolCallFunction { name: name.into(), arguments: arguments.into() },
                     extra_content: None,
                 });
             }
@@ -172,27 +228,52 @@ fn complete(value: &Value) -> Result<CompletionResult, String> {
     if !result.tool_calls.is_empty() {
         result.finish_reason = "tool_calls".into();
     }
-    result.reasoning_details =
-        (!reasoning.is_empty()).then(|| serde_json::value::to_raw_value(&reasoning)).transpose().map_err(|_| "invalid reasoning")?;
+    result.reasoning_details = (has_reasoning || has_phase || interleaved)
+        .then(|| serde_json::value::to_raw_value(&replay))
+        .transpose()
+        .map_err(|_| "invalid reasoning")?;
     result.usage = parse_usage(&value["usage"]);
     Ok(result)
 }
 
 /// A reply the output limit cut (`response.incomplete` for `max_output_tokens`), as Chat Completions reports one:
 /// finish `length` with the text that arrived, so the turn continues. No call in it is kept, since the cut one is
-/// unfinished and the model sends the rest again. A reasoning item is kept only when it finished.
+/// unfinished and the model sends the rest again. Completed reasoning and message phase/order are kept for replay.
 fn cut(items: Value, streamed: String, usage: &Value) -> CompletionResult {
     let mut result = CompletionResult { finish_reason: "length".into(), usage: parse_usage(usage), ..cancelled_response() };
-    let mut reasoning = Vec::new();
+    let mut replay = Vec::new();
+    let (mut has_reasoning, mut has_phase, mut interleaved, mut stage) = (false, false, false, 0u8);
     for item in items.as_array().into_iter().flatten() {
         match item["type"].as_str() {
-            Some("message") => item["content"].as_array().into_iter().flatten().for_each(|part| result.content.push_str(part["text"].as_str().or(part["refusal"].as_str()).unwrap_or_default())),
-            Some("reasoning") if item.get("status").is_none_or(|s| s.is_null() || s == "completed") => reasoning.push(item.clone()),
+            Some("message") => {
+                let Some(parts) = item["content"].as_array() else { continue };
+                let before = result.content.len();
+                for part in parts {
+                    let key = match part["type"].as_str() { Some("output_text") => "text", Some("refusal") => "refusal", _ => continue };
+                    result.content.push_str(part[key].as_str().unwrap_or_default());
+                }
+                if result.content.len() > before {
+                    has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
+                    if stage >= 1 { interleaved = true; }
+                    stage = 1;
+                    replay.push(replay_message(item));
+                }
+            }
+            Some("reasoning") if item.get("status").is_none_or(|s| s.is_null() || s == "completed") => {
+                has_reasoning = true;
+                if stage > 0 { interleaved = true; }
+                replay.push(item.clone());
+            }
             _ => {}
         }
     }
-    if result.content.len() < streamed.len() { result.content = streamed; }
-    result.reasoning_details = (!reasoning.is_empty()).then(|| serde_json::value::to_raw_value(&reasoning).ok()).flatten();
+    if result.content.len() < streamed.len() {
+        result.content = streamed;
+        replay.retain(|item| item["type"] == "reasoning");
+    }
+    result.reasoning_details = ((has_reasoning || has_phase || interleaved) && !replay.is_empty())
+        .then(|| serde_json::value::to_raw_value(&replay).ok())
+        .flatten();
     result
 }
 
@@ -202,6 +283,7 @@ pub(super) async fn read(
     cancelled: &crate::state::CancelToken,
     idle: std::time::Duration,
     on_delta: &mut impl FnMut(StreamDelta),
+    partial: &mut bool,
 ) -> (CompletionResult, Option<Unfinished>) {
     let mut result = cancelled_response();
     result.finish_reason = TRUNCATED.into();
@@ -263,13 +345,18 @@ pub(super) async fn read(
                 }
                 Some("response.reasoning_summary_text.delta") => {
                     if let Some(text) = event["delta"].as_str() {
+                        *partial |= !text.is_empty();
                         on_delta(StreamDelta::Reasoning(text.into()));
                     }
+                }
+                Some("response.function_call_arguments.delta" | "response.reasoning_text.delta") => {
+                    *partial |= event["delta"].as_str().is_some_and(|s| !s.is_empty());
                 }
                 Some("response.output_item.done") => {
                     let Some(index) = event["output_index"].as_u64() else {
                         return (result, failed(&json!({"message":"Responses output item lacks an index"})));
                     };
+                    *partial = true;
                     if output.insert(index, event["item"].take()).is_some() {
                         return (result, failed(&json!({"message":"Responses returned a duplicate output index"})));
                     }
@@ -454,7 +541,7 @@ mod tests {
             };
             let (client, _, job) = endpoint(vec![(200, body)]).await;
             let response = reqwest::Client::new().post(client.endpoint()).body("{}").send().await.unwrap();
-            let (result, unfinished) = read(response, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}).await;
+            let (result, unfinished) = read(response, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}, &mut false).await;
             if valid {
                 assert!(unfinished.is_none());
                 assert_eq!(result.tool_calls.len(), 1);
@@ -481,7 +568,7 @@ mod tests {
             let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
             let (client, _, job) = endpoint(vec![(200, body)]).await;
             let response = reqwest::Client::new().post(client.endpoint()).body("{}").send().await.unwrap();
-            let (result, unfinished) = read(response, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}).await;
+            let (result, unfinished) = read(response, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}, &mut false).await;
             assert!(unfinished.is_none() && result.tool_calls.is_empty());
             assert_eq!((result.finish_reason.as_str(), result.content.as_str(), result.reasoning_details.is_some()), ("length", content, kept));
             assert!(result.hit_output_cap(4096) && result.usage.unwrap().prompt_tokens == 12);
@@ -489,7 +576,7 @@ mod tests {
         }
         let (client, _, job) = endpoint(vec![(200, format!("data: {}\n\n", json!({"type":"response.incomplete"})))]).await;
         let response = reqwest::Client::new().post(client.endpoint()).body("{}").send().await.unwrap();
-        let (result, unfinished) = read(response, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}).await;
+        let (result, unfinished) = read(response, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}, &mut false).await;
         assert!(unfinished.is_none());
         assert_eq!(result.finish_reason, TRUNCATED);
         job.await.unwrap();
@@ -699,5 +786,199 @@ mod tests {
         assert_eq!(body["temperature"], 0.5);
         assert_eq!(body["prompt_cache_key"], cache_key.as_str());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn phase_and_interleaved_items_round_trip_with_fallback_and_legacy_support() {
+        let mut client = ChatClient::new("https://api.openai.com/v1".into(), None, "fixture".into(), None, 64);
+        client.wire_api = crate::providers::WireApi::Responses;
+        let serialize_one = |c: &ChatClient, msg: &ChatMessage| -> Vec<Value> {
+            let body: Value = serde_json::from_slice(&serialize(c, std::slice::from_ref(msg), c.reply_reserve, "[]").unwrap()).unwrap();
+            body["input"].as_array().unwrap().clone()
+        };
+        let to_msg = |done: CompletionResult, origin: Option<String>| {
+            let mut m = ChatMessage::assistant(
+                (!done.content.is_empty()).then_some(done.content),
+                (!done.tool_calls.is_empty()).then_some(done.tool_calls),
+            );
+            m.reasoning_details = done.reasoning_details;
+            m.reasoning_origin = origin;
+            m
+        };
+
+        // 1. Reasoning + commentary message + tool call strips server-only IDs and avoids duplication.
+        let reasoning = json!({"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"enc-1"});
+        let commentary = json!({"id":"msg_1","type":"message","role":"assistant","status":"completed",
+            "phase":"commentary","content":[{"type":"output_text","text":"Checking files"}]});
+        let call = json!({"id":"fc_1","type":"function_call","status":"completed",
+            "call_id":"call-1","name":"read_file","arguments":"{\"path\":\"a.rs\"}"});
+        let done = complete(&json!({"status":"completed","output":[reasoning, commentary, call]})).unwrap();
+        let assistant = to_msg(done, Some(client.origin()));
+        let expected_msg = json!({"type":"message","role":"assistant","status":"completed",
+            "phase":"commentary","content":[{"type":"output_text","text":"Checking files"}]});
+        let expected_call = json!({"type":"function_call","call_id":"call-1","name":"read_file","arguments":"{\"path\":\"a.rs\"}"});
+        assert_eq!(serialize_one(&client, &assistant), vec![reasoning.clone(), expected_msg, expected_call.clone()]);
+
+        // 2. Final-answer phase without reasoning replays phase on same origin and drops it on another origin.
+        let final_only = complete(&json!({"status":"completed","output":[{"id":"msg_2","type":"message","role":"assistant",
+            "status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"All set"}]}]})).unwrap();
+        assert!(final_only.reasoning_details.is_some());
+        let final_msg = to_msg(final_only, Some(client.origin()));
+        assert_eq!(
+            serialize_one(&client, &final_msg),
+            vec![json!({"type":"message","role":"assistant","status":"completed","phase":"final_answer",
+                "content":[{"type":"output_text","text":"All set"}]})]
+        );
+        let mut other = ChatClient::new("https://api.openai.com/v1".into(), None, "other".into(), None, 64);
+        other.wire_api = crate::providers::WireApi::Responses;
+        assert_eq!(serialize_one(&other, &final_msg), vec![json!({"role":"assistant","content":"All set"})]);
+
+        // 3. Interleaved output order (message -> reasoning -> function_call -> reasoning -> final_answer) stays intact.
+        let r2 = json!({"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"enc-2"});
+        let m1 = json!({"id":"msg_a","type":"message","role":"assistant","status":"completed","phase":"commentary",
+            "content":[{"type":"output_text","text":"step 1"}]});
+        let m2 = json!({"id":"msg_b","type":"message","role":"assistant","status":"completed","phase":"final_answer",
+            "content":[{"type":"output_text","text":"step 2"}]});
+        let interleaved = complete(&json!({"status":"completed","output":[m1, reasoning, call, r2, m2]})).unwrap();
+        let interleaved_msg = to_msg(interleaved, Some(client.origin()));
+        let replayed = serialize_one(&client, &interleaved_msg);
+        assert_eq!(replayed.len(), 5);
+        assert_eq!(replayed[0]["phase"], "commentary");
+        assert!(replayed[0].get("id").is_none());
+        assert_eq!(replayed[1], reasoning);
+        assert_eq!(replayed[2], expected_call);
+        assert_eq!(replayed[3], r2);
+        assert_eq!(replayed[4]["phase"], "final_answer");
+        assert!(replayed[4].get("id").is_none());
+
+        // 4. Fallback when content or tool arguments were mutated after completion: keeps reasoning only + reconstructed items.
+        let mut edited_text = assistant.clone();
+        edited_text.content = Some("stripped content".into());
+        assert_eq!(
+            serialize_one(&client, &edited_text),
+            vec![reasoning.clone(), json!({"role":"assistant","content":"stripped content"}), expected_call.clone()]
+        );
+        let mut edited_args = assistant;
+        edited_args.tool_calls.as_mut().unwrap()[0].function.arguments = "{}".into();
+        assert_eq!(
+            serialize_one(&client, &edited_args),
+            vec![reasoning.clone(), json!({"role":"assistant","content":"Checking files"}),
+                json!({"type":"function_call","call_id":"call-1","name":"read_file","arguments":"{}"})]
+        );
+
+        // 5. Legacy reasoning-only array stays byte-identical.
+        let mut legacy = ChatMessage::assistant(
+            Some("legacy answer".into()),
+            Some(vec![ToolCall { id: "call-1".into(), kind: "function".into(),
+                function: ToolCallFunction { name: "read_file".into(), arguments: "{\"path\":\"a.rs\"}".into() }, extra_content: None }]),
+        );
+        legacy.reasoning_details = Some(RawValue::from_string(json!([reasoning]).to_string()).unwrap());
+        legacy.reasoning_origin = Some(client.origin());
+        assert_eq!(
+            serialize_one(&client, &legacy),
+            vec![reasoning, json!({"role":"assistant","content":"legacy answer"}), expected_call]
+        );
+
+        // 6. Plain message without reasoning, phase, or interleaving stores no reasoning_details.
+        let plain = complete(&json!({"status":"completed","output":[{"type":"message","role":"assistant",
+            "status":"completed","content":[{"type":"output_text","text":"plain"}]}]})).unwrap();
+        assert!(plain.reasoning_details.is_none());
+    }
+
+    #[tokio::test]
+    async fn mid_stream_cut_after_reasoning_or_tool_item_caps_retries_at_cut_retries() {
+        let reasoning_cut = format!("data: {}\n\n", json!({"type":"response.reasoning_summary_text.delta","delta":"thinking..."}));
+        let (client, requests, job) = endpoint(vec![(200, reasoning_cut); 5]).await;
+        let mut retries = Vec::new();
+        let result = client.stream_chat(&[ChatMessage::user("go")], client.reply_reserve, "[]", Arc::new(crate::state::CancelToken::default()), |delta| {
+            if let StreamDelta::Retry { attempt, max_attempts, .. } = delta { retries.push((attempt, max_attempts)); }
+        }).await.unwrap();
+        job.abort();
+        assert_eq!(result.finish_reason, TRUNCATED);
+        assert_eq!(requests.lock().unwrap().len(), 1 + CUT_RETRIES as usize);
+        assert_eq!(retries, vec![(2, 3), (3, 3)]);
+
+        let call_then_limit = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","status":"completed","call_id":"call-1","name":"read_file","arguments":"{}"}}),
+            json!({"type":"error","code":"rate_limit_exceeded","message":"busy"})
+        );
+        let (client, requests, job) = endpoint(vec![(200, call_then_limit); 5]).await;
+        let mut retries = Vec::new();
+        let err = client.stream_chat(&[ChatMessage::user("go")], client.reply_reserve, "[]", Arc::new(crate::state::CancelToken::default()), |delta| {
+            if let StreamDelta::Retry { attempt, max_attempts, .. } = delta { retries.push((attempt, max_attempts)); }
+        }).await.err().unwrap();
+        job.abort();
+        assert!(err.contains("rate_limit_exceeded"), "{err}");
+        assert_eq!(requests.lock().unwrap().len(), 1 + CUT_RETRIES as usize);
+        assert_eq!(retries, vec![(2, 3), (3, 3)]);
+    }
+
+    #[tokio::test]
+    async fn capped_incomplete_reply_preserves_phase_and_order_without_unfinished_calls() {
+        let r1 = json!({"type":"reasoning","id":"rs_1","status":"completed","summary":[],"encrypted_content":"enc-1"});
+        let r2 = json!({"type":"reasoning","id":"rs_2","status":"completed","summary":[],"encrypted_content":"enc-2"});
+        let r_open = json!({"type":"reasoning","id":"rs_3","status":"in_progress","summary":[],"encrypted_content":"enc-open"});
+        let commentary = json!({"id":"msg_1","type":"message","role":"assistant","status":"completed","phase":"commentary",
+            "content":[{"type":"output_text","text":"Checking step 1."}]});
+        let partial_msg = json!({"id":"msg_2","type":"message","role":"assistant","status":"incomplete","phase":"commentary",
+            "content":[{"type":"output_text","text":" Still checking"}]});
+        let unfinished_call = json!({"id":"fc_1","type":"function_call","status":"incomplete",
+            "call_id":"call-1","name":"write_file","arguments":"{\"path\":\"a"});
+        let incomplete = format!(
+            "data: {}\n\n",
+            json!({"type":"response.incomplete","response":{"status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"},
+                "output":[commentary, r1, partial_msg, r2, r_open, unfinished_call],
+                "usage":{"input_tokens":12,"output_tokens":4096}}})
+        );
+        let (client, _, job) = endpoint(vec![(200, incomplete)]).await;
+        let response = reqwest::Client::new().post(client.endpoint()).body("{}").send().await.unwrap();
+        let (done, unfinished) = read(response, &crate::state::CancelToken::default(), std::time::Duration::from_secs(5), &mut |_| {}, &mut false).await;
+        job.await.unwrap();
+        assert!(unfinished.is_none());
+        assert_eq!((done.finish_reason.as_str(), done.content.as_str(), done.tool_calls.len()), ("length", "Checking step 1. Still checking", 0));
+
+        let mut assistant = ChatMessage::assistant(Some(done.content), None);
+        assistant.reasoning_details = done.reasoning_details;
+        assistant.reasoning_origin = Some(client.origin());
+        let body: Value = serde_json::from_slice(&serialize(&client, &[assistant], client.reply_reserve, "[]").unwrap()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4, "{input:?}");
+        assert_eq!(input[0], json!({"type":"message","role":"assistant","status":"completed","phase":"commentary",
+            "content":[{"type":"output_text","text":"Checking step 1."}]}));
+        assert_eq!(input[1], r1);
+        assert_eq!(input[2], json!({"type":"message","role":"assistant","phase":"commentary",
+            "content":[{"type":"output_text","text":" Still checking"}]}));
+        assert_eq!(input[3], r2);
+        assert!(!body.to_string().contains("enc-open") && !body.to_string().contains("function_call"));
+
+        // Phase-only incomplete message (no reasoning) also keeps phase when text came from output items.
+        let phase_only = cut(
+            json!([{"id":"msg_3","type":"message","role":"assistant","status":"incomplete","phase":"commentary",
+                "content":[{"type":"output_text","text":"partial note"}]}, unfinished_call]),
+            "partial note".into(),
+            &json!({"input_tokens":10,"output_tokens":100}),
+        );
+        let mut msg = ChatMessage::assistant(Some(phase_only.content), None);
+        msg.reasoning_details = phase_only.reasoning_details;
+        msg.reasoning_origin = Some(client.origin());
+        let body: Value = serde_json::from_slice(&serialize(&client, &[msg], client.reply_reserve, "[]").unwrap()).unwrap();
+        assert_eq!(body["input"], json!([{"type":"message","role":"assistant","phase":"commentary",
+            "content":[{"type":"output_text","text":"partial note"}]}]));
+
+        // When streamed deltas exceed the incomplete output item, fall back to completed reasoning + streamed text.
+        let longer = cut(
+            json!([r1, {"id":"msg_4","type":"message","role":"assistant","status":"incomplete","phase":"commentary",
+                "content":[{"type":"output_text","text":"partial"}]}]),
+            "partial streamed text".into(),
+            &json!({"input_tokens":10,"output_tokens":100}),
+        );
+        let mut msg = ChatMessage::assistant(Some(longer.content), None);
+        msg.reasoning_details = longer.reasoning_details;
+        msg.reasoning_origin = Some(client.origin());
+        let body: Value = serde_json::from_slice(&serialize(&client, &[msg], client.reply_reserve, "[]").unwrap()).unwrap();
+        assert_eq!(body["input"], json!([r1, {"role":"assistant","content":"partial streamed text"}]));
     }
 }
