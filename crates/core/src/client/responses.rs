@@ -296,8 +296,7 @@ pub(super) async fn read(
         Some(Unfinished::Failed(failure))
     };
     let mut stream = resp.bytes_stream();
-    let mut buffer = Vec::new();
-    let mut data = Vec::new();
+    let mut events = SseEvents::default();
     let mut output = std::collections::BTreeMap::new();
     let mut received = 0;
     loop {
@@ -314,28 +313,10 @@ pub(super) async fn read(
             return (result, None);
         }
         received += chunk.len();
-        buffer.extend_from_slice(&chunk);
-        let mut consumed = 0;
-        while let Some(at) = buffer[consumed..].iter().position(|b| *b == b'\n') {
-            let end = consumed + at;
-            let line = buffer[consumed..end].trim_ascii();
-            consumed = end + 1;
-            if !line.is_empty() {
-                if let Some(bytes) = data_line(line) {
-                    if !data.is_empty() {
-                        data.push(b'\n');
-                    }
-                    data.extend_from_slice(bytes);
-                }
-                continue;
-            }
-            if data.is_empty() {
-                continue;
-            }
+        for data in events.push(&chunk) {
             let Ok(mut event) = serde_json::from_slice::<Value>(&data) else {
                 return (result, Some(Unfinished::Interrupted("invalid Responses event".into())));
             };
-            data.clear();
             match event["type"].as_str() {
                 Some("response.output_text.delta" | "response.refusal.delta") => {
                     if let Some(text) = event["delta"].as_str() {
@@ -393,7 +374,6 @@ pub(super) async fn read(
                 _ => {}
             }
         }
-        buffer.drain(..consumed);
     }
 }
 

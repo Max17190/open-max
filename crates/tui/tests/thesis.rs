@@ -722,9 +722,10 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // raise the baseline to 36,776 and the ceiling to 36,800. Removing
     // duplicated parsing, index reads, approval and clock helpers lowers it
     // to 36,728. A running bash call's progress event (the drain's last
-    // line and line count, sent at most four times a second) raises it to
-    // 36,798.
-    const BASELINE: usize = 36_798;
+    // line and line count, sent at most four times a second), with one SSE
+    // event reader for the Responses and native Messages wires, raises it to
+    // 36,797.
+    const BASELINE: usize = 36_797;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is

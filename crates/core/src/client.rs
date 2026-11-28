@@ -1412,6 +1412,36 @@ fn data_line(line: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// The events of an SSE stream however its chunks split them, for the
+/// Responses and native Messages readers.
+#[derive(Default)]
+struct SseEvents {
+    buffer: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl SseEvents {
+    /// Take `chunk` and return the data of each event it completes, an
+    /// event's data lines joined by newlines.
+    fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        self.buffer.extend_from_slice(chunk);
+        let end = self.buffer.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        let lines: Vec<u8> = self.buffer.drain(..end).collect();
+        let mut events = Vec::new();
+        for line in lines.split_inclusive(|b| *b == b'\n').map(<[u8]>::trim_ascii) {
+            if let Some(bytes) = data_line(line) {
+                if !self.data.is_empty() {
+                    self.data.push(b'\n');
+                }
+                self.data.extend_from_slice(bytes);
+            } else if line.is_empty() && !self.data.is_empty() {
+                events.push(std::mem::take(&mut self.data));
+            }
+        }
+        events
+    }
+}
+
 fn parse_complete_response(
     v: &Value,
     on_delta: &mut impl FnMut(StreamDelta),
