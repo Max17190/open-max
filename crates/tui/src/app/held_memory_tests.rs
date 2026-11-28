@@ -12,7 +12,7 @@ use super::tests::app_fixture;
 /// A reply of `lines` source lines as a model streams one: paragraphs
 /// that wrap at 120 columns, list items with inline code and emphasis,
 /// a fenced code block, and a line of wide characters and emoji.
-fn long_reply(lines: usize) -> String {
+pub(super) fn long_reply(lines: usize) -> String {
     let mut reply = String::new();
     let mut written = 0;
     for section in 0.. {
@@ -58,22 +58,25 @@ fn long_reply(lines: usize) -> String {
 /// held before them is the resizes' peak, the terminal's own buffers
 /// included.
 ///
-/// Measured when the bounds were set, the same in every build: 691 bytes a
-/// line, and a peak of 2,574,291 bytes. Before it, each block also kept its
-/// text twice more (a plain copy for selection and a lowercase one for
-/// find), the live tail's buffers outlived the reply, and a rewrap built the
-/// new wrap beside the old one and kept the room of the most rows any width
-/// had wrapped it to: 1,135 bytes a line and a peak of 4,204,406 bytes. The
-/// bounds are those measurements plus a twentieth, rounded up to 10 bytes
-/// and to 10 kB. Showing each fenced block's language on a line of its own
-/// and inline code's backticks since then measures 719 bytes a line and a
-/// peak of 2,583,519 bytes.
+/// Measured on this tree: 369 bytes a line in every build, and a peak of
+/// 720,702 bytes (720,704 in a release build). The reply wraps a chunk of
+/// its lines at a time, only the chunks a frame shows, so the frames hold
+/// the rows of the chunks at the bottom of the view and no more. Wrapped
+/// whole on the frame that first showed it and on each resize, it held
+/// every row: 719 bytes a line and a peak of 2,583,519 bytes on the tree
+/// before this one. Before that, each block also kept its text twice more (a
+/// plain copy for selection and a lowercase one for find), the live tail's
+/// buffers outlived the reply, and a rewrap built the new wrap beside the
+/// old one and kept the room of the most rows any width had wrapped it to:
+/// 1,135 bytes a line and a peak of 4,204,406 bytes. The bounds are this
+/// tree's measurements plus a twentieth, rounded up to 10 bytes and to
+/// 10 kB.
 #[test]
-fn a_long_reply_holds_at_most_730_bytes_a_line() {
+fn a_long_reply_holds_at_most_390_bytes_a_line() {
     use open_max_core::types::AgentEvent;
     const LINES: usize = 5_000;
-    const BOUND: usize = 730;
-    const STORM_BOUND: isize = 2_710_000;
+    const BOUND: usize = 390;
+    const STORM_BOUND: isize = 760_000;
     let (mut app, dir) = app_fixture();
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
@@ -104,7 +107,7 @@ fn a_long_reply_holds_at_most_730_bytes_a_line() {
     let storm_peak = crate::heap_bytes().1 - storm_from;
     let build = if cfg!(debug_assertions) { "debug" } else { "release" };
     println!(
-        "MEASURE a_long_reply_holds_at_most_730_bytes_a_line held={per_line:.0} bytes/line (bound {BOUND}) storm-peak={storm_peak} bytes (bound {STORM_BOUND}) ({LINES} lines, {held} bytes held, {build})",
+        "MEASURE a_long_reply_holds_at_most_390_bytes_a_line held={per_line:.0} bytes/line (bound {BOUND}) storm-peak={storm_peak} bytes (bound {STORM_BOUND}) ({LINES} lines, {held} bytes held, {build})",
     );
     assert!(per_line <= BOUND as f64, "a finished {LINES}-line reply holds {per_line:.0} bytes a line");
     assert!(storm_peak <= STORM_BOUND, "rewrapping a {LINES}-line reply held {storm_peak} bytes more at its peak");
