@@ -67,7 +67,7 @@ const OBJECTIONS_BYTES: u64 = 1 << 20;
 /// it learns whether the check ended something the author left running.
 const MARKER: &str = "OPENMAX_CHECK";
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum Kind {
     File {
         size: u64,
@@ -81,6 +81,42 @@ enum Kind {
     },
     Link(PathBuf),
     Other,
+}
+
+impl Kind {
+    /// Compare file identity and metadata (`size`, `mode`, and Unix `(dev, ino)`)
+    /// while ignoring `mtime`/`ctime` so timestamp-only touches fall through to
+    /// content-hash comparison in `changes()`.
+    #[cold]
+    fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Kind::File {
+                    size: a_size,
+                    mode: a_mode,
+                    #[cfg(unix)]
+                    id: a_id,
+                    ..
+                },
+                Kind::File {
+                    size: b_size,
+                    mode: b_mode,
+                    #[cfg(unix)]
+                    id: b_id,
+                    ..
+                },
+            ) => {
+                #[cfg(unix)]
+                let same_id = a_id == b_id;
+                #[cfg(not(unix))]
+                let same_id = true;
+                a_size == b_size && a_mode == b_mode && same_id
+            }
+            (Kind::Link(a), Kind::Link(b)) => a == b,
+            (Kind::Other, Kind::Other) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Every file, link and directory under a root, by path relative to it,
@@ -301,17 +337,35 @@ struct Snapshot {
 
 /// Removes a temporary snapshot copy directory when dropped so check runs
 /// never leave multi-gigabyte copies behind while preserving `record.json`
-/// and rerun output logs.
-struct SnapshotCleanup(Option<PathBuf>);
+/// and rerun output logs. Calling `keep()` disarms deletion so a failed
+/// restore never destroys the recovery copy.
+struct SnapshotCleanup {
+    path: Option<PathBuf>,
+    keep: bool,
+}
 
 impl SnapshotCleanup {
     fn new(path: PathBuf) -> Self {
-        Self(Some(path))
+        Self { path: Some(path), keep: false }
+    }
+
+    #[cold]
+    fn keep(&mut self) {
+        if !self.keep {
+            self.keep = true;
+            if let Some(path) = &self.path {
+                eprintln!("openmax: check: keeping snapshot at {} because restore failed", path.display());
+            }
+        }
     }
 
     #[cold]
     async fn clean(mut self) {
-        if let Some(path) = self.0.take() {
+        if self.keep {
+            self.path = None;
+            return;
+        }
+        if let Some(path) = self.path.take() {
             let _ = tokio::task::spawn_blocking(move || {
                 remove(&path);
             })
@@ -323,7 +377,10 @@ impl SnapshotCleanup {
 impl Drop for SnapshotCleanup {
     #[cold]
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
+        if self.keep {
+            return;
+        }
+        if let Some(path) = self.path.take() {
             remove(&path);
         }
     }
@@ -945,13 +1002,13 @@ fn changes(root: &Path, start: &Start, end: &Tree) -> (Vec<String>, String) {
         if under_git(rel) {
             return match start.tree.entries.get(rel) {
                 None => Some((rel, "created")),
-                Some(was) if was != kind => Some((rel, "changed")),
+                Some(was) if !was.same_identity(kind) => Some((rel, "changed")),
                 Some(_) => None,
             };
         }
         match start.tree.entries.get(rel) {
             None => Some((rel, "created")),
-            Some(was) if was != kind => Some((rel, "changed")),
+            Some(was) if !was.same_identity(kind) => Some((rel, "changed")),
             Some(Kind::File { .. }) => match start.hashes.get(rel) {
                 Some(&was_hash) if hash_file(&root.join(rel)) == Some(was_hash) => None,
                 _ => Some((rel, "changed")),
@@ -1396,10 +1453,10 @@ fn output_has(output: &str, out: Option<&Path>, needle: &str) -> bool {
     output.contains(needle) || out.is_some_and(|p| file_contains(p, needle))
 }
 
-/// True when a non-zero rerun failed solely with an unambiguous checker-side
-/// invocation error (missing command, bash syntax error, or missing path among
-/// checker-created files removed during restore) that did not appear in what
-/// the checker originally observed.
+/// True when a non-zero rerun did not reproduce `observed` and instead failed
+/// with an unambiguous checker-side invocation error (a missing path among
+/// checker-created files removed during restore, top-level shell `command not
+/// found` at exit 127, or top-level `bash:` syntax error).
 #[cold]
 #[inline(never)]
 fn is_checker_side_error(ran: &Ran, observed: &str, out: Option<&Path>, checker_removed: &[String]) -> bool {
@@ -1407,19 +1464,29 @@ fn is_checker_side_error(ran: &Ran, observed: &str, out: Option<&Path>, checker_
     if *code == Some(0) {
         return false;
     }
+    let needle = observed.trim();
+    if !needle.is_empty() && output_has(output, out, needle) {
+        return false;
+    }
     let obs = observed.to_ascii_lowercase();
-    if (*code == Some(127) || output_has(output, out, "command not found"))
+    if output_has(output, out, "No such file or directory")
+        && !obs.contains("no such file or directory")
+        && checker_removed.iter().any(|path| !path.is_empty() && output_has(output, out, path))
+    {
+        return true;
+    }
+    if *code == Some(127)
+        && ((output_has(output, out, "bash:") && output_has(output, out, "command not found"))
+            || (output_has(output, out, "sh:") && output_has(output, out, "not found")))
         && !obs.contains("command not found")
         && !obs.contains("127")
     {
         return true;
     }
-    if output_has(output, out, "syntax error") && !obs.contains("syntax error") {
-        return true;
-    }
-    if output_has(output, out, "No such file or directory")
-        && !obs.contains("no such file or directory")
-        && checker_removed.iter().any(|path| !path.is_empty() && output_has(output, out, path))
+    if matches!(*code, Some(1 | 2))
+        && output_has(output, out, "bash:")
+        && output_has(output, out, "syntax error")
+        && !obs.contains("syntax error")
     {
         return true;
     }
@@ -1559,8 +1626,11 @@ async fn guard_once(mark: &Mark, root: &Path, snap: &Arc<Snapshot>, skip: &[Path
     (stopped, fixed, removed, failed)
 }
 
-async fn guard(mark: &Mark, root: &Path, snap: &Arc<Snapshot>, skip: &[PathBuf], record: &mut Value, step: &str) -> Vec<String> {
+async fn guard(mark: &Mark, root: &Path, snap: &Arc<Snapshot>, skip: &[PathBuf], record: &mut Value, step: &str, cleanup: &mut SnapshotCleanup) -> Vec<String> {
     let (stopped, fixed, removed, failed) = guard_once(mark, root, snap, skip, step).await;
+    if !failed.is_empty() {
+        cleanup.keep();
+    }
     record[step] = json!({ "stopped": stopped, "put_back": fixed, "not_put_back": failed });
     removed
 }
@@ -1637,7 +1707,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     }
 
     let author_snap_dir = kept.join("author-end");
-    let author_cleanup = SnapshotCleanup::new(author_snap_dir.clone());
+    let mut author_cleanup = SnapshotCleanup::new(author_snap_dir.clone());
     let read = {
         let (core, root, skip, mark, author, task, copy) = (core.clone(), project.clone(), skip.clone(), authors.clone(), author.clone(), expanded_task, author_snap_dir);
         move || end(&core, &root, &skip, &begun, &mark, &author, task, copy)
@@ -1698,7 +1768,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
             }
         }
     }
-    let checker_removed = guard(&checkers, &project, &left.snap, &skip, &mut record, "checker").await;
+    let checker_removed = guard(&checkers, &project, &left.snap, &skip, &mut record, "checker", &mut author_cleanup).await;
     record["checker_session"] = json!(checker);
     if let Some(session) = &checker {
         let named = urls(&core, session);
@@ -1718,7 +1788,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         save(&kept, &record);
         return stopped(code);
     };
-    let (failures, readings) = filter(&core, &project, &author, &checkers, &left.snap, &skip, &left.task, &objections, &checker_removed, &kept, &args.quit, &mut record).await;
+    let (failures, readings) = filter(&core, &project, &author, &checkers, &left.snap, &skip, &left.task, &objections, &checker_removed, &kept, &args.quit, &mut author_cleanup, &mut record).await;
     author_cleanup.clean().await;
     let ended: Vec<&(i32, String)> = left.running.iter().filter(|(pid, _)| !alive(*pid)).collect();
     record["ended_while_checked"] = json!(ended);
@@ -1778,7 +1848,7 @@ type Failure = (Value, Option<i32>, String);
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &Arc<Snapshot>, skip: &[PathBuf], task: &str, lines: &str, checker_removed: &[String], kept: &Path, quit: &Arc<Notify>, record: &mut Value) -> (Vec<Failure>, Vec<Value>) {
+async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &Arc<Snapshot>, skip: &[PathBuf], task: &str, lines: &str, checker_removed: &[String], kept: &Path, quit: &Arc<Notify>, cleanup: &mut SnapshotCleanup, record: &mut Value) -> (Vec<Failure>, Vec<Value>) {
     let (mut failures, mut readings, mut verdicts, mut reruns, mut guarded) = (Vec::new(), Vec::new(), Vec::new(), 0, false);
     let (mut all_stopped, mut all_fixed, mut all_failed) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for line in lines.lines().filter(|l| !l.trim().is_empty()) {
@@ -1810,6 +1880,9 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
                 };
                 guarded = true;
                 let (s, fx, _, fl) = guard_once(mark, project, snap, skip, "re-run").await;
+                if !fl.is_empty() {
+                    cleanup.keep();
+                }
                 all_stopped.extend(s);
                 all_fixed.extend(fx);
                 all_failed.extend(fl);
@@ -1901,7 +1974,7 @@ fn final_passed(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
 #[inline(never)]
 async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], mark: &Mark, kept: &Path, failures: &[Failure], quit: &Arc<Notify>, record: &mut Value) {
     let second_snap_dir = kept.join("second-end");
-    let second_cleanup = SnapshotCleanup::new(second_snap_dir.clone());
+    let mut second_cleanup = SnapshotCleanup::new(second_snap_dir.clone());
     let take = {
         let (root, skip, copy) = (project.to_path_buf(), skip.to_vec(), second_snap_dir);
         move || scan(&root, &skip, MAX_FILES).ok_or_else(|| "the tree could not be listed".to_string()).and_then(|tree| snapshot(&root, tree, copy))
@@ -1924,6 +1997,9 @@ async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], 
             (None, None)
         };
         let (s, fx, _, fl) = guard_once(mark, project, &snap, skip, "last re-run").await;
+        if !fl.is_empty() {
+            second_cleanup.keep();
+        }
         all_stopped.extend(s);
         all_fixed.extend(fx);
         all_failed.extend(fl);
@@ -2212,21 +2288,42 @@ mod tests {
     }
 
     #[test]
-    fn reproduced_drops_unambiguous_checker_side_errors_and_cleanup_removes_snapshot_only() {
+    fn reproduced_drops_unambiguous_checker_side_errors_and_cleanup_respects_keep() {
         let removed = vec!["verify_tmp.py".to_string()];
         let exit127 = Ran::Exited(Some(127), "bash: missing_bin: command not found\n".into());
+        assert!(is_checker_side_error(&exit127, "expected 42, got 41", None, &removed));
         assert!(!reproduced(&exit127, "expected 42, got 41", None, &removed));
         assert!(reproduced(&exit127, "missing_bin: command not found", None, &removed));
         assert!(!final_passed(&exit127, "expected 42, got 41", None), "exit 127 never counts as passing");
 
+        // Author scripts that match `observed` are never dropped even if exit 127 or printing `syntax error`.
+        let author_127_matched = Ran::Exited(Some(127), "bash: helper: command not found\nscript exit=127\n".into());
+        assert!(!is_checker_side_error(&author_127_matched, "script exit=127", None, &removed));
+        assert!(reproduced(&author_127_matched, "script exit=127", None, &removed));
+
+        let author_syntax_matched = Ran::Exited(Some(2), "bash: -c: line 1: syntax error\nscript exit=2\n".into());
+        assert!(!is_checker_side_error(&author_syntax_matched, "script exit=2", None, &removed));
+        assert!(reproduced(&author_syntax_matched, "script exit=2", None, &removed));
+
+        let non_bash_syntax = Ran::Exited(Some(1), "sqlite3.OperationalError: near \"FROM\": syntax error\n".into());
+        assert!(!is_checker_side_error(&non_bash_syntax, "query failed", None, &removed));
+        assert!(reproduced(&non_bash_syntax, "query failed", None, &removed));
+
         let syntax = Ran::Exited(Some(2), "bash: -c: line 1: syntax error near unexpected token `)'\n".into());
+        assert!(is_checker_side_error(&syntax, "wrong sum", None, &removed));
         assert!(!reproduced(&syntax, "wrong sum", None, &removed));
         assert!(reproduced(&syntax, "syntax error in output", None, &removed));
 
+        let syntax_eval = Ran::Exited(Some(1), "/bin/bash: eval: line 0: syntax error near unexpected token `)'\n".into());
+        assert!(is_checker_side_error(&syntax_eval, "wrong sum", None, &removed));
+        assert!(!reproduced(&syntax_eval, "wrong sum", None, &removed));
+
         let missing_checker = Ran::Exited(Some(2), "python3: can't open file 'verify_tmp.py': [Errno 2] No such file or directory\n".into());
+        assert!(is_checker_side_error(&missing_checker, "margin = -0.5", None, &removed));
         assert!(!reproduced(&missing_checker, "margin = -0.5", None, &removed));
 
         let missing_author = Ran::Exited(Some(1), "cat: deliverable.csv: No such file or directory\n".into());
+        assert!(!is_checker_side_error(&missing_author, "file missing", None, &removed));
         assert!(reproduced(&missing_author, "file missing", None, &removed));
 
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -2241,6 +2338,53 @@ mod tests {
         }
         assert!(!copy.exists(), "SnapshotCleanup must remove temporary snapshot directory on drop");
         assert!(kept.join("record.json").exists(), "record.json must stay intact");
+
+        let preserved = kept.join("author-end-keep");
+        std::fs::create_dir_all(&preserved).unwrap();
+        std::fs::write(preserved.join("recover.bin"), "keep-me").unwrap();
+        {
+            let mut guard = SnapshotCleanup::new(preserved.clone());
+            guard.keep();
+        }
+        assert!(preserved.join("recover.bin").exists(), "SnapshotCleanup::keep must preserve snapshot directory on drop");
         let _ = std::fs::remove_dir_all(kept);
+    }
+
+    #[test]
+    fn changes_ignores_timestamp_only_updates_and_identical_rewrites() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("openmax-check-mtime-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let untouched = dir.join("untouched.rs");
+        let edited = dir.join("edited.rs");
+        std::fs::write(&untouched, "fn keep() {}\n").unwrap();
+        std::fs::write(&edited, "fn v1() {}\n").unwrap();
+
+        let before = start(&dir, &[]).unwrap();
+        std::fs::write(&untouched, "fn keep() {}\n").unwrap();
+        #[cfg(unix)]
+        {
+            let touch = system_tool(&["/usr/bin/touch", "/bin/touch"], "touch");
+            assert!(std::process::Command::new(touch).args(["-t", "202001010000"]).arg(&untouched).status().unwrap().success());
+        }
+        std::fs::write(&edited, "fn v2() {}\n").unwrap();
+
+        let after = scan(&dir, &[], MAX_FILES).unwrap();
+        #[cfg(unix)]
+        {
+            let Some(Kind::File { mtime: before_mtime, .. }) = before.tree.entries.get(Path::new("untouched.rs")) else {
+                panic!("untouched.rs missing from before");
+            };
+            let Some(Kind::File { mtime: after_mtime, .. }) = after.entries.get(Path::new("untouched.rs")) else {
+                panic!("untouched.rs missing from after");
+            };
+            assert_ne!(before_mtime, after_mtime, "test setup must change mtime");
+        }
+        let (paths, diff) = changes(&dir, &before, &after);
+        assert_eq!(paths, vec!["changed: edited.rs"], "{paths:?}");
+        assert!(!diff.contains("untouched.rs"), "unchanged file must not appear in diff:\n{diff}");
+        assert!(diff.contains("+fn v2() {}"), "{diff}");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
