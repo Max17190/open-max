@@ -207,6 +207,10 @@ async fn the_approval_card_shows_explicit_actions_not_an_enter_selection() {
     app.approval_keys.settle();
     press(&mut app, key(KeyCode::Enter)).await;
     assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    // A key the terminal repeats while it is held answers nothing.
+    press(&mut app, KeyEvent { kind: KeyEventKind::Repeat, ..key(KeyCode::Char('y')) }).await;
+    assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    app.approval_keys.settle();
     press(&mut app, key(KeyCode::Char('y'))).await;
     assert_eq!(turn.try_recv(), Ok(true));
     assert!(!actions.contains('▸'), "{actions}");
@@ -266,7 +270,7 @@ async fn a_double_click_on_auto_for_project_only_asks() {
     click(&mut app, column, row as u16).await;
     assert!(app.approval_keys.step() == super::approval_keys::Step::ConfirmAuto);
     let (rows, _) = frame(&mut app, 60, 20);
-    assert!(rows[row].contains("Confirm auto for project"), "{rows:#?}");
+    assert!(rows[row].contains("Yes, auto for project"), "{rows:#?}");
     app.approval_keys.settle();
     click(&mut app, column, row as u16).await;
     assert!(matches!(turn.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));

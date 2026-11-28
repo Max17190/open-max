@@ -1501,7 +1501,9 @@ impl App {
     /// A key in chat with no picker or search overlay open.
     async fn on_chat_key(&mut self, key: KeyEvent) -> std::io::Result<()> {
         let letter = approval_keys::is_letter(&key);
-        let deliberate = letter && self.approval_keys.letter(Instant::now());
+        // A key the terminal repeats while it is held is never deliberate.
+        let deliberate =
+            letter && self.approval_keys.letter(Instant::now()) && key.kind != KeyEventKind::Repeat;
         // The card owns the keys until answered, but a letter answers it only
         // when pressed deliberately; any other letter goes to the draft, so
         // text typed ahead of the card answers nothing and is kept.
@@ -4413,7 +4415,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("mouse drag", "select text · ctrl+c copies (y too in the conversation)"),
     ("double / triple click", "select the word · the whole line"),
     ("paste", "always lands in the prompt, even under an approval or a picker"),
-    ("approval card", "y allow once · a, then a again, auto for project · n or esc deny"),
+    ("approval card", "y allow once · a, then y, auto for project · n or esc deny"),
     ("typing under a card", "goes to the prompt; a key answers after a 300 ms pause"),
     ("ctrl+o / o", "expand a [pasted #N] under the cursor, else the last tool block"),
     ("in /resume", "type to filter · ctrl+d or del, then enter, deletes"),
@@ -6439,12 +6441,17 @@ mod tests {
             Some(("id".into(), "bash".into(), "sum".into(), "detail".into(), vec![]));
 
         app.core.set_project_approval_mode(&app.project, config::ApprovalMode::Ask).unwrap();
-        // Widening takes two deliberate presses: the first only asks.
-        for step in [approval_keys::Step::Choose, approval_keys::Step::ConfirmAuto] {
+        // Widening takes two deliberate presses: a only asks, and a second a
+        // (a held key repeating) confirms nothing; y does.
+        for (step, c) in [
+            (approval_keys::Step::Choose, 'a'),
+            (approval_keys::Step::ConfirmAuto, 'a'),
+            (approval_keys::Step::ConfirmAuto, 'y'),
+        ] {
             assert_eq!(app.core.approval_mode(&app.project), config::ApprovalMode::Ask);
             assert_eq!(app.approval_keys.step(), step);
             app.approval_keys.settle();
-            app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
                 .await
                 .unwrap();
         }

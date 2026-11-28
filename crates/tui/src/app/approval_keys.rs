@@ -3,9 +3,11 @@
 //! While a card waits, a sentence typed ahead of it must not answer it with
 //! its first matching letter. The rule: a letter answers the card only when
 //! a frame has shown the card for [`SETTLE`] and no letter arrived in the
-//! [`SETTLE`] before it. Every other letter goes to the draft, so nothing
-//! typed is lost. Widening the project to auto is a step of its own, held to
-//! the same rule, so it takes two deliberate keys. Keys that are not letters,
+//! [`SETTLE`] before it, and is not the terminal repeating a held key. Every
+//! other letter goes to the draft, so nothing typed is lost. Widening the
+//! project to auto is a step of its own, held to the same rule and confirmed
+//! with another key than the one that opened it, so a held key cannot take
+//! both steps: `a`, then `y`. Keys that are not letters,
 //! such as Esc, answer at once; a click answers a card that has settled when
 //! it is not part of a double click.
 
@@ -119,7 +121,7 @@ pub(super) fn key_answer(step: Step, key: &KeyEvent) -> Option<Answer> {
         (Step::Choose, 'y') => Some(Answer::AllowOnce),
         (Step::Choose, 'a') => Some(Answer::AskAuto),
         (Step::Choose, 'n') => Some(Answer::Deny),
-        (Step::ConfirmAuto, 'a') => Some(Answer::ConfirmAuto),
+        (Step::ConfirmAuto, 'y') => Some(Answer::ConfirmAuto),
         _ => None,
     }
 }
@@ -128,7 +130,7 @@ pub(super) fn key_answer(step: Step, key: &KeyEvent) -> Option<Answer> {
 fn labels(step: Step) -> &'static [&'static str] {
     match step {
         Step::Choose => &["[y] Allow once", " [a] Auto for project…", " [n] Deny"],
-        Step::ConfirmAuto => &["[a] Confirm auto for project", " [esc] Back"],
+        Step::ConfirmAuto => &["[y] Yes, auto for project", " [esc] Back"],
     }
 }
 
@@ -156,8 +158,8 @@ pub(super) fn hint_line(step: Step, width: usize) -> Line<'static> {
 /// The status line's hint while the card is up.
 pub(super) fn status_hint(step: Step) -> &'static str {
     match step {
-        Step::Choose => "y allow once · a twice: auto for project · n deny",
-        Step::ConfirmAuto => "a confirm auto for project · esc back",
+        Step::Choose => "y allow once · a then y: auto for project · n deny",
+        Step::ConfirmAuto => "y confirm auto for project · esc back",
     }
 }
 

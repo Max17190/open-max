@@ -2327,9 +2327,10 @@ mod first_frame {
         assert!(s.wait_exit(Duration::from_secs(5)).is_some_and(|status| status.success()), "{}", s.context());
     }
 
-    /// Auto for the project takes a second deliberate a of its own: the
-    /// first asks, Esc goes back without saving anything, and only the
-    /// confirmation saves auto and allows the call.
+    /// Auto for the project takes a second deliberate key of its own: a
+    /// asks, Esc goes back without saving anything, another a (as a held key
+    /// repeats) confirms nothing, and only y on the confirmation saves auto
+    /// and allows the call.
     #[test]
     fn widening_an_approval_to_auto_takes_a_second_deliberate_key() {
         let (cols, rows) = (120, 30);
@@ -2341,8 +2342,8 @@ mod first_frame {
         let confirm = |s: &mut Session| {
             s.pump_for(pause);
             s.write(b"a");
-            let shown = screen_when(s, cols, rows, Duration::from_secs(5), |shown| shown.contains("Confirm auto"));
-            assert!(shown.contains("[a] Confirm auto for project [esc] Back"), "a did not ask to confirm:\n{shown}");
+            let shown = screen_when(s, cols, rows, Duration::from_secs(5), |shown| shown.contains("Yes, auto"));
+            assert!(shown.contains("[y] Yes, auto for project [esc] Back"), "a did not ask to confirm:\n{shown}");
             assert!(shown.contains("auto is saved for this project: no call asks again"), "{shown}");
         };
         confirm(&mut s);
@@ -2356,6 +2357,10 @@ mod first_frame {
         confirm(&mut s);
         s.pump_for(pause);
         s.write(b"a");
+        s.pump_for(pause);
+        assert_eq!(saved_mode(&s), open_max_core::config::ApprovalMode::Ask, "a second a saved auto");
+        assert!(!s.dir.join("project/note.txt").exists(), "a second a approved the write");
+        s.write(b"y");
         let shown = screen_when(&mut s, cols, rows, Duration::from_secs(10), |shown| settled(shown, "all done"));
         assert!(settled(&shown, "all done"), "the confirmation did not answer the card:\n{shown}");
         assert!(s.dir.join("project/note.txt").exists(), "the confirmation did not approve the write");
