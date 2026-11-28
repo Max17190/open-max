@@ -315,8 +315,11 @@ and the run that writes a key already uses it.
   catalog's output maximum when one is reported, and `openmax --check`
   warns while such a connection runs at the default. To let cut replies be
   raised up to the model's longest reply, set `max_tokens` on the model's
-  providers.json entry to it; to raise every request's first ask, set it in
-  settings.json: the input budget holds back at most the
+  providers.json entry to it; when `max_tokens` is at its default in
+  settings.json and `reasoning_effort` is `high`, `xhigh`, or `max`, the first
+  ask starts up to 131,072 within that ceiling while keeping the 4096 reserve as
+  the refusal fallback floor. To raise every request's first ask regardless of
+  effort, set it in settings.json: the input budget holds back at most the
   larger of 4096 and an eighth of the window for it, and a request asks for
   more only when its prompt leaves the room. A 4096 counts as chosen only on
   the model's entry: every settings save writes 4096 to settings.json when
