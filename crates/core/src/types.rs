@@ -229,7 +229,7 @@ pub enum AgentEvent {
     Usage { prompt_tokens: u64, completion_tokens: u64, cached_tokens: Option<u64> },
     ToolStart { call_id: String, name: String, args: serde_json::Value },
     ToolEnd { call_id: String, ok: bool, output: String, #[serde(default)] duration_ms: Option<u64> },
-    /// A running bash call's last complete output line (credentials redacted) and its line count, at most four a second and only when output grew. Display only: not in the transcript, any request or the event log.
+    /// A running bash call's last complete output line (credentials redacted) and its line count, at most four a second (and once as a stream closes) and only when a line ended. Display only: not in the transcript, any request or the event log.
     ToolProgress { call_id: String, line: String, lines: u64 },
     /// A harness-authored note the MODEL reads in its transcript (a refreeze
     /// receipt, a policy/providers/settings/approval notice), surfaced on the

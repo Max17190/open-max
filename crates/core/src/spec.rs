@@ -1139,7 +1139,7 @@ the tool schemas sent on every request, context_tokens),
 `usage` (prompt_tokens, completion_tokens, cached_tokens|null), `tool_start`
 (call_id, name, args), `tool_end` (call_id, ok, output, duration_ms), `tool_progress`
 (call_id, line, lines: a running bash call's last complete output line and line
-count, at most four a second; display only, never sent to the model), `harness_note`
+count, at most four a second plus one as a stream closes; display only, never sent to the model), `harness_note`
 (call_id, text: a note the harness wrote into the MODEL's transcript - a
 refreeze receipt, a policy/providers/settings/approval notice, or a request
 to retry a reply that looks like a tool call written as text. No call in reply

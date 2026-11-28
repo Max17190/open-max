@@ -586,8 +586,8 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    /// Count `chunk` (empty when due), not showing a line the last read ended in (`mid`); send, or say when.
-    fn saw(&self, chunk: &[u8], mid: &mut bool) -> Option<tokio::time::Instant> {
+    /// Count `chunk` (empty when due, or when the stream `closed`), not showing a line the last read ended in (`mid`); send, or say when.
+    fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<tokio::time::Instant> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let (sent, lines, last, grew) = &mut *seen;
         let end = |b: &u8| matches!(b, b'\n' | b'\r');
@@ -599,7 +599,7 @@ impl Progress {
         *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
         (*grew, *mid) = (*grew || ends > 0, chunk.last().map_or(*mid, |b| !end(b)));
         let next = sent.map(|at| at + Duration::from_millis(250));
-        if !*grew || next.is_some_and(|next| tokio::time::Instant::now() < next) {
+        if !*grew || next.is_some_and(|next| !closed && tokio::time::Instant::now() < next) {
             return next.filter(|_| *grew);
         }
         let (session_id, call_id) = self.ids.clone();
@@ -633,13 +633,16 @@ where
             count = reader.read(&mut chunk) => {
                 let count = count?;
                 if count == 0 {
+                    if let (Some(p), Some(_)) = (&progress, due) {
+                        p.saw(&[], &mut mid, true);
+                    }
                     return buffered.finish().await;
                 }
                 buffered.push(&chunk[..count]).await;
-                due = progress.as_ref().and_then(|p| p.saw(&chunk[..count], &mut mid));
+                due = progress.as_ref().and_then(|p| p.saw(&chunk[..count], &mut mid, false));
             }
             _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
-                due = progress.as_ref().and_then(|p| p.saw(&[], &mut mid));
+                due = progress.as_ref().and_then(|p| p.saw(&[], &mut mid, false));
             }
             _ = stop.cancelled() => {
                 return buffered.finish().await;
@@ -3998,21 +4001,24 @@ mod tests {
             other => panic!("{other:?}"),
         }).collect::<Vec<_>>();
         let mut mid = false;
-        assert_eq!(progress.saw(b"one\ntwo\n\n", &mut mid), None);
+        assert_eq!(progress.saw(b"one\ntwo\n\n", &mut mid, false), None);
         assert_eq!(sent(), [("two".to_string(), 3)], "the first line ending sends at once");
-        let due = progress.saw(b"[=>  ] 1/4\r[==> ] 2/4\r", &mut mid).expect("too soon after the last");
+        let due = progress.saw(b"[=>  ] 1/4\r[==> ] 2/4\r", &mut mid, false).expect("too soon after the last");
         assert_eq!(sent(), []);
-        assert_eq!(progress.saw(b"half a line: secret-va", &mut mid), Some(due), "output with no line end sends nothing");
+        assert_eq!(progress.saw(b"half a line: secret-va", &mut mid, false), Some(due), "output with no line end sends nothing");
         tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(&[], &mut mid), None);
+        assert_eq!(progress.saw(&[], &mut mid, false), None);
         assert_eq!(sent(), [("[==> ] 2/4".to_string(), 3)], "a redraw is a line, not a newline");
         tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(b"lue-1234 ends\n", &mut mid), None);
+        assert_eq!(progress.saw(b"lue-1234 ends\n", &mut mid, false), None);
         assert_eq!(sent(), [("[==> ] 2/4".to_string(), 4)], "the cut line is counted and not shown");
-        assert_eq!(progress.saw(&[], &mut mid), None, "nothing grew, nothing is due");
+        assert_eq!(progress.saw(&[], &mut mid, false), None, "nothing grew, nothing is due");
         tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(b"token secret-value-1234\n", &mut mid), None);
+        assert_eq!(progress.saw(b"token secret-value-1234\n", &mut mid, false), None);
         assert_eq!(sent(), [("token [redacted TOKEN]".to_string(), 5)]);
+        let due = progress.saw(b"last words\n", &mut mid, false).expect("too soon after the last");
+        assert_eq!((progress.saw(&[], &mut mid, true), sent()), (None, vec![("last words".to_string(), 6)]), "a closing stream sends what is due");
+        assert!(due > tokio::time::Instant::now());
     }
 
     #[tokio::test]
