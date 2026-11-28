@@ -1659,28 +1659,42 @@ fn is_rail_line(line: &Line<'static>) -> bool {
     line.spans.len() >= 2 && line.spans[0].content.as_ref() == "│ "
 }
 
+/// A fenced block's language label: a gutter line whose one span after the
+/// rail is in the label's style (code spans never are). It is chrome as a
+/// whole, so the clipboard drops the line and its newline.
+fn is_fence_label(line: &Line<'static>) -> bool {
+    is_rail_line(line)
+        && line.spans.len() == 2
+        && line.spans[1].style == crate::ui::markdown::FENCE_LABEL
+}
+
 /// Character slice of a block's selectable text, identical to slicing the
 /// joined text except that the two gutter characters at the start of a fence
 /// line are dropped when the slice covers them. The clipboard carries the
 /// code, never the chrome.
 fn slice_block_chars(block: &Block, text: &str, from: usize, to: usize) -> String {
-    let rails: Vec<bool> = block.source_lines().iter().map(is_rail_line).collect();
+    let source = block.source_lines();
+    let rails: Vec<bool> = source.iter().map(is_rail_line).collect();
+    let labels: Vec<bool> = source.iter().map(is_fence_label).collect();
+    let label = |i: usize| labels.get(i).copied().unwrap_or(false);
     let mut out = String::new();
     let mut pos = 0usize;
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
-            // The separating newline occupies one character position.
-            if pos >= from && pos < to {
+            // The separating newline occupies one character position; the
+            // one after a label goes with it.
+            if pos >= from && pos < to && !label(i - 1) {
                 out.push('\n');
             }
             pos += 1;
         }
         let rail = rails.get(i).copied().unwrap_or(false);
+        let skip = if label(i) { usize::MAX } else if rail { 2 } else { 0 };
         let mut count = 0usize;
         for (j, ch) in line.chars().enumerate() {
             count += 1;
             let p = pos + j;
-            if p >= from && p < to && !(rail && j < 2) {
+            if p >= from && p < to && j >= skip {
                 out.push(ch);
             }
         }
@@ -1689,11 +1703,16 @@ fn slice_block_chars(block: &Block, text: &str, from: usize, to: usize) -> Strin
     out
 }
 
-/// Full-content copy with renderer chrome (the fence gutter span) excluded.
-/// The clipboard must carry exact bytes: pasting code with a rail character
-/// on every line makes the paste useless.
+/// Full-content copy with renderer chrome (the fence gutter span and a
+/// fence's language label) excluded. The clipboard must carry exact bytes:
+/// pasting code with a rail character on every line makes the paste useless.
 fn copy_text_without_chrome(lines: &[Line<'static>]) -> String {
-    joined_text(lines, is_rail_line)
+    let text = |line: &Line<'static>| {
+        let spans = line.spans.iter().skip(usize::from(is_rail_line(line)));
+        spans.map(|span| span.content.as_ref()).collect::<String>()
+    };
+    let code = lines.iter().filter(|line| !is_fence_label(line));
+    code.map(text).collect::<Vec<_>>().join("\n")
 }
 
 fn lines_to_plain(lines: &[Line<'static>]) -> String {
@@ -1835,16 +1854,6 @@ fn lowercase_into(text: &str, out: &mut String) {
         }
         rest = chars.as_str();
     }
-}
-
-/// The lines' text, a line each, without the first span of every line
-/// `chrome` picks.
-fn joined_text(lines: &[Line<'static>], chrome: fn(&Line<'static>) -> bool) -> String {
-    let text = |line: &Line<'static>| {
-        let spans = line.spans.iter().skip(usize::from(chrome(line)));
-        spans.map(|span| span.content.as_ref()).collect::<String>()
-    };
-    lines.iter().map(text).collect::<Vec<_>>().join("\n")
 }
 
 /// Line `line_idx` of a block's search text in original case, without
@@ -2038,7 +2047,8 @@ fn wrap_lines_mapped(
                 };
                 let mut row = rebuild(&chars[from_char..to_char]);
                 if !first_row && indent > 0 {
-                    if rail && indent == 2 {
+                    if rail && indent >= 2 {
+                        row.spans.insert(0, Span::raw(" ".repeat(indent - 2)));
                         row.spans.insert(0, Span::styled("│ ", line.spans[0].style));
                     } else {
                         row.spans.insert(0, Span::raw(" ".repeat(indent)));
@@ -2075,8 +2085,24 @@ fn hanging_indent(chars: &[(char, Style)], width: usize) -> usize {
     }
     let marker = match chars.get(i).map(|c| c.0) {
         Some('•' | '-' | '*') if chars.get(i + 1).map(|c| c.0) == Some(' ') => 2,
-        // The code-fence rail: continuations stay inside the fence column.
-        Some('│') if chars.get(i + 1).map(|c| c.0) == Some(' ') => 2,
+        // The code-fence rail: continuations stay inside the fence column,
+        // under the code's own indent, or just inside the rail when that
+        // indent would swallow half the line.
+        Some('│') if chars.get(i + 1).map(|c| c.0) == Some(' ') => {
+            let code: usize = chars[i + 2..]
+                .iter()
+                .take_while(|(ch, _)| matches!(ch, ' ' | '\t'))
+                .map(|(ch, _)| if *ch == '\t' { TAB_WIDTH } else { 1 })
+                .sum();
+            let indent = leading + 2 + code;
+            return if indent < width / 2 {
+                indent
+            } else if leading + 2 < width / 2 {
+                leading + 2
+            } else {
+                0
+            };
+        }
         Some(d) if d.is_ascii_digit() => {
             let mut j = i;
             while j < chars.len() && chars[j].0.is_ascii_digit() {
@@ -2311,9 +2337,37 @@ mod tests {
         ));
         t.select_prev();
         let copied = t.selected_copy_text().unwrap();
-        assert!(copied.contains("fn a() -> u32 { 1 }"), "{copied}");
-        assert!(copied.contains("Outro."));
-        assert!(!copied.contains('│'), "rail leaked into clipboard: {copied}");
+        // The language label is chrome too: shown, never copied.
+        assert!(text(&t.lines()).iter().any(|row| row == "│ rust"));
+        assert_eq!(copied, "Intro.\n\nfn a() -> u32 { 1 }\nfn b() -> u32 { 2 }\n\nOutro.");
+    }
+
+    /// A wrapped code line continues under its own indent, inside the rail,
+    /// tab or spaces, and falls back to just inside the rail when that indent
+    /// would take half the row.
+    #[test]
+    fn a_wrapped_code_line_continues_under_its_indent() {
+        let mut t = Transcript::new();
+        t.set_width(30);
+        t.push_assistant(crate::ui::markdown::render(
+            "```rust\n    let value = compute(input, &config).map(|v| v * 2);\n\tlet tabbed = compute(input, &config).map(|v| v);\n                    let deep = compute(input, &config);\n```",
+        ));
+        assert_eq!(
+            text(&t.lines()),
+            [
+                "│ rust",
+                "│     let value = ",
+                "│     compute(input, ",
+                "│     &config).map(|v| v * 2);",
+                "│     let tabbed = ",
+                "│     compute(input, ",
+                "│     &config).map(|v| v);",
+                "│                     let ",
+                "│ deep = compute(input, ",
+                "│ &config);",
+                "",
+            ],
+        );
     }
 
     #[test]
@@ -2336,6 +2390,13 @@ mod tests {
         // Drag from column zero: the fence rail is display chrome and must
         // not reach the clipboard.
         assert!(t.begin_text_selection_at(li, 0));
+        assert!(t.update_text_selection_at(li, 20));
+        t.finish_text_selection();
+        assert_eq!(t.selected_text().unwrap(), "fn a() -> u32 { 1 }");
+
+        // Drag from the language label above it: the label is chrome too,
+        // and its line goes with it.
+        assert!(t.begin_text_selection_at(li - 1, 0));
         assert!(t.update_text_selection_at(li, 20));
         t.finish_text_selection();
         assert_eq!(t.selected_text().unwrap(), "fn a() -> u32 { 1 }");
