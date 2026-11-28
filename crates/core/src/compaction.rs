@@ -1,19 +1,8 @@
-//! Keeping the transcript inside the model's context window. Once the
-//! trigger is crossed, one cut removes everything between the opening (the
-//! system prompt through the user's original request, see `pinned_head`) and
-//! the newest exchanges, which stay byte for byte up to `cut_target`. Before
-//! the cut the session's own model writes the notes it will continue from, in
-//! a request whose prompt is the whole transcript plus one ask
-//! (`NOTES_ASK`); the notes take the removed span's place in one context note
-//! that names the archive holding every byte the cut removed. Without notes
-//! a cut that can wait leaves the history whole once; the next try, or the
-//! window, makes it, on a deterministic digest if no notes come. A request costs its history plus
-//! `request_overhead`, in estimated tokens the server's own counts calibrate
-//! (`token_factor`).
-//!
-//! Nothing kept is ever rewritten. The server-side prompt cache re-prefills
-//! from the first byte that diverges, so between cuts the transcript stays
-//! append-only and the cache warm.
+//! Keeping the transcript inside the model's context window. Once a trigger
+//! is crossed, one cut drops everything between the pinned opening (`pinned_head`)
+//! and the newest exchanges up to `cut_target`, replacing the removed span with
+//! one context note (model handoff notes or a deterministic digest) pointing to
+//! the lossless archive. Between cuts history stays append-only for prompt cache.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -266,23 +255,9 @@ pub(crate) fn notes_messages(client: &ChatClient, sent: &[ChatMessage]) -> Vec<C
     messages
 }
 
-/// The notes the session's own model writes before a cut. The request is
-/// `sent`, the transcript the next request would send, and `NOTES_ASK`, with
-/// the turn's tools: it extends the request before it, so a prompt cache
-/// serves all of it but the newest results and the ask. Only the
-/// reply's text is taken, or, when a reply that ended on its own has no
-/// text and no call, its reasoning. A call never runs, and a reply with one gives no notes, text or not: on the
-/// reset's first ask (`first`) it is asked once more, ending in `NOTES_ONLY`, which spends the reset's asks.
-/// Nothing of this exchange is stored or shown. An empty reply, an error, a cancel, a cut stream or a request
-/// the spend ceiling refuses gives no notes too: the error says which, so a cut can report why it had none.
-///
-/// Like every turn request it has no overall deadline, only the client's
-/// silence timeout: the notes are a full reply at the reply limit, which a
-/// slow route takes minutes to write, and a deadline there would trade the
-/// notes for the digest on every slow route.
-///
-/// The request is billed like any other: a ledger that advertises what each
-/// request cost cannot omit the one the harness makes on its own behalf.
+/// Model handoff notes asked before a cut by extending `sent` with `NOTES_ASK`
+/// and unchanged tools (keeping the prompt cache warm). Retries once on tool
+/// call or silent length cut; never stores the exchange and bills the ledger.
 async fn summarize_compaction(
     ctx: &CompactionCtx<'_>,
     sent: &[ChatMessage],
@@ -491,7 +466,7 @@ pub(crate) async fn compact_messages(
     let address = sessions::archive_display(ctx.core, ctx.session_id).len();
     let growth = estimate_tokens(address + paths + tools.max(MAX_SUMMARY_BYTES) + prompts + 100);
     let mut candidate = messages.clone();
-    let strip_tail = ctx.cliff && ctx.client.allows_cliff_reasoning_strip();
+    let strip_tail = ctx.client.allows_cliff_reasoning_strip();
     let est = |m: &ChatMessage| {
         if !strip_tail || m.role != "assistant" {
             return (ctx.estimate)(m);
@@ -502,7 +477,8 @@ pub(crate) async fn compact_messages(
     };
     let prune_total = if strip_tail {
         let stripped = schema_tokens + room + candidate.iter().map(&est).sum::<usize>();
-        stripped.max(cut_target(trigger, ctx.keep, schema_tokens + room, &candidate, &est).saturating_add(1))
+        let target = cut_target(trigger, ctx.keep, schema_tokens + room, &candidate, &est);
+        if total + room > target { stripped.max(target.saturating_add(1)) } else { stripped }
     } else {
         total + room
     };
@@ -584,24 +560,9 @@ const PRUNE_TARGET_PCT: usize = 70;
 /// setting replaces it (`requested_keep`).
 pub(crate) const KEEP_RECENT_TOKENS: usize = 20_000;
 
-/// How many leading messages a prune keeps: the system prompt and the
-/// conversation's opening, through the user's original request. Turn-start
-/// notes (the execution policy, a refreeze receipt, a policy notice) are
-/// inserted ahead of the prompt they accompany, so a first turn opens
-/// `[system, note, request]` and the request ends the opening run of user
-/// messages rather than sitting at index 1. Pinning index 1 alone kept the
-/// note forever and dropped the request first. The run ends at the first
-/// model reply or at a previous prune's digest note, which sits right after
-/// the head. Never below 2, the floor every transcript was already pruned
-/// with, so one that opens `[system, request]` prunes exactly as before.
-///
-/// One saved shape needs an exception. Release 2026.10.0 inserted a
-/// truncation-only prune's note at a fixed index 2, so a note-first session
-/// it shortened opens `[system, note, truncation note, request]`, the
-/// request still verbatim. Ending the run at that note dropped the request
-/// on the next prune, so the run continues past a truncation-only note when
-/// a plain user message follows it. A note written at the head instead
-/// always precedes a model reply, so it still ends the run.
+/// Leading messages pinned across cuts: system prompt through the opening
+/// user request (and any turn-start notes ahead of it), never below 2. Continues
+/// past a legacy index-2 truncation-only note when a plain user message follows.
 fn pinned_head(messages: &[ChatMessage]) -> usize {
     let plain_user = |m: &ChatMessage| m.role == "user" && !is_digest_message(m);
     let mut head = 1;
@@ -802,6 +763,8 @@ pub(crate) fn turn_ceiling(configured: usize, context_tokens: usize, resets: u32
 
 /// Default cap on priced cliff compactions per turn when `compaction_max_resets` is unset.
 const DEFAULT_MAX_PRICED_RESETS: u32 = 2;
+/// Hard cap on pre-tier-cliff compactions per turn when `long_above` is configured.
+const MAX_TIER_RESETS: u32 = 4;
 /// Default tail keep target (real tokens) for a priced cliff cut when `compaction_keep_tokens` is unset.
 const CLIFF_KEEP_TOKENS: usize = 8_000;
 /// Minimum real-token context before a priced cliff cut may fire.
@@ -809,7 +772,9 @@ const CLIFF_MIN_TOKENS: usize = 36_000;
 /// Executed tool rounds required after any cut before another priced cliff may fire.
 const CLIFF_COOLDOWN_REQS: u32 = 8;
 /// Expected output tokens of the cached-prefix handoff notes request.
-const CLIFF_SUMMARY_OUTPUT: f64 = 1_000.0;
+const CLIFF_SUMMARY_OUTPUT: f64 = 1_300.0;
+/// Expected re-read fraction of dropped file reads after handoff-noted cliff cut #1.
+const CLIFF_REREAD_PRIOR: f64 = 0.10;
 
 pub(crate) fn strip_cliff_reasoning(m: &mut ChatMessage) {
     let has_body = m.content.as_deref().is_some_and(|s| !s.is_empty())
@@ -1192,13 +1157,14 @@ fn can_prune(messages: &[ChatMessage]) -> bool {
         && messages.len() > (head + 4).max(head + protected)
 }
 
-/// Rent-vs-buy decision for priced cliff compaction (including cached-prefix
-/// handoff summary cost), in real tokens.
+/// Rent-vs-buy decision for priced cliff compaction in real tokens.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reset_due(
     prices: &crate::providers::Prices,
     rent: f64,
     context: usize,
     rebuilt: usize,
+    pinned: usize,
     re_read: usize,
     extra_reqs: f64,
     mean_output: f64,
@@ -1206,16 +1172,24 @@ pub(crate) fn reset_due(
     if !prices.is_valid() {
         return false;
     }
-    let m = prices.tier_mult(context);
-    let gain = context.saturating_sub(rebuilt.saturating_add(re_read)) as f64 * prices.cached_input * m;
+    let post = rebuilt.saturating_add(re_read);
+    let (m, m_after) = (prices.tier_mult(context), prices.tier_mult(post));
+    let gain = context as f64 * prices.cached_input * m - post as f64 * prices.cached_input * m_after;
     if gain <= 0.0 {
         return false;
     }
-    let summary = context as f64 * prices.cached_input * m + CLIFF_SUMMARY_OUTPUT * prices.output;
-    let cost = summary
-        + rebuilt.saturating_add(re_read) as f64 * prices.new_input() * m
-        + extra_reqs * ((rebuilt as f64 + re_read as f64 * 0.5) * prices.cached_input * m + mean_output * prices.output);
-    rent >= cost
+    let cached_pinned = if pinned >= 1_024 { pinned } else { 0 };
+    let summary = context as f64 * prices.cached_input * m
+        + 250.0 * prices.new_input() * m
+        + CLIFF_SUMMARY_OUTPUT * prices.output;
+    let rebuild_cost = rebuilt.saturating_sub(cached_pinned) as f64
+        * (prices.new_input() - prices.cached_input).max(0.0)
+        * m_after
+        + re_read as f64 * prices.new_input() * m_after;
+    let extra = extra_reqs
+        * ((rebuilt as f64 + re_read as f64 * 0.5) * prices.cached_input * m_after
+            + mean_output * prices.output);
+    rent >= summary + rebuild_cost + extra
 }
 
 #[derive(Default)]
@@ -1226,16 +1200,18 @@ struct CliffAftermath {
     awaiting_first_prompt: bool,
 }
 
-/// Turn-scoped compaction state: tracks deferred soft-cut waits, automatic cut
-/// count for exponential growth, pre-edit allowance, and priced cliff rent.
+/// Turn-scoped compaction state: soft-cut waits, reset counts, pre-edit room,
+/// and priced cliff rent and tier-cliff lookahead.
 #[derive(Default)]
 pub(crate) struct TurnCompaction {
     pub soft_spent: Option<usize>,
     pub resets: u32,
     pub pre_edit_room: Option<bool>,
     pub priced_resets: u32,
+    pub tier_resets: u32,
     pub has_edit: bool,
     in_cut_retry: bool,
+    tier_cut_pending: bool,
     rent: f64,
     pending_rent: f64,
     pending_round: bool,
@@ -1276,6 +1252,7 @@ impl TurnCompaction {
     ) -> (usize, usize, bool) {
         let keep = requested_keep(settings.compaction_keep_tokens, prompt_ratio);
         self.has_edit |= edited;
+        self.tier_cut_pending = false;
         self.in_cut_retry = messages.last().is_some_and(|m| {
             m.harness_note
                 && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:") || c.starts_with("[empty reply:"))
@@ -1289,35 +1266,60 @@ impl TurnCompaction {
             return (trigger, size_keep(keep, messages, estimate), false);
         }
         let max_resets = settings.compaction_max_resets.unwrap_or(DEFAULT_MAX_PRICED_RESETS);
-        if let Some(prices) = endpoint.prices.filter(|p| p.is_valid()) {
-            if self.priced_resets < max_resets {
-                let before = schema_tokens + messages.iter().map(estimate).sum::<usize>();
-                let c = to_real(before, factor);
-                let cliff_keep = if settings.compaction_keep_tokens.is_some() {
-                    keep
-                } else {
-                    keep.min(to_estimate(CLIFF_KEEP_TOKENS, setting_factor(prompt_ratio)))
-                };
-                let q = to_real(cut_target(before, cliff_keep, schema_tokens, messages, estimate), factor);
-                let (a, e) = match self.learned {
-                    Some(pair) => pair,
-                    None => {
-                        let d = to_real(dropped_reads(messages, estimate), factor);
-                        (d, d as f64 / self.mean_growth().max(500.0))
+        if let Some(prices) = endpoint.prices.filter(|p| max_resets > 0 && p.is_valid()) {
+            let real_factor = setting_factor(prompt_ratio);
+            let before = schema_tokens + messages.iter().map(estimate).sum::<usize>();
+            let c = to_real(before, real_factor);
+            let cliff_keep = if settings.compaction_keep_tokens.is_some() {
+                keep
+            } else {
+                keep.min(to_estimate(CLIFF_KEEP_TOKENS, real_factor))
+            };
+            let head = pinned_head(messages).min(messages.len());
+            let pinned_est = schema_tokens + messages[..head].iter().map(estimate).sum::<usize>();
+            let pinned = to_real(pinned_est, real_factor);
+            let tail = protected_tail_start(messages, head);
+            let strip_tail = !format!("{} {}", endpoint.model, endpoint.base_url).to_ascii_lowercase().contains("deepseek");
+            let tail_est: usize = messages[tail..]
+                .iter()
+                .chain(restored_prompt(&messages[tail..], &messages[head..tail]))
+                .map(|m| {
+                    if !strip_tail || m.role != "assistant" {
+                        return estimate(m);
                     }
-                };
-                (self.last_rebuilt, self.last_a) = (q, a);
-                if self.has_edit
-                    && !self.in_cut_retry
-                    && self.soft_spent.is_none()
-                    && self.cooldown == 0
-                    && c >= CLIFF_MIN_TOKENS
-                    && before > 1
-                    && can_prune(messages)
-                    && reset_due(&prices, self.rent, c, q, a, e, self.mean_output())
-                {
-                    return (trigger.min(before - 1), cliff_keep, true);
+                    let mut tmp = m.clone();
+                    strip_cliff_reasoning(&mut tmp);
+                    estimate(&tmp)
+                })
+                .sum();
+            let irreducible = pinned_est + DIGEST_NOTE_ALLOWANCE_TOKENS + tail_est;
+            let q = to_real(cut_target(before, cliff_keep, schema_tokens, messages, estimate).max(irreducible), real_factor);
+            let (a, e) = match self.learned {
+                Some(pair) => pair,
+                None => {
+                    let d = to_real(dropped_reads(messages, estimate), real_factor);
+                    let a = (d as f64 * CLIFF_REREAD_PRIOR).round() as usize;
+                    (a, a as f64 / self.mean_growth().max(500.0))
                 }
+            };
+            (self.last_rebuilt, self.last_a) = (q, a);
+            let tier_due = prices.long_above.is_some_and(|tier| {
+                let headroom = (self.mean_growth().round() as usize).clamp(4_000, 16_000) + 1_024;
+                tier > CLIFF_MIN_TOKENS
+                    && prices.tier_mult(tier.saturating_add(1)) > 1.0
+                    && self.tier_resets < MAX_TIER_RESETS
+                    && c.saturating_add(headroom) >= tier
+                    && c > q.saturating_add(16_000)
+                    && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
+            });
+            let rent_due = self.priced_resets < max_resets
+                && self.has_edit
+                && self.cooldown == 0
+                && c >= CLIFF_MIN_TOKENS
+                && reset_due(&prices, self.rent, c, q, pinned, a, e, self.mean_output());
+            if (tier_due || rent_due) && !self.in_cut_retry && self.soft_spent.is_none() && before > 1 && can_prune(messages) {
+                self.tier_cut_pending = tier_due;
+                return (trigger.min(before - 1), cliff_keep, true);
             }
         }
         (trigger, keep, false)
@@ -1345,8 +1347,10 @@ impl TurnCompaction {
             self.reqs = self.reqs.saturating_add(1);
             self.total_output = self.total_output.saturating_add(u.output_tokens as usize);
             if let Some(p) = prices.filter(|p| self.has_edit && active && p.is_valid()) {
-                let net = pt.saturating_sub(self.last_rebuilt.saturating_add(self.last_a));
-                self.pending_rent = net as f64 * p.cached_input * p.tier_mult(pt);
+                let post = self.last_rebuilt.saturating_add(self.last_a);
+                self.pending_rent = (pt as f64 * p.cached_input * p.tier_mult(pt)
+                    - post as f64 * p.cached_input * p.tier_mult(post))
+                .max(0.0);
             }
         }
         if let Some(mut af) = active.then(|| self.aftermath.take()).flatten() {
@@ -1389,8 +1393,13 @@ impl TurnCompaction {
     pub fn on_cut(&mut self, forced: bool, cliff: bool) {
         (self.soft_spent, self.prev_prompt) = (None, None);
         (self.rent, self.pending_rent, self.pending_round, self.cooldown) = (0.0, 0.0, false, CLIFF_COOLDOWN_REQS);
+        let tier_cut = std::mem::take(&mut self.tier_cut_pending);
         if cliff {
-            self.priced_resets = self.priced_resets.saturating_add(1);
+            if tier_cut {
+                self.tier_resets = self.tier_resets.saturating_add(1);
+            } else {
+                self.priced_resets = self.priced_resets.saturating_add(1);
+            }
             let pre_mean_growth = self.mean_growth().round() as usize;
             self.aftermath = Some(CliffAftermath { pre_mean_growth, reqs: 0, growth: 0, awaiting_first_prompt: true });
         } else if !forced {
@@ -1421,42 +1430,14 @@ pub(crate) fn requested_keep(requested: Option<usize>, ratio: Option<f64>) -> us
     requested.map_or(KEEP_RECENT_TOKENS, |keep| to_estimate(keep.max(COMPACTION_KEEP_FLOOR), setting_factor(ratio)))
 }
 
-/// What the digest note itself may cost after a cut, in tokens. An upper
-/// bound, not a guess: the prefix and count, the notes at their 4,000-byte
-/// cap (or, without notes, sixteen tool names of at most 64 bytes and four
-/// user snippets of 120, and later prompts within 1,000, which with notes
-/// share their cap), twelve paths of at most 256, the archive address, and
-/// the closing sentence. Every cap is in bytes because the estimator is
-/// bytes/4. The gate test formats a digest at every cap and asserts it fits,
-/// so this constant and the format cannot drift apart. Counted into the
-/// irreducible floor below, so a trigger is only honored when its target has
-/// room for the note too.
+/// Upper bound in estimator tokens on a formatted digest note at all field caps
+/// (verified by gate test and counted into the irreducible floor below).
 const DIGEST_NOTE_ALLOWANCE_TOKENS: usize = 2_000;
 
-/// The token total at which compaction fires. The resolved ceiling can only
-/// lower the window-derived `budget`, which keeps requests within the
-/// endpoint's context window. Two unachievable shapes fall back to the budget
-/// rather than leaving the loop stuck: a setting the frozen schemas outgrow (pruning
-/// cannot get under it, and the futility guard would disarm compaction while
-/// the transcript grows toward the window), and a setting whose target the
-/// irreducible transcript outgrows; a prune would end at the floor still
-/// over the target and re-fire on every iteration, paying an archive and a
-/// notes request each time. That check measures the target at the larger of
-/// `keep` and `KEEP_RECENT_TOKENS`: a smaller `keep` asks for a smaller cut,
-/// and a cut that ends at the floor above it still leaves the gap the default
-/// target leaves, so it does not re-fire. Measured against `keep` itself, a
-/// small setting fell back whenever the newest tool output was large, and
-/// the session ran to the window uncut.
-///
-/// Irreducible means exactly what a maximal prune leaves: the drop loop's
-/// length floor ends at the pinned head, the digest note, the turn's prompt
-/// it puts back, and the newest three messages, including any tool exchange
-/// that crosses that boundary. Those are what the target must contain.
-/// Counting more would fall back while a configured prune could succeed,
-/// silently disabling the setting.
-///
-/// `ceiling` is in real tokens. The budget, schema cost, and trigger use
-/// estimator units so the window can cap the trigger independently.
+/// Token total at which compaction fires (`ceiling` in real tokens; trigger and
+/// budget in estimator units). Falls back to `budget` if frozen schemas outgrow
+/// the ceiling or if the irreducible floor (pinned head, digest note, restored
+/// prompt, and protected tail) exceeds the target at `keep.max(KEEP_RECENT_TOKENS)`.
 pub(crate) fn compaction_trigger(
     budget: usize,
     schema_tokens: usize,
@@ -3443,28 +3424,32 @@ pub(crate) mod tests {
     #[test]
     fn reset_due_handles_pricing_tiers_and_invalid_prices() {
         use crate::providers::Prices;
-        // Low cached-input tier (0.15 / 0.03 / 0.50): context 50,000, rebuilt 8,000 + re_read 2,000, e = 1.0, o = 400.
-        // summary = 50,000 * 0.03 + 1,000 * 0.50 = 2,000; rebuild = 10,000 * 0.15 = 1,500;
-        // extra = 1.0 * ((8,000 + 1,000) * 0.03 + 400 * 0.50) = 470; total = 3,970.
+        // 0.15 / 0.03 / 0.50: context 50,000, rebuilt 8,000, pinned 2,000 (cached), re_read 2,000, e = 1.0, o = 400.
+        // summary = 50,000 * 0.03 + 250 * 0.15 + 1,300 * 0.50 = 2,187.5;
+        // rebuild = (8,000 - 2,000) * 0.12 + 2,000 * 0.15 = 1,020.0;
+        // extra = 1.0 * ((8,000 + 1,000) * 0.03 + 400 * 0.50) = 470.0; total = 3,677.5.
         let low = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
-        assert!(!reset_due(&low, 3_969.0, 50_000, 8_000, 2_000, 1.0, 400.0));
-        assert!(reset_due(&low, 3_971.0, 50_000, 8_000, 2_000, 1.0, 400.0));
-        // High input/cached ratio (0.28 / 0.028 / 0.42): context 50,000, rebuilt 8,000 ->
-        // summary = 1,400 + 420 = 1,820; rebuild = 2,240; total = 4,060.
+        assert!(!reset_due(&low, 3_677.0, 50_000, 8_000, 2_000, 2_000, 1.0, 400.0));
+        assert!(reset_due(&low, 3_678.0, 50_000, 8_000, 2_000, 2_000, 1.0, 400.0));
+        // Below 1,024 cache threshold, pinned prefix is not discounted (+240 rebuild -> total 3,917.5).
+        assert!(!reset_due(&low, 3_917.0, 50_000, 8_000, 900, 2_000, 1.0, 400.0));
+        assert!(reset_due(&low, 3_918.0, 50_000, 8_000, 900, 2_000, 1.0, 400.0));
+        // High input/cached ratio (0.28 / 0.028 / 0.42): context 50,000, rebuilt 8,000, pinned 0 ->
+        // summary = 1,400 + 70 + 546 = 2,016; rebuild = 8,000 * 0.252 = 2,016; total = 4,032.
         let high_ratio = Prices { input: 0.28, cached_input: 0.028, output: 0.42, cache_write: None, long_above: None, long_multiplier: None };
-        assert!(!reset_due(&high_ratio, 4_059.0, 50_000, 8_000, 0, 0.0, 0.0));
-        assert!(reset_due(&high_ratio, 4_061.0, 50_000, 8_000, 0, 0.0, 0.0));
-        // Long-context tier multiplier above `long_above` (2.0 / 0.5 / 12.0, long_above 200k, 2x).
+        assert!(!reset_due(&high_ratio, 4_031.0, 50_000, 8_000, 0, 0, 0.0, 0.0));
+        assert!(reset_due(&high_ratio, 4_033.0, 50_000, 8_000, 0, 0, 0.0, 0.0));
+        // Long-context tier multiplier above `long_above` (2.0 / 0.5 / 12.0, cache_write 2.5, long_above 200k, 2x).
         let tiered = Prices { input: 2.0, cached_input: 0.5, output: 12.0, cache_write: Some(2.5), long_above: Some(200_000), long_multiplier: Some(2.0) };
-        // At 150k (m=1): summary = 75k + 12k = 87k, rebuild = 25k -> total = 112k.
-        // At 250k (m=2): summary = 250k + 12k = 262k, rebuild = 50k -> total = 312k.
-        assert!(reset_due(&tiered, 112_001.0, 150_000, 10_000, 0, 0.0, 0.0));
-        assert!(!reset_due(&tiered, 311_999.0, 250_000, 10_000, 0, 0.0, 0.0));
-        assert!(reset_due(&tiered, 312_001.0, 250_000, 10_000, 0, 0.0, 0.0));
+        // At 150k (m=1, m_after=1): summary = 75k + 625 + 15,600 = 91,225; rebuild = (10k - 2k) * 2.0 = 16k; total = 107,225.
+        // At 250k (m=2, m_after=1): summary = 250k + 1,250 + 15,600 = 266,850; rebuild uses m_after=1 -> 16k; total = 282,850.
+        assert!(reset_due(&tiered, 107_226.0, 150_000, 10_000, 2_000, 0, 0.0, 0.0));
+        assert!(!reset_due(&tiered, 282_849.0, 250_000, 10_000, 2_000, 0, 0.0, 0.0));
+        assert!(reset_due(&tiered, 282_851.0, 250_000, 10_000, 2_000, 0, 0.0, 0.0));
         // No gain when rebuilt + re_read covers context, and invalid prices never fire.
-        assert!(!reset_due(&low, 999_999.0, 10_000, 8_000, 2_000, 0.0, 0.0));
+        assert!(!reset_due(&low, 999_999.0, 10_000, 8_000, 0, 2_000, 0.0, 0.0));
         let free_cache = Prices { cached_input: 0.0, ..low };
-        assert!(!reset_due(&free_cache, 999_999.0, 50_000, 8_000, 0, 0.0, 0.0));
+        assert!(!reset_due(&free_cache, 999_999.0, 50_000, 8_000, 0, 0, 0.0, 0.0));
     }
 
     #[test]
@@ -3920,5 +3905,119 @@ pub(crate) mod tests {
         assert!(note.contains("Modified files: src/main.rs"), "{note}");
         assert!(note.contains("edit_file(src/main.rs) -> edited src/main.rs (+1 −1)"), "{note}");
         assert!(fixture.committed());
+    }
+
+    #[test]
+    fn turn_compaction_reread_prior_prompt_ratio_tail_floor_and_tier_lookahead() {
+        use crate::providers::Prices;
+        let est = &ChatMessage::estimated_tokens;
+        let usage = |pt: u64, out: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: out, output_tokens: out, ..Default::default() });
+        let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() }, extra_content: None }];
+
+        // 1. Read-heavy dropped_reads (>70% of context) uses 10% re-read prior and triggers cut #1.
+        let prices = Prices { input: 0.10, cached_input: 0.03, output: 0.0, cache_write: Some(0.10), long_above: None, long_multiplier: None };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
+        ep.prices = Some(prices);
+        let mut read_heavy = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        for i in 0..16 {
+            let mut call = assistant_with_tools("read_file", &format!(r#"{{"path":"src/f{i}.rs"}}"#));
+            call.tool_calls.as_mut().unwrap()[0].id = format!("rf_{i}");
+            read_heavy.push(call);
+            read_heavy.push(ChatMessage::tool(format!("rf_{i}"), "x".repeat(10_000)));
+        }
+        for _ in 0..6 {
+            read_heavy.push(msg("user", 4_000));
+            read_heavy.push(msg("assistant", 4_000));
+        }
+        let mut tc = TurnCompaction { has_edit: true, ..Default::default() };
+        let _ = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
+        assert!(tc.last_a > 3_500 && tc.last_a < 4_500, "10% prior on ~40k dropped reads: last_a={}", tc.last_a);
+        for pt in [55_000, 57_000, 59_000, 61_000] {
+            tc.on_response(ep.prices, usage(pt, 20), &ro_call, true);
+            tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        }
+        let (_, _, cliff) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
+        assert!(cliff, "read-heavy transcript must cliff under 10% prior");
+
+        // 2. prompt_ratio < 1.0 aligns real token units with server prompt_tokens.
+        let (_, _, cliff_low_ratio) = tc.plan(&ep, &settings, 380_000, 500, 1.0, Some(0.5), true, false, &read_heavy, est);
+        assert!(!cliff_low_ratio, "real c ~26k under prompt_ratio=0.5 is below 36k floor");
+        let (_, _, cliff_mid_ratio) = tc.plan(&ep, &settings, 380_000, 500, 1.0, Some(0.8), true, false, &read_heavy, est);
+        assert!(cliff_mid_ratio, "real c ~42k under prompt_ratio=0.8 clears 36k floor");
+
+        // 3. Irreducible protected tail floor accounts for unstripped DeepSeek reasoning vs stripped non-DeepSeek.
+        let mut with_tail_thought = read_heavy.clone();
+        let mut big_tail = assistant_with_tools("bash", r#"{"command":"echo ok"}"#);
+        big_tail.reasoning_content = Some("r".repeat(80_000));
+        with_tail_thought.push(big_tail);
+        with_tail_thought.push(ChatMessage::tool("call_1", "ok"));
+        let mut ds_ep = ep.clone();
+        ds_ep.model = "deepseek-ai/DeepSeek-V4.1-Flash".into();
+        let mut tc_non_ds = TurnCompaction::default();
+        let _ = tc_non_ds.plan(&ep, &settings, 380_000, 500, 1.0, None, false, false, &with_tail_thought, est);
+        let mut tc_ds = TurnCompaction::default();
+        let _ = tc_ds.plan(&ds_ep, &settings, 380_000, 500, 1.0, None, false, false, &with_tail_thought, est);
+        assert!(tc_ds.last_rebuilt >= 20_000, "DeepSeek irreducible tail floor must include unstripped reasoning: {}", tc_ds.last_rebuilt);
+        assert!(tc_non_ds.last_rebuilt < 12_000, "non-DeepSeek strips dead tail reasoning: {}", tc_non_ds.last_rebuilt);
+
+        // 4. Pre-long_above tier lookahead fires before 272k without edit or rent, respects MAX_TIER_RESETS & max_resets=0.
+        let tiered = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
+        let mut tier_ep = ep.clone();
+        tier_ep.prices = Some(tiered);
+        let mut near_tier = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        for _ in 0..134 {
+            near_tier.push(msg("user", 4_000));
+            near_tier.push(msg("assistant", 4_000));
+        }
+        let mut tc_tier = TurnCompaction::default();
+        let disabled = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };
+        let (_, _, off) = tc_tier.plan(&tier_ep, &disabled, 380_000, 500, 1.0, None, false, false, &near_tier, est);
+        assert!(!off, "compaction_max_resets=0 disables tier lookahead");
+        for expected in 1..=MAX_TIER_RESETS {
+            let (_, _, due) = tc_tier.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier, est);
+            assert!(due && tc_tier.tier_cut_pending, "tier lookahead cut #{expected} must trigger before 272k");
+            tc_tier.on_cut(false, true);
+            assert_eq!((tc_tier.tier_resets, tc_tier.priced_resets), (expected, 0));
+            let (_, _, immediate) = tc_tier.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier, est);
+            assert!(!immediate, "cooldown > 6 blocks immediate repeat tier cut");
+            for _ in 0..2 {
+                tc_tier.on_response(tier_ep.prices, usage(20_000, 20), &ro_call, false);
+                tc_tier.end_round(true);
+            }
+        }
+        let (_, _, capped) = tc_tier.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier, est);
+        assert!(!capped, "tier lookahead must stop after MAX_TIER_RESETS={MAX_TIER_RESETS}");
+    }
+
+    #[tokio::test]
+    async fn non_cliff_compaction_strips_dead_tail_reasoning_except_on_deepseek() {
+        let build = || {
+            let mut messages = session(20, 2_000);
+            let mut tail = assistant_with_tools("bash", r#"{"command":"echo ok"}"#);
+            tail.tool_calls.as_mut().unwrap()[0].id = "t1".into();
+            tail.reasoning_content = Some("r".repeat(24_000));
+            messages.push(tail);
+            messages.push(ChatMessage::tool("t1", "ok\n"));
+            messages
+        };
+        let fixture = Fixture::new("http://127.0.0.1:9");
+        let mut messages = build();
+        assert!(sessions::save_messages(&fixture.core, &fixture.id, &messages, &mut 0, true));
+        let ctx = CompactionCtx { cliff: false, ..fixture.ctx() };
+        let mut spend = RequestSpend::new(Some(0));
+        assert!(compact_messages(&ctx, &mut messages, 10_000, 10_000, 0, false, &mut spend).await.unwrap() > 0);
+        let kept_tail = messages.iter().rev().find(|m| m.role == "assistant").unwrap();
+        assert!(kept_tail.reasoning_content.is_none(), "non-cliff cut must strip dead tail reasoning on non-DeepSeek");
+
+        let mut ds = Fixture::new("http://127.0.0.1:9");
+        ds.client = ChatClient::new("http://127.0.0.1:9".into(), None, "deepseek-ai/DeepSeek-V4.1-Flash".into(), None, 512);
+        let mut ds_msgs = build();
+        assert!(sessions::save_messages(&ds.core, &ds.id, &ds_msgs, &mut 0, true));
+        let ds_ctx = CompactionCtx { cliff: false, ..ds.ctx() };
+        let mut ds_spend = RequestSpend::new(Some(0));
+        assert!(compact_messages(&ds_ctx, &mut ds_msgs, 10_000, 10_000, 0, false, &mut ds_spend).await.unwrap() > 0);
+        let ds_tail = ds_msgs.iter().rev().find(|m| m.role == "assistant").unwrap();
+        assert!(ds_tail.reasoning_content.is_some(), "DeepSeek must preserve tail reasoning on non-cliff cuts");
     }
 }
