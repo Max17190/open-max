@@ -2321,7 +2321,7 @@ fn init_terminal() -> std::io::Result<ui::transcript::Term> {
 /// every cell it draws.
 fn frame_terminal() -> std::io::Result<ui::transcript::Term> {
     let out = FrameWriter::new(std::io::stdout(), 256 * 1024);
-    ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(out))
+    ratatui::Terminal::new(ui::screen::ShadowBackend::new(out))
 }
 
 /// Raw mode, the shell's title saved, and the alternate screen: what
