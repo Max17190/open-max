@@ -67,10 +67,13 @@ const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 /// agent's work; a keystroke paints at once (see `paint_pacing`).
 const MIN_DRAW_INTERVAL: Duration = Duration::from_micros(5_500);
 /// Paint-rate cap for a frame that shows only the agent's work: streamed
-/// text, tool events and the spinner. 120 a second is as fast as common
-/// displays refresh, so a frame painted between two refreshes is work for
-/// this process and the terminal that nobody sees.
-const AGENT_DRAW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 120);
+/// text, tool events and the spinner. 144 a second serves every display up
+/// to 144 Hz, and a frame painted between two refreshes of one is work for
+/// this process and the terminal that nobody sees. These frames are paced
+/// against a schedule one interval apart, not against the last paint (see
+/// `Pacer::painted`), so the timer's millisecond granularity does not
+/// lengthen every interval.
+const AGENT_DRAW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 144);
 /// A resize storm settles for this long before the transcript rewraps.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(16);
 /// Core events drained per wake before painting once for the whole batch.
@@ -132,12 +135,12 @@ enum Paint {
 /// When a dirty frame paints. A pending resize settles first, whatever woke
 /// the loop. After that, input paints at once: a frame costs well under a
 /// millisecond, so capping it would only delay the echo of a keystroke.
-/// Everything else paints at most once per `MIN_DRAW_INTERVAL`, or once per
-/// `AGENT_DRAW_INTERVAL` while the agent's work is all the frame shows
-/// (`agent_only`), which is what turns a token firehose into display-rate
-/// frames. That includes input landing within the cap of a frame that
-/// already showed input (`last_drew_input`): nobody types faster than a
-/// display refreshes, and a paste without bracketed paste can arrive one
+/// Everything else paints at most once per `MIN_DRAW_INTERVAL`, or, while
+/// the agent's work is all the frame shows (`agent_only`), at `agent_due`,
+/// the next slot of the `AGENT_DRAW_INTERVAL` schedule, which is what turns
+/// a token firehose into display-rate frames. That includes input landing
+/// within the cap of a frame that already showed input (`last_drew_input`):
+/// nobody types faster than a display refreshes, and a paste without bracketed paste can arrive one
 /// character per wake, each handled before the next lands, so painting each
 /// would draw frames no display can show. The frame after one that showed
 /// input keeps the shorter cap whatever it shows: the agent's text then
@@ -146,6 +149,7 @@ enum Paint {
 fn paint_pacing(
     now: Instant,
     last_draw: Instant,
+    agent_due: Instant,
     last_drew_input: bool,
     resize_hold: Option<Instant>,
     wake: Wake,
@@ -155,7 +159,7 @@ fn paint_pacing(
         return Paint::At(until);
     }
     let agent_cap = agent_only && !last_drew_input;
-    let next = last_draw + if agent_cap { AGENT_DRAW_INTERVAL } else { MIN_DRAW_INTERVAL };
+    let next = if agent_cap { agent_due } else { last_draw + MIN_DRAW_INTERVAL };
     if (wake == Wake::Input && !last_drew_input) || now >= next {
         Paint::Now
     } else {
@@ -169,6 +173,9 @@ fn paint_pacing(
 #[derive(Debug)]
 struct Pacer {
     last_draw: Instant,
+    /// The earliest an agent-only frame may paint: the next slot of a
+    /// schedule `AGENT_DRAW_INTERVAL` apart.
+    agent_due: Instant,
     deadline: Option<Instant>,
     /// The end of the current resize storm.
     resize_hold: Option<Instant>,
@@ -183,7 +190,15 @@ struct Pacer {
 impl Pacer {
     /// Just after a paint that showed no input.
     fn painted_at(now: Instant) -> Self {
-        Self { last_draw: now, deadline: None, resize_hold: None, input_unpainted: false, last_drew_input: false, agent_only: true }
+        Self {
+            last_draw: now,
+            agent_due: now + AGENT_DRAW_INTERVAL,
+            deadline: None,
+            resize_hold: None,
+            input_unpainted: false,
+            last_drew_input: false,
+            agent_only: true,
+        }
     }
 
     /// Input the next frame shows.
@@ -205,7 +220,7 @@ impl Pacer {
 
     /// Whether a dirty frame paints now; if not, `deadline` says when.
     fn due(&mut self, now: Instant, wake: Wake) -> bool {
-        match paint_pacing(now, self.last_draw, self.last_drew_input, self.resize_hold, wake, self.agent_only) {
+        match paint_pacing(now, self.last_draw, self.agent_due, self.last_drew_input, self.resize_hold, wake, self.agent_only) {
             Paint::Now => true,
             Paint::At(when) => {
                 self.deadline = Some(when);
@@ -214,9 +229,27 @@ impl Pacer {
         }
     }
 
+    /// After a paint at `now`. An agent-only frame painted on its schedule
+    /// moves the schedule one interval on, from its slot rather than from
+    /// `now`: the timer wakes the loop at the first millisecond tick at or
+    /// after a deadline, and each frame paced from its own paint would add
+    /// that lateness to every interval (at a 120 cap, 9 to 10 ms between
+    /// frames instead of 8.33). A slot is kept only while the paint is within
+    /// `AGENT_DRAW_INTERVAL - MIN_DRAW_INTERVAL` of it, so two agent frames
+    /// are never closer than `MIN_DRAW_INTERVAL` and a stream that resumes
+    /// after a pause, or a loop held up by other work, starts a new schedule
+    /// instead of painting the slots it missed. Any other paint starts a new
+    /// schedule too, as the cap from the last paint did.
     fn painted(&mut self, now: Instant) {
         let drew_input = self.input_unpainted;
+        let on_schedule = self.agent_only
+            && !self.last_drew_input
+            && now < self.agent_due + (AGENT_DRAW_INTERVAL - MIN_DRAW_INTERVAL);
+        let slot = self.agent_due;
         *self = Self::painted_at(now);
+        if on_schedule {
+            self.agent_due = slot + AGENT_DRAW_INTERVAL;
+        }
         self.last_drew_input = drew_input;
     }
 }
@@ -5413,94 +5446,114 @@ mod tests {
     #[test]
     fn keystrokes_paint_at_once_while_agent_frames_wait_for_the_cap() {
         let last_draw = std::time::Instant::now();
+        let agent_due = last_draw + AGENT_DRAW_INTERVAL;
         let soon = last_draw + Duration::from_millis(1);
-        assert_eq!(paint_pacing(soon, last_draw, false, None, Wake::Input, false), Paint::Now);
-        assert_eq!(
-            paint_pacing(soon, last_draw, false, None, Wake::Other, true),
-            Paint::At(last_draw + AGENT_DRAW_INTERVAL),
-        );
-        let later = last_draw + AGENT_DRAW_INTERVAL;
-        assert_eq!(paint_pacing(later, last_draw, false, None, Wake::Other, true), Paint::Now);
+        assert_eq!(paint_pacing(soon, last_draw, agent_due, false, None, Wake::Input, false), Paint::Now);
+        assert_eq!(paint_pacing(soon, last_draw, agent_due, false, None, Wake::Other, true), Paint::At(agent_due));
+        assert_eq!(paint_pacing(agent_due, last_draw, agent_due, false, None, Wake::Other, true), Paint::Now);
         // Anything beside the agent's work in the frame keeps the shorter cap,
         // and so does the frame after one that showed input.
         assert_eq!(
-            paint_pacing(soon, last_draw, false, None, Wake::Other, false),
+            paint_pacing(soon, last_draw, agent_due, false, None, Wake::Other, false),
             Paint::At(last_draw + MIN_DRAW_INTERVAL),
         );
         assert_eq!(
-            paint_pacing(soon, last_draw, true, None, Wake::Other, true),
+            paint_pacing(soon, last_draw, agent_due, true, None, Wake::Other, true),
             Paint::At(last_draw + MIN_DRAW_INTERVAL),
         );
         let later = last_draw + MIN_DRAW_INTERVAL;
-        assert_eq!(paint_pacing(later, last_draw, false, None, Wake::Other, false), Paint::Now);
+        assert_eq!(paint_pacing(later, last_draw, agent_due, false, None, Wake::Other, false), Paint::Now);
         // A resize storm still settles first: a keystroke mid-drag must not
         // rewrap the transcript at a size the terminal is about to leave.
         let settle = soon + Duration::from_millis(10);
-        assert_eq!(paint_pacing(soon, last_draw, false, Some(settle), Wake::Input, false), Paint::At(settle));
-        assert_eq!(paint_pacing(settle, last_draw, false, Some(settle), Wake::Input, false), Paint::Now);
+        assert_eq!(paint_pacing(soon, last_draw, agent_due, false, Some(settle), Wake::Input, false), Paint::At(settle));
+        assert_eq!(paint_pacing(settle, last_draw, agent_due, false, Some(settle), Wake::Input, false), Paint::Now);
     }
 
-    /// Frames that show only the agent's work paint at most 120 times a
-    /// second, however fast its events land, and a keystroke still paints at
-    /// once inside that cap.
+    /// Frames that show only the agent's work paint at most 144 times a
+    /// second, however fast its events land, and as close to 144 as the
+    /// timer allows; a keystroke still paints at once inside that cap.
     ///
-    /// Method: two seconds of virtual time drive the `Pacer` the event loop
-    /// paints by, the way the loop drives it. A streamed batch lands every
-    /// millisecond (the core sends one at most every 4 ms), marks the frame
-    /// dirty and asks whether it is due; a deferred paint comes due at its
-    /// deadline. In the second second, every 50 ms, a keystroke lands
-    /// between the next deferred frame and the batch after it, inside the
-    /// agent cap of that frame, and must paint at once. Counts the frames
-    /// that show no input in each second, against 120, and in the second
-    /// second one more for each keystroke, whose next frame keeps the 5.5 ms
-    /// cap. At the 5.5 ms cap every frame had before, the first second
-    /// painted 181.
+    /// Method: two seconds of virtual time, in steps of 100 us, drive the
+    /// `Pacer` the event loop paints by, the way the loop drives it. A
+    /// streamed batch lands every millisecond in one run and every 4 ms (the
+    /// core's flush interval) in another, half a millisecond off the timer's
+    /// ticks, marks the frame dirty and asks whether it is due. A deferred
+    /// paint comes due as tokio's timer fires it: at the first whole
+    /// millisecond at or after its deadline, and 100 us later for the wake.
+    /// In the second second, every 50 ms, a keystroke lands 100 us after the
+    /// next agent frame, inside that frame's cap, and must paint at once.
+    /// Counts the frames that show no input in each second, against 144 and
+    /// a floor of 143 in the first, and in the second at most one more for
+    /// each keystroke, whose next frame keeps the 5.5 ms cap. No two frames
+    /// but a keystroke's are closer than 5.5 ms. Paced from the last paint
+    /// instead of a schedule, the first second painted 142 (a batch every
+    /// 1 ms) and 125 (every 4 ms) at the 144 cap, and 117 and 113 at the
+    /// 120 cap the loop had before.
     #[test]
-    fn agent_frames_paint_at_most_120_a_second_and_keystrokes_at_once() {
-        const BOUND: usize = 120;
-        let start = std::time::Instant::now();
-        let mut pacer = Pacer::painted_at(start);
-        // (when, whether it showed input)
-        let mut frames: Vec<(std::time::Instant, bool)> = Vec::new();
-        let mut paint = |pacer: &mut Pacer, now, wake| {
-            let painted = pacer.due(now, wake);
-            if painted {
-                frames.push((now, pacer.input_unpainted));
-                pacer.painted(now);
-            }
-            painted
-        };
-        let (mut keys, mut key_due) = (0, false);
-        for ms in 1..=2_000u64 {
-            let now = start + Duration::from_millis(ms);
-            key_due |= ms > 1_000 && ms % 50 == 0;
-            if let Some(due) = pacer.deadline.filter(|&due| due <= now) {
-                assert!(paint(&mut pacer, due, Wake::Other), "a deferred paint did not paint at its deadline");
-                if std::mem::take(&mut key_due) {
-                    // Between that frame and the next batch.
-                    let key_at = due + (now - due) / 2;
-                    assert!(key_at < due + AGENT_DRAW_INTERVAL, "the keystroke lands inside the agent cap");
+    fn agent_frames_paint_at_most_144_a_second_and_keystrokes_at_once() {
+        const BOUND: usize = 144;
+        const FLOOR: usize = BOUND - 1;
+        const STEP: Duration = Duration::from_micros(100);
+        for batch_every in [10u64, 40] {
+            let start = std::time::Instant::now();
+            let fires_at = |deadline: std::time::Instant| {
+                let ms = (deadline - start).as_micros().div_ceil(1_000) as u64;
+                start + Duration::from_millis(ms) + STEP
+            };
+            let mut pacer = Pacer::painted_at(start);
+            let mut dirty = false;
+            // (when, whether it showed input)
+            let mut frames: Vec<(std::time::Instant, bool)> = Vec::new();
+            let mut paint = |pacer: &mut Pacer, dirty: &mut bool, now, wake| {
+                let painted = *dirty && pacer.due(now, wake);
+                if painted {
+                    frames.push((now, pacer.input_unpainted));
+                    pacer.painted(now);
+                    *dirty = false;
+                }
+                painted
+            };
+            let (mut keys, mut key_due, mut key_at) = (0, false, None);
+            for step in 1..=20_000u64 {
+                let now = start + STEP * step as u32;
+                key_due |= step > 10_000 && step % 500 == 0;
+                if key_at == Some(now) {
+                    key_at = None;
+                    assert!(now < pacer.agent_due, "the keystroke lands inside the agent cap");
                     pacer.input();
-                    assert!(paint(&mut pacer, key_at, Wake::Input), "a keystroke {:?} after an agent frame waited for the cap", key_at - due);
+                    dirty = true;
+                    assert!(paint(&mut pacer, &mut dirty, now, Wake::Input), "a keystroke after an agent frame waited for the cap");
                     keys += 1;
                 }
+                let timer = pacer.deadline.is_some_and(|due| fires_at(due) == now);
+                let batch = step % batch_every == 5;
+                dirty |= batch;
+                if (timer || batch) && paint(&mut pacer, &mut dirty, now, Wake::Other) && key_due {
+                    key_due = false;
+                    key_at = Some(now + STEP);
+                }
             }
-            paint(&mut pacer, now, Wake::Other);
+            let agent_frames = |second: u64| {
+                let (from, to) = (start + Duration::from_secs(second), start + Duration::from_secs(second + 1));
+                frames.iter().filter(|&&(at, input)| !input && at > from && at <= to).count()
+            };
+            let (alone, beside_keys) = (agent_frames(0), agent_frames(1));
+            let key_frames = frames.iter().filter(|&&(_, input)| input).count();
+            println!(
+                "MEASURE agent_frames_paint_at_most_144_a_second_and_keystrokes_at_once frames={alone} in 1 s of virtual time with a batch every {} us, {beside_keys} beside {keys} keystrokes each painted at once ({key_frames} frames); bound {BOUND}, floor {FLOOR}, and one more a keystroke",
+                batch_every * 100
+            );
+            assert_eq!(key_frames, keys);
+            assert!(keys >= 19, "only {keys} keystrokes landed");
+            assert!(alone <= BOUND, "{alone} agent frames in a second, over {BOUND}");
+            assert!(beside_keys <= BOUND + keys, "{beside_keys} agent frames in a second beside {keys} keystrokes, over {BOUND} and one a keystroke");
+            // A stream faster than the cap paints at the cap, not slower.
+            assert!(alone >= FLOOR, "only {alone} agent frames in a second of a batch every {} us", batch_every * 100);
+            for pair in frames.windows(2) {
+                assert!(pair[1].0 - pair[0].0 >= MIN_DRAW_INTERVAL || pair[1].1, "two frames {:?} apart", pair[1].0 - pair[0].0);
+            }
         }
-        let agent_frames = |second: u64| {
-            let (from, to) = (start + Duration::from_secs(second), start + Duration::from_secs(second + 1));
-            frames.iter().filter(|&&(at, input)| !input && at > from && at <= to).count()
-        };
-        let (alone, beside_keys) = (agent_frames(0), agent_frames(1));
-        let key_frames = frames.iter().filter(|&&(_, input)| input).count();
-        println!(
-            "MEASURE agent_frames_paint_at_most_120_a_second_and_keystrokes_at_once frames={alone} in 1 s of virtual time with a batch every 1 ms, {beside_keys} beside {keys} keystrokes each painted at once ({key_frames} frames); bound {BOUND}, and one more a keystroke"
-        );
-        assert_eq!(key_frames, keys);
-        assert!(alone <= BOUND, "{alone} agent frames in a second, over {BOUND}");
-        assert!(beside_keys <= BOUND + keys, "{beside_keys} agent frames in a second beside {keys} keystrokes, over {BOUND} and one a keystroke");
-        // A stream faster than the cap paints at the cap, not slower.
-        assert!(alone >= BOUND - 1, "only {alone} agent frames in a second of a batch every 1 ms");
     }
 
     /// Input that lands within the cap of the last frame that showed input is
@@ -5521,7 +5574,7 @@ mod tests {
                 (last_draw, last_drew_input, deadline) = (due, true, None);
                 frames.push(due);
             }
-            match paint_pacing(now, last_draw, last_drew_input, None, Wake::Input, false) {
+            match paint_pacing(now, last_draw, last_draw + AGENT_DRAW_INTERVAL, last_drew_input, None, Wake::Input, false) {
                 Paint::Now => {
                     (last_draw, last_drew_input) = (now, true);
                     frames.push(now);
@@ -5625,7 +5678,7 @@ mod tests {
         let painted = std::time::Instant::now();
         let key_at = painted + Duration::from_millis(1);
         assert_eq!(
-            paint_pacing(key_at, painted, last_drew_input, None, Wake::Input, false),
+            paint_pacing(key_at, painted, painted + AGENT_DRAW_INTERVAL, last_drew_input, None, Wake::Input, false),
             Paint::Now,
             "the first keystroke after a focus report waited for the cap",
         );
