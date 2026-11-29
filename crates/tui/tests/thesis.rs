@@ -1025,6 +1025,11 @@ fn the_thesis_gates_run_in_release_on_both_runners() {
         "the macOS thesis gates do not run on every push to main, merge group, night and on demand, or run on pull requests"
     );
     assert_eq!(events[0].1, ["branches: [main]"], "the macOS thesis gates do not run on every push to main");
+    // No pull request waits on it, so main's latest result is shown where
+    // the repository opens: the README's badge row.
+    let badge = "actions/workflows/thesis-macos.yml/badge.svg?branch=main";
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    assert!(readme.contains(badge), "the README does not show the Thesis (macOS) workflow's result on main ({badge})");
     let job: Vec<String> = gate.iter().chain(&main).cloned().collect();
     let runners = |job: &[String]| -> String {
         let all: Vec<&str> =
@@ -3552,12 +3557,13 @@ fn a_full_mutation_run_fails_under_its_floor() {
 /// binds every symbol the binary imports at launch, lazy ones included, and
 /// finds each by searching libSystem's 39 re-exported libraries in order, so
 /// a symbol costs more the later its library comes (libsystem_c is 14th,
-/// libsystem_kernel 32nd). It binds 183 for a release build, all from
-/// libSystem: the 182 the binary's code calls or reads, all of them used,
+/// libsystem_kernel 32nd). It binds 184 for a release build, all from
+/// libSystem: the 183 the binary's code calls or reads, all of them used,
 /// and `__tlv_bootstrap`, which the linker adds for thread-local variables
 /// (`the_binary_names_only_libsystem_caps_its_imports_and_chains_its_fixups`).
-/// It binds 69 for the baseline, and 115 of the binary's 183 not for it,
-/// each a function but one variable. Timed the same way, to the first byte the
+/// When the attribution below was measured, it bound 69 for the baseline,
+/// and 115 of the binary's 183 then not for it, each a function but one
+/// variable. Timed the same way, to the first byte the
 /// process writes, over 1,001 launches of each copy interleaved, with the
 /// instructions each process retired read before it was reaped: a copy of
 /// the baseline built with this profile's options and chained fixups wrote
@@ -3727,9 +3733,15 @@ fn the_first_frame_harness_reads_what_a_run_wrote_before_it_exited() {
 /// such a target, as it writes DYLD_CHAINED_PTR_64_OFFSET only from macOS
 /// 12. That the macOS 11 loader reads them rests on that choice of the
 /// linker's: no launch on macOS 11 is tested. On Apple silicon a release
-/// build binds at most 183 imports, the count in its chained fixups' header
+/// build binds at most 184 imports, the count in its chained fixups' header
 /// today, built with rustc 1.94.0 or 1.99.1 alike (whose std calls `readdir`
-/// where 1.94.0's calls `readdir_r`). The loader searches for each one at
+/// where 1.94.0's calls `readdir_r`). The 184th is `memset_pattern16`, which
+/// the JPEG encoder that downscales an oversized image (#656) needs: LLVM
+/// writes that call for the 16-bit fill of its quantization tables
+/// (`[NonZeroU16::new(1).unwrap(); 64]` in jpeg-encoder's
+/// `QuantizationTable::new_with_quality`), so the binary cannot look it up
+/// at run time with `dlsym`, as `leftover.rs` does for the calls it makes
+/// itself. The loader searches for each one at
 /// every launch, and those the baseline binary does not bind are the larger
 /// part of the harness's work before the first frame
 /// (`first_frame_holds_its_ratio_to_a_baseline_binary`), so one more fails
@@ -3748,8 +3760,9 @@ fn the_binary_names_only_libsystem_caps_its_imports_and_chains_its_fixups() {
     const LC_DYLD_INFO_ONLY: u32 = 0x22 | LC_REQ_DYLD;
     const LC_DYLD_CHAINED_FIXUPS: u32 = 0x34 | LC_REQ_DYLD;
     const DYLD_CHAINED_PTR_64: u16 = 2;
-    // The imports a release build binds on Apple silicon (above).
-    const IMPORTS: u32 = 183;
+    // The imports a release build binds on Apple silicon (above): 183, and
+    // one more for the JPEG encoder's `memset_pattern16`.
+    const IMPORTS: u32 = 184;
     let stated = std::fs::read_to_string(repo().join("docs/development.md")).unwrap();
     let claim = format!("binds at most {IMPORTS} libSystem imports in a release build on Apple silicon");
     assert!(stated.contains(&claim), "docs/development.md does not say \"{claim}\", which this test holds");
@@ -4917,6 +4930,23 @@ fn fresh_install(tag: &str, run: usize) -> (PathBuf, PathBuf) {
 /// pages the turn touches (217 of 418), about 1,500 KiB the allocator's, 307
 /// KiB of it live at the peak, about 650 KiB the loader's own code, 288 KiB
 /// constant data it rebases at launch, and 224 KiB thread stacks.
+///
+/// Measured again on macOS 27.2 the same way, 11 interleaved batches each,
+/// once the ratchet below had no room left on either machine: pinned, 4,592
+/// KiB beyond the floor for main at 19c65562 and 4,432 for 026a7960, the
+/// last commit whose push passed on macos-latest, where CI's runner measured
+/// 4,224, the ratchet itself (and 4,288 here for 4b2952c8, the last raise
+/// below). Of the 160 KiB between them, 80 KiB came with the independent
+/// second-look check (#649) and 64 KiB with downscaling oversized images
+/// (#656), which CI's runner measured at 80 and 192 KiB against the commit
+/// before each, and at 48 KiB for waking sleep commands early (#664), which
+/// added nothing here. None of it is anonymous memory: from 026a7960 to
+/// main the turn's anonymous peak (`TASK_VM_INFO`'s `internal_peak`, by
+/// median) fell by 16 KiB while its file-backed pages (`external`), the
+/// binary's code and constant data the turn maps, grew from 4,656 to 4,848
+/// KiB, and neither change runs code of its own in this turn. The ratchet
+/// is that 4,592 plus 128 KiB, by the rule above; CI's runner measured
+/// main's binary at 4,576 to 4,624 KiB in four runs.
 #[test]
 fn headless_turn_peak_rss_stays_under_its_ratchet() {
     const KIB: u64 = 1024;
@@ -4928,8 +4958,12 @@ fn headless_turn_peak_rss_stays_under_its_ratchet() {
     // plus 96 KiB for redacting credentials in tool results, measured at
     // 4,080 and 4,112 KiB against main's 3,968, raised for by its owner,
     // plus 80 KiB for setting the request budget from the turn's pace,
-    // measured at 4,224 and 4,208 KiB against main's 4,128.
-    const RATCHET: u64 = (3888 + 128 + 32 + 96 + 80) * KIB;
+    // measured at 4,224 and 4,208 KiB against main's 4,128. That came to
+    // 4,224 KiB, with no room left on either machine, so it was measured
+    // again (above): 4,592 KiB, which holds those raises and 80 KiB for the
+    // independent second-look check and 64 KiB for downscaling oversized
+    // images, plus 128 KiB.
+    const RATCHET: u64 = (4592 + 128) * KIB;
     const RUNS: usize = 11;
     // Where the ratchet was measured: macOS on Apple silicon, in a release
     // build.
