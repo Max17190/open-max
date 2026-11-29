@@ -588,3 +588,214 @@ fn streaming_tail_frame_p99_at_10k_lines() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Whether this machine is of the reference machine's class, where frame
+/// times are held to a ratchet: its CPU is an Apple M5 (the brand macOS
+/// reports is "Apple M5", "Apple M5 Pro" or "Apple M5 Max"). CI's runners
+/// are not.
+fn reference_machine() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut brand = [0u8; 64];
+        let mut len = brand.len();
+        // SAFETY: the buffer and its length outlive the call, which writes
+        // at most `len` bytes and stores how many it wrote.
+        let rc = unsafe {
+            libc::sysctlbyname(c"machdep.cpu.brand_string".as_ptr(), brand.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+        };
+        let brand = std::ffi::CStr::from_bytes_until_nul(&brand[..len.min(brand.len())]);
+        rc == 0 && brand.is_ok_and(|b| matches!(b.to_bytes(), b"Apple M5" | b"Apple M5 Pro" | b"Apple M5 Max"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// The machine's 1-minute load average, where it reports one.
+fn load_average() -> Option<f64> {
+    let mut load = [0f64; 1];
+    // SAFETY: one sample into a buffer of one.
+    (unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1).then_some(load[0])
+}
+
+/// One measurement of the frames over a long message: each first show's
+/// time and the most rows one wrapped, then each resize's, following the
+/// reply and scrolled into it.
+struct LongMessageFrames {
+    shows: Vec<f64>,
+    show_rows: usize,
+    resizes: Vec<f64>,
+    resize_rows: usize,
+    rows: usize,
+}
+
+fn long_message_frames(lines: usize, shows: usize, rounds: usize) -> LongMessageFrames {
+    use crate::ui::transcript::rows_wrapped;
+    use open_max_core::types::AgentEvent;
+
+    let reply = super::held_memory_tests::long_reply(lines);
+    let mut measured = LongMessageFrames { shows: Vec::new(), show_rows: 0, resizes: Vec::new(), resize_rows: 0, rows: 0 };
+    let mut last = None;
+    for _ in 0..shows {
+        let (mut app, dir) = app_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        app.insert_user_block("find why settlement books a late retry twice, and fix it");
+        let mut from = 0;
+        while from < reply.len() {
+            let mut to = (from + 16_000).min(reply.len());
+            while !reply.is_char_boundary(to) {
+                to += 1;
+            }
+            app.on_agent_event(AgentEvent::Token { text: reply[from..to].to_string() });
+            from = to;
+        }
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let done = AgentEvent::MessageDone { text: reply.clone() };
+        let wrapped = rows_wrapped();
+        let started = Instant::now();
+        app.on_agent_event(done);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        measured.shows.push(started.elapsed().as_secs_f64() * 1e3);
+        measured.show_rows = measured.show_rows.max(rows_wrapped() - wrapped);
+        if let Some((_, _, dir)) = last.replace((app, terminal, dir)) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    let (mut app, mut terminal, dir) = last.expect("at least one show");
+    measured.rows = app.transcript.len();
+    for scrolled in [false, true] {
+        if scrolled {
+            // Into the middle of the reply, where a resize keeps the text
+            // at the bottom of the view by its anchor.
+            app.transcript.scroll_up(measured.rows / 2);
+            terminal.draw(|f| app.draw(f)).unwrap();
+        }
+        for _ in 0..rounds {
+            for width in [80, 60, 140, 100, 120] {
+                terminal.backend_mut().resize(width, 40);
+                let wrapped = rows_wrapped();
+                let started = Instant::now();
+                terminal.draw(|f| app.draw(f)).unwrap();
+                measured.resizes.push(started.elapsed().as_secs_f64() * 1e3);
+                measured.resize_rows = measured.resize_rows.max(rows_wrapped() - wrapped);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    measured
+}
+
+/// The frame that first shows a 20,000-line reply, and each frame that
+/// resizes over it, wrap the rows the view shows rather than the reply.
+///
+/// Method: an `App` on a 120x40 `TestBackend` takes a prompt and then a
+/// 20,000-line markdown reply (`long_reply`, the held-memory test's:
+/// paragraphs that wrap, list items, a code fence, wide characters and
+/// emoji) streamed into the live tail in 16,000-byte tokens, then a frame.
+/// The first show is timed from the reply's end (`MessageDone`, which
+/// turns the tail into a block of the transcript) through the frame that
+/// shows it, the event's own work included, and counts the transcript rows
+/// that frame wraps (`rows_wrapped`, the spacer rows aside). That is done
+/// 21 times (3 in debug), each in a new app. The last app's frames then
+/// resize the terminal to 80, 60, 140, 100 and 120 columns, 20 rounds (2
+/// in debug) following the reply, then as many scrolled up into the middle
+/// of it, each frame timed and its rows counted. Prints the median and
+/// slowest of each, and the most rows a frame wrapped.
+///
+/// A long block wraps a chunk of its lines at a time (at most 128 lines or
+/// 16 KiB), only the chunks a frame reaches, so the frames wrap the same
+/// few hundred rows at any length: measured on this tree, the same in every
+/// build, the first show wraps 171 rows and a resize at most 490 (at 5,000
+/// and 80,000 lines, 147 and 129, and 490 and 245). Wrapped whole, the
+/// frame that first showed the reply wrapped all of its 20,004 rows, and so
+/// did each resize. Asserted in every build: no frame wraps more than
+/// `ROWS` rows, the most this tree's frames wrap.
+///
+/// Target 4 ms. Measured on this tree on an Apple M5 with other builds
+/// running (load average 8.2 on its 10 cores), six release runs: first show
+/// median 2.624 to 2.749 ms, resize median 0.161 to 0.173 ms and slowest
+/// 0.222 to 0.444 ms; wrapped whole, on the tree before it, 54.2 to 63.8 ms
+/// and 36.6 to 42.3 ms by median. Of the first show, the frame itself is
+/// about 0.16 ms; the rest is the reply's end, which measures each of its
+/// lines once as it becomes a block and frees the live tail's copies of it,
+/// so it still grows with the reply, at about 0.13 us a line (0.74 ms at
+/// 5,000 lines, 10.4 ms at 80,000), where the resizes do not (0.16 to
+/// 0.17 ms by median at each length). On ubuntu-latest a release build
+/// measured a first show median of 8.5 ms and a slowest resize of 0.53 ms.
+/// A release build asserts the target on the slowest resize everywhere. The
+/// first show, whose time a machine's speed decides while it grows with the
+/// reply, is held to the target on the reference machine's class, an Apple
+/// M5, which CI's runners are not, and elsewhere to the 20x sanity bound. A
+/// debug build holds the resize median to the 20x sanity bound and prints
+/// the first show, which unoptimized is linear work a runner's speed
+/// decides: a median of 27.0 ms here, 80.1 and 88.1 ms on CI's runners
+/// beside the rest of the suite. On the reference machine's class a
+/// release build also holds the median first show and the median resize
+/// under ratchets of 3.00 ms and 0.19 ms, each the median of those runs'
+/// medians (2.720 ms and 0.166 ms) plus a tenth, rounded up to 10 us, where
+/// the 1-minute load average is under the core count: a measurement over a
+/// ratchet is taken again, 3 times in all, and fails only when each is
+/// over.
+#[test]
+fn a_20k_line_message_shows_and_resizes_in_under_4_ms() {
+    const TARGET_MS: f64 = 4.0;
+    const LINES: usize = 20_000;
+    const ROWS: usize = 490;
+    const SHOW_RATCHET_MS: f64 = 3.0;
+    const RESIZE_RATCHET_MS: f64 = 0.19;
+    const MEASUREMENTS: usize = 3;
+    let debug = cfg!(debug_assertions);
+    let build = if debug { "debug" } else { "release" };
+    let (shows, rounds) = if debug { (3, 2) } else { (21, 20) };
+    let reference = reference_machine() && !debug;
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let mut held = Vec::new();
+    loop {
+        let mut frames = long_message_frames(LINES, shows, rounds);
+        frames.shows.sort_by(f64::total_cmp);
+        frames.resizes.sort_by(f64::total_cmp);
+        let show = quantile(&frames.shows, 0.5);
+        let resize = quantile(&frames.resizes, 0.5);
+        let slowest_resize = frames.resizes[frames.resizes.len() - 1];
+        let load = load_average();
+        let reached = reference && load.is_some_and(|load| load < cores);
+        println!(
+            "MEASURE a_20k_line_message_shows_and_resizes_in_under_4_ms first show median={show:.3}ms slowest={:.3}ms \
+             rows={} resize median={resize:.3}ms slowest={slowest_resize:.3}ms rows={} (bound {ROWS} rows a frame; \
+             target {TARGET_MS}ms; ratchets {SHOW_RATCHET_MS}ms and {RESIZE_RATCHET_MS}ms {}; {} shows, {} resizes, \
+             {} rows, load average {:.2} on {cores} cores, {build})",
+            frames.shows[frames.shows.len() - 1],
+            frames.show_rows,
+            frames.resize_rows,
+            if reached { "asserted" } else { "not asserted" },
+            frames.shows.len(),
+            frames.resizes.len(),
+            frames.rows,
+            load.unwrap_or(f64::NAN),
+        );
+        assert!(frames.show_rows <= ROWS, "the frame that first showed the reply wrapped {} rows", frames.show_rows);
+        assert!(frames.resize_rows <= ROWS, "a resize over the reply wrapped {} rows", frames.resize_rows);
+        if debug {
+            assert!(resize < TARGET_MS * 20.0, "debug resize median {resize:.3}ms is past the 20x sanity bound");
+            break;
+        }
+        assert!(slowest_resize <= TARGET_MS, "a resize over a {LINES}-line reply took {slowest_resize:.3}ms");
+        if !reference {
+            assert!(show < TARGET_MS * 20.0, "the first show's median {show:.3}ms is past the 20x sanity bound");
+            break;
+        }
+        assert!(show <= TARGET_MS, "the frame that first shows a {LINES}-line reply took {show:.3}ms by median");
+        held.push((show, resize, reached));
+        let holds = |&(show, resize, reached): &(f64, f64, bool)| reached && show <= SHOW_RATCHET_MS && resize <= RESIZE_RATCHET_MS;
+        if held.iter().any(holds) || held.len() == MEASUREMENTS {
+            break;
+        }
+    }
+    let reached: Vec<_> = held.iter().filter(|(_, _, reached)| *reached).collect();
+    assert!(
+        reached.is_empty() || reached.iter().any(|&&(show, resize, _)| show <= SHOW_RATCHET_MS && resize <= RESIZE_RATCHET_MS),
+        "the first show and resize medians over a {LINES}-line reply are over their ratchets of {SHOW_RATCHET_MS}ms and \
+         {RESIZE_RATCHET_MS}ms in each measurement the ratchets reach: {held:?}"
+    );
+}
+

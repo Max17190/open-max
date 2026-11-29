@@ -8707,6 +8707,20 @@ mod tests {
         assert_lazy_paints_like_eager(400, &random_view_steps(2, 300, 400), &[None, Some(60)]);
     }
 
+    /// The long walk with every block of more than 3 source lines wrapped a
+    /// chunk of 3 lines at a time, as a long message is (most of the walk's
+    /// replies are longer; a tool card, which folds, keeps one wrap):
+    /// chunks wrapped as the view reaches them, an edge held inside a block,
+    /// rows counted by their chunk, and wraps dropped and taken again chunk
+    /// by chunk paint every frame as wrapping every block up front paints
+    /// it.
+    #[test]
+    fn lazy_wrapping_by_the_chunk_paints_what_eager_wrapping_paints() {
+        crate::ui::transcript::set_chunk_lines(Some(3));
+        assert_lazy_paints_like_eager(400, &random_view_steps(3, 300, 400), &[None, Some(60)]);
+        crate::ui::transcript::set_chunk_lines(None);
+    }
+
     /// Heap allocations of one frame that repaints the conversation, after
     /// earlier frames settled wrapping, the scrollbar, and every cache.
     fn repaint_allocations(app: &mut App, width: u16, height: u16) -> u64 {

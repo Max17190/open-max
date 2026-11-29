@@ -21,7 +21,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Terminal;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
 
 use crate::theme;
 use crate::ui::text::{cell_width, paint_line, push_stripped, strip_escapes, Selection, TAB_WIDTH};
@@ -74,6 +73,122 @@ struct Block {
     selectable: Option<String>,
     /// Characters in that text, counted from the source lines.
     selectable_chars: usize,
+    /// A block longer than one chunk (see [`CHUNK_LINES`]) wraps a chunk of
+    /// its lines at a time, only the chunks a frame needs; `cache` then
+    /// holds nothing, the chunks hold the rows, and the spacer row follows
+    /// them.
+    chunks: Option<Box<[Chunk]>>,
+}
+
+/// Most source lines, and text, a chunk of a long block holds: a chunk ends
+/// at [`CHUNK_LINES`] lines, or at the end of the line that takes its text
+/// to [`CHUNK_BYTES`], since a wrap costs about what its text weighs. Wrapped
+/// whole, a block costs its frame time in proportion to its length the first
+/// time a frame shows it, after its wrap was dropped, and on every resize
+/// over it; wrapped a chunk at a time, such a frame wraps about what the
+/// view shows. Each line wraps on its own, so chunks wrap exactly as the
+/// whole block would.
+const CHUNK_LINES: usize = 128;
+const CHUNK_BYTES: usize = 16 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static CHUNK_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static ROWS_WRAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Chunk blocks pushed on this thread at `lines` source lines instead of
+/// [`CHUNK_LINES`], so tests reach chunk edges with a few lines, or at the
+/// default again with `None`. The byte limit holds either way.
+#[cfg(test)]
+pub(crate) fn set_chunk_lines(lines: Option<usize>) {
+    CHUNK_OVERRIDE.with(|cell| cell.set(lines));
+}
+
+/// Rows wrapped on this thread so far, the spacer rows aside: what a frame
+/// wraps, counted the same in every build.
+#[cfg(test)]
+pub(crate) fn rows_wrapped() -> usize {
+    ROWS_WRAPPED.with(std::cell::Cell::get)
+}
+
+fn chunk_lines() -> usize {
+    #[cfg(test)]
+    if let Some(lines) = CHUNK_OVERRIDE.with(std::cell::Cell::get) {
+        return lines.max(1);
+    }
+    CHUNK_LINES
+}
+
+#[cfg(test)]
+fn count_rows_wrapped(rows: usize) {
+    ROWS_WRAPPED.with(|counter| counter.set(counter.get() + rows));
+}
+
+#[cfg(not(test))]
+fn count_rows_wrapped(_: usize) {}
+
+/// The spacer row under a chunked block, which no chunk holds.
+static SPACER: Line<'static> = Line { style: Style::new(), alignment: None, spans: Vec::new() };
+
+/// A run of a long block's source lines (see [`CHUNK_LINES`]), and its
+/// wrap.
+struct Chunk {
+    /// First source line, and where its text starts in the block's
+    /// selectable text, in chars and in bytes.
+    line: usize,
+    chars: usize,
+    bytes: usize,
+    /// First row in the block: the heights of the chunks above it.
+    first_row: usize,
+    /// Rows at the transcript's width: the length of `rows` once wrapped
+    /// there, the estimate from the measured line widths until then.
+    height: usize,
+    /// Width `rows` were wrapped at, while they hold any.
+    width: u16,
+    rows: Vec<Line<'static>>,
+    maps: Vec<Option<CachedLineMap>>,
+}
+
+impl Chunk {
+    fn is_wrapped_at(&self, width: u16) -> bool {
+        self.width == width && !self.rows.is_empty()
+    }
+}
+
+/// Split `lines` into chunks, or none when they make one.
+fn chunk(lines: &[Line<'static>]) -> Option<Box<[Chunk]>> {
+    let size = chunk_lines();
+    let mut chunks = Vec::new();
+    let (mut chars, mut bytes) = (0, 0);
+    // Lines and bytes in the chunk being filled.
+    let (mut held_lines, mut held_bytes) = (size, CHUNK_BYTES);
+    for (line_index, line) in lines.iter().enumerate() {
+        if held_lines >= size || held_bytes >= CHUNK_BYTES {
+            (held_lines, held_bytes) = (0, 0);
+            chunks.push(Chunk {
+                line: line_index,
+                chars,
+                bytes,
+                first_row: 0,
+                height: 0,
+                width: 0,
+                rows: Vec::new(),
+                maps: Vec::new(),
+            });
+        }
+        // The offsets the wrapper counts: each line's text and its newline.
+        let before = bytes;
+        for span in &line.spans {
+            chars += span.content.chars().count();
+            bytes += span.content.len();
+        }
+        chars += 1;
+        bytes += 1;
+        held_lines += 1;
+        held_bytes += bytes - before;
+    }
+    (chunks.len() > 1).then(|| chunks.into_boxed_slice())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,9 +214,10 @@ struct LineCells {
 
 impl LineCells {
     fn measure(lines: &[Line<'static>]) -> Self {
+        let mut seen = SpanCells::default();
         let cells: Box<[u32]> = lines
             .iter()
-            .map(|line| u32::try_from(line_cells(line)).unwrap_or(u32::MAX))
+            .map(|line| u32::try_from(line_cells_seen(line, &mut seen)).unwrap_or(u32::MAX))
             .collect();
         let widest = cells.iter().copied().max().unwrap_or(0);
         Self { cells, widest }
@@ -120,6 +236,17 @@ impl LineCells {
             .map(|&cells| (cells as usize).div_ceil(width).max(1))
             .sum()
     }
+
+    /// [`Self::rows`] for the source lines `lines` alone.
+    fn rows_in(&self, lines: std::ops::Range<usize>, width: usize) -> usize {
+        if self.widest as usize <= width {
+            return lines.len();
+        }
+        self.cells[lines]
+            .iter()
+            .map(|&cells| (cells as usize).div_ceil(width).max(1))
+            .sum()
+    }
 }
 
 /// Cells `wrap_lines_mapped` counts for one line: a tab as [`TAB_WIDTH`],
@@ -128,22 +255,73 @@ impl LineCells {
 /// so only a malformed wider cluster can overflow a row, and it gets a row
 /// to itself: counting it whole could size the block above what the wrap
 /// produces.
+#[cfg(test)]
 fn line_cells(line: &Line<'_>) -> usize {
+    line_cells_seen(line, &mut SpanCells::default())
+}
+
+/// The last two short spans holding more than ASCII that a measurement met,
+/// with their cells: markdown repeats such a span on nearly every line (the
+/// bullet, the fence rail), and the cells a span paints depend on its text
+/// alone.
+#[derive(Default)]
+struct SpanCells<'a> {
+    seen: [Option<(&'a str, usize)>; 2],
+    next: usize,
+}
+
+impl<'a> SpanCells<'a> {
+    fn cells(&mut self, text: &'a str, measure: impl Fn(&str) -> usize) -> usize {
+        if text.len() > 16 {
+            return measure(text);
+        }
+        if let Some((_, cells)) = self.seen.iter().flatten().find(|(seen, _)| *seen == text) {
+            return *cells;
+        }
+        let cells = measure(text);
+        self.seen[self.next] = Some((text, cells));
+        self.next = (self.next + 1) % self.seen.len();
+        cells
+    }
+}
+
+/// [`line_cells`], with the short spans `seen` measured before.
+fn line_cells_seen<'a>(line: &'a Line<'_>, seen: &mut SpanCells<'a>) -> usize {
     if line.spans.iter().all(|span| span.content.is_ascii()) {
+        return line.spans.iter().map(|span| ascii_run_cells(span.content.as_bytes())).sum();
+    }
+    let measure = |text: &str| {
+        let mut cells = 0;
+        for_each_grapheme(text, |_, grapheme| {
+            cells += match grapheme {
+                Grapheme::Ascii(bytes) => ascii_run_cells(bytes),
+                Grapheme::Cluster(cluster) => cell_width(cluster).min(TAB_WIDTH),
+            }
+        });
+        cells
+    };
+    // Graphemes can join across span boundaries, so a line is measured as
+    // the wrapper splits it, joined, unless every boundary between its
+    // spans falls between two ASCII bytes that are not CR LF, where the
+    // splitter would split it anyway (see `for_each_grapheme`).
+    let mut last: Option<u8> = None;
+    let separable = line.spans.iter().map(|span| span.content.as_bytes()).filter(|text| !text.is_empty()).all(|text| {
+        let joins = last.is_some_and(|before| !(before.is_ascii() && text[0].is_ascii()) || [before, text[0]] == *b"\r\n");
+        last = text.last().copied();
+        !joins
+    });
+    if separable {
         return line
             .spans
             .iter()
-            .flat_map(|span| span.content.chars())
-            .map(|ch| if ch == '\t' { TAB_WIDTH } else { ch.width().unwrap_or(0) })
+            .map(|span| match span.content.is_ascii() {
+                true => ascii_run_cells(span.content.as_bytes()),
+                false => seen.cells(&span.content, measure),
+            })
             .sum();
     }
-    // Graphemes can join across span boundaries, so measure the joined line
-    // exactly as the wrapper splits it.
-    let plain: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
-    plain
-        .graphemes(true)
-        .map(|grapheme| cell_width(grapheme).min(TAB_WIDTH))
-        .sum()
+    let joined: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+    measure(&joined)
 }
 
 /// Columns a block's source lines wrap to at transcript width `width`.
@@ -176,6 +354,7 @@ pub(crate) fn block_wraps() -> usize {
 impl Block {
     fn new(kind: BlockKind, raw: Vec<Line<'static>>) -> Self {
         let selectable_chars = plain_chars(&raw);
+        let chunks = chunk(&raw);
         Self {
             kind,
             id: 0,
@@ -193,6 +372,7 @@ impl Block {
             cache_maps: Vec::new(),
             selectable: None,
             selectable_chars,
+            chunks,
         }
     }
 
@@ -219,6 +399,7 @@ impl Block {
             cache_maps: Vec::new(),
             selectable: None,
             selectable_chars,
+            chunks: None,
         };
         if !ok {
             block.set_folded(false);
@@ -238,15 +419,35 @@ impl Block {
     /// Whether `cache` holds this block wrapped at `width` as it is now
     /// folded.
     fn is_wrapped_at(&self, width: u16) -> bool {
-        self.cache_width == width && self.cache_folded == self.folded && !self.cache.is_empty()
+        match &self.chunks {
+            Some(chunks) => chunks.iter().all(|chunk| chunk.is_wrapped_at(width)),
+            None => self.cache_width == width && self.cache_folded == self.folded && !self.cache.is_empty(),
+        }
     }
 
     /// Rows the block takes at transcript width `width`: exact once
     /// wrapped there, otherwise the estimate from its measured line widths
     /// (plus the spacer row), which never exceeds what the wrap produces.
-    fn measure(&self, width: u16) -> usize {
+    fn measure(&mut self, width: u16) -> usize {
         if width == 0 {
             return 0;
+        }
+        if let Some(chunks) = self.chunks.as_deref_mut() {
+            // Each chunk is exact where it is wrapped at this width.
+            let content = usize::from(content_width(self.kind, width));
+            let mut row = 0;
+            for at in 0..chunks.len() {
+                let end = chunks.get(at + 1).map_or(self.raw.len(), |next| next.line);
+                let chunk = &mut chunks[at];
+                chunk.height = if chunk.is_wrapped_at(width) {
+                    chunk.rows.len()
+                } else {
+                    self.raw_cells.rows_in(chunk.line..end, content)
+                };
+                chunk.first_row = row;
+                row += chunk.height;
+            }
+            return row + 1;
         }
         if self.is_wrapped_at(width) {
             return self.cache.len();
@@ -306,6 +507,12 @@ impl Block {
         if self.is_wrapped_at(width) {
             return;
         }
+        if let Some(count) = self.chunks.as_ref().map(|chunks| chunks.len()) {
+            for at in 0..count {
+                self.wrap_chunk(at, width);
+            }
+            return;
+        }
         #[cfg(test)]
         BLOCK_WRAPS.with(|counter| counter.set(counter.get() + 1));
         self.cache_width = width;
@@ -330,8 +537,130 @@ impl Block {
                 map
             }));
         }
+        count_rows_wrapped(self.cache.len());
         self.cache.push(Line::default());
         self.cache_maps.push(None);
+    }
+
+    /// Wrap chunk `at` at `width` unless it is, and return its height before
+    /// and after and the rows it held before, at whatever width; none when
+    /// it is already wrapped there. The chunks under it move by what it
+    /// grows; the block's own height is the caller's to move.
+    fn wrap_chunk(&mut self, at: usize, width: u16) -> Option<(usize, usize, usize)> {
+        let kind = self.kind;
+        let chunks = self.chunks.as_deref_mut()?;
+        let end = chunks.get(at + 1).map_or(self.raw.len(), |next| next.line);
+        let chunk = chunks.get_mut(at)?;
+        if chunk.is_wrapped_at(width) {
+            return None;
+        }
+        #[cfg(test)]
+        BLOCK_WRAPS.with(|counter| counter.set(counter.get() + 1));
+        let (before, replaced) = (chunk.height, chunk.rows.len());
+        // As for a whole block: the old rows go first, and the new ones are
+        // held at their own length.
+        chunk.rows = Vec::new();
+        chunk.maps = Vec::new();
+        let (mut rows, mut maps) = (Vec::new(), Vec::new());
+        let lines = &self.raw[chunk.line..end];
+        wrap_lines_into(lines, content_width(kind, width), (chunk.chars, chunk.bytes), &mut rows, &mut maps);
+        count_rows_wrapped(rows.len());
+        chunk.rows.reserve_exact(rows.len());
+        chunk.maps.reserve_exact(maps.len());
+        for (i, (line, map)) in rows.into_iter().zip(maps).enumerate() {
+            let (line, x_offset) = decorate_line(kind, line, chunk.line == 0 && i == 0);
+            chunk.rows.push(line);
+            chunk.maps.push(map.map(|mut map| {
+                map.x_offset += x_offset;
+                map
+            }));
+        }
+        chunk.width = width;
+        chunk.height = chunk.rows.len();
+        let after = chunk.height;
+        // Never negative, since an estimate never exceeds the wrap.
+        let grown = after as isize - before as isize;
+        for next in &mut chunks[at + 1..] {
+            next.first_row = next.first_row.saturating_add_signed(grown);
+        }
+        Some((before, after, replaced))
+    }
+
+    /// Rows the block's wraps hold, at whatever width: what the wrap budget
+    /// counts.
+    fn rows_held(&self) -> usize {
+        match &self.chunks {
+            Some(chunks) => chunks.iter().map(|chunk| chunk.rows.len()).sum(),
+            None => self.cache.len(),
+        }
+    }
+
+    /// The block's rows once wrapped whole at the width it was wrapped at.
+    fn wrapped_height(&self) -> usize {
+        match &self.chunks {
+            Some(chunks) => chunks.iter().map(|chunk| chunk.height).sum::<usize>() + 1,
+            None => self.cache.len(),
+        }
+    }
+
+    /// Chunks of the block: one for a block that is not chunked.
+    fn chunk_count(&self) -> usize {
+        self.chunks.as_ref().map_or(1, |chunks| chunks.len())
+    }
+
+    /// The chunk holding row `row` of the block and the row's place in it.
+    /// A block that is not chunked is its one chunk; the spacer under a
+    /// chunked block is the chunk after its last, at row 0.
+    fn chunk_row(&self, row: usize) -> (usize, usize) {
+        let Some(chunks) = &self.chunks else {
+            return (0, row);
+        };
+        if row + 1 >= self.height {
+            return (chunks.len(), 0);
+        }
+        let at = chunks.partition_point(|chunk| chunk.first_row <= row) - 1;
+        (at, row - chunks[at].first_row)
+    }
+
+    /// The rows chunk `at` spans in the block, `from..to`; the spacer is
+    /// the last chunk's when the block is not chunked.
+    fn chunk_rows(&self, at: usize) -> (usize, usize) {
+        match self.chunks.as_ref().map(|chunks| chunks.get(at)) {
+            None => (0, self.height),
+            Some(Some(chunk)) => (chunk.first_row, chunk.first_row + chunk.height),
+            Some(None) => (self.height.saturating_sub(1), self.height),
+        }
+    }
+
+    /// Whether chunk `at` is wrapped at `width`.
+    fn chunk_is_wrapped(&self, at: usize, width: u16) -> bool {
+        match self.chunks.as_ref().map(|chunks| chunks.get(at)) {
+            None => self.is_wrapped_at(width),
+            Some(Some(chunk)) => chunk.is_wrapped_at(width),
+            Some(None) => true,
+        }
+    }
+
+    /// Row `row` of chunk `at` as wrapped at `width`, with its column map,
+    /// or none when that chunk is not wrapped there.
+    fn wrapped_row(&self, at: usize, row: usize, width: u16) -> Option<(&Line<'static>, Option<CachedLineMap>)> {
+        match &self.chunks {
+            None => {
+                if at != 0 || !self.is_wrapped_at(width) {
+                    return None;
+                }
+                Some((self.cache.get(row)?, *self.cache_maps.get(row)?))
+            }
+            Some(chunks) => match chunks.get(at) {
+                None => (at == chunks.len() && row == 0).then_some((&SPACER, None)),
+                Some(chunk) => {
+                    if !chunk.is_wrapped_at(width) {
+                        return None;
+                    }
+                    Some((chunk.rows.get(row)?, *chunk.maps.get(row)?))
+                }
+            },
+        }
     }
 
     /// Drop the wrap and free it. A height the wrap measured at this width
@@ -340,6 +669,11 @@ impl Block {
         self.cache_width = 0;
         self.cache = Vec::new();
         self.cache_maps = Vec::new();
+        for chunk in self.chunks.iter_mut().flat_map(|chunks| chunks.iter_mut()) {
+            chunk.width = 0;
+            chunk.rows = Vec::new();
+            chunk.maps = Vec::new();
+        }
     }
 }
 
@@ -348,7 +682,10 @@ impl Block {
 #[derive(Clone, Copy, Debug)]
 pub struct WrapAnchor {
     block: usize,
-    lines_into_block: usize,
+    /// The chunk of the block (see [`Block::chunk_row`]) and the rows into
+    /// it: a long block is found again without wrapping the rows above.
+    chunk: usize,
+    rows_into_chunk: usize,
 }
 
 /// A painted history row by its content: the block and the row in that
@@ -365,6 +702,10 @@ pub struct WrapAnchor {
 pub struct RowRef {
     block: usize,
     id: u64,
+    /// The row by its chunk (see [`Block::chunk_row`]): a long block's
+    /// rows below a chunk move when that chunk is wrapped, and its own do
+    /// not.
+    chunk: usize,
     row: usize,
 }
 
@@ -541,7 +882,8 @@ impl Transcript {
         if wrap_now {
             self.ensure_wrap(bi);
         }
-        let height = self.blocks[bi].measure(self.width);
+        let width = self.width;
+        let height = self.blocks[bi].measure(width);
         self.blocks[bi].height = height;
         self.total += height;
         self.index.push(height);
@@ -574,7 +916,7 @@ impl Transcript {
         self.users.pop();
         self.total -= removed.height;
         self.wraps.retain(|&id| id != removed.id);
-        self.wrapped_rows -= removed.cache.len();
+        self.wrapped_rows -= removed.rows_held();
         // The blocks after it moved up one: index them again. No node
         // before `i` sums a block after it, so the rest of the tree holds.
         self.index.0.truncate(i);
@@ -670,10 +1012,12 @@ impl Transcript {
             .total
             .saturating_sub(lines_from_bottom)
             .min(self.total - 1);
-        let (block, lines_into_block) = self.locate(index)?;
+        let (block, row) = self.locate(index)?;
+        let (chunk, rows_into_chunk) = self.blocks[block].chunk_row(row);
         Some(WrapAnchor {
             block,
-            lines_into_block,
+            chunk,
+            rows_into_chunk,
         })
     }
 
@@ -685,10 +1029,14 @@ impl Transcript {
         if anchor.block >= self.blocks.len() {
             return 0;
         }
-        self.wrap_block(anchor.block);
+        if self.blocks[anchor.block].chunks.is_some() {
+            self.wrap_chunk_held(anchor.block, anchor.chunk, None);
+        } else {
+            self.wrap_block(anchor.block);
+        }
         let start = self.index.start(anchor.block);
-        let end = start + self.blocks[anchor.block].height;
-        let index = (start + anchor.lines_into_block).min(end.saturating_sub(1));
+        let (from, to) = self.blocks[anchor.block].chunk_rows(anchor.chunk);
+        let index = (start + from + anchor.rows_into_chunk).min((start + to).saturating_sub(1));
         self.total - index
     }
 
@@ -707,7 +1055,7 @@ impl Transcript {
         }
         self.ensure_wrap(bi);
         let before = self.blocks[bi].height;
-        let height = self.blocks[bi].cache.len();
+        let height = self.blocks[bi].wrapped_height();
         self.set_height(bi, height);
         height as isize - before as isize
     }
@@ -720,12 +1068,41 @@ impl Transcript {
         if self.width == 0 || block.is_wrapped_at(self.width) {
             return;
         }
-        let replaced = block.cache.len();
+        let replaced = block.rows_held();
         block.ensure_cache(self.width);
         if replaced == 0 {
             self.wraps.push_back(block.id);
         }
-        self.wrapped_rows = self.wrapped_rows + block.cache.len() - replaced;
+        self.wrapped_rows = self.wrapped_rows + block.rows_held() - replaced;
+    }
+
+    /// Wrap chunk `at` of block `bi` unless it is, counting the rows it
+    /// holds as [`Self::ensure_wrap`] does, and growing the offset with it
+    /// when it sits at or below the `held` edge, so the view holds still.
+    /// Returns the rows it added: never negative, as for a block.
+    fn wrap_chunk_held(&mut self, bi: usize, at: usize, held: Option<(usize, usize)>) -> isize {
+        let width = self.width;
+        let block = &mut self.blocks[bi];
+        if width == 0 || block.chunk_is_wrapped(at, width) {
+            return 0;
+        }
+        let holding = block.rows_held() > 0;
+        let Some((before, after, replaced)) = block.wrap_chunk(at, width) else {
+            return 0;
+        };
+        if !holding {
+            self.wraps.push_back(block.id);
+        }
+        self.wrapped_rows = self.wrapped_rows + after - replaced;
+        let added = after as isize - before as isize;
+        if added != 0 {
+            let height = self.blocks[bi].height - before + after;
+            self.set_height(bi, height);
+            if held.is_some_and(|edge| (bi, at) >= edge) {
+                self.offset = self.offset.saturating_add_signed(added);
+            }
+        }
+        added
     }
 
     fn set_height(&mut self, bi: usize, height: usize) {
@@ -751,7 +1128,8 @@ impl Transcript {
             self.drop_selectables();
         }
         self.ensure_wrap(bi);
-        let height = self.blocks[bi].measure(self.width);
+        let width = self.width;
+        let height = self.blocks[bi].measure(width);
         // Still indexed at its old height: the crossing is measured in the
         // layout the view moves from.
         self.wrap_across(bi, held, height as isize - before as isize);
@@ -762,8 +1140,8 @@ impl Transcript {
     /// changes height by `delta` under an unchanged offset. Only a block at
     /// or below the `held` edge moves the view; it then moves by `delta`
     /// rows, which must be wrapped to land where wrapped rows would.
-    fn wrap_across(&mut self, bi: usize, held: Option<usize>, delta: isize) {
-        if held.is_some_and(|held| bi >= held) {
+    fn wrap_across(&mut self, bi: usize, held: Option<(usize, usize)>, delta: isize) {
+        if held.is_some_and(|(held, _)| bi >= held) {
             if delta < 0 {
                 self.settle(delta.unsigned_abs(), 0);
             } else {
@@ -785,7 +1163,9 @@ impl Transcript {
     pub fn settle_view(&mut self, rows: usize, tail_len: usize) {
         self.view = (rows, tail_len);
         if let Some(block) = self.start_at_block.take().filter(|&block| block < self.blocks.len()) {
-            self.wrap_block(block);
+            // The rows the view shows from the block's top, exact before the
+            // offset is counted from them.
+            self.wrap_rows_held(block, 0, rows, None);
             self.offset = (self.total - self.index.start(block) + tail_len).saturating_sub(rows);
         }
         self.settle(0, 0);
@@ -803,7 +1183,7 @@ impl Transcript {
             match self.blocks.binary_search_by_key(&id, |block| block.id) {
                 Ok(bi) if view.is_some_and(|(first, last)| (first..=last).contains(&bi)) => self.wraps.push_back(id),
                 Ok(bi) => {
-                    self.wrapped_rows -= self.blocks[bi].cache.len();
+                    self.wrapped_rows -= self.blocks[bi].rows_held();
                     self.blocks[bi].invalidate();
                     #[cfg(test)]
                     {
@@ -819,6 +1199,12 @@ impl Transcript {
     /// `above` rows over it and `below` rows under it; none when that range
     /// holds no history.
     fn window(&self, above: usize, below: usize) -> Option<(usize, usize)> {
+        let (from, to) = self.window_rows(above, below)?;
+        Some((self.locate(from)?.0, self.locate(to - 1)?.0))
+    }
+
+    /// The history rows `from..to` of that range, none when it holds none.
+    fn window_rows(&self, above: usize, below: usize) -> Option<(usize, usize)> {
         let (rows, tail_len) = self.view;
         if self.width == 0 || rows == 0 {
             return None;
@@ -827,10 +1213,7 @@ impl Transcript {
         let end = total - self.offset.min(total.saturating_sub(rows));
         let start = end.saturating_sub(rows);
         let (from, to) = (start.saturating_sub(above), end.saturating_add(below).min(self.total));
-        if from >= to {
-            return None;
-        }
-        Some((self.locate(from)?.0, self.locate(to - 1)?.0))
+        (from < to).then_some((from, to))
     }
 
     /// Wrap the blocks covering the last settled viewport extended by
@@ -852,11 +1235,17 @@ impl Transcript {
     /// moves the range (the total and the offset follow heights), so a pass
     /// that changes none has wrapped the range it covers, and is the last.
     fn settle(&mut self, above: usize, below: usize) {
-        while let Some((first, last)) = self.window(above, below) {
+        while let Some((from, to)) = self.window_rows(above, below) {
             let held = self.held_block();
+            let ((first, _), (last, _)) = (self.index.locate(from), self.index.locate(to - 1));
+            // Each block's rows in the range, from where the blocks stood
+            // when the pass began.
+            let mut start = self.index.start(first);
             let mut grew = false;
             for bi in first..=last {
-                grew |= self.wrap_held(bi, held);
+                let height = self.blocks[bi].height;
+                grew |= self.wrap_rows_held(bi, from.saturating_sub(start), to - start, held);
+                start += height;
             }
             if !grew {
                 return;
@@ -867,23 +1256,64 @@ impl Transcript {
     /// The first block at or below the edge the offset names (see
     /// [`Self::settle`]); none while following or with the edge in the live
     /// tail.
-    fn held_block(&mut self) -> Option<usize> {
+    fn held_block(&mut self) -> Option<(usize, usize)> {
         if self.offset == 0 {
             return None;
         }
         let edge = (self.total + self.view.1).saturating_sub(self.offset);
-        self.locate(edge).map(|(bi, _)| bi)
+        self.locate(edge).map(|(bi, row)| (bi, self.blocks[bi].chunk_row(row).0))
     }
 
     /// Wrap block `bi` unless it already is, growing the offset with it when
-    /// it sits at or below the `held` block, so the view holds still.
+    /// it sits at or below the `held` edge, so the view holds still.
     /// Returns whether its height changed.
-    fn wrap_held(&mut self, bi: usize, held: Option<usize>) -> bool {
-        let added = self.wrap_block(bi);
-        if held.is_some_and(|held| bi >= held) {
-            self.offset = self.offset.saturating_add_signed(added);
+    fn wrap_held(&mut self, bi: usize, held: Option<(usize, usize)>) -> bool {
+        self.wrap_rows_held(bi, 0, usize::MAX, held)
+    }
+
+    /// Wrap the rows `from..to` of block `bi`, by its rows as they stand,
+    /// as [`Self::wrap_held`] does: a block that is not chunked whole, a
+    /// chunked one the chunks those rows reach, each moving the offset when
+    /// it sits at or below the `held` edge. A chunk straddling the edge
+    /// keeps its rows above it, as a block does. Returns whether the
+    /// block's height changed.
+    fn wrap_rows_held(&mut self, bi: usize, from: usize, to: usize, held: Option<(usize, usize)>) -> bool {
+        if self.blocks[bi].chunks.is_none() {
+            let added = self.wrap_block(bi);
+            if held.is_some_and(|edge| (bi, 0) >= edge) {
+                self.offset = self.offset.saturating_add_signed(added);
+            }
+            return added != 0;
         }
-        added != 0
+        let mut grew = false;
+        let mut row = from;
+        while row < to {
+            let (at, _) = self.blocks[bi].chunk_row(row);
+            if at >= self.blocks[bi].chunk_count() {
+                break;
+            }
+            grew |= self.wrap_chunk_held(bi, at, held) != 0;
+            row = self.blocks[bi].chunk_rows(at).1;
+        }
+        grew
+    }
+
+    /// Wrap the last chunks of block `bi` until they cover `rows` rows with
+    /// its spacer, nothing held: the end of a block a jump shows.
+    fn wrap_tail_rows(&mut self, bi: usize, rows: usize) {
+        if self.blocks[bi].chunks.is_none() {
+            self.wrap_block(bi);
+            return;
+        }
+        let mut covered = 1;
+        for at in (0..self.blocks[bi].chunk_count()).rev() {
+            if covered >= rows {
+                break;
+            }
+            self.wrap_chunk_held(bi, at, None);
+            let (from, to) = self.blocks[bi].chunk_rows(at);
+            covered += to - from;
+        }
     }
 
     /// Rows in the whole transcript, exact whenever there are at most
@@ -936,7 +1366,8 @@ impl Transcript {
     pub fn line_at(&mut self, idx: usize) -> Option<&Line<'static>> {
         let (bi, li) = self.locate(idx)?;
         self.wrap_block(bi);
-        self.blocks[bi].cache.get(li)
+        let (at, row) = self.blocks[bi].chunk_row(li);
+        Some(self.blocks[bi].wrapped_row(at, row, self.width)?.0)
     }
 
     /// Clone history lines `[start, end)` into `out` once each, straight
@@ -958,7 +1389,7 @@ impl Transcript {
         // the call sites: a cache edited without re-measuring its block
         // would walk the loop below out of bounds.
         debug_assert!(
-            self.total == self.blocks.iter().map(|b| b.cache.len()).sum::<usize>(),
+            self.total == self.blocks.iter().map(Block::wrapped_height).sum::<usize>(),
             "wrapped-line index went stale against the block caches",
         );
         let mut row = 0;
@@ -977,11 +1408,12 @@ impl Transcript {
             return;
         };
         for _ in start..end {
-            while li >= self.blocks[bi].cache.len() {
+            while li >= self.blocks[bi].height {
                 bi += 1;
                 li = 0;
             }
-            let mut line = self.blocks[bi].cache[li].clone();
+            let (at, row) = self.blocks[bi].chunk_row(li);
+            let mut line = self.blocks[bi].wrapped_row(at, row, self.width).expect("every block is wrapped").0.clone();
             if selected_bi == Some(bi) {
                 line = surface_line(line, self.width, theme::BORDER);
             }
@@ -1016,8 +1448,9 @@ impl Transcript {
                 li = 0;
             }
             let block = &self.blocks[bi];
-            debug_assert!(block.is_wrapped_at(self.width), "painted an unwrapped block");
-            let line = block.cache.get(li).filter(|_| block.is_wrapped_at(self.width));
+            let (at, into) = block.chunk_row(li);
+            let line = block.wrapped_row(at, into, self.width).map(|(line, _)| line);
+            debug_assert!(line.is_some(), "painted an unwrapped row");
             if let Some(line) = line {
                 let row = Rect { y, height: 1, ..area };
                 if selected_bi == Some(bi) {
@@ -1030,7 +1463,8 @@ impl Transcript {
             painted.push(line.map(|_| RowRef {
                 block: bi,
                 id: block.id,
-                row: li,
+                chunk: at,
+                row: into,
             }));
             li += 1;
         }
@@ -1046,10 +1480,8 @@ impl Transcript {
             _ => self.blocks.binary_search_by_key(&at.id, |block| block.id).ok()?,
         };
         let block = &self.blocks[bi];
-        if !block.is_wrapped_at(self.width) || at.row >= block.cache.len() {
-            return None;
-        }
-        Some(self.index.start(bi) + at.row)
+        block.wrapped_row(at.chunk, at.row, self.width)?;
+        Some(self.index.start(bi) + block.chunk_rows(at.chunk).0 + at.row)
     }
 
     pub fn len(&self) -> usize {
@@ -1250,7 +1682,7 @@ impl Transcript {
         if bi >= self.blocks.len() {
             return;
         }
-        self.wrap_block(bi);
+        self.wrap_tail_rows(bi, self.view.0);
         self.wrap_rows_from(bi + 1, self.view.1);
         let end = self.index.start(bi) + self.blocks[bi].height;
         self.offset = self.total.saturating_sub(end);
@@ -1263,7 +1695,7 @@ impl Transcript {
             if covered >= rows {
                 break;
             }
-            self.wrap_block(bi);
+            self.wrap_rows_held(bi, 0, rows - covered, None);
             covered += self.blocks[bi].height;
         }
     }
@@ -1522,11 +1954,12 @@ impl Transcript {
     /// serves only callers that address a row no frame has shown.
     fn row(&mut self, line_idx: usize) -> Option<(usize, CachedLineMap)> {
         let (block, li) = self.locate(line_idx)?;
-        if !self.blocks[block].is_wrapped_at(self.width) {
+        let (at, row) = self.blocks[block].chunk_row(li);
+        if !self.blocks[block].chunk_is_wrapped(at, self.width) {
             let held = self.held_block();
-            self.wrap_held(block, held);
+            self.wrap_rows_held(block, li, li + 1, held);
         }
-        Some((block, (*self.blocks[block].cache_maps.get(li)?)?))
+        Some((block, self.blocks[block].wrapped_row(at, row, self.width)?.1?))
     }
 
     /// A row's text: its slice of the block's selectable text.
@@ -1911,20 +2344,151 @@ fn wrap_lines_mapped(
     lines: &[Line<'static>],
     width: u16,
 ) -> (Vec<Line<'static>>, Vec<Option<CachedLineMap>>) {
-    let width = width.max(8) as usize;
     let mut out = Vec::new();
     let mut maps = Vec::new();
+    wrap_lines_into(lines, width, (0, 0), &mut out, &mut maps);
+    (out, maps)
+}
+
+/// One grapheme of a line the wrapper splits: where it starts in the line,
+/// in chars and bytes, the cells it paints, and whether it is whitespace a
+/// row may break after.
+#[derive(Clone, Copy)]
+struct Unit {
+    char_start: usize,
+    byte_start: usize,
+    width: usize,
+    space: bool,
+}
+
+/// Call `f` with the graphemes of `text` in order and the byte offset of
+/// each, exactly as `text.graphemes(true)` splits it, but a run of ASCII
+/// whose every byte is a grapheme of its own handed over whole, so it never
+/// meets the segmenter. Between two ASCII bytes there is always a grapheme
+/// boundary except inside CR LF: no ASCII character extends, prepends to,
+/// or joins another character, and every rule that looks back past one
+/// character (emoji sequences, regional indicator pairs, Indic conjuncts)
+/// looks back only through non-ASCII characters. So such a boundary splits
+/// the text into pieces the segmenter splits the same way on their own, and
+/// an ASCII byte with an ASCII byte (or the end) after it is a grapheme by
+/// itself.
+fn for_each_grapheme(text: &str, mut f: impl FnMut(usize, Grapheme<'_>)) {
+    let bytes = text.as_bytes();
+    // Whether the boundary between bytes `at - 1` and `at` holds whatever
+    // surrounds them.
+    let splits = |at: usize| {
+        at == bytes.len() || (bytes[at - 1].is_ascii() && bytes[at].is_ascii() && bytes[at - 1..=at] != *b"\r\n")
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        // The ASCII from `at` on, less its last byte where a non-ASCII one
+        // follows (it may join it), and cut before a CR LF.
+        let ascii = at + ascii_prefix(&bytes[at..]);
+        let mut end = if ascii == bytes.len() { ascii } else { ascii.saturating_sub(1).max(at) };
+        if let Some(cr) = bytes[at..end].iter().position(|&byte| byte == b'\r').map(|cr| at + cr) {
+            if let Some(crlf) = text[cr..end.min(bytes.len() - 1) + 1].find("\r\n") {
+                end = cr + crlf;
+            }
+        }
+        if end > at {
+            f(at, Grapheme::Ascii(&bytes[at..end]));
+            at = end;
+            continue;
+        }
+        end = at + 1;
+        while !splits(end) {
+            end += 1;
+        }
+        for (offset, grapheme) in text[at..end].grapheme_indices(true) {
+            f(at + offset, Grapheme::Cluster(grapheme));
+        }
+        at = end;
+    }
+}
+
+/// Length of the ASCII at the start of `bytes`, found eight bytes at a time.
+fn ascii_prefix(bytes: &[u8]) -> usize {
+    let mut at = 0;
+    for word in bytes.chunks_exact(8) {
+        if u64::from_ne_bytes(word.try_into().unwrap_or_default()) & 0x8080_8080_8080_8080 != 0 {
+            break;
+        }
+        at += 8;
+    }
+    at + bytes[at..].iter().take_while(|byte| byte.is_ascii()).count()
+}
+
+/// What [`for_each_grapheme`] hands over.
+enum Grapheme<'a> {
+    /// ASCII bytes, each a grapheme of its own.
+    Ascii(&'a [u8]),
+    /// One grapheme.
+    Cluster(&'a str),
+}
+
+/// [`ascii_cells`] summed over the ASCII `bytes`, eight at a time: the
+/// measurement of a long message's lines as it becomes a block spends most
+/// of its time here, and byte by byte, in the size-optimized release build,
+/// that took about a nanosecond a byte.
+fn ascii_run_cells(bytes: &[u8]) -> usize {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    const HIGH: u64 = ONES << 7;
+    // Bytes of `word` (each under 0x80) equal to `byte`: adding 0x7f sets a
+    // byte's high bit unless it was zero, and no sum carries into the next.
+    let equal = |word: u64, byte: u8| 8 - (((word ^ (ONES * u64::from(byte))) + ONES * 0x7f) & HIGH).count_ones();
+    let mut words = bytes.chunks_exact(8);
+    let mut cells = 0u32;
+    for word in &mut words {
+        let word = u64::from_ne_bytes(word.try_into().unwrap_or_default());
+        // A byte of 0x20 or more paints one cell, but DEL paints none and a
+        // tab paints `TAB_WIDTH`.
+        let printable = ((word + ONES * 0x60) & HIGH).count_ones();
+        cells += printable - equal(word, 0x7f) + equal(word, b'\t') * TAB_WIDTH as u32;
+    }
+    let rest: u32 = words.remainder().iter().map(|&byte| ascii_cells(byte) as u32).sum();
+    (cells + rest) as usize
+}
+
+/// Cells an ASCII character paints: a tab as [`TAB_WIDTH`], a control as
+/// none, anything else as one.
+fn ascii_cells(byte: u8) -> usize {
+    match byte {
+        b'\t' => TAB_WIDTH,
+        0x20..=0x7e => 1,
+        _ => 0,
+    }
+}
+
+/// Wrap `lines` onto the end of `out` and `maps`, their text starting at
+/// `start` (chars, bytes) in the block's selectable text. Each line wraps
+/// on its own, so a block can be wrapped a run of lines at a time.
+fn wrap_lines_into(
+    lines: &[Line<'static>],
+    width: u16,
+    start: (usize, usize),
+    out: &mut Vec<Line<'static>>,
+    maps: &mut Vec<Option<CachedLineMap>>,
+) {
+    let width = width.max(8) as usize;
     // Where this line starts in the joined plain text, in chars and bytes.
-    let mut logical_start = 0usize;
-    let mut logical_byte = 0usize;
+    let (mut logical_start, mut logical_byte) = start;
+    // Reused across lines: the text of a line of several spans, and the
+    // graphemes of a line that is not all ASCII.
+    let mut joined = String::new();
+    let mut units: Vec<Unit> = Vec::new();
     for line in lines {
-        let chars: Vec<(char, Style)> = line
-            .spans
-            .iter()
-            .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
-            .collect();
-        let line_bytes: usize = line.spans.iter().map(|s| s.content.len()).sum();
-        if chars.is_empty() {
+        let plain: &str = match line.spans.as_slice() {
+            [] => "",
+            [span] => &span.content,
+            spans => {
+                joined.clear();
+                for span in spans {
+                    joined.push_str(&span.content);
+                }
+                &joined
+            }
+        };
+        if plain.is_empty() {
             out.push(Line::default());
             maps.push(Some(CachedLineMap {
                 start: logical_start,
@@ -1937,7 +2501,7 @@ fn wrap_lines_mapped(
             logical_byte += 1;
             continue;
         }
-        let indent = hanging_indent(&chars, width);
+        let indent = hanging_indent(plain, width);
         // A fence line's continuation keeps the rail glyph itself, in the
         // rail's own style, so a wrapped code block still reads as one block
         // at narrow widths instead of dissolving into prose. Rail detection
@@ -1947,34 +2511,33 @@ fn wrap_lines_mapped(
         // space indent like any other line. The rail is non-ASCII, so only
         // the Unicode path below ever sees one.
         let rail = is_rail_line(line);
-        if chars.iter().all(|(ch, _)| ch.is_ascii()) {
-            // Coding-agent transcripts are overwhelmingly ASCII. Preserve the
-            // original scalar loop here so Unicode safety has no tax on the
-            // common resize and streaming paths.
+        let mut cursor = SpanCursor::default();
+        let line_chars;
+        if plain.is_ascii() {
+            // Coding-agent transcripts are overwhelmingly ASCII: a char is
+            // a byte, and is measured alone.
+            let bytes = plain.as_bytes();
+            line_chars = bytes.len();
             let mut start = 0usize;
             let mut first_row = true;
-            while start < chars.len() {
+            while start < bytes.len() {
                 let avail = if first_row { width } else { width - indent };
                 let mut used = 0usize;
                 let mut end = start;
                 let mut last_space: Option<usize> = None;
-                while end < chars.len() {
-                    let ch = chars[end].0;
-                    let width_here = if ch == '\t' {
-                        TAB_WIDTH
-                    } else {
-                        ch.width().unwrap_or(0)
-                    };
+                while end < bytes.len() {
+                    let byte = bytes[end];
+                    let width_here = ascii_cells(byte);
                     if used + width_here > avail {
                         break;
                     }
-                    if ch == ' ' || ch == '\t' {
+                    if byte == b' ' || byte == b'\t' {
                         last_space = Some(end);
                     }
                     used += width_here;
                     end += 1;
                 }
-                let cut = if end == chars.len() {
+                let cut = if end == bytes.len() {
                     end
                 } else {
                     match last_space {
@@ -1982,12 +2545,11 @@ fn wrap_lines_mapped(
                         _ => end.max(start + 1),
                     }
                 };
-                let mut row = rebuild(&chars[start..cut]);
+                let mut row = rebuild(line, start, cut, &mut cursor);
                 if !first_row && indent > 0 {
                     row.spans.insert(0, Span::raw(" ".repeat(indent)));
                 }
                 out.push(row);
-                // ASCII: a char is a byte.
                 maps.push(Some(CachedLineMap {
                     start: logical_start + start,
                     end: logical_start + cut,
@@ -1999,39 +2561,49 @@ fn wrap_lines_mapped(
                 first_row = false;
             }
         } else {
-            let plain: String = chars.iter().map(|(ch, _)| ch).collect();
-            let mut graphemes = Vec::new();
-            let mut char_start = 0usize;
-            for (byte_start, grapheme) in plain.grapheme_indices(true) {
-                let char_end = char_start + grapheme.chars().count();
-                graphemes.push((
-                    char_start,
-                    cell_width(grapheme),
-                    grapheme.chars().all(char::is_whitespace),
-                    byte_start,
-                ));
-                char_start = char_end;
-            }
+            units.clear();
+            let mut chars = 0usize;
+            for_each_grapheme(plain, |byte_start, grapheme| match grapheme {
+                Grapheme::Ascii(bytes) => {
+                    units.extend(bytes.iter().enumerate().map(|(i, &byte)| Unit {
+                        char_start: chars + i,
+                        byte_start: byte_start + i,
+                        width: ascii_cells(byte),
+                        space: (byte as char).is_whitespace(),
+                    }));
+                    chars += bytes.len();
+                }
+                Grapheme::Cluster(cluster) => {
+                    units.push(Unit {
+                        char_start: chars,
+                        byte_start,
+                        width: cell_width(cluster),
+                        space: cluster.chars().all(char::is_whitespace),
+                    });
+                    chars += cluster.chars().count();
+                }
+            });
+            line_chars = chars;
 
             let mut start = 0usize;
             let mut first_row = true;
-            while start < graphemes.len() {
+            while start < units.len() {
                 let avail = if first_row { width } else { width - indent };
                 let mut used = 0usize;
                 let mut end = start;
                 let mut last_space: Option<usize> = None;
-                while end < graphemes.len() {
-                    let (_, width_here, is_space, _) = graphemes[end];
-                    if used + width_here > avail {
+                while end < units.len() {
+                    let unit = units[end];
+                    if used + unit.width > avail {
                         break;
                     }
-                    if is_space {
+                    if unit.space {
                         last_space = Some(end);
                     }
-                    used += width_here;
+                    used += unit.width;
                     end += 1;
                 }
-                let cut = if end == graphemes.len() {
+                let cut = if end == units.len() {
                     end
                 } else {
                     match last_space {
@@ -2039,13 +2611,12 @@ fn wrap_lines_mapped(
                         _ => end.max(start + 1),
                     }
                 };
-                let (from_char, from_byte) = (graphemes[start].0, graphemes[start].3);
-                let (to_char, to_byte) = if cut == graphemes.len() {
-                    (chars.len(), plain.len())
-                } else {
-                    (graphemes[cut].0, graphemes[cut].3)
+                let (from_char, from_byte) = (units[start].char_start, units[start].byte_start);
+                let (to_char, to_byte) = match units.get(cut) {
+                    Some(unit) => (unit.char_start, unit.byte_start),
+                    None => (chars, plain.len()),
                 };
-                let mut row = rebuild(&chars[from_char..to_char]);
+                let mut row = rebuild(line, from_byte, to_byte, &mut cursor);
                 if !first_row && indent > 0 {
                     if rail && indent >= 2 {
                         row.spans.insert(0, Span::raw(" ".repeat(indent - 2)));
@@ -2066,33 +2637,33 @@ fn wrap_lines_mapped(
                 first_row = false;
             }
         }
-        logical_start += chars.len() + 1;
-        logical_byte += line_bytes + 1;
+        logical_start += line_chars + 1;
+        logical_byte += plain.len() + 1;
     }
-    (out, maps)
 }
 
 /// Continuation indent for a wrapped line: its leading whitespace plus any
 /// list marker. Without it the second row of a long bullet starts in the
 /// marker column and reads as a separate item. Measured in cells, so a
 /// tab-indented line hangs as deep as it is drawn.
-fn hanging_indent(chars: &[(char, Style)], width: usize) -> usize {
-    let mut i = 0;
-    let mut leading = 0;
-    while i < chars.len() && matches!(chars[i].0, ' ' | '\t') {
-        leading += if chars[i].0 == '\t' { TAB_WIDTH } else { 1 };
-        i += 1;
-    }
-    let marker = match chars.get(i).map(|c| c.0) {
-        Some('•' | '-' | '*') if chars.get(i + 1).map(|c| c.0) == Some(' ') => 2,
+fn hanging_indent(text: &str, width: usize) -> usize {
+    let rest = text.trim_start_matches([' ', '\t']);
+    let leading: usize = text.as_bytes()[..text.len() - rest.len()]
+        .iter()
+        .map(|&byte| if byte == b'\t' { TAB_WIDTH } else { 1 })
+        .sum();
+    let mut chars = rest.chars();
+    let marker = match (chars.next(), chars.next()) {
+        (Some('•' | '-' | '*'), Some(' ')) => 2,
         // The code-fence rail: continuations stay inside the fence column,
         // under the code's own indent, or just inside the rail when that
         // indent would swallow half the line.
-        Some('│') if chars.get(i + 1).map(|c| c.0) == Some(' ') => {
-            let code: usize = chars[i + 2..]
-                .iter()
-                .take_while(|(ch, _)| matches!(ch, ' ' | '\t'))
-                .map(|(ch, _)| if *ch == '\t' { TAB_WIDTH } else { 1 })
+        (Some('│'), Some(' ')) => {
+            let code: usize = chars
+                .as_str()
+                .bytes()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .map(|byte| if byte == b'\t' { TAB_WIDTH } else { 1 })
                 .sum();
             let indent = leading + 2 + code;
             return if indent < width / 2 {
@@ -2103,13 +2674,10 @@ fn hanging_indent(chars: &[(char, Style)], width: usize) -> usize {
                 0
             };
         }
-        Some(d) if d.is_ascii_digit() => {
-            let mut j = i;
-            while j < chars.len() && chars[j].0.is_ascii_digit() {
-                j += 1;
-            }
-            match (chars.get(j).map(|c| c.0), chars.get(j + 1).map(|c| c.0)) {
-                (Some('.' | ')'), Some(' ')) => j + 2 - i,
+        (Some(d), _) if d.is_ascii_digit() => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            match rest.as_bytes().get(digits..digits + 2) {
+                Some([b'.' | b')', b' ']) => digits + 2,
                 _ => 0,
             }
         }
@@ -2201,30 +2769,54 @@ fn char_offset_to_display_column(text: &str, offset: usize) -> usize {
     text[..byte].graphemes(true).map(cell_width).sum()
 }
 
-fn rebuild(chars: &[(char, Style)]) -> Line<'static> {
+/// Where a line's rows have reached in its spans: the first span that may
+/// hold the next row's text, and the byte that span starts at. A line's rows
+/// are cut in order, so each starts where the one before stopped, and the
+/// spans before it are never read again.
+#[derive(Default)]
+struct SpanCursor {
+    span: usize,
+    start: usize,
+}
+
+/// The row holding bytes `from..to` of `line`'s text: its spans cut to that
+/// range, neighbors of one style joined into one span, and each tab drawn
+/// as the spaces it occupies, since the renderer would drop it. `cursor`
+/// moves past the spans that end by `from`, so the rows of a line of many
+/// spans read each span about once instead of every span before them.
+fn rebuild(line: &Line<'static>, from: usize, to: usize, cursor: &mut SpanCursor) -> Line<'static> {
+    while line.spans.get(cursor.span).is_some_and(|span| cursor.start + span.content.len() <= from) {
+        cursor.start += line.spans[cursor.span].content.len();
+        cursor.span += 1;
+    }
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut buf = String::new();
     let mut style: Option<Style> = None;
-    // A tab becomes the spaces it occupies; the renderer would drop it.
-    let push = |buf: &mut String, c: char| {
-        if c == '\t' {
-            buf.extend(std::iter::repeat_n(' ', TAB_WIDTH));
-        } else {
-            buf.push(c);
+    let mut span_start = cursor.start;
+    for span in &line.spans[cursor.span.min(line.spans.len())..] {
+        let span_end = span_start + span.content.len();
+        let (lo, hi) = (from.max(span_start), to.min(span_end));
+        if lo < hi {
+            if style.is_some_and(|current| current != span.style) {
+                spans.push(Span::styled(std::mem::take(&mut buf), style.unwrap_or_default()));
+            }
+            style = Some(span.style);
+            let text = &span.content[lo - span_start..hi - span_start];
+            if text.contains('\t') {
+                for ch in text.chars() {
+                    if ch == '\t' {
+                        buf.extend(std::iter::repeat_n(' ', TAB_WIDTH));
+                    } else {
+                        buf.push(ch);
+                    }
+                }
+            } else {
+                buf.push_str(text);
+            }
         }
-    };
-    for (c, s) in chars {
-        match style {
-            Some(current) if current == *s => push(&mut buf, *c),
-            Some(current) => {
-                spans.push(Span::styled(std::mem::take(&mut buf), current));
-                push(&mut buf, *c);
-                style = Some(*s);
-            }
-            None => {
-                push(&mut buf, *c);
-                style = Some(*s);
-            }
+        span_start = span_end;
+        if span_start >= to {
+            break;
         }
     }
     if let Some(current) = style.filter(|_| !buf.is_empty()) {
@@ -2234,8 +2826,85 @@ fn rebuild(chars: &[(char, Style)]) -> Line<'static> {
 }
 
 #[cfg(test)]
+mod wrap_reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small deterministic generator, so a failing input can be rebuilt
+    /// from its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Pieces of text the wrapper must split as the segmenter does: ASCII
+    /// words, spaces, tabs and list markers; wide characters; combining
+    /// marks after ASCII and after wide characters; emoji with modifiers,
+    /// variation selectors and joiners; regional indicator pairs; Hangul
+    /// syllables built from jamo; an Arabic prepended mark before ASCII; an
+    /// Indic conjunct; controls, CR LF and non-breaking spaces.
+    const PIECES: &[&str] = &[
+        "a", "word", "x1", " ", " ", "\t", "- ", "* ", "• ", "│ ", "12. ", "3) ", ".", ")", "`", "漢", "かな", "e\u{301}",
+        "\u{308}", "漢\u{301}", "\u{200d}", "🦀", "👩\u{200d}💻", "👍\u{1f3fd}", "❤\u{fe0f}", "🇺🇸", "🇫", "\u{1100}\u{1161}\u{11a8}",
+        "\u{600}1", "\u{915}\u{94d}\u{937}", "\u{903}", "\r", "\n", "\r\n", "\u{1b}", "\u{0}", "\u{7f}", "\u{a0}", "\u{85}",
+        "\u{3000}", "path/to/file.rs:214",
+    ];
+
+    fn random_line(rng: &mut Rng) -> Line<'static> {
+        let styles = [
+            Style::default(),
+            Style::default().fg(theme::DIM),
+            Style::default().fg(theme::CODE),
+            Style::default().add_modifier(Modifier::BOLD),
+        ];
+        let mut spans = Vec::new();
+        if rng.below(6) == 0 {
+            // A fence line, whose rail the wrapper repeats on every row.
+            spans.push(Span::styled("│ ", styles[1]));
+        }
+        for _ in 0..rng.below(4) {
+            let mut text = String::new();
+            for _ in 0..rng.below(24) {
+                text.push_str(PIECES[rng.below(PIECES.len())]);
+            }
+            spans.push(Span::styled(text, styles[rng.below(styles.len())]));
+        }
+        Line::from(spans)
+    }
+
+    #[test]
+    fn the_wrapper_splits_every_line_as_the_segmenter_wraps_it() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..3_000 {
+            let mut lines: Vec<Line<'static>> = (0..1 + rng.below(4)).map(|_| random_line(&mut rng)).collect();
+            // Spans seen again, as markdown repeats its bullet and rail.
+            lines.extend(lines.clone());
+            let measured = LineCells::measure(&lines);
+            for (line, &cells) in lines.iter().zip(&measured.cells) {
+                assert_eq!(line_cells(line), wrap_reference::line_cells(line), "case {case}: {line:?}");
+                assert_eq!(cells as usize, wrap_reference::line_cells(line), "case {case}, measured at push: {line:?}");
+            }
+            for width in [1, 8, 9, 10, 13, 17, 24, 40, 60, 80, 120] {
+                assert_eq!(
+                    wrap_lines_mapped(&lines, width),
+                    wrap_reference::wrap_lines_mapped(&lines, width),
+                    "case {case} at width {width}: {lines:?}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn anchor_finds_the_same_block_after_a_rewrap() {
@@ -2890,6 +3559,142 @@ mod tests {
         ]
     }
 
+    /// Every row of a block, wrapped whole, with its column map.
+    fn rows_and_maps(block: &mut Block, width: u16) -> Vec<(Line<'static>, Option<CachedLineMap>)> {
+        block.ensure_cache(width);
+        block.height = block.wrapped_height();
+        (0..block.height)
+            .map(|row| {
+                let (at, into) = block.chunk_row(row);
+                let (line, map) = block.wrapped_row(at, into, width).expect("a block wrapped whole has every row");
+                (line.clone(), map)
+            })
+            .collect()
+    }
+
+    /// A long block wrapped a chunk at a time holds exactly the rows and
+    /// column maps it holds wrapped whole, at every chunk size and width,
+    /// for a prompt (whose first row alone takes the prompt marker) and a
+    /// reply, and each chunk's estimate stays at or under its wrap.
+    #[test]
+    fn a_long_block_wrapped_by_the_chunk_holds_the_rows_a_whole_wrap_makes() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut lines = awkward_lines();
+        lines.extend((0..60).map(|_| random_line(&mut rng)));
+        lines.extend(awkward_lines());
+        for kind in [BlockKind::User, BlockKind::Assistant] {
+            set_chunk_lines(None);
+            let mut whole = Block::new(kind, lines.clone());
+            assert!(whole.chunks.is_none(), "{} lines of under 16 KiB make one chunk", lines.len());
+            for size in [1, 2, 3, 7, 40] {
+                set_chunk_lines(Some(size));
+                for width in [9, 17, 40, 83] {
+                    let mut chunked = Block::new(kind, lines.clone());
+                    assert_eq!(chunked.chunk_count(), lines.len().div_ceil(size), "{size}-line chunks");
+                    let estimate = chunked.measure(width);
+                    for chunk in chunked.chunks.as_deref().unwrap_or_default() {
+                        assert!(!chunk.is_wrapped_at(width));
+                    }
+                    let rows = rows_and_maps(&mut chunked, width);
+                    assert!(estimate <= rows.len(), "{kind:?} in {size}-line chunks at {width}: {estimate} > {}", rows.len());
+                    assert_eq!(rows, rows_and_maps(&mut whole, width), "{kind:?} in {size}-line chunks at {width}");
+                    assert_eq!(chunked.measure(width), rows.len(), "a wrapped chunk counts its rows");
+                }
+            }
+        }
+        set_chunk_lines(None);
+    }
+
+    /// A long reply in 4-line chunks, the transcript following it.
+    fn chunked_transcript(lines: usize, width: u16) -> Transcript {
+        set_chunk_lines(Some(4));
+        let mut t = Transcript::new();
+        t.set_width(width);
+        t.push_user(vec![Line::from("summarize the ledger")]);
+        t.push_assistant(
+            (0..lines)
+                .map(|n| Line::from(format!("line {n:05} of the reply, long enough to wrap below eighty columns, and then some")))
+                .collect(),
+        );
+        set_chunk_lines(None);
+        t
+    }
+
+    /// The source line a history row shows, read from the row's own text.
+    fn source_line_at(t: &mut Transcript, row: usize) -> Option<usize> {
+        let (block, map) = t.row(row)?;
+        let text = t.row_text(block, map)?.to_string();
+        let full = lines_to_plain(t.blocks[block].source_lines());
+        (!text.is_empty()).then(|| full[..map.byte_start].matches('\n').count())
+    }
+
+    /// The frame that first shows a long block, and each resize over it,
+    /// wrap only the chunks the view reaches, so their cost no longer grows
+    /// with the block. The resize anchor finds its chunk again, so a reader
+    /// scrolled into the block keeps the same text at the bottom of the
+    /// view, where a whole block's anchor landed as many rows into it at the
+    /// new width, other text.
+    #[test]
+    fn a_frame_over_a_long_block_wraps_the_chunks_in_view_and_a_resize_keeps_its_text() {
+        // Each line is 80 cells, so a 4-line chunk is 4 rows at 80 columns
+        // and 12 at 33: a frame wraps the view's rows and at most two chunks
+        // it reaches past them, of a block 2,000 rows long at 80 columns.
+        let most = |width: u16| 20 + 2 * 4 * 80usize.div_ceil(usize::from(width));
+        let mut t = chunked_transcript(2_000, 80);
+        let wrapped = rows_wrapped();
+        t.settle_view(20, 0);
+        assert!(rows_wrapped() - wrapped <= most(80), "the first frame wrapped {} rows", rows_wrapped() - wrapped);
+        t.scroll_up(1_500);
+        t.settle_view(20, 0);
+        let bottom = t.len() - t.offset();
+        let shown = source_line_at(&mut t, bottom - 1).expect("the bottom row shows reply text");
+        for width in [40, 120, 33, 80] {
+            let anchor = t.anchor_at(t.offset());
+            t.set_width(width);
+            let from_bottom = t.resolve_anchor(anchor.expect("scrolled into history"));
+            t.set_offset(from_bottom);
+            let wrapped = rows_wrapped();
+            t.settle_view(20, 0);
+            let frame = rows_wrapped() - wrapped;
+            assert!(frame <= most(width), "a resize to {width} columns wrapped {frame} rows");
+            let bottom = t.len() - t.offset();
+            let now = source_line_at(&mut t, bottom - 1).expect("the bottom row shows reply text");
+            assert!(now.abs_diff(shown) < 4, "at {width} columns the bottom row shows line {now}, not near {shown}");
+        }
+    }
+
+    /// A painted row names its text by its chunk, so wrapping a chunk above
+    /// it in the same block, as a scroll up does, leaves every painted row
+    /// naming the text it painted.
+    #[test]
+    fn painted_rows_keep_their_text_when_a_chunk_above_them_wraps() {
+        let mut t = chunked_transcript(400, 50);
+        t.scroll_up(300);
+        t.settle_view(12, 0);
+        let start = t.len() - t.offset() - 12;
+        let area = Rect::new(0, 0, 50, 12);
+        let mut rows = Vec::new();
+        t.paint_rows(&mut Buffer::empty(area), area, start, start + 12, None, &mut rows);
+        let text_at = |t: &mut Transcript, row: usize| {
+            let (block, map) = t.row(row)?;
+            t.row_text(block, map).map(str::to_string)
+        };
+        let text_of = |t: &mut Transcript, at: Option<RowRef>| {
+            let row = t.line_of(at?)?;
+            text_at(t, row)
+        };
+        // What each row painted, read by the row it was painted at.
+        let painted: Vec<_> = (start..start + 12).map(|row| text_at(&mut t, row)).collect();
+        assert!(painted.iter().all(Option::is_some), "every painted row shows text: {painted:?}");
+        let named: Vec<_> = rows.iter().map(|&at| text_of(&mut t, at)).collect();
+        assert_eq!(named, painted, "a painted row names the text it painted");
+        let wrapped = rows_wrapped();
+        t.scroll_up(40);
+        assert!(rows_wrapped() > wrapped, "the scroll wrapped the chunks above the view");
+        let found: Vec<_> = rows.iter().map(|&at| text_of(&mut t, at)).collect();
+        assert_eq!(found, painted);
+    }
+
     /// A block's estimate never exceeds the rows its wrap produces (the
     /// draw path relies on it to wrap only the blocks in view), and equals
     /// them whenever every line fits.
@@ -2900,7 +3705,7 @@ mod tests {
                 let mut block = Block::new(kind, awkward_lines());
                 let estimate = block.measure(width);
                 block.ensure_cache(width);
-                let exact = block.cache.len();
+                let exact = block.wrapped_height();
                 assert!(estimate <= exact, "{kind:?} at {width}: {estimate} > {exact}");
                 if block.raw_cells.widest as usize <= usize::from(content_width(kind, width)) {
                     assert_eq!(estimate, exact, "{kind:?} at {width}");
@@ -2911,7 +3716,7 @@ mod tests {
         let mut block = Block::new(BlockKind::Assistant, awkward_lines());
         let estimate = block.measure(200);
         block.ensure_cache(200);
-        assert_eq!(estimate, block.cache.len());
+        assert_eq!(estimate, block.wrapped_height());
     }
 
     /// Each wrapped row's map names its text as a byte range of the block's
