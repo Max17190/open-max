@@ -2759,7 +2759,8 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
     let policy = if watched.is_empty() { SleepWake::Off } else { sleep_wake_policy(command) };
     let wake = if policy == SleepWake::Off { vec![] } else { watched };
     if let Some(n) = oom_kills() { let _ = OOM_KILLS.compare_exchange(0, n + 1, Relaxed, Relaxed); }
-    let result = execution::run_process_watching(request, cancel, wake).await;
+    let progress = std::mem::take(&mut *cancel.progress.lock().unwrap());
+    let result = execution::run_process_watching(request, cancel, wake, progress).await;
     let memory_stop = result.as_ref().is_ok_and(|p| matches!(p.termination, Termination::Stuck { after_memory_kill: true, .. }));
     let mut outcome = match result {
         Err(ProcessError::Spawn(e)) => ToolOutcome::err(format!("failed to spawn shell: {e}")),

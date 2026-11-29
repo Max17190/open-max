@@ -974,11 +974,13 @@ fn secret_name(name: &str) -> bool {
     ["API_KEY", "APIKEY", "ACCESS_KEY", "SECRET_KEY", "PRIVATE_KEY", "_TOKEN", "_SECRET", "_PASSWORD"].iter().any(|end| name.ends_with(end))
 }
 
-/// `text` with each credential value replaced by `[redacted <label>]`,
-/// longest first. A value under 12 bytes is left: too short for a key, and
-/// likely ordinary text. Exact matches only, a guard against accidents.
+/// `text` with each credential value, and each line of one that spans lines,
+/// replaced by `[redacted <label>]`, longest first. A value under 12 bytes is
+/// left: too short for a key, and likely ordinary text. Exact matches only, a
+/// guard against accidents.
 pub(crate) fn redact<'a>(text: &'a str, found: &[(String, String)]) -> std::borrow::Cow<'a, str> {
-    let mut found: Vec<_> = found.iter().map(|(label, value)| (label, value.trim())).filter(|(_, v)| v.len() >= 12).collect();
+    let values = found.iter().flat_map(|(label, value)| value.split(['\n', '\r']).chain([value.as_str()]).map(move |v| (label, v)));
+    let mut found: Vec<_> = values.map(|(label, value)| (label, value.trim())).filter(|(_, v)| v.len() >= 12).collect();
     found.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
     let mut text = std::borrow::Cow::Borrowed(text);
     for (label, value) in found {
@@ -1870,6 +1872,10 @@ mod tests {
         let expected = "A_API_KEY=[redacted A_API_KEY]\nB_API_KEY=[redacted B_API_KEY]\nSHORT_TOKEN=true\n";
         assert_eq!(redact(text, &found), expected);
         assert!(matches!(redact("nothing here", &found), std::borrow::Cow::Borrowed(_)));
+        // A value that spans lines goes whole, and each of its lines goes printed alone.
+        let pem = vec![("PEM_PRIVATE_KEY".to_string(), "first-secret-half\nsecond-secret-half".to_string())];
+        assert_eq!(redact("first-secret-half\nsecond-secret-half", &pem), "[redacted PEM_PRIVATE_KEY]");
+        assert_eq!(redact("got second-secret-half here", &pem), "got [redacted PEM_PRIVATE_KEY] here");
     }
 
     /// Every key the configuration names is collected, wherever its value

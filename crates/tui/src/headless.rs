@@ -428,6 +428,7 @@ async fn run_turn_events(
             | AgentEvent::Thinking { .. }
             | AgentEvent::Budget { .. }
             | AgentEvent::Diff { .. }
+            | AgentEvent::ToolProgress { .. }
             | AgentEvent::SteerAccepted { .. }
             | AgentEvent::SteerBlocked { .. }
             | AgentEvent::TurnVerified { .. }

@@ -448,6 +448,9 @@ pub struct App {
     first_token: Option<Instant>,
     stream_chars: usize,
     running_tool: Option<(String, String)>,
+    /// The running bash call's progress: its call id, last output line and
+    /// line count, drawn dim under its block.
+    tool_progress: Option<(String, String, u64)>,
     /// Since when the model request in flight has streamed no reply text or
     /// thinking: set as a request goes out, on each delta and on a retry,
     /// cleared once its reply is done or a tool runs. Past
@@ -883,6 +886,7 @@ impl App {
             first_token: None,
             stream_chars: 0,
             running_tool: None,
+            tool_progress: None,
             reply_wait: None,
             pending_approval: None,
             pending_diffs: HashMap::new(),
@@ -1162,6 +1166,7 @@ impl App {
         self.first_token = None;
         self.stream_chars = 0;
         self.running_tool = None;
+        self.tool_progress = None;
         self.reply_wait = None;
         self.pending_approval = None;
         self.model_picker = None;
@@ -3288,8 +3293,15 @@ impl App {
                     },
                 );
                 self.running_tool = Some((name, summary));
+                self.tool_progress = None;
                 self.reply_wait = None;
                 self.dirty.mark_tail();
+            }
+            AgentEvent::ToolProgress { call_id, line, lines } => {
+                if self.tool_meta.contains_key(&call_id) {
+                    self.tool_progress = Some((call_id, line, lines));
+                    self.dirty.mark_tail();
+                }
             }
             AgentEvent::Diff { call_id, path, diff, added, removed } => {
                 self.pending_diffs.insert(call_id, DiffText { path, diff, added, removed });
@@ -3326,6 +3338,7 @@ impl App {
                     }
                 }
                 self.running_tool = None;
+                self.tool_progress = None;
                 self.refilter_scroll_search_live();
                 self.dirty.mark_chat();
             }
@@ -3519,6 +3532,7 @@ impl App {
                 self.steered = 0;
                 self.set_presence(Presence::Idle);
                 self.running_tool = None;
+                self.tool_progress = None;
                 self.reply_wait = None;
                 self.pending_approval = None;
                 // Spinner/status clear plus any transcript note/stats.
@@ -4201,6 +4215,9 @@ impl App {
 
         if let Some((name, summary)) = &self.running_tool {
             self.tail_buf.push(tool_card::running_line(name, summary));
+            if let Some((_, line, lines)) = &self.tool_progress {
+                self.tail_buf.push(tool_card::progress_line(line, *lines, width as usize));
+            }
         }
         if self.running {
             let elapsed = self.turn_started.map(|t| t.elapsed()).unwrap_or_default();
@@ -8254,6 +8271,41 @@ mod tests {
             app.last_tool_output.as_deref(),
             Some("test one ok\ntest two ok\ntest three ok\ntest four ok")
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A running command shows it is alive: one dim row under its block
+    /// with the lines it has printed and the last one, kept to one row at
+    /// every width, and gone with the call. Progress for a call that is not
+    /// running draws nothing.
+    #[test]
+    fn a_running_commands_progress_is_one_dim_row_under_its_block() {
+        let (mut app, dir) = app_fixture();
+        app.running = true;
+        app.turn_started = Some(std::time::Instant::now());
+        app.on_agent_event(AgentEvent::ToolStart {
+            call_id: "call-1".into(),
+            name: "bash".into(),
+            args: json!({"command": "cargo build"}),
+        });
+        app.on_agent_event(AgentEvent::ToolProgress { call_id: "call-0".into(), line: "stale".into(), lines: 9 });
+        assert!(!buffer_text(&render_app(&mut app, 80, 16)).contains("stale"), "a call that is not running draws nothing");
+        let line = "\u{1b}[32m   Compiling open-max-core v2026.11.6 (/home/user/code/open-max/crates/core)\u{1b}[0m\tdone";
+        app.on_agent_event(AgentEvent::ToolProgress { call_id: "call-1".into(), line: line.into(), lines: 1234 });
+        for width in [60u16, 80, 120] {
+            let frame = render_app(&mut app, width, 16);
+            let rendered = rows(&frame);
+            let at = rendered.iter().position(|row| row.contains("Shell cargo build")).expect("the running block");
+            let row = &rendered[at + 1];
+            assert!(row.starts_with("  └ 1234 lines · Compiling open-max-core"), "{width}: {row:?}");
+            assert!(!row.contains("[32m") && !row.contains('\t'), "{width}: {row:?}");
+            assert!(crate::ui::text::width(row.trim_end()) <= width as usize, "{width}: {row:?}");
+            assert_eq!(frame[(2, at as u16 + 1)].fg, theme::DIM, "{width}");
+            assert_eq!(row.contains("done"), width >= 120, "{width}: clipped only where it does not fit: {row:?}");
+            assert!(rendered[at + 2].contains("esc to cancel"), "{width}: the spinner follows it");
+        }
+        app.on_agent_event(AgentEvent::ToolEnd { call_id: "call-1".into(), ok: true, output: "built".into(), duration_ms: None });
+        assert!(!buffer_text(&render_app(&mut app, 80, 16)).contains("1234 lines"), "the row ends with the call");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -915,7 +915,7 @@ fn runtime_workers(cli: &CliArgs) -> Option<usize> {
 
 /// `--replay <file> --json`: print the lines an event log recorded, each as
 /// `--print --json` prints it (`sessions::replay_events`), so a print run's
-/// log prints that run's stdout. It reads that one file and nothing else, no
+/// log prints that run's stdout, less its `tool_progress` lines. It reads that one file and nothing else, no
 /// runtime, settings, trust, endpoint or data dir, so a log copied to another
 /// machine prints the same there. 0 once every line is out, 1 when the file
 /// is not a log this build replays, is damaged, or stdout refused a line.

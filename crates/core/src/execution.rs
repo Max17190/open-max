@@ -24,6 +24,7 @@ use tokio::{
 };
 
 use crate::state::CancelToken;
+use crate::types::{AgentEvent, AgentEventEnvelope};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const TERMINATION_GRACE: Duration = Duration::from_millis(250);
@@ -576,11 +577,58 @@ fn push_tail(tail: &mut Vec<u8>, limit: usize, bytes: &[u8]) {
     tail.extend_from_slice(bytes);
 }
 
+/// A bash call's `ToolProgress`: when it was last sent, its lines, the last one not blank, whether one ended since.
+pub(crate) struct Progress {
+    pub(crate) events: tokio::sync::mpsc::UnboundedSender<AgentEventEnvelope>,
+    pub(crate) ids: (String, String),
+    pub(crate) found: Vec<(String, String)>,
+    pub(crate) seen: Mutex<(Option<tokio::time::Instant>, u64, String, bool)>,
+}
+
+impl Progress {
+    /// Count `chunk` (empty when due, or when the stream `closed`), redacted whole so a value that spans lines goes
+    /// whole, not showing a line the last read ended in (`mid`) or one that starts or ends with a line of a value
+    /// that spans lines, which a read can cut from the rest of it; send, or say when.
+    fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<tokio::time::Instant> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let (sent, lines, last, grew) = &mut *seen;
+        let text = String::from_utf8_lossy(chunk);
+        let text = crate::providers::redact(&text, &self.found);
+        let end = |c: char| matches!(c, '\n' | '\r');
+        let ends = text.matches(end).count();
+        let whole = text.split(end).take(ends).skip(usize::from(*mid));
+        let mut parts = vec![];
+        for (_, value) in self.found.iter().filter(|(_, v)| v.trim().len() >= 12) {
+            parts.extend(value.split(end).map(str::trim).filter(|p| !p.is_empty()));
+        }
+        let cut = |t: &str| parts.iter().any(|p| t.starts_with(p) || t.ends_with(p));
+        let shown = whole.filter(|t| !t.trim().is_empty() && !cut(t.trim())).last();
+        *last = shown.map_or(std::mem::take(last), |t| t.trim().into());
+        *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+        *mid = text.chars().last().map_or(*mid, |c| !end(c));
+        *grew |= ends > 0;
+        let next = sent.map(|at| at + Duration::from_millis(250));
+        if !*grew || next.is_some_and(|next| !closed && tokio::time::Instant::now() < next) {
+            return next.filter(|_| *grew);
+        }
+        let (session_id, call_id) = self.ids.clone();
+        let event = AgentEvent::ToolProgress {
+            call_id,
+            line: last.clone(),
+            lines: *lines,
+        };
+        let _ = self.events.send(AgentEventEnvelope { session_id, event });
+        (*sent, *grew) = (Some(tokio::time::Instant::now()), false);
+        None
+    }
+}
+
 async fn drain_stream<R>(
     reader: R,
     capture: CaptureSpec,
     name: &'static str,
     stop: Arc<CancelToken>,
+    progress: Option<Arc<Progress>>,
 ) -> io::Result<FinishedStream>
 where
     R: AsyncRead + Unpin,
@@ -588,14 +636,22 @@ where
     let mut reader = reader;
     let mut buffered = StreamCapture::new(capture, name);
     let mut chunk = [0_u8; READ_CHUNK_BYTES];
+    let (mut mid, mut due) = (false, None);
     loop {
         tokio::select! {
             count = reader.read(&mut chunk) => {
                 let count = count?;
                 if count == 0 {
+                    if let (Some(p), Some(_)) = (&progress, due) {
+                        p.saw(&[], &mut mid, true);
+                    }
                     return buffered.finish().await;
                 }
                 buffered.push(&chunk[..count]).await;
+                due = progress.as_ref().and_then(|p| p.saw(&chunk[..count], &mut mid, false));
+            }
+            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                due = progress.as_ref().and_then(|p| p.saw(&[], &mut mid, false));
             }
             _ = stop.cancelled() => {
                 return buffered.finish().await;
@@ -843,15 +899,17 @@ pub(crate) async fn run_process(
     request: ProcessRequest,
     cancel: Arc<CancelToken>,
 ) -> Result<ProcessOutput, ProcessError> {
-    run_process_watching(request, cancel, Vec::new()).await
+    run_process_watching(request, cancel, Vec::new(), None).await
 }
 
 /// Execute one native process, waking a `sleep` stage early if every process in
-/// `wake_on_exit` exits before it finishes.
+/// `wake_on_exit` exits before it finishes, and reporting its output as it
+/// runs to `progress`, the agent's shell's.
 pub(crate) async fn run_process_watching(
     request: ProcessRequest,
     cancel: Arc<CancelToken>,
     wake_on_exit: Vec<(u32, u64)>,
+    progress: Option<Progress>,
 ) -> Result<ProcessOutput, ProcessError> {
     let (program, args) = match &request.sandbox {
         None => (request.program.clone(), request.args.clone()),
@@ -972,8 +1030,9 @@ pub(crate) async fn run_process_watching(
     let stderr = child.stderr.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stderr pipe unavailable")))?;
 
     let drain_stop = Arc::new(CancelToken::default());
-    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone()));
-    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone()));
+    let progress = progress.map(Arc::new);
+    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone()));
+    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress));
     let stdin_task = match request.stdin {
         StdinMode::Null => None,
         StdinMode::Bytes(bytes) => child.stdin.take().map(|mut stdin| {
@@ -3937,6 +3996,50 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
 
+    /// The line count takes newlines; the line shown is the last whole one
+    /// that is not blank, a redrawn progress line's latest frame included,
+    /// and never the tail of a line an earlier read cut, which could be the
+    /// back half of a credential the redaction no longer matches whole.
+    #[tokio::test(start_paused = true)]
+    async fn progress_shows_whole_lines_and_sends_at_most_every_250_ms() {
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let found = vec![("TOKEN".to_string(), "secret-value-1234".to_string()), ("PEM_KEY".to_string(), "first-secret-half\nend".to_string())];
+        let progress = Progress { events, ids: ("s".into(), "c".into()), found, seen: Mutex::default() };
+        let mut sent = || std::iter::from_fn(|| rx.try_recv().ok()).map(|envelope| match envelope.event {
+            AgentEvent::ToolProgress { line, lines, .. } => (line, lines),
+            other => panic!("{other:?}"),
+        }).collect::<Vec<_>>();
+        let mut mid = false;
+        assert_eq!(progress.saw(b"one\ntwo\n\n", &mut mid, false), None);
+        assert_eq!(sent(), [("two".to_string(), 3)], "the first line ending sends at once");
+        let due = progress.saw(b"[=>  ] 1/4\r[==> ] 2/4\r", &mut mid, false).expect("too soon after the last");
+        assert_eq!(sent(), []);
+        assert_eq!(progress.saw(b"half a line: secret-va", &mut mid, false), Some(due), "output with no line end sends nothing");
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(&[], &mut mid, false), None);
+        assert_eq!(sent(), [("[==> ] 2/4".to_string(), 3)], "a redraw is a line, not a newline");
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(b"lue-1234 ends\n", &mut mid, false), None);
+        assert_eq!(sent(), [("[==> ] 2/4".to_string(), 4)], "the cut line is counted and not shown");
+        assert_eq!(progress.saw(&[], &mut mid, false), None, "nothing grew, nothing is due");
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(b"token secret-value-1234\n", &mut mid, false), None);
+        assert_eq!(sent(), [("token [redacted TOKEN]".to_string(), 5)]);
+        let due = progress.saw(b"last words\n", &mut mid, false).expect("too soon after the last");
+        assert_eq!((progress.saw(&[], &mut mid, true), sent()), (None, vec![("last words".to_string(), 6)]), "a closing stream sends what is due");
+        assert!(due > tokio::time::Instant::now());
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(b"key first-secret-half\nend\n", &mut mid, false), None);
+        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 8)], "a value that spans lines goes whole, its short last line too");
+        // Split across two reads, its short last line still never shows.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(b"key first-secret-half\n", &mut mid, false), None);
+        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 9)]);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(b"end\n", &mut mid, false), None);
+        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 10)], "a line of a value that spans lines is counted and not shown");
+    }
+
     #[tokio::test]
     async fn drain_stop_returns_partial_capture_for_an_open_pipe() {
         let (mut writer, reader) = tokio::io::duplex(64);
@@ -3952,6 +4055,7 @@ mod tests {
             },
             "stdout",
             stop.clone(),
+            None,
         ));
         writer.write_all(b"partial").await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4773,7 +4877,7 @@ mod tests {
             let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
             let started_at = std::time::Instant::now();
             let (output, waited) = tokio::join!(
-                run_process_watching(bash_req("sleep 30; echo woke-after"), Arc::new(CancelToken::default()), watched),
+                run_process_watching(bash_req("sleep 30; echo woke-after"), Arc::new(CancelToken::default()), watched, None),
                 bg.wait(),
             );
             waited.unwrap();
@@ -4791,7 +4895,7 @@ mod tests {
             let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
             let started_at = std::time::Instant::now();
             let (output, waited) = tokio::join!(
-                run_process_watching(bash_req("sleep 30"), Arc::new(CancelToken::default()), watched),
+                run_process_watching(bash_req("sleep 30"), Arc::new(CancelToken::default()), watched, None),
                 bg.wait(),
             );
             waited.unwrap();
@@ -4808,7 +4912,7 @@ mod tests {
             let started_at = std::time::Instant::now();
             let cmd = "perl -e 'select undef,undef,undef,0.35; print \"prep\\n\"'; sleep 30; echo woke-late";
             let (output, waited) = tokio::join!(
-                run_process_watching(bash_req(cmd), Arc::new(CancelToken::default()), watched),
+                run_process_watching(bash_req(cmd), Arc::new(CancelToken::default()), watched, None),
                 bg.wait(),
             );
             waited.unwrap();
@@ -4859,6 +4963,7 @@ mod tests {
                 make_req("bash", &["-c", "sleep 0.35; echo still-running"]),
                 Arc::new(CancelToken::default()),
                 watched,
+                None,
             )
             .await
             .unwrap();
@@ -4884,6 +4989,7 @@ mod tests {
                     make_req("bash", &["-c", "sleep 0.35; echo one-left"]),
                     Arc::new(CancelToken::default()),
                     watched,
+                    None,
                 ),
                 short.wait(),
             );
@@ -4906,6 +5012,7 @@ mod tests {
                     make_req("perl", &["-e", "select undef,undef,undef,0.35; print \"non-sleep\\n\""]),
                     Arc::new(CancelToken::default()),
                     watched,
+                    None,
                 ),
                 bg.wait(),
             );

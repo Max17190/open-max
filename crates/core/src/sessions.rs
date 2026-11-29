@@ -34,8 +34,8 @@
 //! writes of any claim that did not see it indexed.
 //!
 //! Beside them, each session keeps an event log (`*.events.jsonl`): a format
-//! line, then every event a process holding the session sent its frontend
-//! for it, each as the line `--print --json` prints, in the order the
+//! line, then every event but `tool_progress` a process holding the session
+//! sent its frontend for it, as the line `--print --json` prints, in the order the
 //! frontend read them. It is written when a turn or a compaction ends, before
 //! its receipts are sent, mid-turn once 64 KiB wait, and on release, so a
 //! process that dies mid-turn leaves out what that turn had not written.

@@ -288,8 +288,7 @@ pub(super) async fn read(
         };
     }
     let mut stream = resp.bytes_stream();
-    let mut buffer = Vec::new();
-    let mut data = Vec::new();
+    let mut events = SseEvents::default();
     let mut received = 0;
     let mut started = false;
     let mut blocks: Vec<Block> = Vec::new();
@@ -310,27 +309,11 @@ pub(super) async fn read(
             return (reply, None);
         }
         received += chunk.len();
-        buffer.extend_from_slice(&chunk);
-        let complete_end = buffer.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
-        for line in buffer[..complete_end].split_inclusive(|b| *b == b'\n') {
-            let line = line.trim_ascii();
-            if !line.is_empty() {
-                if let Some(bytes) = data_line(line) {
-                    if !data.is_empty() {
-                        data.push(b'\n');
-                    }
-                    data.extend_from_slice(bytes);
-                }
-                continue;
-            }
-            if data.is_empty() {
-                continue;
-            }
+        for data in events.push(&chunk) {
             let event: Value = match serde_json::from_slice(&data) {
                 Ok(v) => v,
                 Err(_) => return (reply, failed("invalid Messages event".into())),
             };
-            data.clear();
             let applied: Result<(), String> = (|| {
                 match event["type"].as_str() {
                     Some("message_start") => {
@@ -472,6 +455,5 @@ pub(super) async fn read(
                 };
             }
         }
-        buffer.drain(..complete_end);
     }
 }

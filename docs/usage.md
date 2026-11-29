@@ -38,6 +38,10 @@ headless and stdio trust.
 | In `/resume` | Typing filters the sessions by title and **Backspace** edits the filter; **↑**/**↓** move, **Enter** resumes. **Ctrl+D** or **Delete** asks to delete the selected session by name: **Enter** deletes it, **Esc** keeps it. Each row shows the session's turns where its index records them, and its age |
 | **Ctrl+C** | Clear the current prompt when idle; press again to quit. Typing another key or pasting resets the quit confirmation |
 
+While a shell command runs, a dim row under its block shows how many lines
+it has printed and its last line, so a build that is still printing reads
+differently from one that has stopped.
+
 When a model request has streamed no reply text or thinking for 15 seconds,
 counted from the request or its latest retry, the spinner line says for how
 long, so a stalled reply reads differently from a slow one; **Esc** cancels
@@ -200,7 +204,8 @@ note the harness writes for the model (a `harness_note` event, such as the
 execution policy notice) stays in the transcript and is written to neither
 stream, so a parent agent reading a child run's stderr does not receive it.
 With `--json`, each `AgentEvent` is one JSON line on stdout, `harness_note`
-included. Warnings and errors also go to stderr in JSON mode.
+included, as is `tool_progress`, a running command's last line and line count,
+which print mode without `--json` does not write. Warnings and errors also go to stderr in JSON mode.
 
 Mutating tools honor the project's approval mode, and a print run
 cannot ask, so it declines every approval request: unattended runs need
@@ -370,11 +375,12 @@ history and recall remain available.
 
 Each session keeps an event log, `~/.openmax/sessions/<id>.events.jsonl`: a
 format line, then every event sent to a frontend for the session while an
-openmax held it, each as the line `-p --json` prints for it.
-`openmax --replay <file> --json` prints those lines from that one file and
-reads nothing else, so a log copied to another machine replays there with no
-endpoint, settings, trust or data dir, and no tool runs; for a `-p --json` run
-it prints that run's stdout byte for byte, for every turn that finished.
+openmax held it, except a running command's `tool_progress`, each as the line
+`-p --json` prints for it. `openmax --replay <file> --json` prints those lines
+from that one file and reads nothing else, so a log copied to another machine
+replays there with no endpoint, settings, trust or data dir, and no tool runs;
+for a `-p --json` run it prints that run's stdout byte for byte, less its
+`tool_progress` lines, for every turn that finished.
 
 The log is written when a turn or a `/compact` ends, before the events that close
 it are sent; while a turn runs, each time 64 KiB of lines wait; and when the

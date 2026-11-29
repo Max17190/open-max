@@ -103,6 +103,7 @@ pub struct SessionData {
 pub struct CancelToken {
     flag: AtomicBool,
     notify: tokio::sync::Notify,
+    pub(crate) progress: Mutex<Option<crate::execution::Progress>>, // armed by a bash `ToolStart`, taken by the call
 }
 
 impl CancelToken {
@@ -502,7 +503,20 @@ impl Core {
     /// (`sessions::record_event`), both under one lock, so the log holds the
     /// session's events in the order the frontend reads them.
     pub fn send_agent(&self, session_id: &str, mut event: AgentEvent) {
-        if let AgentEvent::ToolStart { call_id, .. } = &event { self.tool_starts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((session_id.into(), call_id.clone()), std::time::Instant::now()); }
+        if let AgentEvent::ToolStart { call_id, name, .. } = &event {
+            // Arm the turn's next bash call to report its progress as this call, or disarm it.
+            let key = (name == "bash").then(|| self.settings.lock().unwrap().api_key.clone());
+            let progress = key.map(|key| crate::execution::Progress {
+                events: self.events.clone(),
+                ids: (session_id.into(), call_id.clone()),
+                found: crate::providers::credentials(key.as_deref(), &self.data_dir),
+                seen: Mutex::default(),
+            });
+            if let Some(token) = self.cancel_flags.lock().unwrap().get(session_id) {
+                *token.progress.lock().unwrap() = progress;
+            }
+            self.tool_starts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((session_id.into(), call_id.clone()), std::time::Instant::now());
+        }
         if let AgentEvent::ToolEnd { call_id, duration_ms, .. } = &mut event { *duration_ms = self.tool_starts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&(session_id.into(), call_id.clone())).map(|at| at.elapsed().as_millis() as u64); }
         let envelope = AgentEventEnvelope { session_id: session_id.to_string(), event };
         let mut log = self.event_log.lock().unwrap_or_else(|e| e.into_inner());

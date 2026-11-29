@@ -47,7 +47,9 @@ fn step_text(n: usize, step: usize) -> String {
 /// Every kind of frame a session draws, from `App::draw` at 120, 80 and 60
 /// columns: a reply streaming in, wheel steps both ways, page jumps, a reply
 /// streaming under a reader scrolled up, the completion popup over the
-/// conversation, a text selection and a selected block, and resizes. After
+/// conversation, a text selection and a selected block, resizes, and a
+/// running command's progress row redrawn under its block and under wheel
+/// steps until the call ends. After
 /// each frame the screen the shadow backend's bytes leave is the plain
 /// backend's, cell for cell, and the frame; the shifts are taken, and the
 /// whole sequence writes under a third of the plain backend's bytes.
@@ -138,6 +140,33 @@ async fn the_screen_equals_the_frame_for_the_apps_own_frames() {
             app.on_agent_event(AgentEvent::Token { text: token });
             frame(&mut app, &mut rig, "a token after a resize");
         }
+        // A running command's progress row under its block: drawn, redrawn,
+        // under wheel steps both ways, and gone with the call.
+        let text = app.stream_text.clone();
+        app.on_agent_event(AgentEvent::MessageDone { text });
+        app.on_term_event(key(KeyCode::Esc)).await.unwrap();
+        app.on_term_event(key(KeyCode::Esc)).await.unwrap();
+        frame(&mut app, &mut rig, "back at the live tail");
+        let call_id = "call-build".to_string();
+        let args = serde_json::json!({ "command": "cargo build --workspace" });
+        app.on_agent_event(AgentEvent::ToolStart { call_id: call_id.clone(), name: "bash".into(), args });
+        frame(&mut app, &mut rig, "a command starting");
+        for (n, line) in ["Compiling open-max-core v2026.11.6", "Compiling openmax 漢字 🦀", "\u{1b}[32mLinking\u{1b}[0m\tdone"].iter().enumerate() {
+            let (line, lines) = (line.to_string(), 40 * (n as u64 + 1));
+            app.on_agent_event(AgentEvent::ToolProgress { call_id: call_id.clone(), line, lines });
+            frame(&mut app, &mut rig, "a progress row");
+            assert!(screen_text(&rig).contains(&format!("{lines} lines")), "the progress row is on screen");
+        }
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollUp, MouseEventKind::ScrollDown, MouseEventKind::ScrollDown] {
+            app.on_term_event(mouse(kind, area.x + 1, area.y + 2)).await.unwrap();
+            frame(&mut app, &mut rig, &format!("a wheel step over a progress row ({kind:?})"));
+        }
+        app.on_agent_event(AgentEvent::ToolProgress { call_id: call_id.clone(), line: "Finished".into(), lines: 200 });
+        frame(&mut app, &mut rig, "a progress row after wheel steps");
+        assert!(screen_text(&rig).contains("200 lines"), "the progress row is on screen after wheel steps");
+        app.on_agent_event(AgentEvent::ToolEnd { call_id, ok: true, output: "Finished".into(), duration_ms: None });
+        frame(&mut app, &mut rig, "the command done");
+        assert!(!screen_text(&rig).contains("200 lines"), "the progress row ends with the call");
         assert!(
             rig.shadow_bytes * 3 < rig.plain_bytes,
             "at {}x{}, {} bytes with scrolls and {} without",
@@ -148,6 +177,11 @@ async fn the_screen_equals_the_frame_for_the_apps_own_frames() {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// The text on the screen the shadow backend's bytes left.
+fn screen_text(rig: &Rig) -> String {
+    rig.shadow_vt.cells.iter().map(|cell| cell.symbol.as_str()).collect()
 }
 
 /// The app's frames with emoji whose cells a terminal may count otherwise
