@@ -22,7 +22,7 @@ use ratatui::Terminal;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme;
-use crate::ui::markdown::{table_cells, table_role, TableRole};
+use crate::ui::markdown::{table_cells, table_role, TableRole, TABLE_MAX_CELLS};
 use crate::ui::text::{cell_width, paint_line, push_stripped, strip_escapes, Selection, WideBreak, TAB_WIDTH};
 
 /// Frames go through one large buffer per flush: bare `Stdout` is
@@ -228,16 +228,18 @@ impl LineCells {
     fn measure(lines: &[Line<'static>]) -> Self {
         let mut seen = SpanCells::default();
         let mut cells_of = |line| u32::try_from(line_cells_seen(line, &mut seen)).unwrap_or(u32::MAX >> 1).min(u32::MAX >> 1);
+        // A table wider than the cap never fits (see `narrow_table`).
+        let table = |cells: u32| TABLE_HIDES | if cells as usize > TABLE_MAX_CELLS { u32::MAX >> 1 } else { cells };
         let cells: Box<[u32]> = lines
             .iter()
             .enumerate()
             .map(|(index, line)| match table_role(line) {
                 None => cells_of(line),
                 Some(TableRole::Row) => 0,
-                Some(TableRole::Rule) => TABLE_HIDES | cells_of(line),
+                Some(TableRole::Rule) => table(cells_of(line)),
                 Some(TableRole::Header) => {
                     let rule = lines.get(index + 1).filter(|next| table_role(next) == Some(TableRole::Rule));
-                    TABLE_HIDES | cells_of(rule.unwrap_or(line))
+                    table(cells_of(rule.unwrap_or(line)))
                 }
             })
             .collect();
@@ -2548,9 +2550,14 @@ fn wrap_lines_into(
                 joined.push_str(&span.content);
             }
             let chars = joined.chars().count();
+            let start = (logical_start, logical_byte);
+            // A table with no body yet (one still streaming its first row)
+            // shows its header's cells, as an unlabeled row.
+            let bodiless = || lines.get(index + 2).and_then(|line| table_role(line)) != Some(TableRole::Row);
             if role == TableRole::Row {
-                let start = (logical_start, logical_byte);
                 wrap_table_row(line, &joined, labels, width, start, &mut units, out, maps);
+            } else if role == TableRole::Header && bodiless() {
+                wrap_table_row(line, &joined, &[], width, start, &mut units, out, maps);
             }
             logical_start += chars + 1;
             logical_byte += joined.len() + 1;
@@ -2683,7 +2690,8 @@ fn wrap_lines_into(
 /// is then wrapped as any other lines are, each in one row.
 fn narrow_table(lines: &[Line<'static>], header: usize, width: usize) -> Option<Vec<String>> {
     let rule = lines.get(header + 1).filter(|next| table_role(next) == Some(TableRole::Rule))?;
-    if line_cells_seen(rule, &mut SpanCells::default()) <= width {
+    let cells = line_cells_seen(rule, &mut SpanCells::default());
+    if cells <= width && cells <= TABLE_MAX_CELLS {
         return None;
     }
     let text = lines_to_plain(std::slice::from_ref(&lines[header]));
@@ -3828,6 +3836,16 @@ mod tests {
             }
         }
         set_chunk_lines(None);
+        // A table wider than the cap is sized below its wrap even at widths
+        // past the cap, where it still reads as labeled lines.
+        let wide = format!("| a | b |\n|---|---|\n| {} | c |\n| d | e |\n", "x".repeat(TABLE_MAX_CELLS));
+        for width in [80, 2_000, u16::MAX] {
+            let mut block = Block::new(BlockKind::Assistant, crate::ui::markdown::render(&wide));
+            let estimate = block.measure(width);
+            block.ensure_cache(width);
+            assert!(estimate <= block.wrapped_height(), "at {width}: {estimate} > {}", block.wrapped_height());
+            assert!(text(&block.cache).contains(&"• a: d".to_string()), "at {width}");
+        }
     }
 
     /// What each copy path gives for a table and a link: the block's copy,

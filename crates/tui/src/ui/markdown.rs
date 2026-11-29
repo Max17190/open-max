@@ -30,6 +30,10 @@ pub const TABLE_HEADER: Style = Style::new().remove_modifier(Modifier::SLOW_BLIN
 pub const TABLE_RULE: Style = Style::new().remove_modifier(Modifier::RAPID_BLINK);
 pub const TABLE_ROW: Style = Style::new().remove_modifier(Modifier::HIDDEN);
 
+/// The widest table drawn as a table, in cells, far wider than a terminal's
+/// row in practice: a wider one reads as labeled lines at every width.
+pub const TABLE_MAX_CELLS: usize = 1024;
+
 /// The spaces that pad a table's cell to its column's width, and the two
 /// between columns. Both paint as the terminal's own colors; they differ
 /// from every style a cell's text takes, so the wrapper tells a cell's text
@@ -89,7 +93,7 @@ pub fn table_cells(line: &Line<'_>) -> Vec<std::ops::Range<usize>> {
 /// the source lines of a table not yet ended. Both the batch [`render`] and
 /// the incremental [`StreamingMarkdown`] drive lines through [`push_line`]
 /// with this state, so their output is identical by construction.
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct LineState {
     in_fence: bool,
     /// Lines that may be a table's, held until it ends: its columns are as
@@ -104,12 +108,7 @@ pub struct LineState {
 /// [`flush`].
 pub fn push_line(raw: &str, st: &mut LineState, out: &mut Vec<Line<'static>>) {
     if !st.table.is_empty() {
-        let continues = if st.table.len() == 1 {
-            delimiter_row(raw).is_some_and(|aligns| aligns.len() == split_cells(&st.table[0]).len())
-        } else {
-            is_table_row(raw)
-        };
-        if continues {
+        if continues_table(&st.table, raw) {
             st.table.push(raw.to_string());
             return;
         }
@@ -125,16 +124,47 @@ pub fn push_line(raw: &str, st: &mut LineState, out: &mut Vec<Line<'static>>) {
 /// Render what `st` holds onto `out`: a table, or a line that turned out not
 /// to start one.
 pub fn flush(st: &mut LineState, out: &mut Vec<Line<'static>>) {
-    match st.table.len() {
-        0 => {}
-        1 => {
-            let held = std::mem::take(&mut st.table);
-            out.extend(render_line(&held[0], st));
+    render_held(&st.table, out);
+    st.table.clear();
+}
+
+/// Whether `raw` belongs to the table whose lines so far are `held`: the
+/// delimiter row under a header, with as many cells, or any row after it.
+fn continues_table(held: &[impl AsRef<str>], raw: &str) -> bool {
+    match held {
+        [] => false,
+        [header] => delimiter_row(raw).is_some_and(|aligns| aligns.len() == split_cells(header.as_ref()).len()),
+        _ => is_table_row(raw),
+    }
+}
+
+/// Render held table lines onto `out`: a table, or a line that turned out
+/// not to start one. A held line is a table row, which starts with a pipe,
+/// so it never opens or closes a fence and renders the same in any state.
+fn render_held(held: &[impl AsRef<str>], out: &mut Vec<Line<'static>>) {
+    match held {
+        [] => {}
+        [line] => out.extend(render_line(line.as_ref(), &mut LineState::default())),
+        rows => render_table(rows, out),
+    }
+}
+
+/// The uncommitted tail, the lines `st` holds and then `partial`, onto
+/// `out`, as pushing `partial` and flushing would render them, read from
+/// `st` without copying the table it holds.
+fn render_tail(st: &LineState, partial: &str, out: &mut Vec<Line<'static>>) {
+    let mut rows: Vec<&str> = st.table.iter().map(String::as_str).collect();
+    let mut after = None;
+    if !partial.is_empty() {
+        if continues_table(&rows, partial) || (rows.is_empty() && !st.in_fence && is_table_row(partial)) {
+            rows.push(partial);
+        } else {
+            after = Some(partial);
         }
-        _ => {
-            render_table(&st.table, out);
-            st.table.clear();
-        }
+    }
+    render_held(&rows, out);
+    if let Some(line) = after {
+        out.extend(render_line(line, &mut LineState { in_fence: st.in_fence, table: Vec::new() }));
     }
 }
 
@@ -279,8 +309,8 @@ fn cells_of(text: &str) -> usize {
 /// Each line is marked with its part (see [`table_role`]); the wrapper lays
 /// the table out at the transcript's width, as drawn when it fits and as
 /// labeled lines when it does not.
-fn render_table(rows: &[String], out: &mut Vec<Line<'static>>) {
-    let aligns = delimiter_row(&rows[1]).unwrap_or_default();
+fn render_table(rows: &[impl AsRef<str>], out: &mut Vec<Line<'static>>) {
+    let aligns = delimiter_row(rows[1].as_ref()).unwrap_or_default();
     let columns = aligns.len();
     let render_row = |raw: &str, base: Style| -> Vec<Vec<Span<'static>>> {
         let mut cells = split_cells(raw);
@@ -290,8 +320,8 @@ fn render_table(rows: &[String], out: &mut Vec<Line<'static>>) {
             .map(|cell| inline(cell, base).into_iter().filter(|span| !span.content.is_empty()).collect())
             .collect()
     };
-    let mut body = vec![render_row(&rows[0], Style::default().add_modifier(Modifier::BOLD))];
-    body.extend(rows[2..].iter().map(|raw| render_row(raw, Style::default())));
+    let mut body = vec![render_row(rows[0].as_ref(), Style::default().add_modifier(Modifier::BOLD))];
+    body.extend(rows[2..].iter().map(|raw| render_row(raw.as_ref(), Style::default())));
     let span_cells = |cell: &[Span<'static>]| cell.iter().map(|span| cells_of(&span.content)).sum::<usize>();
     let mut widths = vec![1usize; columns];
     for row in &body {
@@ -300,12 +330,23 @@ fn render_table(rows: &[String], out: &mut Vec<Line<'static>>) {
         }
     }
     let gap = || Span::styled("  ", TABLE_GAP);
+    let rule_style = Style::default().fg(theme::DIM);
     let mut rule = vec![Span::styled("", TABLE_RULE)];
-    for (column, width) in widths.iter().enumerate() {
-        if column > 0 {
-            rule.push(gap());
+    // A table wider than any row is never drawn aligned, so it is not
+    // padded: padding every row to a very wide cell would hold far more
+    // than the table's text. Its rule is one cell wider than the cap, which
+    // tells the wrapper so.
+    let natural = widths.iter().sum::<usize>() + 2 * columns.saturating_sub(1);
+    let padded = natural <= TABLE_MAX_CELLS;
+    if padded {
+        for (column, width) in widths.iter().enumerate() {
+            if column > 0 {
+                rule.push(gap());
+            }
+            rule.push(Span::styled("─".repeat(*width), rule_style));
         }
-        rule.push(Span::styled("─".repeat(*width), Style::default().fg(theme::DIM)));
+    } else {
+        rule.push(Span::styled("─".repeat(TABLE_MAX_CELLS + 1), rule_style));
     }
     for (index, row) in body.into_iter().enumerate() {
         let marker = if index == 0 { TABLE_HEADER } else { TABLE_ROW };
@@ -314,7 +355,7 @@ fn render_table(rows: &[String], out: &mut Vec<Line<'static>>) {
             if column > 0 {
                 spans.push(gap());
             }
-            let pad = widths[column] - span_cells(&cell);
+            let pad = if padded { widths[column] - span_cells(&cell) } else { 0 };
             let (before, after) = match aligns[column] {
                 Align::Left => (0, pad),
                 Align::Right => (pad, 0),
@@ -412,12 +453,8 @@ impl StreamingMarkdown {
         self.partial_wrapped.clear();
         let partial = &text[self.committed_bytes..];
         if !partial.is_empty() || !self.state.table.is_empty() {
-            let mut tmp = self.state.clone();
             let mut tail = Vec::new();
-            if !partial.is_empty() {
-                push_line(partial, &mut tmp, &mut tail);
-            }
-            flush(&mut tmp, &mut tail);
+            render_tail(&self.state, partial, &mut tail);
             self.partial_wrapped = wrap_lines(&tail, width);
         }
 
@@ -927,6 +964,35 @@ mod tests {
         assert_eq!(rows_at(table, 40)[2], "  What changed: builds the key once");
         // A header with no delimiter row under it is a line of text.
         assert_eq!(plain(&render("| not | a table |\nprose")), ["| not | a table |", "prose"]);
+    }
+
+    /// A table with a header and no body (as one is until its first row
+    /// streams in) shows its header's cells at any width, never nothing.
+    #[test]
+    fn a_table_with_no_body_shows_its_header_at_any_width() {
+        let table = "| Long column name | Other |\n|---|---|\n";
+        assert_eq!(rows_at(table, 80), ["Long column name  Other", "────────────────  ─────"]);
+        assert_eq!(rows_at(table, 20), ["• Long column name", "  Other"]);
+    }
+
+    /// A table far wider than any row is not padded, so its lines hold
+    /// about what its source does however wide one cell is, and it reads
+    /// as labeled lines at every width, the widest a row can be included.
+    #[test]
+    fn a_table_wider_than_any_row_holds_its_text_and_reads_as_labeled_lines() {
+        let mut source = format!("| key | value |\n|---|---|\n| {} | wide |\n", "x".repeat(5_000));
+        for row in 0..200 {
+            source.push_str(&format!("| k{row} | v{row} |\n"));
+        }
+        let lines = render(&source);
+        let held: usize = lines.iter().flat_map(|line| &line.spans).map(|span| span.content.len()).sum();
+        assert!(held < source.len() + 4 * TABLE_MAX_CELLS, "{held} bytes held for {} of source", source.len());
+        for width in [80, u16::MAX] {
+            let rows = wrap_lines(&lines, width);
+            let text = plain(&rows);
+            assert!(text.contains(&"• key: k0".to_string()), "at {width}: {:?}", &text[text.len() - 3..]);
+            assert!(text.contains(&"  value: v199".to_string()), "at {width}");
+        }
     }
 
     #[test]
