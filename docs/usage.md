@@ -244,8 +244,12 @@ not in the prompt or whose command passes when Open Max runs it again itself
 (for at most 120 seconds, through the project's permission rules and
 `pre_tool_use` hooks), keeps a difference of reading aside as information, and
 sends what is left, at most five, with the output it just got, to the run's own
-session in one message, once. That session's end stands: the run exits with its
-status, and the commands are run once more and recorded as passing or not. Every
+session in one message. After that turn finishes, Open Max runs those commands
+again to verify the fixes; if that turn exited 0 and any command still fails, it
+sends only the still-failing commands and their fresh output back to the run's
+own session one final time (with no second checker session) and runs them once
+more to record the final pass/fail status. That session's final end stands and
+the run exits with its status. Every
 verdict and rerun output log is kept in `~/.openmax/checks/<id>/` while the
 temporary snapshot copy is removed once the check finishes; stderr has a line for
 each step. A run in another mode is not checked.

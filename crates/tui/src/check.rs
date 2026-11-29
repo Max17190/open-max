@@ -8,8 +8,11 @@
 //! started, puts every file of the project back as the author left it, drops
 //! each objection that does not quote the request or does not fail again when
 //! the harness runs its command itself, and hands what is left to the author's
-//! own session once, with the output the harness just got. The author's second
-//! end stands, and the run exits with the author's status. A signal or a closed
+//! own session with the output the harness just got. After that turn finishes,
+//! the harness re-runs the handed-back commands; if the turn exited 0 and any
+//! command still fails, it sends only the still-failing commands back one final
+//! time (with no second checker session) and re-runs them once more. The
+//! author's final end stands, and the run exits with the author's status. A signal or a closed
 //! output stops the check as it stops any other work, and the restore still
 //! runs.
 //!
@@ -2238,16 +2241,65 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         return code;
     }
 
-    // The hand-back: once, in the author's own session.
+    // The hand-back: in the author's own session, with at most one deterministic
+    // re-verify follow-up if any previously reported command still fails.
     let message = handback(&failures, &readings, &ended);
     eprintln!("openmax: check: handing {} objection{} back to the author", failures.len(), if failures.len() == 1 { "" } else { "s" });
     record["handed_back"] = json!(message);
-    let second = run_session(&core, &mut rx, &turn(&args, message, Some(author.clone())), None).await;
+    let mut final_code = run_session(&core, &mut rx, &turn(&args, message, Some(author.clone())), None).await;
     if !crate::signalled() && !failures.is_empty() {
-        last_look(&core, &project, &author, &skip, &checkers, &kept, &failures, &args.quit, &mut record).await;
+        let still_failing = last_look(
+            &core,
+            &project,
+            &author,
+            &skip,
+            &checkers,
+            &kept,
+            &failures,
+            &args.quit,
+            &mut record,
+            "final",
+            "last re-run",
+            "last_re_run",
+            "second",
+        )
+        .await;
+        if final_code == 0 && !crate::signalled() && !still_failing.is_empty() {
+            while core.is_running(&author) && !crate::signalled() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if !crate::signalled() {
+                let reverify = reverify_handback(&still_failing);
+                eprintln!(
+                    "openmax: check: handing {} still-failing objection{} back to the author",
+                    still_failing.len(),
+                    if still_failing.len() == 1 { "" } else { "s" }
+                );
+                record["second_handed_back"] = json!(reverify);
+                final_code = run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone())), None).await;
+                if !crate::signalled() {
+                    let _ = last_look(
+                        &core,
+                        &project,
+                        &author,
+                        &skip,
+                        &checkers,
+                        &kept,
+                        &still_failing,
+                        &args.quit,
+                        &mut record,
+                        "final-2",
+                        "final re-run",
+                        "final_re_run",
+                        "final",
+                    )
+                    .await;
+                }
+            }
+        }
     }
     save(&kept, &record);
-    if crate::stopped_by_a_signal() { crate::quit_status() } else { second }
+    if crate::stopped_by_a_signal() { crate::quit_status() } else { final_code }
 }
 
 /// Read the checker's `objections.jsonl` only if it is a regular file (never a
@@ -2271,9 +2323,22 @@ fn read_objections(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// An objection that the harness reproduced: the objection, then how its
-/// command exited and what it printed.
-type Failure = (Value, Option<i32>, String);
+#[derive(Clone, Copy)]
+enum FailOutcome {
+    Exited(i32),
+    Signalled,
+    TimedOut,
+}
+
+impl FailOutcome {
+    fn from_status(status: Option<i32>) -> Self {
+        status.map_or(Self::Signalled, Self::Exited)
+    }
+}
+
+/// An objection that the harness reproduced: the objection, how its command
+/// failed, and what it printed.
+type Failure = (Value, FailOutcome, String);
 
 /// Keep the objections in `lines` whose quote is the request's and whose
 /// command fails again in the harness's hands, at most `KEPT`, and the
@@ -2334,7 +2399,7 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
                         "dropped: its command passed".into()
                     }
                     Some(Ran::Exited(status, output)) => {
-                        failures.push((objection.clone(), status, output));
+                        failures.push((objection.clone(), FailOutcome::from_status(status), output));
                         "kept".into()
                     }
                 }
@@ -2355,9 +2420,29 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
     (failures, readings)
 }
 
-/// The one message the author gets: each reproduced objection with the
-/// output the harness got, the readings as information, and what the check
-/// ended that the author had left running.
+#[cold]
+fn push_failures(message: &mut String, failures: &[Failure]) {
+    for (n, (objection, outcome, output)) in failures.iter().enumerate() {
+        let status = match outcome {
+            FailOutcome::Exited(s) => format!("exited with status {s} and printed"),
+            FailOutcome::TimedOut => "timed out and printed".to_string(),
+            FailOutcome::Signalled => "was ended by a signal and printed".to_string(),
+        };
+        let quote = one_space(&field(objection, "quote"));
+        let says = if quote.is_empty() { String::new() } else { format!(" The request says: \"{quote}\".") };
+        message.push_str(&format!(
+            "\n\n{}.{says}\n`{}` {status}:\n```\n{}\n```\nThe check expected: {}",
+            n + 1,
+            field(objection, "command"),
+            output.trim_end(),
+            one_space(&field(objection, "expected"))
+        ));
+    }
+}
+
+/// The message the author gets after the initial check: each reproduced
+/// objection with the output the harness got, the readings as information, and
+/// what the check ended that the author had left running.
 #[cold]
 #[inline(never)]
 fn handback(failures: &[Failure], readings: &[Value], ended: &[&(i32, String)]) -> String {
@@ -2365,13 +2450,7 @@ fn handback(failures: &[Failure], readings: &[Value], ended: &[&(i32, String)]) 
     let mut message = String::new();
     if !failures.is_empty() {
         message.push_str(parts[0]);
-        for (n, (objection, status, output)) in failures.iter().enumerate() {
-            let status = status.map_or("was ended by a signal".to_string(), |s| format!("exited with status {s}"));
-            let quote = one_space(&field(objection, "quote"));
-            let says = if quote.is_empty() { String::new() } else { format!(" The request says: \"{quote}\".") };
-            message.push_str(&format!("\n\n{}.{says}\n`{}` {status} and printed:\n```\n{}\n```\nThe check expected: {}",
-                n + 1, field(objection, "command"), output.trim_end(), one_space(&field(objection, "expected"))));
-        }
+        push_failures(&mut message, failures);
         if !readings.is_empty() {
             message.push_str(&format!("\n\n{}", parts[1]));
             for reading in readings {
@@ -2391,6 +2470,22 @@ fn handback(failures: &[Failure], readings: &[Value], ended: &[&(i32, String)]) 
     message.trim().to_string()
 }
 
+/// Follow-up hand-back when one or more previously reported commands still fail
+/// after the author's first fix turn: shows only the still-failing commands and
+/// their fresh output from `last_look`.
+#[cold]
+#[inline(never)]
+fn reverify_handback(failures: &[Failure]) -> String {
+    let parts: Vec<&str> = HANDBACK.split("\n%%\n").map(str::trim).collect();
+    let mut message = String::new();
+    if !failures.is_empty() {
+        message.push_str(parts[4]);
+        push_failures(&mut message, failures);
+        message.push_str(&format!("\n\n{}", parts[5]));
+    }
+    message.trim().to_string()
+}
+
 /// Whether a final rerun command genuinely passed (exited cleanly without
 /// reproducing the objection; timeouts and stops are never passing).
 fn final_passed(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
@@ -2401,38 +2496,58 @@ fn final_passed(ran: &Ran, observed: &str, out: Option<&Path>) -> bool {
     }
 }
 
-/// At the author's second end, run the handed-back commands once more and
-/// record which now pass, then put the tree back as the author left it.
+/// Run `failures`'s commands once more after an author turn, record which now
+/// pass, put the tree back as the author left it, and return every objection
+/// whose command still failed (excluding commands skipped by permissions/hooks,
+/// stopped by a signal, or unrun).
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], mark: &Mark, kept: &Path, failures: &[Failure], quit: &Arc<Notify>, record: &mut Value) {
-    let second_snap_dir = kept.join("second-end");
-    let mut second_cleanup = SnapshotCleanup::new(second_snap_dir.clone());
+async fn last_look(
+    core: &Core,
+    project: &Path,
+    author: &str,
+    skip: &[PathBuf],
+    mark: &Mark,
+    kept: &Path,
+    failures: &[Failure],
+    quit: &Arc<Notify>,
+    record: &mut Value,
+    tag: &str,
+    guard_key: &str,
+    result_key: &str,
+    end_label: &str,
+) -> Vec<Failure> {
+    let snap_dir = kept.join(format!("{end_label}-end"));
+    let mut snap_cleanup = SnapshotCleanup::new(snap_dir.clone());
     let take = {
-        let (root, skip, copy) = (project.to_path_buf(), skip.to_vec(), second_snap_dir);
+        let (root, skip, copy) = (project.to_path_buf(), skip.to_vec(), snap_dir);
         move || scan(&root, &skip, MAX_FILES).ok_or_else(|| "the tree could not be listed".to_string()).and_then(|tree| snapshot(&root, tree, copy))
     };
     let snap = match crate::until_stopped(quit.notified(), &mut None, take).await {
         Some(Ok(snap)) if !crate::signalled() => Arc::new(snap),
-        Some(Err(why)) => return eprintln!("openmax: check: the commands were not run again: {why}"),
-        _ => return,
+        Some(Err(why)) => {
+            eprintln!("openmax: check: the commands were not run again: {why}");
+            return Vec::new();
+        }
+        _ => return Vec::new(),
     };
     let mut passing = Vec::new();
+    let mut still_failing = Vec::new();
     let (mut all_stopped, mut all_fixed, mut all_failed) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for (n, (objection, ..)) in failures.iter().enumerate() {
         let command = field(objection, "command");
         let ok = allowed(core, project, author, &command, mark, quit).await;
         let (ran, out_path) = if ok {
-            let out = kept.join(format!("final-{}.out", n + 1));
+            let out = kept.join(format!("{tag}-{}.out", n + 1));
             let r = rerun(project, &command, mark, &out, quit).await;
             (Some(r), Some(out))
         } else {
             (None, None)
         };
-        let (s, fx, _, fl) = guard_once(mark, project, &snap, skip, "last re-run").await;
+        let (s, fx, _, fl) = guard_once(mark, project, &snap, skip, guard_key).await;
         if !fl.is_empty() {
-            second_cleanup.keep();
+            snap_cleanup.keep();
         }
         all_stopped.extend(s);
         all_fixed.extend(fx);
@@ -2442,21 +2557,33 @@ async fn last_look(core: &Core, project: &Path, author: &str, skip: &[PathBuf], 
             None => passing.push(json!({ "command": command, "passes": false, "skipped": "refused by permission rule or hook" })),
             Some(Ran::Stopped) => break,
             Some(Ran::Unrun(why)) => passing.push(json!({ "command": command, "passes": false, "skipped": why })),
-            Some(ran) => {
+            Some(Ran::TimedOut) => {
+                passing.push(json!({ "command": command, "passes": false, "timed_out": true }));
+                still_failing.push((objection.clone(), FailOutcome::TimedOut, "command timed out".to_string()));
+            }
+            Some(ran @ Ran::Exited(..)) => {
                 let passes = final_passed(&ran, &field(objection, "observed"), out_path.as_deref());
-                passing.push(json!({ "command": command, "passes": passes, "timed_out": matches!(ran, Ran::TimedOut) }));
+                passing.push(json!({ "command": command, "passes": passes, "timed_out": false }));
+                if let (false, Ran::Exited(status, output)) = (passes, ran) {
+                    still_failing.push((objection.clone(), FailOutcome::from_status(status), output));
+                }
             }
         }
     }
-    second_cleanup.clean().await;
-    record["last re-run"] = json!({
+    snap_cleanup.clean().await;
+    record[guard_key] = json!({
         "stopped": all_stopped,
         "put_back": all_fixed.into_iter().collect::<Vec<_>>(),
         "not_put_back": all_failed.into_iter().collect::<Vec<_>>(),
     });
     let now = passing.iter().filter(|p| p["passes"] == true).count();
-    eprintln!("openmax: check: after the author's second end, {now} of {} command{} pass", failures.len(), if failures.len() == 1 { "" } else { "s" });
-    record["last_re_run"] = json!(passing);
+    eprintln!(
+        "openmax: check: after the author's {end_label} end, {now} of {} command{} pass",
+        failures.len(),
+        if failures.len() == 1 { "" } else { "s" }
+    );
+    record[result_key] = json!(passing);
+    still_failing
 }
 
 #[cfg(test)]
@@ -3092,5 +3219,39 @@ mod tests {
         assert!(!truncated && bytes == b"ok\n", "truncated={truncated} bytes={bytes:?}");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reverify_handback_formats_only_still_failing_commands_and_timeouts() {
+        assert!(reverify_handback(&[]).is_empty());
+        let failing: Vec<Failure> = vec![
+            (
+                json!({
+                    "quote": "return 42",
+                    "command": "cat out.txt; grep -q 42 out.txt",
+                    "expected": "42",
+                    "observed": "41",
+                    "kind": "fails"
+                }),
+                FailOutcome::Exited(1),
+                "41\n".to_string(),
+            ),
+            (
+                json!({
+                    "quote": "finish promptly",
+                    "command": "sleep 200",
+                    "expected": "completes in 1s",
+                    "observed": "timeout",
+                    "kind": "fails"
+                }),
+                FailOutcome::TimedOut,
+                "command timed out".to_string(),
+            ),
+        ];
+        let msg = reverify_handback(&failing);
+        assert!(msg.starts_with("After your edits, the harness re-ran"), "{msg}");
+        assert!(msg.contains("`cat out.txt; grep -q 42 out.txt` exited with status 1 and printed:\n```\n41\n```"), "{msg}");
+        assert!(msg.contains("`sleep 200` timed out and printed:\n```\ncommand timed out\n```"), "{msg}");
+        assert!(msg.contains("Fix every remaining defect"), "{msg}");
     }
 }
