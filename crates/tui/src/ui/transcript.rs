@@ -22,7 +22,8 @@ use ratatui::Terminal;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme;
-use crate::ui::text::{cell_width, paint_line, push_stripped, strip_escapes, Selection, TAB_WIDTH};
+use crate::ui::markdown::{table_cells, table_role, TableRole};
+use crate::ui::text::{cell_width, paint_line, push_stripped, strip_escapes, Selection, WideBreak, TAB_WIDTH};
 
 /// Frames go through one large buffer per flush: bare `Stdout` is
 /// line-buffered at 1 KiB, which turns a busy streaming frame into dozens of
@@ -164,7 +165,10 @@ fn chunk(lines: &[Line<'static>]) -> Option<Box<[Chunk]>> {
     // Lines and bytes in the chunk being filled.
     let (mut held_lines, mut held_bytes) = (size, CHUNK_BYTES);
     for (line_index, line) in lines.iter().enumerate() {
-        if held_lines >= size || held_bytes >= CHUNK_BYTES {
+        // A table's lines stay in one chunk: its rows are laid out by its
+        // header (see `wrap_lines_into`).
+        let in_table = matches!(table_role(line), Some(TableRole::Rule | TableRole::Row));
+        if (held_lines >= size || held_bytes >= CHUNK_BYTES) && !in_table {
             (held_lines, held_bytes) = (0, 0);
             chunks.push(Chunk {
                 line: line_index,
@@ -212,29 +216,42 @@ struct LineCells {
     widest: u32,
 }
 
+/// Set on the measured cells of a table's header and rule, which hold the
+/// table's width: wider than the row, the table is laid out as labeled
+/// lines (see [`wrap_table_row`]), where its header and rule take no row.
+const TABLE_HIDES: u32 = 1 << 31;
+
 impl LineCells {
+    /// A table's body row counts no cells: it takes one row where the table
+    /// fits and at least one where it does not, so its estimate is a row
+    /// either way. Its header and rule count the table's width, flagged.
     fn measure(lines: &[Line<'static>]) -> Self {
         let mut seen = SpanCells::default();
+        let mut cells_of = |line| u32::try_from(line_cells_seen(line, &mut seen)).unwrap_or(u32::MAX >> 1).min(u32::MAX >> 1);
         let cells: Box<[u32]> = lines
             .iter()
-            .map(|line| u32::try_from(line_cells_seen(line, &mut seen)).unwrap_or(u32::MAX))
+            .enumerate()
+            .map(|(index, line)| match table_role(line) {
+                None => cells_of(line),
+                Some(TableRole::Row) => 0,
+                Some(TableRole::Rule) => TABLE_HIDES | cells_of(line),
+                Some(TableRole::Header) => {
+                    let rule = lines.get(index + 1).filter(|next| table_role(next) == Some(TableRole::Rule));
+                    TABLE_HIDES | cells_of(rule.unwrap_or(line))
+                }
+            })
             .collect();
-        let widest = cells.iter().copied().max().unwrap_or(0);
+        let widest = cells.iter().map(|cells| cells & !TABLE_HIDES).max().unwrap_or(0);
         Self { cells, widest }
     }
 
     /// Rows these lines wrap to at `width` columns, never more than
     /// `wrap_lines_mapped` produces: a row holds at most `width` measured
-    /// cells and a line takes at least one row. Exact when every line fits,
-    /// which is the common case and costs no per-line work.
+    /// cells and a line takes at least one row, but a table's header and
+    /// rule none when the table is wider than the row. Exact when every line
+    /// fits, which is the common case and costs no per-line work.
     fn rows(&self, width: usize) -> usize {
-        if self.widest as usize <= width {
-            return self.cells.len();
-        }
-        self.cells
-            .iter()
-            .map(|&cells| (cells as usize).div_ceil(width).max(1))
-            .sum()
+        self.rows_in(0..self.cells.len(), width)
     }
 
     /// [`Self::rows`] for the source lines `lines` alone.
@@ -244,7 +261,14 @@ impl LineCells {
         }
         self.cells[lines]
             .iter()
-            .map(|&cells| (cells as usize).div_ceil(width).max(1))
+            .map(|&cells| {
+                let measured = (cells & !TABLE_HIDES) as usize;
+                if cells & TABLE_HIDES != 0 {
+                    usize::from(measured <= width)
+                } else {
+                    measured.div_ceil(width).max(1)
+                }
+            })
             .sum()
     }
 }
@@ -2351,14 +2375,46 @@ fn wrap_lines_mapped(
 }
 
 /// One grapheme of a line the wrapper splits: where it starts in the line,
-/// in chars and bytes, the cells it paints, and whether it is whitespace a
-/// row may break after.
+/// in chars and bytes, the cells it paints, whether it is whitespace a row
+/// may break after, and how it breaks beside another wide character.
 #[derive(Clone, Copy)]
 struct Unit {
     char_start: usize,
     byte_start: usize,
     width: usize,
     space: bool,
+    wide: WideBreak,
+}
+
+/// Where the row that starts at unit `start` ends, cutting no further than
+/// `limit`, in a row of `avail` cells: at the last break that fits, after a
+/// space (not the row's first unit) or between two wide characters that may
+/// break (see [`WideBreak`]), or, when none fits, after the last unit that
+/// does, and after at least one.
+fn next_cut(units: &[Unit], start: usize, limit: usize, avail: usize) -> usize {
+    let mut used = 0usize;
+    let mut end = start;
+    let mut last_break: Option<usize> = None;
+    while end < limit {
+        let unit = units[end];
+        if used + unit.width > avail {
+            break;
+        }
+        if unit.space {
+            if end > start {
+                last_break = Some(end + 1);
+            }
+        } else if end + 1 < limit && unit.wide.between(units[end + 1].wide) {
+            last_break = Some(end + 1);
+        }
+        used += unit.width;
+        end += 1;
+    }
+    if end == limit {
+        limit
+    } else {
+        last_break.unwrap_or(end.max(start + 1))
+    }
 }
 
 /// Call `f` with the graphemes of `text` in order and the byte offset of
@@ -2476,7 +2532,30 @@ fn wrap_lines_into(
     // graphemes of a line that is not all ASCII.
     let mut joined = String::new();
     let mut units: Vec<Unit> = Vec::new();
-    for line in lines {
+    // The labels of the table being wrapped, where it is wider than the
+    // row; none outside a table and where the table fits.
+    let mut narrow: Option<Vec<String>> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let role = table_role(line);
+        match role {
+            Some(TableRole::Header) => narrow = narrow_table(lines, index, width),
+            Some(_) => {}
+            None => narrow = None,
+        }
+        if let (Some(role), Some(labels)) = (role, &narrow) {
+            joined.clear();
+            for span in &line.spans {
+                joined.push_str(&span.content);
+            }
+            let chars = joined.chars().count();
+            if role == TableRole::Row {
+                let start = (logical_start, logical_byte);
+                wrap_table_row(line, &joined, labels, width, start, &mut units, out, maps);
+            }
+            logical_start += chars + 1;
+            logical_byte += joined.len() + 1;
+            continue;
+        }
         let plain: &str = match line.spans.as_slice() {
             [] => "",
             [span] => &span.content,
@@ -2561,56 +2640,13 @@ fn wrap_lines_into(
                 first_row = false;
             }
         } else {
-            units.clear();
-            let mut chars = 0usize;
-            for_each_grapheme(plain, |byte_start, grapheme| match grapheme {
-                Grapheme::Ascii(bytes) => {
-                    units.extend(bytes.iter().enumerate().map(|(i, &byte)| Unit {
-                        char_start: chars + i,
-                        byte_start: byte_start + i,
-                        width: ascii_cells(byte),
-                        space: (byte as char).is_whitespace(),
-                    }));
-                    chars += bytes.len();
-                }
-                Grapheme::Cluster(cluster) => {
-                    units.push(Unit {
-                        char_start: chars,
-                        byte_start,
-                        width: cell_width(cluster),
-                        space: cluster.chars().all(char::is_whitespace),
-                    });
-                    chars += cluster.chars().count();
-                }
-            });
-            line_chars = chars;
-
+            line_chars = line_units(plain, &mut units);
+            let chars = line_chars;
             let mut start = 0usize;
             let mut first_row = true;
             while start < units.len() {
                 let avail = if first_row { width } else { width - indent };
-                let mut used = 0usize;
-                let mut end = start;
-                let mut last_space: Option<usize> = None;
-                while end < units.len() {
-                    let unit = units[end];
-                    if used + unit.width > avail {
-                        break;
-                    }
-                    if unit.space {
-                        last_space = Some(end);
-                    }
-                    used += unit.width;
-                    end += 1;
-                }
-                let cut = if end == units.len() {
-                    end
-                } else {
-                    match last_space {
-                        Some(space) if space > start => space + 1,
-                        _ => end.max(start + 1),
-                    }
-                };
+                let cut = next_cut(&units, start, units.len(), avail);
                 let (from_char, from_byte) = (units[start].char_start, units[start].byte_start);
                 let (to_char, to_byte) = match units.get(cut) {
                     Some(unit) => (unit.char_start, unit.byte_start),
@@ -2640,6 +2676,123 @@ fn wrap_lines_into(
         logical_start += line_chars + 1;
         logical_byte += plain.len() + 1;
     }
+}
+
+/// The labels of the table whose header is `lines[header]`, its header's
+/// cells, when the table is wider than `width`; none when it fits, and it
+/// is then wrapped as any other lines are, each in one row.
+fn narrow_table(lines: &[Line<'static>], header: usize, width: usize) -> Option<Vec<String>> {
+    let rule = lines.get(header + 1).filter(|next| table_role(next) == Some(TableRole::Rule))?;
+    if line_cells_seen(rule, &mut SpanCells::default()) <= width {
+        return None;
+    }
+    let text = lines_to_plain(std::slice::from_ref(&lines[header]));
+    Some(table_cells(&lines[header]).into_iter().map(|cell| text[cell].to_string()).collect())
+}
+
+/// Wrap a table's body row `line`, whose text is `plain`, as labeled lines
+/// for a table wider than `width`: each cell with text on a line of its
+/// own after its column's header, the first behind a bullet, a long cell
+/// wrapping under its own text. The bullet and labels are chrome, like an
+/// indent: each row maps to its cell's text alone, so a selection and a
+/// copy carry the row's text as the table holds it.
+#[allow(clippy::too_many_arguments)]
+fn wrap_table_row(
+    line: &Line<'static>,
+    plain: &str,
+    labels: &[String],
+    width: usize,
+    (logical_start, logical_byte): (usize, usize),
+    units: &mut Vec<Unit>,
+    out: &mut Vec<Line<'static>>,
+    maps: &mut Vec<Option<CachedLineMap>>,
+) {
+    let chars = line_units(plain, units);
+    let char_at = |unit: usize| units.get(unit).map_or(chars, |unit| unit.char_start);
+    let byte_at = |unit: usize| units.get(unit).map_or(plain.len(), |unit| unit.byte_start);
+    let map = |from: usize, to: usize, x_offset: usize| {
+        Some(CachedLineMap {
+            start: logical_start + char_at(from),
+            end: logical_start + char_at(to),
+            byte_start: logical_byte + byte_at(from),
+            byte_end: logical_byte + byte_at(to),
+            x_offset,
+        })
+    };
+    let bullet_style = Style::default().fg(theme::ACCENT);
+    let label_style = Style::default().fg(theme::DIM);
+    let mut cursor = SpanCursor::default();
+    let mut first = true;
+    for (column, cell) in table_cells(line).into_iter().enumerate() {
+        if cell.is_empty() {
+            continue;
+        }
+        let from = units.partition_point(|unit| unit.byte_start < cell.start);
+        let to = units.partition_point(|unit| unit.byte_start < cell.end);
+        let label = match labels.get(column).filter(|label| !label.is_empty()) {
+            Some(label) => format!("{}: ", crate::ui::text::clip(label, width.saturating_sub(4).max(1))),
+            None => String::new(),
+        };
+        let lead = Span::styled(if first { "• " } else { "  " }, bullet_style);
+        let prefix = 2 + crate::ui::text::width(&label);
+        // A label that would leave a cell that does not fit beside it less
+        // than half the row takes a row of its own, and the cell's text
+        // goes under the bullet.
+        let cell_cells: usize = units[from..to].iter().map(|unit| unit.width).sum();
+        let own_row = prefix >= width / 2 && prefix + cell_cells > width;
+        let hang = if own_row { 2 } else { prefix };
+        let mut chrome = Some(vec![lead, Span::styled(label, label_style)]);
+        if own_row {
+            out.push(Line::from(chrome.take().unwrap_or_default()));
+            maps.push(map(from, from, prefix));
+        }
+        let mut start = from;
+        while start < to {
+            let cut = next_cut(units, start, to, width - hang);
+            let mut row = rebuild(line, byte_at(start), byte_at(cut), &mut cursor);
+            let lead = chrome.take().unwrap_or_else(|| vec![Span::raw(" ".repeat(hang))]);
+            row.spans.splice(0..0, lead);
+            out.push(row);
+            maps.push(map(start, cut, hang));
+            start = cut;
+        }
+        first = false;
+    }
+    if first {
+        // A row whose every cell is empty still shows as one.
+        out.push(Line::from(Span::styled("•", bullet_style)));
+        maps.push(map(0, 0, 2));
+    }
+}
+
+/// Fill `units` with the graphemes of `plain`, and return its chars.
+fn line_units(plain: &str, units: &mut Vec<Unit>) -> usize {
+    units.clear();
+    let mut chars = 0usize;
+    for_each_grapheme(plain, |byte_start, grapheme| match grapheme {
+        Grapheme::Ascii(bytes) => {
+            units.extend(bytes.iter().enumerate().map(|(i, &byte)| Unit {
+                char_start: chars + i,
+                byte_start: byte_start + i,
+                width: ascii_cells(byte),
+                space: (byte as char).is_whitespace(),
+                wide: WideBreak::No,
+            }));
+            chars += bytes.len();
+        }
+        Grapheme::Cluster(cluster) => {
+            let width = cell_width(cluster);
+            units.push(Unit {
+                char_start: chars,
+                byte_start,
+                width,
+                space: cluster.chars().all(char::is_whitespace),
+                wide: WideBreak::of(cluster, width),
+            });
+            chars += cluster.chars().count();
+        }
+    });
+    chars
 }
 
 /// Continuation indent for a wrapped line: its leading whitespace plus any
@@ -3603,6 +3756,120 @@ mod tests {
             }
         }
         set_chunk_lines(None);
+    }
+
+    /// Text written without spaces, such as Japanese, may break between any
+    /// two wide characters, though never before a closing mark or a small
+    /// kana nor after an opening mark; where a row holds a run of them
+    /// after a label, the run starts on that row instead of leaving it
+    /// nearly empty. ASCII and mixed text still break only at spaces.
+    #[test]
+    fn a_run_of_wide_characters_breaks_between_them_and_not_only_before_it() {
+        let rows = |source: &str, width: u16| text(&wrap_lines(&[Line::from(source.to_string())], width));
+        assert_eq!(
+            rows("要約: キャッシュのキーは正規化されたパスから一度だけ作られます。", 20),
+            ["要約: キャッシュの", "キーは正規化されたパ", "スから一度だけ作られ", "ます。"],
+        );
+        // No row starts with a closing mark or a small kana, and none ends
+        // with an opening mark.
+        assert_eq!(rows("あいうえおかきくけ、こ", 18), ["あいうえおかきく", "け、こ"]);
+        assert_eq!(rows("あいうえおかきく「け」", 18), ["あいうえおかきく", "「け」"]);
+        assert_eq!(rows("あいうえおかきくっこ", 16), ["あいうえおかき", "くっこ"]);
+        // A wide space breaks as a space does: never at a row's start.
+        assert_eq!(rows("あいうえおか\u{3000}きく", 12), ["あいうえお", "か\u{3000}きく"]);
+        // Mixed and ASCII text break where they did.
+        assert_eq!(rows("cache キー builder", 12), ["cache キー ", "builder"]);
+        assert_eq!(rows("alpha beta gamma delta", 12), ["alpha beta ", "gamma delta"]);
+    }
+
+    /// A rendered table in the transcript: sized never above its wrap and
+    /// exactly where it fits, kept whole in one chunk however short the
+    /// chunks, and every row's map slicing the text it counts, at widths
+    /// where it is drawn as a table and where it reads as labeled lines.
+    #[test]
+    fn a_table_is_sized_chunked_and_mapped_as_it_wraps() {
+        let reply = concat!(
+            "Before the table.\n",
+            "| File | Size | What changed |\n",
+            "|------|-----:|--------------|\n",
+            "| `src/cache/key.rs` | 12 KiB | builds the key from the path once |\n",
+            "| store.rs | | |\n",
+            "| 漢字のファイル名 | 1 KiB | 正規化されたパスから一度だけ作られます |\n",
+            "After it.\n",
+        );
+        let lines = crate::ui::markdown::render(reply);
+        set_chunk_lines(None);
+        let mut whole = Block::new(BlockKind::Assistant, lines.clone());
+        for width in 1..=120 {
+            let mut block = Block::new(BlockKind::Assistant, lines.clone());
+            let estimate = block.measure(width);
+            block.ensure_cache(width);
+            let exact = block.wrapped_height();
+            assert!(estimate <= exact, "at {width}: {estimate} > {exact}");
+            if block.raw_cells.widest as usize <= usize::from(width) {
+                assert_eq!(estimate, exact, "at {width}");
+            }
+            let selectable = lines_to_plain(block.source_lines());
+            let chars: Vec<char> = selectable.chars().collect();
+            for map in block.cache_maps.iter().flatten() {
+                let counted: String = chars[map.start..map.end].iter().collect();
+                assert_eq!(&selectable[map.byte_start..map.byte_end], counted, "at {width}");
+            }
+        }
+        for size in [1, 2, 3] {
+            set_chunk_lines(Some(size));
+            let mut chunked = Block::new(BlockKind::Assistant, lines.clone());
+            for chunk in chunked.chunks.as_deref().unwrap_or_default() {
+                let role = crate::ui::markdown::table_role(&lines[chunk.line]);
+                assert!(!matches!(role, Some(TableRole::Rule | TableRole::Row)), "a chunk starts inside the table");
+            }
+            for width in [24, 40, 60, 120] {
+                assert_eq!(rows_and_maps(&mut chunked, width), rows_and_maps(&mut whole, width), "{size}-line chunks at {width}");
+            }
+        }
+        set_chunk_lines(None);
+    }
+
+    /// What each copy path gives for a table and a link: the block's copy,
+    /// export and the exit summary's text carry the table as drawn where it
+    /// fits (aligned columns under a rule) and a link as its text then its
+    /// URL; find matches the cells' text; and a selection over the labeled
+    /// lines a narrow table reads as carries the cells' text without the
+    /// labels.
+    #[test]
+    fn a_table_and_a_link_copy_export_and_select_as_their_text() {
+        let reply = concat!(
+            "See [the notes](https://example.com/notes).\n",
+            "| File | Size |\n",
+            "|------|-----:|\n",
+            "| key.rs | 12 KiB |\n",
+            "| store.rs | 4 KiB |\n",
+        );
+        let table = "File        Size\n────────  ──────\nkey.rs    12 KiB\nstore.rs   4 KiB";
+        let mut t = Transcript::new();
+        t.set_width(80);
+        t.push_assistant(crate::ui::markdown::render(reply));
+        let copied = format!("See the notes (https://example.com/notes).\n{table}");
+        t.select_block(0);
+        assert_eq!(t.selected_copy_text().as_deref(), Some(copied.as_str()));
+        assert!(t.export_text().contains(&format!("## assistant\n\n{copied}\n")));
+        assert_eq!(t.last_assistant_text().as_deref(), Some(copied.as_str()));
+        assert_eq!(t.filter_matches("key.rs    12"), [0]);
+
+        // At 14 columns the table reads as labeled lines.
+        t.set_width(14);
+        let rows: Vec<String> = text(&t.lines());
+        let at = rows.iter().position(|row| row == "• File: key.rs").unwrap_or_else(|| panic!("labeled lines: {rows:?}"));
+        // A cell too long to sit beside its label goes under it.
+        assert_eq!(rows[at..at + 5], ["• File: key.rs", "  Size: 12 KiB", "• File: ", "  store.rs", "  Size: 4 KiB"]);
+        // A drag from the first cell's text to the end of the second's.
+        assert!(t.begin_text_selection_at(at, 8));
+        assert!(t.update_text_selection_at(at + 1, 13));
+        t.finish_text_selection();
+        assert_eq!(t.selected_text().as_deref(), Some("key.rs    12 KiB"));
+        // A word under the pointer in a labeled line is the cell's word.
+        assert!(t.select_word_at(at + 4, 11));
+        assert_eq!(t.selected_text().as_deref(), Some("KiB"));
     }
 
     /// A long reply in 4-line chunks, the transcript following it.

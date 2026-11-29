@@ -1,6 +1,9 @@
 //! The wrapper as it was before it split ASCII without the segmenter and
 //! cut rows from the source spans: the reference the randomized comparison
-//! in `tests` holds the wrapper to, output for output.
+//! in `tests` holds the wrapper to, output for output. It was extended once
+//! on purpose, when a row gained a break between two wide characters (see
+//! `WideBreak`); a table's rows, which only the markdown renderer marks,
+//! are not in it.
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -8,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 use super::{is_rail_line, CachedLineMap};
-use crate::ui::text::{cell_width, TAB_WIDTH};
+use crate::ui::text::{cell_width, WideBreak, TAB_WIDTH};
 
 /// Cells the measurement at push counted for one line before the change.
 pub(super) fn line_cells(line: &Line<'_>) -> usize {
@@ -139,6 +142,7 @@ pub(super) fn wrap_lines_mapped(
                     cell_width(grapheme),
                     grapheme.chars().all(char::is_whitespace),
                     byte_start,
+                    WideBreak::of(grapheme, cell_width(grapheme)),
                 ));
                 char_start = char_end;
             }
@@ -150,23 +154,31 @@ pub(super) fn wrap_lines_mapped(
                 let mut used = 0usize;
                 let mut end = start;
                 let mut last_space: Option<usize> = None;
+                // Extended on purpose when wide characters gained breaks:
+                // the last place two wide characters may part, as the row
+                // before them.
+                let mut last_wide: Option<usize> = None;
                 while end < graphemes.len() {
-                    let (_, width_here, is_space, _) = graphemes[end];
+                    let (_, width_here, is_space, _, class) = graphemes[end];
                     if used + width_here > avail {
                         break;
                     }
                     if is_space {
                         last_space = Some(end);
                     }
+                    if graphemes.get(end + 1).is_some_and(|next| class.between(next.4)) {
+                        last_wide = Some(end + 1);
+                    }
                     used += width_here;
                     end += 1;
                 }
+                let after_space = last_space.filter(|&space| space > start).map(|space| space + 1);
                 let cut = if end == graphemes.len() {
                     end
                 } else {
-                    match last_space {
-                        Some(space) if space > start => space + 1,
-                        _ => end.max(start + 1),
+                    match after_space.max(last_wide) {
+                        Some(cut) => cut,
+                        None => end.max(start + 1),
                     }
                 };
                 let (from_char, from_byte) = (graphemes[start].0, graphemes[start].3);
