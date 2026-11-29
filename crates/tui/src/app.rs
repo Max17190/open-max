@@ -1254,9 +1254,20 @@ impl App {
                     self.dirty = Dirty::all();
                 }
             }
-            // A paste always lands in the draft, whatever owns the keys: an
-            // approval card or a picker never takes it as an answer, and the
-            // draft keeps it once the card is answered or the picker closes.
+            // A paste lands in the draft, whatever owns the keys: an approval
+            // card or a picker never takes it as an answer, and the draft
+            // keeps it once the card is answered or the picker closes. The
+            // prompt history search alone takes it, as the characters it
+            // would be if typed, since picking an entry replaces the draft.
+            TermEvent::Paste(text) if self.history_search.is_some() => {
+                self.quit_armed = false;
+                if let Some((query, ..)) = &mut self.history_search {
+                    query.extend(text.chars().filter(|c| !c.is_control()));
+                }
+                self.refilter_history_search();
+                // As a key typed into the search repaints.
+                self.dirty = Dirty::all();
+            }
             TermEvent::Paste(text) => {
                 self.quit_armed = false;
                 self.composer.insert_paste(&text);

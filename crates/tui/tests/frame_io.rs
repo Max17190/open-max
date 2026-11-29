@@ -1718,6 +1718,41 @@ mod first_frame {
         assert!(s.wait_exit(Duration::from_secs(5)).is_some_and(|status| status.success()), "{}", s.context());
     }
 
+    /// A paste that arrives while Ctrl+R searches the prompt history goes
+    /// into the search, as the same characters typed there would, and not
+    /// into the draft the entry it picks then replaces.
+    #[test]
+    fn a_paste_during_history_search_searches_and_is_not_lost() {
+        let (cols, rows) = (100, 30);
+        let mut s = Session::spawn_home("history-paste", cols as u16, rows as u16, |dir, cmd, _, _| {
+            std::fs::write(dir.join("settings.json"),
+                r#"{"base_url":"http://127.0.0.1:9/v1","model":"stub-model","context_tokens":16384}"#).unwrap();
+            let project = dir.parent().unwrap().parent().unwrap().join("project");
+            let history = dir.join("history");
+            std::fs::create_dir_all(&history).unwrap();
+            let file = history.join(format!("{}.json", open_max_core::ledger::project_key(&project)));
+            std::fs::write(file, r#"["an older prompt","the newest prompt"]"#).unwrap();
+            cmd.arg("--trust-project");
+        });
+        let wait = Duration::from_secs(5);
+        let probe = s.wait_for(KEYBOARD_QUERY, 0, Duration::from_secs(10)).expect("initial keyboard probe");
+        s.write(ANSWER);
+        s.wait_for(KEYBOARD_PUSH, probe, wait).expect("keyboard negotiation");
+        s.write(b"\x12");
+        let shown = screen_when(&mut s, cols, rows, wait, |shown| shown.contains("the newest prompt"));
+        assert!(shown.contains("history…") && shown.contains("the newest prompt"), "{shown}");
+        // A line break is a key that picks, not a character of the query.
+        s.write(b"\x1b[200~OL\nDER\x1b[201~");
+        let shown = screen_when(&mut s, cols, rows, wait, |shown| shown.contains("⌕ OLDER"));
+        assert!(shown.contains("⌕ OLDER") && !shown.contains("the newest prompt"), "the paste did not search: {shown}");
+        assert!(!shown.contains("❯ OLDER"), "the paste went into the draft: {shown}");
+        s.write(b"\r");
+        let shown = screen_when(&mut s, cols, rows, wait, |shown| shown.contains("❯ an older prompt"));
+        assert!(shown.contains("❯ an older prompt") && !shown.contains("⌕"), "{shown}");
+        s.write(CTRL_C_TWICE);
+        assert!(s.wait_exit(wait).is_some_and(|status| status.success()), "{}", s.context());
+    }
+
     #[test]
     fn effort_picker_selects_cancels_clears_and_refuses_ignored_settings() {
         let (cols, rows) = (160, 40);
