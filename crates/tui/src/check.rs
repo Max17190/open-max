@@ -2559,7 +2559,9 @@ async fn last_look(
             Some(Ran::Unrun(why)) => passing.push(json!({ "command": command, "passes": false, "skipped": why })),
             Some(Ran::TimedOut) => {
                 passing.push(json!({ "command": command, "passes": false, "timed_out": true }));
-                still_failing.push((objection.clone(), FailOutcome::TimedOut, "command timed out".to_string()));
+                let captured = out_path.as_deref().map_or_else(String::new, |p| read_head_tail(p, OUTPUT_BYTES));
+                let output = if captured.trim().is_empty() { "command timed out (no output)".to_string() } else { captured };
+                still_failing.push((objection.clone(), FailOutcome::TimedOut, output));
             }
             Some(ran @ Ran::Exited(..)) => {
                 let passes = final_passed(&ran, &field(objection, "observed"), out_path.as_deref());
@@ -3245,13 +3247,13 @@ mod tests {
                     "kind": "fails"
                 }),
                 FailOutcome::TimedOut,
-                "command timed out".to_string(),
+                "step 1 ok\nwaiting on lock...\n".to_string(),
             ),
         ];
         let msg = reverify_handback(&failing);
         assert!(msg.starts_with("After your edits, the harness re-ran"), "{msg}");
         assert!(msg.contains("`cat out.txt; grep -q 42 out.txt` exited with status 1 and printed:\n```\n41\n```"), "{msg}");
-        assert!(msg.contains("`sleep 200` timed out and printed:\n```\ncommand timed out\n```"), "{msg}");
+        assert!(msg.contains("`sleep 200` timed out and printed:\n```\nstep 1 ok\nwaiting on lock...\n```"), "{msg}");
         assert!(msg.contains("Fix every remaining defect"), "{msg}");
     }
 }
