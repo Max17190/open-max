@@ -15,8 +15,8 @@ use crate::theme;
 pub const NAME: &str = "done-gate";
 const MANIFEST: &str = ".openmax/hooks/done-gate.toml";
 const SCRIPT_PATH: &str = ".openmax/hooks/done-gate.sh";
-const SCRIPT: &str = include_str!("../../../examples/done-gate/done-gate.sh");
-const EXAMPLE: &str = include_str!("../../../examples/done-gate/done-gate.toml");
+const SCRIPT: &str = include_str!("../assets/done-gate/done-gate.sh");
+const EXAMPLE: &str = include_str!("../assets/done-gate/done-gate.toml");
 /// The example's check, which the command replaces with the one it is given.
 const EXAMPLE_ARGS: &str = "args = [\".openmax/hooks/done-gate.sh\", \"cargo test\"]";
 const ARGS: &str = "args = [\".openmax/hooks/done-gate.sh\", ";
@@ -521,5 +521,15 @@ mod tests {
         let state = check_state(&ctx);
         assert!(state.starts_with("err: "), "{state}");
         std::fs::remove_dir_all(ctx.project.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn vendored_done_gate_matches_workspace_example() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/done-gate");
+        if !dir.is_dir() {
+            return;
+        }
+        assert_eq!(SCRIPT, std::fs::read_to_string(dir.join("done-gate.sh")).unwrap());
+        assert_eq!(EXAMPLE, std::fs::read_to_string(dir.join("done-gate.toml")).unwrap());
     }
 }
