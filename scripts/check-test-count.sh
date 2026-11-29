@@ -25,8 +25,8 @@
 # script reports how far there is to go and passes.
 set -u -o pipefail
 
-linux_floor=2115
-macos_floor=2101
+linux_floor=2123
+macos_floor=2109
 target=2000
 
 [ $# -eq 0 ] || { echo "usage: $0" >&2; exit 2; }
