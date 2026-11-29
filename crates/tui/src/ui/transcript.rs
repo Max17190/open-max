@@ -2511,6 +2511,7 @@ fn wrap_lines_into(
         // space indent like any other line. The rail is non-ASCII, so only
         // the Unicode path below ever sees one.
         let rail = is_rail_line(line);
+        let mut cursor = SpanCursor::default();
         let line_chars;
         if plain.is_ascii() {
             // Coding-agent transcripts are overwhelmingly ASCII: a char is
@@ -2544,7 +2545,7 @@ fn wrap_lines_into(
                         _ => end.max(start + 1),
                     }
                 };
-                let mut row = rebuild(line, start, cut);
+                let mut row = rebuild(line, start, cut, &mut cursor);
                 if !first_row && indent > 0 {
                     row.spans.insert(0, Span::raw(" ".repeat(indent)));
                 }
@@ -2615,7 +2616,7 @@ fn wrap_lines_into(
                     Some(unit) => (unit.char_start, unit.byte_start),
                     None => (chars, plain.len()),
                 };
-                let mut row = rebuild(line, from_byte, to_byte);
+                let mut row = rebuild(line, from_byte, to_byte, &mut cursor);
                 if !first_row && indent > 0 {
                     if rail && indent >= 2 {
                         row.spans.insert(0, Span::raw(" ".repeat(indent - 2)));
@@ -2768,15 +2769,31 @@ fn char_offset_to_display_column(text: &str, offset: usize) -> usize {
     text[..byte].graphemes(true).map(cell_width).sum()
 }
 
+/// Where a line's rows have reached in its spans: the first span that may
+/// hold the next row's text, and the byte that span starts at. A line's rows
+/// are cut in order, so each starts where the one before stopped, and the
+/// spans before it are never read again.
+#[derive(Default)]
+struct SpanCursor {
+    span: usize,
+    start: usize,
+}
+
 /// The row holding bytes `from..to` of `line`'s text: its spans cut to that
 /// range, neighbors of one style joined into one span, and each tab drawn
-/// as the spaces it occupies, since the renderer would drop it.
-fn rebuild(line: &Line<'static>, from: usize, to: usize) -> Line<'static> {
+/// as the spaces it occupies, since the renderer would drop it. `cursor`
+/// moves past the spans that end by `from`, so the rows of a line of many
+/// spans read each span about once instead of every span before them.
+fn rebuild(line: &Line<'static>, from: usize, to: usize, cursor: &mut SpanCursor) -> Line<'static> {
+    while line.spans.get(cursor.span).is_some_and(|span| cursor.start + span.content.len() <= from) {
+        cursor.start += line.spans[cursor.span].content.len();
+        cursor.span += 1;
+    }
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut buf = String::new();
     let mut style: Option<Style> = None;
-    let mut span_start = 0usize;
-    for span in &line.spans {
+    let mut span_start = cursor.start;
+    for span in &line.spans[cursor.span.min(line.spans.len())..] {
         let span_end = span_start + span.content.len();
         let (lo, hi) = (from.max(span_start), to.min(span_end));
         if lo < hi {
