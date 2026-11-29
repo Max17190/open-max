@@ -4243,8 +4243,111 @@ fn a_check_hands_back_once_only_what_fails_again() {
         } else {
             assert!(stderr.contains("openmax: check: after the author's second end, 0 of 1 command pass"), "{stderr}");
         }
+        assert!(record.get("second_handed_back").is_none(), "no second hand-back when fixed or failed: {record}");
+        assert!(record.get("final_re_run").is_none(), "no final re-run when second hand-back is skipped: {record}");
         let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
     }
+}
+
+/// Closed-loop deterministic re-verification: if the author's first hand-back
+/// turn exits 0 while one or more handed-back commands still fail, Open Max
+/// hands ONLY the still-failing command(s) and their fresh output back to the
+/// same author session one final time (with no second checker session) and
+/// runs them once more. If a command still fails after that final turn, the
+/// run stops cleanly without looping.
+#[test]
+fn a_check_re_verifies_still_failing_objections_at_most_once() {
+    // Subcase 1: 1 of 2 objections still fails after hand-back #1 -> one
+    // deterministic follow-up carrying only the still-failing command and its
+    // fresh output -> author fixes it -> final_re_run records passes: true.
+    let objections = [
+        serde_json::json!({
+            "quote": "Write the word one",
+            "command": "cat a.txt; grep -q good a.txt",
+            "expected": "good in a.txt",
+            "observed": "bad_a",
+            "kind": "fails"
+        }),
+        serde_json::json!({
+            "quote": "list the files",
+            "command": "cat b.txt; grep -q good b.txt",
+            "expected": "good in b.txt",
+            "observed": "bad_b",
+            "kind": "fails"
+        }),
+    ];
+    let mut script = vec![
+        bash_call("printf 'bad_a\\n' > a.txt && printf 'bad_b\\n' > b.txt"),
+        sse_text("wrote a.txt and b.txt"),
+    ];
+    script.extend(checker_objects(&objections));
+    // Hand-back #1: author fixes a.txt, leaves b.txt still failing with new output.
+    script.extend([
+        bash_call("printf 'good\\n' > a.txt && printf 'still_bad_b\\n' > b.txt"),
+        sse_text("fixed first pass"),
+    ]);
+    // Hand-back #2 (deterministic re-verify): author fixes b.txt.
+    script.extend([
+        bash_call("printf 'good\\n' > b.txt"),
+        sse_text("fixed remaining b.txt"),
+    ]);
+    let run = checked_run("check-reverify-fix", true, "auto", |_| {}, script);
+    let stderr = &run.stderr;
+    assert_eq!((run.code, run.sent.len()), (Some(0), 8), "{stderr}");
+    assert_eq!(std::fs::read_to_string(run.project.join("a.txt")).unwrap(), "good\n");
+    assert_eq!(std::fs::read_to_string(run.project.join("b.txt")).unwrap(), "good\n");
+    assert!(stderr.contains("openmax: check: after the author's second end, 1 of 2 commands pass"), "{stderr}");
+    assert!(stderr.contains("openmax: check: handing 1 still-failing objection back to the author"), "{stderr}");
+    assert!(stderr.contains("openmax: check: after the author's final end, 1 of 1 command pass"), "{stderr}");
+
+    // Hand-back #2 continues the author's own session, carries only cmd #2 + fresh output.
+    let reverify_req = &run.sent[6];
+    let reverify_msg = run.last(6);
+    assert!(reverify_req.to_string().contains("fixed first pass"), "re-verify continues author session: {reverify_req}");
+    assert!(reverify_msg.starts_with("After your edits, the harness re-ran"), "{reverify_msg}");
+    assert!(reverify_msg.contains("cat b.txt; grep -q good b.txt") && reverify_msg.contains("still_bad_b"), "{reverify_msg}");
+    assert!(!reverify_msg.contains("cat a.txt; grep -q good a.txt"), "passed command must not be re-sent: {reverify_msg}");
+
+    let record = run.record();
+    assert_eq!(record["last_re_run"][0]["passes"], true, "{record}");
+    assert_eq!(record["last_re_run"][1]["passes"], false, "{record}");
+    assert!(record["second_handed_back"].as_str().is_some_and(|s| s.contains("still_bad_b")), "{record}");
+    assert_eq!(record["final_re_run"].as_array().unwrap().len(), 1, "{record}");
+    assert_eq!(record["final_re_run"][0]["passes"], true, "{record}");
+    assert_eq!(record["final_re_run"][0]["command"], "cat b.txt; grep -q good b.txt", "{record}");
+
+    // Output logs do not collide across passes and both temporary snapshots are cleaned up.
+    let check_dir = std::fs::read_dir(run.home.join(".openmax").join("checks")).unwrap().flatten().next().unwrap().path();
+    assert!(check_dir.join("final-1.out").exists() && check_dir.join("final-2.out").exists(), "{check_dir:?}");
+    assert!(check_dir.join("final-2-1.out").exists(), "{check_dir:?}");
+    assert!(!check_dir.join("second-end").exists() && !check_dir.join("final-end").exists(), "{check_dir:?}");
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // Subcase 2: objection still fails after hand-back #2 -> strictly bounded,
+    // stops cleanly after that single re-verify turn (never loops).
+    let single = [serde_json::json!({
+        "quote": "Write the word one",
+        "command": "cat out.txt; grep -q two out.txt",
+        "expected": "the word two",
+        "observed": "one",
+        "kind": "fails"
+    })];
+    let mut bounded = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
+    bounded.extend(checker_objects(&single));
+    bounded.extend([bash_call("printf 'still_one\\n' > out.txt"), sse_text("tried once")]);
+    bounded.extend([bash_call("printf 'still_broken\\n' > out.txt"), sse_text("tried twice")]);
+    // Extra unconsumed response would be consumed if a third hand-back ran.
+    bounded.push(sse_text("should never run"));
+    let run = checked_run("check-reverify-bounded", true, "auto", |_| {}, bounded);
+    let stderr = &run.stderr;
+    assert_eq!((run.code, run.sent.len()), (Some(0), 8), "{stderr}");
+    assert!(stderr.contains("openmax: check: after the author's second end, 0 of 1 command pass"), "{stderr}");
+    assert!(stderr.contains("openmax: check: handing 1 still-failing objection back to the author"), "{stderr}");
+    assert!(stderr.contains("openmax: check: after the author's final end, 0 of 1 command pass"), "{stderr}");
+    let record = run.record();
+    assert!(record["second_handed_back"].as_str().is_some_and(|s| s.contains("still_one")), "{record}");
+    assert_eq!(record["final_re_run"][0]["passes"], false, "{record}");
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 
 /// The restore is the guarantee: a checker that rewrites an author file,
