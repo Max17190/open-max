@@ -1,8 +1,4 @@
-//! Keeping the transcript inside the model's context window. Once a trigger
-//! is crossed, one cut drops everything between the pinned opening (`pinned_head`)
-//! and the newest exchanges up to `cut_target`, replacing the removed span with
-//! one context note (model handoff notes or a deterministic digest) pointing to
-//! the lossless archive. Between cuts history stays append-only for prompt cache.
+//! Context-window compaction: drops middle history into a lossless archive and context note while keeping history append-only between cuts.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -317,8 +313,7 @@ impl RequestSpend {
         }
     }
 
-    /// Charge what the provider reported for one reply, this request's or
-    /// one the client asked for again: saved, shown, and spent.
+    /// Charge provider-reported usage for one reply.
     pub(crate) fn charge(&mut self, core: &Core, session_id: &str, u: crate::client::Usage) {
         sessions::append_usage(core, session_id, &sessions::TokenUsage {
             ts: sessions::unix_now(),
@@ -352,8 +347,7 @@ pub(crate) struct CompactionCtx<'a> {
     pub(crate) cliff: bool,
 }
 
-/// A failed archive or transcript write must not discard the live history.
-/// Clone only when a prune is needed; ordinary requests keep their owned vec.
+/// Compact `messages` via a cloned candidate so archive/write failures never discard live history.
 pub(crate) async fn compact_messages(
     ctx: &CompactionCtx<'_>,
     messages: &mut Vec<ChatMessage>,
@@ -463,27 +457,17 @@ pub(crate) async fn compact_messages(
     Ok(dropped)
 }
 
-/// What every request carries besides the history, in estimated tokens: the
-/// tool schemas, re-sent whole each time. The note is history, priced with
-/// the message it is stored in. The turn loop and `/compact` both price a
-/// request here, so both count the same bytes.
+/// Request overhead in estimated tokens: tool schemas re-sent on every request.
 pub(crate) fn request_overhead(schemas_wire: &str) -> usize {
     estimate_tokens(schemas_wire.len())
 }
 
-/// The share of the budget, in percent, past which the frozen schemas leave
-/// a session degraded (`schemas_outgrow_budget`).
 const PRUNE_TARGET_PCT: usize = 70;
-
-/// The most a cut keeps of the newest exchanges, its note included, in
-/// estimator units: enough for the work in flight, small enough that the
-/// requests after a cut are cheap again. The `compaction_keep_tokens`
-/// setting replaces it (`requested_keep`).
+/// Default newest-exchange retention cap in estimator units (overridden by `compaction_keep_tokens`).
 pub(crate) const KEEP_RECENT_TOKENS: usize = 20_000;
 
-/// Leading messages pinned across cuts: system prompt through the opening
-/// user request (and any turn-start notes ahead of it), never below 2. Continues
-/// past a legacy index-2 truncation-only note when a plain user message follows.
+/// Leading pinned messages: system prompt through opening user request (min 2),
+/// skipping a legacy index-2 truncation-only note when a plain user message follows.
 fn pinned_head(messages: &[ChatMessage]) -> usize {
     let plain_user = |m: &ChatMessage| m.role == "user" && !is_digest_message(m);
     let mut head = 1;
@@ -1036,6 +1020,71 @@ fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
 pub(crate) fn is_workspace_write_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, true) }
 pub(crate) fn is_workspace_edit_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, false) }
 
+/// True when every shell segment is read-only listing/viewing (`include_search` adds `rg`/`grep`/`nl`/`less`/`more`/`sed -n`).
+pub(crate) fn is_inspect_cmd(cmd: &str, include_search: bool) -> bool {
+    const SHALLOW: &str = "ls stat cat head tail wc pwd echo printf find";
+    const SEARCH: &str = "rg grep nl less more";
+    if cmd.contains("$(") || cmd.contains('`') { return false; }
+    let segs = split_shell_segments(cmd);
+    !segs.is_empty() && segs.into_iter().all(|(raw, unq)| {
+        let (words, ws_redirect) = parse_shell_segment(&raw);
+        !ws_redirect && !unq.contains("<<") && prog_and_args(&words).is_some_and(|(prog, args)| match prog {
+            "git" => git_subcommand(args).is_some_and(|s| matches!(s, "status" | "diff" | "log")),
+            "find" => !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")),
+            "sed" if include_search => args.iter().any(|a| matches!(a.as_str(), "-n" | "--quiet" | "--silent")),
+            _ => in_word_list(SHALLOW, prog) || (include_search && in_word_list(SEARCH, prog)),
+        })
+    })
+}
+
+fn split_unquoted<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let (mut q, mut esc, mut start, mut i, mut out, b) = (None::<u8>, false, 0, 0, Vec::new(), s.as_bytes());
+    while i < b.len() {
+        match (esc, q, b[i]) {
+            (true, _, _) => esc = false,
+            (false, q0, b'\\') if q0 != Some(b'\'') => esc = true,
+            (false, Some(q0), c) if c == q0 => q = None,
+            (false, None, c @ (b'\'' | b'"')) => q = Some(c),
+            (false, None, _) if b[i..].starts_with(sep.as_bytes()) => {
+                out.push(&s[start..i]);
+                i += sep.len();
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// True when a `;`-chained check lacks fail-fast guards and masks `diff`/`cmp`/`grep -q` with `echo`/`printf`.
+pub(crate) fn is_non_failfast_check(cmd: &str) -> bool {
+    let clauses = split_unquoted(cmd, ";");
+    if clauses.len() < 2 { return false; }
+    let mut saw_cmp = false;
+    let has_flag = |args: &[String], ch: char| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(ch));
+    for clause in clauses {
+        let (mut clause_cmp, mut clause_guarded) = (false, false);
+        for (or_idx, branch) in split_unquoted(clause, "||").into_iter().enumerate() {
+            for (raw, _) in split_shell_segments(branch) {
+                let (words, _) = parse_shell_segment(&raw);
+                let Some((prog, args)) = prog_and_args(&words) else { continue };
+                if prog == "set" && (has_flag(args, 'e') || args.windows(2).any(|w| w[0] == "-o" && w[1] == "errexit")) {
+                    return false;
+                }
+                if saw_cmp && matches!(prog, "echo" | "printf") { return true; }
+                clause_guarded |= or_idx > 0 && matches!(prog, "exit" | "return");
+                clause_cmp |= matches!(prog, "diff" | "cmp")
+                    || (prog == "grep" && (has_flag(args, 'q') || args.iter().any(|a| a == "--quiet" || a == "--silent")));
+            }
+        }
+        saw_cmp |= clause_cmp && !clause_guarded;
+    }
+    false
+}
+
 fn is_build_or_test_cmd(cmd: &str) -> bool {
     const BUILD_PROGS: &str = "cargo rustc make cmake ninja npm yarn pnpm bun pytest go mvn gradle pip pip3 uv poetry docker gcc g++ clang cc ctest tox";
     const PY_MODS: &str = "pytest unittest pip build venv";
@@ -1166,6 +1215,9 @@ pub(crate) struct TurnCompaction {
     round_failed: bool,
     consec_fail_rounds: u8,
     cooldown: u32,
+    since_cut: u32,
+    rapid_refills: u8,
+    cut_refill_counted: bool,
     last_rebuilt: usize,
     last_a: usize,
     reqs: u32,
@@ -1263,10 +1315,15 @@ impl TurnCompaction {
                     && c > q.saturating_add(16_000)
                     && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
             });
-            let rent_due = self.priced_resets < max_resets
+            let breaker_open = self.rapid_refills >= 2;
+            let relief = settings.compaction_max_resets.is_none()
+                && self.priced_resets < DEFAULT_MAX_PRICED_RESETS * 2
+                && self.since_cut >= CLIFF_COOLDOWN_REQS * 3
+                && c >= CLIFF_MIN_TOKENS * 2;
+            let rent_due = !breaker_open
+                && ((self.priced_resets < max_resets && c >= CLIFF_MIN_TOKENS) || relief)
                 && self.has_edit
                 && self.cooldown == 0
-                && c >= CLIFF_MIN_TOKENS
                 && (self.consec_fail_rounds == 0 || self.consec_fail_rounds >= 3 || c >= CLIFF_MIN_TOKENS * 2)
                 && reset_due(&prices, self.rent, c, q, pinned, a, e, self.mean_output());
             if (tier_due || rent_due) && !self.in_cut_retry && self.soft_spent.is_none() && before > 1 && can_prune(messages) {
@@ -1298,6 +1355,13 @@ impl TurnCompaction {
             self.prev_prompt = Some(pt);
             self.reqs = self.reqs.saturating_add(1);
             self.total_output = self.total_output.saturating_add(u.output_tokens as usize);
+            if self.priced_resets > 0 && pt > 0 {
+                if pt >= CLIFF_MIN_TOKENS && self.since_cut <= 3 && !self.cut_refill_counted {
+                    (self.cut_refill_counted, self.rapid_refills) = (true, self.rapid_refills.saturating_add(1));
+                } else if self.since_cut >= 4 && (pt < CLIFF_MIN_TOKENS || !self.cut_refill_counted) {
+                    self.rapid_refills = 0;
+                }
+            }
             if let Some(p) = prices.filter(|p| self.has_edit && active && p.is_valid()) {
                 let post = self.last_rebuilt.saturating_add(self.last_a);
                 self.pending_rent = (pt as f64 * p.cached_input * p.tier_mult(pt)
@@ -1346,12 +1410,14 @@ impl TurnCompaction {
             return;
         }
         self.settle_pending();
+        self.since_cut = self.since_cut.saturating_add(1);
         self.consec_fail_rounds = if failed { self.consec_fail_rounds.saturating_add(1) } else { 0 };
     }
 
     pub fn on_cut(&mut self, forced: bool, cliff: bool) {
         (self.soft_spent, self.prev_prompt) = (None, None);
         (self.rent, self.pending_rent, self.pending_round, self.cooldown) = (0.0, 0.0, false, CLIFF_COOLDOWN_REQS);
+        (self.since_cut, self.cut_refill_counted) = (0, false);
         let tier_cut = std::mem::take(&mut self.tier_cut_pending);
         if cliff {
             if tier_cut {
@@ -1367,13 +1433,11 @@ impl TurnCompaction {
     }
 }
 
-/// Real tokens per estimated token for a compaction setting: the observed
-/// ratio, which may relax a setting as well as tighten it, up to the cap.
+/// Real tokens per estimated token for a compaction setting (capped at `MAX_TOKEN_FACTOR`).
 fn setting_factor(ratio: Option<f64>) -> f64 {
     ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(1.0, |r| r.min(MAX_TOKEN_FACTOR))
 }
 
-/// Real-token floor for `compaction_keep_tokens` (digest note allowance plus recent exchange).
 const COMPACTION_KEEP_FLOOR: usize = 4_000;
 
 /// Estimator-unit tail keep target: floored `compaction_keep_tokens` converted via `setting_factor`, or `KEEP_RECENT_TOKENS`.
@@ -1381,14 +1445,9 @@ pub(crate) fn requested_keep(requested: Option<usize>, ratio: Option<f64>) -> us
     requested.map_or(KEEP_RECENT_TOKENS, |keep| to_estimate(keep.max(COMPACTION_KEEP_FLOOR), setting_factor(ratio)))
 }
 
-/// Upper bound in estimator tokens on a formatted digest note at all field caps
-/// (verified by gate test and counted into the irreducible floor below).
 const DIGEST_NOTE_ALLOWANCE_TOKENS: usize = 2_000;
 
-/// Token total at which compaction fires (`ceiling` in real tokens; trigger and
-/// budget in estimator units). Falls back to `budget` if frozen schemas outgrow
-/// the ceiling or if the irreducible floor (pinned head, digest note, restored
-/// prompt, and protected tail) exceeds the target at `keep.max(KEEP_RECENT_TOKENS)`.
+/// Effective compaction trigger in estimator units (`ceiling` in real tokens), falling back to `budget` if unreachable.
 pub(crate) fn compaction_trigger(
     budget: usize,
     schema_tokens: usize,
@@ -1431,9 +1490,7 @@ pub(crate) fn over_budget_error_context(
     )
 }
 
-/// Calibrate against the reported size of the same prompt. A ratio below
-/// one needs a complete response with usable usage. If the response cannot
-/// calibrate, keep any prior ratio that tightened the budget.
+/// Calibrate real/estimated prompt ratio from server usage, preserving prior tightening ratios on unusable replies.
 pub(crate) fn updated_prompt_ratio(
     previous: Option<f64>,
     result: &CompletionResult,
@@ -1473,8 +1530,7 @@ pub(crate) fn counted_reply_room(message: &str, limit: usize, sends_limit: bool)
     (ask == limit && input.checked_add(ask) == Some(total) && total > window && (1024..limit).contains(&room)).then_some((input, room))
 }
 
-/// Whether the provider names a length refusal in the error text. Servers use
-/// different phrases; an HTTP status does not tell us how they count input.
+/// Whether provider error text indicates a context-length refusal.
 pub fn refused_for_length(message: &str) -> bool {
     const PHRASES: [&str; 10] = [
         "context length",
@@ -1492,38 +1548,25 @@ pub fn refused_for_length(message: &str) -> bool {
     PHRASES.iter().any(|phrase| message.contains(phrase))
 }
 
-/// The session's last observed ratio, if `origin` is the route that taught
-/// it. A ratio measured on another route says nothing about this one.
+/// Last observed ratio if recorded on `origin`.
 pub(crate) fn route_ratio(stored: Option<&(String, f64)>, origin: &str) -> Option<f64> {
     stored.filter(|(taught_by, _)| taught_by == origin).map(|&(_, ratio)| ratio)
 }
 
-/// Real tokens per estimated token for budget enforcement, clamped to `[1.0, MAX_TOKEN_FACTOR]`.
 pub(crate) fn token_factor(ratio: Option<f64>) -> f64 {
     ratio.map_or(1.0, |ratio| ratio.clamp(1.0, MAX_TOKEN_FACTOR))
 }
 
-/// The most real tokens one estimated token can be worth; see `token_factor`.
 const MAX_TOKEN_FACTOR: f64 = 4.0;
 
-/// Real tokens (the window, the setting) in the estimator units compaction
-/// compares, rounded down so rounding never adds room.
 pub(crate) fn to_estimate(tokens: usize, factor: f64) -> usize {
     (tokens as f64 / factor) as usize
 }
 
-/// A conservative estimate in real tokens for display and request admission.
 pub(crate) fn to_real(estimate: usize, factor: f64) -> usize {
     (estimate as f64 * factor).round() as usize
 }
 
-/// `schema_tokens` is the frozen tool schema array's estimated cost: it is
-/// re-sent in full on every request, so it counts against the same window as
-/// the transcript. Ignoring it under-reports a zero-extension session by
-/// several hundred tokens, and by more with every tool the agent writes.
-///
-/// Returns the digest of what the cut removed, or None when it removed
-/// nothing.
 #[cfg(test)]
 fn enforce_budget(
     messages: &mut Vec<ChatMessage>,
@@ -4070,5 +4113,166 @@ pub(crate) mod tests {
         assert!(compact_messages(&ds_ctx, &mut ds_msgs, 10_000, 10_000, 0, false, &mut ds_spend).await.unwrap() > 0);
         let ds_tail = ds_msgs.iter().rev().find(|m| m.role == "assistant").unwrap();
         assert!(ds_tail.reasoning_content.is_some(), "DeepSeek must preserve tail reasoning on non-cliff cuts");
+    }
+
+    #[test]
+    fn turn_compaction_rapid_refill_breaker_and_long_horizon_relief() {
+        use crate::providers::Prices;
+        let prices = Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
+        ep.prices = Some(prices);
+        let est = &ChatMessage::estimated_tokens;
+        let usage = |pt: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: 20, output_tokens: 20, ..Default::default() });
+        let call = vec![ToolCall { id: "c1".into(), kind: "function".into(), function: ToolCallFunction { name: "bash".into(), arguments: r#"{"command":"true"}"#.into() }, extra_content: None }];
+        let mut mid = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        for _ in 0..26 {
+            mid.push(msg("user", 4_000));
+            mid.push(msg("assistant", 4_000));
+        }
+        let mut big = mid.clone();
+        for _ in 0..14 {
+            big.push(msg("user", 4_000));
+            big.push(msg("assistant", 4_000));
+        }
+
+        // Two consecutive rapid refills (pt >= 36k within 3 rounds of a cut) open the breaker.
+        let mut tc = TurnCompaction { has_edit: true, ..Default::default() };
+        tc.on_cut(false, true);
+        assert_eq!(tc.priced_resets, 1);
+        tc.on_response(ep.prices, usage(40_000), &call, true);
+        tc.on_response(ep.prices, usage(42_000), &call, true);
+        assert_eq!(tc.rapid_refills, 1, "at most one rapid-refill strike per cut");
+        tc.cooldown = 0;
+        tc.rent = 50_000.0;
+        let (_, _, cut2) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
+        assert!(cut2, "single rapid refill keeps breaker closed");
+        tc.on_cut(false, true);
+        tc.on_response(ep.prices, usage(40_000), &call, true);
+        assert_eq!(tc.rapid_refills, 2);
+        tc.cooldown = 0;
+        tc.rent = 50_000.0;
+        let (_, _, blocked) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est);
+        assert!(!blocked, "rapid-refill breaker blocks rent_due even above 72k");
+
+        // Pre-long_above tier lookahead stays active even while the rapid-refill breaker is open.
+        let mut tier_ep = ep.clone();
+        tier_ep.prices = Some(Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) });
+        let mut near_tier = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
+        for _ in 0..134 {
+            near_tier.push(msg("user", 4_000));
+            near_tier.push(msg("assistant", 4_000));
+        }
+        let (_, _, tier_ok) = tc.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, true, false, &near_tier, est);
+        assert!(tier_ok && tc.tier_cut_pending, "tier lookahead is never blocked by rapid-refill breaker");
+        tc.tier_cut_pending = false;
+
+        // Staying below CLIFF_MIN_TOKENS at since_cut >= 4 resets rapid_refills and closes the breaker.
+        for _ in 0..4 {
+            tc.end_round(true, false);
+        }
+        tc.on_response(ep.prices, usage(24_000), &call, true);
+        assert_eq!(tc.rapid_refills, 0, "stable low context closes rapid-refill breaker");
+        tc.cooldown = 0;
+        tc.rent = 50_000.0;
+        let (_, _, cut3) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
+        assert!(cut3, "breaker closed allows cut #3");
+        tc.on_cut(false, true);
+        assert_eq!(tc.priced_resets, DEFAULT_MAX_PRICED_RESETS);
+
+        // A non-consecutive slow refill (crossing CLIFF_MIN_TOKENS only at since_cut >= 4) clears the prior strike.
+        let mut slow = TurnCompaction::default();
+        slow.on_cut(false, true);
+        slow.on_response(ep.prices, usage(40_000), &call, true);
+        assert_eq!(slow.rapid_refills, 1);
+        slow.on_cut(false, true);
+        for _ in 0..4 {
+            slow.end_round(true, false);
+        }
+        slow.on_response(ep.prices, usage(45_000), &call, true);
+        assert_eq!(slow.rapid_refills, 0, "slow refill at since_cut >= 4 clears prior strike");
+        slow.on_cut(false, true);
+        slow.on_response(ep.prices, usage(40_000), &call, true);
+        assert_eq!(slow.rapid_refills, 1, "subsequent quick refill is strike 1, not breaker open");
+
+        // Long-horizon relief unlocks resets 4..=6 when unset, since_cut >= 24, and c >= 72k.
+        tc.cooldown = 0;
+        tc.rent = 50_000.0;
+        tc.since_cut = CLIFF_COOLDOWN_REQS * 3 - 1;
+        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "needs 3 cooldown windows");
+        tc.since_cut = CLIFF_COOLDOWN_REQS * 3;
+        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2, "needs >= 72k");
+        let explicit = crate::config::Settings { compaction_max_resets: Some(3), ..settings.clone() };
+        assert!(!tc.plan(&ep, &explicit, 380_000, 500, 1.0, None, true, false, &big, est).2, "explicit cap strictly blocks relief");
+        for expected in (DEFAULT_MAX_PRICED_RESETS + 1)..=(DEFAULT_MAX_PRICED_RESETS * 2) {
+            assert!(tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "relief reset #{expected}");
+            tc.on_cut(false, true);
+            assert_eq!(tc.priced_resets, expected);
+            tc.cooldown = 0;
+            tc.since_cut = CLIFF_COOLDOWN_REQS * 3;
+            tc.rent = 50_000.0;
+        }
+        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "hard ceiling at 2x default resets");
+    }
+
+    #[test]
+    fn shell_inspect_and_non_failfast_classifiers() {
+        let is_shallow_inspect_cmd = |c| is_inspect_cmd(c, false);
+        let is_source_inspect_cmd = |c| is_inspect_cmd(c, true);
+        for shallow in [
+            "ls -la",
+            "stat src/main.rs && wc -l src/main.rs",
+            "cat a.txt | head -n 20 | tail -n 5",
+            "pwd && echo done && printf 'ok\\n'",
+            "git status && git diff --stat && git log -n 3",
+            "find src -name '*.rs'",
+        ] {
+            assert!(is_shallow_inspect_cmd(shallow), "expected shallow: {shallow}");
+        }
+        for not_shallow in [
+            "cargo test",
+            "true",
+            "ls -la && pytest",
+            "echo hi > out.txt",
+            "cat <<EOF > a.txt\nhi\nEOF",
+            "echo $(cargo test)",
+            "echo `uname`",
+            "git status && git commit -m x",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} +",
+            "printf '%100s' '' | tr ' ' x",
+        ] {
+            assert!(!is_shallow_inspect_cmd(not_shallow), "expected non-shallow: {not_shallow}");
+        }
+        for risky in [
+            "diff a.txt b.txt; echo ok",
+            "cmp a.bin b.bin; printf 'done\\n'",
+            "grep -q needle haystack; echo matched",
+            "grep -rq needle src/; printf done",
+            "cd /repo; diff a b; echo ok",
+            "diff a b && echo same; echo end",
+            "diff a b; printf 'use || exit on failure\\n'",
+            "echo 'set -o errexit'; diff a b; echo ok",
+            "diff a b || echo 'exit 1'; echo 'héllo'",
+        ] {
+            assert!(is_non_failfast_check(risky), "expected non-failfast: {risky}");
+        }
+        assert!(is_source_inspect_cmd("rg AssertionError tests/ && cat src/lib.rs"));
+        assert!(is_source_inspect_cmd("sed -n '1,20p' src/lib.rs | head -n 5"));
+        assert!(!is_source_inspect_cmd("python3 debug.py"));
+        for safe in [
+            "diff a.txt b.txt && echo ok",
+            "set -e; diff a.txt b.txt; echo ok",
+            "set -euo pipefail; cmp a b; echo ok",
+            "set -o errexit; diff a b; echo ok",
+            "diff a b || exit 1; echo ok",
+            "diff a b || return 1; echo ok",
+            "cd /repo; diff a b && echo ok",
+            "echo 'diff a b; echo ok'",
+            "grep -rn needle src/; echo ok",
+            "ls -la; echo done",
+        ] {
+            assert!(!is_non_failfast_check(safe), "expected safe: {safe}");
+        }
     }
 }

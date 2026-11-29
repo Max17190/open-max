@@ -430,3 +430,68 @@ async fn concurrent_batch_failures_track_pivot_streak_and_reset_prior_serial_str
     );
     assert!(matches!(events2.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_plane_salient_tips_and_shallow_validation_in_turn_loop() {
+    const DIAG_NOTE: &str = "[note: the same error repeated across steps; stop patching around it, inspect the underlying contract or environment once, and change approach.]";
+    const NON_FAILFAST: &str = "[note: non-fail-fast shell checks separated by ';' followed by echo/printf can mask earlier failures with exit 0; use 'set -e', '&&', or '|| exit 1' so mismatches fail loudly.]";
+    let dir = std::env::temp_dir().join(format!("omx-control-plane-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "v0\n").unwrap();
+    std::fs::write(project.join("b.txt"), "v0\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let mut script = vec![
+        call("c1", "bash", json!({ "command": "true" })),
+        call("c2", "bash", json!({ "command": "sh -c \"echo 'AssertionError: bad value 1'\"" })),
+        call("c3", "bash", json!({ "command": "sh -c \"echo 'AssertionError: bad value 2'\"" })),
+        call("c4", "bash", json!({ "command": "sh -c \"echo 'AssertionError: bad value 3'\"" })),
+        call("c5", "bash", json!({ "command": "diff a.txt b.txt; echo checked" })),
+        call("c6", "bash", json!({ "command": "diff a.txt b.txt; printf done" })),
+    ];
+    for i in 1..=9 {
+        let path = if i == 1 { "./a.txt" } else { "a.txt" };
+        script.push(call(&format!("e{i}"), "write_file", json!({ "path": path, "content": format!("v{i}\n") })));
+    }
+    script.push(call("s1", "bash", json!({ "command": "ls -la && cat a.txt" })));
+    script.push(text("all done"));
+    script.push(text("verified"));
+
+    let (url, bodies) = recording_endpoint(script).await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "exercise control plane").await;
+    let reqs: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(reqs.len(), 18, "shallow inspect after edits must still trigger closing check");
+    let tool_msg = |req_idx: usize, call_id: &str| -> String {
+        reqs[req_idx]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(tool_msg(3, "c3").contains(DIAG_NOTE), "2-strike ok=true diagnostic emits once");
+    assert!(!tool_msg(4, "c4").contains(DIAG_NOTE), "3rd strike must not re-emit diagnostic note");
+    assert!(tool_msg(5, "c5").contains(NON_FAILFAST), "non-fail-fast shell check emits once");
+    assert!(!tool_msg(6, "c6").contains(NON_FAILFAST), "non-fail-fast note emits at most once");
+    assert!(tool_msg(14, "e8").contains("a.txt has been edited 8 times"), "8th edit emits thrash note");
+    assert!(!tool_msg(15, "e9").contains("a.txt has been edited 8 times"), "9th edit must not re-emit");
+
+    let count_note = |pred: &dyn Fn(&str) -> bool| -> usize {
+        events.iter().filter(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if pred(text))).count()
+    };
+    assert_eq!(count_note(&|t| t == DIAG_NOTE), 1);
+    assert_eq!(count_note(&|t| t == NON_FAILFAST), 1);
+    assert_eq!(count_note(&|t| t.contains("a.txt has been edited 8 times")), 1);
+    assert_eq!(count_note(&|t| t == UNVERIFIED_EDIT_NOTE), 1);
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}

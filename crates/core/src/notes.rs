@@ -1,10 +1,6 @@
-//! The harness's notes: what it tells the model in the transcript, and the
-//! frontend on the wire, about state the model did not produce (hook and
-//! policy notices, approvals made elsewhere, the execution mode, settings
-//! drift, what a mutating call changed that no refreeze covers, an
-//! over-budget toolbox, a repeating call).
+//! Harness notes emitted into the transcript and on the wire for state the model did not produce.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,8 +12,7 @@ use crate::registry::Registry;
 use crate::state::Core;
 use crate::types::{estimate_tokens, AgentEvent, ChatMessage, ToolCall};
 
-/// Forward observe-only hook failures to the frontend. The turn proceeds
-/// (observe hooks are fail-open) but a broken observer is never silent.
+/// Forward observe-only hook failures to the frontend.
 pub(crate) fn report_hook_failures(
     core: &Arc<Core>,
     session_id: &str,
@@ -32,20 +27,12 @@ pub(crate) fn report_hook_failures(
     }
 }
 
-/// One clause of a policy note about hook `f`: `'stem' on event<what>: detail`.
-/// The stem and the detail are author-controlled and the clause sits in a
-/// bracketed, `|`-joined note (a user-role message), so a newline in either
-/// would forge a clause or close the note: both are flattened to one line.
+/// One flattened clause of a policy note about hook `f`.
 pub(crate) fn hook_clause(f: &crate::hooks::HookFailure, what: &str) -> String {
     format!("'{}' on {}{what}: {}", crate::text::one_line(&f.hook), f.event, crate::text::one_line(&f.detail))
 }
 
-/// Insert a turn-start harness note just before the pending user prompt AND
-/// emit it on the wire as a `HarnessNote`. The transcript half is what the
-/// MODEL reads; the wire half is what a custom or interactive frontend reads,
-/// so a protocol-v5 client can display the state change that affects the next
-/// turn instead of it being model-only. The empty `call_id` marks
-/// a note owned by no tool call, exactly as the policy-notice path does.
+/// Insert a turn-start harness note ahead of the pending prompt and emit `HarnessNote`.
 pub(crate) fn insert_startup_note(
     core: &Arc<Core>,
     session_id: &str,
@@ -56,8 +43,7 @@ pub(crate) fn insert_startup_note(
     insert_note(core, session_id, msgs, at, text);
 }
 
-/// Insert a harness note as a user message at `at` and emit it on the wire,
-/// as `insert_startup_note` does ahead of the pending prompt.
+/// Insert a flattened harness note as a user message at `at` and emit `HarnessNote`.
 pub(crate) fn insert_note(
     core: &Arc<Core>,
     session_id: &str,
@@ -65,27 +51,18 @@ pub(crate) fn insert_note(
     at: usize,
     text: String,
 ) {
-    // Flatten at the single insertion point so author-controlled paths/names
-    // cannot inject newlines or forge clauses in any bracketed note.
     let text = crate::text::one_line(&text);
     msgs.insert(at, ChatMessage::note(text.clone()));
     core.send_agent(session_id, AgentEvent::HarnessNote { call_id: String::new(), text });
 }
 
-/// Append a harness note to the last tool message (where the MODEL reads it)
-/// and emit it on the wire as a HarnessNote (where a custom FRONTEND reads
-/// it): the receipts the model sees were invisible to any non-TUI client,
-/// which saw only the bare tool output.
-/// The `\n` prefix keeps the transcript readable; the wire note is clean.
+/// Append a flattened harness note to the last tool message and emit `HarnessNote`.
 pub(crate) fn append_and_emit_note(
     core: &Arc<Core>,
     session_id: &str,
     messages: &mut [ChatMessage],
     note: &str,
 ) {
-    // The same door for every mid-turn note. The `\n` below is the harness's
-    // own separator between the tool result and its note, so it is the note
-    // that flattens, never the assembled content.
     let note = &crate::prompt::defuse_note_header(&crate::text::one_line(note)).into_owned();
     let call_id = messages
         .iter()
@@ -103,15 +80,7 @@ pub(crate) fn append_and_emit_note(
     core.send_agent(session_id, AgentEvent::HarnessNote { call_id, text: note.to_string() });
 }
 
-/// Store `note`, what the session changed since its prompt was built, unless
-/// the last one stored says the same: after `NOTE_SEPARATOR` at the end of
-/// the last message when that is the user's prompt or a tool result, which
-/// every endpoint takes, else as a user message of its own. Stored where it
-/// changes and never moved, it is history every later request repeats, so a
-/// prompt cache keeps it and the thinking a provider binds to it stays
-/// valid. Each note carries every change since the prompt and replaces those
-/// before it; once nothing differs, the header alone says so. Only user and
-/// tool messages are searched, and tool output has the header defused.
+/// Store a session-change note once where it changes (append-only for prompt cache).
 pub(crate) fn store_note(messages: &mut Vec<ChatMessage>, note: Option<&str>) {
     let (header, note) = (crate::prompt::NOTE_HEADER, note.unwrap_or(crate::prompt::NOTE_HEADER));
     let carries = |m: &ChatMessage| m.role == "user" || m.role == "tool";
@@ -125,8 +94,7 @@ pub(crate) fn store_note(messages: &mut Vec<ChatMessage>, note: Option<&str>) {
     }
 }
 
-/// Drift note when `settings.json` changed outside this process (launch-frozen;
-/// invalid edits warn that the next launch will exit 2 until repaired).
+/// Drift note when `settings.json` changed outside this process.
 pub(crate) fn settings_drift_note(core: &Arc<Core>) -> Option<String> {
     let changed = core.settings_disk_changed()?;
     Some(match changed {
@@ -155,9 +123,7 @@ pub(crate) fn settings_drift_note(core: &Arc<Core>) -> Option<String> {
     })
 }
 
-/// Canonical single-line policy notice text. Flattens newlines (preventing
-/// forged clauses in user messages) and replaces `NOTICE_JOINER` so transcript
-/// rehydration hashes match what `novel_policy_notices` recorded.
+/// Canonical single-line policy notice text for transcript rehydration dedupe.
 pub(crate) fn canonical_notice(notice: &str) -> String {
     crate::text::one_line(notice).replace(NOTICE_JOINER, " / ")
 }
@@ -174,8 +140,7 @@ const PERMISSION_NOTE_PREFIX: &str = "\n[permission notice: ";
 pub(crate) const PERMISSION_NOTE_PREFIX_CLEAN: &str = "[permission notice: ";
 pub(crate) const NOTICE_JOINER: &str = " | ";
 
-/// Rebuild the reported-notice hash set from a persisted transcript so resumed
-/// sessions do not re-narrate static notices already recorded in history.
+/// Rebuild reported-notice hashes from a persisted transcript.
 pub(crate) fn rehydrate_policy_notices(messages: &[ChatMessage]) -> HashSet<u64> {
     let mut seen = HashSet::new();
     for message in messages {
@@ -202,8 +167,7 @@ pub(crate) fn rehydrate_policy_notices(messages: &[ChatMessage]) -> HashSet<u64>
     seen
 }
 
-/// Return policy notices not yet narrated in this session and record their
-/// canonical hashes (transcript dedupe only; UI `HookFailed` events still fire).
+/// Return policy notices not yet narrated in this session and record their hashes.
 pub(crate) async fn novel_policy_notices(
     core: &Arc<Core>,
     session_id: &str,
@@ -218,14 +182,12 @@ pub(crate) async fn novel_policy_notices(
     };
     notices
         .into_iter()
-        // Canonicalize BEFORE taking identity: see `canonical_notice`.
         .map(|n| canonical_notice(&n))
         .filter(|n| data.reported_policy_notices.insert(policy_notice_hash(n)))
         .collect()
 }
 
-/// Turn-start note for approvals recorded outside this session; names both a
-/// human at another terminal and an agent bypassing the session marker.
+/// Turn-start note for approvals recorded outside this session.
 pub(crate) fn outside_approval_note(fresh: &[String]) -> String {
     format!(
         "[approval activity this session did not perform: {}. Either a human acted at \
@@ -237,9 +199,7 @@ pub(crate) fn outside_approval_note(fresh: &[String]) -> String {
     )
 }
 
-/// Narrate ledger approval/retire events recorded outside this session.
-/// Skipped in auto mode (which never prompts); first read seeds `seen_ledger_events`
-/// without narrating pre-existing grants. Unreadable ledgers are blocked earlier.
+/// Narrate ledger approval/retire events recorded outside this session (skipped in auto mode).
 pub(crate) async fn narrate_outside_approvals(
     core: &Arc<Core>,
     session_id: &str,
@@ -280,11 +240,7 @@ pub(crate) async fn narrate_outside_approvals(
     }
 }
 
-/// Tell the frontend, once per session, that the installed tool schemas
-/// cost more than the window can spend. It holds on every
-/// turn once it holds at all, so repeating it per turn would be noise; the
-/// turn still runs, because this is the user's configuration to fix, not a
-/// failure of this turn.
+/// Report once per session when installed tool schemas exceed the request budget.
 pub(crate) async fn report_schemas_over_budget(
     core: &Arc<Core>,
     session_id: &str,
@@ -296,8 +252,6 @@ pub(crate) async fn report_schemas_over_budget(
         let mut map = core.sessions.lock().await;
         match map.get_mut(session_id) {
             Some(data) => !std::mem::replace(&mut data.schemas_over_budget_reported, true),
-            // No live session state to dedupe against: say it rather than
-            // swallow it.
             None => true,
         }
     };
@@ -306,8 +260,6 @@ pub(crate) async fn report_schemas_over_budget(
             schema_tokens,
             budget_tokens,
         });
-        // Write directly to the transcript (the structured event already went on the wire)
-        // and append at the tail so tool-call/reply adjacency stays intact.
         let note = crate::text::one_line(&format!(
             "[tool schemas cost ~{schema_tokens} tokens of the \
              ~{budget_tokens} this context window can spend on a request. They are resent \
@@ -320,12 +272,7 @@ pub(crate) async fn report_schemas_over_budget(
     }
 }
 
-/// The mode as the model reads it. It goes out ahead of a session's first
-/// prompt, and again only when the mode changes or a resumed session's
-/// history no longer holds it, but the history resends it on every request
-/// after, so every request pays for it like the system prompt: it names the
-/// mode and its limits, and leaves content approval detail to the contracts
-/// `openmax --spec` prints.
+/// Execution policy notice shown to the model on first prompt and mode changes.
 pub(crate) fn execution_policy_note(mode: ApprovalMode) -> String {
     let detail = match mode {
         ApprovalMode::Auto => "do authorized work without asking, extensions included; deny rules and validation still apply",
@@ -338,8 +285,6 @@ pub(crate) fn execution_policy_note(mode: ApprovalMode) -> String {
 pub(crate) fn rehydrate_approval_mode(messages: &[ChatMessage]) -> Option<ApprovalMode> {
     let notes = [ApprovalMode::Auto, ApprovalMode::Ask, ApprovalMode::Readonly]
         .map(|mode| (mode, execution_policy_note(mode)));
-    // Recover only the last visible notice. If wording changes or compaction
-    // removed it, emit the current policy again. This never grants authority.
     messages.iter().rev()
         .filter(|m| m.role == "user" || m.role == "tool")
         .filter_map(|m| m.content.as_deref())
@@ -347,16 +292,13 @@ pub(crate) fn rehydrate_approval_mode(messages: &[ChatMessage]) -> Option<Approv
         .find_map(|line| notes.iter().find(|(_, text)| line == text).map(|(mode, _)| *mode))
 }
 
-/// The second half of a refresh: tell the model about `current`, the mode
-/// the first half read, once per change the session has not been told of.
+/// Narrate `current` approval mode once per unreported change without breaking tool-call adjacency.
 pub(crate) async fn narrate_approval_policy(
     core: &Arc<Core>,
     session_id: &str,
     current: ApprovalMode,
     messages: &mut Vec<ChatMessage>,
 ) {
-    // Keep provider tool-call/reply adjacency intact. A mode selected before
-    // a batch has any reply is narrated at the next completed reply instead.
     let Some(last_role) = messages.last().map(|m| m.role.as_str()) else { return };
     let on_tool = last_role == "tool";
     if !on_tool && last_role != "user" { return; }
@@ -376,36 +318,24 @@ pub(crate) async fn narrate_approval_policy(
         if on_tool {
             append_and_emit_note(core, session_id, messages, &text);
         } else {
-            // Ahead of a pending prompt, which reaches disk with the reply. A
-            // user message already saved (a steer, a turn_end refusal: each is
-            // on disk before the request that carries it) is not moved: a save
-            // appends from the persisted length, so a note put ahead of it
-            // would write it to disk twice.
             let at = if tail_saved { len } else { len - 1 };
             insert_note(core, session_id, messages, at, text);
         }
     }
 }
 
-/// Tracks consecutive iterations with byte-identical calls and results without
-/// blocking execution; from the third repeat, appends [`repeated_result_note`].
+/// Tracks consecutive byte-identical iterations and appends [`repeated_result_note`] from #3.
 #[derive(Default)]
 pub(crate) struct RepeatTracker {
     last: Option<u64>,
     streak: usize,
 }
 
-/// The identical-pair count at which the note first appears.
 pub(crate) const REPEAT_NOTE_AT: usize = 3;
-
-/// The note's opening, so tests and readers can find it in a tool message.
 pub(crate) const REPEAT_NOTE_MARK: &str = "[harness: identical call, identical output";
 
 impl RepeatTracker {
-    /// Record one finished iteration: its calls and the tool replies they
-    /// drew (the trailing run of tool messages, one per call). Returns the
-    /// length of the current run of identical iterations, this one included:
-    /// 1 when it differs from the previous one.
+    /// Record one finished iteration and return the consecutive identical-iteration streak length.
     pub(crate) fn observe(&mut self, calls: &[ToolCall], messages: &[ChatMessage]) -> usize {
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -431,48 +361,105 @@ impl RepeatTracker {
     }
 }
 
-/// The advisory for the n-th identical call-and-result pair in a row. It
-/// never claims the result cannot change (a poll can legitimately sit still
-/// for longer than one call may run), so it offers the polling exit and the
-/// finished exit and lets the model pick.
+/// Advisory for the n-th identical consecutive call-and-result pair.
 pub(crate) fn repeated_result_note(n: usize) -> String {
     format!("{REPEAT_NOTE_MARK}, {n} times in a row. If you are waiting on something, keep waiting. If the task is complete, stop calling tools and reply with a short plain-text summary now.]")
 }
 
-/// True when `path` resolves under `<project_root>/.openmax/` or `<project_root>/.agents/`.
-pub(crate) fn is_harness_meta_path(project_root: &Path, path: &str) -> bool {
+fn normalize_project_rel(project_root: &Path, path: &str) -> Option<String> {
     use std::path::Component;
     let p = Path::new(path);
-    let rel = if p.is_absolute() {
-        let Ok(stripped) = p.strip_prefix(project_root) else { return false };
-        stripped
-    } else {
-        p
-    };
-    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    let rel = if p.is_absolute() { p.strip_prefix(project_root).ok()? } else { p };
+    let mut parts: Vec<&str> = Vec::new();
     for comp in rel.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => { if parts.pop().is_none() { return false; } }
-            Component::Normal(s) => parts.push(s),
-            Component::RootDir | Component::Prefix(_) => return false,
+            Component::ParentDir => { parts.pop()?; }
+            Component::Normal(s) => parts.push(s.to_str()?),
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    parts.first().is_some_and(|c| *c == ".openmax" || *c == ".agents")
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// One-time pivot tip appended after 3 identical consecutive tool failures.
+fn is_meta_rel(rel: &str) -> bool {
+    matches!(rel.split('/').next(), Some(".openmax" | ".agents"))
+}
+
 pub(crate) const FAILURE_PIVOT_NOTE: &str = "[note: this exact failure repeated 3 times; step back, verify your assumptions, and try a different approach.]";
+pub(crate) const DIAG_REPEAT_NOTE: &str = "[note: the same error repeated across steps; stop patching around it, inspect the underlying contract or environment once, and change approach.]";
+pub(crate) const BASH_TIME_NOTE: &str = "[note: foreground bash commands have consumed substantial wall time this turn; use bounded per-case timeouts or minimal targeted checks so long loops do not exhaust wall time.]";
+pub(crate) const NON_FAILFAST_NOTE: &str = "[note: non-fail-fast shell checks separated by ';' followed by echo/printf can mask earlier failures with exit 0; use 'set -e', '&&', or '|| exit 1' so mismatches fail loudly.]";
+
+const EDIT_THRASH_AT: u16 = 8;
+const LONG_BASH_MS: u64 = 120_000;
+const TOTAL_BASH_MS_WARN: u64 = 420_000;
+const MAX_RISK_NOTES_PER_ROUND: usize = 2;
+
+fn is_output_wrapper(l: &str) -> bool {
+    const PREFIXES: &str = "exit code |killed by signal |[middle of output truncated|[start of output truncated|[output truncated|[… |[openmax:";
+    matches!(l, "[stderr]" | "(no output)") || PREFIXES.split('|').any(|p| l.starts_with(p))
+}
+
+fn hash_norm_diag(tag: u8, line: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tag.hash(&mut h);
+    let mut in_digits = false;
+    for c in line.trim().chars().take(160) {
+        if c.is_ascii_digit() {
+            if !std::mem::replace(&mut in_digits, true) {
+                '#'.hash(&mut h);
+            }
+        } else {
+            in_digits = false;
+            c.hash(&mut h);
+        }
+    }
+    h.finish()
+}
 
 #[derive(Default)]
 pub(crate) struct FailureStreak {
     sig: Option<u64>,
     count: u8,
     due: bool,
+    diag_counts: HashMap<u64, u8>,
+    diag_due: bool,
 }
 
 impl FailureStreak {
+    fn record_diagnostics(&mut self, name: &str, args: &serde_json::Value, ok: bool, output: &str) {
+        let is_inspect_bash = name == "bash" && args["command"].as_str().is_some_and(|c| crate::compaction::is_inspect_cmd(c, true));
+        if ok && (matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "write_file" | "edit_file") || is_inspect_bash) {
+            return;
+        }
+        const SPECIFIC: &str = "AssertionError|command not found|ModuleNotFoundError|ImportError|SyntaxError|Segmentation fault|panicked at";
+        let (mut seen, mut saw_tb, mut last) = (HashSet::<u64>::new(), false, "");
+        for line in output.lines().map(str::trim).filter(|l| !l.is_empty() && !is_output_wrapper(l)) {
+            last = line;
+            if SPECIFIC.split('|').any(|m| line.contains(m)) {
+                if seen.len() < 8 {
+                    seen.insert(hash_norm_diag(0, line));
+                }
+            } else if line.contains("Traceback") {
+                saw_tb = true;
+            }
+        }
+        if seen.is_empty() && saw_tb && !last.is_empty() {
+            seen.insert(hash_norm_diag(1, last));
+        }
+        for sig in seen {
+            if self.diag_counts.len() < 128 || self.diag_counts.contains_key(&sig) {
+                let n = self.diag_counts.entry(sig).or_insert(0);
+                *n = n.saturating_add(1);
+                self.diag_due |= *n == 2;
+            }
+        }
+    }
+
     pub(crate) fn record(&mut self, name: &str, args: &serde_json::Value, ok: bool, output: &str) {
+        self.record_diagnostics(name, args, ok, output);
         if ok {
             (self.sig, self.count, self.due) = (None, 0, false);
             return;
@@ -481,24 +468,10 @@ impl FailureStreak {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut h);
         args["command"].as_str().or_else(|| args["path"].as_str()).or_else(|| args["pattern"].as_str()).unwrap_or("").hash(&mut h);
-        let is_wrapper = |l: &str| {
-            matches!(l, "[stderr]" | "(no output)")
-                || [
-                    "exit code ",
-                    "killed by signal ",
-                    "[middle of output truncated",
-                    "[start of output truncated",
-                    "[output truncated",
-                    "[… ",
-                    "[openmax:",
-                ]
-                .iter()
-                .any(|&p| l.starts_with(p))
-        };
         let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty());
         let first = lines.next().unwrap_or("");
-        let err_line = if is_wrapper(first) {
-            lines.find(|&l| !is_wrapper(l)).unwrap_or(first)
+        let err_line = if is_output_wrapper(first) {
+            lines.find(|&l| !is_output_wrapper(l)).unwrap_or(first)
         } else {
             first
         };
@@ -515,68 +488,127 @@ impl FailureStreak {
     pub(crate) fn take_note(&mut self) -> Option<&'static str> {
         std::mem::take(&mut self.due).then_some(FAILURE_PIVOT_NOTE)
     }
+
+    pub(crate) fn take_diag_note(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.diag_due).then_some(DIAG_REPEAT_NOTE)
+    }
 }
 
-/// Tracks unverified edits or a failing bash command across executed rounds so
-/// the harness can append one warm-cache closing check note per turn.
-pub(crate) struct ClosingCheck<'a> {
-    root: &'a Path,
+#[derive(Default)]
+struct ClosingState {
     executed_rounds: usize,
     round_executed: bool,
-    ran_bash: bool,
+    /// True once a non-shallow bash command ran (pure inspection turns stay silent).
+    ran_check_bash: bool,
     edited_ever: bool,
     edited_since_bash: bool,
     passed_after_edit: bool,
     last_bash_failed: bool,
     asked: bool,
+    path_edits: HashMap<String, u16>,
+    long_bash_calls: u16,
+    total_bash_ms: u64,
+    bash_time_noted: bool,
+    non_failfast_noted: bool,
+    pending_notes: Vec<String>,
+}
+
+/// Tracks unverified edits, failing bash commands, and cross-step runtime risk tips.
+pub(crate) struct ClosingCheck<'a> {
+    root: &'a Path,
+    st: ClosingState,
     pub(crate) failures: FailureStreak,
 }
 
 impl<'a> ClosingCheck<'a> {
     pub(crate) fn new(root: &'a Path) -> Self {
-        Self { root, executed_rounds: 0, round_executed: false, ran_bash: false, edited_ever: false, edited_since_bash: false, passed_after_edit: false, last_bash_failed: false, asked: false, failures: FailureStreak::default() }
+        Self { root, st: ClosingState::default(), failures: FailureStreak::default() }
     }
 
-    pub(crate) fn record(&mut self, name: &str, ran: bool, err: bool, path: Option<&str>, empty_exit_one: bool) {
+    pub(crate) fn record(&mut self, name: &str, args: &serde_json::Value, ran: bool, ok: bool, output: &str, elapsed_ms: u64) {
         if !ran {
             return;
         }
-        self.round_executed = true;
+        self.failures.record(name, args, ok, output);
+        let st = &mut self.st;
+        st.round_executed = true;
         match name {
             "bash" => {
-                self.ran_bash = true;
-                if !err {
-                    (self.edited_since_bash, self.last_bash_failed) = (false, false);
-                    self.passed_after_edit |= self.edited_ever;
-                } else if !(empty_exit_one && self.passed_after_edit && !self.edited_since_bash) {
-                    (self.edited_since_bash, self.last_bash_failed, self.passed_after_edit) = (false, true, false);
+                let cmd = args["command"].as_str();
+                st.total_bash_ms = st.total_bash_ms.saturating_add(elapsed_ms);
+                if elapsed_ms >= LONG_BASH_MS {
+                    st.long_bash_calls = st.long_bash_calls.saturating_add(1);
+                }
+                if !st.bash_time_noted && (st.long_bash_calls >= 2 || st.total_bash_ms >= TOTAL_BASH_MS_WARN) {
+                    st.bash_time_noted = true;
+                    st.pending_notes.push(BASH_TIME_NOTE.into());
+                }
+                if ok {
+                    if !st.non_failfast_noted && cmd.is_some_and(crate::compaction::is_non_failfast_check) {
+                        st.non_failfast_noted = true;
+                        st.pending_notes.push(NON_FAILFAST_NOTE.into());
+                    }
+                    if !cmd.is_some_and(|c| crate::compaction::is_inspect_cmd(c, false)) {
+                        st.ran_check_bash = true;
+                        (st.edited_since_bash, st.last_bash_failed) = (false, false);
+                        st.passed_after_edit |= st.edited_ever;
+                    }
+                } else {
+                    let empty_exit_one = output.strip_prefix("exit code 1\n").is_some_and(|r| matches!(r.trim(), "" | "(no output)"));
+                    st.ran_check_bash = true;
+                    if !(empty_exit_one && st.passed_after_edit && !st.edited_since_bash) {
+                        (st.edited_since_bash, st.last_bash_failed, st.passed_after_edit) = (false, true, false);
+                    }
                 }
             }
-            "edit_file" | "write_file" if !err && !path.is_some_and(|p| is_harness_meta_path(self.root, p)) => {
-                (self.edited_ever, self.edited_since_bash, self.passed_after_edit) = (true, true, false);
+            "edit_file" | "write_file" if ok => {
+                let rel = args["path"].as_str().and_then(|p| normalize_project_rel(self.root, p));
+                if !rel.as_deref().is_some_and(is_meta_rel) {
+                    (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
+                    if let Some(rel) = rel {
+                        let edits = st.path_edits.entry(rel.clone()).or_insert(0);
+                        *edits = edits.saturating_add(1);
+                        if *edits == EDIT_THRASH_AT {
+                            st.pending_notes.push(format!(
+                                "[note: {rel} has been edited {EDIT_THRASH_AT} times this turn without finishing; step back, review the full requirement and architecture, and run a targeted end-to-end check before making more incremental edits.]"
+                            ));
+                        }
+                    }
+                }
             }
             _ => {}
         }
     }
 
+    pub(crate) fn drain_risk_notes(&mut self) -> Vec<String> {
+        let diag = self.failures.take_diag_note();
+        let pivot = self.failures.take_note();
+        if let Some(note) = diag.or(pivot) {
+            self.st.pending_notes.push(note.into());
+        }
+        let n = self.st.pending_notes.len().min(MAX_RISK_NOTES_PER_ROUND);
+        self.st.pending_notes.drain(..n).collect()
+    }
+
     pub(crate) fn end_round(&mut self, batch_executed: bool) {
-        if std::mem::take(&mut self.round_executed) || batch_executed {
-            self.executed_rounds += 1;
+        if std::mem::take(&mut self.st.round_executed) || batch_executed {
+            self.st.executed_rounds += 1;
         }
     }
 
     pub(crate) fn note_if_due(&mut self, iter: usize, max: usize, ro: bool) -> Option<String> {
-        if self.asked || ro || self.executed_rounds < 3 || iter + 1 >= max {
+        let st = &mut self.st;
+        if st.asked || ro || st.executed_rounds < 3 || iter + 1 >= max {
             return None;
         }
-        let note = if self.ran_bash && self.edited_since_bash {
+        let note = if st.ran_check_bash && st.edited_since_bash {
             "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]"
-        } else if self.last_bash_failed {
+        } else if st.last_bash_failed {
             "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
         } else {
             return None;
         };
-        self.asked = true;
+        st.asked = true;
         Some(note.into())
     }
 }
@@ -593,25 +625,17 @@ pub(crate) async fn maybe_closing_check(closing: &mut ClosingCheck<'_>, core: &A
     true
 }
 
-/// The opening of every request budget note (`Settings::request_budget`).
 pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
-
-/// The percentages of the request budget whose crossing earns a note.
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 
-/// The note that states the turn's soft request budget: before its prompt, or
-/// on the round that set it from the `used` requests to the turn's first file
-/// change and command (`Settings::request_budget_cycles`), with their mark.
+/// Soft request-budget opening note (at turn start or when paced budget activates).
 #[inline(never)]
 pub(crate) fn request_budget_start_note(budget: usize, used: usize, noted: &mut usize) -> String {
     let pace = if used == 0 { ".".into() } else { format!(", set from your own pace: {used} to your first file change and command.{}", budget_used(budget, used, noted).map_or(String::new(), |mark| format!(" {mark}"))) };
     format!("{BUDGET_NOTE_MARK} this task has a soft budget of {budget} model requests{pace} It is guidance, not a limit: plan to finish and verify the task within it.]")
 }
 
-/// The note a round of calls owes the budget after `used` requests: the
-/// start of a budget set now at `paced` times them, at least one more, when
-/// none is set yet, else a mark it reached. Kept out of line, so the loop's
-/// frame does not grow with the formatting.
+/// Budget note owed after a round of calls (activates paced budget or emits a crossed mark).
 #[inline(never)]
 pub(crate) fn round_budget_note(budget: &mut Option<usize>, paced: Option<f64>, used: usize, noted: &mut usize) -> Option<String> {
     if let Some(set) = paced.filter(|_| budget.is_none()).map(|cycles| ((cycles * used as f64).ceil() as usize).max(used + 1)) {
@@ -621,40 +645,25 @@ pub(crate) fn round_budget_note(budget: &mut Option<usize>, paced: Option<f64>, 
     request_budget_note((*budget)?, used, noted)
 }
 
-/// The note owed once `used` of `budget` requests reach a mark (`budget_used`).
 pub(crate) fn request_budget_note(budget: usize, used: usize, noted: &mut usize) -> Option<String> {
     Some(format!("{BUDGET_NOTE_MARK} {} Prioritize finishing and verifying the task.]", budget_used(budget, used, noted)?))
 }
 
-/// The requests used and left once `used` of `budget` reach a mark past
-/// `noted`, the highest one already said, which it then records. Marks
-/// passed together earn one note, for the highest.
 fn budget_used(budget: usize, used: usize, noted: &mut usize) -> Option<String> {
     let mark = BUDGET_MARKS.into_iter().rev().find(|&mark| used.saturating_mul(100) >= mark.saturating_mul(budget)).filter(|&mark| mark > *noted)?;
     *noted = mark;
     Some(format!("{used} of {budget} requests used ({}%), {} left.", used.saturating_mul(100) / budget.max(1), budget.saturating_sub(used)))
 }
 
-/// The budget mark owed before request `used + 1`: one the last request
-/// reached with no call run (a reply cut before any call, a steer, a refused
-/// end, a retried request), so no tool result carried its note. It goes on
-/// the last tool result when the history ends with one, else as a note after
-/// the last message, on disk before the request. After a round of calls the
-/// mark was already said, so this says nothing. A paced budget's mark is
-/// always a new note, since a request may already have carried that result.
+/// Emit any crossed budget mark owed before request `used + 1` when no tool call carried it.
 pub(crate) async fn say_owed_budget_mark(core: &Arc<Core>, session_id: &str, messages: &mut Vec<ChatMessage>, budget: Option<usize>, used: usize, noted: &mut usize, paced: bool) {
     let Some(text) = budget.filter(|_| used > 0).and_then(|budget| request_budget_note(budget, used, noted)) else { return };
-    // A tool result last was saved before the request that failed, so a
-    // note added to it needs a rewrite to reach the disk.
     let rewrite = !paced && messages.last().is_some_and(|m| m.role == "tool");
     if rewrite { append_and_emit_note(core, session_id, messages, &text) } else { insert_note(core, session_id, messages, messages.len(), text) }
     crate::transcript::save_messages(core, session_id, messages, rewrite).await;
 }
 
-/// What a mutating call's permissions reload found, said on that call's
-/// result: that it left permissions.toml malformed (`fail_closed_now`, the
-/// parse reason, with the repair `permissions`, as reloaded, still allows),
-/// and the allow rules that cannot fire until a human approves them (`inert`).
+/// Narrate permissions.toml fail-closed errors and inert allow rules on the writing call's result.
 pub(crate) async fn narrate_permissions_reload(
     core: &Arc<Core>,
     session_id: &str,
@@ -667,12 +676,6 @@ pub(crate) async fn narrate_permissions_reload(
     if let Some(reason) = fail_closed_now {
         let novel = novel_policy_notices(core, session_id, vec![format!("permissions fail-closed: {reason}")]).await;
         if !novel.is_empty() {
-            // The repair carve-out returns Default for write/edit on this
-            // file, but an earlier snapshot this turn may have explicitly
-            // DENIED one of them, and the most restrictive answer wins - so
-            // the receipt must not promise a repair tool a rule already
-            // blocks. Restrictions also match the original argument, so
-            // check the conventional spellings of the repair path.
             let abs = project_root.join(".openmax/permissions.toml").to_string_lossy().into_owned();
             let repair_denied = |tool: &str| {
                 [abs.as_str(), ".openmax/permissions.toml", "./.openmax/permissions.toml"].iter().any(|p| {
@@ -706,9 +709,6 @@ pub(crate) async fn narrate_permissions_reload(
             append_and_emit_note(core, session_id, messages, &note);
         }
     }
-    // The agent may have just written itself an allow rule that can never
-    // fire (#180). Say so NOW, on this call's result, with the command that
-    // lifts it - not silently at the next surprise prompt.
     let novel = novel_policy_notices(core, session_id, inert).await;
     if !novel.is_empty() {
         let note = format!("{PERMISSION_NOTE_PREFIX_CLEAN}{}]", novel.join(NOTICE_JOINER));
@@ -716,17 +716,11 @@ pub(crate) async fn narrate_permissions_reload(
     }
 }
 
-/// What a mutating call can change that no refreeze receipt covers, as the
-/// turn last saw it, so the call that changes it hears so on its own result
-/// while this turn can still act on it.
+/// Tracks non-refreeze state (providers.json, hooks, script approvals) across mutating calls.
 pub(crate) struct ChangeWatch {
-    /// The provider catalog's content identity: an agent bash edit to
-    /// ~/.openmax/providers.json is otherwise silent (the file is outside the
-    /// project root, so no refreeze covers it), and a malformed edit would
-    /// surface turns later as an unrelated-looking resolve error.
     providers: Option<u64>,
     hooks: u64,
-    approvals: std::collections::HashMap<String, Option<String>>,
+    approvals: HashMap<String, Option<String>>,
 }
 
 impl ChangeWatch {
@@ -738,14 +732,10 @@ impl ChangeWatch {
         }
     }
 
-    /// After a refreeze, whose receipt already narrated manifest-level
-    /// approval changes: resync so the per-call diff does not repeat them.
     pub(crate) fn resync_approvals(&mut self, core: &Core, registry: &Registry, project_root: &Path, canonical_root: &Path) {
         self.approvals = approval_state(core, registry, project_root, canonical_root);
     }
 
-    /// After an executed mutating call: whatever it changed since the watch
-    /// last looked, as a note on its result.
     pub(crate) fn after_mutation(
         &mut self,
         core: &Arc<Core>,
@@ -755,9 +745,6 @@ impl ChangeWatch {
         registry: &Registry,
         messages: &mut [ChatMessage],
     ) {
-        // A providers.json edit (bash: the file is outside the project root)
-        // gets a receipt too: what loaded, when it applies - or that the
-        // catalog is EMPTY, while the author can still fix it.
         let status = crate::providers::providers_status(&core.data_dir);
         if status.content_hash != self.providers {
             self.providers = status.content_hash;
@@ -778,10 +765,6 @@ impl ChangeWatch {
             };
             append_and_emit_note(core, session_id, messages, &note);
         }
-        // A script edit revokes the approval of the tool that runs it, but
-        // moves no fingerprint: no refreeze, no receipt - and the model
-        // learned only when the next call raised a card. Diff approval state
-        // per call.
         let approval_now = approval_state(core, registry, project_root, canonical_root);
         let mut revoked: Vec<String> = Vec::new();
         for (name, state) in &approval_now {
@@ -803,26 +786,16 @@ impl ChangeWatch {
             );
             append_and_emit_note(core, session_id, messages, &note);
         }
-        // A hook file written this call: hooks are outside the extension
-        // fingerprint, so this write got no refreeze receipt and the
-        // inertness notice would otherwise land a whole turn later, leaving
-        // the agent believing its gate was live for a whole turn.
         let hooks_now = crate::hooks::hooks_fingerprint(&core.data_dir, project_root);
         if hooks_now != self.hooks {
             self.hooks = hooks_now;
             let discovered = Hooks::discover_for_mode(project_root, &core.data_dir, core.approval_mode_canonical(canonical_root));
             let inert: Vec<String> = discovered.notices().iter().map(|f| hook_clause(f, "")).collect();
-            // An APPROVED gate whose bytes just changed is not inert - it
-            // fails closed and blocks every tool call from the next turn
-            // until restored or re-approved. Say that, not "applies next
-            // turn".
             let note = if core.approval_mode_canonical(canonical_root) == ApprovalMode::Auto {
                 let mut note = match discovered.fail_closed_reason() {
                     Some(reason) => format!("[hook files changed. Invalid or unavailable hooks block tools from the next turn until repaired: {reason}"),
                     None => "[hook files changed. Valid hooks apply from the next turn (in print mode, the run's next -p prompt) under auto without content approval; a run started now from bash (openmax -p ...) runs them too.".into(),
                 };
-                // Named on this write, while this turn can fix it, not at
-                // the hook's first run next turn.
                 let unstartable = discovered.cannot_start(project_root);
                 if !unstartable.is_empty() {
                     if !note.ends_with('.') {
@@ -854,25 +827,20 @@ impl ChangeWatch {
             };
             append_and_emit_note(core, session_id, messages, &note);
         }
-        // A settings.json edit (bash: outside the project root) is inert for
-        // this session and bricks the next launch when malformed - answered
-        // on the writing call, while it is still repairable.
         if let Some(note) = settings_drift_note(core) {
             append_and_emit_note(core, session_id, messages, &note);
         }
     }
 }
 
-/// External tools currently lacking content approval (manifest + bound code),
-/// diffed per mutating call to announce script-edit revocations. Empty in auto.
 fn approval_state(
     core: &Core,
     registry: &Registry,
     project_root: &Path,
     canonical_root: &Path,
-) -> std::collections::HashMap<String, Option<String>> {
+) -> HashMap<String, Option<String>> {
     if core.approval_mode_canonical(canonical_root) == ApprovalMode::Auto {
-        return std::collections::HashMap::new();
+        return HashMap::new();
     }
     registry
         .tools
@@ -885,24 +853,15 @@ fn approval_state(
         .collect()
 }
 
-
-/// How to get content larger than the reply limit across, as the refusal of a
-/// call the limit cut off (`cut_off_call_error`) and the note after a
-/// call that never arrived both give it.
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
 
-/// The reply for a call the output cap cut off partway through its
-/// arguments. A bare parse error reads as a typo to fix, and the model sends
-/// the same oversized call again. The advice spells out how edit_file
-/// appends, because its old_string has to be unique. With `room`, the limit
-/// the next request alone carries, the call is asked for whole.
+/// Error text for a tool call whose arguments were cut off by `max_tokens`.
 pub(crate) fn cut_off_call_error(max_tokens: usize, room: Option<usize>) -> String {
     let advice = room.map_or(SPLIT_ADVICE.into(), |room| format!("Your next reply alone may be up to {room} tokens: send this call again now, whole."));
     format!("Not run: your reply reached the output limit (max_tokens = {max_tokens}) while writing this call, so its arguments were cut off. {advice}")
 }
 
-/// Preview malformed or cut tool arguments: head when cut or near the start,
-/// otherwise a 120-byte UTF-8-safe window centered on the JSON error offset.
+/// Preview malformed or cut tool arguments centered on the JSON error offset.
 pub(crate) fn malformed_args_snippet(raw: &str, err: Option<&serde_json::Error>) -> String {
     let offset = err.map_or(0, |e| {
         let line_start: usize = raw.split_inclusive('\n').take(e.line().saturating_sub(1)).map(str::len).sum();
@@ -922,22 +881,7 @@ pub(crate) fn malformed_args_snippet(raw: &str, err: Option<&serde_json::Error>)
     format!("{prefix}{slice}{suffix}")
 }
 
-/// What a reply the output limit cut before any tool call was writing, by
-/// what its usage accounts for. A provider that sends a tool call only when
-/// it is complete drops a call the limit cuts, so the reply can arrive with
-/// nothing in it although it spent the whole limit.
-///
-/// - `Lost`: with a reasoning count, the unaccounted output exceeds an eighth
-///   of the limit (256 tokens at least). Without a count, readable output
-///   must account for less than a quarter of the billed output, with no
-///   opaque reasoning attached, and the same minimum gap applies. A route that hides most of its reasoning
-///   can still look like a lost call. Readable reasoning counts at four
-///   bytes per token and answer text counts twice to allow for dense text.
-/// - `Unseen`: no reasoning count, and nothing at all arrived: either
-///   thinking that is not shown or a call larger than the limit.
-/// - `Text`: what arrived accounts for the output, and the text in it is
-///   more than that same margin: the reply was cut writing its answer.
-/// - `Thought`: what arrived accounts for the output and is thinking.
+/// Classification of a reply truncated by `max_tokens` before any tool call arrived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CutKind { Thought, Text, Lost, Unseen }
 
@@ -1009,14 +953,7 @@ fn written_call_note(valid: bool) -> String {
     format!("[tool call written as text: nothing ran.{issue} Only call the tool through the API with valid JSON arguments if the user's task requires running it. Otherwise return the requested answer without running anything.]")
 }
 
-/// The note after a reply the output limit cut before any tool call. The
-/// limit bounds how long the model thinks before it acts, so a cut thought
-/// is told to act. A cut inside a call or text needed room, not brevity:
-/// with `room`, the limit the next request alone carries, the note says so
-/// and asks for the content whole. Without it (that request was cut too, or
-/// the limit leaves no more room) the note asks for the content in parts,
-/// and cut text gets the note a cut thought does, byte for byte. A cut
-/// thought with `room`, the raised limit after cuts in a row, is told it.
+/// Continuation note after a reply cut off by `max_tokens` before any tool call.
 pub(crate) fn reply_cut_note(max_tokens: usize, kind: CutKind, room: Option<usize>, kept: bool) -> String {
     let next = |ask: &str| room.map(|room| format!("The next reply alone may be up to {room} tokens: {ask}"));
     match kind {
@@ -1287,26 +1224,36 @@ mod tests {
         assert_eq!(empty[3].content.as_deref(), Some(format!("{NOTE_SEPARATOR}{first}").as_str()), "a result with no text carries it");
     }
 
+    fn is_harness_meta_path(project_root: &Path, path: &str) -> bool {
+        normalize_project_rel(project_root, path).is_some_and(|r| is_meta_rel(&r))
+    }
+
+    fn rec(check: &mut ClosingCheck<'_>, name: &str, ran: bool, err: bool, path: Option<&str>, empty_exit_one: bool) {
+        let args = path.map_or_else(|| serde_json::json!({}), |p| serde_json::json!({ "path": p }));
+        let out = if empty_exit_one { "exit code 1\n(no output)" } else if err { "exit code 1\nerr" } else { "ok" };
+        check.record(name, &args, ran, !err, out, 0);
+    }
+
     #[test]
     fn closing_check_respects_guards_and_clean_state() {
         let mut check = ClosingCheck::new(Path::new("/repo"));
         assert_eq!(check.note_if_due(3, 10, false), None, "no executed rounds or state");
 
         // Fewer than 3 executed rounds never triggers, even at high iteration numbers.
-        check.record("bash", true, false, None, false);
+        rec(&mut check, "bash", true, false, None, false);
         check.end_round(false);
-        check.record("write_file", true, false, Some("src/lib.rs"), false);
+        rec(&mut check, "write_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
         assert_eq!(check.note_if_due(5, 10, false), None, "only 2 executed rounds");
 
         // A third executed round enables checks, subject to readonly and max_iterations.
-        check.record("read_file", true, false, Some("src/lib.rs"), false);
+        rec(&mut check, "read_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
         assert_eq!(check.note_if_due(3, 10, true), None, "never in readonly mode");
         assert_eq!(check.note_if_due(9, 10, false), None, "never on the last iteration");
         assert_eq!(check.note_if_due(10, 10, false), None, "never past the last iteration");
 
-        check.record("bash", true, false, None, false);
+        rec(&mut check, "bash", true, false, None, false);
         check.end_round(false);
         assert_eq!(check.note_if_due(4, 10, false), None, "cleared after bash succeeds");
     }
@@ -1315,9 +1262,9 @@ mod tests {
     fn closing_check_fires_once_on_failed_bash() {
         let mut check = ClosingCheck::new(Path::new("/repo"));
         check.end_round(true);
-        check.record("write_file", true, false, Some("src/lib.rs"), false);
+        rec(&mut check, "write_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
-        check.record("bash", true, true, None, false);
+        rec(&mut check, "bash", true, true, None, false);
         check.end_round(false);
         let note = check.note_if_due(3, 10, false).expect("failed bash triggers closing check");
         assert_eq!(
@@ -1325,9 +1272,9 @@ mod tests {
             "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
         );
         assert_eq!(check.note_if_due(4, 10, false), None, "does not fire a second time");
-        check.record("bash", true, true, None, false);
+        rec(&mut check, "bash", true, true, None, false);
         check.end_round(false);
-        check.record("edit_file", true, false, Some("src/lib.rs"), false);
+        rec(&mut check, "edit_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
         assert_eq!(check.note_if_due(5, 10, false), None, "asked latches for the turn");
     }
@@ -1337,22 +1284,22 @@ mod tests {
         let root = Path::new("/repo");
         let mut check = ClosingCheck::new(root);
         for _ in 0..3 {
-            check.record("write_file", true, false, Some("notes.md"), false);
+            rec(&mut check, "write_file", true, false, Some("notes.md"), false);
             check.end_round(false);
         }
         assert_eq!(check.note_if_due(3, 10, false), None, "edits without any bash check stay silent");
 
-        check.record("bash", true, false, None, false);
+        rec(&mut check, "bash", true, false, None, false);
         check.end_round(false);
-        check.record("write_file", true, false, Some(".openmax/tools/wordfreq.toml"), false);
+        rec(&mut check, "write_file", true, false, Some(".openmax/tools/wordfreq.toml"), false);
         check.end_round(false);
-        check.record("write_file", true, false, Some("./.agents/skills/lint/SKILL.md"), false);
+        rec(&mut check, "write_file", true, false, Some("./.agents/skills/lint/SKILL.md"), false);
         check.end_round(false);
-        check.record("edit_file", true, true, Some("src/main.rs"), false);
+        rec(&mut check, "edit_file", true, true, Some("src/main.rs"), false);
         check.end_round(false);
         assert_eq!(check.note_if_due(6, 10, false), None, "meta writes and failed edits stay silent");
 
-        check.record("edit_file", true, false, Some(".openmax/../src/main.rs"), false);
+        rec(&mut check, "edit_file", true, false, Some(".openmax/../src/main.rs"), false);
         check.end_round(false);
         let note = check.note_if_due(7, 10, false).expect("normalized project edit after bash triggers closing check");
         assert_eq!(
@@ -1366,22 +1313,22 @@ mod tests {
     fn closing_check_ignores_unexecuted_refusals_and_cut_rounds() {
         let root = Path::new("/repo");
         let mut check = ClosingCheck::new(root);
-        check.record("bash", false, true, None, false);
+        rec(&mut check, "bash", false, true, None, false);
         check.end_round(false);
-        check.record("write_file", false, false, Some("src/lib.rs"), false);
+        rec(&mut check, "write_file", false, false, Some("src/lib.rs"), false);
         check.end_round(false);
-        check.record("bash", true, true, None, false);
+        rec(&mut check, "bash", true, true, None, false);
         check.end_round(false);
         assert_eq!(check.note_if_due(5, 10, false), None, "refused rounds do not count toward executed_rounds");
 
         let mut check = ClosingCheck::new(root);
-        check.record("bash", true, false, None, false);
+        rec(&mut check, "bash", true, false, None, false);
         check.end_round(false);
-        check.record("read_file", true, true, Some("missing.rs"), false);
+        rec(&mut check, "read_file", true, true, Some("missing.rs"), false);
         check.end_round(false);
-        check.record("write_file", true, false, Some("src/lib.rs"), false);
+        rec(&mut check, "write_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
-        check.record("bash", false, true, None, false);
+        rec(&mut check, "bash", false, true, None, false);
         check.end_round(false);
         let note = check.note_if_due(4, 10, false).expect("refused bash keeps edited_since_bash");
         assert!(note.contains("files were edited after the last command check"), "{note}");
@@ -1398,18 +1345,18 @@ mod tests {
     fn closing_check_ignores_post_pass_empty_exit_one_and_prioritizes_unverified_edits() {
         let root = Path::new("/repo");
         let mut check = ClosingCheck::new(root);
-        check.record("write_file", true, false, Some("src/lib.rs"), false);
+        rec(&mut check, "write_file", true, false, Some("src/lib.rs"), false);
         check.end_round(false);
-        check.record("bash", true, false, None, false);
+        rec(&mut check, "bash", true, false, None, false);
         check.end_round(false);
-        check.record("bash", true, true, None, true);
+        rec(&mut check, "bash", true, true, None, true);
         check.end_round(false);
-        check.record("bash", true, true, None, true);
+        rec(&mut check, "bash", true, true, None, true);
         check.end_round(false);
         assert_eq!(check.note_if_due(4, 10, false), None, "empty exit 1 probes after passing bash stay silent");
 
         // A real failure after passing bash still triggers the failing-bash note.
-        check.record("bash", true, true, None, false);
+        rec(&mut check, "bash", true, true, None, false);
         check.end_round(false);
         let note = check.note_if_due(5, 10, false).expect("non-empty bash failure still triggers");
         assert!(note.contains("the last bash command failed"), "{note}");
@@ -1417,9 +1364,9 @@ mod tests {
         // An empty exit 1 right after an edit (before any passing bash) still triggers.
         let mut unverified = ClosingCheck::new(root);
         unverified.end_round(true);
-        unverified.record("write_file", true, false, Some("src/lib.rs"), false);
+        rec(&mut unverified, "write_file", true, false, Some("src/lib.rs"), false);
         unverified.end_round(false);
-        unverified.record("bash", true, true, None, true);
+        rec(&mut unverified, "bash", true, true, None, true);
         unverified.end_round(false);
         let note = unverified.note_if_due(3, 10, false).expect("empty exit 1 without prior passing bash triggers");
         assert!(note.contains("the last bash command failed"), "{note}");
@@ -1427,9 +1374,9 @@ mod tests {
         // Editing after a failed bash prioritizes the unverified-edit note.
         let mut edited_after_fail = ClosingCheck::new(root);
         edited_after_fail.end_round(true);
-        edited_after_fail.record("bash", true, true, None, false);
+        rec(&mut edited_after_fail, "bash", true, true, None, false);
         edited_after_fail.end_round(false);
-        edited_after_fail.record("edit_file", true, false, Some("src/lib.rs"), false);
+        rec(&mut edited_after_fail, "edit_file", true, false, Some("src/lib.rs"), false);
         edited_after_fail.end_round(false);
         let note = edited_after_fail.note_if_due(3, 10, false).expect("edit after failed bash triggers");
         assert!(note.contains("files were edited after the last command check"), "{note}");
@@ -1515,5 +1462,116 @@ mod tests {
             sig_streak.record("bash", &cmd, false, &out);
             assert_eq!(sig_streak.take_note(), (idx == 2).then_some(FAILURE_PIVOT_NOTE));
         }
+    }
+
+    #[test]
+    fn diagnostic_repeats_detect_ok_stdout_normalize_digits_dedupe_and_skip_file_tools() {
+        let mut streak = FailureStreak::default();
+        let bash = serde_json::json!({"command": "python3 check.py || true"});
+
+        // Builtin file-reading tools and source-inspect bash commands never trigger diagnostic repeats on ok output.
+        for _ in 0..3 {
+            streak.record("read_file", &serde_json::json!({"path": "test.py"}), true, "AssertionError: example\n");
+            streak.record("bash", &serde_json::json!({"command": "cat test.py && git diff"}), true, "panicked at src/lib.rs:10\n");
+            streak.record("bash", &serde_json::json!({"command": "rg AssertionError tests/"}), true, "AssertionError: boom\n");
+            assert_eq!(streak.take_diag_note(), None);
+        }
+
+        // Duplicate errors inside one bash call count once; second step with different line numbers fires once.
+        streak.record("bash", &bash, true, "AssertionError: expected 1\nAssertionError: expected 2\n");
+        assert_eq!(streak.take_diag_note(), None, "same-call repeats count as one step");
+        streak.record("bash", &bash, true, "AssertionError: expected 99\n");
+        assert_eq!(streak.take_diag_note(), Some(DIAG_REPEAT_NOTE), "2nd step emits diagnostic repeat tip");
+        streak.record("bash", &bash, true, "AssertionError: expected 100\n");
+        assert_eq!(streak.take_diag_note(), None, "emits at most once per signature");
+
+        // Traceback without specific marker hashes with the final exception line so distinct errors do not collide.
+        streak.record("bash", &bash, false, "Traceback (most recent call last):\n  File \"a.py\", line 10\nNameError: x");
+        assert_eq!(streak.take_diag_note(), None);
+        streak.record("bash", &bash, false, "Traceback (most recent call last):\n  File \"a.py\", line 20\nValueError: y");
+        assert_eq!(streak.take_diag_note(), None, "distinct Traceback exceptions must not collide");
+        streak.record("bash", &bash, false, "Traceback (most recent call last):\n  File \"a.py\", line 30\nNameError: x");
+        assert_eq!(streak.take_diag_note(), Some(DIAG_REPEAT_NOTE), "matching Traceback exception fires on strike 2");
+
+        // Same-round diagnostic + 3-strike pivot suppresses double-noting.
+        let mut check = ClosingCheck::new(Path::new("/repo"));
+        let cmd = serde_json::json!({"command": "cargo test"});
+        for _ in 0..3 {
+            check.record("bash", &cmd, true, false, "exit code 101\nthread 't' panicked at src/lib.rs:10:5", 0);
+        }
+        assert_eq!(check.drain_risk_notes(), vec![DIAG_REPEAT_NOTE.to_string()], "single note when both fire in one round");
+    }
+
+    #[test]
+    fn control_plane_edit_thrash_bash_time_shallow_inspect_non_failfast_and_cap() {
+        let root = Path::new("/repo");
+        let mut check = ClosingCheck::new(root);
+
+        // Meta edits never trigger edit thrash; 8 normalized edits to a project file emit once.
+        for _ in 0..10 {
+            check.record("edit_file", &serde_json::json!({"path": ".openmax/memo.md"}), true, true, "ok", 0);
+        }
+        assert!(check.drain_risk_notes().is_empty(), "meta paths stay silent");
+
+        for i in 0..9 {
+            let p = match i % 3 {
+                0 => "src/lib.rs",
+                1 => "./src/lib.rs",
+                _ => "/repo/src/lib.rs",
+            };
+            check.record("edit_file", &serde_json::json!({"path": p}), true, true, "ok", 0);
+            let notes = check.drain_risk_notes();
+            if i == 7 {
+                assert_eq!(notes.len(), 1);
+                assert!(notes[0].contains("src/lib.rs has been edited 8 times"), "{notes:?}");
+            } else {
+                assert!(notes.is_empty(), "edit #{i} should not emit: {notes:?}");
+            }
+        }
+
+        // Pure inspection turns without a non-shallow bash check stay silent; once a real check ran, shallow inspects do not clear edited_since_bash.
+        let mut inspect_only = ClosingCheck::new(root);
+        inspect_only.record("bash", &serde_json::json!({"command": "ls -la"}), true, true, "ok", 0);
+        inspect_only.end_round(false);
+        inspect_only.record("edit_file", &serde_json::json!({"path": "README.md"}), true, true, "ok", 0);
+        inspect_only.end_round(false);
+        inspect_only.record("bash", &serde_json::json!({"command": "cat README.md"}), true, true, "ok", 0);
+        inspect_only.end_round(false);
+        assert!(inspect_only.note_if_due(3, 10, false).is_none(), "pure inspect+edit turn without runnable check stays silent");
+
+        let mut shallow = ClosingCheck::new(root);
+        shallow.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+        shallow.end_round(false);
+        shallow.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "ok", 0);
+        shallow.end_round(false);
+        shallow.record("bash", &serde_json::json!({"command": "ls -la && git diff --stat"}), true, true, "ok", 0);
+        shallow.end_round(false);
+        let due = shallow.note_if_due(3, 10, false).expect("shallow inspect must not clear edited_since_bash");
+        assert!(due.contains("files were edited after the last command check"), "{due}");
+
+        // Bash wall-clock warning fires once on 2x>=120s OR >=420s total.
+        let mut slow = ClosingCheck::new(root);
+        let cmd = serde_json::json!({"command": "pytest"});
+        slow.record("bash", &cmd, true, true, "ok", 120_000);
+        assert!(slow.drain_risk_notes().is_empty());
+        slow.record("bash", &cmd, true, true, "ok", 120_000);
+        assert_eq!(slow.drain_risk_notes(), vec![BASH_TIME_NOTE.to_string()]);
+        slow.record("bash", &cmd, true, true, "ok", 300_000);
+        assert!(slow.drain_risk_notes().is_empty(), "bash wall-clock note fires once per turn");
+
+        let mut total = ClosingCheck::new(root);
+        for _ in 0..4 {
+            total.record("bash", &cmd, true, true, "ok", 105_000);
+        }
+        assert_eq!(total.drain_risk_notes(), vec![BASH_TIME_NOTE.to_string()]);
+
+        // Non-fail-fast note fires once, and per-round drain caps at 2 notes preserving overflow.
+        let mut capped = ClosingCheck::new(root);
+        capped.record("bash", &serde_json::json!({"command": "diff a b; echo ok"}), true, true, "AssertionError: x", 420_000);
+        capped.record("bash", &serde_json::json!({"command": "diff a b; printf done"}), true, true, "AssertionError: x", 10_000);
+        let round1 = capped.drain_risk_notes();
+        assert_eq!(round1.len(), 2, "capped at max 2 risk notes per round: {round1:?}");
+        assert_eq!(round1, vec![BASH_TIME_NOTE.to_string(), NON_FAILFAST_NOTE.to_string()]);
+        assert_eq!(capped.drain_risk_notes(), vec![DIAG_REPEAT_NOTE.to_string()], "overflow note drains next round");
     }
 }

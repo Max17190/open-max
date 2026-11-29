@@ -352,8 +352,11 @@ and the run that writes a key already uses it.
 
 - `compaction_max_resets` (default unset, meaning 3) caps how many priced cliff
   compactions run in a single turn when the active model entry declares
-  `prices`. Setting `0` disables priced cliff compaction without removing
-  `prices` from `providers.json`.
+  `prices`. When unset, long-horizon turns that stay above twice the cliff floor
+  for at least three cooldown windows without rapid post-cut refills can receive
+  up to twice the default resets; an explicit value is a strict cap, and `0`
+  disables priced cliff compaction without removing `prices` from
+  `providers.json`.
 
 - `temperature` (default unset): sent only when set, so otherwise the
   server's own default applies. Leave it unset for OpenAI reasoning models,
@@ -768,7 +771,9 @@ cached-prefix handoff summary, rebuilding the prefix, and any follow-up reads,
 Open Max runs a priced cliff compaction (falling back to a deterministic action
 skeleton if the summary request fails) and waits a cooldown before cutting
 again. Up to `compaction_max_resets` (default `3`, `0` to disable) priced cliff
-cuts run per turn. A model without `"prices"` cuts only at `compaction_tokens`.
+cuts run per turn; when unset, long-horizon turns can receive relief resets up
+to twice the default unless a rapid-refill circuit breaker opens after
+consecutive quick refills. A model without `"prices"` cuts only at `compaction_tokens`.
 
 Add `"compaction_tokens": 220000` to a model object to set that model's
 compaction cap. Without one, the cap is four fifths of that model's
