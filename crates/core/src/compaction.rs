@@ -1020,68 +1020,67 @@ fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
 pub(crate) fn is_workspace_write_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, true) }
 pub(crate) fn is_workspace_edit_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, false) }
 
-/// True only when every shell segment is pure read-only listing/viewing.
-pub(crate) fn is_shallow_inspect_cmd(cmd: &str) -> bool {
+/// True when every shell segment is read-only listing/viewing (`include_search` adds `rg`/`grep`/`nl`/`less`/`more`/`sed -n`).
+pub(crate) fn is_inspect_cmd(cmd: &str, include_search: bool) -> bool {
     const SHALLOW: &str = "ls stat cat head tail wc pwd echo printf find";
-    if cmd.contains("$(") || cmd.contains('`') {
-        return false;
-    }
+    const SEARCH: &str = "rg grep nl less more";
+    if cmd.contains("$(") || cmd.contains('`') { return false; }
     let segs = split_shell_segments(cmd);
-    !segs.is_empty()
-        && segs.into_iter().all(|(raw, unq)| {
-            let (words, ws_redirect) = parse_shell_segment(&raw);
-            !ws_redirect
-                && !unq.contains("<<")
-                && prog_and_args(&words).is_some_and(|(prog, args)| match prog {
-                    "git" => git_subcommand(args).is_some_and(|s| matches!(s, "status" | "diff" | "log")),
-                    "find" => !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")),
-                    _ => in_word_list(SHALLOW, prog),
-                })
+    !segs.is_empty() && segs.into_iter().all(|(raw, unq)| {
+        let (words, ws_redirect) = parse_shell_segment(&raw);
+        !ws_redirect && !unq.contains("<<") && prog_and_args(&words).is_some_and(|(prog, args)| match prog {
+            "git" => git_subcommand(args).is_some_and(|s| matches!(s, "status" | "diff" | "log")),
+            "find" => !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")),
+            "sed" if include_search => args.iter().any(|a| matches!(a.as_str(), "-n" | "--quiet" | "--silent")),
+            _ => in_word_list(SHALLOW, prog) || (include_search && in_word_list(SEARCH, prog)),
         })
+    })
+}
+
+fn split_unquoted<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let (mut q, mut esc, mut start, mut i, mut out, b) = (None::<u8>, false, 0, 0, Vec::new(), s.as_bytes());
+    while i < b.len() {
+        match (esc, q, b[i]) {
+            (true, _, _) => esc = false,
+            (false, q0, b'\\') if q0 != Some(b'\'') => esc = true,
+            (false, Some(q0), c) if c == q0 => q = None,
+            (false, None, c @ (b'\'' | b'"')) => q = Some(c),
+            (false, None, _) if b[i..].starts_with(sep.as_bytes()) => {
+                out.push(&s[start..i]);
+                i += sep.len();
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
 }
 
 /// True when a `;`-chained check lacks fail-fast guards and masks `diff`/`cmp`/`grep -q` with `echo`/`printf`.
 pub(crate) fn is_non_failfast_check(cmd: &str) -> bool {
-    if cmd.contains("set -o errexit") || cmd.contains("|| exit") || cmd.contains("|| return") {
-        return false;
-    }
-    let (mut quote, mut esc, mut start, mut clauses) = (None::<char>, false, 0, Vec::new());
-    for (idx, c) in cmd.char_indices() {
-        match (esc, quote, c) {
-            (true, _, _) => esc = false,
-            (false, Some('"'), '\\') | (false, None, '\\') => esc = true,
-            (false, Some(q), c) if c == q => quote = None,
-            (false, None, '\'' | '"') => quote = Some(c),
-            (false, None, ';') => {
-                clauses.push(&cmd[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if clauses.is_empty() {
-        return false;
-    }
-    clauses.push(&cmd[start..]);
+    let clauses = split_unquoted(cmd, ";");
+    if clauses.len() < 2 { return false; }
     let mut saw_cmp = false;
+    let has_flag = |args: &[String], ch: char| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(ch));
     for clause in clauses {
-        let mut clause_cmp = false;
-        for (raw, _) in split_shell_segments(clause) {
-            let (words, _) = parse_shell_segment(&raw);
-            let Some((prog, args)) = prog_and_args(&words) else { continue };
-            if prog == "set" && args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('e')) {
-                return false;
+        let (mut clause_cmp, mut clause_guarded) = (false, false);
+        for (or_idx, branch) in split_unquoted(clause, "||").into_iter().enumerate() {
+            for (raw, _) in split_shell_segments(branch) {
+                let (words, _) = parse_shell_segment(&raw);
+                let Some((prog, args)) = prog_and_args(&words) else { continue };
+                if prog == "set" && (has_flag(args, 'e') || args.windows(2).any(|w| w[0] == "-o" && w[1] == "errexit")) {
+                    return false;
+                }
+                if saw_cmp && matches!(prog, "echo" | "printf") { return true; }
+                clause_guarded |= or_idx > 0 && matches!(prog, "exit" | "return");
+                clause_cmp |= matches!(prog, "diff" | "cmp")
+                    || (prog == "grep" && (has_flag(args, 'q') || args.iter().any(|a| a == "--quiet" || a == "--silent")));
             }
-            if saw_cmp && matches!(prog, "echo" | "printf") {
-                return true;
-            }
-            clause_cmp |= matches!(prog, "diff" | "cmp")
-                || (prog == "grep"
-                    && args.iter().any(|a| {
-                        a == "--quiet" || a == "--silent" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('q'))
-                    }));
         }
-        saw_cmp |= clause_cmp;
+        saw_cmp |= clause_cmp && !clause_guarded;
     }
     false
 }
@@ -1359,7 +1358,7 @@ impl TurnCompaction {
             if self.priced_resets > 0 && pt > 0 {
                 if pt >= CLIFF_MIN_TOKENS && self.since_cut <= 3 && !self.cut_refill_counted {
                     (self.cut_refill_counted, self.rapid_refills) = (true, self.rapid_refills.saturating_add(1));
-                } else if pt < CLIFF_MIN_TOKENS && self.since_cut >= 4 {
+                } else if self.since_cut >= 4 && (pt < CLIFF_MIN_TOKENS || !self.cut_refill_counted) {
                     self.rapid_refills = 0;
                 }
             }
@@ -4181,6 +4180,21 @@ pub(crate) mod tests {
         tc.on_cut(false, true);
         assert_eq!(tc.priced_resets, DEFAULT_MAX_PRICED_RESETS);
 
+        // A non-consecutive slow refill (crossing CLIFF_MIN_TOKENS only at since_cut >= 4) clears the prior strike.
+        let mut slow = TurnCompaction::default();
+        slow.on_cut(false, true);
+        slow.on_response(ep.prices, usage(40_000), &call, true);
+        assert_eq!(slow.rapid_refills, 1);
+        slow.on_cut(false, true);
+        for _ in 0..4 {
+            slow.end_round(true, false);
+        }
+        slow.on_response(ep.prices, usage(45_000), &call, true);
+        assert_eq!(slow.rapid_refills, 0, "slow refill at since_cut >= 4 clears prior strike");
+        slow.on_cut(false, true);
+        slow.on_response(ep.prices, usage(40_000), &call, true);
+        assert_eq!(slow.rapid_refills, 1, "subsequent quick refill is strike 1, not breaker open");
+
         // Long-horizon relief unlocks resets 4..=6 when unset, since_cut >= 24, and c >= 72k.
         tc.cooldown = 0;
         tc.rent = 50_000.0;
@@ -4203,6 +4217,8 @@ pub(crate) mod tests {
 
     #[test]
     fn shell_inspect_and_non_failfast_classifiers() {
+        let is_shallow_inspect_cmd = |c| is_inspect_cmd(c, false);
+        let is_source_inspect_cmd = |c| is_inspect_cmd(c, true);
         for shallow in [
             "ls -la",
             "stat src/main.rs && wc -l src/main.rs",
@@ -4235,9 +4251,15 @@ pub(crate) mod tests {
             "grep -rq needle src/; printf done",
             "cd /repo; diff a b; echo ok",
             "diff a b && echo same; echo end",
+            "diff a b; printf 'use || exit on failure\\n'",
+            "echo 'set -o errexit'; diff a b; echo ok",
+            "diff a b || echo 'exit 1'; echo 'héllo'",
         ] {
             assert!(is_non_failfast_check(risky), "expected non-failfast: {risky}");
         }
+        assert!(is_source_inspect_cmd("rg AssertionError tests/ && cat src/lib.rs"));
+        assert!(is_source_inspect_cmd("sed -n '1,20p' src/lib.rs | head -n 5"));
+        assert!(!is_source_inspect_cmd("python3 debug.py"));
         for safe in [
             "diff a.txt b.txt && echo ok",
             "set -e; diff a.txt b.txt; echo ok",

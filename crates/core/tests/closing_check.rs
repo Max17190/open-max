@@ -444,9 +444,9 @@ async fn control_plane_salient_tips_and_shallow_validation_in_turn_loop() {
 
     let mut script = vec![
         call("c1", "bash", json!({ "command": "true" })),
-        call("c2", "bash", json!({ "command": "echo 'AssertionError: bad value 1'" })),
-        call("c3", "bash", json!({ "command": "echo 'AssertionError: bad value 2'" })),
-        call("c4", "bash", json!({ "command": "echo 'AssertionError: bad value 3'" })),
+        call("c2", "bash", json!({ "command": "sh -c \"echo 'AssertionError: bad value 1'\"" })),
+        call("c3", "bash", json!({ "command": "sh -c \"echo 'AssertionError: bad value 2'\"" })),
+        call("c4", "bash", json!({ "command": "sh -c \"echo 'AssertionError: bad value 3'\"" })),
         call("c5", "bash", json!({ "command": "diff a.txt b.txt; echo checked" })),
         call("c6", "bash", json!({ "command": "diff a.txt b.txt; printf done" })),
     ];

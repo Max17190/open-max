@@ -429,8 +429,9 @@ pub(crate) struct FailureStreak {
 }
 
 impl FailureStreak {
-    fn record_diagnostics(&mut self, name: &str, ok: bool, output: &str) {
-        if ok && matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "write_file" | "edit_file") {
+    fn record_diagnostics(&mut self, name: &str, args: &serde_json::Value, ok: bool, output: &str) {
+        let is_inspect_bash = name == "bash" && args["command"].as_str().is_some_and(|c| crate::compaction::is_inspect_cmd(c, true));
+        if ok && (matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "write_file" | "edit_file") || is_inspect_bash) {
             return;
         }
         const SPECIFIC: &str = "AssertionError|command not found|ModuleNotFoundError|ImportError|SyntaxError|Segmentation fault|panicked at";
@@ -458,7 +459,7 @@ impl FailureStreak {
     }
 
     pub(crate) fn record(&mut self, name: &str, args: &serde_json::Value, ok: bool, output: &str) {
-        self.record_diagnostics(name, ok, output);
+        self.record_diagnostics(name, args, ok, output);
         if ok {
             (self.sig, self.count, self.due) = (None, 0, false);
             return;
@@ -497,7 +498,8 @@ impl FailureStreak {
 struct ClosingState {
     executed_rounds: usize,
     round_executed: bool,
-    ran_bash: bool,
+    /// True once a non-shallow bash command ran (pure inspection turns stay silent).
+    ran_check_bash: bool,
     edited_ever: bool,
     edited_since_bash: bool,
     passed_after_edit: bool,
@@ -546,14 +548,14 @@ impl<'a> ClosingCheck<'a> {
                         st.non_failfast_noted = true;
                         st.pending_notes.push(NON_FAILFAST_NOTE.into());
                     }
-                    if !cmd.is_some_and(crate::compaction::is_shallow_inspect_cmd) {
-                        st.ran_bash = true;
+                    if !cmd.is_some_and(|c| crate::compaction::is_inspect_cmd(c, false)) {
+                        st.ran_check_bash = true;
                         (st.edited_since_bash, st.last_bash_failed) = (false, false);
                         st.passed_after_edit |= st.edited_ever;
                     }
                 } else {
                     let empty_exit_one = output.strip_prefix("exit code 1\n").is_some_and(|r| matches!(r.trim(), "" | "(no output)"));
-                    st.ran_bash = true;
+                    st.ran_check_bash = true;
                     if !(empty_exit_one && st.passed_after_edit && !st.edited_since_bash) {
                         (st.edited_since_bash, st.last_bash_failed, st.passed_after_edit) = (false, true, false);
                     }
@@ -599,7 +601,7 @@ impl<'a> ClosingCheck<'a> {
         if st.asked || ro || st.executed_rounds < 3 || iter + 1 >= max {
             return None;
         }
-        let note = if st.ran_bash && st.edited_since_bash {
+        let note = if st.ran_check_bash && st.edited_since_bash {
             "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]"
         } else if st.last_bash_failed {
             "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
@@ -1467,9 +1469,11 @@ mod tests {
         let mut streak = FailureStreak::default();
         let bash = serde_json::json!({"command": "python3 check.py || true"});
 
-        // Builtin file-reading tools succeeding on source files never trigger diagnostic repeats.
+        // Builtin file-reading tools and source-inspect bash commands never trigger diagnostic repeats on ok output.
         for _ in 0..3 {
             streak.record("read_file", &serde_json::json!({"path": "test.py"}), true, "AssertionError: example\n");
+            streak.record("bash", &serde_json::json!({"command": "cat test.py && git diff"}), true, "panicked at src/lib.rs:10\n");
+            streak.record("bash", &serde_json::json!({"command": "rg AssertionError tests/"}), true, "AssertionError: boom\n");
             assert_eq!(streak.take_diag_note(), None);
         }
 
@@ -1525,7 +1529,16 @@ mod tests {
             }
         }
 
-        // Shallow inspect after edits preserves edited_since_bash when a real bash ran earlier.
+        // Pure inspection turns without a non-shallow bash check stay silent; once a real check ran, shallow inspects do not clear edited_since_bash.
+        let mut inspect_only = ClosingCheck::new(root);
+        inspect_only.record("bash", &serde_json::json!({"command": "ls -la"}), true, true, "ok", 0);
+        inspect_only.end_round(false);
+        inspect_only.record("edit_file", &serde_json::json!({"path": "README.md"}), true, true, "ok", 0);
+        inspect_only.end_round(false);
+        inspect_only.record("bash", &serde_json::json!({"command": "cat README.md"}), true, true, "ok", 0);
+        inspect_only.end_round(false);
+        assert!(inspect_only.note_if_due(3, 10, false).is_none(), "pure inspect+edit turn without runnable check stays silent");
+
         let mut shallow = ClosingCheck::new(root);
         shallow.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
         shallow.end_round(false);
