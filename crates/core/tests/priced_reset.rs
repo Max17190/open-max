@@ -238,7 +238,8 @@ async fn compaction_max_resets_and_cooldown_bound_priced_cliff() {
         text_reply("Notes 1: a.txt updated.", 60_000),
     ];
     for i in 0..8 {
-        long_turn.push(tool_reply(&format!("c{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+        let pt = if i < 4 { 25_000 } else { 65_000 };
+        long_turn.push(tool_reply(&format!("c{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), pt));
     }
     let mut for_one = long_turn.clone();
     for_one.push(text_reply("done", 65_000));
@@ -249,16 +250,42 @@ async fn compaction_max_resets_and_cooldown_bound_priced_cliff() {
     let mut for_three = long_turn;
     for_three.push(text_reply("Notes 2: post-cooldown.", 65_000));
     for i in 0..8 {
-        for_three.push(tool_reply(&format!("d{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+        let pt = if i < 4 { 25_000 } else { 65_000 };
+        for_three.push(tool_reply(&format!("d{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), pt));
     }
     for_three.push(text_reply("Notes 3: third cliff.", 65_000));
     for i in 0..8 {
-        for_three.push(tool_reply(&format!("e{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+        let pt = if i < 4 { 25_000 } else { 65_000 };
+        for_three.push(tool_reply(&format!("e{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), pt));
     }
     for_three.push(text_reply("done", 65_000));
     let (reqs_three, events_three) = run(Some(prices), None, for_three).await;
     assert_eq!(asks(&reqs_three), vec![3, 12, 21], "second and third cliffs wait for 8 cooldown rounds and default caps at 3");
     assert_eq!(compacted_count(&events_three), 3, "unset compaction_max_resets defaults to 3");
+}
+
+/// Two consecutive cuts that refill past 36k within 3 rounds open the rapid-refill
+/// circuit breaker and stop a third priced cliff cut.
+#[tokio::test]
+async fn rapid_refill_circuit_breaker_blocks_third_priced_cut() {
+    let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let mut turns = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 60_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 60_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 60_000),
+        text_reply("Notes 1: first cut.", 60_000),
+    ];
+    for i in 0..8 {
+        turns.push(tool_reply(&format!("c{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+    }
+    turns.push(text_reply("Notes 2: second cut after rapid refill #1.", 65_000));
+    for i in 0..8 {
+        turns.push(tool_reply(&format!("d{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+    }
+    turns.push(text_reply("done", 65_000));
+    let (reqs, events) = run(Some(prices), None, turns).await;
+    assert_eq!(asks(&reqs), vec![3, 12], "two consecutive rapid refills open breaker and block cut #3");
+    assert_eq!(compacted_count(&events), 2);
 }
 
 /// Without declared `prices`, the same turn runs unchanged with no compaction.
@@ -457,7 +484,7 @@ async fn failing_round_defers_priced_cliff_until_clean_round_while_tier_lookahea
         tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
         tool_reply("b1", "bash", json!({"command": "echo step-1"}), 55_000),
         tool_reply("f1", "bash", json!({"command": "echo fail >&2; exit 1"}), 55_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-3"}), 55_000),
+        tool_reply("b2", "bash", json!({"command": "true"}), 55_000),
         text_reply("Notes: compacted after recovery.", 55_000),
         text_reply("done", 10_000),
     ];

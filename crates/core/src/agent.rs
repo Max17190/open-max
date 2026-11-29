@@ -1276,7 +1276,7 @@ async fn run_loop(
                 let unapproved_source = (approval_mode != ApprovalMode::Auto)
                     .then(|| unapproved_capability(&registry, &core.data_dir, project_root, name))
                     .flatten();
-                let mut executed = false;
+                let (mut executed, mut bash_ms) = (false, 0u64);
                 let (outcome, turn_cancelled) = if registry.is_mutating(name) && approval_mode == ApprovalMode::Readonly {
                     (tools::ToolOutcome::err("This session is read-only; mutating tools are disabled. Explain what you would do instead."), false)
                 } else if approval_mode == ApprovalMode::Readonly
@@ -1349,9 +1349,11 @@ async fn run_loop(
                                     }
                                 },
                             };
+                            let t0 = std::time::Instant::now();
                             let mut outcome = registry
                                 .execute(name, &args, &core.data_dir, project_root, caps, cancelled.clone())
                                 .await;
+                            bash_ms = if name == "bash" { t0.elapsed().as_millis() as u64 } else { 0 };
                             // The decline path speaks; the approve path was
                             // silent, so an approved call looked identical to
                             // one that never stopped - and a model that saw
@@ -1401,7 +1403,10 @@ async fn run_loop(
                     }
                 } else {
                     executed = true;
-                    (registry.execute(name, &args, &core.data_dir, project_root, caps, cancelled.clone()).await, false)
+                    let t0 = std::time::Instant::now();
+                    let out = registry.execute(name, &args, &core.data_dir, project_root, caps, cancelled.clone()).await;
+                    bash_ms = if name == "bash" { t0.elapsed().as_millis() as u64 } else { 0 };
+                    (out, false)
                 };
 
                 if turn_cancelled {
@@ -1421,10 +1426,8 @@ async fn run_loop(
                     // A command that ran after a file change, whatever its exit, sets a paced budget.
                     ran |= edited && name == "bash" && args["command"].is_string();
                     edited |= tc.note_executed(name, &args, outcome.ok);
-                    closing.failures.record(name, &args, outcome.ok, &outcome.output);
                 }
-                let empty_exit_one = name == "bash" && !outcome.ok && outcome.output.strip_prefix("exit code 1\n").is_some_and(|rest| matches!(rest.trim(), "" | "(no output)"));
-                closing.record(name, executed, !outcome.ok, args["path"].as_str(), empty_exit_one);
+                closing.record(name, &args, executed, outcome.ok, &outcome.output, bash_ms);
                 if executed && registry.is_mutating(name) {
                     // Any executed mutating call (including a failed bash write) may have touched extensions or policy files.
                     extensions_touched = true;
@@ -1445,8 +1448,8 @@ async fn run_loop(
         closing.end_round(batch_executed);
         tc.end_round(batch_executed, batch_failed);
         repeats.note_if_repeating(core, session_id, &tool_calls, guard.messages());
-        if let Some(note) = closing.failures.take_note() {
-            append_and_emit_note(core, session_id, guard.messages(), note);
+        for note in closing.drain_risk_notes() {
+            append_and_emit_note(core, session_id, guard.messages(), &note);
         }
         let paced = settings.request_budget_cycles.filter(|&cycles| cycles > 0.0 && settings.request_budget.is_none() && ran);
         if let Some(text) = crate::notes::round_budget_note(&mut request_budget, paced, iteration + 1, &mut budget_noted) {
