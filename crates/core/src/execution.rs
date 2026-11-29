@@ -587,7 +587,8 @@ pub(crate) struct Progress {
 
 impl Progress {
     /// Count `chunk` (empty when due, or when the stream `closed`), redacted whole so a value that spans lines goes
-    /// whole, not showing a line the last read ended in (`mid`); send, or say when.
+    /// whole, not showing a line the last read ended in (`mid`) or one that starts or ends with a line of a value
+    /// that spans lines, which a read can cut from the rest of it; send, or say when.
     fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<tokio::time::Instant> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let (sent, lines, last, grew) = &mut *seen;
@@ -596,7 +597,12 @@ impl Progress {
         let end = |c: char| matches!(c, '\n' | '\r');
         let ends = text.matches(end).count();
         let whole = text.split(end).take(ends).skip(usize::from(*mid));
-        let shown = whole.filter(|t| !t.trim().is_empty()).last();
+        let mut parts = vec![];
+        for (_, value) in self.found.iter().filter(|(_, v)| v.trim().len() >= 12) {
+            parts.extend(value.split(end).map(str::trim).filter(|p| !p.is_empty()));
+        }
+        let cut = |t: &str| parts.iter().any(|p| t.starts_with(p) || t.ends_with(p));
+        let shown = whole.filter(|t| !t.trim().is_empty() && !cut(t.trim())).last();
         *last = shown.map_or(std::mem::take(last), |t| t.trim().into());
         *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
         *mid = text.chars().last().map_or(*mid, |c| !end(c));
@@ -4025,6 +4031,13 @@ mod tests {
         tokio::time::advance(Duration::from_millis(250)).await;
         assert_eq!(progress.saw(b"key first-secret-half\nend\n", &mut mid, false), None);
         assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 8)], "a value that spans lines goes whole, its short last line too");
+        // Split across two reads, its short last line still never shows.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(b"key first-secret-half\n", &mut mid, false), None);
+        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 9)]);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(progress.saw(b"end\n", &mut mid, false), None);
+        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 10)], "a line of a value that spans lines is counted and not shown");
     }
 
     #[tokio::test]

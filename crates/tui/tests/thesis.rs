@@ -725,15 +725,15 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // and line count, sent at most four times a second), net of the lines it
     // saves with one SSE event reader for the Responses and native Messages
     // wires, one reader of a Responses message's text and the removal of the
-    // uncalled `Registry::schema_tokens`, adds 61 lines to main's 36,772: 28
-    // fit under the ceiling, and it raises the ceiling by the other 33, to
-    // 36,833, with the baseline.
-    const BASELINE: usize = 36_833;
+    // uncalled `Registry::schema_tokens`, adds 69 lines to main's 36,772: 28
+    // fit under the ceiling, and it raises the ceiling by the other 41, to
+    // 36,841, with the baseline.
+    const BASELINE: usize = 36_841;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 36_833;
+    const CEILING: usize = 36_841;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
