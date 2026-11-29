@@ -77,7 +77,9 @@ pub fn run(ctx: &Context, arg: &str) -> Vec<Line<'static>> {
     let result = match arg {
         "" => Ok(status(ctx)),
         "off" => off(ctx),
-        check => install(ctx, check),
+        check => install(ctx, check, |manifest, bytes, vouched| {
+            crate::approve_file(&ctx.data_dir, &ctx.project, manifest, bytes, vouched, ctx.session.as_deref())
+        }),
     };
     match result {
         Ok(lines) => note(&lines),
@@ -120,7 +122,15 @@ fn was_approved(ctx: &Context, path: &Path) -> Result<bool, String> {
         .map_err(|why| format!("cannot read the capability ledger, so /gate cannot tell what changing the gate would do; nothing was changed: {why}"))
 }
 
-fn install(ctx: &Context, check: &str) -> Result<Vec<String>, String> {
+/// Install the gate for `check`. `approve` is the approval a person's
+/// `/gate` takes outside auto, given the manifest, its bytes and the script
+/// it vouches for, as `openmax --approve` takes them; a test passes one that
+/// fails after the manifest is written.
+fn install(
+    ctx: &Context,
+    check: &str,
+    approve: impl FnOnce(&Path, &[u8], Option<(&Path, &str)>) -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
     let (manifest_path, script_path) = (ctx.project.join(MANIFEST), ctx.project.join(SCRIPT_PATH));
     let text = manifest(check);
     let current = read(&manifest_path)?;
@@ -169,7 +179,7 @@ fn install(ctx: &Context, check: &str) -> Result<Vec<String>, String> {
     let approved = ctx.human.clone().and_then(|()| {
         let script = open_max_core::ledger::sha256_hex(SCRIPT.as_bytes());
         let vouched = Some((script_path.as_path(), script.as_str()));
-        crate::approve_file(&ctx.data_dir, &ctx.project, &manifest_path, text.as_bytes(), vouched, ctx.session.as_deref())
+        approve(&manifest_path, text.as_bytes(), vouched)
     });
     match approved {
         Ok(approved) => {
@@ -421,6 +431,95 @@ mod tests {
         let shown = text(&run(&ctx, "make test"));
         assert!(shown.contains("cannot read the capability ledger") && shown.contains("nothing was changed"), "{shown}");
         assert_eq!(std::fs::read(&manifest_path).unwrap(), approved);
+        std::fs::remove_dir_all(ctx.project.parent().unwrap()).unwrap();
+    }
+
+    /// A gate a person approved here, and the bytes of its manifest.
+    fn approved_gate() -> (Context, Vec<u8>) {
+        let mut ctx = context(ApprovalMode::Ask);
+        ctx.human = Ok(());
+        assert!(text(&run(&ctx, "npm test")).contains("approved its exact content"));
+        let approved = std::fs::read(ctx.project.join(MANIFEST)).unwrap();
+        (ctx, approved)
+    }
+
+    /// What `openmax --check` reports for the gate's manifest, as /gate shows it.
+    fn check_state(ctx: &Context) -> String {
+        let shown = text(&run(ctx, ""));
+        shown.split("openmax --check reports it as ").nth(1).and_then(|rest| rest.lines().next()).unwrap_or_default().to_string()
+    }
+
+    /// When approving a change to an approved gate fails after the new
+    /// manifest is written, the approved one is written back: its bytes are
+    /// on disk again, still approved, and the change is not.
+    #[test]
+    fn a_failed_approval_puts_the_approved_gate_back() {
+        let (ctx, approved) = approved_gate();
+        let manifest_path = ctx.project.join(MANIFEST);
+        assert!(check_state(&ctx).starts_with("ok: "), "{}", check_state(&ctx));
+        let mut written = None;
+        let why = install(&ctx, "make test", |at, bytes, _| {
+            written = Some((at.to_path_buf(), std::fs::read(at).unwrap(), bytes.to_vec()));
+            Err("the ledger refused it".into())
+        })
+        .unwrap_err();
+        // The approval saw the new manifest on disk, then it was undone.
+        let (at, on_disk, bytes) = written.unwrap();
+        assert_eq!((at, on_disk.as_slice()), (manifest_path.clone(), manifest("make test").as_bytes()));
+        assert_eq!(bytes, on_disk);
+        assert_eq!(why, "not approved: the ledger refused it; the approved gate was put back, so nothing changed");
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), approved);
+        assert_eq!(std::fs::read_to_string(ctx.project.join(SCRIPT_PATH)).unwrap(), SCRIPT);
+        let approvals = open_max_core::ledger::approvals(&ctx.data_dir, &ctx.project).unwrap();
+        assert!(approvals.contains(&open_max_core::ledger::sha256_hex(&approved)));
+        assert!(!approvals.contains(&open_max_core::ledger::sha256_hex(manifest("make test").as_bytes())));
+        assert!(check_state(&ctx).starts_with("ok: "), "{}", check_state(&ctx));
+        std::fs::remove_dir_all(ctx.project.parent().unwrap()).unwrap();
+    }
+
+    /// When the approved gate cannot be written back either, the person is
+    /// told the gate now fails closed and the command that approves it, and
+    /// the unapproved manifest is what is on disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_that_cannot_be_put_back_says_tool_calls_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (ctx, approved) = approved_gate();
+        let (manifest_path, hooks) = (ctx.project.join(MANIFEST), ctx.project.join(".openmax/hooks"));
+        let mode = |mode| std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(mode)).unwrap();
+        // A directory without write permission refuses the write back, except
+        // to a user the permissions do not bind, such as root.
+        mode(0o555);
+        let bound = std::fs::write(hooks.join("probe"), "").is_err();
+        mode(0o755);
+        if !bound {
+            eprintln!("skipped: a directory without write permission is still written to here");
+            let _ = std::fs::remove_dir_all(ctx.project.parent().unwrap());
+            return;
+        }
+        let why = install(&ctx, "make test", |_, _, _| {
+            mode(0o555);
+            Err("the ledger refused it".into())
+        })
+        .unwrap_err();
+        mode(0o755);
+        assert_eq!(
+            why,
+            format!(
+                "not approved: the ledger refused it; and the approved gate could not be put back, so tool calls fail closed until `{}` runs in a terminal",
+                approve_command(&ctx.project)
+            )
+        );
+        let changed = std::fs::read(&manifest_path).unwrap();
+        assert_eq!(changed, manifest("make test").as_bytes());
+        assert_ne!(changed, approved);
+        let mut files: Vec<_> = std::fs::read_dir(&hooks).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["done-gate.sh", "done-gate.toml"], "the failed write back left a file behind");
+        let approvals = open_max_core::ledger::approvals(&ctx.data_dir, &ctx.project).unwrap();
+        assert!(approvals.was_live(&manifest_path) && !approvals.contains(&open_max_core::ledger::sha256_hex(&changed)));
+        let state = check_state(&ctx);
+        assert!(state.starts_with("err: "), "{state}");
         std::fs::remove_dir_all(ctx.project.parent().unwrap()).unwrap();
     }
 }
