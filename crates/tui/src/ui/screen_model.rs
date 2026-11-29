@@ -19,7 +19,7 @@ use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Rect, Size};
 use ratatui::style::{Color, Modifier};
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::screen::ShadowBackend;
 
@@ -154,8 +154,20 @@ impl Vt {
         let mut chars = text.char_indices().peekable();
         while let Some((at, c)) = chars.next() {
             if c != '\x1b' {
+                // Text runs to the next control character, and prints a
+                // grapheme cluster at a time, at the width ratatui gives it.
+                let mut end = at + c.len_utf8();
+                while let Some(&(next, c)) = chars.peek() {
+                    if c < ' ' || c == '\x7f' {
+                        break;
+                    }
+                    end = next + c.len_utf8();
+                    chars.next();
+                }
                 if c >= ' ' {
-                    self.print(c);
+                    for grapheme in text[at..end].graphemes(true) {
+                        self.print(grapheme);
+                    }
                 }
                 continue;
             }
@@ -293,14 +305,15 @@ impl Vt {
         }
     }
 
-    /// Write `c` at the cursor, as a terminal with autowrap does.
-    fn print(&mut self, c: char) {
-        let width = c.width().unwrap_or(0) as u16;
+    /// Write `grapheme` at the cursor, as a terminal with autowrap does, as
+    /// many cells wide as ratatui counts it.
+    fn print(&mut self, grapheme: &str) {
+        let width = grapheme.cell_width();
         if width == 0 {
-            // A combining mark or a variation selector joins the cell before.
+            // A mark with no width of its own joins the cell before.
             if let Some(x) = self.x.checked_sub(1) {
                 let x = if self.cell(x, self.y).is_tail() { x - 1 } else { x };
-                self.cell_mut(x, self.y).symbol.push(c);
+                self.cell_mut(x, self.y).symbol.push_str(grapheme);
             }
             return;
         }
@@ -317,15 +330,20 @@ impl Vt {
         // Writing over half of a wide character erases the other half.
         for at in x..x + width {
             if self.cell(at, y).is_tail() && at > 0 {
-                *self.cell_mut(at - 1, y) = VCell::blank(Pen::DEFAULT);
-            }
-            if at + 1 < self.width && self.cell(at + 1, y).is_tail() {
-                *self.cell_mut(at + 1, y) = VCell::blank(Pen::DEFAULT);
+                let head = (0..at).rev().find(|&head| !self.cell(head, y).is_tail()).unwrap_or(0);
+                for erased in head..at {
+                    *self.cell_mut(erased, y) = VCell::blank(Pen::DEFAULT);
+                }
             }
         }
-        *self.cell_mut(x, y) = VCell { symbol: c.to_string(), pen: self.pen };
-        if width == 2 {
-            *self.cell_mut(x + 1, y) = VCell { symbol: String::new(), pen: self.pen };
+        let mut after = x + width;
+        while after < self.width && self.cell(after, y).is_tail() {
+            *self.cell_mut(after, y) = VCell::blank(Pen::DEFAULT);
+            after += 1;
+        }
+        *self.cell_mut(x, y) = VCell { symbol: grapheme.to_string(), pen: self.pen };
+        for tail in x + 1..x + width {
+            *self.cell_mut(tail, y) = VCell { symbol: String::new(), pen: self.pen };
         }
         self.x += width;
     }
@@ -415,9 +433,11 @@ pub struct Rig {
     /// from its screen where ratatui's own diff leaves a cell behind (a wide
     /// character's second cell restyled, then uncovered).
     pub exact_frames: usize,
+    pub inexact_frames: usize,
     pub inexact_allowed: bool,
-    /// What the shadow backend wrote for the last frame.
+    /// What each backend wrote for the last frame.
     pub last: Vec<u8>,
+    pub last_plain: Vec<u8>,
     /// Whether the next frame follows a resize, whose clears ratatui writes
     /// at its start, where the plain side cleared before it.
     resized: bool,
@@ -440,8 +460,10 @@ impl Rig {
             scrolled_frames: 0,
             identical_frames: 0,
             exact_frames: 0,
+            inexact_frames: 0,
             inexact_allowed: false,
             last: Vec::new(),
+            last_plain: Vec::new(),
             resized: false,
         }
     }
@@ -492,6 +514,7 @@ impl Rig {
             None => self.exact_frames += 1,
             Some(differences) => {
                 assert!(self.inexact_allowed, "after {what}, the screen is not the frame: {differences}");
+                self.inexact_frames += 1;
             }
         }
         let scrolled = self.shadow.backend().scrolled() > scrolls;
@@ -509,6 +532,7 @@ impl Rig {
             bytes[..end].to_vec()
         };
         let (written, plain_cells) = (cells(written), cells(&plain));
+        let plain_frame = plain;
         let (written, plain) = (&written[..], &plain_cells[..]);
         let identical = written == plain;
         self.scrolled_frames += usize::from(scrolled);
@@ -527,6 +551,7 @@ impl Rig {
         self.plain_bytes += plain_cells.len();
         let written = shadow.len();
         self.last = shadow;
+        self.last_plain = plain_frame;
         written
     }
 }

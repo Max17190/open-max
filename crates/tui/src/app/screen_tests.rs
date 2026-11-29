@@ -24,19 +24,24 @@ fn key(code: KeyCode) -> TermEvent {
 /// A reply as a model streams it, in 12-byte tokens: wrapping prose, a list
 /// with inline code and emphasis, a code fence, wide characters.
 fn reply(n: usize) -> Vec<String> {
-    let text = (0..6)
-        .map(|step| {
-            format!(
-                "Step {n}.{step}: the refund path in `reconcile_day` subtracts each refund from the gross total and then \
-                 subtracts it again when the ledger closes the period.\n\n\
-                 - `reconcile_day` returns the gross amount it summed, with **bold** and *italic*\n\
-                 - 漢字かな交じり文 and 🦀🦀 in a list item\n\n\
-                 ```rust\nlet gross = reconcile_day(&entries)?;\nlet net = ledger.close_period(gross, &adjustments)?;\n```\n\n"
-            )
-        })
-        .collect::<String>();
+    tokens(&(0..6).map(|step| step_text(n, step)).collect::<String>())
+}
+
+/// A text in 12-character tokens.
+fn tokens(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     chars.chunks(12).map(|chunk| chunk.iter().collect()).collect()
+}
+
+/// Step `step` of reply `n`.
+fn step_text(n: usize, step: usize) -> String {
+    format!(
+        "Step {n}.{step}: the refund path in `reconcile_day` subtracts each refund from the gross total and then \
+         subtracts it again when the ledger closes the period.\n\n\
+         - `reconcile_day` returns the gross amount it summed, with **bold** and *italic*\n\
+         - 漢字かな交じり文 and 🦀🦀 in a list item\n\n\
+         ```rust\nlet gross = reconcile_day(&entries)?;\nlet net = ledger.close_period(gross, &adjustments)?;\n```\n\n"
+    )
 }
 
 /// Every kind of frame a session draws, from `App::draw` at 120, 80 and 60
@@ -143,4 +148,37 @@ async fn the_screen_equals_the_frame_for_the_apps_own_frames() {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// The app's frames with emoji whose cells a terminal may count otherwise
+/// than ratatui (an emoji with a variation selector, joined emoji): ratatui's
+/// own diff leaves cells off the frame there on a terminal that counts them
+/// as it does, so the screen is held to the plain backend's, cell for cell.
+#[tokio::test]
+async fn the_screen_is_the_plain_backends_with_emoji_sequences() {
+    let (mut app, dir) = app_fixture();
+    let mut rig = Rig::new(Size::new(120, 40), true);
+    rig.inexact_allowed = true;
+    let frame = |app: &mut App, rig: &mut Rig, what: &str| {
+        rig.frame(what, |f| app.draw(f));
+        app.dirty.clear();
+    };
+    push_long_history(&mut app, 80);
+    app.note("Emoji: ❤️ and 👩‍💻 and 👍🏽 beside 漢字 and 🦀");
+    frame(&mut app, &mut rig, "the first frame");
+    app.running = true;
+    app.turn_started = Some(Instant::now());
+    let text = (0..4).map(|step| format!("{}- ⚠️ a warning, ✔️ a check and 👩‍💻 at work {step}\n\n", step_text(3, step))).collect::<String>();
+    for token in tokens(&text) {
+        app.on_agent_event(AgentEvent::Token { text: token });
+        frame(&mut app, &mut rig, "a streamed token");
+    }
+    let area = app.chat_draw_area;
+    for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+        for _ in 0..6 {
+            app.on_term_event(mouse(kind, area.x + 1, area.y + 2)).await.unwrap();
+            frame(&mut app, &mut rig, &format!("a wheel step ({kind:?})"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -28,6 +28,13 @@
 //! shows the rows move and then the new ones, as it would see a full-screen
 //! editor scroll.
 //!
+//! A terminal may count the cells of a wide grapheme of several code points
+//! (an emoji with a variation selector, joined emoji) otherwise than
+//! ratatui, and the cells after it then print elsewhere than ratatui names.
+//! A row where one was written stays as the frames ratatui passed leave it:
+//! no shift moves it or writes into it, until a shift clears it or a full
+//! repaint does.
+//!
 //! A full repaint (a resize, or anything that clears the screen) resets the
 //! shadow, and a clear this cannot follow stops scrolls until the next full
 //! repaint. `OPENMAX_NO_SCROLL_REGION=1` turns scrolls off, for a terminal
@@ -78,16 +85,26 @@ pub struct ShadowBackend<W: Write> {
     shown: Buffer,
     /// `shown` with this frame's cells written.
     next: Buffer,
-    /// The cells this frame changed, in ratatui's order.
-    updated: Vec<(u16, u16)>,
-    /// Changed cells outside the shadow, which the frame writes as given.
-    stray: Vec<(u16, u16, Cell)>,
+    /// The cells this frame changed, in ratatui's order, and whether `held`
+    /// keeps the cell instead of `next`.
+    updated: Vec<(u16, u16, bool)>,
+    /// Changed cells `next` does not hold where ratatui names them, which
+    /// the frame writes as given: those outside the shadow, and those that
+    /// print past the column ratatui names, and every one after them.
+    held: Vec<Cell>,
     /// The cells a frame with a shift writes after it, in order.
     emit: Vec<(u16, u16)>,
     /// How many cells of each row this frame changed.
     changed: Vec<u16>,
     /// Whether each row of the band equals its source after the shift.
     verified: Vec<bool>,
+    /// Rows whose cells on the terminal depend on how it measures a
+    /// grapheme of several code points (an emoji with a variation selector
+    /// or joined emoji): where the terminal and ratatui disagree, the cells
+    /// after one print further on (see `draw`). Such a row is never moved or
+    /// diffed by a shift, which may only discard or clear it; it stays as
+    /// the frames ratatui passed left it until a full repaint.
+    uncertain: Vec<bool>,
     /// A fingerprint of each row of `shown`, where one has been taken.
     shown_print: Vec<Option<u64>>,
     /// A fingerprint of each changed row of `next`, where one has been taken.
@@ -143,10 +160,11 @@ impl<W: Write> ShadowBackend<W> {
             shown: Buffer::empty(Rect::default()),
             next: Buffer::empty(Rect::default()),
             updated: Vec::new(),
-            stray: Vec::new(),
+            held: Vec::new(),
             emit: Vec::new(),
             changed: Vec::new(),
             verified: Vec::new(),
+            uncertain: Vec::new(),
             shown_print: Vec::new(),
             next_print: Vec::new(),
             votes: Vec::new(),
@@ -189,6 +207,8 @@ impl<W: Write> ShadowBackend<W> {
         self.changed.resize(rows, 0);
         self.verified.clear();
         self.verified.resize(rows, false);
+        self.uncertain.clear();
+        self.uncertain.resize(rows, false);
         self.shown_print.clear();
         self.shown_print.resize(rows, None);
         self.next_print.clear();
@@ -224,17 +244,20 @@ impl<W: Write> ShadowBackend<W> {
         Ok(Size { width, height })
     }
 
-    /// Write the cells at `positions` from `next`, and the frame's stray
-    /// cells where they fall.
+    /// Write the cells ratatui passed, or with a shift the cells listed
+    /// after it, from `next` or, where `next` does not hold one, `held`.
     fn write(&mut self, shifted: bool) -> io::Result<()> {
-        let (next, width, height) = (&self.next, self.next.area.width, self.next.area.height);
-        let positions = if shifted { &self.emit } else { &self.updated };
-        let mut strays = self.stray.iter();
-        self.inner.draw(positions.iter().filter_map(|&(x, y)| {
-            if x < width && y < height {
-                Some((x, y, &next.content[usize::from(y) * usize::from(width) + usize::from(x)]))
+        let (next, width) = (&self.next, usize::from(self.next.area.width));
+        let mut held = self.held.iter();
+        let cell = |x: u16, y: u16| &next.content[usize::from(y) * width + usize::from(x)];
+        if shifted {
+            return self.inner.draw(self.emit.iter().map(|&(x, y)| (x, y, cell(x, y))));
+        }
+        self.inner.draw(self.updated.iter().filter_map(|&(x, y, kept)| {
+            if kept {
+                held.next().map(|kept| (x, y, kept))
             } else {
-                strays.next().map(|(x, y, cell)| (*x, *y, cell))
+                Some((x, y, cell(x, y)))
             }
         }))
     }
@@ -283,7 +306,13 @@ impl<W: Write> ShadowBackend<W> {
         let targets = if distance > 0 { 0..rows - distance as usize } else { distance.unsigned_abs()..rows };
         let (mut best, mut run, mut run_from, mut band) = (0i32, 0i32, targets.start, None);
         for r in targets {
-            let matched = print_of(r) == self.shown_print[(r as isize + distance) as usize];
+            let source = (r as isize + distance) as usize;
+            if self.uncertain[source] {
+                // No band moves a row whose cells are uncertain.
+                run = 0;
+                continue;
+            }
+            let matched = print_of(r) == self.shown_print[source];
             let score = match (matched, self.changed[r] > 0) {
                 (true, true) => 1,
                 (false, false) => -1,
@@ -320,6 +349,11 @@ impl<W: Write> ShadowBackend<W> {
                 target.iter().filter(|cell| !same(cell, &blank)).count()
             };
             self.verified[r] = differing == 0;
+            // A row this backend diffs itself holds no grapheme whose cells
+            // the terminal may measure otherwise.
+            if differing > 0 && target.iter().any(ambiguous) {
+                return None;
+            }
             with += differing;
         }
         (with + SCROLL_COST_CELLS < without).then_some(Shift {
@@ -362,15 +396,15 @@ impl<W: Write> ShadowBackend<W> {
         }
         self.scrolled += 1;
         self.emit.clear();
-        let split = |y: u16| self.updated.partition_point(|&(_, at)| at < y);
+        let split = |y: u16| self.updated.partition_point(|&(_, at, _)| at < y);
         let (above, below) = (split(top), split(bottom + 1));
-        self.emit.extend_from_slice(&self.updated[..above]);
+        self.emit.extend(self.updated[..above].iter().map(|&(x, y, _)| (x, y)));
         for r in usize::from(top)..=usize::from(bottom) {
             if !self.verified[r] {
                 diff_row(row(&self.shown, r), row(&self.next, r), r as u16, &mut self.emit);
             }
         }
-        self.emit.extend_from_slice(&self.updated[below..]);
+        self.emit.extend(self.updated[below..].iter().map(|&(x, y, _)| (x, y)));
         Ok(())
     }
 
@@ -381,9 +415,9 @@ impl<W: Write> ShadowBackend<W> {
     fn settle(&mut self, shift: Option<Shift>) {
         let width = usize::from(self.next.area.width);
         let banded = |r: usize| shift.is_some_and(|s| (usize::from(s.top)..=usize::from(s.bottom)).contains(&r));
-        for &(x, y) in &self.updated {
+        for &(x, y, _) in &self.updated {
             let (x, r) = (usize::from(x), usize::from(y));
-            if banded(r) {
+            if banded(r) || self.special {
                 continue;
             }
             let at = r * width;
@@ -392,9 +426,13 @@ impl<W: Write> ShadowBackend<W> {
             self.shown.content[span.clone()].clone_from_slice(&self.next.content[span]);
         }
         for r in 0..self.changed.len() {
-            if banded(r) && !self.verified[r] {
+            if (banded(r) && !self.verified[r]) || (self.special && self.changed[r] > 0) {
                 let row = r * width..(r + 1) * width;
                 self.shown.content[row.clone()].clone_from_slice(&self.next.content[row]);
+            }
+            if banded(r) {
+                // Brought in from a certain row, or cleared and written.
+                self.uncertain[r] = false;
             }
             if self.changed[r] > 0 {
                 // An unchanged row in the band is back where it was, under
@@ -430,6 +468,16 @@ fn same_symbol(a: &[u8], b: &[u8]) -> bool {
         ([a], [b]) => a == b,
         _ => a == b,
     }
+}
+
+/// Whether a terminal may give `cell` other cells than ratatui does: a
+/// wide grapheme of several code points, such as an emoji with a variation
+/// selector, joined emoji, or an emoji with a skin tone. A wide character
+/// takes at least three bytes and a second code point at least two, so a
+/// shorter symbol is none.
+fn ambiguous(cell: &Cell) -> bool {
+    let symbol = cell.symbol();
+    symbol.len() > 4 && symbol.chars().nth(1).is_some() && cell_width(cell) > 1
 }
 
 /// Whether two rows are the same, cell for cell.
@@ -603,24 +651,52 @@ impl<W: Write> Backend for ShadowBackend<W> {
         }
         let (width, height) = (self.next.area.width, self.next.area.height);
         self.updated.clear();
-        self.stray.clear();
+        self.held.clear();
+        // Where the terminal prints each cell: crossterm moves the cursor to
+        // a cell unless it follows the one before, so a cell that follows a
+        // wide one prints where the wide one left the cursor, which is past
+        // the column ratatui names when ratatui writes the second cell of an
+        // emoji with a variation selector.
+        let mut cursor: Option<(u16, u16, u16)> = None;
+        let (mut lost, mut drifted) = (false, false);
         for (x, y, cell) in content {
-            self.updated.push((x, y));
             if x >= width || y >= height {
-                self.stray.push((x, y, cell.clone()));
+                self.updated.push((x, y, true));
+                self.held.push(cell.clone());
+                lost = true;
                 continue;
             }
             #[allow(deprecated)]
             let special = cell.skip || cell.diff_option != CellDiffOption::None;
-            self.special |= special;
+            let column = match cursor {
+                Some((last_x, last_y, at)) if x == last_x + 1 && y == last_y => at,
+                _ => x,
+            };
+            let symbol = cell.symbol();
+            let cells = if symbol.len() > 1 { cell.cell_width().max(1) } else { 1 };
+            cursor = Some((x, y, column.saturating_add(cells)));
+            // Such a frame is written as given, and its rows settle whole.
+            drifted |= column != x;
+            self.special |= special || drifted;
+            if drifted || (symbol.len() > 4 && cells > 1 && ambiguous(cell)) {
+                self.uncertain[usize::from(y)] = true;
+            }
+            self.updated.push((x, y, drifted));
+            if drifted {
+                self.held.push(cell.clone());
+            }
+            if column + cells > width {
+                // Past the edge the terminal wraps, which the shadow does not follow.
+                lost = true;
+                continue;
+            }
             let row = usize::from(y) * usize::from(width);
-            let cells = usize::from(cell_width(cell).max(1)).min(usize::from(width - x));
-            write_cell(&mut self.next.content[row..row + usize::from(width)], usize::from(x), cells, cell);
+            write_cell(&mut self.next.content[row..row + usize::from(width)], usize::from(column), usize::from(cells), cell);
             self.changed[usize::from(y)] += 1;
         }
-        if !self.stray.is_empty() {
-            // A frame larger than the shadow: what the terminal shows past
-            // it is unknown, so no scroll until the next full repaint.
+        if lost {
+            // What the terminal shows past the shadow, or past a row's end,
+            // is unknown, so no scroll until the next full repaint.
             self.trusted = false;
             return self.write(false);
         }
@@ -690,7 +766,7 @@ impl<W: Write> Backend for ShadowBackend<W> {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::buffer::{Buffer, CellWidth};
+    use ratatui::buffer::Buffer;
     use ratatui::layout::{Rect, Size};
     use ratatui::style::{Color, Modifier, Style};
     use ratatui::text::{Line, Span};
@@ -711,11 +787,13 @@ mod tests {
         /// Rows of the band under a selection highlight.
         selection: Option<(u16, u16)>,
         tick: usize,
+        emoji: bool,
     }
 
     /// Line `n` of a conversation: prose, styled runs, a code row on its
-    /// own background, wide characters.
-    fn line(n: usize) -> Line<'static> {
+    /// own background, wide characters, and with `emoji` an emoji with a
+    /// variation selector and joined emoji.
+    fn line(n: usize, emoji: bool) -> Line<'static> {
         match n % 6 {
             0 => Line::from(vec![
                 Span::styled("❯ ", Style::default().fg(Color::DarkGray)),
@@ -731,6 +809,7 @@ mod tests {
                 format!("    let value_{n} = compute(input).unwrap_or_default();"),
                 Style::default().bg(Color::Rgb(30, 30, 40)).fg(Color::Indexed(180)),
             )),
+            4 if emoji => Line::from(format!("  Wide: 漢字かな交じり文 {n} and 🦀🦀, ❤️ and 👩‍💻 then a path crates/ledger/src/close.rs:{n}")),
             4 => Line::from(format!("  Wide: 漢字かな交じり文 {n} and 🦀🦀 then a path crates/ledger/src/close.rs:{n}")),
             _ => Line::from(Span::styled(format!("  ✓ test refund_{n} ... ok"), Style::default().fg(Color::Green).add_modifier(Modifier::DIM))),
         }
@@ -738,7 +817,12 @@ mod tests {
 
     impl Convo {
         fn new(lines: usize) -> Self {
-            Convo { lines: (0..lines).map(line).collect(), offset: 0, popup: false, selection: None, tick: 0 }
+            Self::with_emoji(lines, false)
+        }
+
+        fn with_emoji(lines: usize, emoji: bool) -> Self {
+            let lines = (0..lines).map(|n| line(n, emoji)).collect();
+            Convo { lines, offset: 0, popup: false, selection: None, tick: 0, emoji }
         }
 
         fn band(area: Rect) -> std::ops::Range<u16> {
@@ -747,7 +831,7 @@ mod tests {
 
         fn append(&mut self, rows: usize) {
             for _ in 0..rows {
-                self.lines.push(line(self.lines.len()));
+                self.lines.push(line(self.lines.len(), self.emoji));
             }
             // A reader scrolled up stays where they are.
             if self.offset > 0 {
@@ -872,7 +956,11 @@ mod tests {
     }
 
     /// A randomized run of the same frames, at 60, 80 and 120 columns, with
-    /// scroll regions on and off: after each frame the screen is the frame.
+    /// scroll regions on and off: after each frame the screen is the plain
+    /// backend's, and the frame. Then with emoji whose cells a terminal may
+    /// count otherwise than ratatui (see `ambiguous`), where ratatui's own
+    /// diff leaves cells off the frame: the screen is still the plain
+    /// backend's, cell for cell.
     #[test]
     fn the_screen_equals_the_frame_over_random_frames() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -883,16 +971,15 @@ mod tests {
             seed % n
         };
         let sizes = [Size::new(60, 24), Size::new(80, 24), Size::new(120, 40)];
-        for scrolls in [true, false] {
+        // With scrolls off every frame is the plain backend's by
+        // construction, which fewer frames show as well.
+        for (scrolls, emoji, steps) in [(true, false, 400), (false, false, 150), (true, true, 300)] {
             for run in 0..3 {
                 let mut rig = Rig::new(sizes[run], scrolls);
                 // A selection restyles the second cell of a wide character,
                 // which ratatui may not send when it is later uncovered.
                 rig.inexact_allowed = true;
-                let mut convo = Convo::new(next(120) as usize);
-                // With scrolls off every frame is the plain backend's by
-                // construction, which fewer frames show as well.
-                let steps = if scrolls { 400 } else { 150 };
+                let mut convo = Convo::with_emoji(next(120) as usize, emoji);
                 for step in 0..steps {
                     let area = Rect::new(0, 0, rig.size.width, rig.size.height);
                     let what = match next(16) {
@@ -941,7 +1028,10 @@ mod tests {
                             }
                         }
                     };
-                    rig.frame(&format!("{what} (step {step}, run {run}, scrolls {scrolls})"), |f| convo.paint(f.buffer_mut()));
+                    rig.frame(&format!("{what} (step {step}, run {run}, scrolls {scrolls}, emoji {emoji})"), |f| convo.paint(f.buffer_mut()));
+                }
+                if emoji {
+                    continue;
                 }
                 assert!(rig.exact_frames * 4 > steps * 3, "{} of {steps} frames left the frame on the screen", rig.exact_frames);
                 if scrolls {
@@ -955,10 +1045,15 @@ mod tests {
         }
     }
 
-    /// The same bytes through tmux: a pane reads what the backend writes
-    /// for a streamed reply, wheel steps both ways, page jumps and a popup,
-    /// and after each checkpoint `tmux capture-pane` shows the frame's text,
-    /// row for row. Where tmux is not installed the test says so and passes.
+    /// The same bytes through tmux: one pane reads what the shadow backend
+    /// writes for a streamed reply, wheel steps both ways, page jumps and a
+    /// popup, another what the plain crossterm backend writes for the same
+    /// frames, and after each checkpoint `tmux capture-pane` shows the same
+    /// text in both, and the frame's text while the plain backend leaves the
+    /// frame. Then rows with emoji whose cells a terminal may count
+    /// otherwise than ratatui follow, which tmux counts by its own rules,
+    /// and the two panes still match. Where tmux is not installed the test
+    /// says so and passes.
     #[cfg(unix)]
     #[test]
     fn tmux_shows_the_frame_the_backend_writes() {
@@ -970,10 +1065,6 @@ mod tests {
         }
         let dir = crate::test_temp_dir("openmax-screen-tmux");
         std::fs::create_dir_all(&dir).unwrap();
-        let fifo = dir.join("frames");
-        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        // SAFETY: the path is a NUL-terminated string that outlives the call.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
         /// The tmux server on a socket of the test's own, stopped however the test ends.
         struct Server(String);
         impl Server {
@@ -987,48 +1078,57 @@ mod tests {
             }
         }
         let server = Server(format!("openmax-screen-{}", std::process::id()));
-        let reader = format!("cat '{}'; exec sleep 60", fifo.display());
-        let started = server.run(&["new-session", "-d", "-x", "120", "-y", "40", "-s", "frames", &reader]);
-        assert!(started.status.success(), "tmux new-session: {}", String::from_utf8_lossy(&started.stderr));
-        server.run(&["set-option", "-g", "status", "off"]);
-        let mut pane = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-        let out = Sink::default();
         let size = Size::new(120, 40);
-        let mut terminal = ratatui::Terminal::new(ShadowBackend::fixed(out.clone(), size, true)).unwrap();
+        // A pane for each backend, reading the bytes it writes from a fifo.
+        let mut panes = Vec::new();
+        for name in ["shadow", "plain"] {
+            let fifo = dir.join(name);
+            let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: the path is a NUL-terminated string that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+            let reader = format!("cat '{}'; exec sleep 60", fifo.display());
+            let started = server.run(&["new-session", "-d", "-x", "120", "-y", "40", "-s", name, &reader]);
+            assert!(started.status.success(), "tmux new-session: {}", String::from_utf8_lossy(&started.stderr));
+            server.run(&["set-option", "-g", "status", "off"]);
+            panes.push((name, std::fs::OpenOptions::new().write(true).open(&fifo).unwrap()));
+        }
+        let mut rig = Rig::new(size, true);
+        let capture = |name: &str| -> Vec<String> {
+            let shown = server.run(&["capture-pane", "-p", "-t", name]);
+            String::from_utf8_lossy(&shown.stdout).lines().map(|l| l.trim_end().to_string()).collect()
+        };
         let area = Rect::new(0, 0, size.width, size.height);
         let mut convo = Convo::new(150);
-        let mut scrolled = 0;
         let mut checkpoint = |what: &str, convo: &Convo| {
-            let frame = terminal.draw(|f| convo.paint(f.buffer_mut())).unwrap().buffer.clone();
-            scrolled = terminal.backend().scrolled();
-            pane.write_all(&std::mem::take(&mut *out.0.borrow_mut())).unwrap();
-            pane.flush().unwrap();
-            let want: Vec<String> = (0..size.height)
+            rig.inexact_allowed = convo.emoji;
+            rig.frame(what, |f| convo.paint(f.buffer_mut()));
+            for (name, pane) in panes.iter_mut() {
+                let bytes = if *name == "shadow" { &rig.last } else { &rig.last_plain };
+                pane.write_all(bytes).unwrap();
+                pane.flush().unwrap();
+            }
+            // The frame's text where the plain backend leaves the frame.
+            let want: Vec<Option<String>> = (0..size.height)
                 .map(|y| {
-                    let mut text = String::new();
-                    let mut covered = 0;
-                    for x in 0..size.width {
-                        if covered > 0 {
-                            covered -= 1;
-                            continue;
-                        }
-                        let cell = &frame[(x, y)];
-                        covered = cell.cell_width().saturating_sub(1);
-                        text.push_str(cell.symbol());
-                    }
-                    text.trim_end().to_string()
+                    let cells: Vec<&str> = (0..size.width).map(|x| rig.shadow_vt.cell(x, y).symbol.as_str()).collect();
+                    (rig.inexact_frames == 0).then(|| cells.concat().trim_end().to_string())
                 })
                 .collect();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                let shown = server.run(&["capture-pane", "-p", "-t", "frames"]);
-                let shown: Vec<String> = String::from_utf8_lossy(&shown.stdout).lines().map(|l| l.trim_end().to_string()).collect();
-                if shown == want {
+                let (shadow, plain) = (capture("shadow"), capture("plain"));
+                let rows_match = want.iter().enumerate().all(|(y, want)| want.as_ref().is_none_or(|want| shadow.get(y) == Some(want)));
+                if shadow == plain && rows_match {
                     break;
                 }
                 if std::time::Instant::now() > deadline {
-                    let first = (0..want.len()).find(|&y| shown.get(y) != Some(&want[y])).unwrap_or(0);
-                    panic!("after {what}, tmux shows {:?} on row {first}, where the frame has {:?}", shown.get(first), want[first]);
+                    let first = (0..want.len()).find(|&y| shadow.get(y) != plain.get(y)).unwrap_or(0);
+                    panic!(
+                        "after {what}, tmux shows {:?} on row {first} from the shadow backend's bytes and {:?} from the plain backend's; the frame's screen has {:?}",
+                        shadow.get(first),
+                        plain.get(first),
+                        want[first]
+                    );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -1048,7 +1148,18 @@ mod tests {
         convo.popup = false;
         convo.scroll(-3, area);
         checkpoint("a wheel step after the popup", &convo);
-        assert!(scrolled >= 15, "{scrolled} frames scrolled");
+        // Then a reply with emoji whose cells the terminal may count otherwise
+        // than ratatui: tmux shows the plain backend's screen.
+        convo.emoji = true;
+        for step in 0..10 {
+            convo.append(1 + step % 2);
+            checkpoint("rows with emoji appended", &convo);
+        }
+        for rows in [3, -3, 17] {
+            convo.scroll(rows, area);
+            checkpoint("a wheel step over rows with emoji", &convo);
+        }
+        assert!(rig.scrolled_frames >= 15, "{} frames scrolled", rig.scrolled_frames);
         drop(server);
         let _ = std::fs::remove_dir_all(dir);
     }
