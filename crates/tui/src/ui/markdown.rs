@@ -1,8 +1,9 @@
 //! A deliberately small markdown renderer producing ratatui Lines: headings,
-//! emphasis, inline code, lists, blockquotes, rules, and fenced code behind a
-//! dim gutter. Enough for model output without pulling in a full parser.
+//! emphasis, strikethrough, inline code, links, lists, blockquotes, rules,
+//! tables, and fenced code behind a dim gutter. Enough for model output
+//! without pulling in a full parser.
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::theme;
@@ -15,20 +16,155 @@ use crate::ui::transcript::wrap_lines;
 /// it: the clipboard carries the code and not the label.
 pub const FENCE_LABEL: Style = Style::new().fg(theme::DIM);
 
-/// Per-line markdown state carried across source lines: fence status. Both the
-/// batch [`render`] and the incremental [`StreamingMarkdown`] drive lines
-/// through [`render_line`] with this state, so their per-line output is
-/// identical by construction.
+/// The style of a link's text: underlined over the text around it.
+pub const LINK: Modifier = Modifier::UNDERLINED;
+
+/// The style of the URL drawn after a link's text, in parentheses.
+pub const LINK_URL: Style = Style::new().fg(theme::DIM);
+
+/// Markers on the empty first span of each line of a table, naming the
+/// line's part in it. An empty span paints nothing and the wrapper drops it,
+/// so the style never reaches the terminal; the transcript's wrapper reads
+/// it to lay a table out at its width (see `wrap_lines`).
+pub const TABLE_HEADER: Style = Style::new().remove_modifier(Modifier::SLOW_BLINK);
+pub const TABLE_RULE: Style = Style::new().remove_modifier(Modifier::RAPID_BLINK);
+pub const TABLE_ROW: Style = Style::new().remove_modifier(Modifier::HIDDEN);
+
+/// The widest table drawn as a table, in cells, far wider than a terminal's
+/// row in practice: a wider one reads as labeled lines at every width.
+pub const TABLE_MAX_CELLS: usize = 1024;
+
+/// The spaces that pad a table's cell to its column's width, and the two
+/// between columns. Both paint as the terminal's own colors; they differ
+/// from every style a cell's text takes, so the wrapper tells a cell's text
+/// from its padding and one column from the next by style.
+pub const TABLE_PAD: Style = Style::new().bg(Color::Reset);
+pub const TABLE_GAP: Style = Style::new().fg(Color::Reset).bg(Color::Reset);
+
+/// A line's part in a table, by the marker on its first span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableRole {
+    Header,
+    Rule,
+    Row,
+}
+
+/// The part `line` plays in a table the renderer drew, or none.
+pub fn table_role(line: &Line<'_>) -> Option<TableRole> {
+    let first = line.spans.first().filter(|span| span.content.is_empty())?;
+    if first.style == TABLE_ROW {
+        Some(TableRole::Row)
+    } else if first.style == TABLE_HEADER {
+        Some(TableRole::Header)
+    } else if first.style == TABLE_RULE {
+        Some(TableRole::Rule)
+    } else {
+        None
+    }
+}
+
+/// Byte ranges, in `line`'s text, of the text of each cell of a table's
+/// line, padding left out: an empty range for an empty cell.
+pub fn table_cells(line: &Line<'_>) -> Vec<std::ops::Range<usize>> {
+    let mut cells: Vec<std::ops::Range<usize>> = Vec::with_capacity(line.spans.len());
+    cells.push(0..0);
+    let mut at = 0usize;
+    let mut fresh = true;
+    for span in &line.spans {
+        let end = at + span.content.len();
+        if span.style == TABLE_GAP {
+            cells.push(end..end);
+            fresh = true;
+        } else if span.style != TABLE_PAD && !span.content.is_empty() {
+            let cell = cells.last_mut().expect("one cell at least");
+            if fresh {
+                *cell = at..end;
+                fresh = false;
+            } else {
+                cell.end = end;
+            }
+        }
+        at = end;
+    }
+    cells
+}
+
+/// Per-line markdown state carried across source lines: fence status, and
+/// the source lines of a table not yet ended. Both the batch [`render`] and
+/// the incremental [`StreamingMarkdown`] drive lines through [`push_line`]
+/// with this state, so their output is identical by construction.
 #[derive(Default)]
 pub struct LineState {
     in_fence: bool,
+    /// Lines that may be a table's, held until it ends: its columns are as
+    /// wide as its widest cells, which can come in any row. One line held
+    /// is a header waiting for the delimiter row that makes it a table.
+    table: Vec<String>,
 }
 
-impl LineState {
-    /// A throwaway state seeded from `in_fence` for rendering an uncommitted
-    /// trailing line without disturbing the committed state.
-    fn detached(in_fence: bool) -> Self {
-        Self { in_fence }
+/// Render the complete source line `raw` onto `out`, advancing `st`. A
+/// line that may belong to a table is held in `st` and renders, with the
+/// rest of its table, once a line that does not belong to it comes, or at
+/// [`flush`].
+pub fn push_line(raw: &str, st: &mut LineState, out: &mut Vec<Line<'static>>) {
+    if !st.table.is_empty() {
+        if continues_table(&st.table, raw) {
+            st.table.push(raw.to_string());
+            return;
+        }
+        flush(st, out);
+    }
+    if !st.in_fence && is_table_row(raw) {
+        st.table.push(raw.to_string());
+        return;
+    }
+    out.extend(render_line(raw, st));
+}
+
+/// Render what `st` holds onto `out`: a table, or a line that turned out not
+/// to start one.
+pub fn flush(st: &mut LineState, out: &mut Vec<Line<'static>>) {
+    render_held(&st.table, out);
+    st.table.clear();
+}
+
+/// Whether `raw` belongs to the table whose lines so far are `held`: the
+/// delimiter row under a header, with as many cells, or any row after it.
+fn continues_table(held: &[impl AsRef<str>], raw: &str) -> bool {
+    match held {
+        [] => false,
+        [header] => delimiter_row(raw).is_some_and(|aligns| aligns.len() == split_cells(header.as_ref()).len()),
+        _ => is_table_row(raw),
+    }
+}
+
+/// Render held table lines onto `out`: a table, or a line that turned out
+/// not to start one. A held line is a table row, which starts with a pipe,
+/// so it never opens or closes a fence and renders the same in any state.
+fn render_held(held: &[impl AsRef<str>], out: &mut Vec<Line<'static>>) {
+    match held {
+        [] => {}
+        [line] => out.extend(render_line(line.as_ref(), &mut LineState::default())),
+        rows => render_table(rows, out),
+    }
+}
+
+/// The uncommitted tail, the lines `st` holds and then `partial`, onto
+/// `out`, as pushing `partial` and flushing would render them, read from
+/// `st` without copying the table it holds.
+fn render_tail(st: &LineState, partial: &str, out: &mut Vec<Line<'static>>) {
+    let mut rows: Vec<&str> = st.table.iter().map(String::as_str).collect();
+    let mut after = None;
+    if !partial.is_empty() {
+        if continues_table(&rows, partial) || (rows.is_empty() && !st.in_fence && is_table_row(partial)) {
+            rows.push(partial);
+        } else {
+            after = Some(partial);
+        }
+    }
+    render_held(&rows, out);
+    if let Some(line) = after {
+        out.extend(render_line(line, &mut LineState { in_fence: st.in_fence, table: Vec::new() }));
     }
 }
 
@@ -96,11 +232,149 @@ pub fn render(text: &str) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut st = LineState::default();
     for raw in text.lines() {
-        if let Some(line) = render_line(raw, &mut st) {
-            out.push(line);
+        push_line(raw, &mut st, &mut out);
+    }
+    flush(&mut st, &mut out);
+    out
+}
+
+/// Whether `raw` may be a row of a table: it starts with a pipe.
+fn is_table_row(raw: &str) -> bool {
+    raw.trim_start().starts_with('|')
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The cells of a table's row, split at each pipe a backslash does not
+/// escape, with the pipes at its ends taken off, and each cell trimmed.
+fn split_cells(raw: &str) -> Vec<String> {
+    let row = raw.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let row = match row.strip_suffix('|') {
+        Some(rest) if !rest.ends_with('\\') => rest,
+        _ => row,
+    };
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut chars = row.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'|') => {
+                cell.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cell).trim().to_string()),
+            _ => cell.push(ch),
         }
     }
-    out
+    cells.push(cell.trim().to_string());
+    cells
+}
+
+/// The column alignments a table's delimiter row (`|---|:-:|--:|`) sets, or
+/// none when `raw` is not one.
+fn delimiter_row(raw: &str) -> Option<Vec<Align>> {
+    if !is_table_row(raw) {
+        return None;
+    }
+    split_cells(raw)
+        .iter()
+        .map(|cell| {
+            let left = cell.starts_with(':');
+            let right = cell.ends_with(':');
+            let dashes = cell.trim_start_matches(':').trim_end_matches(':');
+            (!dashes.is_empty() && dashes.bytes().all(|byte| byte == b'-')).then_some(match (left, right) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+        })
+        .collect()
+}
+
+/// Cells `text` paints, measured as the transcript's wrapper measures it.
+fn cells_of(text: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).map(crate::ui::text::cell_width).sum()
+}
+
+/// A table's lines, its header, delimiter and body rows in `rows`, onto
+/// `out`: the header, a rule under each column, and each body row, every
+/// cell padded to the widest in its column and columns two spaces apart.
+/// Each line is marked with its part (see [`table_role`]); the wrapper lays
+/// the table out at the transcript's width, as drawn when it fits and as
+/// labeled lines when it does not.
+fn render_table(rows: &[impl AsRef<str>], out: &mut Vec<Line<'static>>) {
+    let aligns = delimiter_row(rows[1].as_ref()).unwrap_or_default();
+    let columns = aligns.len();
+    let render_row = |raw: &str, base: Style| -> Vec<Vec<Span<'static>>> {
+        let mut cells = split_cells(raw);
+        cells.resize(columns, String::new());
+        cells
+            .iter()
+            .map(|cell| inline(cell, base).into_iter().filter(|span| !span.content.is_empty()).collect())
+            .collect()
+    };
+    let mut body = vec![render_row(rows[0].as_ref(), Style::default().add_modifier(Modifier::BOLD))];
+    body.extend(rows[2..].iter().map(|raw| render_row(raw.as_ref(), Style::default())));
+    let span_cells = |cell: &[Span<'static>]| cell.iter().map(|span| cells_of(&span.content)).sum::<usize>();
+    let mut widths = vec![1usize; columns];
+    for row in &body {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(span_cells(cell));
+        }
+    }
+    let gap = || Span::styled("  ", TABLE_GAP);
+    let rule_style = Style::default().fg(theme::DIM);
+    let mut rule = vec![Span::styled("", TABLE_RULE)];
+    // A table wider than any row is never drawn aligned, so it is not
+    // padded: padding every row to a very wide cell would hold far more
+    // than the table's text. Its rule is one cell wider than the cap, which
+    // tells the wrapper so.
+    let natural = widths.iter().sum::<usize>() + 2 * columns.saturating_sub(1);
+    let padded = natural <= TABLE_MAX_CELLS;
+    if padded {
+        for (column, width) in widths.iter().enumerate() {
+            if column > 0 {
+                rule.push(gap());
+            }
+            rule.push(Span::styled("─".repeat(*width), rule_style));
+        }
+    } else {
+        rule.push(Span::styled("─".repeat(TABLE_MAX_CELLS + 1), rule_style));
+    }
+    for (index, row) in body.into_iter().enumerate() {
+        let marker = if index == 0 { TABLE_HEADER } else { TABLE_ROW };
+        let mut spans = vec![Span::styled("", marker)];
+        for (column, cell) in row.into_iter().enumerate() {
+            if column > 0 {
+                spans.push(gap());
+            }
+            let pad = if padded { widths[column] - span_cells(&cell) } else { 0 };
+            let (before, after) = match aligns[column] {
+                Align::Left => (0, pad),
+                Align::Right => (pad, 0),
+                Align::Center => (pad / 2, pad - pad / 2),
+            };
+            if before > 0 {
+                spans.push(Span::styled(" ".repeat(before), TABLE_PAD));
+            }
+            spans.extend(cell);
+            // The last column needs no padding after it.
+            if after > 0 && column + 1 < columns {
+                spans.push(Span::styled(" ".repeat(after), TABLE_PAD));
+            }
+        }
+        out.push(Line::from(spans));
+        if index == 0 {
+            out.push(Line::from(std::mem::take(&mut rule)));
+        }
+    }
 }
 
 /// Incremental markdown renderer for the live assistant stream.
@@ -112,6 +386,13 @@ pub fn render(text: &str) -> Vec<Line<'static>> {
 /// the growing trailing line each token. Rendering is width-independent, so a
 /// resize re-wraps the cached lines without re-rendering. Committing a line
 /// yields output identical to batch [`render`].
+///
+/// A table's columns depend on rows not yet received, so a table's lines
+/// are never committed until it ends: they stay in the committed state as
+/// source lines, render with the trailing line as the uncommitted tail on
+/// each update, and commit as one aligned block once a line that ends the
+/// table arrives. Output therefore equals batch rendering for any chunking,
+/// and a reply with no table renders and commits exactly as before.
 #[derive(Default)]
 pub struct StreamingMarkdown {
     width: u16,
@@ -119,7 +400,8 @@ pub struct StreamingMarkdown {
     text_len: usize,
     /// Bytes committed as complete lines; always at a `\n` boundary (or 0).
     committed_bytes: usize,
-    /// Committed fence state at `committed_bytes`.
+    /// Committed state at `committed_bytes`: fence status and the lines of
+    /// a table that has not ended, which render with the tail.
     state: LineState,
     /// Rendered, unwrapped, one per committed non-marker source line.
     complete_md: Vec<Line<'static>>,
@@ -127,7 +409,8 @@ pub struct StreamingMarkdown {
     complete_wrapped: Vec<Line<'static>>,
     /// Count of `complete_md` already folded into `complete_wrapped`.
     wrapped_md: usize,
-    /// The trailing (uncommitted) line, wrapped; empty if none / a marker.
+    /// The uncommitted tail, wrapped: a table not yet ended and the
+    /// trailing line; empty if none / a marker.
     partial_wrapped: Vec<Line<'static>>,
 }
 
@@ -165,15 +448,14 @@ impl StreamingMarkdown {
             self.wrapped_md = self.complete_md.len();
         }
 
-        // The uncommitted trailing line: render on a detached state so the
-        // committed state is untouched.
+        // The uncommitted tail: a held table and the trailing line, rendered
+        // on a copy of the state so the committed state is untouched.
         self.partial_wrapped.clear();
         let partial = &text[self.committed_bytes..];
-        if !partial.is_empty() {
-            let mut tmp = LineState::detached(self.state.in_fence);
-            if let Some(line) = render_line(partial, &mut tmp) {
-                self.partial_wrapped = wrap_lines(&[line], width);
-            }
+        if !partial.is_empty() || !self.state.table.is_empty() {
+            let mut tail = Vec::new();
+            render_tail(&self.state, partial, &mut tail);
+            self.partial_wrapped = wrap_lines(&tail, width);
         }
 
         self.text_len = text.len();
@@ -194,9 +476,7 @@ impl StreamingMarkdown {
                 .strip_suffix('\n')
                 .map(|line| line.strip_suffix('\r').unwrap_or(line))
                 .unwrap_or(raw);
-            if let Some(rendered) = render_line(line, &mut self.state) {
-                self.complete_md.push(rendered);
-            }
+            push_line(line, &mut self.state, &mut self.complete_md);
         }
         self.committed_bytes = commit_end;
     }
@@ -240,10 +520,9 @@ impl StreamingMarkdown {
 
         let partial = &text[self.committed_bytes..];
         if !partial.is_empty() {
-            if let Some(line) = render_line(partial, &mut self.state) {
-                self.complete_md.push(line);
-            }
+            push_line(partial, &mut self.state, &mut self.complete_md);
         }
+        flush(&mut self.state, &mut self.complete_md);
 
         let finished = std::mem::take(&mut self.complete_md);
         self.clear();
@@ -274,7 +553,8 @@ fn strip_heading(line: &str) -> Option<&str> {
     None
 }
 
-/// Inline markdown within one line: `code`, **bold**, *italic*.
+/// Inline markdown within one line: `code`, [links](url), ~~struck~~,
+/// **bold**, *italic*.
 fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut buf = String::new();
@@ -304,6 +584,31 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
                 spans.push(Span::styled(code, base.fg(theme::CODE)));
                 i = close + 1;
                 continue;
+            }
+        }
+        // [text](url)
+        if chars[i] == '[' {
+            if let Some((label, url, end)) = link(&chars, i) {
+                flush(&mut buf, &mut spans);
+                spans.extend(inline(&label, base.add_modifier(LINK)));
+                if adds_information(&label, &url) {
+                    spans.push(Span::styled(" ", base));
+                    spans.push(Span::styled(format!("({url})"), base.patch(LINK_URL)));
+                }
+                i = end;
+                continue;
+            }
+        }
+        // ~~struck~~
+        if i + 1 < chars.len() && chars[i] == '~' && chars[i + 1] == '~' {
+            if let Some(close) = find(&chars, i + 2, "~~") {
+                if close > i + 2 {
+                    flush(&mut buf, &mut spans);
+                    let inner: String = chars[i + 2..close].iter().collect();
+                    spans.push(Span::styled(inner, base.add_modifier(Modifier::CROSSED_OUT)));
+                    i = close + 2;
+                    continue;
+                }
             }
         }
         // **bold**
@@ -336,6 +641,34 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
         spans.push(Span::styled(String::new(), base));
     }
     spans
+}
+
+/// The link `[label](url)` that opens at char `open`: its label, its URL
+/// (a title after it left out) and the char after its closing parenthesis.
+/// The label holds no bracket and the URL no space or parenthesis, which
+/// keeps a bracketed aside followed by parentheses from reading as a link.
+fn link(chars: &[char], open: usize) -> Option<(String, String, usize)> {
+    let close = open + 1 + chars[open + 1..].iter().position(|&ch| ch == ']' || ch == '[')?;
+    if chars[close] != ']' || close == open + 1 || chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let end = close + 2 + chars[close + 2..].iter().position(|&ch| ch == ')' || ch == '(')?;
+    if chars[end] != ')' {
+        return None;
+    }
+    let target: String = chars[close + 2..end].iter().collect();
+    let url = target.split_whitespace().next()?.to_string();
+    Some((chars[open + 1..close].iter().collect(), url, end + 1))
+}
+
+/// Whether showing `url` after the link text `label` tells the reader
+/// anything: not when the text is the URL, with or without its scheme.
+fn adds_information(label: &str, url: &str) -> bool {
+    let bare = |text: &str| {
+        let text = ["https://", "http://", "mailto:"].iter().find_map(|scheme| text.strip_prefix(scheme)).unwrap_or(text);
+        text.trim_end_matches('/').to_string()
+    };
+    bare(label.trim_matches('`')) != bare(url)
 }
 
 /// Find `needle` starting at char index `from`; returns the char index.
@@ -447,8 +780,10 @@ mod tests {
 
     /// A reply that uses every construct the renderer draws, as a model
     /// writes one: headings at each level, inline code in prose, in a list
-    /// and in a quote, tab indents, and fenced blocks with and without a
-    /// language whose long, indented lines wrap.
+    /// and in a quote, tab indents, fenced blocks with and without a
+    /// language whose long, indented lines wrap, links, struck text, a
+    /// Japanese sentence after a label, and a table that fits at 80 and 120
+    /// columns but not at 60.
     const SNAPSHOT_REPLY: &str = concat!(
         "# Cache misses on every request\n",
         "\n",
@@ -482,6 +817,20 @@ mod tests {
         "```\n",
         "\n",
         "Run `cargo test -p cache` to confirm.\n",
+        "\n",
+        "See [the cache design notes](https://example.com/docs/cache/design-notes.html) and [example.com](https://example.com) before changing the key.\n",
+        "\n",
+        "The ~~two-pass~~ normalization is gone.\n",
+        "\n",
+        "要約: キャッシュのキーは正規化されたパスから一度だけ作られるので、前のリクエストが保存したエントリを次のリクエストが必ず見つけられます。\n",
+        "\n",
+        "| File | Size | What changed |\n",
+        "|------|-----:|--------------|\n",
+        "| `src/cache/key.rs` | 12 KiB | builds the key from the path once |\n",
+        "| `src/cache/store.rs` | 4 KiB | **unchanged** |\n",
+        "| `tests/cache.rs` | 2 KiB | a test that a second request hits |\n",
+        "\n",
+        "That is the whole change.\n",
     );
 
     /// The snapshot of [`SNAPSHOT_REPLY`] in the transcript at `width`, a
@@ -524,6 +873,125 @@ mod tests {
                     "streaming in {chunk}-byte deltas at {width} columns differs from one pass",
                 );
             }
+        }
+    }
+
+    /// The rows `text` takes in the transcript at `width`, trailing blanks
+    /// trimmed, the spacer under the reply left out.
+    fn rows_at(text: &str, width: u16) -> Vec<String> {
+        let mut transcript = crate::ui::transcript::Transcript::new();
+        transcript.set_width(width);
+        transcript.push_assistant(render(text));
+        let mut rows: Vec<String> =
+            plain(&transcript.lines()).iter().map(|row| row.trim_end().to_string()).collect();
+        rows.pop();
+        rows
+    }
+
+    /// Struck text is crossed out, and its tildes are gone; a lone pair of
+    /// tildes with nothing between stays as written.
+    #[test]
+    fn struck_text_is_crossed_out_without_its_tildes() {
+        let lines = render("the ~~two-pass~~ normalization, and ~~ alone");
+        assert_eq!(plain(&lines), ["the two-pass normalization, and ~~ alone"]);
+        let struck = lines[0].spans.iter().find(|span| span.content == "two-pass").expect("a struck span");
+        assert!(struck.style.add_modifier.contains(Modifier::CROSSED_OUT), "{:?}", struck.style);
+        let rest = lines[0].spans.iter().filter(|span| span.content != "two-pass");
+        assert!(rest.into_iter().all(|span| !span.style.add_modifier.contains(Modifier::CROSSED_OUT)));
+    }
+
+    /// A link shows its text underlined, then its URL dim in parentheses
+    /// where the URL says more than the text; neither keeps its brackets.
+    /// At 60 columns it wraps as prose does: no row starts with a space.
+    #[test]
+    fn a_link_shows_its_text_then_its_url_and_wraps_as_prose() {
+        let lines = render("See [the design notes](https://example.com/notes \"Notes\") or [example.com](https://example.com/).");
+        assert_eq!(plain(&lines), ["See the design notes (https://example.com/notes) or example.com."]);
+        let spans = &lines[0].spans;
+        let text = spans.iter().find(|span| span.content == "the design notes").expect("the link's text");
+        assert!(text.style.add_modifier.contains(Modifier::UNDERLINED));
+        let url = spans.iter().find(|span| span.content == "(https://example.com/notes)").expect("the URL");
+        assert_eq!(url.style.fg, Some(theme::DIM));
+        assert!(!url.style.add_modifier.contains(Modifier::UNDERLINED));
+        // Brackets that are not a link stay as written.
+        assert_eq!(plain(&render("an [aside] (not a link) and [x](a b c")), ["an [aside] (not a link) and [x](a b c"]);
+
+        let reply = "Read [the design notes for the cache key builder](https://example.com/docs/cache/key.html) before you change how a key is built.";
+        let rows = rows_at(reply, 60);
+        assert_eq!(
+            rows,
+            [
+                "Read the design notes for the cache key builder",
+                "(https://example.com/docs/cache/key.html) before you change",
+                "how a key is built.",
+            ],
+        );
+    }
+
+    /// A table's columns are as wide as their widest cell, two spaces apart,
+    /// with a rule under the header and each column aligned as its
+    /// delimiter row says. Where it does not fit, each row reads as a
+    /// labeled line per cell, and no row of the table wraps mid-cell.
+    #[test]
+    fn a_table_aligns_its_columns_and_reads_as_labeled_lines_where_it_cannot_fit() {
+        let table = concat!(
+            "| File | Size | What changed |\n",
+            "|:-----|-----:|:------------:|\n",
+            "| `src/cache/key.rs` | 12 KiB | builds the key once |\n",
+            "| store.rs | 4 KiB | |\n",
+        );
+        let aligned = [
+            "File                  Size     What changed",
+            "──────────────────  ──────  ───────────────────",
+            "`src/cache/key.rs`  12 KiB  builds the key once",
+            "store.rs             4 KiB",
+        ];
+        for width in [60, 80, 120] {
+            assert_eq!(rows_at(table, width), aligned, "at {width} columns");
+        }
+        assert_eq!(
+            rows_at(table, 30),
+            [
+                "• File: `src/cache/key.rs`",
+                "  Size: 12 KiB",
+                "  What changed:",
+                "  builds the key once",
+                "• File: store.rs",
+                "  Size: 4 KiB",
+            ],
+        );
+        // At 40 columns the label leaves the cell half the row or more.
+        assert_eq!(rows_at(table, 40)[2], "  What changed: builds the key once");
+        // A header with no delimiter row under it is a line of text.
+        assert_eq!(plain(&render("| not | a table |\nprose")), ["| not | a table |", "prose"]);
+    }
+
+    /// A table with a header and no body (as one is until its first row
+    /// streams in) shows its header's cells at any width, never nothing.
+    #[test]
+    fn a_table_with_no_body_shows_its_header_at_any_width() {
+        let table = "| Long column name | Other |\n|---|---|\n";
+        assert_eq!(rows_at(table, 80), ["Long column name  Other", "────────────────  ─────"]);
+        assert_eq!(rows_at(table, 20), ["• Long column name", "  Other"]);
+    }
+
+    /// A table far wider than any row is not padded, so its lines hold
+    /// about what its source does however wide one cell is, and it reads
+    /// as labeled lines at every width, the widest a row can be included.
+    #[test]
+    fn a_table_wider_than_any_row_holds_its_text_and_reads_as_labeled_lines() {
+        let mut source = format!("| key | value |\n|---|---|\n| {} | wide |\n", "x".repeat(5_000));
+        for row in 0..200 {
+            source.push_str(&format!("| k{row} | v{row} |\n"));
+        }
+        let lines = render(&source);
+        let held: usize = lines.iter().flat_map(|line| &line.spans).map(|span| span.content.len()).sum();
+        assert!(held < source.len() + 4 * TABLE_MAX_CELLS, "{held} bytes held for {} of source", source.len());
+        for width in [80, u16::MAX] {
+            let rows = wrap_lines(&lines, width);
+            let text = plain(&rows);
+            assert!(text.contains(&"• key: k0".to_string()), "at {width}: {:?}", &text[text.len() - 3..]);
+            assert!(text.contains(&"  value: v199".to_string()), "at {width}");
         }
     }
 
@@ -622,10 +1090,16 @@ mod tests {
             "##### five\n###### six\n\tTabbed `code` para\n\t- tab bullet\n```sh\n\tmake all\n```\n",
             "> a quoted line that is long enough to wrap at a narrow width for sure\n",
             "```rust\n        let value = compute(input, &config).map(|v| v * 2);\n```\n",
+            "a [link to the notes](https://example.com/notes) and ~~old~~ text\n",
+            "要約: キャッシュのキーは正規化されたパスから一度だけ作られます。\n",
+            "| a | bb |\n|---|---:|\n| one | 2 |\n| a much longer cell | 33 |\nafter\n",
+            "| a | b |\n|---|---|\n| narrow table | cut short",
+            "| header only |\nnot a delimiter\n| x |\n",
+            "```\n| in | fence |\n|---|---|\n```\n| a |\n|---|\n",
         ];
         for text in samples {
             let batch = wrap_lines(&render(text), 30);
-            for chunk in [1usize, 3, 7, text.len()] {
+            for chunk in [1usize, 2, 3, 7, text.len()] {
                 let sm = feed(text, chunk, 30);
                 let mut out = Vec::new();
                 sm.copy_into(&mut out);
@@ -634,6 +1108,29 @@ mod tests {
                     sig(&batch),
                     "streaming != batch for text={text:?} chunk={chunk}"
                 );
+            }
+        }
+    }
+
+    /// While a table streams, its rows are the uncommitted tail: at every
+    /// prefix of the reply the stream shows what one pass over that prefix
+    /// renders, and nothing of the table is committed until it ends.
+    #[test]
+    fn a_streaming_table_matches_one_pass_at_every_prefix_and_commits_when_it_ends() {
+        let text = "intro\n| name | size |\n|---|--:|\n| a | 1 |\n| a longer name | 22 |\ndone\n";
+        for width in [12u16, 30, 80] {
+            let mut sm = StreamingMarkdown::default();
+            let mut out = Vec::new();
+            let mut stable = 0;
+            for end in (1..=text.len()).filter(|&end| text.is_char_boundary(end)) {
+                sm.update(&text[..end], width);
+                stable = sm.sync_into(&mut out, stable);
+                assert_eq!(sig(&out), sig(&wrap_lines(&render(&text[..end]), width)), "prefix {end} at {width}");
+                let table_open = text[..end].contains("| name") && !text[..end].contains("done\n");
+                if table_open && text[..end].ends_with('\n') {
+                    // Only the intro is committed while the table is open.
+                    assert_eq!(stable, wrap_lines(&render("intro"), width).len(), "prefix {end} at {width}");
+                }
             }
         }
     }

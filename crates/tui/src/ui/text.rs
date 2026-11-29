@@ -33,6 +33,51 @@ pub fn cell_width(grapheme: &str) -> usize {
     }
 }
 
+/// How a grapheme takes part in a line break between two wide characters,
+/// the Unicode line breaking rules' ideographic break narrowed to what a
+/// terminal row needs: text written without spaces, such as Japanese or
+/// Chinese, may break between any two wide characters, but not before a
+/// closing mark or a small kana (which belong to the character before
+/// them) and not after an opening mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WideBreak {
+    /// Not a wide character: only a space breaks next to it, as before.
+    No,
+    /// A wide character a break may come before or after.
+    Both,
+    /// Closing punctuation, a small kana or a prolonged sound mark: a break
+    /// may come after it, never before it.
+    After,
+    /// Opening punctuation: a break may come before it, never after it.
+    Before,
+}
+
+impl WideBreak {
+    /// The class of `grapheme`, which paints `width` cells. A wide space
+    /// breaks as any space does, after it and never before it.
+    pub fn of(grapheme: &str, width: usize) -> Self {
+        if width != 2 || grapheme.chars().all(char::is_whitespace) {
+            return Self::No;
+        }
+        match grapheme.chars().next() {
+            Some(
+                '、' | '。' | '，' | '．' | '：' | '；' | '！' | '？' | '）' | '」' | '』' | '】' | '〕' | '〉' | '》' | '｝'
+                | '］' | '〗' | '〙' | '〛' | '〞' | '〟' | 'ー' | '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | '・' | '〜'
+                | '～' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ゕ' | 'ゖ' | 'ァ' | 'ィ'
+                | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ' | 'ヶ',
+            ) => Self::After,
+            Some('（' | '「' | '『' | '【' | '〔' | '〈' | '《' | '｛' | '［' | '〖' | '〘' | '〚' | '〝') => Self::Before,
+            _ => Self::Both,
+        }
+    }
+
+    /// Whether a row may end between a grapheme of class `self` and the
+    /// one after it, of class `next`.
+    pub fn between(self, next: Self) -> bool {
+        matches!(self, Self::Both | Self::After) && matches!(next, Self::Both | Self::Before)
+    }
+}
+
 /// One line of captured program output without its complete CSI (`ESC [`,
 /// colors and cursor moves), OSC (`ESC ]`, titles and hyperlinks, ended by
 /// BEL or `ESC \`), and charset designation (`ESC (` and kin, as in the

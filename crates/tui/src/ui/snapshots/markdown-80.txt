@@ -31,3 +31,19 @@ Notes
 
 Run `cargo test -p cache` to confirm.
 
+See the cache design notes (https://example.com/docs/cache/design-notes.html)
+and example.com before changing the key.
+
+The two-pass normalization is gone.
+
+要約: キャッシュのキーは正規化されたパスから一度だけ作られるので、前のリクエスト
+が保存したエントリを次のリクエストが必ず見つけられます。
+
+File                    Size  What changed
+────────────────────  ──────  ─────────────────────────────────
+`src/cache/key.rs`    12 KiB  builds the key from the path once
+`src/cache/store.rs`   4 KiB  unchanged
+`tests/cache.rs`       2 KiB  a test that a second request hits
+
+That is the whole change.
+
