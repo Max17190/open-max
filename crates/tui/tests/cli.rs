@@ -4128,6 +4128,7 @@ fn checker_objects(objections: &[serde_json::Value]) -> [String; 2] {
 struct Checked {
     code: Option<i32>,
     sent: Vec<serde_json::Value>,
+    stdout: String,
     stderr: String,
     project: PathBuf,
     home: PathBuf,
@@ -4148,10 +4149,16 @@ impl Checked {
     }
 }
 
-/// `openmax --json -p CHECKED_TASK`, with `--second-look` when `look`, in
-/// `mode`, against `script`, in a project `given` fills first; TMPDIR is
-/// the test's own.
-fn checked_run(tag: &str, look: bool, mode: &str, given: impl Fn(&Path), script: Vec<String>) -> Checked {
+/// `openmax --json -p <prompt>`, with `extra` flags, in `mode`, against
+/// `script`, in a project `given` fills first; TMPDIR is the test's own.
+fn checked_run_with(
+    tag: &str,
+    extra: &[&str],
+    prompt: &str,
+    mode: &str,
+    given: impl Fn(&Path),
+    script: Vec<String>,
+) -> Checked {
     let (project, home) = fresh_dirs(tag);
     given(&project);
     let tmp = project.parent().unwrap().join("tmp");
@@ -4165,12 +4172,26 @@ fn checked_run(tag: &str, look: bool, mode: &str, given: impl Fn(&Path), script:
     } else {
         run.arg("--trust-project");
     }
-    if look {
-        run.arg("--second-look");
-    }
-    let out = run.args(["--json", "-p", CHECKED_TASK]).output().unwrap();
+    run.args(extra);
+    let out = run.args(["--json", "-p", prompt]).output().unwrap();
     let sent = requests.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
-    Checked { code: out.status.code(), sent, stderr: String::from_utf8_lossy(&out.stderr).into_owned(), project, home, tmp }
+    Checked {
+        code: out.status.code(),
+        sent,
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        project,
+        home,
+        tmp,
+    }
+}
+
+/// `openmax --json -p CHECKED_TASK`, with `--second-look` when `look`, in
+/// `mode`, against `script`, in a project `given` fills first; TMPDIR is
+/// the test's own.
+fn checked_run(tag: &str, look: bool, mode: &str, given: impl Fn(&Path), script: Vec<String>) -> Checked {
+    let extra: &[&str] = if look { &["--second-look"] } else { &[] };
+    checked_run_with(tag, extra, CHECKED_TASK, mode, given, script)
 }
 
 /// The check's mechanism end to end, on the request bodies the endpoint
@@ -4323,8 +4344,8 @@ fn a_check_re_verifies_still_failing_objections_at_most_once() {
     assert!(!check_dir.join("second-end").exists() && !check_dir.join("final-end").exists(), "{check_dir:?}");
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 
-    // Subcase 2: objection still fails after hand-back #2 -> strictly bounded,
-    // stops cleanly after that single re-verify turn (never loops).
+    // Subcase 2: with `--no-recovery`, an objection still failing after
+    // hand-back #2 stops cleanly after that single re-verify turn (never loops).
     let single = [serde_json::json!({
         "quote": "Write the word one",
         "command": "cat out.txt; grep -q two out.txt",
@@ -4336,9 +4357,9 @@ fn a_check_re_verifies_still_failing_objections_at_most_once() {
     bounded.extend(checker_objects(&single));
     bounded.extend([bash_call("printf 'still_one\\n' > out.txt"), sse_text("tried once")]);
     bounded.extend([bash_call("printf 'still_broken\\n' > out.txt"), sse_text("tried twice")]);
-    // Extra unconsumed response would be consumed if a third hand-back ran.
+    // Extra unconsumed response would be consumed if a third hand-back or recovery ran.
     bounded.push(sse_text("should never run"));
-    let run = checked_run("check-reverify-bounded", true, "auto", |_| {}, bounded);
+    let run = checked_run_with("check-reverify-bounded", &["--second-look", "--no-recovery"], CHECKED_TASK, "auto", |_| {}, bounded);
     let stderr = &run.stderr;
     assert_eq!((run.code, run.sent.len()), (Some(0), 8), "{stderr}");
     assert!(stderr.contains("openmax: check: after the author's second end, 0 of 1 command pass"), "{stderr}");
@@ -4347,7 +4368,406 @@ fn a_check_re_verifies_still_failing_objections_at_most_once() {
     let record = run.record();
     assert!(record["second_handed_back"].as_str().is_some_and(|s| s.contains("still_one")), "{record}");
     assert_eq!(record["final_re_run"][0]["passes"], false, "{record}");
+    assert!(record.get("recovery").is_none(), "{record}");
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+}
+
+/// Non-blind outside-root deliverable tracking, relaxed token-overlap quote
+/// matching (while keeping strict quotes for `"reading"`), and bounded
+/// multi-line verification commands.
+#[cfg(unix)]
+#[test]
+fn a_check_tracks_outside_root_files_and_accepts_relaxed_quotes_and_multiline_commands() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let outside_dir = std::env::temp_dir().join(format!("openmax-outside-e2e-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("report.json");
+    let task = format!(
+        "Save the resulting JSON payload with status ok to {} and verify it is valid.",
+        outside_file.display()
+    );
+    let multi_cmd = format!(
+        "python3 - <<'PY'\nimport json, sys\nd = json.load(open({:?}))\nif d.get('status') != 'ok':\n    print('bad status:', d)\n    sys.exit(1)\nPY",
+        outside_file.display().to_string()
+    );
+    let objections = [
+        // Paraphrased quote (>= 60% of >= 3-char tokens) + multi-line verification command -> kept!
+        serde_json::json!({
+            "quote": format!("save resulting json payload status in {}", outside_file.display()),
+            "command": multi_cmd,
+            "expected": "status ok in report.json",
+            "observed": "bad status:",
+            "kind": "fails"
+        }),
+        // Paraphrased quote on a "reading" objection -> dropped (readings keep strict quote matching).
+        serde_json::json!({
+            "quote": "save resulting json payload status",
+            "command": "",
+            "expected": "strict reading only",
+            "observed": "",
+            "kind": "reading"
+        }),
+        // Oversized command (> 2000 bytes) -> dropped.
+        serde_json::json!({
+            "quote": "verify it is valid",
+            "command": format!("echo {}; false", "x".repeat(2100)),
+            "expected": "bounded command",
+            "observed": "x",
+            "kind": "fails"
+        }),
+    ];
+    let mut script = vec![
+        bash_call(&format!("printf '{{\"status\":\"bad\"}}\\n' > '{}'", outside_file.display())),
+        sse_text("wrote report"),
+    ];
+    script.extend(checker_objects(&objections));
+    script.extend([
+        bash_call(&format!("printf '{{\"status\":\"ok\"}}\\n' > '{}'", outside_file.display())),
+        sse_text("fixed outside report"),
+    ]);
+    let run = checked_run_with("check-outside-multi", &["--second-look"], &task, "auto", |_| {}, script);
+    let stderr = &run.stderr;
+    assert_eq!((run.code, run.sent.len()), (Some(0), 6), "{stderr}");
+
+    // Checker prompt lists the outside-project deliverable and its size.
+    let checker_prompt = run.last(2);
+    assert!(
+        checker_prompt.contains("Outside-project files referenced and present:")
+            && checker_prompt.contains(&format!("{} (17 bytes)", outside_file.display())),
+        "{checker_prompt}"
+    );
+    // Hand-back includes the multi-line command in a fenced sh block.
+    let handed = run.last(4);
+    assert!(handed.contains("```sh\npython3 - <<'PY'") && handed.contains("bad status:"), "{handed}");
+
+    let record = run.record();
+    let verdicts: Vec<&str> = record["objections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["verdict"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            "kept",
+            "dropped: its quote is not in the request",
+            "dropped: its command is too long",
+        ],
+        "{record}"
+    );
+    assert_eq!(record["last_re_run"][0]["passes"], true, "{record}");
+    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "{\"status\":\"ok\"}\n");
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+}
+
+/// `--check-effort` defaults `high`/`xhigh`/`max` author runs to `medium` for
+/// the checker session, honors explicit `--check-effort` overrides, restores
+/// author effort for hand-back, and never lets checker `max_iterations`
+/// overwrite a clean author `"stop"` `stop_reason` in `--json` output.
+#[test]
+fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
+    // 1. Author at `--effort high` -> checker defaults to `medium`, hand-back restores `high`.
+    let obj = [serde_json::json!({
+        "quote": "Write the word one",
+        "command": "grep -q two out.txt",
+        "expected": "two",
+        "observed": "",
+        "kind": "fails"
+    })];
+    let mut script = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
+    script.extend(checker_objects(&obj));
+    script.extend([bash_call("printf 'two\\n' > out.txt"), sse_text("fixed")]);
+    let run = checked_run_with(
+        "check-effort-default",
+        &["--effort", "high", "--second-look"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        script,
+    );
+    assert_eq!((run.code, run.sent.len()), (Some(0), 6), "{}", run.stderr);
+    assert_eq!(run.sent[0]["reasoning_effort"], "high", "author request keeps high");
+    assert_eq!(run.sent[2]["reasoning_effort"], "medium", "checker auto-downshifts high -> medium");
+    assert_eq!(run.sent[4]["reasoning_effort"], "high", "hand-back restores author high");
+    assert_eq!(run.record()["checker_effort"], "medium");
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // 2. Explicit `--check-effort high` overrides the default downshift.
+    let mut script = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
+    script.extend(checker_objects(&[]));
+    let run = checked_run_with(
+        "check-effort-override",
+        &["--effort", "high", "--second-look", "--check-effort", "high"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        script,
+    );
+    assert_eq!((run.code, run.sent.len()), (Some(0), 4), "{}", run.stderr);
+    assert_eq!(run.sent[0]["reasoning_effort"], "high");
+    assert_eq!(run.sent[2]["reasoning_effort"], "high", "explicit --check-effort high honored");
+    assert_eq!(run.record()["checker_effort"], "high");
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // 3. Checker hits `CHECK_REQUESTS = 6` (`max_iterations`) and its 2-request
+    // flush turn also hits `max_iterations` -> exit is still 0 and last `done`
+    // event on `--json` stdout stays `"stop"` (never `"max_iterations"`).
+    let mut script = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("author finished cleanly")];
+    for _ in 0..8 {
+        script.push(bash_call("true"));
+    }
+    let run = checked_run_with("check-clean-stop-reason", &["--second-look"], CHECKED_TASK, "auto", |_| {}, script);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.sent.len(), 10, "2 author + 6 checker + 2 flush: {}", run.stderr);
+    assert_eq!(run.record()["checker_requests"], 6);
+    let dones: Vec<serde_json::Value> = run
+        .stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|e| e["type"] == "done")
+        .collect();
+    assert_eq!(dones.len(), 1, "only author's done event should be emitted: {dones:?}");
+    assert_eq!(dones[0]["stop_reason"], "stop", "{dones:?}");
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // 4. Clean short author turn with recorded usage triggers the 3-request
+    // fast path and defaults `--effort high` checker to `low`; a long author
+    // turn (> 12 requests) stays on the 6-request budget and `medium` effort.
+    let bash_with_usage = |command: &str| {
+        sse(&[
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"u1","type":"function","function":{"name":"bash","arguments":serde_json::json!({"command":command}).to_string()}}]},"finish_reason":null}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            serde_json::json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50}}),
+        ])
+    };
+    let text_with_usage = |text: &str| {
+        sse(&[
+            serde_json::json!({"choices":[{"delta":{"content":text},"finish_reason":null}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            serde_json::json!({"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":40}}),
+        ])
+    };
+    let mut fast_script = vec![bash_with_usage("printf 'one\\n' > out.txt"), text_with_usage("wrote one")];
+    for _ in 0..5 {
+        fast_script.push(bash_call("true"));
+    }
+    let fast = checked_run_with(
+        "check-fast-path",
+        &["--effort", "high", "--second-look"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        fast_script,
+    );
+    assert_eq!(fast.code, Some(0), "{}", fast.stderr);
+    assert_eq!(fast.sent.len(), 7, "2 author + 3 fast checker + 2 flush: {}", fast.stderr);
+    assert_eq!(fast.sent[2]["reasoning_effort"], "low", "clean short turn downshifts high -> low");
+    assert!(fast.last(2).contains("3-request budget"), "{}", fast.last(2));
+    assert_eq!(fast.record()["checker_effort"], "low");
+    assert_eq!(fast.record()["checker_requests"], 3);
+    let _ = std::fs::remove_dir_all(fast.project.parent().unwrap());
+
+    let mut long_script: Vec<String> = (0..12).map(|_| bash_with_usage("printf 'one\\n' > out.txt && true")).collect();
+    long_script.push(text_with_usage("wrote one after 13 requests"));
+    long_script.extend(checker_objects(&[]));
+    let long = checked_run_with(
+        "check-long-author",
+        &["--effort", "high", "--second-look"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        long_script,
+    );
+    assert_eq!(long.code, Some(0), "{}", long.stderr);
+    assert_eq!(long.sent[13]["reasoning_effort"], "medium", ">12 author requests stay at medium");
+    assert!(long.last(13).contains("6-request budget"), "{}", long.last(13));
+    assert_eq!(long.record()["checker_effort"], "medium");
+    assert_eq!(long.record()["checker_requests"], 6);
+    let _ = std::fs::remove_dir_all(long.project.parent().unwrap());
+}
+
+/// Monotonic clean-slate recovery: when deterministic failing checks still
+/// remain after hand-back #2, Open Max resets to the clean initial snapshot,
+/// runs ONE fresh-context Attempt 2 with the verified failures, evaluates the
+/// exact same K commands, and keeps Attempt 2 ONLY if `passed_2 > passed_1`
+/// (otherwise monotonically restores Attempt 1's workspace and answer).
+#[test]
+fn a_check_clean_slate_recovery_is_monotonic() {
+    let objections = [
+        serde_json::json!({
+            "quote": "Write the word one",
+            "command": "cat a.txt; grep -q good a.txt",
+            "expected": "good in a.txt",
+            "observed": "bad_a",
+            "kind": "fails"
+        }),
+        serde_json::json!({
+            "quote": "list the files",
+            "command": "cat b.txt; grep -q good b.txt",
+            "expected": "good in b.txt",
+            "observed": "bad_b",
+            "kind": "fails"
+        }),
+    ];
+    let seed = |dir: &Path| {
+        std::fs::write(dir.join("seed.txt"), "initial\n").unwrap();
+    };
+    let attempt1_prefix = || {
+        let mut s = vec![
+            bash_call("printf 'corrupted\\n' > seed.txt && printf 'bad_a\\n' > a.txt && printf 'bad_b\\n' > b.txt"),
+            sse_text("wrote a and b"),
+        ];
+        s.extend(checker_objects(&objections));
+        // Hand-back #1: fixes a.txt, leaves b.txt failing (1/2 pass).
+        s.extend([
+            bash_call("printf 'good\\n' > a.txt && printf 'still_bad_b\\n' > b.txt"),
+            sse_text("fixed first pass"),
+        ]);
+        // Hand-back #2: still leaves b.txt failing (passed_1 = 1/2).
+        s.extend([
+            bash_call("printf 'broken_2\\n' > b.txt"),
+            sse_text("attempt 1 final answer"),
+        ]);
+        s
+    };
+
+    // Subcase A: Recovery wins (1/2 -> 2/2) -> keeps Attempt 2 workspace & emits Attempt 2 answer.
+    let mut win_script = attempt1_prefix();
+    win_script.extend([
+        // Verify workspace was reset to clean initial state before Attempt 2 runs, then fix both!
+        bash_call("test \"$(cat seed.txt)\" = initial && test ! -e a.txt && test ! -e b.txt && printf 'good\\n' > a.txt && printf 'good\\n' > b.txt"),
+        sse_text("clean recovery succeeded"),
+        sse_text("should never loop"),
+    ]);
+    let win = checked_run_with("check-recovery-wins", &["--second-look"], CHECKED_TASK, "auto", seed, win_script);
+    assert_eq!((win.code, win.sent.len()), (Some(0), 10), "{}", win.stderr);
+    // Attempt 2 starts in a fresh session (no Attempt 1 messages) with anti-anchoring prompt.
+    let rec_req = &win.sent[8];
+    assert!(!rec_req.to_string().contains("fixed first pass"), "recovery must use fresh session: {rec_req}");
+    let rec_prompt = win.last(8);
+    assert!(rec_prompt.starts_with(CHECKED_TASK), "{rec_prompt}");
+    assert!(rec_prompt.contains("[prior attempt failed verification]"), "{rec_prompt}");
+    assert!(rec_prompt.contains("broken_2"), "{rec_prompt}");
+    assert!(
+        win.stderr.contains("openmax: check: clean-slate recovery improved verification (1/2 -> 2/2); keeping attempt 2"),
+        "{}",
+        win.stderr
+    );
+    assert_eq!(std::fs::read_to_string(win.project.join("seed.txt")).unwrap(), "initial\n");
+    assert_eq!(std::fs::read_to_string(win.project.join("a.txt")).unwrap(), "good\n");
+    assert_eq!(std::fs::read_to_string(win.project.join("b.txt")).unwrap(), "good\n");
+    assert!(win.stdout.contains("clean recovery succeeded"), "{}", win.stdout);
+    let rec_record = win.record();
+    assert_eq!(rec_record["recovery"]["kept"], "attempt2", "{rec_record}");
+    assert_eq!(rec_record["recovery"]["passed_before"], 1, "{rec_record}");
+    assert_eq!(rec_record["recovery"]["passed_after"], 2, "{rec_record}");
+    let check_dir = std::fs::read_dir(win.home.join(".openmax").join("checks")).unwrap().flatten().next().unwrap().path();
+    for snap in ["start-init", "author-end", "second-end", "final-end", "attempt1-end", "recovery-end"] {
+        assert!(!check_dir.join(snap).exists(), "snapshot {snap} leaked in {check_dir:?}");
+    }
+    let _ = std::fs::remove_dir_all(win.project.parent().unwrap());
+
+    // Subcase B: Recovery ties (1/2 <= 1/2) -> monotonically restores Attempt 1 workspace & answer!
+    let mut tie_script = attempt1_prefix();
+    tie_script.extend([
+        bash_call("printf 'good\\n' > a.txt && printf 'also_bad\\n' > b.txt"),
+        sse_text("recovery tied answer"),
+        sse_text("should never loop"),
+    ]);
+    let tie = checked_run_with("check-recovery-restores", &["--second-look"], CHECKED_TASK, "auto", seed, tie_script);
+    assert_eq!((tie.code, tie.sent.len()), (Some(0), 10), "{}", tie.stderr);
+    assert!(
+        tie.stderr.contains("openmax: check: clean-slate recovery did not beat attempt 1 (1/2 <= 1/2); restored attempt 1"),
+        "{}",
+        tie.stderr
+    );
+    // Attempt 1's exact workspace was restored monotonically.
+    assert_eq!(std::fs::read_to_string(tie.project.join("seed.txt")).unwrap(), "corrupted\n");
+    assert_eq!(std::fs::read_to_string(tie.project.join("a.txt")).unwrap(), "good\n");
+    assert_eq!(std::fs::read_to_string(tie.project.join("b.txt")).unwrap(), "broken_2\n");
+    // Attempt 2's output was NOT emitted; Attempt 1's answer remains final.
+    assert!(!tie.stdout.contains("recovery tied answer"), "{}", tie.stdout);
+    assert!(tie.stdout.contains("attempt 1 final answer"), "{}", tie.stdout);
+    let tie_record = tie.record();
+    assert_eq!(tie_record["recovery"]["kept"], "attempt1", "{tie_record}");
+    assert_eq!(tie_record["recovery"]["passed_before"], 1, "{tie_record}");
+    assert_eq!(tie_record["recovery"]["passed_after"], 1, "{tie_record}");
+    let check_dir = std::fs::read_dir(tie.home.join(".openmax").join("checks")).unwrap().flatten().next().unwrap().path();
+    for snap in ["start-init", "author-end", "second-end", "final-end", "attempt1-end", "recovery-end"] {
+        assert!(!check_dir.join(snap).exists(), "snapshot {snap} leaked in {check_dir:?}");
+    }
+    let _ = std::fs::remove_dir_all(tie.project.parent().unwrap());
+}
+
+/// `--subagent --readonly` runs in place without requiring a git repository or
+/// creating a worktree, blocks mutating tools under `ApprovalMode::Readonly`,
+/// and passes `--effort` strictly run-only without modifying `settings.json`.
+#[test]
+fn a_readonly_subagent_runs_without_git_and_honors_run_only_effort() {
+    let (project, home) = fresh_dirs("subagent-readonly-nongit");
+    std::fs::write(project.join("notes.txt"), "hello from non-git\n").unwrap();
+    let script = vec![
+        (
+            sse_tool_calls(&[
+                ("read_file", serde_json::json!({ "path": "notes.txt" })),
+                ("write_file", serde_json::json!({ "path": "notes.txt", "content": "mutated\n" })),
+            ]),
+            true,
+        ),
+        (sse_text("inspected notes read-only"), true),
+    ];
+    let (base_url, requests, _server) = spawn_scripted_server(script);
+    write_settings_with_mode(&home, &base_url, "auto");
+    open_max_core::trust::grant_trust(&home.join(".openmax"), &project, ApprovalMode::Auto).unwrap();
+
+    let out = finish_with_deadline(
+        plain_cmd(&project, &home)
+            .env("OPENMAX_SESSION", "1")
+            .env("GIT_CEILING_DIRECTORIES", project.parent().unwrap().parent().unwrap())
+            .args(["--subagent", "inspect notes", "--readonly", "--effort", "low", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stderr.contains("openmax: sub-agent working read-only in"), "{stderr}");
+    assert!(!project.join(".worktrees").exists(), "readonly subagent must not create .worktrees");
+    assert_eq!(
+        std::fs::read_to_string(project.join("notes.txt")).unwrap(),
+        "hello from non-git\n",
+        "readonly subagent must block writes"
+    );
+
+    // Check read_file succeeded and write_file was refused in the JSON event stream.
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    let ends: Vec<&serde_json::Value> = events.iter().filter(|e| e["type"] == "tool_end").collect();
+    assert_eq!(ends.len(), 2, "{stdout}");
+    assert_eq!(ends[0]["ok"], true, "read_file must succeed: {ends:?}");
+    assert_eq!(ends[1]["ok"], false, "write_file must be blocked in readonly: {ends:?}");
+    assert!(stdout.contains("inspected notes read-only"), "{stdout}");
+
+    // `--effort low` reached the request, and `settings.json` was not modified.
+    let sent: Vec<serde_json::Value> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 2, "{stderr}");
+    assert_eq!(sent[0]["reasoning_effort"], "low", "{sent:?}");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.join(".openmax/settings.json")).unwrap()).unwrap();
+    assert!(saved.get("reasoning_effort").is_none(), "subagent --effort must stay run-only: {saved}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
 /// The restore is the guarantee: a checker that rewrites an author file,

@@ -15,8 +15,9 @@ check in place ([slash commands](../../docs/usage.md#slash-commands)), and
 
 - `done-gate.toml`: the hook. Its `args` line names your check.
 - `done-gate.sh`: runs the check with `sh -c` in the project root, exits 0
-  when it passes, and otherwise prints the command, its exit code and the end
-  of its output.
+  when it passes, and otherwise prints the command, its exit code and its
+  failing output (verbatim up to 460 bytes, or the first 220 and last 220 bytes
+  joined by `...` for longer output).
 
 ## Try it in a minute
 

@@ -532,4 +532,52 @@ mod tests {
         assert_eq!(SCRIPT, std::fs::read_to_string(dir.join("done-gate.sh")).unwrap());
         assert_eq!(EXAMPLE, std::fs::read_to_string(dir.join("done-gate.toml")).unwrap());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn done_gate_script_keeps_head_and_tail_of_long_failures() {
+        use std::process::{Command, Stdio};
+        let root = crate::test_temp_dir("openmax-done-gate-script");
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("done-gate.sh");
+        std::fs::write(&script, SCRIPT).unwrap();
+
+        let run_script = |check: &str| {
+            Command::new("/bin/sh")
+                .arg(&script)
+                .arg(check)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+
+        // Passing check exits 0 with no output.
+        let ok = run_script("echo all good; exit 0");
+        assert_eq!(ok.status.code(), Some(0));
+        assert!(ok.stdout.is_empty(), "{}", String::from_utf8_lossy(&ok.stdout));
+
+        // Short failing output (<= 460 bytes) is preserved verbatim without ellipsis.
+        let short = run_script("printf 'short failure output\\n'; exit 2");
+        assert_eq!(short.status.code(), Some(1));
+        let short_out = String::from_utf8_lossy(&short.stdout);
+        assert!(short_out.contains("exits 2"), "{short_out}");
+        assert!(short_out.contains("short failure output"), "{short_out}");
+        assert!(!short_out.contains("\n...\n"), "{short_out}");
+
+        // Long failing output (> 460 bytes) preserves first 220 bytes + \n...\n + last 220 bytes.
+        let long = run_script(
+            "printf 'FIRST_COMPILER_ERROR: missing semicolon\\n'; \
+             i=0; while [ $i -lt 80 ]; do printf 'middle verbose diagnostic line %03d\\n' \"$i\"; i=$((i+1)); done; \
+             printf 'FINAL_SUMMARY: 1 failed, 0 passed\\n'; exit 1",
+        );
+        assert_eq!(long.status.code(), Some(1));
+        let long_out = String::from_utf8_lossy(&long.stdout);
+        let (_, body) = long_out.split_once('\n').expect("header newline");
+        assert!(body.contains("FIRST_COMPILER_ERROR: missing semicolon"), "{body}");
+        assert!(body.contains("\n...\n"), "{body}");
+        assert!(body.contains("FINAL_SUMMARY: 1 failed, 0 passed"), "{body}");
+        assert_eq!(body.len(), 220 + 5 + 220, "head(220) + \\n...\\n(5) + tail(220): {body:?}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

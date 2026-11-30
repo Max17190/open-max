@@ -1,14 +1,16 @@
-//! `openmax --subagent "<task>" --worktree`: one task, run by one child
-//! session in a new git worktree of this repository.
+//! `openmax --subagent "<task>" --worktree` or `--readonly`: one task, run by
+//! one child session in a new git worktree or in-place in `readonly` mode.
 //!
 //! The child runs in this process, on print mode's path, so its events print
 //! as `-p` prints them and nothing reaches any request: no tool, no prompt
-//! line, no scheduler. The worktree is made under the project
-//! (`.worktrees/<name>`), so the trust the human granted the project covers
-//! it as it covers any subdirectory, and the child is held to the project's
-//! approval mode or a stricter one. However the child ends, its tools are
-//! stopped, its changes are committed to its branch, and the worktree is
-//! removed.
+//! line, no scheduler. With `--worktree`, the worktree is made under the
+//! project (`.worktrees/<name>`), so the trust the human granted the project
+//! covers it as it covers any subdirectory, and the child is held to the
+//! project's approval mode or a stricter one; however the child ends, its
+//! tools are stopped, its changes are committed to its branch, and the
+//! worktree is removed. With `--readonly` (without `--worktree`), the child
+//! runs in place under `ApprovalMode::Readonly` without requiring a git
+//! repository or creating a worktree.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -64,19 +66,51 @@ pub fn clear_repository_variables() {
     }
 }
 
-/// Run `task` in a new worktree of the repository `project` is in, and
-/// return the exit status: the child's, as print mode's, or 128 plus a
-/// signal's number. `quit` is held until the worktree is dealt with, so a
-/// signal then is read as the stop it is, and only a second one exits at
-/// once.
+/// Execution options for `--subagent`.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub worktree: bool,
+    pub readonly: bool,
+    pub json: bool,
+}
+
+/// Run `task` in a new worktree of the repository `project` is in (or in place
+/// in `readonly` mode when `opts.worktree` is false), and return the exit
+/// status: the child's, as print mode's, or 128 plus a signal's number. `quit`
+/// is held until cleanup is done, so a signal then is read as the stop it is,
+/// and only a second one exits at once.
 pub async fn run(
     core: Arc<Core>,
     core_rx: mpsc::UnboundedReceiver<AgentEventEnvelope>,
     project: &Path,
     task: String,
-    json: bool,
+    opts: Options,
     quit: Arc<Notify>,
 ) -> i32 {
+    if !opts.worktree {
+        // In-place read-only subagent: requires no git repository and creates no worktree.
+        core.hold_approval_mode(project, open_max_core::config::ApprovalMode::Readonly);
+        eprintln!("openmax: sub-agent working read-only in {}", project.display());
+        let code = if crate::signalled() {
+            crate::quit_status()
+        } else {
+            let args = crate::headless::HeadlessArgs {
+                prompts: vec![task],
+                project: project.to_path_buf(),
+                continue_session: false,
+                session: None,
+                json: opts.json,
+                second_look: false,
+                check_options: crate::check::CheckOptions::default(),
+                internal_checker: false,
+                quit: quit.clone(),
+            };
+            crate::headless::run(core, core_rx, args).await
+        };
+        open_max_core::execution::kill_process_groups();
+        drop(quit);
+        return if crate::stopped_by_a_signal() { crate::quit_status() } else { code };
+    }
     let worktree = match Worktree::create(project, &task) {
         Ok(worktree) => worktree,
         Err((code, reason)) => {
@@ -89,9 +123,14 @@ pub async fn run(
         worktree.root.display(),
         worktree.branch
     );
-    // The project's own mode, or stricter: never a looser choice saved for
-    // a path inside the worktree.
-    core.hold_approval_mode(&worktree.project, core.approval_mode(project));
+    // The project's own mode, or stricter (`readonly` if requested): never a
+    // looser choice saved for a path inside the worktree.
+    let held_mode = if opts.readonly {
+        open_max_core::config::ApprovalMode::Readonly
+    } else {
+        core.approval_mode(project)
+    };
+    core.hold_approval_mode(&worktree.project, held_mode);
     // A signal while the worktree was made leaves no turn to run.
     let code = if crate::signalled() {
         crate::quit_status()
@@ -101,8 +140,10 @@ pub async fn run(
             project: worktree.project.clone(),
             continue_session: false,
             session: None,
-            json,
+            json: opts.json,
             second_look: false,
+            check_options: crate::check::CheckOptions::default(),
+            internal_checker: false,
             quit: quit.clone(),
         };
         crate::headless::run(core.clone(), core_rx, args).await
