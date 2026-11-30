@@ -181,7 +181,7 @@ async fn indexed_calls_keep_their_results_when_an_earlier_argument_is_incomplete
             sse(
                 &[
                     tool_delta(0, "first", "read_file", args),
-                    tool_delta(1, "second", "read_file", args),
+                    tool_delta(1, "second", "read_file", r#"{"path":"evidence.txt","limit":1}"#),
                 ],
                 "tool_calls",
                 Value::Null,

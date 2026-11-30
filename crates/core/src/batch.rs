@@ -125,6 +125,8 @@ pub(crate) struct ReadonlyBatchCtx<'a> {
     pub(crate) failed: &'a mut bool,
     /// Tracks consecutive identical executed tool failures across calls.
     pub(crate) failures: &'a mut FailureStreak,
+    /// In-turn cache of unchanged text-only `read_file` results.
+    pub(crate) read_cache: &'a mut tools::ReadCache,
 }
 
 pub(crate) fn parallel_tool_limit(configured: usize) -> usize {
@@ -226,6 +228,12 @@ pub(crate) async fn execute_readonly_batch(
         blocked.push(block);
     }
 
+    let cached: Vec<Option<tools::ToolOutcome>> = calls
+        .iter()
+        .zip(parsed.iter())
+        .zip(blocked.iter())
+        .map(|((call, args), block)| block.is_none().then(|| ctx.read_cache.lookup(call.function.name.as_str(), args)).flatten())
+        .collect();
     let core = ctx.core;
     let data_dir = &ctx.core.data_dir;
     let canonical_root = ctx.canonical_root;
@@ -233,8 +241,9 @@ pub(crate) async fn execute_readonly_batch(
         .iter()
         .zip(parsed.iter())
         .zip(blocked.iter())
+        .zip(cached)
         .zip(unasked.iter().copied())
-        .map(|(((call, args), block), unasked)| {
+        .map(|((((call, args), block), hit), unasked)| {
             let name = call.function.name.clone();
             let args = args.clone();
             let root = ctx.project_root.to_path_buf();
@@ -261,17 +270,20 @@ pub(crate) async fn execute_readonly_batch(
                         return (tools::ToolOutcome::err(MODE_LEFT_AUTO_BEFORE_START), false);
                     }
                 }
+                if let Some(outcome) = hit {
+                    return (outcome, true);
+                }
                 (registry.execute(&name, &args, data_dir, &root, caps, cancel).await, true)
             }
         })
         .collect();
     let outcomes = collect_bounded(futures, ctx.parallelism).await;
 
-    for (i, call) in calls.iter().enumerate() {
-        let (outcome, ran) = &outcomes[i];
+    for (i, (call, (mut outcome, ran))) in calls.iter().zip(outcomes).enumerate() {
         let name = call.function.name.as_str();
         let args = &parsed[i];
-        if *ran {
+        if ran {
+            ctx.read_cache.observe(name, args, &mut outcome, false);
             *ctx.executed = true;
             *ctx.failed |= !outcome.ok;
             ctx.failures.record(name, args, outcome.ok, &outcome.output);
@@ -283,13 +295,13 @@ pub(crate) async fn execute_readonly_batch(
                     name,
                     args,
                     ctx.project_root,
-                    outcome,
+                    &outcome,
                     &ctx.cancelled,
                 )
                 .await;
             report_hook_failures(ctx.core, ctx.session_id, failures);
         }
-        end_call(ctx.core, ctx.session_id, &call.id, outcome, messages);
+        end_call(ctx.core, ctx.session_id, &call.id, &outcome, messages);
     }
     false
 }

@@ -157,6 +157,11 @@ fn read(id: &str, path: &str) -> serde_json::Value {
     json!({"id":id,"type":"function","function":{"name":"read_file","arguments":json!({"path":path}).to_string()}})
 }
 
+/// A call of `read_file` on `path` at 1-based line `offset`, with `id`.
+fn read_at(id: &str, path: &str, offset: usize) -> serde_json::Value {
+    json!({"id":id,"type":"function","function":{"name":"read_file","arguments":json!({"path":path,"offset":offset}).to_string()}})
+}
+
 /// The retry reasons a turn gave for a refusal for its size, in order.
 fn size_steps(events: &[AgentEvent]) -> Vec<String> {
     events.iter().filter_map(|e| match e {
@@ -217,7 +222,7 @@ async fn older_images_as_lines_are_enough_and_the_history_is_not_cut() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_text_history_refused_for_its_size_is_cut_and_goes_once_more() {
     let calls = ["first_read", "second_read", "third_read", "fourth_read"];
-    let mut replies: Vec<_> = calls.iter().map(|id| reply(json!({"role":"assistant","content":null,"tool_calls":[read(id, "short.txt")]}), "tool_calls")).collect();
+    let mut replies: Vec<_> = calls.iter().enumerate().map(|(i, id)| reply(json!({"role":"assistant","content":null,"tool_calls":[read_at(id, "short.txt", i + 1)]}), "tool_calls")).collect();
     replies.push(reply(json!({"role":"assistant","content":"done"}), "stop"));
     replies.push(reply(json!({"role":"assistant","content":"done again"}), "stop"));
     let (url, bodies) = refusing(replies, over_the_limit).await;
@@ -288,7 +293,7 @@ async fn new_images_as_lines_are_enough_when_no_older_image_is_left() {
 async fn a_round_refused_for_its_size_at_every_step_ends_after_four_requests() {
     let (url, bodies) = refusing(vec![
         reply(json!({"role":"assistant","content":null,"tool_calls":[read("first_look", "a.png")]}), "tool_calls"),
-        reply(json!({"role":"assistant","content":null,"tool_calls":[read("long_read", "big.txt"), read("second_look", "a.png")]}), "tool_calls"),
+        reply(json!({"role":"assistant","content":null,"tool_calls":[read_at("long_read", "big.txt", 1), read_at("long_read_2", "big.txt", 1100), read("second_look", "a.png")]}), "tool_calls"),
     ], over_the_limit)
     .await;
     let (dir, data, project) = sized_project(&url);
@@ -314,7 +319,7 @@ async fn a_round_refused_for_its_size_at_every_step_ends_after_four_requests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_with_nothing_to_drop_ends_the_turn_without_a_resend() {
     let (url, bodies) = refusing(vec![
-        reply(json!({"role":"assistant","content":null,"tool_calls":[read("long_read", "big.txt")]}), "tool_calls"),
+        reply(json!({"role":"assistant","content":null,"tool_calls":[read_at("long_read", "big.txt", 1), read_at("long_read_2", "big.txt", 1100)]}), "tool_calls"),
     ], over_the_limit)
     .await;
     let (dir, data, project) = sized_project(&url);
@@ -336,7 +341,7 @@ async fn a_cut_with_nothing_to_drop_ends_the_turn_without_a_resend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_size_cut_drops_older_exchanges_under_the_usual_target() {
     let calls = ["first_read", "second_read", "third_read", "fourth_read"];
-    let mut replies: Vec<_> = calls.iter().map(|id| reply(json!({"role":"assistant","content":null,"tool_calls":[read(id, "short.txt")]}), "tool_calls")).collect();
+    let mut replies: Vec<_> = calls.iter().enumerate().map(|(i, id)| reply(json!({"role":"assistant","content":null,"tool_calls":[read_at(id, "short.txt", i + 1)]}), "tool_calls")).collect();
     replies.push(reply(json!({"role":"assistant","content":"done"}), "stop"));
     let (url, bodies) = refusing(replies, over_the_limit).await;
     let (dir, data, project) = sized_project(&url);

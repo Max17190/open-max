@@ -1020,6 +1020,103 @@ fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
 pub(crate) fn is_workspace_write_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, true) }
 pub(crate) fn is_workspace_edit_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, false) }
 
+/// Split a shell command into `(command_line, attached_heredoc_bodies)` pairs so
+/// heredoc payload lines are never misclassified as standalone shell commands.
+fn split_heredoc_lines(cmd: &str) -> Vec<(String, String)> {
+    let mut pending: std::collections::VecDeque<(String, bool)> = std::collections::VecDeque::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in cmd.lines() {
+        if let Some((delim, strip_tabs)) = pending.front() {
+            let trimmed = if *strip_tabs { line.trim_start_matches('\t') } else { line };
+            if trimmed == delim {
+                pending.pop_front();
+            } else if let Some((_, body)) = out.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            }
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let (mut i, mut quote) = (0usize, None::<char>);
+        while i < chars.len() {
+            let c = chars[i];
+            if let Some(q) = quote {
+                if q == '"' && c == '\\' && i + 1 < chars.len() { i += 2; continue; }
+                if c == q { quote = None; }
+                i += 1;
+                continue;
+            }
+            if c == '\\' && i + 1 < chars.len() { i += 2; continue; }
+            if c == '\'' || c == '"' { quote = Some(c); i += 1; continue; }
+            if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) { break; }
+            if c == '<' && chars.get(i + 1) == Some(&'<') {
+                if chars.get(i + 2) == Some(&'<') { i += 3; continue; }
+                i += 2;
+                let strip_tabs = chars.get(i) == Some(&'-');
+                if strip_tabs { i += 1; }
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') { i += 1; }
+                let (mut delim, mut dq) = (String::new(), None::<char>);
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if let Some(q) = dq {
+                        if ch == q { dq = None; } else { delim.push(ch); }
+                        i += 1;
+                    } else if ch.is_whitespace() || matches!(ch, '<' | '>' | ';' | '|' | '&' | ')') {
+                        break;
+                    } else if ch == '\\' && i + 1 < chars.len() {
+                        delim.push(chars[i + 1]);
+                        i += 2;
+                    } else if ch == '\'' || ch == '"' {
+                        dq = Some(ch);
+                        i += 1;
+                    } else {
+                        delim.push(ch);
+                        i += 1;
+                    }
+                }
+                if !delim.is_empty() {
+                    pending.push_back((delim, strip_tabs));
+                }
+                continue;
+            }
+            i += 1;
+        }
+        out.push((line.to_string(), String::new()));
+    }
+    out
+}
+
+/// Classify a passing bash command for `ClosingCheck`: returns
+/// `(edited_workspace, checked_after_last_edit)`.
+pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool) {
+    if is_inspect_cmd(cmd, false) {
+        return (false, false);
+    }
+    let (mut edited, mut checked) = (false, false);
+    for (line, body) in split_heredoc_lines(cmd) {
+        for (raw, unq) in split_shell_segments(&line) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let heredoc_script_edit = !body.is_empty() && unq.contains("<<") && {
+                let (words, _) = parse_shell_segment(&raw);
+                prog_and_args(&words).is_some_and(|(p, _)| {
+                    matches!(p, "python" | "python3" | "node")
+                        && is_workspace_edit_cmd(&format!("{p} {}", body.replace(['\n', ';', '|', '&'], " ")))
+                })
+            };
+            if is_workspace_edit_cmd(&raw) || heredoc_script_edit {
+                edited = true;
+                checked = false;
+            } else if !is_inspect_cmd(&raw, false) {
+                checked = true;
+            }
+        }
+    }
+    (edited, checked)
+}
+
 /// True when every shell segment is read-only listing/viewing (`include_search` adds `rg`/`grep`/`nl`/`less`/`more`/`sed -n`).
 pub(crate) fn is_inspect_cmd(cmd: &str, include_search: bool) -> bool {
     const SHALLOW: &str = "ls stat cat head tail wc pwd echo printf find";
