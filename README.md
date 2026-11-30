@@ -36,6 +36,7 @@ Open Max is one Rust binary: an agent loop, seven tools, a terminal UI that stre
 curl -fsSL https://useopenmax.dev/install.sh | sh    # macOS and Linux
 brew install Max17190/tap/openmax                    # Homebrew
 npm install -g openmax-cli                           # or: bun install -g openmax-cli
+cargo install openmax                                # crates.io
 ```
 
 The script adds `openmax` to your `PATH` for new shells; open one, or run `source ~/.openmax/bin/env`.
