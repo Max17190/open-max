@@ -70,8 +70,15 @@ options:
                          </dev/null to skip stdin.
       --second-look      with --print and one prompt, in auto: a run that ends with status 0
                          is checked by a new session that may not change it; objections
-                         the harness reproduces go back to the run's session once; the
-                         exit status is that session's
+                         the harness reproduces go back to the run's session (and if still
+                         failing after repair, one monotonic clean-slate recovery attempt);
+                         the exit status is that session's
+      --check-effort <level>
+                         with --second-look, override the checker session's reasoning
+                         effort (default, none, minimal, low, medium, high, xhigh or max);
+                         when unset, high/xhigh/max author runs check at low on clean short
+                         turns and medium otherwise when supported by the endpoint
+      --no-recovery      with --second-look, disable clean-slate recovery after hand-back
       --json             with --print, --replay or --subagent, emit AgentEvent envelopes
                          as JSONL; with --check, emit every finding as one JSON array
       --replay <file> --json
@@ -80,15 +87,13 @@ options:
                          recorded, each line as --print --json prints it.
                          Reads that file alone: no endpoint, trust or data
                          dir, and no tool runs
-      --subagent <task> --worktree
-                         run <task> as one child session in a new git
-                         worktree of this repository at HEAD, made under
-                         .worktrees/ on a new branch subagent/<name>, under
-                         this project's trust and its approval mode or a
-                         stricter one; prints the child's events as -p does,
-                         then commits its changes to that branch, removes the
-                         worktree, and names the branch with a diffstat on
-                         stderr. Recipe: --spec subagent
+      --subagent <task> --worktree | --readonly
+                         run <task> as one child session: with --worktree, in a new git
+                         worktree of this repository at HEAD under .worktrees/ on branch
+                         subagent/<name> (commits changes, removes worktree, reports
+                         branch and diffstat on stderr); with --readonly alone, runs in
+                         place in readonly mode with no git repository or worktree
+                         required. Supports --effort (run-only). Recipe: --spec subagent
       --stdio            bidirectional JSONL session: commands on stdin
                          ({\"cmd\":\"user\"|\"approve\"|\"approval_mode\"|
                          \"reload\"|\"fork\"|\"rewind\"|\"cancel\"|\"quit\"}),
@@ -172,7 +177,8 @@ examples:
   openmax -p \"summarize this repo\"
   openmax -p --json \"list top-level files\"
   openmax -p \"list crates\" -p \"summarize the first one\"
-  openmax --subagent \"make the flaky test deterministic\" --worktree";
+  openmax --subagent \"make the flaky test deterministic\" --worktree
+  openmax --subagent \"summarize the test failures\" --readonly";
 
 struct CliArgs {
     login: Option<Option<String>>,
@@ -194,6 +200,8 @@ struct CliArgs {
     max_agent_iterations: Option<usize>,
     print: bool,
     second_look: bool,
+    check_effort: Option<Option<open_max_core::config::ReasoningEffort>>,
+    no_recovery: bool,
     json: bool,
     stdio: bool,
     check: bool,
@@ -227,8 +235,10 @@ struct CliArgs {
     /// `subagent`).
     subagent: Option<String>,
     update: bool,
-    /// `--worktree`: the isolation `--subagent` runs its child in.
+    /// `--worktree`: the git worktree isolation `--subagent` runs its child in.
     worktree: bool,
+    /// `--readonly`: run `--subagent` in `readonly` mode (in-place without git when `--worktree` is absent).
+    readonly: bool,
     /// One prompt string per headless turn (tokens between repeated -p flags
     /// are joined with spaces into a single turn).
     prompts: Vec<String>,
@@ -264,6 +274,8 @@ where
         max_agent_iterations: None,
         print: false,
         second_look: false,
+        check_effort: None,
+        no_recovery: false,
         json: false,
         stdio: false,
         check: false,
@@ -285,6 +297,7 @@ where
         subagent: None,
         update: false,
         worktree: false,
+        readonly: false,
         prompts: Vec::new(),
         prompt_words: Vec::new(),
     };
@@ -334,6 +347,11 @@ where
                 out.print = true;
             }
             Long("second-look") => out.second_look = true,
+            Long("check-effort") => {
+                let value = parser.value()?.string()?;
+                out.check_effort = Some(open_max_core::config::ReasoningEffort::parse(&value).map_err(lexopt::Error::from)?);
+            }
+            Long("no-recovery") => out.no_recovery = true,
             Long("json") => out.json = true,
             Long("stdio") => out.stdio = true,
             Long("check") => out.check = true,
@@ -354,6 +372,7 @@ where
             Long("permissions") => set_once(&mut out.permissions, "--permissions", &mut parser)?,
             Long("subagent") => set_once(&mut out.subagent, "--subagent", &mut parser)?,
             Long("worktree") => out.worktree = true,
+            Long("readonly") => out.readonly = true,
             Short('V') | Long("version") => {
                 println!("openmax {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
@@ -575,6 +594,8 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
         max_agent_iterations,
         print,
         second_look,
+        check_effort,
+        no_recovery,
         json,
         stdio,
         check,
@@ -596,6 +617,7 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
         subagent,
         update,
         worktree,
+        readonly,
         prompts,
         // The words `prompts` is made of; not a flag of its own.
         prompt_words: _,
@@ -634,7 +656,7 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
     // A sub-agent's child is a session too, but a new one in a new worktree.
     const RUNS: &[Option<&str>] = &[None, Some("--stdio"), Some("--print"), Some("--subagent")];
     const MCP: &[Option<&str>] = &[Some("--mcp-list"), Some("--mcp-call")];
-    let options: [(bool, &str, &[Option<&str>]); 19] = [
+    let options: [(bool, &str, &[Option<&str>]); 22] = [
         (account.is_some(), "--account", &[Some("--chatgpt")]),
         (*trust_project, "--trust-project", RUNS),
         (permissions.is_some(), "--permissions", RUNS),
@@ -653,7 +675,10 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
         (*all, "--all", &[Some("--check")]),
         (mcp_timeout.is_some(), "--mcp-timeout", MCP),
         (*worktree, "--worktree", &[Some("--subagent")]),
+        (*readonly, "--readonly", &[Some("--subagent")]),
         (*second_look, "--second-look", &[Some("--print")]),
+        (check_effort.is_some(), "--check-effort", &[Some("--print")]),
+        (*no_recovery, "--no-recovery", &[Some("--print")]),
     ];
     for (on, flag, readers) in options {
         if !on || readers.contains(&operation) {
@@ -672,6 +697,8 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
         });
     }
     if *second_look && prompts.len() > 1 { return Err("--second-look checks one prompt; give a single -p".into()) }
+    if check_effort.is_some() && !*second_look { return Err("--check-effort requires --second-look".into()) }
+    if *no_recovery && !*second_look { return Err("--no-recovery requires --second-look".into()) }
     if let Some(mode) = permissions.as_deref().filter(|mode| open_max_core::config::ApprovalMode::parse(mode).is_none()) { return Err(format!("--permissions takes auto, ask or readonly, not '{mode}'")) }
     // A replay prints the JSON lines `--print --json` prints, so it is asked
     // for the same way.
@@ -701,11 +728,11 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
         if task.trim().is_empty() {
             return Err("--subagent requires a non-empty task".into());
         }
-        // The one isolation it offers, named on the command line so a reader
-        // of it knows the child does not work in this tree.
-        if !*worktree {
+        // Isolation is explicit on the command line: either a new git worktree
+        // or in-place readonly mode with no writes.
+        if !*worktree && !*readonly {
             return Err(
-                "--subagent requires --worktree; the child runs in a new git worktree of this repository (-p runs a task in this tree)"
+                "--subagent requires --worktree or --readonly; --worktree runs the child in a new git worktree and --readonly runs it in place without writes (-p runs a task in this tree)"
                     .into(),
             );
         }
@@ -812,7 +839,7 @@ fn main() -> std::io::Result<std::process::ExitCode> {
     }
 
     // Here, while this is the only thread: no other reads the environment.
-    if operation == Some("--subagent") {
+    if operation == Some("--subagent") && cli.worktree {
         subagent::clear_repository_variables();
     }
 
@@ -1616,9 +1643,23 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     // adds an endpoint or a window.
     let unattended = cli.stdio || cli.print || cli.subagent.is_some();
     if unattended {
-        if let Err(e) = open_max_core::providers::resolve(&core.settings.lock().unwrap(), &core.data_dir) {
-            eprintln!("openmax: {e}");
-            std::process::exit(2);
+        let endpoint = match open_max_core::providers::resolve(&core.settings.lock().unwrap(), &core.data_dir) {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                eprintln!("openmax: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(effort) = cli.check_effort {
+            if let Err(e) = open_max_core::providers::validate_reasoning_effort(
+                &endpoint.base_url,
+                endpoint.wire_api,
+                &endpoint.model,
+                effort,
+            ) {
+                eprintln!("openmax: --check-effort: {e}");
+                std::process::exit(2);
+            }
         }
     }
 
@@ -1633,7 +1674,8 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     let quit = watch_quit_signals(!unattended);
 
     if let Some(task) = cli.subagent {
-        let code = subagent::run(core, core_rx, &project, task, cli.json, quit.clone()).await;
+        let opts = subagent::Options { worktree: cli.worktree, readonly: cli.readonly, json: cli.json };
+        let code = subagent::run(core, core_rx, &project, task, opts, quit.clone()).await;
         open_max_core::chatgpt::finish_refreshes().await;
         std::process::exit(if stopped_by_a_signal() { quit_status() } else { code });
     }
@@ -1650,6 +1692,11 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
                 session: cli.session,
                 json: cli.json,
                 second_look: cli.second_look,
+                check_options: check::CheckOptions {
+                    effort: cli.check_effort,
+                    recovery: !cli.no_recovery,
+                },
+                internal_checker: false,
                 quit: quit.clone(),
             };
             headless::run(core, core_rx, args).await
@@ -1757,7 +1804,14 @@ fn read_print_input(prompts: &mut Vec<String>) -> std::io::Result<()> {
 /// say what they did, for the caller to print on the shell, or why
 /// settings.json could not be written.
 fn apply_endpoint_flags(core: &Core, cli: &CliArgs) -> Result<Vec<String>, String> {
-    let applied = core.apply_key_flags(&key_flags(cli)).map_err(|e| format!("cannot write settings: {e}"))?;
+    let mut flags = key_flags(cli);
+    // Keep a sub-agent's `--effort` strictly run-only so spawning a cheap
+    // child session never writes `reasoning_effort` to `~/.openmax/settings.json`.
+    let subagent_effort = if cli.subagent.is_some() { flags.reasoning_effort.take() } else { None };
+    let applied = core.apply_key_flags(&flags).map_err(|e| format!("cannot write settings: {e}"))?;
+    if let Some(effort) = subagent_effort {
+        core.set_reasoning_effort(effort, false)?;
+    }
     let path = open_max_core::config::settings_path(&core.data_dir);
     let mut lines = Vec::new();
     if !applied.written.is_empty() {
@@ -3792,6 +3846,13 @@ mod tests {
         assert_eq!(operation(&cli), Ok(Some("--subagent")));
         let granted = cli_of(&["--trust-project", "--subagent", "x", "--worktree"]);
         assert_eq!(exit_after_grant(&granted, false), None, "the grant goes on to the sub-agent");
+        let ro = cli_of(&["--subagent", "inspect repo", "--readonly", "--effort", "low"]);
+        assert_eq!((ro.subagent.as_deref(), ro.worktree, ro.readonly), (Some("inspect repo"), false, true));
+        assert_eq!(operation(&ro), Ok(Some("--subagent")));
+        assert!(refusal_of(&["--readonly", "-p", "x"]).unwrap().contains("--readonly"));
+        assert_eq!(refusal_of(&["--check-effort", "medium", "-p", "x"]).as_deref(), Some("--check-effort requires --second-look"));
+        assert_eq!(refusal_of(&["--no-recovery", "-p", "x"]).as_deref(), Some("--no-recovery requires --second-look"));
+        assert_eq!(refusal_of(&["--second-look", "--check-effort", "medium", "--no-recovery", "-p", "x"]), None);
     }
 
     /// Every operation a command line can select, as its args and the name a

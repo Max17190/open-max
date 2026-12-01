@@ -69,7 +69,7 @@ while it does.
 | `/memory` | This project's memories under `.openmax/memory/`, which the agent writes: each one's description, how many reads and writes the file tools logged, how long since the last, and whether a new session's index carries it or it has faded (still on disk; `openmax --recall` searches it) |
 | `/compact` | Compact the context now instead of waiting for the budget to force it |
 | `/diff` · `/diff all` | The files this session's `write_file` and `edit_file` calls changed, each with its lines added and removed · their combined diff, in the order the tools made them. It reads the diffs the transcript holds, so it covers the file tools only: what a shell command changed is not in it, and `git diff` shows that. Counts a tool gave as an upper bound, for a change too large to compare in time, are marked so, and a file written with no line changed is named apart from the list. An edit replayed from a resumed session keeps its counts but not its diff, and edits from before a compaction of a resumed session are not listed, which `/diff` says. A prompt template named `diff` runs instead |
-| `/gate <check>` · `/gate` · `/gate off` | Hold the end of every turn in this project to a check: it writes the two files of [examples/done-gate](../examples/done-gate/README.md) into `.openmax/hooks/`, with `<check>` run by `sh -c` in the project root. While the check fails, the end is refused and its output goes back to the model, up to 3 times in a turn, then the turn ends `unverified`. In `auto` the gate runs from the next turn. In `ask` and `readonly` a hook runs only once a person approves its exact content: typing `/gate` at the terminal approves it as `openmax --approve` does, and where that command would refuse (a session an agent started) the gate is written inert and the note names the command to run. `/gate` alone shows the check, the state `openmax --check` reports for its file and how it judged this session's latest end · `/gate off` removes the two files. It changes nothing while a turn runs (one a `/new` or `/resume` left winding down included), holds a prompt sent while its change is being written until the change is on disk, never replaces or removes a hook file it did not write or one edited since, and outside `auto` leaves an approved gate in place until `openmax --forget` retires its approval, since deleting an approved gate makes every tool call fail closed. A prompt template named `gate` runs instead |
+| `/gate <check>` · `/gate` · `/gate off` | Hold the end of every turn in this project to a check: it writes the two files of [examples/done-gate](../examples/done-gate/README.md) into `.openmax/hooks/`, with `<check>` run by `sh -c` in the project root. While the check fails, the end is refused and its output goes back to the model (keeping the complete message within 495 bytes so both the first error and final summary fit inside the 500-character hook limit, splitting long output into head + `\n...\n` + tail), up to 3 times in a turn, then the turn ends `unverified`. In `auto` the gate runs from the next turn. In `ask` and `readonly` a hook runs only once a person approves its exact content: typing `/gate` at the terminal approves it as `openmax --approve` does, and where that command would refuse (a session an agent started) the gate is written inert and the note names the command to run. `/gate` alone shows the check, the state `openmax --check` reports for its file and how it judged this session's latest end · `/gate off` removes the two files. It changes nothing while a turn runs (one a `/new` or `/resume` left winding down included), holds a prompt sent while its change is being written until the change is on disk, never replaces or removes a hook file it did not write or one edited since, and outside `auto` leaves an approved gate in place until `openmax --forget` retires its approval, since deleting an approved gate makes every tool call fail closed. A prompt template named `gate` runs instead |
 | `/export [path]` | Write the transcript as markdown (default `openmax-<session>.md` in the project) |
 | `/<template> [args]` | Run a prompt template from `.agents/prompts/` |
 | `/status` | Endpoint, cache, token totals, performance, privacy, and network details, and the processes commands left running |
@@ -107,6 +107,7 @@ openmax --provider ollama --model qwen2.5-coder:7b
 openmax -p "summarize the top level layout of this repo"
 openmax -p --json "list public modules in crates/core"
 openmax --subagent "fix the flaky test" --worktree   # one task in a new worktree
+openmax --subagent "summarize failures" --readonly   # read-only sub-agent in place (no git required)
 openmax --check                       # validate extension files and the session index
 openmax --spec hooks                  # print an extension surface's contract
 openmax --recall "deploy port"        # search past sessions and memories
@@ -234,30 +235,52 @@ saved for `.worktrees`, names that directory too, and its command selects
 
 `--second-look`, with one `-p` in `auto`, checks a run whose turn ends with
 status 0. A new session in the same project gets the prompt, the paths the run
-changed, a short list of commits if git `HEAD` moved, their diff (cut at 4 KB
-per file and 16 KB overall) and the run's final message, never its
-reasoning or its calls, runs focused checks in one bounded turn (at most ten
-requests) using a folder of its own under the temporary directory
-(`openmax-check/<id>`), and appends each concrete failure to `objections.jsonl`
-there. With no model call, Open Max then stops every process the check started,
+changed, a short list of commits if git `HEAD` moved, outside-project regular
+files referenced by the run that exist on disk (under `/tmp`, `/etc`, `/var`,
+`/usr/local`, `/opt`, or `/root`, up to 15 paths with sizes), their diff (cut
+at 4 KB per file and 16 KB overall) and the run's final message, never its
+reasoning or its calls, runs focused checks in one bounded turn with a
+risk-adaptive request budget (at most 3 requests on clean short author turns
+with recorded usage of at most 12 requests and no reply cuts, compactions, or
+images; otherwise at most 6 requests, plus one 2-request flush turn if the
+budget runs out before any objection is written) using a folder of its own
+under the temporary directory (`openmax-check/<id>`), and appends each concrete
+failure to `objections.jsonl` there. When `--check-effort` is unset and the
+author runs at `high`, `xhigh`, or `max`, the checker session defaults to `low`
+(falling back to `medium`) on clean short turns and `medium` otherwise when
+supported by the endpoint (`--check-effort <level>` overrides it explicitly).
+The checker's own internal `done` event is suppressed from `--json` stdout so a
+checker budget exhaustion (`max_iterations`) never overwrites a clean author
+`stop_reason`.
+With no model call, Open Max then stops every process the check started,
 however it detached, and puts every file and link of the project back as the
 run left it, from a copy taken when the run ended; dependency and cache
 directories (such as `node_modules`, `.venv`, and `__pycache__`) are skipped
 from the snapshot and diff so large repositories can still be checked, while a
-project of more than 50,000 remaining files or 2 GiB is not checked. It drops each objection whose quote is
-not in the prompt or whose command passes when Open Max runs it again itself
-(for at most 120 seconds, through the project's permission rules and
-`pre_tool_use` hooks), keeps a difference of reading aside as information, and
-sends what is left, at most five, with the output it just got, to the run's own
-session in one message. After that turn finishes, Open Max runs those commands
-again to verify the fixes; if that turn exited 0 and any command still fails, it
-sends only the still-failing commands and their fresh output back to the run's
-own session one final time (with no second checker session) and runs them once
-more to record the final pass/fail status. That session's final end stands and
-the run exits with its status. Every
+project of more than 50,000 remaining files or 2 GiB is not checked. It drops
+each objection whose quote is not grounded in the prompt (strict substring
+matching for `reading` objections; normalized substring or token-overlap
+matching for `fails`/`missing` objections), whose command is empty or longer
+than 2,000 bytes (bounded multi-line commands are supported), or whose command
+passes when Open Max runs it again itself (for at most 120 seconds, through the
+project's permission rules and `pre_tool_use` hooks), keeps a difference of
+reading aside as information, and sends what is left, at most five, with the
+output it just got, to the run's own session in one message. After that turn
+finishes, Open Max runs those commands again to verify the fixes; if that turn
+exited 0 and any command still fails, it sends only the still-failing commands
+and their fresh output back to the run's own session one final time (with no
+second checker session) and runs them once more to record the final pass/fail
+status. If deterministic failures still remain after that second repair turn
+and a clean initial workspace snapshot was captured (enabled by default;
+disable with `--no-recovery` or `OPENMAX_CHECK_NO_RECOVERY=1`), Open Max
+snapshots Attempt 1, resets the workspace to the clean initial state, and runs
+one fresh-context Attempt 2 with the original request and the remaining
+verified failures; it then runs the exact same set of commands on Attempt 2 and
+keeps Attempt 2 only if it strictly passes more commands than Attempt 1,
+otherwise restoring Attempt 1's workspace and output monotonically. Every
 verdict and rerun output log is kept in `~/.openmax/checks/<id>/` while the
-temporary snapshot copy is removed once the check finishes; stderr has a line for
-each step. A run in another mode is not checked.
+temporary snapshot copies are removed once the check finishes; stderr has a
+line for each step. A run in another mode is not checked.
 
 A request for an agent-written tool no human has approved names its
 `openmax --approve` command instead. A print run an agent started (one whose
@@ -415,33 +438,37 @@ for the repair: close every openmax, then move the file aside.
 ```sh
 openmax --subagent "make the flaky retry test deterministic" --worktree
 openmax --subagent "list the public modules" --worktree --json
+openmax --subagent "summarize the failing tests" --readonly --effort low
 ```
 
 `--subagent "<task>" --worktree` hands one task to one child session in a new
-git worktree of the repository, and is how an agent delegates through `bash`;
-`openmax --spec subagent` prints the recipe. One command runs one child, and
-nothing queues or schedules them. The flag adds nothing to any request: the
-prompt and the tool schemas do not mention it, and the child's first request
-is the one `openmax -p "<task>"` sends from the project, its path aside. An
-agent's `bash` call that outlives its `timeout_secs` (120 unless set, at most
-600) is stopped with signals to its whole process group, which end a
+git worktree of the repository, and `--subagent "<task>" --readonly` runs one
+child session in place under `readonly` mode without requiring a git repository
+or creating a worktree; both accept `--effort <level>` as a run-only override
+(never saved to `settings.json`). This is how an agent delegates through
+`bash`; `openmax --spec subagent` prints the recipe. One command runs one
+child, and nothing queues or schedules them. The flag adds nothing to any
+request: the prompt and the tool schemas do not mention it, and the child's
+first request is the one `openmax -p "<task>"` sends from the project, its path
+aside. An agent's `bash` call that outlives its `timeout_secs` (120 unless set,
+at most 600) is stopped with signals to its whole process group, which end a
 sub-agent in it as a second signal does, before its cleanup; the recipe runs
 longer tasks in a tmux session instead.
 
 - It is refused, leaving nothing behind, when the project is not trusted
-  (exit 3); when the endpoint does not resolve, outside a git repository, in
-  a repository with no commit yet, or in a directory HEAD does not have or
-  holds as a link that leads out of the worktree (exit 2); and when git
-  cannot make the worktree, as when a `post-checkout` hook fails (exit 1).
-  A signal while git makes the worktree leaves nothing either: it does not
-  wait for git, whose process group, a `post-checkout` hook still running
-  included, gets SIGTERM, then SIGKILL within a quarter of a second.
-  `--subagent` without `--worktree` is a usage error, and so is `--continue`
-  beside it. Git's variables that name a repository, a working tree or an
-  index (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the others
-  `git rev-parse --local-env-vars` lists) are cleared first, for the run's
-  own git commands and for the child's tools, so a caller's (a git hook's,
-  say) cannot point either at another repository.
+  (exit 3); when the endpoint does not resolve, or (with `--worktree`) outside
+  a git repository, in a repository with no commit yet, or in a directory HEAD
+  does not have or holds as a link that leads out of the worktree (exit 2);
+  and when git cannot make the worktree, as when a `post-checkout` hook fails
+  (exit 1). A signal while git makes the worktree leaves nothing either: it
+  does not wait for git, whose process group, a `post-checkout` hook still
+  running included, gets SIGTERM, then SIGKILL within a quarter of a second.
+  `--subagent` without `--worktree` or `--readonly` is a usage error, and so is
+  `--continue` beside it. With `--worktree`, git's variables that name a
+  repository, a working tree or an index (`GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE` and the others `git rev-parse --local-env-vars` lists) are
+  cleared first, for the run's own git commands and for the child's tools, so a
+  caller's (a git hook's, say) cannot point either at another repository.
 
 - The worktree is a checkout of HEAD at `.worktrees/<name>` under the
   directory the command runs in, on a new branch `subagent/<name>`, where

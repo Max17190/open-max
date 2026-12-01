@@ -27,13 +27,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use open_max_core::config::ApprovalMode;
+use open_max_core::config::{ApprovalMode, ReasoningEffort};
 use open_max_core::state::Core;
 use open_max_core::types::AgentEventEnvelope;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
-use crate::headless::{run_session, HeadlessArgs};
+use crate::headless::{run_session, run_session_captured, HeadlessArgs, OutputSpool};
+
+/// Options controlling `--second-look` behavior.
+#[derive(Clone, Debug)]
+pub struct CheckOptions {
+    /// Explicit `--check-effort` override; `None` defaults to lowering
+    /// `high`/`xhigh`/`max` author runs to `medium` when supported by the
+    /// active endpoint.
+    pub effort: Option<Option<ReasoningEffort>>,
+    /// Whether clean-slate recovery may escalate if hand-back #2 still leaves
+    /// deterministic failing checks.
+    pub recovery: bool,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        Self { effort: None, recovery: true }
+    }
+}
 
 const RUN: &str = include_str!("../check-run.txt");
 const HANDBACK: &str = include_str!("../check-handback.txt");
@@ -53,8 +71,11 @@ const DIFF_BYTES: usize = 16_384;
 const PER_FILE_DIFF_BYTES: usize = 4096;
 /// The most paths the checker is shown.
 const SHOWN_PATHS: usize = 200;
-/// Requests the single checker turn may make.
-const CHECK_REQUESTS: usize = 10;
+/// Requests the single checker turn may make on complex/risky runs, and on
+/// clean short author turns (`<= 12` requests, zero cuts/compactions/images).
+const CHECK_REQUESTS: usize = 6;
+const CHECK_REQUESTS_FAST: usize = 3;
+const FAST_PATH_MAX_AUTHOR_REQUESTS: usize = 12;
 /// How long the harness lets an objection's command run, and how long a
 /// read-only git inspection command may run before its process group is killed.
 const RERUN_LIMIT: Duration = Duration::from_secs(120);
@@ -66,6 +87,16 @@ const KEPT: usize = 5;
 const OUTPUT_BYTES: usize = 1500;
 /// Maximum bytes read from the checker's `objections.jsonl`.
 const OBJECTIONS_BYTES: u64 = 1 << 20;
+/// Maximum byte length of a verification command (single-line or multi-line).
+const MAX_COMMAND_BYTES: usize = 2_000;
+/// Maximum outside-project files listed in the checker brief.
+const MAX_OUTSIDE_FILES: usize = 15;
+/// Per-file and total size caps for snapshotting outside-project deliverables
+/// during `--second-look` clean-slate recovery.
+const MAX_OUTSIDE_FILE_BYTES: u64 = 64 << 20;
+const MAX_OUTSIDE_TOTAL_BYTES: u64 = 128 << 20;
+/// Absolute prefixes tracked when referenced by the author outside the project root.
+const OUTSIDE_PREFIXES: &[&str] = &["/tmp/", "/etc/", "/var/", "/usr/local/", "/opt/", "/root/"];
 /// Set in the environment of everything the run starts: to the check's id
 /// for the checker and the re-run commands, which is how the harness finds
 /// what to stop, and to that id and `-author` for the author, which is how
@@ -127,7 +158,7 @@ impl Kind {
 /// Every file, link and directory under a root, by path relative to it,
 /// together with saved Unix modes for directories (including the root) and any
 /// heavy dependency or cache directories intentionally skipped from traversal.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Tree {
     entries: BTreeMap<PathBuf, Kind>,
     dirs: BTreeMap<PathBuf, u32>,
@@ -1639,12 +1670,8 @@ fn normalize_quote_text(text: &str) -> String {
     one_space(&stripped)
 }
 
-/// Whether `quote` is in `task` after normalizing case, punctuation variants,
-/// inline markdown markers, and whitespace: each part between ellipses must
-/// appear in order.
-fn quoted(task: &str, quote: &str) -> bool {
-    let norm_task = normalize_quote_text(task);
-    let norm_quote = normalize_quote_text(quote);
+#[cold]
+fn normalized_quote_parts(norm_quote: &str) -> Vec<&str> {
     let trimmed = norm_quote
         .trim()
         .trim_end_matches(['.', ',', ';', ':', '!', '?'])
@@ -1653,14 +1680,23 @@ fn quoted(task: &str, quote: &str) -> bool {
         .trim()
         .trim_end_matches(['.', ',', ';', ':', '!', '?'])
         .trim();
-    let parts: Vec<&str> = trimmed
+    trimmed
         .split("[...]")
         .flat_map(|p| p.split("[\u{2026}]"))
         .flat_map(|p| p.split("..."))
         .flat_map(|p| p.split('\u{2026}'))
         .map(|p| p.trim().trim_matches(|c| matches!(c, '"' | '\'')).trim())
         .filter(|p| !p.is_empty())
-        .collect();
+        .collect()
+}
+
+/// Strict quote check: whether `quote` appears as a normalized substring of
+/// `task` (each ellipsis-separated part in order). Used directly for
+/// `"reading"` objections, which carry no failing command.
+fn quoted_strict(task: &str, quote: &str) -> bool {
+    let norm_task = normalize_quote_text(task);
+    let norm_quote = normalize_quote_text(quote);
+    let parts = normalized_quote_parts(&norm_quote);
     let mut from = 0;
     !parts.is_empty()
         && parts.iter().all(|part| match norm_task[from..].find(part) {
@@ -1669,6 +1705,82 @@ fn quoted(task: &str, quote: &str) -> bool {
                 true
             }
             None => false,
+        })
+}
+
+#[cold]
+fn is_quote_stopword(tok: &str) -> bool {
+    matches!(tok, "the" | "and" | "for" | "that" | "this" | "with" | "from")
+}
+
+/// Distinct significant (`>= 3`-char alphanumeric, non-filler) tokens in `text`.
+#[cold]
+fn significant_tokens(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for tok in text.split(|c: char| !c.is_alphanumeric()) {
+        if tok.chars().count() >= 3 && !is_quote_stopword(tok) && seen.insert(tok) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+/// Token-overlap fallback for one quote part against `haystack`: accepts when
+/// at least 2 significant (`>= 3`-char) tokens exist and `>= 60%` appear in
+/// `haystack`, returning the max end-offset of their earliest occurrences so
+/// multi-part ellipsis ordering still holds.
+#[cold]
+fn token_overlap_match(haystack: &str, part: &str) -> Option<usize> {
+    let sig = significant_tokens(part);
+    if sig.len() < 2 {
+        return None;
+    }
+    let mut positions: HashMap<&str, usize> = HashMap::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in haystack.char_indices() {
+        if ch.is_alphanumeric() {
+            start.get_or_insert(idx);
+        } else if let Some(s) = start.take() {
+            positions.entry(&haystack[s..idx]).or_insert(idx);
+        }
+    }
+    if let Some(s) = start {
+        positions.entry(&haystack[s..]).or_insert(haystack.len());
+    }
+    let (mut matched, mut max_end) = (0usize, 0usize);
+    for tok in &sig {
+        if let Some(&end) = positions.get(tok) {
+            matched += 1;
+            max_end = max_end.max(end);
+        }
+    }
+    (matched * 5 >= sig.len() * 3).then_some(max_end)
+}
+
+/// Whether `quote` is grounded in `task`: tries strict normalized substring
+/// matching first, then falls back to sequential normalized word/token-overlap
+/// matching (`>= 60%` of significant `>= 3`-char tokens, min 2 tokens) while
+/// preserving ellipsis order.
+fn quoted(task: &str, quote: &str) -> bool {
+    if quoted_strict(task, quote) {
+        return true;
+    }
+    let norm_task = normalize_quote_text(task);
+    let norm_quote = normalize_quote_text(quote);
+    let parts = normalized_quote_parts(&norm_quote);
+    let mut from = 0;
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            if let Some(at) = norm_task[from..].find(part) {
+                from += at + part.len();
+                true
+            } else if let Some(end) = token_overlap_match(&norm_task[from..], part) {
+                from += end;
+                true
+            } else {
+                false
+            }
         })
 }
 
@@ -1972,15 +2084,167 @@ async fn allowed(core: &Core, project: &Path, session: &str, command: &str, mark
     !crate::signalled() && core.approval_mode(project) == ApprovalMode::Auto && matches!(res, hooks::PreToolResult::Allow)
 }
 
-/// A print run's settings held for one checker turn: at most `requests`.
-fn hold_requests(core: &Core, requests: usize) -> usize {
-    let mut settings = core.settings.lock().unwrap();
-    let was = settings.max_agent_iterations;
-    settings.max_agent_iterations = was.clamp(1, requests);
-    was
+/// Recorded author-turn stats used to pick the checker's request budget and effort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AuthorStats {
+    requests: usize,
+    cuts: usize,
+    compactions: usize,
+    images: usize,
 }
 
-fn turn(args: &HeadlessArgs, prompt: String, session: Option<String>) -> HeadlessArgs {
+impl AuthorStats {
+    #[cold]
+    fn is_clean_short(&self) -> bool {
+        self.requests > 0
+            && self.requests <= FAST_PATH_MAX_AUTHOR_REQUESTS
+            && self.cuts == 0
+            && self.compactions == 0
+            && self.images == 0
+    }
+}
+
+/// Read the author's recorded request, cut, compaction, and image counts from
+/// `usage.jsonl`, `events.jsonl`, and saved messages. Returns `None` when
+/// usage data is unavailable (e.g. endpoints that omit `usage`) so the checker
+/// falls back to the standard 6-request budget and `medium` effort.
+#[cold]
+#[inline(never)]
+fn collect_author_stats(
+    core: &Core,
+    author: &str,
+    messages: &[open_max_core::types::ChatMessage],
+) -> Option<AuthorStats> {
+    let requests = open_max_core::sessions::load_usage(core, author).len();
+    if requests == 0 {
+        return None;
+    }
+    let log = std::fs::read_to_string(
+        core.data_dir.join("sessions").join(format!("{author}.events.jsonl")),
+    )
+    .unwrap_or_default();
+    let (mut cuts, mut compactions, mut images) = (0usize, 0usize, 0usize);
+    for ev in log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        match ev["type"].as_str() {
+            Some("compacted") => compactions += 1,
+            Some("harness_note") => {
+                let text = ev["text"].as_str().unwrap_or("");
+                if text.starts_with("[reply cut:") {
+                    cuts += 1;
+                } else if text.contains("older images are now lines") {
+                    images += 1;
+                }
+            }
+            Some("tool_end") => {
+                let out = ev["output"].as_str().unwrap_or("");
+                if out.contains("Not run: your reply reached the output limit") {
+                    cuts += 1;
+                }
+                if out.contains("shown to you as an image") {
+                    images += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let msg_images: usize = messages
+        .iter()
+        .map(|m| {
+            let attached = m.images.as_ref().map_or(0, Vec::len);
+            if attached > 0 {
+                attached
+            } else {
+                usize::from(
+                    m.role == "tool"
+                        && m.content.as_deref().is_some_and(|c| {
+                            c.contains("shown to you as an image")
+                                || (c.contains("[image ") && c.contains("not shown:"))
+                        }),
+                )
+            }
+        })
+        .sum();
+    images = images.max(msg_images);
+    Some(AuthorStats { requests, cuts, compactions, images })
+}
+
+/// Compute the checker's reasoning effort override, or `None` to keep the
+/// author's effort unchanged. When `--check-effort` is unset and the author
+/// runs at `high`, `xhigh`, or `max`, defaults to `low` (falling back to
+/// `medium`) on clean short turns (`fast_path`), and `medium` on risky, long,
+/// or image turns.
+#[cold]
+#[inline(never)]
+fn resolve_checker_effort(
+    core: &Core,
+    requested: Option<Option<ReasoningEffort>>,
+    fast_path: bool,
+) -> Option<Option<ReasoningEffort>> {
+    let settings = core.settings.lock().unwrap().clone();
+    let try_target = |target: Option<ReasoningEffort>| -> Option<Option<ReasoningEffort>> {
+        if target == settings.reasoning_effort {
+            return None;
+        }
+        let mut candidate = settings.clone();
+        candidate.reasoning_effort = target;
+        open_max_core::providers::resolve(&candidate, &core.data_dir).ok().map(|_| target)
+    };
+    match requested {
+        Some(explicit) => try_target(explicit),
+        None => match settings.reasoning_effort {
+            Some(ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max) => {
+                if fast_path {
+                    try_target(Some(ReasoningEffort::Low))
+                        .or_else(|| try_target(Some(ReasoningEffort::Medium)))
+                } else {
+                    try_target(Some(ReasoningEffort::Medium))
+                }
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Temporarily overrides `max_agent_iterations` (and optionally
+/// `reasoning_effort`) for the checker session, restoring both on drop.
+struct CheckerSettingsGuard<'a> {
+    core: &'a Core,
+    was_iterations: usize,
+    was_effort: Option<ReasoningEffort>,
+    effective_effort: Option<ReasoningEffort>,
+}
+
+impl<'a> CheckerSettingsGuard<'a> {
+    #[cold]
+    fn enter(core: &'a Core, requests: usize, effort_override: Option<Option<ReasoningEffort>>) -> Self {
+        let mut settings = core.settings.lock().unwrap();
+        let was_iterations = settings.max_agent_iterations;
+        let was_effort = settings.reasoning_effort;
+        settings.max_agent_iterations = was_iterations.clamp(1, requests);
+        if let Some(target) = effort_override {
+            settings.reasoning_effort = target;
+        }
+        let effective_effort = settings.reasoning_effort;
+        Self { core, was_iterations, was_effort, effective_effort }
+    }
+
+    #[cold]
+    fn set_requests(&self, requests: usize) {
+        let mut settings = self.core.settings.lock().unwrap();
+        settings.max_agent_iterations = self.was_iterations.clamp(1, requests);
+    }
+}
+
+impl Drop for CheckerSettingsGuard<'_> {
+    #[cold]
+    fn drop(&mut self) {
+        let mut settings = self.core.settings.lock().unwrap();
+        settings.max_agent_iterations = self.was_iterations;
+        settings.reasoning_effort = self.was_effort;
+    }
+}
+
+fn turn(args: &HeadlessArgs, prompt: String, session: Option<String>, internal_checker: bool) -> HeadlessArgs {
     HeadlessArgs {
         prompts: vec![prompt],
         project: args.project.clone(),
@@ -1988,33 +2252,650 @@ fn turn(args: &HeadlessArgs, prompt: String, session: Option<String>) -> Headles
         session,
         json: args.json,
         second_look: false,
+        check_options: CheckOptions::default(),
+        internal_checker,
         quit: args.quit.clone(),
     }
 }
 
 /// What the author left, read once it ended: the tree's copy, the paths,
-/// optional commit summary and diff to show, the task text and final message.
+/// optional commit summary, referenced outside-project regular files, diff to
+/// show, the task text and final message.
 struct End {
     snap: Arc<Snapshot>,
     paths: Vec<String>,
     commits: Option<String>,
+    outside_files: Vec<String>,
     diff: String,
     task: String,
     message: String,
     running: Vec<(i32, String)>,
+    author_stats: Option<AuthorStats>,
+}
+
+#[cold]
+fn walk_json_strings(val: &Value, visit: &mut impl FnMut(&str)) {
+    match val {
+        Value::String(s) => visit(s),
+        Value::Array(items) => {
+            for item in items {
+                walk_json_strings(item, visit);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                walk_json_strings(v, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cold]
+fn is_outside_path_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(ch, '"' | '\'' | '`' | '(' | '=' | ':' | ',' | ';' | '<' | '>' | '|' | '&' | '[' | '{')
+}
+
+#[cold]
+fn extract_outside_paths_from_text(
+    text: &str,
+    root: &Path,
+    canon_root: &Path,
+    skip: &[PathBuf],
+    canon_skip: &[PathBuf],
+    found: &mut BTreeMap<PathBuf, u64>,
+) {
+    let consider = |raw: &str, found: &mut BTreeMap<PathBuf, u64>| -> bool {
+        if !OUTSIDE_PREFIXES.iter().any(|p| raw.starts_with(p) && raw.len() > p.len()) {
+            return false;
+        }
+        let path = Path::new(raw);
+        if path.starts_with(root)
+            || path.starts_with(canon_root)
+            || skip.iter().any(|s| path.starts_with(s))
+            || canon_skip.iter().any(|s| path.starts_with(s))
+        {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            if canon.starts_with(canon_root) || canon_skip.iter().any(|s| canon.starts_with(s)) {
+                return false;
+            }
+        }
+        found.insert(path.to_path_buf(), meta.len());
+        true
+    };
+
+    for prefix in OUTSIDE_PREFIXES {
+        for (at, _) in text.match_indices(prefix) {
+            if at > 0 && !text[..at].chars().next_back().is_some_and(is_outside_path_boundary) {
+                continue;
+            }
+            let cand: &str = match text[at..].find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '{' | '}' | '[' | ']' | ',' | '\\')
+            }) {
+                Some(len) => &text[at..at + len],
+                None => &text[at..],
+            };
+            if !consider(cand, found) {
+                let trimmed = cand.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+                if trimmed != cand {
+                    let _ = consider(trimmed, found);
+                }
+            }
+        }
+    }
+}
+
+/// Extract candidate outside-project paths under `OUTSIDE_PREFIXES` from `text`
+/// (whether they currently exist or not), excluding paths inside `root` or `skip`.
+#[cold]
+fn extract_outside_candidates_from_text(
+    text: &str,
+    root: &Path,
+    canon_root: &Path,
+    skip: &[PathBuf],
+    canon_skip: &[PathBuf],
+    found: &mut BTreeSet<PathBuf>,
+) {
+    let consider = |raw: &str, found: &mut BTreeSet<PathBuf>| -> bool {
+        if !OUTSIDE_PREFIXES.iter().any(|p| raw.starts_with(p) && raw.len() > p.len()) {
+            return false;
+        }
+        let path = Path::new(raw);
+        if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return false;
+        }
+        if path.starts_with(root)
+            || path.starts_with(canon_root)
+            || skip.iter().any(|s| path.starts_with(s))
+            || canon_skip.iter().any(|s| path.starts_with(s))
+        {
+            return false;
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            if canon.starts_with(canon_root) || canon_skip.iter().any(|s| canon.starts_with(s)) {
+                return false;
+            }
+        } else if let Some(parent) = path.parent() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                if canon_parent.starts_with(canon_root)
+                    || canon_skip.iter().any(|s| canon_parent.starts_with(s))
+                {
+                    return false;
+                }
+            }
+        }
+        found.insert(path.to_path_buf());
+        true
+    };
+
+    for prefix in OUTSIDE_PREFIXES {
+        for (at, _) in text.match_indices(prefix) {
+            if at > 0 && !text[..at].chars().next_back().is_some_and(is_outside_path_boundary) {
+                continue;
+            }
+            let cand: &str = match text[at..].find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '{' | '}' | '[' | ']' | ',' | '\\')
+            }) {
+                Some(len) => &text[at..at + len],
+                None => &text[at..],
+            };
+            let trimmed = cand.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+            let chosen = if std::fs::symlink_metadata(cand).is_ok() {
+                cand
+            } else if !trimmed.is_empty() {
+                trimmed
+            } else {
+                cand
+            };
+            let _ = consider(chosen, found);
+        }
+    }
+}
+
+#[cold]
+fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+#[cold]
+fn same_bytes_nofollow_with_buf(a: &Path, b: &Path, x: &mut [u8], y: &mut [u8]) -> bool {
+    let (Ok(mut a), Ok(mut b)) = (open_regular_nofollow(a), open_regular_nofollow(b)) else {
+        return false;
+    };
+    loop {
+        let (Ok(n), Ok(m)) = (read_full(&mut a, x), read_full(&mut b, y)) else {
+            return false;
+        };
+        if n != m || x[..n] != y[..m] {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+    }
+}
+
+/// Resolve an outside-project path under its canonical `OUTSIDE_PREFIXES` root
+/// (so OS root symlinks like macOS `/tmp -> /private/tmp` work) while walking
+/// EVERY intermediate parent component via `symlink_metadata` so a symlinked
+/// parent directory is never traversed.
+///
+/// Returns `Ok(None)` when `create_missing_parents` is false and an intermediate
+/// parent does not exist yet; `Err` if any intermediate parent is a symlink or
+/// non-directory or cannot be created/inspected.
+#[cold]
+#[inline(never)]
+fn verified_outside_target(path: &Path, create_missing_parents: bool) -> Result<Option<PathBuf>, String> {
+    let raw = path.to_str().ok_or_else(|| format!("non-UTF-8 outside path {}", path.display()))?;
+    let prefix = OUTSIDE_PREFIXES
+        .iter()
+        .copied()
+        .find(|p| raw.starts_with(p) && raw.len() > p.len())
+        .ok_or_else(|| format!("outside path {} is not under a tracked prefix", path.display()))?;
+    let prefix_root = Path::new(prefix.trim_end_matches('/'));
+    let rel = Path::new(&raw[prefix.len()..]);
+    let file_name = match rel.components().next_back() {
+        Some(std::path::Component::Normal(name)) => name,
+        _ => return Err(format!("invalid outside path {}", path.display())),
+    };
+    let trusted_root = std::fs::canonicalize(prefix_root)
+        .map_err(|e| format!("could not resolve {}: {e}", prefix_root.display()))?;
+    let root_meta = std::fs::symlink_metadata(&trusted_root)
+        .map_err(|e| format!("could not inspect {}: {e}", trusted_root.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!("outside root {} is not a directory", trusted_root.display()));
+    }
+    let mut cur = trusted_root;
+    if let Some(parent_rel) = rel.parent() {
+        for comp in parent_rel.components() {
+            let std::path::Component::Normal(seg) = comp else {
+                return Err(format!("invalid parent component in {}", path.display()));
+            };
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!("parent directory {} is a symlink", cur.display()));
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(format!("parent path {} is not a directory", cur.display()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !create_missing_parents {
+                        return Ok(None);
+                    }
+                    std::fs::create_dir(&cur)
+                        .map_err(|err| format!("could not create parent {}: {err}", cur.display()))?;
+                    let created_meta = std::fs::symlink_metadata(&cur)
+                        .map_err(|err| format!("could not verify parent {}: {err}", cur.display()))?;
+                    if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+                        return Err(format!("parent {} is not a real directory", cur.display()));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!("could not inspect parent {}: {e}", cur.display()));
+                }
+            }
+        }
+    }
+    Ok(Some(cur.join(file_name)))
+}
+
+#[cold]
+fn copy_regular_nofollow_mode(from: &Path, to: &Path, file_mode: u32) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    }
+    let mut dst = opts.open(to)?;
+    let mut src = open_regular_nofollow(from)?;
+    std::io::copy(&mut src, &mut dst)?;
+    #[cfg(unix)]
+    let _ = dst.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(file_mode));
+    Ok(())
+}
+
+/// Replace `verified_target` with a brand-new inode written into a private
+/// sibling temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`) and atomically renamed
+/// into place, so rollback never truncates or overwrites a hard-link target
+/// or follows a symlinked parent directory.
+#[cold]
+#[inline(never)]
+fn atomic_replace_outside_file(
+    original_path: &Path,
+    backup: &Path,
+    verified_target: &Path,
+    file_mode: u32,
+    seq: usize,
+) -> std::io::Result<()> {
+    let parent = verified_target
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"))?;
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = parent.join(format!(".openmax-restore-{}-{nanos}-{seq}.tmp", std::process::id()));
+    if let Err(e) = copy_regular_nofollow_mode(backup, &tmp, file_mode) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if verified_outside_target(original_path, false).ok().flatten().as_deref() != Some(verified_target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "parent directory changed"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(verified_target) {
+        if meta.is_dir() && !remove(verified_target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "could not remove directory"));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, verified_target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum OutsideState {
+    Absent,
+    File {
+        backup: PathBuf,
+        len: u64,
+        mode: u32,
+        #[cfg(unix)]
+        id: (u64, u64),
+    },
+}
+
+/// Snapshot of tracked outside-project deliverables (under `OUTSIDE_PREFIXES`)
+/// so clean-slate recovery can reset modified task deliverables before Attempt 2
+/// and monotonically restore Attempt 1's outside files if Attempt 2 loses.
+#[derive(Clone, Debug, Default)]
+struct OutsideSnapshot {
+    entries: BTreeMap<PathBuf, OutsideState>,
+}
+
+#[cold]
+fn is_tmp_outside_path(path: &Path) -> bool {
+    path.starts_with("/tmp/")
+        || path.starts_with("/var/tmp/")
+        || path.starts_with("/var/folders/")
+        || path.starts_with(std::env::temp_dir())
 }
 
 #[cold]
 #[inline(never)]
-fn format_checker_prompt(shown: &str, left: &End) -> String {
+fn snapshot_outside_paths(
+    paths: &BTreeMap<PathBuf, bool>,
+    backup_dir: &Path,
+) -> Result<OutsideSnapshot, String> {
+    let mut entries = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    let mut made_dir = false;
+    for (idx, (path, &strict)) in paths.iter().enumerate() {
+        let verified = match verified_outside_target(path, false) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                entries.insert(path.clone(), OutsideState::Absent);
+                continue;
+            }
+            Err(why) => {
+                if strict || is_tmp_outside_path(path) {
+                    return Err(why);
+                }
+                continue;
+            }
+        };
+        match std::fs::symlink_metadata(&verified) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                entries.insert(path.clone(), OutsideState::Absent);
+            }
+            Err(e) => {
+                if strict || is_tmp_outside_path(path) {
+                    return Err(format!(
+                        "outside-project path {} could not be inspected: {e}",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                let len = meta.len();
+                if len > MAX_OUTSIDE_FILE_BYTES || total_bytes.saturating_add(len) > MAX_OUTSIDE_TOTAL_BYTES {
+                    if strict || is_tmp_outside_path(path) {
+                        return Err(format!(
+                            "outside-project file {} ({len} bytes) exceeds recovery snapshot limit",
+                            path.display()
+                        ));
+                    }
+                    continue;
+                }
+                if !made_dir {
+                    ensure_private_dir(backup_dir)
+                        .map_err(|e| format!("outside snapshot directory could not be created: {e}"))?;
+                    made_dir = true;
+                }
+                let backup = backup_dir.join(format!("file-{idx}"));
+                match copy_regular_nofollow_mode(&verified, &backup, 0o600) {
+                    Ok(()) => {
+                        total_bytes += len;
+                        entries.insert(
+                            path.clone(),
+                            OutsideState::File {
+                                backup,
+                                len,
+                                mode: mode(&meta),
+                                #[cfg(unix)]
+                                id: file_id(&meta),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&backup);
+                        if strict || is_tmp_outside_path(path) {
+                            return Err(format!(
+                                "outside-project file {} could not be snapshotted: {e}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(meta) => {
+                // Directories or symlinks referenced as explicit task/failure
+                // deliverables (or writable tmp paths) cannot be safely
+                // snapshotted/restored; skip clean-slate recovery instead of
+                // risking un-restorable outside damage.
+                if strict && (meta.file_type().is_symlink() || is_tmp_outside_path(path)) {
+                    return Err(format!(
+                        "outside-project path {} is not a regular file and cannot be safely snapshotted",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(OutsideSnapshot { entries })
+}
+
+#[cold]
+#[inline(never)]
+fn collect_recovery_outside_paths(
+    core: &Core,
+    root: &Path,
+    skip: &[PathBuf],
+    author: &str,
+    task: &str,
+    failures: &[Failure],
+    extra: &[PathBuf],
+) -> BTreeMap<PathBuf, bool> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_skip: Vec<PathBuf> = skip
+        .iter()
+        .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+        .collect();
+    let mut strict_paths = BTreeSet::new();
+    let mut loose_paths = BTreeSet::new();
+    extract_outside_candidates_from_text(task, root, &canon_root, skip, &canon_skip, &mut strict_paths);
+    for (objection, ..) in failures {
+        let cmd = field(objection, "command");
+        extract_outside_candidates_from_text(&cmd, root, &canon_root, skip, &canon_skip, &mut strict_paths);
+    }
+    for path in extra {
+        strict_paths.insert(path.clone());
+    }
+    let messages = open_max_core::sessions::load_messages(core, author).ok().flatten().unwrap_or_default();
+    let mut scan_loose = |s: &str| {
+        extract_outside_candidates_from_text(s, root, &canon_root, skip, &canon_skip, &mut loose_paths);
+    };
+    for msg in &messages {
+        if let Some(content) = &msg.content {
+            scan_loose(content);
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for call in calls {
+                if let Ok(val) = serde_json::from_str::<Value>(&call.function.arguments) {
+                    walk_json_strings(&val, &mut scan_loose);
+                } else {
+                    scan_loose(&call.function.arguments);
+                }
+            }
+        }
+    }
+    let log = std::fs::read_to_string(core.data_dir.join("sessions").join(format!("{author}.events.jsonl")))
+        .unwrap_or_default();
+    for line in log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|l| l["type"] == "tool_start")
+    {
+        walk_json_strings(&line["args"], &mut scan_loose);
+    }
+    let mut out = BTreeMap::new();
+    for path in loose_paths {
+        out.insert(path, false);
+    }
+    for path in strict_paths {
+        out.insert(path, true);
+    }
+    out
+}
+
+impl OutsideSnapshot {
+    /// Restore every tracked outside-project path that differs from this
+    /// snapshot (unchanged files with matching file identity are never written,
+    /// so read-only system files never trigger permission errors). Verifies
+    /// every intermediate parent component is a real non-symlink directory and
+    /// replaces changed files via sibling temp file + atomic rename so rollback
+    /// never overwrites hard-link or symlink targets. Returns paths that could
+    /// not be restored.
+    #[cold]
+    #[inline(never)]
+    fn restore(&self) -> Vec<String> {
+        let mut failed = Vec::new();
+        let (mut buf_a, mut buf_b) = (vec![0u8; 64 << 10], vec![0u8; 64 << 10]);
+        for (seq, (path, state)) in self.entries.iter().enumerate() {
+            match state {
+                OutsideState::Absent => match verified_outside_target(path, false) {
+                    Ok(None) => {}
+                    Ok(Some(verified_target)) => {
+                        if std::fs::symlink_metadata(&verified_target).is_ok() && !remove(&verified_target) {
+                            failed.push(path.display().to_string());
+                        }
+                    }
+                    Err(_) => failed.push(path.display().to_string()),
+                },
+                OutsideState::File {
+                    backup,
+                    len,
+                    mode: want_mode,
+                    #[cfg(unix)]
+                    id,
+                } => {
+                    let verified_target = match verified_outside_target(path, true) {
+                        Ok(Some(v)) => v,
+                        Ok(None) | Err(_) => {
+                            failed.push(path.display().to_string());
+                            continue;
+                        }
+                    };
+                    let unchanged = std::fs::symlink_metadata(&verified_target).ok().is_some_and(|meta| {
+                        #[cfg(unix)]
+                        let same_id = file_id(&meta) == *id;
+                        #[cfg(not(unix))]
+                        let same_id = true;
+                        meta.file_type().is_file()
+                            && same_id
+                            && meta.len() == *len
+                            && mode(&meta) == *want_mode
+                            && same_bytes_nofollow_with_buf(&verified_target, backup, &mut buf_a, &mut buf_b)
+                    });
+                    if unchanged {
+                        continue;
+                    }
+                    if atomic_replace_outside_file(path, backup, &verified_target, *want_mode, seq).is_err() {
+                        failed.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        failed
+    }
+}
+
+/// Extract outside-project regular files referenced in the task, author tool
+/// calls (`events.jsonl`), or author messages that currently exist on disk.
+#[cold]
+#[inline(never)]
+fn collect_outside_files(
+    core: &Core,
+    root: &Path,
+    skip: &[PathBuf],
+    author: &str,
+    task: &str,
+    messages: &[open_max_core::types::ChatMessage],
+) -> Vec<String> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_skip: Vec<PathBuf> = skip
+        .iter()
+        .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+        .collect();
+    let mut found: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut scan_str = |s: &str| {
+        extract_outside_paths_from_text(s, root, &canon_root, skip, &canon_skip, &mut found);
+    };
+    scan_str(task);
+    for msg in messages {
+        if let Some(content) = &msg.content {
+            scan_str(content);
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for call in calls {
+                if let Ok(val) = serde_json::from_str::<Value>(&call.function.arguments) {
+                    walk_json_strings(&val, &mut scan_str);
+                } else {
+                    scan_str(&call.function.arguments);
+                }
+            }
+        }
+    }
+    let log = std::fs::read_to_string(core.data_dir.join("sessions").join(format!("{author}.events.jsonl")))
+        .unwrap_or_default();
+    for line in log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|l| l["type"] == "tool_start")
+    {
+        walk_json_strings(&line["args"], &mut scan_str);
+    }
+    let total = found.len();
+    let mut out: Vec<String> = found
+        .into_iter()
+        .take(MAX_OUTSIDE_FILES)
+        .map(|(path, size)| format!("{} ({size} bytes)", path.display()))
+        .collect();
+    if total > MAX_OUTSIDE_FILES {
+        out.push(format!("and {} more", total - MAX_OUTSIDE_FILES));
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn format_checker_prompt(shown: &str, budget: usize, left: &End) -> String {
     let paths = if left.paths.is_empty() { "(none)".to_string() } else { left.paths.join("\n") };
     let commits = match left.commits.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         Some(c) => format!("\n\nCommits since start:\n{c}"),
         None => String::new(),
     };
+    let outside = if left.outside_files.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nOutside-project files referenced and present:\n{}", left.outside_files.join("\n"))
+    };
     format!(
-        "{}\nThe request:\n{}\n\nThe paths they created, changed or removed:\n{}{commits}\n\nWhat changed in their text files, cut short where long:\n{}\n\nTheir final message:\n{}",
-        RUN.replace("{dir}", shown),
+        "{}\nThe request:\n{}\n\nThe paths they created, changed or removed:\n{}{commits}{outside}\n\nWhat changed in their text files, cut short where long:\n{}\n\nTheir final message:\n{}",
+        RUN.replace("{dir}", shown).replace("{budget}", &budget.to_string()),
         left.task.trim_end(),
         paths,
         left.diff.trim_end(),
@@ -2030,9 +2911,11 @@ fn end(core: &Core, root: &Path, skip: &[PathBuf], start: &Start, mark: &Mark, a
     let snap = Arc::new(snapshot(root, tree, copy)?);
     let (paths, commits, diff) = summarize_changes(root, start, &snap.tree);
     let messages = open_max_core::sessions::load_messages(core, author).ok().flatten().unwrap_or_default();
+    let outside_files = collect_outside_files(core, root, skip, author, &task, &messages);
+    let author_stats = collect_author_stats(core, author, &messages);
     let last = messages.iter().rev().find(|m| m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
     let message = cut(last.and_then(|m| m.content.as_deref()).unwrap_or(""), MESSAGE_BYTES);
-    Ok(End { snap, paths, commits, diff, task, message, running: mark.running() })
+    Ok(End { snap, paths, commits, outside_files, diff, task, message, running: mark.running(), author_stats })
 }
 
 /// The URLs named in the commands of session `id`, from its event log.
@@ -2107,34 +2990,103 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let checks = std::env::temp_dir().join("openmax-check");
     let skip = vec![core.data_dir.clone(), checks.clone()];
     let mode = core.approval_mode(&project);
-    let begun = match mode {
+    let recovery_enabled = args.check_options.recovery
+        && std::env::var_os("OPENMAX_CHECK_NO_RECOVERY").is_none_or(|v| v != "1");
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let id = format!("{}-{nanos}", std::process::id());
+    let (dir, kept) = (checks.join(&id), core.data_dir.join("checks").join(&id));
+    let start_recovery_dir = kept.join("start-recovery");
+    let mut start_cleanup: Option<SnapshotCleanup> = None;
+    let (begun, mut start_recovery) = match mode {
         ApprovalMode::Auto => {
-            let (data_dir, root, skip, raw_prompt) = (core.data_dir.clone(), project.clone(), skip.clone(), args.prompts.concat());
+            let (data_dir, root, skip, raw_prompt, recovery_dir) = (
+                core.data_dir.clone(),
+                project.clone(),
+                skip.clone(),
+                args.prompts.concat(),
+                start_recovery_dir.clone(),
+            );
+            if recovery_enabled {
+                start_cleanup = Some(SnapshotCleanup::new(start_recovery_dir.clone()));
+            }
             match crate::until_stopped(args.quit.notified(), &mut None, move || {
                 let begun = start(&root, &skip)?;
                 if crate::signalled() {
                     return None;
                 }
-                Some((begun, open_max_core::templates::expand_user_input(&data_dir, &root, &raw_prompt)))
+                let expanded = open_max_core::templates::expand_user_input(&data_dir, &root, &raw_prompt);
+                let initial = if recovery_enabled {
+                    snapshot(&root, begun.tree.clone(), recovery_dir.join("tree"))
+                        .ok()
+                        .map(|snap| {
+                            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                            let canon_skip: Vec<PathBuf> = skip
+                                .iter()
+                                .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+                                .collect();
+                            let mut task_outside = BTreeSet::new();
+                            extract_outside_candidates_from_text(
+                                &expanded,
+                                &root,
+                                &canon_root,
+                                &skip,
+                                &canon_skip,
+                                &mut task_outside,
+                            );
+                            let strict_map: BTreeMap<PathBuf, bool> =
+                                task_outside.into_iter().map(|p| (p, true)).collect();
+                            let outside = snapshot_outside_paths(&strict_map, &recovery_dir.join("outside"));
+                            (Arc::new(snap), outside)
+                        })
+                } else {
+                    None
+                };
+                if crate::signalled() {
+                    return None;
+                }
+                Some((begun, expanded, initial))
             })
             .await
             {
-                Some(begun) if !crate::signalled() => begun,
-                _ => return crate::quit_status(),
+                Some(Some((begun, expanded, initial))) if !crate::signalled() => {
+                    if initial.is_none() {
+                        if let Some(cleanup) = start_cleanup.take() {
+                            cleanup.clean().await;
+                        }
+                    }
+                    (Some((begun, expanded)), initial)
+                }
+                Some(None) if !crate::signalled() => {
+                    if let Some(cleanup) = start_cleanup.take() {
+                        cleanup.clean().await;
+                    }
+                    (None, None)
+                }
+                _ => {
+                    if let Some(cleanup) = start_cleanup.take() {
+                        cleanup.clean().await;
+                    }
+                    return crate::quit_status();
+                }
             }
         }
-        _ => None,
+        _ => (None, None),
     };
-    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let id = format!("{}-{nanos}", std::process::id());
-    let (dir, kept) = (checks.join(&id), core.data_dir.join("checks").join(&id));
     let (authors, checkers) = (Mark::new(&kept, format!("{id}-author")), Mark::new(&kept, id.clone()));
     let held = begun.as_ref().and_then(|_| ensure_private_dir(&kept).ok()).and_then(|()| authors.hold());
     let mut author = None;
     let code = run_session(&core, &mut rx, &args, Some(&mut author)).await;
     Mark::release(held);
-    let (Some(author), true) = (author, code == 0 && !crate::signalled()) else { return code };
+    let (Some(author), true) = (author, code == 0 && !crate::signalled()) else {
+        if let Some(cleanup) = start_cleanup.take() {
+            cleanup.clean().await;
+        }
+        return code;
+    };
     let Some((begun, expanded_task)) = begun else {
+        if let Some(cleanup) = start_cleanup.take() {
+            cleanup.clean().await;
+        }
         match mode {
             ApprovalMode::Auto => eprintln!("openmax: check skipped: the project holds more than {MAX_FILES} files, or one of its directories could not be read"),
             mode => eprintln!("openmax: check skipped: the approval mode is {}, and the check runs commands only in auto", mode.as_str()),
@@ -2144,6 +3096,9 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     core.refresh_saved_approval_modes();
     let live_mode = core.approval_mode(&project);
     if live_mode != ApprovalMode::Auto {
+        if let Some(cleanup) = start_cleanup.take() {
+            cleanup.clean().await;
+        }
         eprintln!("openmax: check skipped: the approval mode is {}, and the check runs commands only in auto", live_mode.as_str());
         return code;
     }
@@ -2155,9 +3110,22 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         move || end(&core, &root, &skip, &begun, &mark, &author, task, copy)
     };
     let left = match crate::until_stopped(args.quit.notified(), &mut None, read).await {
-        Some(_) | None if crate::signalled() => return stopped(code),
-        None => return stopped(code),
+        Some(_) | None if crate::signalled() => {
+            if let Some(cleanup) = start_cleanup.take() {
+                cleanup.clean().await;
+            }
+            return stopped(code);
+        }
+        None => {
+            if let Some(cleanup) = start_cleanup.take() {
+                cleanup.clean().await;
+            }
+            return stopped(code);
+        }
         Some(Err(why)) => {
+            if let Some(cleanup) = start_cleanup.take() {
+                cleanup.clean().await;
+            }
             eprintln!("openmax: check skipped: {why}");
             return code;
         }
@@ -2169,30 +3137,43 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     if let Some(commits) = &left.commits {
         record["commits"] = json!(commits);
     }
+    if !left.outside_files.is_empty() {
+        record["outside_files"] = json!(left.outside_files);
+    }
 
-    // The checker: one bounded independent turn seeing the request, paths, commits, diff and final message.
+    // The checker: one bounded independent turn seeing the request, paths, commits, outside-project files, diff and final message.
     let shown = dir.display().to_string();
     let objections_path = dir.join("objections.jsonl");
-    let text = format_checker_prompt(&shown, &left);
+    let fast_path = left.author_stats.is_some_and(|s| s.is_clean_short());
+    let check_requests = if fast_path { CHECK_REQUESTS_FAST } else { CHECK_REQUESTS };
+    let text = format_checker_prompt(&shown, check_requests, &left);
+    let checker_effort_override = resolve_checker_effort(&core, args.check_options.effort, fast_path);
+    record["checker_requests"] = json!(check_requests);
     let held = checkers.hold();
-    let (was, mut checker) = (hold_requests(&core, CHECK_REQUESTS), None);
-    let checker_code = run_session(&core, &mut rx, &turn(&args, text, None), Some(&mut checker)).await;
-    // If the checker exhausted its request budget before writing any objections,
-    // grant one short warm-cache flush turn so confirmed findings are not lost.
-    if let Some(sid) = checker.clone().filter(|_| checker_code == 4 && !crate::signalled()) {
-        while core.is_running(&sid) && !crate::signalled() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut checker = None;
+    let effective_checker_effort = {
+        let settings_guard = CheckerSettingsGuard::enter(&core, check_requests, checker_effort_override);
+        let checker_code = run_session(&core, &mut rx, &turn(&args, text, None, true), Some(&mut checker)).await;
+        // If the checker exhausted its request budget before writing any objections,
+        // grant one short warm-cache flush turn so confirmed findings are not lost.
+        if let Some(sid) = checker.clone().filter(|_| checker_code == 4 && !crate::signalled()) {
+            while core.is_running(&sid) && !crate::signalled() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if !crate::signalled() && read_objections(&objections_path).trim().is_empty() {
+                let flush = format!(
+                    "Your verification budget ran out before any objections were written. Do not run new exploratory checks; append every failure you already confirmed to {shown}/objections.jsonl via bash using the required JSONL format, then reply with one line stating how many objections you wrote."
+                );
+                settings_guard.set_requests(2);
+                run_session(&core, &mut rx, &turn(&args, flush, Some(sid), true), None).await;
+            }
         }
-        if !crate::signalled() && read_objections(&objections_path).trim().is_empty() {
-            let flush = format!(
-                "Your verification budget ran out before any objections were written. Do not run new exploratory checks; append every failure you already confirmed to {shown}/objections.jsonl via bash using the required JSONL format, then reply with one line stating how many objections you wrote."
-            );
-            let _ = hold_requests(&core, 2);
-            run_session(&core, &mut rx, &turn(&args, flush, Some(sid)), None).await;
-        }
-    }
-    core.settings.lock().unwrap().max_agent_iterations = was;
+        settings_guard.effective_effort
+    };
     Mark::release(held);
+    if let Some(effort) = effective_checker_effort {
+        record["checker_effort"] = json!(effort.as_str());
+    }
     // If cancellation left the checker turn settling an in-flight write tool on
     // a blocking thread, wait for it to finish before restoring the snapshot.
     if let Some(session) = &checker {
@@ -2215,6 +3196,9 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         record["urls"] = json!(named);
     }
     if crate::signalled() {
+        if let Some(cleanup) = start_cleanup.take() {
+            cleanup.clean().await;
+        }
         save(&kept, &record);
         return stopped(code);
     }
@@ -2222,6 +3206,9 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let Some(objections) = crate::until_stopped(args.quit.notified(), &mut None, move || read_objections(&objections_path)).await
         .filter(|_| !crate::signalled())
     else {
+        if let Some(cleanup) = start_cleanup.take() {
+            cleanup.clean().await;
+        }
         save(&kept, &record);
         return stopped(code);
     };
@@ -2230,10 +3217,16 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let ended: Vec<&(i32, String)> = left.running.iter().filter(|(pid, _)| !alive(*pid)).collect();
     record["ended_while_checked"] = json!(ended);
     if crate::signalled() {
+        if let Some(cleanup) = start_cleanup.take() {
+            cleanup.clean().await;
+        }
         save(&kept, &record);
         return stopped(code);
     }
     if failures.is_empty() && ended.is_empty() {
+        if let Some(cleanup) = start_cleanup.take() {
+            cleanup.clean().await;
+        }
         eprintln!("openmax: check: the work stands as the author left it");
         let core = core.clone();
         let _ = crate::until_stopped(args.quit.notified(), &mut None, move || open_max_core::sessions::touch(&core, &author)).await;
@@ -2242,13 +3235,16 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     }
 
     // The hand-back: in the author's own session, with at most one deterministic
-    // re-verify follow-up if any previously reported command still fails.
+    // re-verify follow-up if any previously reported command still fails, and
+    // monotonic clean-slate recovery if that still fails.
     let message = handback(&failures, &readings, &ended);
     eprintln!("openmax: check: handing {} objection{} back to the author", failures.len(), if failures.len() == 1 { "" } else { "s" });
     record["handed_back"] = json!(message);
-    let mut final_code = run_session(&core, &mut rx, &turn(&args, message, Some(author.clone())), None).await;
+    let held = authors.hold();
+    let mut final_code = run_session(&core, &mut rx, &turn(&args, message, Some(author.clone()), false), None).await;
+    Mark::release(held);
     if !crate::signalled() && !failures.is_empty() {
-        let still_failing = last_look(
+        let (_passed_hb1, still_failing) = last_look(
             &core,
             &project,
             &author,
@@ -2276,9 +3272,11 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                     if still_failing.len() == 1 { "" } else { "s" }
                 );
                 record["second_handed_back"] = json!(reverify);
-                final_code = run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone())), None).await;
+                let held = authors.hold();
+                final_code = run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone()), false), None).await;
+                Mark::release(held);
                 if !crate::signalled() {
-                    let _ = last_look(
+                    let (passed_hb2, still_failing_2) = last_look(
                         &core,
                         &project,
                         &author,
@@ -2294,12 +3292,539 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                         "final",
                     )
                     .await;
+                    // Monotonic clean-slate recovery: ONLY when deterministic
+                    // failing commands remain after hand-back #2 and we have a
+                    // valid clean initial snapshot.
+                    if !crate::signalled()
+                        && !still_failing_2.is_empty()
+                        && matches!(final_code, 0 | 4)
+                    {
+                        if let Some((initial_snap, start_outside)) = start_recovery.take() {
+                            while core.is_running(&author) && !crate::signalled() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            if !crate::signalled() {
+                                // Re-score ALL original K commands on Attempt 1's actual
+                                // post-hand-back-#2 workspace when hand-back #2 only checked a
+                                // subset, so stale passes from hand-back #1 never inflate passed_1.
+                                let (passed_1, attempt1_failing) = if still_failing.len() == failures.len() {
+                                    (passed_hb2, still_failing_2)
+                                } else {
+                                    last_look(
+                                        &core,
+                                        &project,
+                                        &author,
+                                        &skip,
+                                        &checkers,
+                                        &kept,
+                                        &failures,
+                                        &args.quit,
+                                        &mut record,
+                                        "attempt1-full",
+                                        "attempt1 full re-run",
+                                        "attempt1_full_re_run",
+                                        "attempt1",
+                                    )
+                                    .await
+                                };
+                                if !crate::signalled() && !attempt1_failing.is_empty() {
+                                    final_code = run_clean_slate_recovery(
+                                        &core,
+                                        &mut rx,
+                                        &args,
+                                        &project,
+                                        &skip,
+                                        &kept,
+                                        &id,
+                                        &author,
+                                        &left.task,
+                                        &failures,
+                                        &attempt1_failing,
+                                        passed_1,
+                                        final_code,
+                                        initial_snap,
+                                        start_outside,
+                                        &mut start_cleanup,
+                                        &authors,
+                                        &checkers,
+                                        &mut record,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    if let Some(cleanup) = start_cleanup.take() {
+        cleanup.clean().await;
+    }
     save(&kept, &record);
     if crate::stopped_by_a_signal() { crate::quit_status() } else { final_code }
+}
+
+#[cold]
+#[inline(never)]
+fn format_recovery_prompt(task: &str, still_failing: &[Failure]) -> String {
+    let mut message = task.trim_end().to_string();
+    message.push_str(
+        "\n\n[prior attempt failed verification]\n\
+         A prior attempt at this task still failed the independent verification check(s) below after repair attempts, \
+         and the workspace has been reset to its clean initial state. \
+         Take a cleaner, simpler, genuinely different approach from scratch, and run every check below to prove exit 0 before stopping.",
+    );
+    push_failures(&mut message, still_failing);
+    message
+}
+
+#[cold]
+#[inline(never)]
+async fn restore_attempt1_state(
+    recovery_mark: Option<&Mark>,
+    project: &Path,
+    attempt1_snap: &Arc<Snapshot>,
+    attempt1_outside: &Arc<OutsideSnapshot>,
+    skip: &[PathBuf],
+) -> Vec<String> {
+    let (mark, root, snap, outside, skip) = (
+        recovery_mark.cloned(),
+        project.to_path_buf(),
+        attempt1_snap.clone(),
+        attempt1_outside.clone(),
+        skip.to_vec(),
+    );
+    tokio::task::spawn_blocking(move || {
+        if let Some(mark) = mark {
+            let _ = mark.stop();
+        }
+        let mut failed = restore_with_removed(&root, &snap, &skip).2;
+        failed.extend(outside.restore());
+        failed
+    })
+    .await
+    .unwrap_or_else(|_| vec![".".into()])
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+async fn run_clean_slate_recovery(
+    core: &Arc<Core>,
+    rx: &mut mpsc::UnboundedReceiver<AgentEventEnvelope>,
+    args: &HeadlessArgs,
+    project: &Path,
+    skip: &[PathBuf],
+    kept: &Path,
+    id: &str,
+    author: &str,
+    task: &str,
+    failures: &[Failure],
+    still_failing_2: &[Failure],
+    passed_1: usize,
+    attempt1_code: i32,
+    initial_snap: Arc<Snapshot>,
+    start_outside: Result<OutsideSnapshot, String>,
+    start_cleanup: &mut Option<SnapshotCleanup>,
+    authors: &Mark,
+    checkers: &Mark,
+    record: &mut Value,
+) -> i32 {
+    let k = failures.len();
+    let start_outside = match start_outside {
+        Ok(outside) => Arc::new(outside),
+        Err(why) => {
+            eprintln!("openmax: check: clean-slate recovery skipped: {why}");
+            record["recovery"] = json!({ "skipped": why, "kept": "attempt1" });
+            return attempt1_code;
+        }
+    };
+    let spool_path = kept.join("recovery-stdout.spool");
+    let mut recovery_spool = match OutputSpool::create(spool_path)
+        .or_else(|_| OutputSpool::create(std::env::temp_dir().join(format!("openmax-recovery-{id}.spool"))))
+    {
+        Ok(spool) => spool,
+        Err(e) => {
+            let why = format!("could not create recovery output spool: {e}");
+            eprintln!("openmax: check: clean-slate recovery skipped: {why}");
+            record["recovery"] = json!({ "skipped": why, "kept": "attempt1" });
+            return attempt1_code;
+        }
+    };
+
+    let attempt1_dir = kept.join("attempt1-end");
+    let mut attempt1_cleanup = SnapshotCleanup::new(attempt1_dir.clone());
+    let extra_outside: Vec<PathBuf> = start_outside.entries.keys().cloned().collect();
+    let take_attempt1 = {
+        let (core, root, skip, author, task, failures, copy) = (
+            core.clone(),
+            project.to_path_buf(),
+            skip.to_vec(),
+            author.to_string(),
+            task.to_string(),
+            failures.to_vec(),
+            attempt1_dir.clone(),
+        );
+        move || -> Result<(Snapshot, OutsideSnapshot), String> {
+            let tree = scan(&root, &skip, MAX_FILES)
+                .ok_or_else(|| "the project tree could not be listed".to_string())?;
+            let snap = snapshot(&root, tree, copy.join("tree"))?;
+            let outside_paths = collect_recovery_outside_paths(
+                &core,
+                &root,
+                &skip,
+                &author,
+                &task,
+                &failures,
+                &extra_outside,
+            );
+            let outside = snapshot_outside_paths(&outside_paths, &copy.join("outside"))?;
+            Ok((snap, outside))
+        }
+    };
+    let (attempt1_snap, attempt1_outside) =
+        match crate::until_stopped(args.quit.notified(), &mut None, take_attempt1).await {
+            Some(Ok((snap, outside))) if !crate::signalled() => (Arc::new(snap), Arc::new(outside)),
+            Some(Err(why)) => {
+                eprintln!("openmax: check: clean-slate recovery skipped: {why}");
+                record["recovery"] = json!({ "skipped": why, "kept": "attempt1" });
+                attempt1_cleanup.clean().await;
+                return attempt1_code;
+            }
+            _ => {
+                attempt1_cleanup.clean().await;
+                return attempt1_code;
+            }
+        };
+
+    // Stop any surviving detached processes started by Attempt 1 before resetting
+    // the workspace so they cannot rewrite files or answer Attempt 2's checks.
+    let stopped_attempt1 = {
+        let mark = authors.clone();
+        tokio::task::spawn_blocking(move || mark.stop()).await.unwrap_or_default()
+    };
+    if !stopped_attempt1.is_empty() {
+        eprintln!(
+            "openmax: check: stopped {} process{} from attempt 1 before clean-slate recovery",
+            stopped_attempt1.len(),
+            if stopped_attempt1.len() == 1 { "" } else { "es" }
+        );
+    }
+
+    // Reset the workspace and modified task outside-project files back to their
+    // clean initial state for Attempt 2.
+    let reset_failed = {
+        let (root, snap, outside, skip) = (
+            project.to_path_buf(),
+            initial_snap.clone(),
+            start_outside.clone(),
+            skip.to_vec(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut failed = restore_with_removed(&root, &snap, &skip).2;
+            failed.extend(outside.restore());
+            failed
+        })
+        .await
+        .unwrap_or_else(|_| vec![".".into()])
+    };
+    if let Some(cleanup) = start_cleanup.take() {
+        cleanup.clean().await;
+    }
+    if !reset_failed.is_empty() {
+        eprintln!(
+            "openmax: check: clean-slate recovery skipped: could not reset initial workspace ({})",
+            cut(&reset_failed.join(", "), 200).trim_end()
+        );
+        let restore_failed = restore_attempt1_state(
+            None,
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
+        if !restore_failed.is_empty() {
+            attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery fallback restore of attempt 1 failed ({}); backup kept in {}",
+                cut(&restore_failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "skipped": "initial_reset_failed",
+                "reset_failed": reset_failed,
+                "restore_failed": restore_failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            attempt1_cleanup.clean().await;
+            return 1;
+        }
+        record["recovery"] = json!({
+            "skipped": "initial_reset_failed",
+            "reset_failed": reset_failed,
+            "stopped_attempt1": stopped_attempt1,
+            "kept": "attempt1",
+        });
+        attempt1_cleanup.clean().await;
+        return attempt1_code;
+    }
+
+    eprintln!("openmax: check: clean-slate recovery starting attempt 2 ({passed_1}/{k} passed in attempt 1)");
+    let recovery_prompt = format_recovery_prompt(task, still_failing_2);
+    let recovery_mark = Mark::new(kept, format!("{id}-recovery"));
+    let held = recovery_mark.hold();
+    let mut recovery_sid = None;
+    let recovery_code = run_session_captured(
+        core,
+        rx,
+        &turn(args, recovery_prompt, None, false),
+        Some(&mut recovery_sid),
+        &mut recovery_spool,
+    )
+    .await;
+    Mark::release(held);
+
+    if let Some(sid) = &recovery_sid {
+        if core.is_running(sid) {
+            if crate::signalled() {
+                core.cancel(sid);
+                let mark = recovery_mark.clone();
+                let _ = tokio::task::spawn_blocking(move || mark.stop()).await;
+            }
+            while core.is_running(sid) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+
+    if crate::signalled() {
+        let failed = restore_attempt1_state(
+            Some(&recovery_mark),
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
+        if !failed.is_empty() {
+            attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery interrupted and restoring attempt 1 failed ({}); backup kept in {}",
+                cut(&failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "session": recovery_sid,
+                "passed_before": passed_1,
+                "total": k,
+                "restore_failed": failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            attempt1_cleanup.clean().await;
+            return 1;
+        }
+        attempt1_cleanup.clean().await;
+        return attempt1_code;
+    }
+
+    // If the recovery session could not be opened, immediately restore Attempt 1
+    // instead of scoring the empty reset tree against Attempt 1.
+    let Some(eval_session) = recovery_sid.as_deref() else {
+        let failed = restore_attempt1_state(
+            Some(&recovery_mark),
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
+        if !failed.is_empty() {
+            attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery could not open a session (exit {recovery_code}), and restoring attempt 1 failed ({}); backup kept in {}",
+                cut(&failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "session": Value::Null,
+                "launch_failed": true,
+                "launch_exit": recovery_code,
+                "passed_before": passed_1,
+                "total": k,
+                "restore_failed": failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            attempt1_cleanup.clean().await;
+            return 1;
+        }
+        let touch_core = core.clone();
+        let touch_author = author.to_string();
+        let _ = crate::until_stopped(args.quit.notified(), &mut None, move || {
+            open_max_core::sessions::touch(&touch_core, &touch_author)
+        })
+        .await;
+        eprintln!(
+            "openmax: check: clean-slate recovery could not open a session (exit {recovery_code}); restored attempt 1"
+        );
+        record["recovery"] = json!({
+            "session": Value::Null,
+            "launch_failed": true,
+            "launch_exit": recovery_code,
+            "passed_before": passed_1,
+            "total": k,
+            "stopped_attempt1": stopped_attempt1,
+            "kept": "attempt1",
+        });
+        attempt1_cleanup.clean().await;
+        return attempt1_code;
+    };
+
+    let (passed_2, _) = last_look(
+        core,
+        project,
+        eval_session,
+        skip,
+        checkers,
+        kept,
+        failures,
+        &args.quit,
+        record,
+        "recovery",
+        "recovery re-run",
+        "recovery_re_run",
+        "recovery",
+    )
+    .await;
+
+    if crate::signalled() {
+        let failed = restore_attempt1_state(
+            Some(&recovery_mark),
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
+        if !failed.is_empty() {
+            attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery interrupted and restoring attempt 1 failed ({}); backup kept in {}",
+                cut(&failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "session": recovery_sid,
+                "passed_before": passed_1,
+                "passed_after": passed_2,
+                "total": k,
+                "restore_failed": failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            attempt1_cleanup.clean().await;
+            return 1;
+        }
+        attempt1_cleanup.clean().await;
+        return attempt1_code;
+    }
+
+    let out_code = if passed_2 > passed_1 {
+        match recovery_spool.write_to_stdout() {
+            Ok(true) => {
+                eprintln!(
+                    "openmax: check: clean-slate recovery improved verification ({passed_1}/{k} -> {passed_2}/{k}); keeping attempt 2"
+                );
+                record["recovery"] = json!({
+                    "session": recovery_sid,
+                    "passed_before": passed_1,
+                    "passed_after": passed_2,
+                    "total": k,
+                    "stopped_attempt1": stopped_attempt1,
+                    "kept": "attempt2",
+                });
+                recovery_code
+            }
+            Ok(false) => {
+                record["recovery"] = json!({
+                    "session": recovery_sid,
+                    "passed_before": passed_1,
+                    "passed_after": passed_2,
+                    "total": k,
+                    "stopped_attempt1": stopped_attempt1,
+                    "kept": "attempt2",
+                });
+                141
+            }
+            Err(why) => {
+                eprintln!(
+                    "openmax: check: clean-slate recovery improved verification ({passed_1}/{k} -> {passed_2}/{k}), but replaying attempt 2 output failed: {why}"
+                );
+                record["recovery"] = json!({
+                    "session": recovery_sid,
+                    "passed_before": passed_1,
+                    "passed_after": passed_2,
+                    "total": k,
+                    "stopped_attempt1": stopped_attempt1,
+                    "output_error": why.to_string(),
+                    "kept": "attempt2",
+                });
+                1
+            }
+        }
+    } else {
+        let failed = restore_attempt1_state(
+            Some(&recovery_mark),
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
+        if !failed.is_empty() {
+            attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery did not beat attempt 1 ({passed_2}/{k} <= {passed_1}/{k}), and restoring attempt 1 failed ({}); backup kept in {}",
+                cut(&failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "session": recovery_sid,
+                "passed_before": passed_1,
+                "passed_after": passed_2,
+                "total": k,
+                "restore_failed": failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            1
+        } else {
+            let touch_core = core.clone();
+            let touch_author = author.to_string();
+            let _ = crate::until_stopped(args.quit.notified(), &mut None, move || {
+                open_max_core::sessions::touch(&touch_core, &touch_author)
+            })
+            .await;
+            eprintln!(
+                "openmax: check: clean-slate recovery did not beat attempt 1 ({passed_2}/{k} <= {passed_1}/{k}); restored attempt 1"
+            );
+            record["recovery"] = json!({
+                "session": recovery_sid,
+                "passed_before": passed_1,
+                "passed_after": passed_2,
+                "total": k,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "attempt1",
+            });
+            attempt1_code
+        }
+    };
+    attempt1_cleanup.clean().await;
+    out_code
 }
 
 /// Read the checker's `objections.jsonl` only if it is a regular file (never a
@@ -2359,13 +3884,15 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
         );
         let verdict = match kind.as_str() {
             _ if !objection.is_object() => "dropped: not a JSON object".to_string(),
-            "fails" | "missing" | "reading" if !quoted(task, &quote) => "dropped: its quote is not in the request".into(),
+            "reading" if !quoted_strict(task, &quote) => "dropped: its quote is not in the request".into(),
+            "fails" | "missing" if !quoted(task, &quote) => "dropped: its quote is not in the request".into(),
             "reading" if readings.len() < KEPT => {
                 readings.push(objection.clone());
                 "aside: a reading".into()
             }
             "reading" => "dropped: past the readings kept".into(),
-            "fails" | "missing" if command.trim().is_empty() || command.contains('\n') => "dropped: its command is not one line".into(),
+            "fails" | "missing" if command.trim().is_empty() || command.contains('\0') => "dropped: its command is empty".into(),
+            "fails" | "missing" if command.len() > MAX_COMMAND_BYTES => "dropped: its command is too long".into(),
             "fails" | "missing" if failures.len() >= KEPT || reruns >= RERUNS => "dropped: past the commands run again".into(),
             "fails" | "missing" => {
                 let ok = allowed(core, project, author, &command, mark, quit).await;
@@ -2430,10 +3957,15 @@ fn push_failures(message: &mut String, failures: &[Failure]) {
         };
         let quote = one_space(&field(objection, "quote"));
         let says = if quote.is_empty() { String::new() } else { format!(" The request says: \"{quote}\".") };
+        let cmd = field(objection, "command");
+        let cmd_block = if cmd.contains('\n') {
+            format!("```sh\n{}\n```\n{status}:", cmd.trim_end())
+        } else {
+            format!("`{cmd}` {status}:")
+        };
         message.push_str(&format!(
-            "\n\n{}.{says}\n`{}` {status}:\n```\n{}\n```\nThe check expected: {}",
+            "\n\n{}.{says}\n{cmd_block}\n```\n{}\n```\nThe check expected: {}",
             n + 1,
-            field(objection, "command"),
             output.trim_end(),
             one_space(&field(objection, "expected"))
         ));
@@ -2517,7 +4049,7 @@ async fn last_look(
     guard_key: &str,
     result_key: &str,
     end_label: &str,
-) -> Vec<Failure> {
+) -> (usize, Vec<Failure>) {
     let snap_dir = kept.join(format!("{end_label}-end"));
     let mut snap_cleanup = SnapshotCleanup::new(snap_dir.clone());
     let take = {
@@ -2528,9 +4060,9 @@ async fn last_look(
         Some(Ok(snap)) if !crate::signalled() => Arc::new(snap),
         Some(Err(why)) => {
             eprintln!("openmax: check: the commands were not run again: {why}");
-            return Vec::new();
+            return (0, Vec::new());
         }
-        _ => return Vec::new(),
+        _ => return (0, Vec::new()),
     };
     let mut passing = Vec::new();
     let mut still_failing = Vec::new();
@@ -2585,7 +4117,7 @@ async fn last_look(
         if failures.len() == 1 { "" } else { "s" }
     );
     record[result_key] = json!(passing);
-    still_failing
+    (now, still_failing)
 }
 
 #[cfg(test)]
@@ -2769,14 +4301,22 @@ mod tests {
     fn checker_prompt_and_limits_enforce_independent_verification() {
         assert_eq!(MAX_FILES, 50_000);
         assert_eq!(MAX_BYTES, 2u64 << 30);
+        assert_eq!(CHECK_REQUESTS, 6);
+        assert_eq!(CHECK_REQUESTS_FAST, 3);
         assert_eq!(RERUN_LIMIT, Duration::from_secs(120));
         assert!(RUN.contains("unverified claim"), "{RUN}");
         assert!(RUN.contains("do not reuse or trust the author's own test scripts"), "{RUN}");
-        assert!(RUN.contains("7 to 8 requests"), "{RUN}");
+        assert!(RUN.contains("{budget}-request budget"), "{RUN}");
+        assert!(RUN.contains("ONE comprehensive verification script"), "{RUN}");
+        assert!(RUN.contains("pre-existing test suite"), "{RUN}");
+        assert!(RUN.contains("passively reading diffs"), "{RUN}");
+        assert!(RUN.contains("never spend turns debugging broken scratch scripts"), "{RUN}");
         assert!(RUN.contains("{dir}/objections.jsonl"), "{RUN}");
         assert!(RUN.contains("via bash rather than write_file"), "{RUN}");
         assert!(RUN.contains("git branch or commit names"), "{RUN}");
         assert!(!RUN.contains("speculative"), "{RUN}");
+        // `{dir}` precedes `{budget}` so prefix matching up to `{dir}` carries no placeholder.
+        assert!(RUN.find("{dir}").unwrap() < RUN.find("{budget}").unwrap(), "{RUN}");
     }
 
     #[test]
@@ -3009,13 +4549,16 @@ mod tests {
             snap: Arc::new(snap),
             paths,
             commits,
+            outside_files: Vec::new(),
             diff,
             task: "update version".into(),
             message: "done".into(),
             running: Vec::new(),
+            author_stats: None,
         };
-        let prompt = format_checker_prompt("/tmp/chk", &end);
+        let prompt = format_checker_prompt("/tmp/chk", CHECK_REQUESTS, &end);
         assert!(!prompt.contains("Commits since start:"), "{prompt}");
+        assert!(prompt.contains("6-request budget"), "{prompt}");
 
         // Checker mutates source, drops a stray file, and creates a new `.pytest_cache`.
         std::fs::write(dir.join("src/index.ts"), "broken").unwrap();
@@ -3086,12 +4629,15 @@ mod tests {
             snap: Arc::new(snap),
             paths,
             commits,
+            outside_files: Vec::new(),
             diff,
             task: "return 42".into(),
             message: "committed".into(),
             running: Vec::new(),
+            author_stats: None,
         };
-        let prompt = format_checker_prompt("/tmp/chk", &end);
+        let prompt = format_checker_prompt("/tmp/chk", CHECK_REQUESTS_FAST, &end);
+        assert!(prompt.contains("3-request budget"), "{prompt}");
         assert!(prompt.contains("Commits since start:\n") && prompt.contains("feat: update answer"), "{prompt}");
         assert!(prompt.find("Commits since start:").unwrap() < prompt.find("What changed in their text files").unwrap());
 
@@ -3255,5 +4801,476 @@ mod tests {
         assert!(msg.contains("`cat out.txt; grep -q 42 out.txt` exited with status 1 and printed:\n```\n41\n```"), "{msg}");
         assert!(msg.contains("`sleep 200` timed out and printed:\n```\nstep 1 ok\nwaiting on lock...\n```"), "{msg}");
         assert!(msg.contains("Fix every remaining defect"), "{msg}");
+    }
+
+    #[test]
+    fn relaxed_quote_and_multiline_and_outside_files_and_recovery_prompt() {
+        // Token-overlap quote matching accepts minor paraphrases (>= 60% of >= 3-char tokens, min 2),
+        // while `quoted_strict` (used for "reading" objections) still requires substring order.
+        let task = "Save the resulting JSON array to /tmp/results.json, sorted by timestamp.";
+        assert!(quoted(task, "save resulting json array in /tmp/results.json sorted by timestamp"));
+        assert!(!quoted_strict(task, "save resulting json array in /tmp/results.json sorted by timestamp"));
+        assert!(!quoted(task, "the moon"), "unrelated quote must still be rejected");
+        assert!(!quoted(task, "unrelated banana orange"));
+
+        // Hardened prompts include anti-rationalization and anti-unfixed clauses.
+        assert!(RUN.contains("benign race"), "{RUN}");
+        assert!(RUN.contains("outside-project paths"), "{RUN}");
+        assert!(HANDBACK.contains("valid bug, left unchanged"), "{HANDBACK}");
+
+        // Multi-line command renders cleanly in fenced block in recovery prompt.
+        let multi = vec![(
+            json!({
+                "quote": "return 42",
+                "command": "python3 - <<'EOF'\nimport sys\nprint('got 41')\nsys.exit(1)\nEOF",
+                "expected": "42",
+                "observed": "got 41",
+                "kind": "fails"
+            }),
+            FailOutcome::Exited(1),
+            "got 41\n".to_string(),
+        )];
+        let rec = format_recovery_prompt("Compute the answer and write 42 to out.txt.", &multi);
+        assert!(rec.starts_with("Compute the answer and write 42 to out.txt."), "{rec}");
+        assert!(rec.contains("[prior attempt failed verification]"), "{rec}");
+        assert!(rec.contains("```sh\npython3 - <<'EOF'"), "{rec}");
+        assert!(rec.contains("got 41"), "{rec}");
+
+        // Outside-project regular file extraction ignores project files and missing paths.
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("openmax-outside-unit-{}-{nanos}", std::process::id()));
+        let proj = base.join("proj");
+        let skip_dir = base.join("skip");
+        let outside = base.join("deliverable.json");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&skip_dir).unwrap();
+        std::fs::write(proj.join("inside.txt"), "in").unwrap();
+        std::fs::write(skip_dir.join("hidden.txt"), "skip").unwrap();
+        std::fs::write(&outside, "{\"ok\":true}\n").unwrap();
+
+        let canon_proj = std::fs::canonicalize(&proj).unwrap();
+        let canon_skip = vec![std::fs::canonicalize(&skip_dir).unwrap()];
+        let mut found = BTreeMap::new();
+        let sample = format!(
+            "echo ok > '{}' && cat {} && cat {} && cat /tmp/nonexistent-openmax-xyz-99999.txt",
+            outside.display(),
+            proj.join("inside.txt").display(),
+            skip_dir.join("hidden.txt").display(),
+        );
+        extract_outside_paths_from_text(&sample, &proj, &canon_proj, std::slice::from_ref(&skip_dir), &canon_skip, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found.get(&outside), Some(&12));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn author_stats_and_fast_path_adapt_budget_and_checker_effort() {
+        assert!(AuthorStats { requests: 1, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
+        assert!(AuthorStats { requests: 12, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
+        assert!(!AuthorStats { requests: 0, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
+        assert!(!AuthorStats { requests: 13, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
+        assert!(!AuthorStats { requests: 5, cuts: 1, compactions: 0, images: 0 }.is_clean_short());
+        assert!(!AuthorStats { requests: 5, cuts: 0, compactions: 1, images: 0 }.is_clean_short());
+        assert!(!AuthorStats { requests: 5, cuts: 0, compactions: 0, images: 1 }.is_clean_short());
+
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let data = std::env::temp_dir().join(format!("openmax-check-stats-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.base_url = "https://api.example/v1".into();
+            s.api_key = Some("test-key".into());
+            s.model = "test-model".into();
+            s.context_tokens = Some(128_000);
+            s.reasoning_effort = Some(ReasoningEffort::High);
+        }
+        assert_eq!(resolve_checker_effort(&core, None, true), Some(Some(ReasoningEffort::Low)));
+        assert_eq!(resolve_checker_effort(&core, None, false), Some(Some(ReasoningEffort::Medium)));
+        assert_eq!(
+            resolve_checker_effort(&core, Some(Some(ReasoningEffort::High)), true),
+            None,
+            "explicit --check-effort matching author stays unchanged"
+        );
+        assert_eq!(
+            resolve_checker_effort(&core, Some(Some(ReasoningEffort::Medium)), true),
+            Some(Some(ReasoningEffort::Medium)),
+            "explicit --check-effort medium overrides fast-path low"
+        );
+
+        let sid = open_max_core::sessions::create(&core, data.display().to_string()).unwrap().id;
+        assert_eq!(collect_author_stats(&core, &sid, &[]), None, "no usage.jsonl defaults to None");
+        open_max_core::sessions::append_usage(
+            &core,
+            &sid,
+            &open_max_core::sessions::TokenUsage {
+                ts: 1,
+                prompt_tokens: 1_000,
+                completion_tokens: 200,
+                cached_tokens: None,
+                cache_write_tokens: None,
+            },
+        );
+        let clean = collect_author_stats(&core, &sid, &[]).expect("usage recorded");
+        assert_eq!(clean, AuthorStats { requests: 1, cuts: 0, compactions: 0, images: 0 });
+        assert!(clean.is_clean_short());
+
+        // Cut, compaction, and image events each mark the author turn risky (disabling fast path).
+        let events_path = data.join("sessions").join(format!("{sid}.events.jsonl"));
+        std::fs::write(
+            &events_path,
+            concat!(
+                "{\"format\":\"openmax-events/1\"}\n",
+                "{\"type\":\"harness_note\",\"call_id\":\"\",\"text\":\"[reply cut: it reached max_tokens (4096)]\"}\n",
+                "{\"type\":\"compacted\",\"tokens_before\":50000,\"tokens_after\":10000,\"compacted_messages\":8}\n",
+                "{\"type\":\"tool_end\",\"call_id\":\"c1\",\"ok\":true,\"output\":\"pic.png: image/png, 10x10, 40 bytes, shown to you as an image\"}\n"
+            ),
+        )
+        .unwrap();
+        let risky = collect_author_stats(&core, &sid, &[]).expect("usage recorded");
+        assert_eq!(risky, AuthorStats { requests: 1, cuts: 1, compactions: 1, images: 1 });
+        assert!(!risky.is_clean_short());
+
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// Graphify finding: when opening the recovery session fails, clean-slate
+    /// recovery MUST restore Attempt 1 immediately instead of scoring the empty
+    /// reset tree (which might pass checks that Attempt 1 broke) and discarding
+    /// Attempt 1's repaired workspace.
+    #[tokio::test]
+    async fn clean_slate_recovery_restores_attempt1_when_session_launch_fails() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("openmax-rec-launch-fail-{}-{nanos}", std::process::id()));
+        let project = base.join("proj");
+        let data = base.join("data");
+        let kept = data.join("checks").join("t1");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+
+        // Clean initial workspace PASSES `grep -q ok a.txt`.
+        std::fs::write(project.join("a.txt"), "ok\n").unwrap();
+        let initial_tree = scan(&project, &[], MAX_FILES).unwrap();
+        let initial_snap = Arc::new(snapshot(&project, initial_tree, kept.join("start-recovery/tree")).unwrap());
+        let mut start_cleanup = Some(SnapshotCleanup::new(kept.join("start-recovery")));
+
+        // Attempt 1 workspace FAILS `grep -q ok a.txt` (passed_1 = 0), but holds
+        // repaired work in `repaired.txt` that must not be discarded.
+        std::fs::write(project.join("a.txt"), "broken\n").unwrap();
+        std::fs::write(project.join("repaired.txt"), "keep-attempt1\n").unwrap();
+
+        let (core, mut rx) = Core::new(data.clone()).unwrap();
+        let core = Arc::new(core);
+        open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+        let author = open_max_core::sessions::create(&core, project.display().to_string()).unwrap().id;
+        // Corrupt sessions/index.json so `sessions::create` fails when recovery tries to open Attempt 2.
+        std::fs::write(data.join("sessions").join("index.json"), "{corrupt").unwrap();
+
+        let args = HeadlessArgs {
+            prompts: vec!["ensure a.txt has ok".into()],
+            project: project.clone(),
+            continue_session: false,
+            session: None,
+            json: false,
+            second_look: true,
+            check_options: CheckOptions::default(),
+            internal_checker: false,
+            quit: Arc::new(Notify::new()),
+        };
+        let failures: Vec<Failure> = vec![(
+            json!({
+                "quote": "ensure a.txt has ok",
+                "command": "grep -q ok a.txt",
+                "expected": "ok in a.txt",
+                "observed": "broken",
+                "kind": "fails"
+            }),
+            FailOutcome::Exited(1),
+            "broken\n".into(),
+        )];
+        let authors = Mark::new(&kept, "t1-author".into());
+        let checkers = Mark::new(&kept, "t1".into());
+        let mut record = json!({});
+
+        let code = run_clean_slate_recovery(
+            &core,
+            &mut rx,
+            &args,
+            &project,
+            std::slice::from_ref(&data),
+            &kept,
+            "t1",
+            &author,
+            "ensure a.txt has ok",
+            &failures,
+            &failures,
+            0,
+            0,
+            initial_snap,
+            Ok(OutsideSnapshot::default()),
+            &mut start_cleanup,
+            &authors,
+            &checkers,
+            &mut record,
+        )
+        .await;
+
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read_to_string(project.join("repaired.txt")).unwrap(), "keep-attempt1\n");
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "broken\n");
+        assert_eq!(record["recovery"]["launch_failed"], true, "{record}");
+        assert_eq!(record["recovery"]["kept"], "attempt1", "{record}");
+        assert!(record.get("recovery_re_run").is_none(), "must not score reset tree on launch failure: {record}");
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Greptile findings #3 & #6:
+    /// - When a referenced outside-project deliverable cannot be safely snapshotted
+    ///   (e.g. a directory in `/tmp`), recovery skips cleanly without touching the tree.
+    /// - When restoring Attempt 1 fails (either during losing Attempt 2 restore or
+    ///   fallback restore after a failed initial reset), recovery records the failed
+    ///   paths, keeps the backup, sets `kept: "mixed"`, and returns non-zero (`1`).
+    #[tokio::test]
+    async fn clean_slate_recovery_skips_unrestorable_outside_and_fails_nonzero_on_restore_error() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("openmax-rec-restore-err-{}-{nanos}", std::process::id()));
+        let project = base.join("proj");
+        let data = base.join("data");
+        let kept = data.join("checks").join("t2");
+        let outside_dir = std::env::temp_dir().join(format!("openmax-outside-unrestorable-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // 1. Un-snapshottable outside directory in /tmp skips recovery cleanly.
+        let strict_map: BTreeMap<PathBuf, bool> = [(outside_dir.clone(), true)].into_iter().collect();
+        let outside_res = snapshot_outside_paths(&strict_map, &kept.join("start-outside"));
+        assert!(outside_res.is_err(), "directory in /tmp must refuse snapshot: {outside_res:?}");
+
+        std::fs::write(project.join("a.txt"), "initial\n").unwrap();
+        let initial_tree = scan(&project, &[], MAX_FILES).unwrap();
+        let initial_snap = Arc::new(snapshot(&project, initial_tree, kept.join("start-recovery/tree")).unwrap());
+        let mut start_cleanup = Some(SnapshotCleanup::new(kept.join("start-recovery")));
+        std::fs::write(project.join("a.txt"), "attempt1\n").unwrap();
+
+        let (core, mut rx) = Core::new(data.clone()).unwrap();
+        let core = Arc::new(core);
+        open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+        let author = open_max_core::sessions::create(&core, project.display().to_string()).unwrap().id;
+        let args = HeadlessArgs {
+            prompts: vec![format!("write into {}", outside_dir.display())],
+            project: project.clone(),
+            continue_session: false,
+            session: None,
+            json: false,
+            second_look: true,
+            check_options: CheckOptions::default(),
+            internal_checker: false,
+            quit: Arc::new(Notify::new()),
+        };
+        let failures: Vec<Failure> = vec![(
+            json!({
+                "quote": "write into",
+                "command": "false",
+                "expected": "pass",
+                "observed": "fail",
+                "kind": "fails"
+            }),
+            FailOutcome::Exited(1),
+            "fail\n".into(),
+        )];
+        let authors = Mark::new(&kept, "t2-author".into());
+        let checkers = Mark::new(&kept, "t2".into());
+        let mut record = json!({});
+
+        let skip_code = run_clean_slate_recovery(
+            &core,
+            &mut rx,
+            &args,
+            &project,
+            std::slice::from_ref(&data),
+            &kept,
+            "t2",
+            &author,
+            &args.prompts[0],
+            &failures,
+            &failures,
+            0,
+            0,
+            initial_snap.clone(),
+            outside_res,
+            &mut start_cleanup,
+            &authors,
+            &checkers,
+            &mut record,
+        )
+        .await;
+        assert_eq!(skip_code, 0);
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "attempt1\n");
+        assert!(record["recovery"]["skipped"].as_str().is_some(), "{record}");
+        assert_eq!(record["recovery"]["kept"], "attempt1", "{record}");
+
+        // 2. OutsideSnapshot::restore returns failed paths when parent becomes a regular file (ENOTDIR, fails even as root).
+        let sub_dir = outside_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let report = sub_dir.join("report.json");
+        std::fs::write(&report, "{\"v\":1}\n").unwrap();
+        let snap_outside = snapshot_outside_paths(
+            &[(report.clone(), true)].into_iter().collect(),
+            &kept.join("outside-snap"),
+        )
+        .unwrap();
+        // Replace `sub` directory with a regular file so restoring `sub/report.json` fails cleanly with ENOTDIR.
+        std::fs::remove_dir_all(&sub_dir).unwrap();
+        std::fs::write(&sub_dir, "blocking-file").unwrap();
+        let failed = snap_outside.restore();
+        assert_eq!(failed, vec![report.display().to_string()]);
+
+        // 3. Fallback restore after failed initial reset: delete initial_snap's backup for `a.txt`
+        // so initial reset fails, and verify fallback restore succeeds cleanly (returning attempt1_code)
+        // when Attempt 1 is restorable, and fails non-zero (1, kept: "mixed") when restore fails.
+        std::fs::remove_file(initial_snap.copy.join("a.txt")).unwrap();
+        let mut record_reset = json!({});
+        let reset_code = run_clean_slate_recovery(
+            &core,
+            &mut rx,
+            &args,
+            &project,
+            std::slice::from_ref(&data),
+            &kept,
+            "t2-reset",
+            &author,
+            "plain task",
+            &failures,
+            &failures,
+            0,
+            0,
+            initial_snap.clone(),
+            Ok(OutsideSnapshot::default()),
+            &mut start_cleanup,
+            &authors,
+            &checkers,
+            &mut record_reset,
+        )
+        .await;
+        assert_eq!(reset_code, 0, "{record_reset}");
+        assert_eq!(record_reset["recovery"]["skipped"], "initial_reset_failed", "{record_reset}");
+        assert_eq!(record_reset["recovery"]["kept"], "attempt1", "{record_reset}");
+
+        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(outside_dir);
+    }
+
+    /// Greptile P1: `OutsideSnapshot::restore` must NEVER overwrite unrelated
+    /// files when Attempt 2 replaces a tracked outside file with a hard link
+    /// (to a different-content or same-content victim) or replaces an
+    /// intermediate parent directory with a symlink (for both `File` and
+    /// `Absent` entries).
+    #[cfg(unix)]
+    #[test]
+    fn outside_snapshot_restore_never_overwrites_hardlink_or_symlink_parent_targets() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("openmax-outside-link-safety-{}-{nanos}", std::process::id()));
+        let backup_dir = root.join("backups");
+        let work_dir = root.join("output");
+        let victim_dir = root.join("victim");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&victim_dir).unwrap();
+
+        // 1. Hard-link replacement (different content AND same content):
+        // rollback replaces the tracked path with a fresh inode without
+        // mutating the hard-link victim inode.
+        let report = work_dir.join("report.json");
+        let same_report = work_dir.join("same.json");
+        std::fs::write(&report, "{\"v\":1}\n").unwrap();
+        std::fs::write(&same_report, "{\"v\":1}\n").unwrap();
+        let snap = snapshot_outside_paths(
+            &[(report.clone(), true), (same_report.clone(), true)].into_iter().collect(),
+            &backup_dir.join("hardlink"),
+        )
+        .unwrap();
+
+        let victim_diff = victim_dir.join("victim-diff.txt");
+        let victim_same = victim_dir.join("victim-same.txt");
+        std::fs::write(&victim_diff, "PRECIOUS_VICTIM_CONTENT\n").unwrap();
+        std::fs::write(&victim_same, "{\"v\":1}\n").unwrap();
+        std::fs::remove_file(&report).unwrap();
+        std::fs::remove_file(&same_report).unwrap();
+        std::fs::hard_link(&victim_diff, &report).unwrap();
+        std::fs::hard_link(&victim_same, &same_report).unwrap();
+
+        let failed = snap.restore();
+        assert!(failed.is_empty(), "hard-link rollback should succeed cleanly: {failed:?}");
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "{\"v\":1}\n");
+        assert_eq!(
+            std::fs::read_to_string(&victim_diff).unwrap(),
+            "PRECIOUS_VICTIM_CONTENT\n",
+            "rollback must NEVER truncate or overwrite hard-link victim"
+        );
+        assert_ne!(
+            file_id(&std::fs::symlink_metadata(&same_report).unwrap()),
+            file_id(&std::fs::symlink_metadata(&victim_same).unwrap()),
+            "same-content hard-link swap must be decoupled to a fresh inode"
+        );
+
+        // 2. Parent directory replaced by a symlink (File entry):
+        // rollback refuses to traverse the symlink, leaves victim_dir/report.json
+        // untouched, and reports the tracked path as failed.
+        let symlink_sub = root.join("sub_file");
+        std::fs::create_dir_all(&symlink_sub).unwrap();
+        let tracked_in_sub = symlink_sub.join("report.json");
+        std::fs::write(&tracked_in_sub, "{\"saved\":true}\n").unwrap();
+        let snap_parent = snapshot_outside_paths(
+            &[(tracked_in_sub.clone(), true)].into_iter().collect(),
+            &backup_dir.join("symlink-parent"),
+        )
+        .unwrap();
+        let victim_in_dir = victim_dir.join("report.json");
+        std::fs::write(&victim_in_dir, "UNRELATED_VICTIM_IN_DIR\n").unwrap();
+        std::fs::remove_dir_all(&symlink_sub).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &symlink_sub).unwrap();
+
+        let failed_parent = snap_parent.restore();
+        assert_eq!(
+            failed_parent,
+            vec![tracked_in_sub.display().to_string()],
+            "symlinked parent directory must fail restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_in_dir).unwrap(),
+            "UNRELATED_VICTIM_IN_DIR\n",
+            "rollback must NEVER write through a symlinked parent directory"
+        );
+
+        // 3. Parent directory replaced by a symlink (Absent entry):
+        // rollback refuses to delete victim_dir/keep.txt through the symlink
+        // and reports the tracked path as failed.
+        let absent_sub = root.join("sub_absent");
+        std::fs::create_dir_all(&absent_sub).unwrap();
+        let tracked_absent = absent_sub.join("keep.txt");
+        let snap_absent = snapshot_outside_paths(
+            &[(tracked_absent.clone(), true)].into_iter().collect(),
+            &backup_dir.join("symlink-absent"),
+        )
+        .unwrap();
+        let victim_keep = victim_dir.join("keep.txt");
+        std::fs::write(&victim_keep, "DO_NOT_DELETE\n").unwrap();
+        std::fs::remove_dir_all(&absent_sub).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &absent_sub).unwrap();
+
+        let failed_absent = snap_absent.restore();
+        assert_eq!(
+            failed_absent,
+            vec![tracked_absent.display().to_string()],
+            "symlinked parent directory on Absent entry must fail restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_keep).unwrap(),
+            "DO_NOT_DELETE\n",
+            "Absent rollback must NEVER delete through a symlinked parent directory"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

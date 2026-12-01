@@ -25,6 +25,12 @@ pub struct HeadlessArgs {
     pub json: bool,
     /// `--second-look`: an independent check of the finished work (`check`).
     pub second_look: bool,
+    /// Options for `--second-look` (`--check-effort`, `--no-recovery`).
+    pub check_options: crate::check::CheckOptions,
+    /// True for the internal checker session(s) launched by `--second-look` so
+    /// their bounded `Done` events (e.g. `max_iterations` from `CHECK_REQUESTS`)
+    /// never overwrite the author's clean `stop_reason` in headless JSON output.
+    pub(crate) internal_checker: bool,
     /// Notified on a quit signal (see `watch_quit_signals`).
     pub quit: Arc<Notify>,
 }
@@ -70,6 +76,33 @@ pub(crate) async fn run_session(
     args: &HeadlessArgs,
     opened: Option<&mut Option<String>>,
 ) -> i32 {
+    run_session_inner(core, core_rx, args, opened, None).await
+}
+
+/// Like `run_session`, but spools stdout bytes to a disk-backed `OutputSpool`
+/// so `--second-look` clean-slate recovery can emit Attempt 2's full output
+/// (including multi-MiB JSONL streams and the final `Done` record) only if it
+/// strictly improves verification over Attempt 1.
+#[cold]
+#[inline(never)]
+pub(crate) async fn run_session_captured(
+    core: &Arc<Core>,
+    core_rx: &mut mpsc::UnboundedReceiver<AgentEventEnvelope>,
+    args: &HeadlessArgs,
+    opened: Option<&mut Option<String>>,
+    capture: &mut OutputSpool,
+) -> i32 {
+    run_session_inner(core, core_rx, args, opened, Some(capture)).await
+}
+
+#[inline(never)]
+async fn run_session_inner(
+    core: &Arc<Core>,
+    core_rx: &mut mpsc::UnboundedReceiver<AgentEventEnvelope>,
+    args: &HeadlessArgs,
+    opened: Option<&mut Option<String>>,
+    mut capture: Option<&mut OutputSpool>,
+) -> i32 {
     let project_key = args.project.display().to_string();
 
     // Finding or creating the session waits on the session index lock.
@@ -90,7 +123,7 @@ pub(crate) async fn run_session(
     let code = if stop_by.is_some() {
         crate::quit_status()
     } else {
-        run_prompts(core, core_rx, &session_id, args, &mut stop_by).await
+        run_prompts(core, core_rx, &session_id, args, &mut stop_by, &mut capture).await
     };
     // A run whose every turn ended before anything was persisted (an endpoint
     // that never resolved, a prompt a gate refused) leaves an index entry with
@@ -143,6 +176,7 @@ async fn run_prompts(
     session_id: &str,
     args: &HeadlessArgs,
     stop_by: &mut Option<Instant>,
+    capture: &mut Option<&mut OutputSpool>,
 ) -> i32 {
     let project = &args.project;
     let mut exit_code = 0i32;
@@ -187,7 +221,7 @@ async fn run_prompts(
         }
 
         let mut saw_tokens = false;
-        let turn_exit = run_turn_events(core, core_rx, session_id, args, &mut saw_tokens, &mut stdout, &mut stderr, stop_by).await;
+        let turn_exit = run_turn_events(core, core_rx, session_id, args, &mut saw_tokens, &mut stdout, &mut stderr, stop_by, capture).await;
         if turn_exit != 0 {
             exit_code = turn_exit;
             // Stop the multi-turn chain on hard failure so later prompts do not
@@ -222,6 +256,7 @@ async fn run_turn_events(
     stdout: &mut io::Stdout,
     stderr: &mut io::Stderr,
     stop_by: &mut Option<Instant>,
+    capture: &mut Option<&mut OutputSpool>,
 ) -> i32 {
     let json = args.json;
     // Whether this turn's error line is already on stderr.
@@ -276,9 +311,14 @@ async fn run_turn_events(
         }
 
         if json {
-            // The line `--stdio` frames for the same event, byte for byte.
-            if let Ok(line) = env.to_json_line() {
-                lost |= !put(stdout, format_args!("{line}\n"));
+            // Suppress the internal checker's `Done` envelope so its bounded
+            // request cap (`max_iterations`) never overwrites the author's
+            // clean `"stop"` `stop_reason` in headless JSON output.
+            if !(args.internal_checker && matches!(&env.event, AgentEvent::Done { .. })) {
+                // The line `--stdio` frames for the same event, byte for byte.
+                if let Ok(line) = env.to_json_line() {
+                    lost |= !put_out(stdout, capture, format_args!("{line}\n"));
+                }
             }
         }
 
@@ -309,15 +349,19 @@ async fn run_turn_events(
             }
             AgentEvent::Done { stop_reason } => {
                 if !json {
-                    lost |= !put(stdout, format_args!("\n"));
+                    if !args.internal_checker {
+                        lost |= !put_out(stdout, capture, format_args!("\n"));
+                    }
                     // A failed turn already printed its error line; a
                     // "stopped (error)" after it would only repeat it.
                     let reported = stop_reason == "error" && error_printed;
                     if stop_reason == "max_iterations" {
-                        let cap = core.settings.lock().unwrap().max_agent_iterations;
-                        let how = if core.run_only("max_agent_iterations") { "--max-agent-iterations set it for this run. Run openmax --continue -p \"<follow-up>\" to continue" }
-                            else { "Run openmax --continue -p \"<follow-up>\" to continue, after raising max_agent_iterations in settings.json if it needs more rounds" };
-                        let _ = writeln!(stderr, "openmax: stopped (max_iterations): {}", iteration_cap_note(cap, how));
+                        if !args.internal_checker {
+                            let cap = core.settings.lock().unwrap().max_agent_iterations;
+                            let how = if core.run_only("max_agent_iterations") { "--max-agent-iterations set it for this run. Run openmax --continue -p \"<follow-up>\" to continue" }
+                                else { "Run openmax --continue -p \"<follow-up>\" to continue, after raising max_agent_iterations in settings.json if it needs more rounds" };
+                            let _ = writeln!(stderr, "openmax: stopped (max_iterations): {}", iteration_cap_note(cap, how));
+                        }
                     } else if stop_reason == "budget_exhausted" {
                         let by = if core.run_only("max_agent_tokens") { "--max-agent-tokens for this run" } else { "max_agent_tokens in settings.json" };
                         let _ = writeln!(stderr, "openmax: stopped (budget_exhausted): the next request would not fit in the turn's ceiling of {} tokens, set by {by}. Run openmax --continue -p \"<follow-up>\" to continue, with a higher ceiling if it needs more",
@@ -352,14 +396,14 @@ async fn run_turn_events(
             _ if json => {}
             AgentEvent::Token { text } => {
                 *saw_tokens = true;
-                lost |= !put(stdout, format_args!("{text}"));
+                lost |= !put_out(stdout, capture, format_args!("{text}"));
             }
             AgentEvent::MessageDone { text } => {
                 if !text.is_empty() {
                     // Some backends only deliver the final message (no stream).
                     let unprinted = if *saw_tokens { "" } else { text.as_str() };
                     let end = if text.ends_with('\n') { "" } else { "\n" };
-                    lost |= !put(stdout, format_args!("{unprinted}{end}"));
+                    lost |= !put_out(stdout, capture, format_args!("{unprinted}{end}"));
                     *saw_tokens = false;
                 }
             }
@@ -392,7 +436,7 @@ async fn run_turn_events(
             }
             AgentEvent::Retry { attempt, max_attempts, reason } => {
                 // A cut reply's text stays printed; the fresh one starts on its own line.
-                if std::mem::take(saw_tokens) { lost |= !put(stdout, format_args!("\n")); }
+                if std::mem::take(saw_tokens) { lost |= !put_out(stdout, capture, format_args!("\n")); }
                 let _ = writeln!(stderr, "openmax: {}; retrying ({attempt} of {max_attempts})", one_line(reason));
             }
             AgentEvent::CompactionSkipped { reason } => {
@@ -486,6 +530,82 @@ async fn watch_output(quit: Arc<Notify>) {
 /// inherited in non-blocking mode answers a full pipe with WouldBlock, so
 /// the write waits until the pipe has room and finishes, as a blocking
 /// write does (`Waiting`).
+/// Disk-backed capture sink for headless output so `--second-look` recovery
+/// preserves arbitrarily large JSONL or text streams without mid-record
+/// truncation and removes its temp file on drop.
+pub(crate) struct OutputSpool {
+    path: PathBuf,
+    writer: io::BufWriter<std::fs::File>,
+    write_error: Option<String>,
+}
+
+impl OutputSpool {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn create(path: PathBuf) -> io::Result<Self> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.open(&path)?;
+        Ok(Self { path, writer: io::BufWriter::with_capacity(64 << 10, file), write_error: None })
+    }
+
+    fn write_fmt(&mut self, args: std::fmt::Arguments) {
+        if self.write_error.is_some() {
+            return;
+        }
+        if let Err(e) = self.writer.write_fmt(args) {
+            self.write_error = Some(e.to_string());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn flush_to<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if let Some(why) = &self.write_error {
+            return Err(io::Error::other(why.clone()));
+        }
+        self.writer.flush()?;
+        let mut file = std::fs::File::open(&self.path)?;
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            let n = io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.flush()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn write_to_stdout(&mut self) -> io::Result<bool> {
+        let mut stdout = io::stdout();
+        let mut out = Waiting(&mut stdout);
+        match self.flush_to(&mut out) {
+            Err(e) if reader_left(&e) => Ok(false),
+            Err(e) => Err(e),
+            Ok(()) => Ok(true),
+        }
+    }
+}
+
+impl Drop for OutputSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn put_out(stdout: &mut io::Stdout, capture: &mut Option<&mut OutputSpool>, text: std::fmt::Arguments) -> bool {
+    if let Some(spool) = capture.as_deref_mut() {
+        spool.write_fmt(text);
+        return true;
+    }
+    put(stdout, text)
+}
+
 fn put(stdout: &mut io::Stdout, text: std::fmt::Arguments) -> bool {
     let mut out = Waiting(stdout);
     match out.write_fmt(text).and_then(|()| out.flush()) {
@@ -675,6 +795,8 @@ mod tests {
             session: None,
             json: true,
             second_look: false,
+            check_options: Default::default(),
+            internal_checker: false,
             quit: Arc::new(Notify::new()),
         };
 
@@ -698,7 +820,7 @@ mod tests {
             core.send_agent("s", AgentEvent::Done { stop_reason: stop_reason.to_string() });
             let (mut saw_tokens, mut stop_by) = (false, None);
             let code = run_turn_events(
-                &core, &mut rx, "s", &args, &mut saw_tokens, &mut stdout, &mut stderr, &mut stop_by,
+                &core, &mut rx, "s", &args, &mut saw_tokens, &mut stdout, &mut stderr, &mut stop_by, &mut None,
             )
             .await;
             assert_eq!(code, expected, "stop reason {stop_reason}");
@@ -710,7 +832,7 @@ mod tests {
             core.send_agent("s", AgentEvent::Done { stop_reason: stop_reason.to_string() });
             let (mut saw_tokens, mut stop_by) = (false, None);
             let code = run_turn_events(
-                &core, &mut rx, "s", &args, &mut saw_tokens, &mut stdout, &mut stderr, &mut stop_by,
+                &core, &mut rx, "s", &args, &mut saw_tokens, &mut stdout, &mut stderr, &mut stop_by, &mut None,
             )
             .await;
             assert_eq!(code, 1, "stop reason {stop_reason}");
@@ -746,11 +868,14 @@ mod tests {
             session: None,
             json: true,
             second_look: false,
+            check_options: Default::default(),
+            internal_checker: false,
             quit: Arc::new(Notify::new()),
         };
 
+        let mut capture = None;
         let turn = run_turn_events(
-            &core, &mut rx, "s", &args, &mut saw_tokens, &mut stdout, &mut stderr, &mut stop_by,
+            &core, &mut rx, "s", &args, &mut saw_tokens, &mut stdout, &mut stderr, &mut stop_by, &mut capture,
         );
         tokio::pin!(turn);
         // An hour of silence passes in no real time while the clock is paused.
@@ -793,5 +918,80 @@ mod tests {
         let cut = truncate_line(&long, 20);
         assert_eq!(cut.chars().count(), 20);
         assert!(cut.ends_with('…'));
+    }
+
+    /// Disk-backed `OutputSpool` preserves >4 MiB of JSONL records without
+    /// cutting any record mid-line or dropping the final `Done` event, and
+    /// removes its spool file on drop.
+    #[tokio::test]
+    async fn output_spool_preserves_multi_mib_jsonl_and_final_done_record() {
+        let dir = crate::test_temp_dir("openmax-spool");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let spool_path = dir.join("recovery-stdout.spool");
+        let args = HeadlessArgs {
+            prompts: vec![],
+            project: dir.clone(),
+            continue_session: false,
+            session: None,
+            json: true,
+            second_look: false,
+            check_options: Default::default(),
+            internal_checker: false,
+            quit: Arc::new(Notify::new()),
+        };
+
+        // Emit >5 MiB of JSONL events (320 x 18 KiB tokens) followed by Done.
+        let chunk = "x".repeat(18 * 1024);
+        let token_events = 320usize;
+        for _ in 0..token_events {
+            core.send_agent("s", AgentEvent::Token { text: chunk.clone() });
+        }
+        core.send_agent("s", AgentEvent::Done { stop_reason: "stop".to_string() });
+
+        let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
+        let (mut saw_tokens, mut stop_by) = (false, None);
+        let mut spool = OutputSpool::create(spool_path.clone()).unwrap();
+        let code = {
+            let mut capture = Some(&mut spool);
+            run_turn_events(
+                &core,
+                &mut rx,
+                "s",
+                &args,
+                &mut saw_tokens,
+                &mut stdout,
+                &mut stderr,
+                &mut stop_by,
+                &mut capture,
+            )
+            .await
+        };
+        assert_eq!(code, 0);
+
+        let mut replayed = Vec::new();
+        spool.flush_to(&mut replayed).unwrap();
+        assert!(
+            replayed.len() > (4 << 20),
+            "expected >4 MiB spooled JSONL, got {} bytes",
+            replayed.len()
+        );
+        let text = String::from_utf8(replayed).expect("valid UTF-8 JSONL");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), token_events + 1);
+        for (idx, line) in lines.iter().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("JSONL line {idx} truncated/invalid: {e}"));
+            if idx < token_events {
+                assert_eq!(parsed["type"], "token");
+            } else {
+                assert_eq!(parsed["type"], "done");
+                assert_eq!(parsed["stop_reason"], "stop");
+            }
+        }
+        assert!(spool_path.exists());
+        drop(spool);
+        assert!(!spool_path.exists(), "OutputSpool must remove its temp file on drop");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
