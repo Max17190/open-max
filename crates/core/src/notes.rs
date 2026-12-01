@@ -419,7 +419,7 @@ pub(crate) const MICRO_EDIT_NOTE: &str = "[note: consecutive single-file edits; 
 pub(crate) const MICRO_BASH_NOTE: &str = "[note: consecutive single bash commands; combine related checks or setup steps into one chained bash command or short script instead of spending one turn per command.]";
 pub(crate) const LONG_SLEEP_NOTE: &str = "[note: avoid long fixed sleep polls (sleep >= 30s) that waste wall time and evict KV cache; wait on the process/command directly (e.g. wait, timeout, or parallel -j$(nproc)) instead.]";
 pub(crate) const MICRO_SLICE_SPIN_NOTE: &str = "[note: repeated small inspections on the same file without editing; inspect the full relevant function or section in one command, or synthesize and test your implementation now.]";
-pub(crate) const SPLIT_EDIT_VERIFY_NOTE: &str = "[note: consecutive separate edit and bash-test turns; emit edit_file/write_file and your verification bash command in the SAME response — calls run in order and bash is automatically skipped if any edit fails.]";
+pub(crate) const EXPLORATION_CONVERGENCE_NOTE: &str = "[note: 12 consecutive turns without editing files. Commit to the simplest working solution, implement it, and run one end-to-end check.]";
 pub(crate) const EDIT_FAIL_SKIP_BASH: &str = "Skipped: an earlier file edit in this turn failed; fix the edit before running verification.";
 
 const EDIT_THRASH_AT: u16 = 8;
@@ -553,13 +553,12 @@ struct ClosingState {
     round_calls: u16,
     round_non_inspect: bool,
     round_edit: bool,
-    round_bash: bool,
+    round_ok_edit: bool,
     round_non_inspect_bash: bool,
     round_slice_target: Option<String>,
     round_resets_slice_spin: bool,
-    last_round_edit_only: bool,
-    split_edit_verify_pairs: u16,
-    split_edit_verify_fired: u8,
+    consecutive_non_edit_turns: usize,
+    convergence_fires: usize,
     micro_reads: u16,
     micro_reads_fired: u8,
     micro_edits: u16,
@@ -617,12 +616,12 @@ impl<'a> ClosingCheck<'a> {
         if matches!(name, "edit_file" | "write_file") {
             st.round_edit = true;
             st.round_resets_slice_spin = true;
-        }
-        if name == "bash" {
-            st.round_bash = true;
-            if !is_inspect {
-                st.round_non_inspect_bash = true;
+            if ok {
+                st.round_ok_edit = true;
             }
+        }
+        if name == "bash" && !is_inspect {
+            st.round_non_inspect_bash = true;
         }
         let slice_target = if name == "read_file" {
             args["path"].as_str().and_then(file_basename)
@@ -721,12 +720,12 @@ impl<'a> ClosingCheck<'a> {
         self.st.pending_notes.drain(..n).collect()
     }
 
-    pub(crate) fn end_round(&mut self, batch_executed: bool) {
+    pub(crate) fn end_round(&mut self, batch_executed: bool, readonly: bool) {
         let st = &mut self.st;
         let round_calls = std::mem::take(&mut st.round_calls);
         let round_non_inspect = std::mem::take(&mut st.round_non_inspect);
         let round_edit = std::mem::take(&mut st.round_edit);
-        let round_bash = std::mem::take(&mut st.round_bash);
+        let round_ok_edit = std::mem::take(&mut st.round_ok_edit);
         let round_non_inspect_bash = std::mem::take(&mut st.round_non_inspect_bash);
         let round_slice_target = st.round_slice_target.take();
         let round_resets_slice_spin = std::mem::take(&mut st.round_resets_slice_spin);
@@ -779,21 +778,15 @@ impl<'a> ClosingCheck<'a> {
                 st.slice_spin_target = None;
                 st.slice_spin_streak = 0;
             }
-            if round_edit && round_bash {
-                st.last_round_edit_only = false;
-                st.split_edit_verify_pairs = 0;
-            } else if round_edit {
-                st.last_round_edit_only = true;
-            } else if round_non_inspect_bash {
-                if std::mem::take(&mut st.last_round_edit_only) {
-                    st.split_edit_verify_pairs = st.split_edit_verify_pairs.saturating_add(1);
-                    if st.split_edit_verify_fired < 2 && matches!(st.split_edit_verify_pairs, 2 | 5) {
-                        st.split_edit_verify_fired += 1;
-                        st.pending_notes.push(SPLIT_EDIT_VERIFY_NOTE.into());
-                    }
-                }
+            if round_ok_edit || readonly {
+                st.consecutive_non_edit_turns = 0;
             } else {
-                st.last_round_edit_only = false;
+                st.consecutive_non_edit_turns += 1;
+                if st.consecutive_non_edit_turns >= 12 && st.convergence_fires < 2 {
+                    st.consecutive_non_edit_turns = 0;
+                    st.convergence_fires += 1;
+                    st.pending_notes.push(EXPLORATION_CONVERGENCE_NOTE.into());
+                }
             }
         }
     }
@@ -1489,31 +1482,31 @@ mod tests {
 
         // Fewer than 3 executed rounds never triggers, even at high iteration numbers.
         rec(&mut check, "bash", true, false, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "write_file", true, false, Some("src/lib.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         assert_eq!(check.note_if_due(5, 10, false), None, "only 2 executed rounds");
 
         // A third executed round enables checks, subject to readonly and max_iterations.
         rec(&mut check, "read_file", true, false, Some("src/lib.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         assert_eq!(check.note_if_due(3, 10, true), None, "never in readonly mode");
         assert_eq!(check.note_if_due(9, 10, false), None, "never on the last iteration");
         assert_eq!(check.note_if_due(10, 10, false), None, "never past the last iteration");
 
         rec(&mut check, "bash", true, false, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         assert_eq!(check.note_if_due(4, 10, false), None, "cleared after bash succeeds");
     }
 
     #[test]
     fn closing_check_fires_once_on_failed_bash() {
         let mut check = ClosingCheck::new(Path::new("/repo"));
-        check.end_round(true);
+        check.end_round(true, false);
         rec(&mut check, "write_file", true, false, Some("src/lib.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "bash", true, true, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         let note = check.note_if_due(3, 10, false).expect("failed bash triggers closing check");
         assert_eq!(
             note,
@@ -1521,9 +1514,9 @@ mod tests {
         );
         assert_eq!(check.note_if_due(4, 10, false), None, "does not fire a second time");
         rec(&mut check, "bash", true, true, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "edit_file", true, false, Some("src/lib.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         assert_eq!(check.note_if_due(5, 10, false), None, "asked latches for the turn");
     }
 
@@ -1534,7 +1527,7 @@ mod tests {
         let mut no_bash = ClosingCheck::new(root);
         for _ in 0..3 {
             rec(&mut no_bash, "write_file", true, false, Some("notes.md"), false);
-            no_bash.end_round(false);
+            no_bash.end_round(false, false);
         }
         let note = no_bash.note_if_due(3, 10, false).expect("edits without any bash check must trigger closing check");
         assert_eq!(
@@ -1546,17 +1539,17 @@ mod tests {
         // Meta writes and failed edits stay silent, even across >= 3 rounds.
         let mut check = ClosingCheck::new(root);
         rec(&mut check, "bash", true, false, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "write_file", true, false, Some(".openmax/tools/wordfreq.toml"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "write_file", true, false, Some("./.agents/skills/lint/SKILL.md"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "edit_file", true, true, Some("src/main.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         assert_eq!(check.note_if_due(6, 10, false), None, "meta writes and failed edits stay silent");
 
         rec(&mut check, "edit_file", true, false, Some(".openmax/../src/main.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         let note = check.note_if_due(7, 10, false).expect("normalized project edit after bash triggers closing check");
         assert_eq!(
             note,
@@ -1580,11 +1573,11 @@ mod tests {
         ] {
             let mut check = ClosingCheck::new(root);
             check.record("read_file", &serde_json::json!({"path": "a.py"}), true, true, "1 old\n", 0);
-            check.end_round(false);
+            check.end_round(false, false);
             check.record("read_file", &serde_json::json!({"path": "b.py"}), true, true, "1 ok\n", 0);
-            check.end_round(false);
+            check.end_round(false, false);
             check.record("bash", &serde_json::json!({"command": edit_cmd}), true, true, "ok", 0);
-            check.end_round(false);
+            check.end_round(false, false);
             let note = check.note_if_due(3, 10, false).unwrap_or_else(|| panic!("bash edit must trigger closing check: {edit_cmd}"));
             assert!(note.contains("files were edited after the last command check"), "{edit_cmd}: {note}");
         }
@@ -1599,22 +1592,22 @@ mod tests {
         ] {
             let mut check = ClosingCheck::new(root);
             check.record("read_file", &serde_json::json!({"path": "a.py"}), true, true, "1 old\n", 0);
-            check.end_round(false);
+            check.end_round(false, false);
             check.record("read_file", &serde_json::json!({"path": "b.py"}), true, true, "1 ok\n", 0);
-            check.end_round(false);
+            check.end_round(false, false);
             check.record("bash", &serde_json::json!({"command": verified_cmd}), true, true, "ok", 0);
-            check.end_round(false);
+            check.end_round(false, false);
             assert_eq!(check.note_if_due(3, 10, false), None, "compound edit+check must stay silent: {verified_cmd}");
         }
 
         // Edit followed by a passing test command that redirects output to a log file stays verified.
         let mut log_check = ClosingCheck::new(root);
         log_check.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 ok\n", 0);
-        log_check.end_round(false);
+        log_check.end_round(false, false);
         log_check.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "ok", 0);
-        log_check.end_round(false);
+        log_check.end_round(false, false);
         log_check.record("bash", &serde_json::json!({"command": "cargo test > test.log"}), true, true, "ok", 0);
-        log_check.end_round(false);
+        log_check.end_round(false, false);
         assert_eq!(log_check.note_if_due(3, 10, false), None, "saved test log must clear unverified edit");
     }
 
@@ -1623,22 +1616,22 @@ mod tests {
         let root = Path::new("/repo");
         let mut check = ClosingCheck::new(root);
         rec(&mut check, "bash", false, true, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "write_file", false, false, Some("src/lib.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "bash", true, true, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         assert_eq!(check.note_if_due(5, 10, false), None, "refused rounds do not count toward executed_rounds");
 
         let mut check = ClosingCheck::new(root);
         rec(&mut check, "bash", true, false, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "read_file", true, true, Some("missing.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "write_file", true, false, Some("src/lib.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "bash", false, true, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         let note = check.note_if_due(4, 10, false).expect("refused bash keeps edited_since_bash");
         assert!(note.contains("files were edited after the last command check"), "{note}");
 
@@ -1655,38 +1648,38 @@ mod tests {
         let root = Path::new("/repo");
         let mut check = ClosingCheck::new(root);
         rec(&mut check, "write_file", true, false, Some("src/lib.rs"), false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "bash", true, false, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "bash", true, true, None, true);
-        check.end_round(false);
+        check.end_round(false, false);
         rec(&mut check, "bash", true, true, None, true);
-        check.end_round(false);
+        check.end_round(false, false);
         assert_eq!(check.note_if_due(4, 10, false), None, "empty exit 1 probes after passing bash stay silent");
 
         // A real failure after passing bash still triggers the failing-bash note.
         rec(&mut check, "bash", true, true, None, false);
-        check.end_round(false);
+        check.end_round(false, false);
         let note = check.note_if_due(5, 10, false).expect("non-empty bash failure still triggers");
         assert!(note.contains("the last bash command failed"), "{note}");
 
         // An empty exit 1 right after an edit (before any passing bash) still triggers.
         let mut unverified = ClosingCheck::new(root);
-        unverified.end_round(true);
+        unverified.end_round(true, false);
         rec(&mut unverified, "write_file", true, false, Some("src/lib.rs"), false);
-        unverified.end_round(false);
+        unverified.end_round(false, false);
         rec(&mut unverified, "bash", true, true, None, true);
-        unverified.end_round(false);
+        unverified.end_round(false, false);
         let note = unverified.note_if_due(3, 10, false).expect("empty exit 1 without prior passing bash triggers");
         assert!(note.contains("the last bash command failed"), "{note}");
 
         // Editing after a failed bash prioritizes the unverified-edit note.
         let mut edited_after_fail = ClosingCheck::new(root);
-        edited_after_fail.end_round(true);
+        edited_after_fail.end_round(true, false);
         rec(&mut edited_after_fail, "bash", true, true, None, false);
-        edited_after_fail.end_round(false);
+        edited_after_fail.end_round(false, false);
         rec(&mut edited_after_fail, "edit_file", true, false, Some("src/lib.rs"), false);
-        edited_after_fail.end_round(false);
+        edited_after_fail.end_round(false, false);
         let note = edited_after_fail.note_if_due(3, 10, false).expect("edit after failed bash triggers");
         assert!(note.contains("files were edited after the last command check"), "{note}");
     }
@@ -1841,30 +1834,30 @@ mod tests {
         // Pure read/inspect turns without edits stay silent; edits followed only by shallow inspects trigger closing check.
         let mut inspect_only = ClosingCheck::new(root);
         inspect_only.record("bash", &serde_json::json!({"command": "ls -la"}), true, true, "ok", 0);
-        inspect_only.end_round(false);
+        inspect_only.end_round(false, false);
         inspect_only.record("read_file", &serde_json::json!({"path": "README.md"}), true, true, "1 ok\n", 0);
-        inspect_only.end_round(false);
+        inspect_only.end_round(false, false);
         inspect_only.record("bash", &serde_json::json!({"command": "cat README.md"}), true, true, "ok", 0);
-        inspect_only.end_round(false);
+        inspect_only.end_round(false, false);
         assert!(inspect_only.note_if_due(3, 10, false).is_none(), "pure inspect turn without edits stays silent");
 
         let mut edit_inspect = ClosingCheck::new(root);
         edit_inspect.record("bash", &serde_json::json!({"command": "ls -la"}), true, true, "ok", 0);
-        edit_inspect.end_round(false);
+        edit_inspect.end_round(false, false);
         edit_inspect.record("edit_file", &serde_json::json!({"path": "README.md"}), true, true, "ok", 0);
-        edit_inspect.end_round(false);
+        edit_inspect.end_round(false, false);
         edit_inspect.record("bash", &serde_json::json!({"command": "cat README.md"}), true, true, "ok", 0);
-        edit_inspect.end_round(false);
+        edit_inspect.end_round(false, false);
         let due_no_check = edit_inspect.note_if_due(3, 10, false).expect("edit + shallow inspect without check must trigger");
         assert!(due_no_check.contains("files were edited after the last command check"), "{due_no_check}");
 
         let mut shallow = ClosingCheck::new(root);
         shallow.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-        shallow.end_round(false);
+        shallow.end_round(false, false);
         shallow.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "ok", 0);
-        shallow.end_round(false);
+        shallow.end_round(false, false);
         shallow.record("bash", &serde_json::json!({"command": "ls -la && git diff --stat"}), true, true, "ok", 0);
-        shallow.end_round(false);
+        shallow.end_round(false, false);
         let due = shallow.note_if_due(3, 10, false).expect("shallow inspect must not clear edited_since_bash");
         assert!(due.contains("files were edited after the last command check"), "{due}");
 
@@ -1943,7 +1936,7 @@ mod tests {
         let mut micro = ClosingCheck::new(root);
         for round in 1..=10 {
             micro.record("read_file", &serde_json::json!({"path": format!("f{round}.rs")}), true, true, "1 x\n", 0);
-            micro.end_round(false);
+            micro.end_round(false, false);
             let notes = micro.drain_risk_notes();
             if round == 3 || round == 8 {
                 assert_eq!(notes, vec![MICRO_STEP_NOTE.to_string()], "round {round}");
@@ -1953,11 +1946,11 @@ mod tests {
         }
         // Reset streak via edit and run 3+ single reads again: capped at 2 fires per turn, so stays silent!
         micro.record("edit_file", &serde_json::json!({"path": "a.rs"}), true, true, "ok", 0);
-        micro.end_round(false);
+        micro.end_round(false, false);
         assert!(micro.drain_risk_notes().is_empty());
         for round in 1..=5 {
             micro.record("read_file", &serde_json::json!({"path": format!("g{round}.rs")}), true, true, "1 x\n", 0);
-            micro.end_round(false);
+            micro.end_round(false, false);
             assert!(micro.drain_risk_notes().is_empty(), "MICRO_STEP_NOTE capped at 2 per turn (round {round})");
         }
         // Fresh instance: reset after 1st fire still allows 2nd fire on streak 3, then caps at 2.
@@ -1966,11 +1959,12 @@ mod tests {
         for cycle in 0..4 {
             for r in 1..=3 {
                 micro_reset.record("read_file", &serde_json::json!({"path": format!("c{cycle}_{r}.rs")}), true, true, "1 x\n", 0);
-                micro_reset.end_round(false);
+                micro_reset.end_round(false, false);
                 total_micro_reads += micro_reset.drain_risk_notes().iter().filter(|n| n.as_str() == MICRO_STEP_NOTE).count();
             }
-            micro_reset.end_round(true); // parallel batch resets streak
-            assert!(micro_reset.drain_risk_notes().is_empty());
+            micro_reset.end_round(true, false); // parallel batch resets streak
+            let batch_notes = micro_reset.drain_risk_notes();
+            assert!(!batch_notes.iter().any(|n| n.as_str() == MICRO_STEP_NOTE), "{batch_notes:?}");
         }
         assert_eq!(total_micro_reads, 2, "MICRO_STEP_NOTE fires at most 2 times across streak resets");
 
@@ -1979,7 +1973,7 @@ mod tests {
         for round in 1..=10 {
             let tool = if round % 2 == 0 { "write_file" } else { "edit_file" };
             micro_edit.record(tool, &serde_json::json!({"path": format!("e{round}.rs")}), true, true, "ok", 0);
-            micro_edit.end_round(false);
+            micro_edit.end_round(false, false);
             let notes = micro_edit.drain_risk_notes();
             if round == 3 || round == 8 {
                 assert_eq!(notes, vec![MICRO_EDIT_NOTE.to_string()], "edit round {round}");
@@ -1988,10 +1982,10 @@ mod tests {
             }
         }
         micro_edit.record("bash", &serde_json::json!({"command": "true"}), true, true, "ok", 0);
-        micro_edit.end_round(false);
+        micro_edit.end_round(false, false);
         for round in 1..=4 {
             micro_edit.record("edit_file", &serde_json::json!({"path": format!("m{round}.rs")}), true, true, "ok", 0);
-            micro_edit.end_round(false);
+            micro_edit.end_round(false, false);
             assert!(micro_edit.drain_risk_notes().is_empty(), "MICRO_EDIT_NOTE capped at 2 per turn");
         }
 
@@ -1999,19 +1993,21 @@ mod tests {
         let mut micro_bash = ClosingCheck::new(root);
         for round in 1..=12 {
             micro_bash.record("bash", &serde_json::json!({"command": format!("python3 step{round}.py")}), true, true, "ok", 0);
-            micro_bash.end_round(false);
+            micro_bash.end_round(false, false);
             let notes = micro_bash.drain_risk_notes();
             if round == 4 || round == 10 {
                 assert_eq!(notes, vec![MICRO_BASH_NOTE.to_string()], "bash round {round}");
+            } else if round == 12 {
+                assert_eq!(notes, vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "bash round {round}");
             } else {
                 assert!(notes.is_empty(), "bash round {round}: {notes:?}");
             }
         }
         micro_bash.record("read_file", &serde_json::json!({"path": "a.rs"}), true, true, "1 x\n", 0);
-        micro_bash.end_round(false);
+        micro_bash.end_round(false, false);
         for round in 1..=5 {
             micro_bash.record("bash", &serde_json::json!({"command": format!("python3 extra{round}.py")}), true, true, "ok", 0);
-            micro_bash.end_round(false);
+            micro_bash.end_round(false, false);
             assert!(micro_bash.drain_risk_notes().is_empty(), "MICRO_BASH_NOTE capped at 2 per turn");
         }
 
@@ -2027,7 +2023,7 @@ mod tests {
             } else {
                 spin.record("bash", &serde_json::json!({"command": "head -n 30 target.c"}), true, true, "code", 0);
             }
-            spin.end_round(false);
+            spin.end_round(false, false);
             let notes = spin.drain_risk_notes();
             if round == 10 || round == 20 {
                 assert!(notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "round {round}: {notes:?}");
@@ -2037,24 +2033,24 @@ mod tests {
         }
         // Capped at 2 fires per turn even after edit reset + 10 more slices.
         spin.record("edit_file", &serde_json::json!({"path": "src/target.c"}), true, true, "ok", 0);
-        spin.end_round(false);
+        spin.end_round(false, false);
         for round in 1..=12 {
             spin.record("read_file", &serde_json::json!({"path": "src/target.c", "offset": round, "limit": 5}), true, true, "1 code\n", 0);
-            spin.end_round(false);
+            spin.end_round(false, false);
             assert!(!spin.drain_risk_notes().contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "spin breaker capped at 2 per turn");
         }
         // Switching file or running a build/test command resets streak before 10.
         let mut spin_reset = ClosingCheck::new(root);
         for round in 1..=9 {
             spin_reset.record("read_file", &serde_json::json!({"path": "src/a.rs", "offset": round}), true, true, "1 x\n", 0);
-            spin_reset.end_round(false);
+            spin_reset.end_round(false, false);
             let _ = spin_reset.drain_risk_notes();
         }
         spin_reset.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-        spin_reset.end_round(false);
+        spin_reset.end_round(false, false);
         let _ = spin_reset.drain_risk_notes();
         spin_reset.record("read_file", &serde_json::json!({"path": "src/a.rs", "offset": 100}), true, true, "1 x\n", 0);
-        spin_reset.end_round(false);
+        spin_reset.end_round(false, false);
         assert!(!spin_reset.drain_risk_notes().contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "cargo test resets slice spin");
 
         // 1e. ClosingCheck::note_if_due is suppressed during --second-look checker turns.
@@ -2065,14 +2061,14 @@ mod tests {
         let mut checker = ClosingCheck::new(root);
         for i in 1..=3 {
             checker.record("bash", &serde_json::json!({"command": format!("cmd {i}")}), true, false, "exit code 1\nerr", 0);
-            checker.end_round(false);
+            checker.end_round(false, false);
         }
         assert!(checker.note_if_due_with_env(3, 10, false, Some("chk-123")).is_none(), "checker suppresses ClosingCheck");
         assert!(checker.note_if_due_with_env(3, 10, false, Some("chk-123-author")).is_some(), "author turn keeps ClosingCheck");
         let mut normal = ClosingCheck::new(root);
         for i in 1..=3 {
             normal.record("edit_file", &serde_json::json!({"path": format!("c{i}.rs")}), true, true, "ok", 0);
-            normal.end_round(false);
+            normal.end_round(false, false);
         }
         assert!(normal.note_if_due_with_env(3, 10, false, None).is_some(), "normal turn keeps ClosingCheck");
 
@@ -2080,13 +2076,15 @@ mod tests {
         let mut thrash = ClosingCheck::new(root);
         for i in 1..=17 {
             thrash.record("bash", &serde_json::json!({"command": "sed -i 's/a/b/' src/app.py"}), true, true, "ok", 0);
-            thrash.end_round(false);
+            thrash.end_round(false, false);
             let notes = thrash.drain_risk_notes();
             if i == 4 || i == 10 {
                 assert_eq!(notes, vec![MICRO_BASH_NOTE.to_string()], "bash edit #{i}");
             } else if i == 8 || i == 16 {
                 assert_eq!(notes.len(), 1, "bash edit #{i}: {notes:?}");
                 assert!(notes[0].contains(&format!("{i} workspace edits have been made via bash")) && notes[0].contains("prefer edit_file"), "{notes:?}");
+            } else if i == 12 {
+                assert_eq!(notes, vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "bash edit #{i}");
             } else {
                 assert!(notes.is_empty(), "bash edit #{i}: {notes:?}");
             }
@@ -2142,63 +2140,76 @@ mod tests {
     }
 
     #[test]
-    fn split_edit_verify_coach_fires_at_two_and_five_resets_on_combined_and_caps_at_two() {
+    fn exploration_convergence_fires_at_12_resets_on_edit_caps_at_two_and_skips_readonly() {
         let root = Path::new("/repo");
-        let do_pair = |check: &mut ClosingCheck<'_>, idx: usize| -> Vec<String> {
-            let tool = if idx.is_multiple_of(2) { "write_file" } else { "edit_file" };
-            check.record(tool, &serde_json::json!({"path": format!("p{idx}.rs")}), true, true, "ok", 0);
-            check.end_round(false);
-            assert!(check.drain_risk_notes().is_empty(), "edit half of pair {idx} stays silent");
-            check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-            check.end_round(false);
+        let non_edit = |check: &mut ClosingCheck<'_>, round: usize, readonly: bool| -> Vec<String> {
+            // Use a 2-call read round (batch_executed = true) so MICRO_STEP_NOTE does not interfere.
+            let _ = round;
+            check.end_round(true, readonly);
             check.drain_risk_notes()
         };
 
-        // Consecutive alternating edit-only -> bash-only pairs fire at 2 and 5, never beyond 2 fires.
+        // 1. Fires at 12 and 24 consecutive non-edit turns, then hard-capped at 2 fires per turn.
         let mut coach = ClosingCheck::new(root);
-        for pair in 1..=7 {
-            let notes = do_pair(&mut coach, pair);
-            if pair == 2 || pair == 5 {
-                assert_eq!(notes, vec![SPLIT_EDIT_VERIFY_NOTE.to_string()], "pair {pair}");
+        for round in 1..=40 {
+            let notes = non_edit(&mut coach, round, false);
+            if round == 12 || round == 24 {
+                assert_eq!(notes, vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "round {round}");
             } else {
-                assert!(notes.is_empty(), "pair {pair}: {notes:?}");
+                assert!(notes.is_empty(), "round {round}: {notes:?}");
             }
         }
 
-        // Combined edit + bash in the same round resets the streak before pair 2, and caps total fires at 2.
+        // 2. Successful edit_file and write_file each reset the 12-turn counter; failed edit_file does NOT.
         let mut reset = ClosingCheck::new(root);
-        assert!(do_pair(&mut reset, 1).is_empty(), "pair 1 silent");
-        reset.record("edit_file", &serde_json::json!({"path": "c.rs"}), true, true, "ok", 0);
-        reset.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-        reset.end_round(false);
-        assert!(reset.drain_risk_notes().is_empty(), "combined edit+bash emits no coach note");
-        assert!(do_pair(&mut reset, 2).is_empty(), "pair after combined reset is count 1, not 2");
-        assert_eq!(do_pair(&mut reset, 3), vec![SPLIT_EDIT_VERIFY_NOTE.to_string()], "2nd pair after reset fires (1st fire)");
-
-        // Inspect bash or read_file between edit and bash does NOT form a split edit-verify pair.
-        reset.record("edit_file", &serde_json::json!({"path": "d.rs"}), true, true, "ok", 0);
-        reset.end_round(false);
-        assert!(reset.drain_risk_notes().is_empty());
-        reset.record("bash", &serde_json::json!({"command": "ls -la"}), true, true, "ok", 0);
-        reset.end_round(false);
-        assert!(reset.drain_risk_notes().is_empty());
-        reset.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-        reset.end_round(false);
-        assert!(reset.drain_risk_notes().is_empty(), "inspect bash breaks immediate edit->verify adjacency");
-
-        // Another combined reset + 2 pairs fires the 2nd (and final) time; another reset + 5 pairs stays silent.
-        reset.record("write_file", &serde_json::json!({"path": "e.rs"}), true, true, "ok", 0);
-        reset.record("bash", &serde_json::json!({"command": "pytest"}), true, true, "ok", 0);
-        reset.end_round(false);
-        assert!(reset.drain_risk_notes().is_empty());
-        assert!(do_pair(&mut reset, 4).is_empty());
-        assert_eq!(do_pair(&mut reset, 5), vec![SPLIT_EDIT_VERIFY_NOTE.to_string()], "2nd total fire");
-
-        reset.record("edit_file", &serde_json::json!({"path": "f.rs"}), true, true, "ok", 0);
-        reset.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-        reset.end_round(false);
-        for pair in 6..=10 {
-            assert!(do_pair(&mut reset, pair).is_empty(), "hard-capped at 2 fires per turn (pair {pair})");
+        for round in 1..=11 {
+            assert!(non_edit(&mut reset, round, false).is_empty());
         }
+        // Failed edit_file counts as a non-edit turn -> round 12 fires!
+        reset.record("edit_file", &serde_json::json!({"path": "a.rs"}), true, false, "old_string not found", 0);
+        reset.end_round(false, false);
+        assert_eq!(reset.drain_risk_notes(), vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "failed edit does not reset streak");
+
+        // 11 non-edit rounds then successful edit_file resets counter -> next 11 non-edit rounds stay silent.
+        for round in 1..=11 {
+            assert!(non_edit(&mut reset, round, false).is_empty());
+        }
+        reset.record("edit_file", &serde_json::json!({"path": "a.rs"}), true, true, "ok", 0);
+        reset.end_round(false, false);
+        assert!(reset.drain_risk_notes().is_empty(), "successful edit_file resets counter");
+        for round in 1..=11 {
+            assert!(non_edit(&mut reset, round, false).is_empty(), "post-edit round {round} silent");
+        }
+        // Successful write_file also resets counter cleanly.
+        reset.record("write_file", &serde_json::json!({"path": "b.rs"}), true, true, "ok", 0);
+        reset.end_round(false, false);
+        assert!(reset.drain_risk_notes().is_empty(), "successful write_file resets counter");
+        for round in 1..=11 {
+            assert!(non_edit(&mut reset, round, false).is_empty(), "post-write round {round} silent");
+        }
+        // 12th non-edit turn after write_file fires the 2nd (and final) time.
+        assert_eq!(non_edit(&mut reset, 12, false), vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "2nd fire");
+        for round in 1..=15 {
+            assert!(non_edit(&mut reset, round, false).is_empty(), "capped at 2 fires (round {round})");
+        }
+
+        // 3. Unexecuted refused rounds never advance the counter.
+        let mut refused = ClosingCheck::new(root);
+        for _ in 0..20 {
+            refused.record("bash", &serde_json::json!({"command": "ls"}), false, false, "denied", 0);
+            refused.end_round(false, false);
+            assert!(refused.drain_risk_notes().is_empty(), "unexecuted rounds do not count");
+        }
+
+        // 4. Readonly mode suppresses convergence note and resets counter so switching modes starts fresh.
+        let mut ro = ClosingCheck::new(root);
+        for round in 1..=25 {
+            assert!(non_edit(&mut ro, round, true).is_empty(), "readonly round {round} stays silent");
+        }
+        // Leaving readonly mode starts counting from 0, so 11 non-edit rounds stay silent and 12th fires.
+        for round in 1..=11 {
+            assert!(non_edit(&mut ro, round, false).is_empty(), "post-readonly round {round} silent");
+        }
+        assert_eq!(non_edit(&mut ro, 12, false), vec![EXPLORATION_CONVERGENCE_NOTE.to_string()]);
     }
 }

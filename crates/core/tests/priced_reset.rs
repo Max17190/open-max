@@ -151,11 +151,11 @@ fn compacted_count(events: &[AgentEvent]) -> usize {
 #[tokio::test]
 async fn declared_prices_trigger_cached_prefix_summary_cliff_after_edit() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
-    let filler = "printf '%20000s' '' | tr ' ' z";
+    let filler = "printf '%12000s' '' | tr ' ' z";
     let replies = vec![
         tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 85_000),
-        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%20000s' '' | tr ' ' k"}), 85_000),
-        multi_bash("b2", &[filler, filler, filler, filler], 92_000),
+        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%12000s' '' | tr ' ' k"}), 85_000),
+        multi_bash("b2", &[filler, filler, filler, filler, filler, filler], 92_000),
         text_reply("Changed: a.txt updated. Decisions: derived key 0xdeadbeef. Open: report cedar-86.", 92_000),
         text_reply("cedar-86", 16_000),
     ];
@@ -178,11 +178,11 @@ async fn declared_prices_trigger_cached_prefix_summary_cliff_after_edit() {
 #[tokio::test]
 async fn priced_cliff_falls_back_to_action_skeleton_on_summary_error() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
-    let filler = "printf '%20000s' '' | tr ' ' z";
+    let filler = "printf '%12000s' '' | tr ' ' z";
     let replies = vec![
         tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 85_000),
-        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%20000s' '' | tr ' ' k"}), 85_000),
-        multi_bash("b2", &[filler, filler, filler, filler], 92_000),
+        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%12000s' '' | tr ' ' k"}), 85_000),
+        multi_bash("b2", &[filler, filler, filler, filler, filler, filler], 92_000),
         bad_request(),
         text_reply("cedar-86", 16_000),
     ];
@@ -258,11 +258,11 @@ async fn compaction_max_resets_and_cooldown_bound_priced_cliff() {
         tool_reply("b2", "bash", json!({"command": "echo step-2"}), 86_000),
         text_reply("Notes 1: a.txt updated.", 86_000),
     ];
-    let pad = "echo step >> a.txt && printf '%20000s' '' | tr ' ' x";
+    let pad = "echo step >> a.txt && printf '%11500s' '' | tr ' ' x";
     for i in 0..8 {
         let pt = if i < 4 { 40_000 } else { 90_000 };
-        let cmd = if i == 0 { "echo c0 > a.txt && printf '%20000s' '' | tr ' ' x" } else { pad };
-        long_turn.push(multi_bash(&format!("c{i}"), &[cmd, pad], pt));
+        let cmd = if i == 0 { "echo c0 > a.txt && printf '%11500s' '' | tr ' ' x" } else { pad };
+        long_turn.push(multi_bash(&format!("c{i}"), &[cmd, pad, pad, pad], pt));
     }
     let mut for_one = long_turn.clone();
     for_one.push(text_reply("done", 90_000));
@@ -274,14 +274,14 @@ async fn compaction_max_resets_and_cooldown_bound_priced_cliff() {
     for_three.push(text_reply("Notes 2: post-cooldown.", 90_000));
     for i in 0..8 {
         let pt = if i < 4 { 40_000 } else { 90_000 };
-        let cmd = if i == 0 { "echo d0 > a.txt && printf '%20000s' '' | tr ' ' x" } else { pad };
-        for_three.push(multi_bash(&format!("d{i}"), &[cmd, pad], pt));
+        let cmd = if i == 0 { "echo d0 > a.txt && printf '%11500s' '' | tr ' ' x" } else { pad };
+        for_three.push(multi_bash(&format!("d{i}"), &[cmd, pad, pad, pad], pt));
     }
     for_three.push(text_reply("Notes 3: third cliff.", 90_000));
     for i in 0..8 {
         let pt = if i < 4 { 40_000 } else { 90_000 };
-        let cmd = if i == 0 { "echo e0 > a.txt && printf '%20000s' '' | tr ' ' x" } else { pad };
-        for_three.push(multi_bash(&format!("e{i}"), &[cmd, pad], pt));
+        let cmd = if i == 0 { "echo e0 > a.txt && printf '%11500s' '' | tr ' ' x" } else { pad };
+        for_three.push(multi_bash(&format!("e{i}"), &[cmd, pad, pad, pad], pt));
     }
     for_three.push(text_reply("done", 90_000));
     let (reqs_three, events_three) = run(Some(prices.clone()), None, for_three).await;
@@ -296,11 +296,11 @@ async fn compaction_max_resets_and_cooldown_bound_priced_cliff() {
         tool_reply("b2", "bash", json!({"command": "echo step-2"}), 86_000),
         text_reply("Notes 1: a.txt updated.", 86_000),
     ];
-    let ro_pad = "printf '%20000s' '' | tr ' ' x";
+    let ro_pad = "printf '%11500s' '' | tr ' ' x";
     for i in 0..8 {
         let pt = if i < 4 { 40_000 } else { 90_000 };
-        let cmd = if i == 0 { "echo c0 > a.txt && printf '%20000s' '' | tr ' ' x" } else { ro_pad };
-        reread_turn.push(multi_bash(&format!("r{i}"), &[cmd, ro_pad], pt));
+        let cmd = if i == 0 { "echo c0 > a.txt && printf '%11500s' '' | tr ' ' x" } else { ro_pad };
+        reread_turn.push(multi_bash(&format!("r{i}"), &[cmd, ro_pad, ro_pad, ro_pad], pt));
     }
     reread_turn.push(text_reply("done", 90_000));
     let (reqs_reread, events_reread) = run(Some(prices), None, reread_turn).await;
@@ -565,7 +565,7 @@ async fn failing_round_defers_priced_cliff_until_clean_round_while_tier_lookahea
         "long_multiplier": 2.0
     });
     let tier_replies = vec![
-        tool_reply("f1", "bash", json!({"command": "printf '%20000s' '' | tr ' ' e; exit 1"}), 264_000),
+        tool_reply("f1", "bash", json!({"command": "printf '%12000s' '' | tr ' ' e; exit 1"}), 264_000),
         text_reply("Notes: pre-tier handoff despite failure.", 270_000),
         text_reply("done", 16_000),
     ];
@@ -603,7 +603,7 @@ async fn builtin_default_prices_and_low_effort_responses_cliff_notes() {
         (200, "text/event-stream", format!("data: {ev}\n\n"))
     };
     let (url, requests) = common::recording_http_script(vec![
-        resp_call("b1", "bash", json!({"command": "printf '%20000s' '' | tr ' ' x"}), 264_000),
+        resp_call("b1", "bash", json!({"command": "printf '%12000s' '' | tr ' ' x"}), 264_000),
         resp("Low-effort handoff: keep symbol table 0x401000.", 270_000),
         resp("all done", 18_000),
     ])

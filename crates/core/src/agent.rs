@@ -83,6 +83,8 @@ enum ApprovalOutcome {
 /// answered nothing, so the turn goes on after a note (`notes::reply_cut_note`), the limit doubling from the second
 /// in a row up to its ceiling; cut where it cannot grow, this many times more, and one more ends the turn `length`.
 const MAX_CUT_CONTINUATIONS: usize = 4;
+/// Cap evicted pure-thought retries at the 2x ceiling so a stuck loop stops after 2 retries instead of 4.
+const MAX_THOUGHT_LOOP_STALLS: usize = 2;
 
 /// The one failure persisted without the `Error: ` prefix: the model must
 /// read the timeout as an instruction to stop, not as tool noise. Everything
@@ -906,7 +908,7 @@ async fn run_loop(
         let kind = if near { crate::notes::CutKind::Thought } else { crate::notes::cut_kind(limit, &result) };
         let cut_thought = capped
             && (result.reasoning_content.is_some() || result.reasoning.is_some() || result.reasoning_details.is_some());
-        let thought_loop = cs.note_thought_cut(cut_thought && silent && kind == crate::notes::CutKind::Thought);
+        let thought_loop = cs.note_thought_cut(cut_thought && silent && kind == crate::notes::CutKind::Thought, limit, endpoint.reply_ceiling);
         let kept = !thought_loop && (cut_thought || !content.is_empty());
         if kept || !tool_calls.is_empty() {
             // A call whose arguments are not JSON (a model's slip, or a call a
@@ -999,7 +1001,8 @@ async fn run_loop(
             cs.cuts += usize::from(capped);
             let thought = kind == crate::notes::CutKind::Thought;
             let up = cs.advance(&endpoint, next, capped, thought, no_room, cut_thought);
-            if (capped && cs.stalled < MAX_CUT_CONTINUATIONS || silent && !capped && !asked) && iteration + 1 < max_iterations {
+            let max_stalls = if thought_loop && endpoint.keeps_base_ask() { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
+            if (capped && cs.stalled < max_stalls || silent && !capped && !asked) && iteration + 1 < max_iterations {
                 room = grant.filter(|_| kind != crate::notes::CutKind::Thought);
                 let ask = room.into_iter().chain(up.map(|_| endpoint.raised_limit(next, cs.raise))).max();
                 let note = crate::notes::continuation_note(capped, &mut asked, limit, kind, ask, kept, thought_loop);
@@ -1463,7 +1466,7 @@ async fn run_loop(
 
         // Every call above executed; this only annotates the reply the model
         // reads next when the iteration repeated the previous one exactly.
-        closing.end_round(batch_executed);
+        closing.end_round(batch_executed, policy_mode == ApprovalMode::Readonly);
         tc.end_round(batch_executed, batch_failed);
         repeats.note_if_repeating(core, session_id, &tool_calls, guard.messages());
         for note in closing.drain_risk_notes() {

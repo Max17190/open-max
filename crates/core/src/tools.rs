@@ -34,10 +34,10 @@ const MAX_GREP_CONTEXT: usize = 5;
 /// Every later request re-sends a result; past this the spill log keeps the rest.
 /// The cap when the model's window is unknown, and the least it follows one
 /// down to: a 16k-token window cannot afford more per result.
-const MAX_OUTPUT_BYTES: usize = 16 * 1024;
+const MAX_OUTPUT_BYTES: usize = 10 * 1024;
 /// The most a command result holds however large the window: three eighths
-/// of a byte per window token reaches it at ~54.6k tokens.
-const MAX_WINDOW_OUTPUT_BYTES: usize = 20 * 1024;
+/// of a byte per window token reaches it at 32,768 tokens.
+const MAX_WINDOW_OUTPUT_BYTES: usize = 12 * 1024;
 /// Preview fraction of the cap used when a complete spill log exists on disk.
 const PREVIEW_DIVISOR: usize = 4;
 /// Fraction of a cut stream's share kept from its start (so first compiler
@@ -57,6 +57,9 @@ const MAX_LIST_DIR_BYTES: usize = 8 * 1024;
 #[derive(Clone, Copy)]
 pub struct OutputCaps {
     pub command_bytes: usize,
+    /// Explicit `max_output_bytes` from settings (when set), keeping default
+    /// `read_file` byte caps decoupled from tighter command spill thresholds.
+    pub(crate) explicit_output_bytes: Option<usize>,
     /// read_file shows an image file to the model as an image, and an
     /// external tool's images reach it with the result (`image_input`).
     pub images: bool,
@@ -67,6 +70,7 @@ impl Default for OutputCaps {
     fn default() -> Self {
         Self {
             command_bytes: MAX_OUTPUT_BYTES,
+            explicit_output_bytes: None,
             images: false,
             idle_watch: IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(DEFAULT_STUCK_IDLE_SECS)),
         }
@@ -77,8 +81,9 @@ impl OutputCaps {
     /// Session output caps from settings and context window: explicit
     /// `max_output_bytes` wins (floor 1,000), otherwise 3/8 byte per window token.
     pub fn from_settings(settings: &crate::config::Settings, window_tokens: Option<usize>) -> Self {
-        let command_bytes = match (settings.max_output_bytes, window_tokens) {
-            (Some(bytes), _) => bytes.max(1_000),
+        let explicit_output_bytes = settings.max_output_bytes.map(|bytes| bytes.max(1_000));
+        let command_bytes = match (explicit_output_bytes, window_tokens) {
+            (Some(bytes), _) => bytes,
             (None, Some(tokens)) => (tokens.saturating_mul(3) / 8).clamp(MAX_OUTPUT_BYTES, MAX_WINDOW_OUTPUT_BYTES),
             (None, None) => MAX_OUTPUT_BYTES,
         };
@@ -87,13 +92,14 @@ impl OutputCaps {
             Some(0) => IdleWatch::Off,
             Some(secs) => IdleWatch::AfterIdle(std::time::Duration::from_secs(secs.max(MIN_STUCK_SECS))),
         };
-        Self { command_bytes, images: settings.image_input == Some(true), idle_watch }
+        Self { command_bytes, explicit_output_bytes, images: settings.image_input == Some(true), idle_watch }
     }
 
-    /// Bytes one `read_file` call may return, capped at `MAX_READ_BYTES` while
-    /// respecting a smaller explicit `max_output_bytes`.
+    /// Bytes one `read_file` call may return: `MAX_READ_BYTES` (16,000) by
+    /// default even when `command_bytes` is smaller, while honoring any smaller
+    /// explicit `max_output_bytes`.
     pub(crate) fn read_bytes(self) -> usize {
-        self.command_bytes.min(MAX_READ_BYTES)
+        self.explicit_output_bytes.map_or(MAX_READ_BYTES, |bytes| bytes.min(MAX_READ_BYTES))
     }
 }
 /// Conservative default silence threshold when `stuck_command_secs` is unset (alongside fast OOM-kill watch).
@@ -5389,7 +5395,7 @@ mod tests {
             &root.join("data"),
             &root,
             &json!({"command": "for i in $(seq 1 500); do echo padding-line-$i; done; sleep 30 &"}),
-            OutputCaps { command_bytes: 1_000, images: false, idle_watch: IdleWatch::Off },
+            OutputCaps { command_bytes: 1_000, images: false, idle_watch: IdleWatch::Off, ..OutputCaps::default() },
             Arc::new(CancelToken::default()),
         )
         .await;
@@ -5572,7 +5578,7 @@ mod tests {
     #[tokio::test]
     async fn a_line_past_the_redraw_limit_reaches_the_model_whole() {
         let root = temp_project();
-        let cmd = "head -c 12000 /dev/zero | tr '\\0' L; printf '\\rmid\\rnext\\nshort\\rlast\\n'";
+        let cmd = "head -c 9500 /dev/zero | tr '\\0' L; printf '\\rmid\\rnext\\nshort\\rlast\\n'";
         let out = bash_tool(
             &root.join("data"),
             &root,
@@ -5583,7 +5589,7 @@ mod tests {
         .await;
         assert!(out.ok, "{}", out.output);
         assert!(!out.process_truncated);
-        assert_eq!(out.output, format!("{}\rnext\nlast\n", "L".repeat(12_000)));
+        assert_eq!(out.output, format!("{}\rnext\nlast\n", "L".repeat(9_500)));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -5643,7 +5649,7 @@ mod tests {
             &root.join("data"),
             &root,
             &json!({"command": "echo RESULT; for i in $(seq 1 3000); do echo warn-$i >&2; done"}),
-            OutputCaps { command_bytes: cap, images: false, idle_watch: IdleWatch::Off },
+            OutputCaps { command_bytes: cap, images: false, idle_watch: IdleWatch::Off, ..OutputCaps::default() },
             Arc::new(CancelToken::default()),
         )
         .await;
@@ -5674,7 +5680,7 @@ mod tests {
             &root.join("data"),
             &root,
             &json!({"command": cmd}),
-            OutputCaps { command_bytes: cap, images: false, idle_watch: IdleWatch::Off },
+            OutputCaps { command_bytes: cap, images: false, idle_watch: IdleWatch::Off, ..OutputCaps::default() },
             Arc::new(CancelToken::default()),
         )
         .await;
@@ -5713,7 +5719,7 @@ mod tests {
             &root.join("data"),
             &root,
             &json!({"command": cmd}),
-            OutputCaps { command_bytes: cap, images: false, idle_watch: IdleWatch::Off },
+            OutputCaps { command_bytes: cap, images: false, idle_watch: IdleWatch::Off, ..OutputCaps::default() },
             Arc::new(CancelToken::default()),
         )
         .await;
@@ -7057,7 +7063,7 @@ mod tests {
         let (floor, ceiling) = (cap_for(None, None), cap_for(None, Some(usize::MAX)));
         let formula = |tokens: usize| (tokens * 3 / 8).clamp(floor, ceiling);
         assert!(floor < ceiling, "{floor} {ceiling}");
-        for (window, regime) in [(32_768, "floor"), (49_152, "between"), (65_536, "ceiling"), (1_000_000, "ceiling")] {
+        for (window, regime) in [(16_384, "floor"), (30_000, "between"), (32_768, "ceiling"), (1_000_000, "ceiling")] {
             let cap = cap_for(None, Some(window));
             assert_eq!(cap, formula(window), "a {window}-token window");
             let expected = match regime {
@@ -7067,13 +7073,13 @@ mod tests {
             };
             assert_eq!(cap, expected, "a {window}-token window sits at the {regime}");
         }
-        assert!(floor < cap_for(None, Some(49_152)) && cap_for(None, Some(49_152)) < ceiling);
+        assert!(floor < cap_for(None, Some(30_000)) && cap_for(None, Some(30_000)) < ceiling);
         let docs = configuration_doc();
         let documented = format!("three eighths of a byte per token of `context_tokens`, between {floor} and {ceiling}");
         assert!(docs.contains(&documented), "docs/configuration.md does not say {documented}");
     }
 
-    /// A 20 KB result of one stream is sent whole to a model whose window
+    /// An 11.5 KB result of one stream is sent whole to a model whose window
     /// lifts the cap above it, and as a quarter-cap preview of its log to one
     /// whose window keeps the cap below it. Over the cap, the preview keeps
     /// its fraction of whichever cap applies.
@@ -7081,9 +7087,9 @@ mod tests {
     async fn a_result_is_whole_on_a_large_window_and_previewed_on_a_small_one() {
         let root = temp_project();
         let data = root.join("data");
-        let size = 20_000;
+        let size = 11_500;
         let caps = |window| OutputCaps::from_settings(&crate::config::Settings::default(), Some(window));
-        let (small, large) = (caps(32_768), caps(131_072));
+        let (small, large) = (caps(16_384), caps(131_072));
         assert!(small.command_bytes < size && size <= large.command_bytes, "{} {}", small.command_bytes, large.command_bytes);
         let fill = json!({"command": format!("head -c {size} /dev/zero | tr '\\0' a")});
         let whole = bash_tool(&data, &root, &fill, large, Arc::new(CancelToken::default())).await;
@@ -7120,6 +7126,7 @@ mod tests {
         assert_eq!(large.read_bytes(), MAX_READ_BYTES);
         let set = |bytes| OutputCaps::from_settings(&crate::config::Settings { max_output_bytes: Some(bytes), ..Default::default() }, None);
         assert_eq!(set(1_000).read_bytes(), 1_000);
+        assert_eq!(set(12_000).read_bytes(), 12_000);
         assert_eq!(set(usize::MAX).read_bytes(), MAX_READ_BYTES);
 
         let line = format!("{}\n", "r".repeat(59));
@@ -7133,6 +7140,38 @@ mod tests {
         let tight = read(set(1_000)).await;
         assert!(tight.ok && tight.output.len() <= 1_200, "{}", tight.output.len());
         assert!(tight.output.contains("output limit reached at line"), "{}", tight.output.lines().last().unwrap_or_default());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Default bash spills at 10 KiB (unknown window) and 12 KiB (1M window),
+    /// while `OutputCaps::read_bytes()` stays decoupled at 16,000 bytes.
+    #[tokio::test]
+    async fn bash_spills_at_10k_default_and_12k_large_window_while_read_bytes_stays_16k() {
+        assert_eq!(MAX_OUTPUT_BYTES, 10 * 1024);
+        assert_eq!(MAX_WINDOW_OUTPUT_BYTES, 12 * 1024);
+        let default_caps = OutputCaps::from_settings(&crate::config::Settings::default(), None);
+        let large_caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(1_000_000));
+        assert_eq!((default_caps.command_bytes, default_caps.read_bytes()), (10 * 1024, 16_000));
+        assert_eq!((large_caps.command_bytes, large_caps.read_bytes()), (12 * 1024, 16_000));
+
+        let root = temp_project();
+        let data = root.join("data");
+        let run = |bytes: usize, caps: OutputCaps| {
+            let (data, root) = (data.clone(), root.clone());
+            async move {
+                let cmd = json!({"command": format!("head -c {bytes} /dev/zero | tr '\\0' a")});
+                bash_tool(&data, &root, &cmd, caps, Arc::new(CancelToken::default())).await
+            }
+        };
+        let def_fit = run(10 * 1024, default_caps).await;
+        assert_eq!((def_fit.ok, def_fit.output.len(), def_fit.process_truncated), (true, 10 * 1024, false));
+        let def_spill = run(10 * 1024 + 1, default_caps).await;
+        assert!(def_spill.ok && def_spill.process_truncated && def_spill.output.contains("bounded output log saved to "), "{}", def_spill.output);
+
+        let big_fit = run(12 * 1024, large_caps).await;
+        assert_eq!((big_fit.ok, big_fit.output.len(), big_fit.process_truncated), (true, 12 * 1024, false));
+        let big_spill = run(12 * 1024 + 1, large_caps).await;
+        assert!(big_spill.ok && big_spill.process_truncated && big_spill.output.contains("bounded output log saved to "), "{}", big_spill.output);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7975,7 +8014,7 @@ mod tests {
     #[tokio::test]
     async fn bash_hygiene_preserves_raw_spill_log_on_disk() {
         let root = temp_project();
-        let caps = OutputCaps { command_bytes: 2_000, images: false, idle_watch: IdleWatch::Off };
+        let caps = OutputCaps { command_bytes: 2_000, images: false, idle_watch: IdleWatch::Off, ..OutputCaps::default() };
         let cmd = "for i in $(seq 1 200); do printf '\\033[32mpolling status\\033[0m\\n'; done";
         let out = bash_tool(&root.join("data"), &root, &json!({"command": cmd}), caps, Arc::new(CancelToken::default())).await;
         assert!(out.ok, "{}", out.output);
@@ -8028,7 +8067,7 @@ mod tests {
     #[tokio::test]
     async fn a_result_over_the_cap_is_a_quarter_cap_preview_of_its_log() {
         let root = temp_project();
-        let caps = OutputCaps { command_bytes: 4_000, images: false, idle_watch: IdleWatch::Off };
+        let caps = OutputCaps { command_bytes: 4_000, images: false, idle_watch: IdleWatch::Off, ..OutputCaps::default() };
         let data = root.join("data");
         let fill = json!({"command": "head -c 4000 /dev/zero | tr '\\0' a"});
         let fits = bash_tool(&data, &root, &fill, caps, Arc::new(CancelToken::default())).await;

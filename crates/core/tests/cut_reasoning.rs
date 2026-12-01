@@ -338,12 +338,12 @@ async fn xml_tool_call_leak_recovers_and_malformed_json_slices_error_column() {
 }
 
 /// Permanently capped pure-thought cut ladder at High effort:
-/// - Cut #1 stays at 8,192 and keeps the reasoning block.
-/// - Cut #2 evicts circular cut thoughts and escalates to 16,384.
-/// - Cut #3+ evicts/withholds circular cut thoughts and stays hard-capped at 16,384 (never 32k/64k),
-///   stopping cleanly on repeated 16k pure-thought stalls.
+/// - Cut #1 stays at 12,288 and keeps the reasoning block.
+/// - Cut #2 hits 24,576 cumulative thought tokens, evicts circular cut thoughts, and escalates to 24,576 (2x).
+/// - Cut #3+ evicts/withholds circular cut thoughts and stays hard-capped at 24,576 (never 32k/64k),
+///   stopping cleanly after 2 evicted retries at the 24,576 cap (`stop_reason = "length"`).
 #[tokio::test]
-async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_16k() {
+async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_24k() {
     let thought = |text: &str, used: u64| {
         json!({
             "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": text}}],
@@ -355,9 +355,9 @@ async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_16k() {
         "usage": {"prompt_tokens": 100, "completion_tokens": 12}
     });
     let (url, bodies) = common::recording_endpoint(vec![
-        thought("first-thought-anchor", 8_192),
-        thought("circular-thought-two", 8_192),
-        thought("circular-thought-three", 16_384),
+        thought("first-thought-anchor", 12_288),
+        thought("circular-thought-two", 12_288),
+        thought("circular-thought-three", 24_576),
         done,
     ])
     .await;
@@ -383,33 +383,33 @@ async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_16k() {
     let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
     assert_eq!(bodies.len(), 4);
     let limits: Vec<u64> = bodies.iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect();
-    assert_eq!(limits, vec![8_192, 8_192, 16_384, 16_384]);
+    assert_eq!(limits, vec![12_288, 12_288, 24_576, 24_576]);
 
-    // After cut #1: kept reasoning, stayed at 8,192, crisp action note.
+    // After cut #1: kept reasoning, stayed at 12,288, crisp action note.
     let req2 = bodies[1].to_string();
     assert!(req2.contains("first-thought-anchor"), "cut #1 must keep reasoning: {req2}");
     assert!(req2.contains("stop re-deriving in prose"), "cut #1 emits crisp action note: {req2}");
 
-    // After cut #2: evicted circular cut thoughts, stepped up to 16,384.
+    // After cut #2: reached 24,576 cumulative thought tokens, evicted circular cut thoughts, stepped up to 24,576.
     let req3 = bodies[2].to_string();
     assert!(!req3.contains("first-thought-anchor") && !req3.contains("circular-thought-two"), "cut #2 must evict circular thoughts: {req3}");
     assert!(req3.contains("circular thought was not retained"), "cut #2 emits eviction note: {req3}");
-    assert!(req3.contains("up to 16384 tokens"), "cut #2 advertises 16,384 cap: {req3}");
+    assert!(req3.contains("up to 24576 tokens"), "cut #2 advertises 24,576 cap: {req3}");
 
-    // After cut #3: withholds circular thought and stays hard-capped at 16,384 (never 32k/64k).
+    // After cut #3: withholds circular thought and stays hard-capped at 24,576 (never 49k/64k).
     let req4 = bodies[3].to_string();
     assert!(!req4.contains("circular-thought-three"), "cut #3 must withhold circular thought: {req4}");
-    assert!(!req4.contains("32768") && !req4.contains("65536"), "cut #3 must never advertise >16k: {req4}");
+    assert!(!req4.contains("49152") && !req4.contains("65536"), "cut #3 must never advertise >24k: {req4}");
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
 
-    // Repeated 16k pure-thought cuts never uncap and stop cleanly with stop_reason = "length".
+    // Repeated 24,576 pure-thought cuts never uncap and stop cleanly after 2 evicted retries with stop_reason = "length".
     let (stall_url, stall_bodies) = common::recording_endpoint(vec![
-        thought("t1", 8_192),
-        thought("t2", 8_192),
-        thought("t3", 16_384),
-        thought("t4", 16_384),
-        thought("t5", 16_384),
-        thought("t6", 16_384),
+        thought("t1", 12_288),
+        thought("t2", 12_288),
+        thought("t3", 24_576),
+        thought("t4", 24_576),
+        thought("t5", 24_576),
+        thought("t6", 24_576),
     ])
     .await;
     let stall_scratch = Scratch::new(&stall_url, "chat_completions");
@@ -437,6 +437,6 @@ async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_16k() {
         .iter()
         .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
         .collect();
-    assert_eq!(stall_limits, vec![8_192, 8_192, 16_384, 16_384, 16_384, 16_384]);
+    assert_eq!(stall_limits, vec![12_288, 12_288, 24_576, 24_576]);
     assert!(matches!(stall_events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "length"), "{stall_events:?}");
 }

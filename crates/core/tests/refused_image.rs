@@ -457,13 +457,13 @@ async fn a_refusal_for_size_lowers_the_image_bytes_for_the_session() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Regression test for Bug #1: on a high-effort session (`max_tokens = 8_192`,
+/// Regression test for Bug #1: on a high-effort session (`max_tokens = 12_288`,
 /// `reply_reserve = 4_096`), an HTTP 400 refusal caused by a tool-returned
 /// image must drop the image directly without falling back to `reply_reserve`
-/// or latching `reserve_only = true`, keeping `max_tokens = 8_192` on the retry
+/// or latching `reserve_only = true`, keeping `max_tokens = 12_288` on the retry
 /// and all subsequent turns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn high_effort_refused_image_keeps_8192_and_never_latches_reserve_only() {
+async fn high_effort_refused_image_keeps_12288_and_never_latches_reserve_only() {
     let read_img = json!({"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.png\"}"}});
     let list_call = json!({"id":"c2","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}});
     let (url, bodies) = refusing_images(vec![
@@ -511,7 +511,7 @@ async fn high_effort_refused_image_keeps_8192_and_never_latches_reserve_only() {
 
     let sent = bodies.lock().unwrap();
     let limits: Vec<u64> = sent.iter().map(|b| serde_json::from_str::<serde_json::Value>(b).unwrap()["max_tokens"].as_u64().unwrap()).collect();
-    assert_eq!(limits, vec![8_192, 8_192, 8_192, 8_192, 8_192], "image 400 refusal must never drop to 4096 or latch reserve_only");
+    assert_eq!(limits, vec![12_288, 12_288, 12_288, 12_288, 12_288], "image 400 refusal must never drop to 4096 or latch reserve_only");
     assert!(sent[1].contains("image_url") && !sent[2].contains("image_url") && sent[2].contains("not shown: the provider refused it"));
     let _ = std::fs::remove_dir_all(dir);
 }
