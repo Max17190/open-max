@@ -1087,14 +1087,21 @@ fn server_failure(error: &Value, raw: &str) -> ServerFailure {
     // Only the code and type tell an exhausted quota from a rate limit: a
     // per-minute limit's message can say "quota" too, and is worth a retry.
     let kinds = || [code, &error["type"]].into_iter().filter_map(Value::as_str);
-    let retryable = !kinds().any(|kind| kind.contains("quota"))
+    let quota = kinds().any(|kind| kind.contains("quota"));
+    let message = error["message"].as_str().or(error.as_str()).map_or_else(|| describe_backend(raw), |m| truncate(m, 600));
+    let msg_lower = message.to_ascii_lowercase();
+    let msg_rate_limited = status.is_none()
+        && !quota
+        && !msg_lower.contains("insufficient_quota")
+        && (msg_lower.contains("rate limit reached") || msg_lower.contains("too many requests"));
+    let retryable = !quota
         && match status {
             // Resent exactly when that status would be: a 501 inside a 200
             // is no more worth a retry than a 501 status.
             Some(status) => u16::try_from(status).is_ok_and(is_retryable_status),
-            None => kinds().any(|kind| ["rate_limit", "overloaded", "server_error"].iter().any(|k| kind.contains(k))),
+            None => msg_rate_limited || kinds().any(|kind| ["rate_limit", "overloaded", "server_error"].iter().any(|k| kind.contains(k))),
         };
-    let limited = retryable && (status == Some(429) || kinds().any(|kind| kind.contains("rate_limit")));
+    let limited = retryable && (status == Some(429) || msg_rate_limited || kinds().any(|kind| kind.contains("rate_limit")));
     let gateway = retryable && status.is_some_and(|s| u16::try_from(s).is_ok_and(is_gateway_status));
     let code = match code {
         Value::Null => String::new(),
@@ -1102,7 +1109,6 @@ fn server_failure(error: &Value, raw: &str) -> ServerFailure {
         Value::String(code) => format!(" ({code})"),
         code => format!(" ({code})"),
     };
-    let message = error["message"].as_str().or(error.as_str()).map_or_else(|| describe_backend(raw), |m| truncate(m, 600));
     ServerFailure { message: format!("backend reported an error{code}: {message}"), retryable, limited, gateway }
 }
 
@@ -3864,6 +3870,27 @@ pub(crate) mod tests {
         let raw = r#"{"error":{"code":"server_error","message":"upstream reset"}}"#;
         let error: Value = serde_json::from_str(raw).unwrap();
         assert_eq!(server_failure(&error["error"], raw).message, "backend reported an error (server_error): upstream reset");
+    }
+
+    #[test]
+    fn uncoded_rate_limit_messages_retry_within_rate_limit_budget() {
+        for error in [
+            json!({"code": null, "message": "Rate limit reached for gpt-6-luna in organization org-1 on tokens per min (TPM): Limit 30000, Used 29999, Requested 100. Please try again in 263ms."}),
+            json!({"type": "error", "code": null, "message": "Too Many Requests"}),
+            json!({"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": "Rate limit reached for gpt-6-luna. Please try again in 263ms."}),
+        ] {
+            let f = server_failure(&error, "");
+            assert!(f.retryable && f.limited && !f.gateway, "{error}");
+        }
+        for error in [
+            json!({"code": "insufficient_quota", "message": "Rate limit reached"}),
+            json!({"type": "insufficient_quota", "message": "Too many requests"}),
+            json!({"code": null, "message": "Rate limit reached: insufficient_quota"}),
+            json!({"code": 400, "message": "Rate limit reached"}),
+        ] {
+            let f = server_failure(&error, "");
+            assert!(!f.retryable && !f.limited, "{error}");
+        }
     }
 
     /// The bug this guards: a connection cut after the server finished its

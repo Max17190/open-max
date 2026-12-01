@@ -113,7 +113,7 @@ fn failure(value: &Value) -> ServerFailure {
     let raw = value.to_string();
     let mut failure = server_failure(value, &raw);
     if value["code"] == "subscription_sharing_usage_limit_exceeded" {
-        failure.retryable = false;
+        (failure.retryable, failure.limited) = (false, false);
     }
     if matches!(
         value["code"].as_str(),
@@ -394,7 +394,10 @@ pub(super) async fn read(
                     }
                 }
                 Some("response.failed") => return (result, failed(&event["response"]["error"])),
-                Some("error") => return (result, failed(&event)),
+                Some("error") => {
+                    let err = event.get("error").filter(|v| v.is_object()).unwrap_or(&event);
+                    return (result, failed(err));
+                }
                 Some("response.incomplete") if event["response"]["incomplete_details"]["reason"] == "max_output_tokens" => {
                     let items = if event["response"]["output"].as_array().is_none_or(Vec::is_empty) { output.into_values().collect() } else { event["response"]["output"].take() };
                     drain(stream);
@@ -1076,6 +1079,72 @@ mod tests {
         for model in ["grok-4", "x-ai/grok-4.7", "scripted", "gpt-4o"] {
             let body = serialize_model(model);
             assert!(body.get("text").is_none(), "{model} must omit text.verbosity: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_nested_and_uncoded_rate_limits_retry_and_plan_or_quota_limits_stop() {
+        let sse = |event: Value| format!("data: {event}\n\n");
+        let retry_cases = [
+            (
+                sse(json!({"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded",
+                    "message":"Rate limit reached for gpt-6-luna. Please try again in 263ms."}})),
+                "rate_limit_exceeded",
+            ),
+            (
+                sse(json!({"type":"response.failed","response":{"error":{"code":null,
+                    "message":"Rate limit reached for gpt-6-luna. Please try again in 263ms."}}})),
+                "Rate limit reached",
+            ),
+            (
+                sse(json!({"type":"error","error":{"code":null,"message":"Too Many Requests"}})),
+                "Too Many Requests",
+            ),
+        ];
+        for (first, expected_reason) in retry_cases {
+            let (client, requests, job) = endpoint(vec![(200, first), (200, completed("recovered"))]).await;
+            let (mut retries, mut reasons, mut visible) = (Vec::new(), Vec::new(), String::new());
+            let result = client.stream_chat(&[ChatMessage::user("go")], client.reply_reserve, "[]", Arc::new(crate::state::CancelToken::default()), |delta| {
+                if let StreamDelta::Retry { attempt, max_attempts, ref reason } = delta {
+                    retries.push((attempt, max_attempts));
+                    reasons.push(reason.clone());
+                }
+                if let StreamDelta::Content(text) = delta { visible.push_str(&text); }
+            }).await.unwrap();
+            job.await.unwrap();
+            assert_eq!((result.content.as_str(), visible.as_str()), ("recovered", "recovered"));
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert_eq!(retries, vec![(2, RATE_LIMIT_ATTEMPTS)]);
+            assert!(reasons[0].contains(expected_reason), "{}", reasons[0]);
+        }
+
+        let stop_cases = [
+            (
+                sse(json!({"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded",
+                    "message":"Rate limit reached for plan"}})),
+                "https://chatgpt.com/settings/usage",
+            ),
+            (
+                sse(json!({"type":"error","error":{"type":"insufficient_quota","code":"insufficient_quota",
+                    "message":"Rate limit reached: exceeded quota"}})),
+                "insufficient_quota",
+            ),
+            (
+                sse(json!({"type":"response.failed","response":{"error":{"code":null,
+                    "message":"Rate limit reached: insufficient_quota"}}})),
+                "insufficient_quota",
+            ),
+        ];
+        for (first, expected_err) in stop_cases {
+            let (client, requests, job) = endpoint(vec![(200, first), (200, completed("unexpected"))]).await;
+            let mut retries = Vec::new();
+            let err = client.stream_chat(&[ChatMessage::user("go")], client.reply_reserve, "[]", Arc::new(crate::state::CancelToken::default()), |delta| {
+                if let StreamDelta::Retry { attempt, max_attempts, .. } = delta { retries.push((attempt, max_attempts)); }
+            }).await.err().unwrap();
+            job.abort();
+            assert!(err.contains(expected_err), "{err}");
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert!(retries.is_empty());
         }
     }
 }
