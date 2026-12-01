@@ -106,6 +106,9 @@ openmax --session <id> -p "carry on"   # continue that session of this directory
 openmax --provider ollama --model qwen2.5-coder:7b
 openmax -p "summarize the top level layout of this repo"
 openmax -p --json "list public modules in crates/core"
+openmax --effort high -p "fix the failing test"         # request a reasoning effort level
+openmax -p --second-look "fix the failing test"         # verify result in a clean session (auto mode)
+openmax -p --second-look --check-effort medium --no-recovery "fix the failing test"   # set checker effort; disable Attempt 2 recovery
 openmax --subagent "fix the flaky test" --worktree   # one task in a new worktree
 openmax --subagent "summarize failures" --readonly   # read-only sub-agent in place (no git required)
 openmax --check                       # validate extension files and the session index

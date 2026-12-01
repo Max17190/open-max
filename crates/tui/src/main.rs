@@ -803,6 +803,7 @@ fn spelling_hint(arg: &lexopt::Arg<'_>) -> Option<&'static str> {
     use lexopt::prelude::*;
     match arg {
         Long("resume") | Short('r') => Some("use --continue for the latest session or --session <id> for a named session"),
+        Long("max-rounds") => Some("use --max-agent-iterations <n> to cap rounds per turn"),
         Value(word) if word == "help" => Some("'help' is not a command"),
         Value(word) if word == "version" => Some("'version' is not a command; use --version to see the version"),
         _ => None,
@@ -3853,6 +3854,10 @@ mod tests {
         assert_eq!(refusal_of(&["--check-effort", "medium", "-p", "x"]).as_deref(), Some("--check-effort requires --second-look"));
         assert_eq!(refusal_of(&["--no-recovery", "-p", "x"]).as_deref(), Some("--no-recovery requires --second-look"));
         assert_eq!(refusal_of(&["--second-look", "--check-effort", "medium", "--no-recovery", "-p", "x"]), None);
+        for args in [&["--max-rounds", "10", "-p", "x"][..], &["--max-rounds=10", "-p", "x"][..]] {
+            let err = parse_args_from(args.iter().copied()).err().unwrap().to_string();
+            assert!(err.contains("--max-agent-iterations"), "{args:?}: {err}");
+        }
     }
 
     /// Every operation a command line can select, as its args and the name a

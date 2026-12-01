@@ -66,10 +66,13 @@ has no default context window and does not look it up during a turn. To set
 the window for a flat endpoint, pass `--context-tokens`.
 
 The longest reply on a model entry sets the ceiling for requests that need a
-longer reply. Where the connection sends a reply limit, the first ask is up
-to 4096 tokens by default, including on Responses and native Messages.
-For a different first limit, set `max_tokens` in `settings.json` to a value
-other than 4096. That sets both the first limit and the ceiling,
+longer reply. Where the connection sends a reply limit and `max_tokens` in
+`settings.json` stays at its default (`4096`), the first ask scales with
+reasoning effort within the ceiling: up to `4,096` tokens when effort is unset,
+`none`, or `minimal`, up to `8,192` at `low`, and up to `12,288` at `medium`,
+`high`, `xhigh`, or `max` (including on Responses and native Messages).
+For a fixed limit instead, set `max_tokens` in `settings.json` to a value
+other than `4096`. That pins both the first limit and the ceiling,
 within the model's maximum and the context window. Leave room for reasoning
 as well as the answer. The
 [context window and compaction reference](configuration.md#context-window-and-compaction)
@@ -166,6 +169,29 @@ change that interval. If the server sends nothing, Open Max can make up to
 eight attempts, taking about 80 minutes at the default before giving up.
 Keepalives count as activity. Set a deadline in the caller if the whole run
 must end by a fixed time.
+
+## Effort and second-look verification
+
+- `--effort <level>` selects reasoning effort (`default`, `none`, `minimal`,
+  `low`, `medium`, `high`, `xhigh`, or `max`). Levels a route is known to
+  refuse are rejected before any request is sent. When `max_tokens` stays at
+  its default, the first reply ask scales with effort (`8,192` at `low`,
+  `12,288` at `medium` through `max`).
+- `--second-look` checks a single `-p` run in `auto` mode that exits 0. Open
+  Max snapshots the workspace, runs a clean verification session against the
+  prompt, diff, and final answer, restores the workspace, and reproduces each
+  reported failing command itself. Only reproduced failures are handed back to
+  the original session for bounded repair (up to two hand-backs). When
+  `--check-effort` is unset, clean short runs with a passing post-edit check
+  skip the checker session.
+- `--check-effort <level>` (requires `--second-look`) overrides the checker
+  session's reasoning effort. When unset and the author runs at `high`,
+  `xhigh`, or `max`, the checker defaults to `low` on clean short turns and
+  `medium` otherwise when supported by the endpoint.
+- `--no-recovery` (requires `--second-look`; or `OPENMAX_CHECK_NO_RECOVERY=1`)
+  disables the clean-slate Attempt 2 recovery pass that otherwise runs if
+  reproduced failures still remain after hand-back repair. See
+  [print mode](usage.md#print-mode) for the full verification lifecycle.
 
 ## Stop a run and keep its records
 

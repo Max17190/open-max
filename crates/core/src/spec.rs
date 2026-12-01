@@ -753,14 +753,16 @@ Shape: `{"providers": {"<name>": { ... }}}`. Per provider:
 - `models` (optional): list of `{"id", "name"?, "context_tokens"?,
   "max_tokens"?, "compaction_tokens"?, "image_input"?, "prices"?}`. Ids are
   sent unchanged; order is preserved in `/model`. `"image_input": true` turns
-  image input on for that model unless settings turn it off. `"prices"`
-  (`{"input", "cached_input", "output", "cache_write"?, "long_above"?,
-  "long_multiplier"?}` per million tokens) enables priced cliff compaction once
-  cached-input rent on droppable history reaches the cost of summarizing and
-  resetting it.
-- `compat` (optional): wire quirks for picky servers:
-  `{"use_max_completion_tokens": false, "send_stream_options": true}` are the
-  defaults.
+  image input on unless settings turn it off. `"prices"` (`{"input",
+  "cached_input", "output", "cache_write"?, "long_above"?, "long_multiplier"?}`
+  per million tokens) overrides built-in `default_model_prices` (used
+  automatically unless `prices` is set) for priced cliff compaction.
+- `compat` (optional): wire quirks for picky servers. Defaults:
+  `use_max_completion_tokens: false`, `send_stream_options: true`,
+  `omit_temperature: false`, `prefer_reasoning_details: false`,
+  `reports_cuts: false` (use `max_completion_tokens`, send `stream_options`,
+  omit `temperature`, prefer `reasoning_details` on Chat Completions, or mark a
+  Responses/Anthropic proxy as reporting every reply cut).
 - `idle_timeout_secs` (optional, default 600): a positive number of seconds
   (`--check` rejects 0; it never disables the timeout) the endpoint may send
   nothing at all (no headers, no bytes, no SSE keepalive comment) before the
@@ -1754,6 +1756,21 @@ mod tests {
             other => panic!("providers example must parse: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn providers_spec_documents_default_model_prices_and_all_compat_flags() {
+        let text = render("providers").unwrap();
+        for needle in [
+            "default_model_prices",
+            "use_max_completion_tokens",
+            "send_stream_options",
+            "omit_temperature",
+            "prefer_reasoning_details",
+            "reports_cuts",
+        ] {
+            assert!(text.contains(needle), "--spec providers missing {needle}");
+        }
     }
 
     /// The MCP recipe's proxy tool is a tool manifest like any other, so it
