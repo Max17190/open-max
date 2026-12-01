@@ -77,11 +77,13 @@ const CHECK_REQUESTS: usize = 8;
 const CHECK_REQUESTS_FAST: usize = 5;
 const FAST_PATH_MAX_AUTHOR_REQUESTS: usize = 16;
 const FAST_PATH_MAX_IMAGES: usize = 4;
-/// Minimum author requests eligible for skipping `--second-look` when the turn
-/// is clean (zero cuts/compactions, no outside-project deliverables, zero images
+/// Author request and cut bounds eligible for skipping `--second-look` when the turn
+/// is clean (`<= 1` cut, zero compactions, no outside-project deliverables, zero images
 /// past 16 requests or `<= 4` on short runs, passing unmasked post-edit check,
 /// and no caveats in the author's summary or last check output).
 const CLEAN_VERIFIED_MIN_REQUESTS: usize = 3;
+const CLEAN_VERIFIED_MAX_REQUESTS: usize = 80;
+const CLEAN_VERIFIED_MAX_CUTS: usize = 1;
 /// Request caps for author hand-back #1 and deterministic re-verify hand-back #2
 /// so a surgical fix never turns into an unbounded rewrite spiral.
 const HANDBACK_MAX_REQUESTS: usize = 8;
@@ -2180,7 +2182,8 @@ impl AuthorStats {
         effort.is_none()
             && outside_files.is_empty()
             && self.requests >= CLEAN_VERIFIED_MIN_REQUESTS
-            && self.cuts == 0
+            && self.requests <= CLEAN_VERIFIED_MAX_REQUESTS
+            && self.cuts <= CLEAN_VERIFIED_MAX_CUTS
             && self.compactions == 0
             && images_ok
             && self.verified_after_last_edit
@@ -2829,12 +2832,6 @@ fn parse_shell_segment_flags(raw: &str) -> (Vec<String>, bool, bool) {
 }
 
 #[cold]
-fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
-    let (words, ws_redirect, _) = parse_shell_segment_flags(raw);
-    (words, ws_redirect)
-}
-
-#[cold]
 fn shell_prog_and_args(words: &[String]) -> Option<(&str, &str, &[String])> {
     let mut i = 0usize;
     loop {
@@ -2997,21 +2994,21 @@ fn is_pkg_mutating_cmd(prog: &str, args: &[String]) -> bool {
 /// build, lint, assertion, or script-execution command (never package installs,
 /// downloads, or shallow inspection commands).
 #[cold]
-fn is_verification_cmd(raw_prog: &str, prog: &str, args: &[String]) -> bool {
-    is_verification_cmd_depth(raw_prog, prog, args, 0)
+fn is_verification_cmd(raw_prog: &str, prog: &str, args: &[String], has_heredoc: bool) -> bool {
+    is_verification_cmd_depth(raw_prog, prog, args, has_heredoc, 0)
 }
 
 #[cold]
-fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], depth: u8) -> bool {
+fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], has_heredoc: bool, depth: u8) -> bool {
     let check_inner = |rest: &[String], valued: &[&str]| {
         depth < 2
             && first_subcommand(rest, valued).is_some_and(|(sub, sub_rest)| {
                 let base = sub.rsplit('/').next().unwrap_or(sub);
-                is_verification_cmd_depth(sub, base, sub_rest, depth + 1)
+                is_verification_cmd_depth(sub, base, sub_rest, has_heredoc, depth + 1)
             })
     };
     let is_info_only = |a: &[String]| {
-        a.iter().all(|x| matches!(x.as_str(), "-v" | "-V" | "--version" | "-h" | "--help"))
+        !a.is_empty() && a.iter().all(|x| matches!(x.as_str(), "-v" | "-V" | "--version" | "-h" | "--help"))
     };
     match prog {
         "pytest" | "py.test" | "tox" | "nox" | "ctest" | "jest" | "vitest" | "mocha" | "ava" | "tap"
@@ -3084,12 +3081,17 @@ fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], depth:
                     )
                 });
             }
-            args.iter().any(|a| a == "-c" || !a.starts_with('-'))
+            args.iter().any(|a| a == "-c" || !a.starts_with('-') || (has_heredoc && a == "-"))
+                || (has_heredoc && args.is_empty())
         }
         "node" | "tsx" | "ts-node" | "ruby" | "perl" | "php" | "Rscript" | "julia" | "lua" => {
             !is_info_only(args)
                 && !script_writes_files(prog, &args.join(" "))
-                && args.iter().any(|a| matches!(a.as_str(), "-e" | "-c" | "--eval" | "-p") || !a.starts_with('-'))
+                && (args.iter().any(|a| {
+                    matches!(a.as_str(), "-e" | "-c" | "--eval" | "-p")
+                        || !a.starts_with('-')
+                        || (has_heredoc && a == "-")
+                }) || (has_heredoc && args.is_empty()))
         }
         "deno" => first_subcommand(args, &[]).is_some_and(|(s, _)| matches!(s, "test" | "check" | "lint" | "run" | "compile" | "bench")),
         "sh" | "bash" | "dash" | "zsh" => {
@@ -3102,6 +3104,28 @@ fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], depth:
     }
 }
 
+#[cold]
+fn is_passive_inspect_cmd(prog: &str) -> bool {
+    matches!(
+        prog,
+        "echo" | "printf" | "ls" | "head" | "tail" | "cat" | "stat" | "md5sum" | "sha256sum" | "wc" | "file" | "od" | "du"
+    )
+}
+
+#[cold]
+fn is_silent_exit_check(prog: &str) -> bool {
+    matches!(prog, "diff" | "cmp" | "test" | "[" | "grep" | "egrep" | "fgrep" | "rg")
+}
+
+#[cold]
+fn is_pipe_assert_or_warn_filter(prog: &str, args: &[String]) -> bool {
+    matches!(prog, "cmp" | "diff" | "test" | "[" | "jq")
+        || (matches!(prog, "grep" | "egrep" | "fgrep" | "rg")
+            && args.iter().any(|a| {
+                a == "--invert-match" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('v'))
+            }))
+}
+
 /// Classify a bash command run by the author into `(edited_workspace, has_check, masks_failure)`.
 ///
 /// - `edited_workspace`: mutates workspace files or dependencies (redirects including
@@ -3111,19 +3135,21 @@ fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], depth:
 /// - `has_check`: runs a recognized verification command after any edits in the
 ///   same command (e.g., `pytest`, `cargo test`, `npm test`, `python3 verify.py`, `grep -q`).
 /// - `masks_failure`: swallows a check's non-zero exit code (e.g., `pytest || true`,
-///   `pytest -q; echo done`, or `pytest | tail -n 20` without `pipefail`).
+///   `diff a b; echo done`, `cargo test; git status`, or `pytest | tail -n 20` without `pipefail`).
 #[cold]
 #[inline(never)]
 fn classify_author_bash(cmd: &str) -> (bool, bool, bool) {
-    classify_author_bash_depth(cmd, 0)
+    let (edited, checked, masked, _) = classify_author_bash_depth(cmd, 0);
+    (edited, checked, masked)
 }
 
 #[cold]
 #[inline(never)]
-fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
+fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) {
     let (mut edited, mut checked, mut masked) = (false, false, false);
     let (mut pending_op, mut in_or_fallback) = (BashOp::Start, false);
     let (mut has_errexit, mut has_pipefail, mut unguarded_check) = (false, false, false);
+    let (mut unguarded_silent_check, mut in_post_check_seq, mut pipe_checked) = (false, false, false);
 
     let has_short_flag = |args: &[String], prefix: char, ch: char| {
         args.iter().any(|a| a.starts_with(prefix) && !a.starts_with("--") && a[1..].contains(ch))
@@ -3145,23 +3171,31 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
             match op {
                 BashOp::Start | BashOp::Seq => {
                     in_or_fallback = false;
+                    pipe_checked = false;
                 }
                 BashOp::Or => {
                     in_or_fallback = true;
+                    pipe_checked = false;
                 }
-                BashOp::And | BashOp::Pipe => {}
+                BashOp::And => {
+                    pipe_checked = false;
+                }
+                BashOp::Pipe => {}
             }
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let (words, ws_redirect) = parse_shell_segment(&raw);
+            let (words, ws_redirect, any_out_redirect) = parse_shell_segment_flags(&raw);
             let Some((raw_prog, prog, args)) = shell_prog_and_args(&words) else {
                 if ws_redirect {
                     edited = true;
                     checked = false;
                     masked = false;
                     unguarded_check = false;
+                    unguarded_silent_check = false;
+                    in_post_check_seq = false;
+                    pipe_checked = false;
                 }
                 continue;
             };
@@ -3179,6 +3213,7 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
                 continue;
             }
 
+            let has_heredoc = unq.contains("<<") && (!body.is_empty() || unq.contains("<<<"));
             let script_edits = script_writes_files(prog, &raw)
                 || (!body.is_empty() && unq.contains("<<") && script_writes_files(prog, &body));
             let prog_edits = matches!(prog, "patch")
@@ -3198,6 +3233,9 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
                     checked = false;
                     masked = false;
                     unguarded_check = false;
+                    unguarded_silent_check = false;
+                    in_post_check_seq = false;
+                    pipe_checked = false;
                 } else if checked {
                     if prog == "exit" || prog == "return" {
                         if args.first().is_some_and(|a| a == "0") {
@@ -3205,6 +3243,8 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
                         } else {
                             // Explicit non-zero exit (or bare `exit` propagating `$?`) is fail-fast, not masking.
                             unguarded_check = false;
+                            unguarded_silent_check = false;
+                            in_post_check_seq = false;
                         }
                     } else {
                         // Any other `|| <cmd>` fallback can exit 0 and swallow the check failure.
@@ -3213,10 +3253,14 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
                 }
                 continue;
             }
-            if unguarded_check && !has_errexit && op == BashOp::Seq {
-                masked = true;
+            let passive_readonly = is_passive_inspect_cmd(prog) && !seg_edits && !any_out_redirect;
+            if !has_errexit && (in_post_check_seq || (unguarded_check && op == BashOp::Seq)) {
+                in_post_check_seq = true;
+                if unguarded_silent_check || !passive_readonly {
+                    masked = true;
+                }
             }
-            if op == BashOp::Pipe && checked && !has_pipefail {
+            if op == BashOp::Pipe && pipe_checked && !has_pipefail && !is_pipe_assert_or_warn_filter(prog, args) {
                 masked = true;
             }
 
@@ -3224,12 +3268,15 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
             if depth == 0 && !ws_redirect && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
                 if let Some(pos) = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
                     if let Some(script) = args.get(pos + 1) {
-                        let (sub_e, sub_c, sub_m) = classify_author_bash_depth(script, depth + 1);
+                        let (sub_e, sub_c, sub_m, sub_silent) = classify_author_bash_depth(script, depth + 1);
                         if sub_e && !sub_c {
                             edited = true;
                             checked = false;
                             masked = false;
                             unguarded_check = false;
+                            unguarded_silent_check = false;
+                            in_post_check_seq = false;
+                            pipe_checked = false;
                         } else {
                             if sub_e {
                                 edited = true;
@@ -3238,6 +3285,8 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
                                 checked = true;
                                 masked |= sub_m;
                                 unguarded_check = !sub_m;
+                                unguarded_silent_check = !sub_m && sub_silent;
+                                pipe_checked = true;
                             }
                         }
                         continue;
@@ -3250,13 +3299,18 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
                 checked = false;
                 masked = false;
                 unguarded_check = false;
-            } else if is_verification_cmd(raw_prog, prog, args) {
+                unguarded_silent_check = false;
+                in_post_check_seq = false;
+                pipe_checked = false;
+            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc) {
                 checked = true;
                 unguarded_check = true;
+                unguarded_silent_check = is_silent_exit_check(prog);
+                pipe_checked = true;
             }
         }
     }
-    (edited, checked, masked)
+    (edited, checked, masked, unguarded_silent_check)
 }
 
 #[cold]
@@ -7189,8 +7243,8 @@ mod tests {
         assert!(!mk(5, 0, 1, 0, false, true).is_clean_short());
         assert!(!mk(5, 0, 0, 5, false, true).is_clean_short());
 
-        // Evidence-based clean-verified skip: >= 3 requests (no arbitrary <= 16 cap),
-        // no forced effort, no outside files, 0 cuts/compactions, <= 4 images for <= 16
+        // Evidence-based clean-verified skip: 3..=80 requests, no forced effort,
+        // no outside files, <= 1 recovered cut, 0 compactions, <= 4 images for <= 16
         // reqs or 0 images for > 16 reqs, post-edit verification, and no caveats.
         assert!(mk(3, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(mk(4, 0, 0, 1, true, true).can_skip_clean_verified(None, &no_outside));
@@ -7199,16 +7253,22 @@ mod tests {
         assert!(mk(16, 0, 0, 4, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(mk(17, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(mk(45, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(5, 1, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(45, 1, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(80, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(80, 1, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
 
         // Guard rails that must still run `--second-look`:
         assert!(!mk(2, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(81, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(85, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(!mk(5, 0, 0, 0, false, true).can_skip_clean_verified(None, &no_outside));
-        assert!(!mk(5, 1, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(5, 2, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(!mk(5, 0, 1, 0, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(!mk(5, 0, 0, 5, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(!mk(17, 0, 0, 1, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(!mk(45, 0, 0, 1, true, true).can_skip_clean_verified(None, &no_outside));
-        assert!(!mk(45, 1, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(45, 2, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(!mk(45, 0, 1, 0, true, true).can_skip_clean_verified(None, &no_outside));
         assert!(!mk(45, 0, 0, 0, false, true).can_skip_clean_verified(None, &no_outside));
         assert!(!mk(45, 0, 0, 0, true, false).can_skip_clean_verified(None, &no_outside));
@@ -7483,13 +7543,14 @@ mod tests {
         let (stats_caveat, _) = collect_author_audit(&core, &sid_clean, &caveat_msgs);
         assert!(!stats_caveat.unwrap().can_skip_clean_verified(None, &[]));
 
-        // (b2) 45-req run with 1 cut -> does NOT skip.
-        let cut_events = format!(
-            "{base_events}{}\n",
-            json!({"type": "harness_note", "call_id": "", "text": "[reply cut: it reached max_tokens (4096)]"}),
-        );
-        let sid_cut = make_45_req_session(&cut_events);
-        assert!(!collect_author_audit(&core, &sid_cut, &clean_msgs).0.unwrap().can_skip_clean_verified(None, &[]));
+        // (b2) 45-req run with 1 recovered cut skips cleanly; 2 cuts do NOT skip.
+        let cut_note = json!({"type": "harness_note", "call_id": "", "text": "[reply cut: it reached max_tokens (4096)]"});
+        let one_cut_events = format!("{base_events}{cut_note}\n");
+        let sid_one_cut = make_45_req_session(&one_cut_events);
+        assert!(collect_author_audit(&core, &sid_one_cut, &clean_msgs).0.unwrap().can_skip_clean_verified(None, &[]));
+        let two_cut_events = format!("{base_events}{cut_note}\n{cut_note}\n");
+        let sid_two_cuts = make_45_req_session(&two_cut_events);
+        assert!(!collect_author_audit(&core, &sid_two_cuts, &clean_msgs).0.unwrap().can_skip_clean_verified(None, &[]));
 
         // (b3) 45-req run with 1 compaction -> does NOT skip.
         let compact_events = format!(
@@ -7584,21 +7645,27 @@ mod tests {
         let summary = summary.expect("failed check summary recorded");
         assert!(summary.contains("Status: failed") && summary.contains("FAILED test_core"), "{summary}");
 
-        // 7. Masked checks (`|| true`, non-failfast `; echo` / newline after ANY check,
-        // pipe without pipefail) do not mark verified, while `set -e` / `&&` / `|| exit 1` /
-        // `set -o pipefail` / `set -euo pipefail` do.
+        // 7. Masked checks (`|| true`, non-passive `;` / newline after a check, `;` after silent
+        // exit-code checks like `diff`/`cmp`, and non-asserting pipes like `| head`/`| tail`/`| cat`
+        // without pipefail) do not mark verified; passive read-only inspection after verbose checks,
+        // asserting/warning-filtering pipe endpoints (`cmp`, `diff`, `jq`, `grep -v`), heredoc
+        // scripts (`python3 - <<'EOF'`), and `set -e` / `&&` / `|| exit 1` / `pipefail` do.
         for masked_cmd in [
             "pytest || true",
-            "pytest -q; echo done",
-            "pytest -q\necho done",
             "cargo test; git status",
-            "pytest -q && echo ok; echo after",
-            "sh -c 'pytest -q; echo done'",
-            "sh -c 'pytest -q'; echo done",
+            "pytest -q; true",
+            "pytest -q; echo ok; git status",
+            "pytest -q; echo ok > /tmp/flag.txt",
+            "sh -c 'pytest -q; git status'",
+            "sh -c 'diff a b'; echo done",
             "diff a b; echo done",
+            "cmp a b; ls -la",
+            "pytest | head",
+            "pytest | cat",
             "pytest | tail -n 10",
             "pytest | grep -q passed",
             "pytest | tee /tmp/test.log",
+            "./decomp out | cmp - ref | head -n 5",
             "pytest -q || echo failed",
         ] {
             let log = format!(
@@ -7613,9 +7680,22 @@ mod tests {
             "set -euo pipefail; pytest -q | tail -n 5; echo done",
             "set -e; pytest -q; echo done",
             "pytest -q && echo done",
+            "pytest && echo done; ls -la",
+            "pytest -q; echo done; sha256sum a",
+            "pytest -q\nls -la; wc -l a",
             "pytest -q || exit 1; echo done",
             "pytest -q > /tmp/test.log",
             "set -o pipefail; pytest -q | tee /tmp/test.log",
+            "cat out | decomp | cmp - ref",
+            "cat out | ./decomp | cmp - ref",
+            "python3 run.py | diff - expected.txt",
+            "python3 run.py | jq -e '.ok'",
+            "pytest 2>&1 | grep -v DeprecationWarning",
+            "python3 - <<'EOF'\nassert 1 + 1 == 2\nEOF",
+            "python3 <<'EOF'\nassert True\nEOF",
+            "node - <<'EOF'\nconsole.log('ok')\nEOF",
+            "perl - <<'EOF'\nexit 0;\nEOF",
+            "ruby - <<'EOF'\nexit 0\nEOF",
             "npm test",
             "npm run build",
             "uv run pytest -q",
@@ -7645,6 +7725,8 @@ mod tests {
             "python3 -m pip install pytest",
             "python3 -m venv .venv",
             "python3 --version",
+            "python3 -",
+            "python3 --version <<'EOF'\nhi\nEOF",
             "uv sync",
             "uv pip install pytest",
             "uv run pip install pytest",
@@ -7678,6 +7760,7 @@ mod tests {
             "npm test > report.json",
             "set -o pipefail; pytest | tee out.txt",
             "uv run python3 -c \"open('a.txt', 'w').write('x')\"",
+            "python3 - <<'EOF'\nopen('a.txt', 'w').write('x')\nEOF",
         ] {
             let log = format!(
                 "{}{}",

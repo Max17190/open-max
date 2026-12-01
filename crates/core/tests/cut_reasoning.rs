@@ -343,7 +343,7 @@ async fn xml_tool_call_leak_recovers_and_malformed_json_slices_error_column() {
 /// - Cut #3+ evicts/withholds circular cut thoughts and stays hard-capped at 12,288 (never 24k/49k),
 ///   stopping cleanly after 2 evicted retries at the 12,288 cap (`stop_reason = "length"`).
 #[tokio::test]
-async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_12k() {
+async fn high_effort_thought_cuts_evict_from_cut_two_and_escalate_once_to_24k() {
     let thought = |text: &str, used: u64| {
         json!({
             "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": text}}],
@@ -357,7 +357,7 @@ async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_12k() {
     let (url, bodies) = common::recording_endpoint(vec![
         thought("first-thought-anchor", 12_288),
         thought("circular-thought-two", 12_288),
-        thought("circular-thought-three", 12_288),
+        thought("circular-thought-three", 24_576),
         done,
     ])
     .await;
@@ -383,7 +383,7 @@ async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_12k() {
     let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
     assert_eq!(bodies.len(), 4);
     let limits: Vec<u64> = bodies.iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect();
-    assert_eq!(limits, vec![12_288, 12_288, 12_288, 12_288]);
+    assert_eq!(limits, vec![12_288, 12_288, 24_576, 24_576]);
 
     // After cut #1: kept reasoning, stayed at 12,288, calm continuation note.
     let req2 = bodies[1].to_string();
@@ -391,27 +391,27 @@ async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_12k() {
     assert!(req2.contains("continue from where it stopped, then act."), "cut #1 emits calm continuation note: {req2}");
     assert!(!req2.contains("stop re-deriving in prose"), "cut #1 must not use panic wording: {req2}");
 
-    // After cut #2: reached 24,576 cumulative thought tokens, evicted circular cut thoughts, stayed at 12,288.
+    // After cut #2: reached 24,576 cumulative thought tokens, evicted circular cut thoughts, escalated 1 step to 24,576.
     let req3 = bodies[2].to_string();
     assert!(!req3.contains("first-thought-anchor") && !req3.contains("circular-thought-two"), "cut #2 must evict circular thoughts: {req3}");
     assert!(req3.contains("circular thought was not retained"), "cut #2 emits eviction note: {req3}");
-    assert!(req3.contains("Stop deliberating and immediately emit a concrete tool call or final answer now."), "cut #2 emits firm action note: {req3}");
-    assert!(!req3.contains("24576") && !req3.contains("49152"), "cut #2 must never advertise >12k: {req3}");
+    assert!(req3.contains("24576") && req3.contains("stop deliberating and immediately emit a concrete tool call or final answer now."), "cut #2 emits firm action note with 24,576 ask: {req3}");
+    assert!(!req3.contains("49152"), "cut #2 must never advertise >24k: {req3}");
 
-    // After cut #3: withholds circular thought and stays hard-capped at 12,288 (never 24k/49k).
+    // After cut #3: withholds circular thought and stays hard-capped at 24,576 (never 49k).
     let req4 = bodies[3].to_string();
     assert!(!req4.contains("circular-thought-three"), "cut #3 must withhold circular thought: {req4}");
-    assert!(!req4.contains("24576") && !req4.contains("49152"), "cut #3 must never advertise >12k: {req4}");
+    assert!(!req4.contains("49152"), "cut #3 must never advertise >24k: {req4}");
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
 
-    // Repeated 12,288 pure-thought cuts never uncap and stop cleanly after 2 evicted retries with stop_reason = "length".
+    // Repeated pure-thought cuts escalate once to 24,576, never uncap past 24,576, and stop cleanly after 2 evicted retries with stop_reason = "length".
     let (stall_url, stall_bodies) = common::recording_endpoint(vec![
         thought("t1", 12_288),
         thought("t2", 12_288),
-        thought("t3", 12_288),
-        thought("t4", 12_288),
-        thought("t5", 12_288),
-        thought("t6", 12_288),
+        thought("t3", 24_576),
+        thought("t4", 24_576),
+        thought("t5", 24_576),
+        thought("t6", 24_576),
     ])
     .await;
     let stall_scratch = Scratch::new(&stall_url, "chat_completions");
@@ -439,17 +439,17 @@ async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_12k() {
         .iter()
         .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
         .collect();
-    assert_eq!(stall_limits, vec![12_288, 12_288, 12_288, 12_288]);
+    assert_eq!(stall_limits, vec![12_288, 12_288, 24_576, 24_576]);
     assert!(matches!(stall_events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "length"), "{stall_events:?}");
 
-    // Medium (12,288): keeps cut #1 (12,288), evicts at cut #2 (24,576), grants 2 evicted retries, then stops `length`.
+    // Medium (12,288): keeps cut #1 (12,288), evicts at cut #2 (24,576) and escalates once to 24,576, grants 2 evicted retries, then stops `length`.
     let (med_url, med_bodies) = common::recording_endpoint(vec![
         thought("m1", 12_288),
         thought("m2", 12_288),
-        thought("m3", 12_288),
-        thought("m4", 12_288),
-        thought("m5", 12_288),
-        thought("m6", 12_288),
+        thought("m3", 24_576),
+        thought("m4", 24_576),
+        thought("m5", 24_576),
+        thought("m6", 24_576),
     ])
     .await;
     let med_scratch = Scratch::new(&med_url, "chat_completions");
@@ -477,6 +477,6 @@ async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_12k() {
         .iter()
         .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
         .collect();
-    assert_eq!(med_limits, vec![12_288, 12_288, 12_288, 12_288]);
+    assert_eq!(med_limits, vec![12_288, 12_288, 24_576, 24_576]);
     assert!(matches!(med_events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "length"), "{med_events:?}");
 }

@@ -1773,6 +1773,35 @@ fn is_clean_check_cmd(cmd: &str) -> bool {
 /// Extract the target file basename of a read-only file-inspection bash command
 /// (used by the micro-slice spin breaker to detect repeated small inspections of
 /// the same file without editing or running tests).
+/// True when `path` targets the harness-scoped scratch/check temp directories rather than project files.
+pub(crate) fn is_scoped_scratch_path(path: &str) -> bool {
+    let p = Path::new(path.trim());
+    let tmp = std::env::temp_dir();
+    p.starts_with("/tmp/openmax-scratch")
+        || p.starts_with("/tmp/openmax-check")
+        || p.starts_with("/var/tmp/openmax-scratch")
+        || p.starts_with("/var/tmp/openmax-check")
+        || p.starts_with(tmp.join("openmax-scratch"))
+        || p.starts_with(tmp.join("openmax-check"))
+}
+
+fn is_scratch_only_edit(args: &Value) -> bool {
+    let paths = crate::tools::edit_target_paths(args);
+    !paths.is_empty() && paths.iter().all(|p| is_scoped_scratch_path(p))
+}
+
+fn target_basename(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_matches(|c| matches!(c, '\'' | '"')).trim_end_matches('/');
+    if cleaned.is_empty() || matches!(cleaned, "-" | "." | "..") {
+        return None;
+    }
+    Path::new(cleaned)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
+        .map(str::to_string)
+}
+
 pub(crate) fn inspect_bash_target(cmd: &str) -> Option<String> {
     if is_workspace_write_cmd(cmd) || is_build_or_test_cmd(cmd) {
         return None;
@@ -1780,17 +1809,6 @@ pub(crate) fn inspect_bash_target(cmd: &str) -> Option<String> {
     if !(is_inspect_cmd(cmd, true) || is_shell_file_read(cmd)) {
         return None;
     }
-    let norm_base = |raw: &str| -> Option<String> {
-        let cleaned = raw.trim().trim_matches(|c| matches!(c, '\'' | '"')).trim_end_matches('/');
-        if cleaned.is_empty() || matches!(cleaned, "-" | "." | "..") {
-            return None;
-        }
-        Path::new(cleaned)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
-            .map(str::to_string)
-    };
     for (raw, _) in split_shell_segments(cmd) {
         let (words, _) = parse_shell_segment(&raw);
         let Some((prog, args)) = prog_and_args(&words) else { continue };
@@ -1822,6 +1840,7 @@ pub(crate) fn inspect_bash_target(cmd: &str) -> Option<String> {
                 }
                 let takes_val = match a {
                     "-n" | "--lines" | "-c" | "--bytes" => matches!(prog, "head" | "tail"),
+                    "-v" | "-F" => prog == "awk",
                     "-b" | "-s" | "-w" | "-j" | "-N" | "-t" | "-A" | "-B" | "-C" | "-m" | "-g"
                     | "--max-count" | "--glob" | "--start-address" | "--stop-address" => true,
                     _ => false,
@@ -1838,7 +1857,7 @@ pub(crate) fn inspect_bash_target(cmd: &str) -> Option<String> {
                 i += 1;
                 continue;
             }
-            if let Some(base) = norm_base(a) {
+            if let Some(base) = target_basename(a) {
                 return Some(base);
             }
             i += 1;
@@ -1969,6 +1988,7 @@ pub(crate) struct TurnCompaction {
     in_cut_retry: bool,
     tier_cut_pending: bool,
     obs_prune_pending: bool,
+    spin_cut_pending: bool,
     rent: f64,
     pending_rent: f64,
     pending_round: bool,
@@ -1976,6 +1996,11 @@ pub(crate) struct TurnCompaction {
     round_failed: bool,
     round_edited: bool,
     round_clean_check: bool,
+    round_calls: u16,
+    round_slice_target: Option<String>,
+    slice_spin_target: Option<String>,
+    slice_spin_streak: u16,
+    zero_edit_spin_cuts: u8,
     last_round_clean_check: bool,
     consec_fail_rounds: u8,
     cooldown: u32,
@@ -2023,6 +2048,7 @@ impl TurnCompaction {
         self.has_edit |= edited;
         self.tier_cut_pending = false;
         self.obs_prune_pending = false;
+        self.spin_cut_pending = false;
         self.in_cut_retry = messages.last().is_some_and(|m| {
             m.harness_note
                 && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:") || c.starts_with("[empty reply:"))
@@ -2094,11 +2120,19 @@ impl TurnCompaction {
                 && (self.has_edit || self.executed_rounds >= ZERO_EDIT_SAFETY_ROUNDS)
                 && (self.consec_fail_rounds == 0 || self.consec_fail_rounds >= 3 || c >= min_tokens * 2)
                 && reset_due(&prices, self.rent, c, q, pinned, a, e, self.mean_output(), CLIFF_SUMMARY_OUTPUT);
+            let spin_due = can_act
+                && !self.has_edit
+                && self.zero_edit_spin_cuts < 2
+                && self.priced_resets < max_resets
+                && self.executed_rounds > ZERO_EDIT_SAFETY_ROUNDS
+                && self.slice_spin_streak >= ZERO_EDIT_SAFETY_ROUNDS as u16
+                && c >= CLIFF_KEEP_TOKENS * 2;
             let obs_min_tokens = cliff_base_tokens(&prices).min(120_000);
             let obs_standalone = can_act
                 && c >= obs_min_tokens
                 && self.executed_rounds.max(self.reqs) >= OBS_PRUNE_COOLDOWN_REQS;
             let obs_ready = live_turn
+                && !spin_due
                 && self.obs_prunes < OBS_PRUNE_MAX_PER_TURN
                 && self.obs_cooldown == 0
                 && (tier_due || rent_due || obs_standalone);
@@ -2112,8 +2146,9 @@ impl TurnCompaction {
                     return (trigger.min(before - 1), OBS_PRUNE_KEEP_FLAG | plan.first_masked_idx, true);
                 }
             }
-            if live_turn && (tier_due || rent_due) && can_prune(messages) {
+            if live_turn && (tier_due || rent_due || spin_due) && can_prune(messages) {
                 self.tier_cut_pending = tier_due;
+                self.spin_cut_pending = spin_due && !tier_due && !rent_due;
                 return (trigger.min(before - 1), cliff_keep, true);
             }
         }
@@ -2196,14 +2231,24 @@ impl TurnCompaction {
     pub fn note_executed(&mut self, name: &str, args: &Value, ok: bool) -> bool {
         self.round_executed = true;
         self.round_failed |= !ok;
+        self.round_calls = self.round_calls.saturating_add(1);
         self.settle_pending();
-        let file_edit = ok && matches!(name, "edit_file" | "write_file");
+        let file_edit = ok && matches!(name, "edit_file" | "write_file") && !is_scratch_only_edit(args);
         let cmd = (name == "bash").then(|| args.get("command").and_then(Value::as_str)).flatten();
         let ws_edit = file_edit || (ok && cmd.is_some_and(is_workspace_edit_cmd));
         self.has_edit |= ws_edit;
         self.edited_since_cut |= ws_edit;
         self.round_edited |= ws_edit;
         self.round_clean_check |= ok && cmd.is_some_and(is_clean_check_cmd);
+        let slice_target = if name == "read_file" {
+            let sliced = !args["offset"].is_null() || !args["limit"].is_null() || !args["ranges"].is_null();
+            sliced.then(|| args["path"].as_str().and_then(target_basename)).flatten()
+        } else if !ws_edit && cmd.is_some_and(|c| !is_build_or_test_cmd(c)) {
+            cmd.and_then(inspect_bash_target)
+        } else {
+            None
+        };
+        self.round_slice_target = if self.round_calls == 1 { slice_target } else { None };
         file_edit
     }
 
@@ -2213,6 +2258,8 @@ impl TurnCompaction {
         let failed = std::mem::take(&mut self.round_failed) || batch_failed;
         let round_edited = std::mem::take(&mut self.round_edited);
         let round_clean_check = std::mem::take(&mut self.round_clean_check);
+        let round_calls = std::mem::take(&mut self.round_calls);
+        let round_slice_target = self.round_slice_target.take();
         if !executed {
             return;
         }
@@ -2220,6 +2267,20 @@ impl TurnCompaction {
         self.since_cut = self.since_cut.saturating_add(1);
         self.consec_fail_rounds = if failed { self.consec_fail_rounds.saturating_add(1) } else { 0 };
         self.last_round_clean_check = self.has_edit && !failed && !round_edited && round_clean_check;
+        if !self.has_edit && !batch_executed && round_calls == 1 {
+            if let Some(target) = round_slice_target {
+                if self.slice_spin_target.as_deref() == Some(target.as_str()) {
+                    self.slice_spin_streak = self.slice_spin_streak.saturating_add(1);
+                } else {
+                    self.slice_spin_target = Some(target);
+                    self.slice_spin_streak = 1;
+                }
+            } else {
+                (self.slice_spin_target, self.slice_spin_streak) = (None, 0);
+            }
+        } else {
+            (self.slice_spin_target, self.slice_spin_streak) = (None, 0);
+        }
     }
 
     pub fn on_cut(&mut self, forced: bool, cliff: bool) {
@@ -2227,11 +2288,16 @@ impl TurnCompaction {
         (self.rent, self.pending_rent, self.pending_round, self.cooldown) = (0.0, 0.0, false, CLIFF_COOLDOWN_REQS);
         let tier_cut = std::mem::take(&mut self.tier_cut_pending);
         let obs_prune = std::mem::take(&mut self.obs_prune_pending);
+        let spin_cut = std::mem::take(&mut self.spin_cut_pending);
         if cliff && !forced && obs_prune {
             self.obs_prunes = self.obs_prunes.saturating_add(1);
             self.obs_cooldown = OBS_PRUNE_COOLDOWN_REQS;
             self.last_round_clean_check = false;
             return;
+        }
+        (self.slice_spin_target, self.slice_spin_streak) = (None, 0);
+        if spin_cut {
+            self.zero_edit_spin_cuts = self.zero_edit_spin_cuts.saturating_add(1);
         }
         (self.since_cut, self.cut_refill_counted, self.edited_since_cut, self.last_round_clean_check) = (0, false, false, false);
         self.obs_cooldown = self.obs_cooldown.max(OBS_PRUNE_COOLDOWN_REQS);
@@ -4923,6 +4989,8 @@ pub(crate) mod tests {
             ("http://127.0.0.1:9/v1", "Inkling-8B"),
             ("http://127.0.0.1:9/v1", "moonshotai/kimi-k2.5"),
             ("http://127.0.0.1:9/v1", "qwen3-coder"),
+            ("https://openrouter.ai/api/v1", "amazon/ergo-1.0"),
+            ("http://127.0.0.1:9/v1", "us.amazon.ergo-1.0"),
         ] {
             let c = ChatClient::new(url.into(), None, model.into(), None, 512);
             assert!(!c.allows_cliff_reasoning_strip(), "{model} @ {url}");
@@ -5770,6 +5838,7 @@ pub(crate) mod tests {
         assert_eq!(inspect_bash_target("tail -n +100 main.c | head -n 40").as_deref(), Some("main.c"));
         assert_eq!(inspect_bash_target("rg -n needle src/app.rs").as_deref(), Some("app.rs"));
         assert_eq!(inspect_bash_target("objdump -d --start-address=0x401000 ./bin/target | head -n 30").as_deref(), Some("target"));
+        assert_eq!(inspect_bash_target("awk -v s=100 -F: 'NR>=s' /tmp/openmax-scratch/main.asm").as_deref(), Some("main.asm"));
         assert_eq!(inspect_bash_target("ls -la"), None);
         assert_eq!(inspect_bash_target("cargo test"), None);
         assert_eq!(inspect_bash_target("echo x > app.rs"), None);
@@ -6268,5 +6337,26 @@ pub(crate) mod tests {
         assert!(!is_obs_prune_stub(&digest));
         assert!(!is_compaction_digest(&ChatMessage::assistant(Some(format!("{DIGEST_PREFIX} fake]")), None)));
         assert!(!is_compaction_digest(&ChatMessage::user("plain user prompt")));
+
+        // (d) Zero-edit micro-slice spin triggers synthesis cliff compaction even below 80k min_tokens,
+        //     ignoring scratch writes to /tmp/openmax-scratch, and caps at 2 spin compactions per turn.
+        let mut plain_40k = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+        for _ in 0..20 {
+            plain_40k.push(msg("user", 4_000));
+            plain_40k.push(msg("assistant", 4_000));
+        }
+        let mut spin_tc = TurnCompaction::default();
+        assert!(!spin_tc.note_executed("write_file", &serde_json::json!({"path": "/tmp/openmax-scratch/main.asm"}), true));
+        assert!(!spin_tc.has_edit, "scratch write must not arm has_edit");
+        spin_tc.end_round(false, false);
+        for _ in 0..=ZERO_EDIT_SAFETY_ROUNDS {
+            spin_tc.on_response(glm_ep.prices, usage(40_000), &ro_call, false);
+            spin_tc.note_executed("bash", &serde_json::json!({"command": "awk -v s=1 'NR>=s' /tmp/openmax-scratch/main.asm"}), true);
+            spin_tc.end_round(false, false);
+        }
+        let (_, keep, due) = spin_tc.plan(&glm_ep, &settings, 380_000, 500, 1.0, None, false, false, &plain_40k, est);
+        assert!(due && !is_obs_prune_keep(keep) && spin_tc.spin_cut_pending, "zero-edit micro-slice spin triggers synthesis cliff compaction below 80k");
+        spin_tc.on_cut(false, true);
+        assert_eq!((spin_tc.zero_edit_spin_cuts, spin_tc.slice_spin_streak), (1, 0));
     }
 }

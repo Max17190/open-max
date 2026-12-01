@@ -295,7 +295,7 @@ fn serialize_chat_request_body(client: &ChatClient, messages: &[ChatMessage], li
             prefer_reasoning_details: client.prefers_reasoning_details(), images: client.images,
         },
         temperature: client.temperature,
-        reasoning_effort: client.reasoning_effort,
+        reasoning_effort: client.wire_reasoning_effort(),
         max_tokens: (!completion).then_some(limit),
         max_completion_tokens: completion.then_some(limit),
         stream: true,
@@ -709,8 +709,13 @@ impl ChatClient {
     /// and a reply answered count, and the newest; if they do not end on the
     /// current effort (a prune dropped its prompt) or return to the default,
     /// which no change names, the current effort goes.
+    pub(crate) fn wire_reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.reasoning_effort
+            .filter(|&e| !(e == ReasoningEffort::None && self.model.to_ascii_lowercase().contains("ergo")))
+    }
+
     pub(crate) fn effort_plan(&self, messages: &[ChatMessage]) -> (Option<ReasoningEffort>, Vec<(usize, ReasoningEffort)>) {
-        let (current, model, origin) = ((self.reasoning_effort, Vec::new()), self.model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase(), self.origin());
+        let (current, model, origin) = ((self.wire_reasoning_effort(), Vec::new()), self.model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase(), self.origin());
         if self.chatgpt.is_some() || !crate::providers::EFFORT_UPDATES.iter().any(|(wire, prefix)| *wire == self.wire_api && model.starts_with(prefix)) {
             return current;
         }
@@ -1053,7 +1058,7 @@ enum Unfinished {
 /// Preserved-thinking plaintext-reasoning families keep tail `reasoning_content` across compaction.
 pub(crate) fn allows_cliff_reasoning_strip(model: &str, base_url: &str) -> bool {
     let r = format!("{model} {base_url}").to_ascii_lowercase();
-    !["deepseek", "glm", "ripple", "flint", "inkling", "kimi", "qwen"].iter().any(|k| r.contains(k))
+    !["deepseek", "glm", "ripple", "flint", "inkling", "kimi", "qwen", "ergo"].iter().any(|k| r.contains(k))
 }
 
 /// Failure reported inside a 200 response rather than as an HTTP status.
@@ -5436,5 +5441,34 @@ pub(crate) mod tests {
             assert_eq!(*served.lock().unwrap(), 1 + CUT_RETRIES as usize);
             assert_eq!(retries, vec![(2, 3), (3, 3)]);
         }
+    }
+
+    #[test]
+    fn ergo_omits_effort_none_on_wire_and_keeps_active_levels() {
+        let msgs = vec![ChatMessage::user("hi")];
+        for model in ["amazon/ergo-1.0", "us.amazon.ergo-1.0"] {
+            let mut client = ChatClient::new("https://openrouter.ai/api/v1".into(), None, model.into(), None, 4096);
+            client.reasoning_effort = Some(ReasoningEffort::None);
+            let body: Value = serde_json::from_slice(&serialize_chat_request_body(&client, &msgs, 4096, "[]").unwrap()).unwrap();
+            assert!(body.get("reasoning_effort").is_none(), "{model} must omit effort=none: {body}");
+            let resp_body: Value = serde_json::from_slice(&responses::serialize(&client, &msgs, 4096, "[]").unwrap()).unwrap();
+            assert!(resp_body.get("reasoning").is_none(), "{model} responses must omit effort=none: {resp_body}");
+            for (level, expected) in [
+                (ReasoningEffort::Low, "low"),
+                (ReasoningEffort::Medium, "medium"),
+                (ReasoningEffort::High, "high"),
+                (ReasoningEffort::XHigh, "xhigh"),
+                (ReasoningEffort::Max, "max"),
+            ] {
+                client.reasoning_effort = Some(level);
+                let body: Value = serde_json::from_slice(&serialize_chat_request_body(&client, &msgs, 4096, "[]").unwrap()).unwrap();
+                assert_eq!(body["reasoning_effort"], expected, "{model} {expected}");
+            }
+        }
+        // Non-ergo models continue to serialize effort=none unchanged.
+        let mut other = ChatClient::new("http://127.0.0.1:9/v1".into(), None, "gpt-5.4".into(), None, 4096);
+        other.reasoning_effort = Some(ReasoningEffort::None);
+        let body: Value = serde_json::from_slice(&serialize_chat_request_body(&other, &msgs, 4096, "[]").unwrap()).unwrap();
+        assert_eq!(body["reasoning_effort"], "none");
     }
 }

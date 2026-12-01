@@ -771,12 +771,18 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // requests"` messages in `server_failure` (while excluding exhausted
     // quotas and plan limits) add 17 lines over 42,452, raising the baseline
     // and ceiling to 42,469.
-    const BASELINE: usize = 42_469;
+    // Fixing the pure-thought 12k escalation lockout in `CutState::advance`,
+    // gating `CLEAN_PASS_CONVERGENCE_NOTE` on real project edits and adding
+    // zero-edit micro-slice spin escalation + synthesis compaction, adding
+    // day-zero Amazon Ergo 1.0 pricing/reasoning/effort handling, and removing
+    // the unused `read_file.files` parameter remove 87 net lines from 42,469,
+    // lowering the baseline and ceiling to 42,382.
+    const BASELINE: usize = 42_382;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 42_469;
+    const CEILING: usize = 42_382;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

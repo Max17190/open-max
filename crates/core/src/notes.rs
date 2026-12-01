@@ -419,6 +419,7 @@ pub(crate) const MICRO_EDIT_NOTE: &str = "[note: consecutive single-file edits; 
 pub(crate) const MICRO_BASH_NOTE: &str = "[note: consecutive single bash commands; combine related checks or setup steps into one chained bash command or short script instead of spending one turn per command.]";
 pub(crate) const LONG_SLEEP_NOTE: &str = "[note: avoid long fixed sleep polls (sleep >= 30s) that waste wall time and evict KV cache; wait on the process/command directly (e.g. wait, timeout, or parallel -j$(nproc)) instead.]";
 pub(crate) const MICRO_SLICE_SPIN_NOTE: &str = "[note: repeated small inspections on the same file without editing; inspect the full relevant function or section in one command, or synthesize and test your implementation now.]";
+pub(crate) const MICRO_SLICE_SPIN_ESCALATE_NOTE: &str = "[note: STOP micro-slicing the same file with zero edits; you have already inspected 30+ fragments without writing code. Synthesize what you know now, write your first working implementation to disk, and test it on the next step.]";
 pub(crate) const EXPLORATION_CONVERGENCE_NOTE: &str = "[note: 20 consecutive turns without editing files. Commit to the simplest working solution, implement it, and run one end-to-end check.]";
 pub(crate) const CLEAN_PASS_CONVERGENCE_NOTE: &str = "[note: checks already passed cleanly with no new edits; if every requirement is verified, stop calling tools and present your final summary.]";
 pub(crate) const EDIT_FAIL_SKIP_BASH: &str = "Skipped: an earlier file edit in this turn failed; fix the edit before running verification.";
@@ -428,6 +429,7 @@ const EDIT_THRASH_AGAIN: u16 = 16;
 const LONG_BASH_MS: u64 = 120_000;
 const TOTAL_BASH_MS_WARN: u64 = 420_000;
 const MAX_RISK_NOTES_PER_ROUND: usize = 2;
+const MAX_CLEAN_PASS_CONVERGENCE_FIRES: u8 = 3;
 
 fn is_output_wrapper(l: &str) -> bool {
     const PREFIXES: &str = "exit code |killed by signal |[middle of output truncated|[start of output truncated|[output truncated|[… |[openmax:";
@@ -585,10 +587,12 @@ struct ClosingState {
     convergence_fires: usize,
     post_edit_clean_streak: u8,
     post_edit_clean_noted: bool,
+    post_edit_clean_fires: u8,
     micro: [(u16, bool); 3],
     slice_spin_target: Option<String>,
     slice_spin_streak: u16,
     slice_spin_fires: u8,
+    edits_this_turn: usize,
     edited_ever: bool,
     edited_since_bash: bool,
     passed_after_edit: bool,
@@ -635,7 +639,17 @@ impl<'a> ClosingCheck<'a> {
         if !is_inspect {
             st.round_non_inspect = true;
         }
-        if matches!(name, "edit_file" | "write_file") {
+        let raw_edit_paths = if matches!(name, "edit_file" | "write_file") {
+            crate::tools::edit_target_paths(args)
+        } else {
+            Vec::new()
+        };
+        let non_project_edit = !raw_edit_paths.is_empty()
+            && raw_edit_paths.iter().all(|p| {
+                crate::compaction::is_scoped_scratch_path(p)
+                    || normalize_project_rel(self.root, p).is_some_and(|r| is_meta_rel(&r))
+            });
+        if matches!(name, "edit_file" | "write_file") && !non_project_edit {
             st.round_edit = true;
             st.round_resets_slice_spin = true;
             if ok {
@@ -702,6 +716,7 @@ impl<'a> ClosingCheck<'a> {
                         for cmd in &bash_cmds {
                             let (bash_edited, bash_checked) = crate::compaction::classify_bash_for_closing(cmd);
                             if bash_edited {
+                                st.edits_this_turn = st.edits_this_turn.saturating_add(1);
                                 (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
                                 st.round_mutated = true;
                             }
@@ -719,13 +734,12 @@ impl<'a> ClosingCheck<'a> {
                 }
             }
             "edit_file" | "write_file" if ok => {
-                let raw_paths = crate::tools::edit_target_paths(args);
-                let rels: Vec<String> = raw_paths
+                let rels: Vec<String> = raw_edit_paths
                     .iter()
                     .filter_map(|p| normalize_project_rel(self.root, p))
                     .collect();
-                let all_meta = !rels.is_empty() && rels.iter().all(|r| is_meta_rel(r));
-                if !all_meta {
+                if !non_project_edit {
+                    st.edits_this_turn = st.edits_this_turn.saturating_add(1);
                     (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
                     st.round_mutated = true;
                     for rel in rels.into_iter().filter(|r| !is_meta_rel(r)) {
@@ -809,8 +823,13 @@ impl<'a> ClosingCheck<'a> {
                 };
                 let s = st.slice_spin_streak;
                 if s >= 10 && s.is_multiple_of(10) && st.slice_spin_fires < 4 {
+                    let note = if st.edits_this_turn == 0 && st.slice_spin_fires >= 2 {
+                        MICRO_SLICE_SPIN_ESCALATE_NOTE
+                    } else {
+                        MICRO_SLICE_SPIN_NOTE
+                    };
                     st.slice_spin_fires += 1;
-                    st.pending_notes.push(MICRO_SLICE_SPIN_NOTE.into());
+                    st.pending_notes.push(note.into());
                 }
             } else {
                 (st.slice_spin_target, st.slice_spin_streak) = (None, 0);
@@ -828,12 +847,22 @@ impl<'a> ClosingCheck<'a> {
             if round_mutated || round_ok_edit {
                 st.post_edit_clean_streak = 0;
                 st.post_edit_clean_noted = false;
-            } else if readonly || round_failed || !st.passed_after_edit || st.edited_since_bash || st.last_bash_failed {
+            } else if readonly
+                || round_failed
+                || st.edits_this_turn == 0
+                || !st.passed_after_edit
+                || st.edited_since_bash
+                || st.last_bash_failed
+            {
                 st.post_edit_clean_streak = 0;
             } else {
                 st.post_edit_clean_streak = st.post_edit_clean_streak.saturating_add(1);
-                if st.post_edit_clean_streak >= 2 && !st.post_edit_clean_noted {
+                if st.post_edit_clean_streak >= 2
+                    && !st.post_edit_clean_noted
+                    && st.post_edit_clean_fires < MAX_CLEAN_PASS_CONVERGENCE_FIRES
+                {
                     st.post_edit_clean_noted = true;
+                    st.post_edit_clean_fires += 1;
                     st.pending_notes.push(CLEAN_PASS_CONVERGENCE_NOTE.into());
                 }
             }
@@ -2060,9 +2089,9 @@ mod tests {
             assert!(micro_bash.drain_risk_notes().is_empty(), "MICRO_BASH_NOTE capped at 1 per turn");
         }
 
-        // 1d. MICRO_SLICE_SPIN_NOTE fires periodically at streaks 10, 20, 30, 40 of single-call
-        //     inspections of the same file basename (mixing read_file and inspect bash), caps at
-        //     4 per turn, and resets streak on edit, build/test, parallel batch, or switching files.
+        // 1d. MICRO_SLICE_SPIN_NOTE fires at streaks 10 & 20 and escalates to directive
+        //     MICRO_SLICE_SPIN_ESCALATE_NOTE at streaks 30 & 40 when edits_this_turn == 0,
+        //     caps at 4 per turn, and resets streak on edit, build/test, parallel batch, or switching files.
         let mut spin = ClosingCheck::new(root);
         for round in 1..=55 {
             if round % 3 == 0 {
@@ -2074,10 +2103,16 @@ mod tests {
             }
             spin.end_round(false, false);
             let notes = spin.drain_risk_notes();
-            if matches!(round, 10 | 20 | 30 | 40) {
+            if matches!(round, 10 | 20) {
                 assert!(notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "round {round}: {notes:?}");
+            } else if matches!(round, 30 | 40) {
+                assert!(notes.contains(&MICRO_SLICE_SPIN_ESCALATE_NOTE.to_string()), "round {round}: {notes:?}");
             } else {
-                assert!(!notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "round {round}: {notes:?}");
+                assert!(
+                    !notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string())
+                        && !notes.contains(&MICRO_SLICE_SPIN_ESCALATE_NOTE.to_string()),
+                    "round {round}: {notes:?}"
+                );
             }
         }
         // Capped at 4 fires per turn even after edit reset + 10 more slices.
@@ -2086,7 +2121,12 @@ mod tests {
         for round in 1..=12 {
             spin.record("read_file", &serde_json::json!({"path": "src/target.c", "offset": round, "limit": 5}), true, true, "1 code\n", 0);
             spin.end_round(false, false);
-            assert!(!spin.drain_risk_notes().contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "spin breaker capped at 4 per turn");
+            let notes = spin.drain_risk_notes();
+            assert!(
+                !notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string())
+                    && !notes.contains(&MICRO_SLICE_SPIN_ESCALATE_NOTE.to_string()),
+                "spin breaker capped at 4 per turn"
+            );
         }
         // Switching file or running a build/test command resets streak before 10.
         let mut spin_reset = ClosingCheck::new(root);
@@ -2270,8 +2310,17 @@ mod tests {
     fn post_edit_clean_pass_convergence_fires_once_per_edit_cycle_and_tracks_verify() {
         let root = Path::new("/repo");
 
-        // 1. Never fires before edits or after edits without a passing check.
+        // 1. Never fires before real project edits (including scratch writes under /tmp/openmax-scratch
+        //    or .openmax meta writes) or after edits without a passing check.
         let mut check = ClosingCheck::new(root);
+        check.record("write_file", &serde_json::json!({"path": "/tmp/openmax-scratch/trace.asm"}), true, true, "wrote", 0);
+        check.end_round(false, false);
+        let _ = check.drain_risk_notes();
+        for _ in 0..3 {
+            check.record("bash", &serde_json::json!({"command": "awk 'NR<=50' /tmp/openmax-scratch/trace.asm"}), true, true, "ok", 0);
+            check.end_round(false, false);
+            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "scratch writes must not arm CLEAN_PASS_CONVERGENCE_NOTE");
+        }
         for _ in 0..3 {
             check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
             check.end_round(false, false);
@@ -2341,7 +2390,19 @@ mod tests {
         let due = inline.note_if_due(4, 10, false).expect("failed inline verify triggers closing check");
         assert!(due.contains("last bash command failed"), "{due}");
 
-        // 5. Readonly mode suppresses the convergence note.
+        // 5. Readonly mode suppresses the convergence note, and total fires cap at MAX_CLEAN_PASS_CONVERGENCE_FIRES per turn.
+        for cycle in 3..=5 {
+            check.record("edit_file", &serde_json::json!({"path": format!("src/f{cycle}.rs")}), true, true, "edited", 0);
+            check.end_round(false, false);
+            let _ = check.drain_risk_notes();
+            check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+            check.end_round(false, false);
+            let _ = check.drain_risk_notes();
+            check.record("bash", &serde_json::json!({"command": "git status"}), true, true, "clean", 0);
+            check.end_round(false, false);
+            let fired = check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string());
+            assert_eq!(fired, cycle == 3, "cycle {cycle} (cap {MAX_CLEAN_PASS_CONVERGENCE_FIRES})");
+        }
         let mut ro = ClosingCheck::new(root);
         ro.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "ok", 0);
         ro.end_round(false, false);
