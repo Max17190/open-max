@@ -463,6 +463,9 @@ pub(crate) async fn compact_messages(
     if (!force && total <= trigger) || schemas_exceed_budget(trigger, schema_tokens) {
         return Ok(0);
     }
+    if ctx.cliff && !force && (ctx.keep & OBS_PRUNE_KEEP_FLAG) != 0 {
+        return apply_obs_prune(ctx, messages, total, schema_tokens, ctx.keep & !OBS_PRUNE_KEEP_FLAG).await;
+    }
     if let Some(reason) = sessions::index_diagnostic(ctx.core) {
         return Err(format!("compaction refused: {reason}"));
     }
@@ -759,6 +762,115 @@ const CLIFF_SUMMARY_OUTPUT: f64 = 900.0;
 const CLIFF_REREAD_PRIOR: f64 = 0.40;
 /// Maximum number of post-cut turns allowed to pay back a priced cliff reset.
 const CLIFF_MAX_BREAKEVEN_TURNS: f64 = 10.0;
+/// High-bit flag in `CompactionCtx::keep` encoding a Tier-1 observation prune from `keep & !OBS_PRUNE_KEEP_FLAG`.
+const OBS_PRUNE_KEEP_FLAG: usize = 1usize << (usize::BITS - 1);
+const OBS_PRUNE_PROTECTED_TURNS: usize = 6;
+const OBS_PRUNE_PROTECTED_ERROR_TURNS: usize = 12;
+const OBS_PRUNE_MIN_BYTES: usize = 1_200;
+const OBS_PRUNE_MIN_DROPPABLE_TOKENS: usize = 15_000;
+const OBS_PRUNE_BREAKEVEN_TURNS: f64 = 12.0;
+const OBS_PRUNE_COOLDOWN_REQS: u32 = 18;
+const OBS_PRUNE_MAX_PER_TURN: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObsPrunePlan {
+    pub first_masked_idx: usize,
+    pub droppable_real: usize,
+    pub rewrite_real: usize,
+    pub count: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn is_obs_prune_keep(keep: usize) -> bool { (keep & OBS_PRUNE_KEEP_FLAG) != 0 }
+
+fn assistant_tail_start(messages: &[ChatMessage], keep_turns: usize) -> usize {
+    if keep_turns == 0 { return messages.len(); }
+    messages.iter().enumerate().rev().filter(|(_, m)| m.role == "assistant").nth(keep_turns - 1).map_or(0, |(i, _)| i)
+}
+
+fn obs_prune_candidates(messages: &[ChatMessage]) -> Vec<(usize, String)> {
+    let head = pinned_head(messages).min(messages.len());
+    let tail_start = assistant_tail_start(messages, OBS_PRUNE_PROTECTED_TURNS);
+    if tail_start <= head { return Vec::new(); }
+    let err_start = assistant_tail_start(messages, OBS_PRUNE_PROTECTED_ERROR_TURNS);
+    let names: HashMap<&str, &str> = messages[..tail_start]
+        .iter().filter(|m| m.role == "assistant")
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .map(|c| (c.id.as_str(), c.function.name.as_str())).collect();
+    let is_err = |c: &str| bash_failure_tail(c).is_some() || looks_like_read_error(c) || is_unrun_tool_reply(c) || c.trim_start().starts_with("old_string");
+    let has_note = |c: &str| c.contains(crate::prompt::NOTE_HEADER) || c.contains(crate::notes::PERMISSION_NOTE_PREFIX_CLEAN) || c.contains("[execution policy:");
+    messages.iter().enumerate().take(tail_start).skip(head).filter_map(|(idx, m)| {
+        let content = m.content.as_deref().filter(|_| m.role == "tool" && !m.harness_note && m.images.is_none())?;
+        if content.len() < OBS_PRUNE_MIN_BYTES || has_note(content) || (idx >= err_start && is_err(content)) { return None; }
+        let name = m.tool_call_id.as_deref().and_then(|id| names.get(id)).copied().filter(|n| !n.is_empty()).unwrap_or("tool");
+        let kb = (content.len().saturating_add(512) / 1_024).max(1);
+        let stub = format!("[{name} output elided (~{kb} KB) to save context; re-run if needed]");
+        (stub.len() < content.len()).then_some((idx, stub))
+    }).collect()
+}
+
+/// Evaluate whether Tier-1 non-destructive observation pruning saves `>= 15k` real tokens
+/// and pays back its KV-cache rewrite within `12` turns (`droppable * 12 > r_cw * rewrite`).
+pub(crate) fn plan_obs_prune(
+    messages: &[ChatMessage],
+    prices: &crate::providers::Prices,
+    real_factor: f64,
+    estimate: &dyn Fn(&ChatMessage) -> usize,
+) -> Option<ObsPrunePlan> {
+    let candidates = prices.is_valid().then(|| obs_prune_candidates(messages)).filter(|c| !c.is_empty())?;
+    let r_cw = (prices.new_input() / prices.cached_input).max(0.0);
+    let (mut pos, mut drop_est, mut suffix_est, mut count) = (candidates.len(), 0usize, 0usize, 0usize);
+    let mut best: Option<(ObsPrunePlan, f64)> = None;
+    for idx in (candidates[0].0..messages.len()).rev() {
+        if pos > 0 && candidates[pos - 1].0 == idx {
+            pos -= 1;
+            let after_est = estimate(&ChatMessage::tool(messages[idx].tool_call_id.as_deref().unwrap_or(""), candidates[pos].1.as_str()));
+            drop_est = drop_est.saturating_add(estimate(&messages[idx]).saturating_sub(after_est));
+            suffix_est = suffix_est.saturating_add(after_est);
+            count += 1;
+            let (droppable_real, rewrite_real) = (to_real(drop_est, real_factor), to_real(suffix_est, real_factor));
+            let net = droppable_real as f64 * OBS_PRUNE_BREAKEVEN_TURNS - r_cw * rewrite_real as f64;
+            if droppable_real >= OBS_PRUNE_MIN_DROPPABLE_TOKENS && net > 0.0
+                && best.is_none_or(|(p, pn)| net > pn || (net == pn && droppable_real > p.droppable_real))
+            {
+                best = Some((ObsPrunePlan { first_masked_idx: idx, droppable_real, rewrite_real, count }, net));
+            }
+        } else {
+            suffix_est = suffix_est.saturating_add(estimate(&messages[idx]));
+        }
+    }
+    best.map(|(plan, _)| plan)
+}
+
+/// Replace eligible old large tool outputs at `>= start_idx` in place with 1-line stubs.
+pub(crate) fn prune_old_tool_outputs(messages: &mut [ChatMessage], start_idx: usize) -> usize {
+    let mut pruned = 0;
+    for (idx, stub) in obs_prune_candidates(messages) {
+        if idx >= start_idx {
+            messages[idx].content = Some(stub);
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
+async fn apply_obs_prune(ctx: &CompactionCtx<'_>, messages: &mut [ChatMessage], total: usize, schema_tokens: usize, start_idx: usize) -> Result<usize, String> {
+    if ctx.cancelled.is_cancelled() { return Ok(0); }
+    let pruned = prune_old_tool_outputs(messages, start_idx);
+    if pruned == 0 { return Ok(0); }
+    if !save_messages(ctx.core, ctx.session_id, messages, true).await {
+        let mut map = ctx.core.sessions.lock().await;
+        if let Some(data) = map.get_mut(ctx.session_id) {
+            data.persisted_count = sessions::PERSISTED_STALE;
+        } else {
+            drop(map);
+            sessions::save_messages(ctx.core, ctx.session_id, messages, &mut 0, true);
+        }
+    }
+    let after = schema_tokens + messages.iter().map(ctx.estimate).sum::<usize>();
+    ctx.core.send_agent(ctx.session_id, AgentEvent::Compacted { tokens_before: to_real(total, ctx.factor), tokens_after: to_real(after, ctx.factor), compacted_messages: pruned });
+    Ok(pruned)
+}
 
 fn cliff_min_tokens(prices: &crate::providers::Prices) -> usize {
     if prices.cached_input <= 0.0 {
@@ -1788,9 +1900,11 @@ pub(crate) struct TurnCompaction {
     pub pre_edit_room: Option<bool>,
     pub priced_resets: u32,
     pub tier_resets: u32,
+    pub obs_prunes: u32,
     pub has_edit: bool,
     in_cut_retry: bool,
     tier_cut_pending: bool,
+    obs_prune_pending: bool,
     rent: f64,
     pending_rent: f64,
     pending_round: bool,
@@ -1801,6 +1915,8 @@ pub(crate) struct TurnCompaction {
     last_round_clean_check: bool,
     consec_fail_rounds: u8,
     cooldown: u32,
+    obs_cooldown: u32,
+    executed_rounds: u32,
     since_cut: u32,
     edited_since_cut: bool,
     rapid_refills: u8,
@@ -1842,6 +1958,7 @@ impl TurnCompaction {
         let keep = requested_keep(settings.compaction_keep_tokens, prompt_ratio);
         self.has_edit |= edited;
         self.tier_cut_pending = false;
+        self.obs_prune_pending = false;
         self.in_cut_retry = messages.last().is_some_and(|m| {
             m.harness_note
                 && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:") || c.starts_with("[empty reply:"))
@@ -1863,7 +1980,8 @@ impl TurnCompaction {
                 keep
             } else {
                 keep.min(to_estimate(CLIFF_KEEP_TOKENS, real_factor))
-            };
+            }
+            .min(OBS_PRUNE_KEEP_FLAG - 1);
             let head = pinned_head(messages).min(messages.len());
             let pinned_est = schema_tokens + messages[..head].iter().map(estimate).sum::<usize>();
             let pinned = to_real(pinned_est, real_factor);
@@ -1890,12 +2008,12 @@ impl TurnCompaction {
             let (a, e) = [self.learned, live].into_iter().flatten().fold((a_prior, e_prior), |(a, e), (la, le)| (a.max(la), e.max(le)));
             (self.last_rebuilt, self.last_a) = (q, a);
             let min_tokens = cliff_min_tokens(&prices);
+            let tier_headroom = (self.mean_growth().round() as usize).clamp(4_000, 16_000) + 1_024;
             let tier_due = prices.long_above.is_some_and(|tier| {
-                let headroom = (self.mean_growth().round() as usize).clamp(4_000, 16_000) + 1_024;
                 tier > min_tokens
                     && prices.tier_mult(tier.saturating_add(1)) > 1.0
                     && self.tier_resets < MAX_TIER_RESETS
-                    && c.saturating_add(headroom) >= tier
+                    && c.saturating_add(tier_headroom) >= tier
                     && q.saturating_add(a) < tier
                     && c > q.saturating_add(16_000)
                     && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
@@ -1913,6 +2031,27 @@ impl TurnCompaction {
                 && self.cooldown == 0
                 && (self.consec_fail_rounds == 0 || self.consec_fail_rounds >= 3 || c >= min_tokens * 2)
                 && reset_due(&prices, self.rent, c, q, pinned, a, e, self.mean_output(), CLIFF_SUMMARY_OUTPUT);
+            let obs_standalone = !breaker_open
+                && !self.last_round_clean_check
+                && self.cooldown == 0
+                && c >= min_tokens
+                && self.executed_rounds.max(self.reqs) >= OBS_PRUNE_COOLDOWN_REQS;
+            let obs_ready = !self.in_cut_retry
+                && self.soft_spent.is_none()
+                && before > 1
+                && self.obs_prunes < OBS_PRUNE_MAX_PER_TURN
+                && self.obs_cooldown == 0
+                && (tier_due || rent_due || obs_standalone);
+            if let Some(plan) = obs_ready.then(|| plan_obs_prune(messages, &prices, real_factor, estimate)).flatten() {
+                let clears_tier = !tier_due
+                    || prices.long_above.is_none_or(|tier| {
+                        c.saturating_sub(plan.droppable_real).saturating_add(tier_headroom) < tier
+                    });
+                if clears_tier {
+                    self.obs_prune_pending = true;
+                    return (trigger.min(before - 1), OBS_PRUNE_KEEP_FLAG | plan.first_masked_idx, true);
+                }
+            }
             if (tier_due || rent_due) && !self.in_cut_retry && self.soft_spent.is_none() && before > 1 && can_prune(messages) {
                 self.tier_cut_pending = tier_due;
                 return (trigger.min(before - 1), cliff_keep, true);
@@ -1988,6 +2127,8 @@ impl TurnCompaction {
         self.rent += std::mem::take(&mut self.pending_rent);
         if std::mem::take(&mut self.pending_round) {
             self.cooldown = self.cooldown.saturating_sub(1);
+            self.obs_cooldown = self.obs_cooldown.saturating_sub(1);
+            self.executed_rounds = self.executed_rounds.saturating_add(1);
         }
     }
 
@@ -2024,8 +2165,16 @@ impl TurnCompaction {
     pub fn on_cut(&mut self, forced: bool, cliff: bool) {
         (self.soft_spent, self.prev_prompt) = (None, None);
         (self.rent, self.pending_rent, self.pending_round, self.cooldown) = (0.0, 0.0, false, CLIFF_COOLDOWN_REQS);
-        (self.since_cut, self.cut_refill_counted, self.edited_since_cut, self.last_round_clean_check) = (0, false, false, false);
         let tier_cut = std::mem::take(&mut self.tier_cut_pending);
+        let obs_prune = std::mem::take(&mut self.obs_prune_pending);
+        if cliff && !forced && obs_prune {
+            self.obs_prunes = self.obs_prunes.saturating_add(1);
+            self.obs_cooldown = OBS_PRUNE_COOLDOWN_REQS;
+            self.last_round_clean_check = false;
+            return;
+        }
+        (self.since_cut, self.cut_refill_counted, self.edited_since_cut, self.last_round_clean_check) = (0, false, false, false);
+        self.obs_cooldown = self.obs_cooldown.max(OBS_PRUNE_COOLDOWN_REQS);
         if cliff {
             if tier_cut {
                 self.tier_resets = self.tier_resets.saturating_add(1);
@@ -5564,5 +5713,319 @@ pub(crate) mod tests {
         luna_ep.prices = Some(Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) });
         let near_tier = build_tx(134);
         assert!(defer_tc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, true, false, &near_tier, est).2 && defer_tc.tier_cut_pending);
+    }
+
+    #[test]
+    fn obs_prune_kv_cache_payback_and_size_thresholds() {
+        use crate::providers::Prices;
+        let est = &ChatMessage::estimated_tokens;
+        let call_pair = |id: &str, name: &str, body_bytes: usize, thought_bytes: usize| {
+            let mut a = assistant_with_tools(name, r#"{"path":"src/mod.rs"}"#);
+            a.tool_calls.as_mut().unwrap()[0].id = id.into();
+            if thought_bytes > 0 {
+                a.reasoning_content = Some("t".repeat(thought_bytes));
+            }
+            [a, ChatMessage::tool(id, "x".repeat(body_bytes))]
+        };
+        let build = |old_turns: usize, old_bytes: usize, tail_bytes: usize| {
+            let mut msgs = vec![ChatMessage::system("Rules."), ChatMessage::user("Solve the bug.")];
+            for i in 0..old_turns {
+                msgs.extend(call_pair(&format!("old_{i}"), "read_file", old_bytes, 200));
+            }
+            for i in 0..OBS_PRUNE_PROTECTED_TURNS {
+                msgs.extend(call_pair(&format!("tail_{i}"), "bash", tail_bytes, 200));
+            }
+            msgs
+        };
+
+        let glm = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
+        let ds_modal = Prices { input: 0.30, cached_input: 0.03, output: 1.20, cache_write: None, long_above: None, long_multiplier: None };
+        let luna = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
+        let ds_board = Prices { input: 0.30, cached_input: 0.007, output: 1.20, cache_write: None, long_above: None, long_multiplier: None };
+
+        // 1. Below 15k droppable tokens (~12k): never fires even on low r_cw (GLM = 5).
+        let too_small = build(4, 12_000, 1_000);
+        assert!(plan_obs_prune(&too_small, &glm, 1.0, est).is_none(), "droppable < 15k must not fire");
+
+        // 2. ~30k droppable vs ~15k rewrite:
+        //    - GLM (r_cw=5): 30k*12=360k > 5*15k=75k -> fires
+        //    - DeepSeek Modal (r_cw=10): 30k*12=360k > 10*15k=150k -> fires
+        //    - Luna (r_cw=12.5): 30k*12=360k > 12.5*15k=187.5k -> fires
+        //    - DeepSeek Board (r_cw=42.86): 30k*12=360k < 42.86*15k=643k -> blocked!
+        let medium = build(10, 12_000, 8_000);
+        for (label, prices) in [("glm", glm), ("ds_modal", ds_modal), ("luna", luna)] {
+            let plan = plan_obs_prune(&medium, &prices, 1.0, est).unwrap_or_else(|| panic!("{label} should fire"));
+            let r_cw = prices.new_input() / prices.cached_input;
+            assert!(plan.droppable_real >= OBS_PRUNE_MIN_DROPPABLE_TOKENS);
+            assert!(plan.droppable_real as f64 * 12.0 > r_cw * plan.rewrite_real as f64);
+            assert_eq!(plan.first_masked_idx, 3, "{label} starts at earliest old tool output");
+            assert_eq!(plan.count, 10);
+        }
+        assert!(plan_obs_prune(&medium, &ds_board, 1.0, est).is_none(), "DeepSeek Board 42.9x r_cw must block non-profitable rewrite");
+
+        // 3. Heavy recent tail (~60k) vs ~30k droppable: fails payback on Luna (12.5x) & DS Modal (10x), passes on GLM (5x).
+        let heavy_tail = build(10, 12_000, 38_000);
+        assert!(plan_obs_prune(&heavy_tail, &luna, 1.0, est).is_none(), "Luna payback fails when rewrite > droppable");
+        assert!(plan_obs_prune(&heavy_tail, &ds_modal, 1.0, est).is_none(), "DS Modal payback fails on heavy tail");
+        assert!(plan_obs_prune(&heavy_tail, &glm, 1.0, est).is_some(), "GLM 5x r_cw still pays back within 12 turns");
+
+        // 4. DeepSeek Board (r_cw=42.86) DOES fire when stale tool outputs overwhelmingly dominate (~160k vs ~20k rewrite).
+        let huge_bloated = build(16, 40_000, 1_000);
+        let board_plan = plan_obs_prune(&huge_bloated, &ds_board, 1.0, est).expect("DeepSeek Board fires when truly profitable");
+        assert!(board_plan.droppable_real as f64 * 12.0 > (ds_board.new_input() / ds_board.cached_input) * board_plan.rewrite_real as f64);
+
+        // 5. Optimal first_masked_idx skips a tiny early 1.5KB tool output sitting before a 40k non-tool gap on Luna.
+        let mut gapped = vec![ChatMessage::system("Rules."), ChatMessage::user("Solve.")];
+        gapped.extend(call_pair("early_tiny", "read_file", 1_500, 0));
+        for _ in 0..10 {
+            gapped.push(msg("user", 8_000));
+            gapped.push(msg("assistant", 8_000));
+        }
+        let late_start_tool_idx = gapped.len() + 1;
+        for i in 0..8 {
+            gapped.extend(call_pair(&format!("late_{i}"), "grep", 20_000, 100));
+        }
+        for i in 0..OBS_PRUNE_PROTECTED_TURNS {
+            gapped.extend(call_pair(&format!("tail_{i}"), "bash", 1_000, 100));
+        }
+        let gapped_plan = plan_obs_prune(&gapped, &luna, 1.0, est).expect("skips early tiny output to keep 40k gap cached");
+        assert_eq!(gapped_plan.first_masked_idx, late_start_tool_idx);
+        assert_eq!(gapped_plan.count, 8);
+    }
+
+    #[tokio::test]
+    async fn obs_prune_preserves_invariants_tail_images_notes_and_recent_errors() {
+        use crate::providers::Prices;
+        let raw = |s: &str| Some(serde_json::value::RawValue::from_string(s.into()).unwrap());
+        let call = |id: &str, name: &str, thought: &str, sig: Option<&str>| {
+            let mut a = assistant_with_tools(name, r#"{"path":"src/lib.rs"}"#);
+            a.content = Some(format!("step {id}"));
+            a.tool_calls.as_mut().unwrap()[0].id = id.into();
+            a.tool_calls.as_mut().unwrap()[0].extra_content = sig.and_then(raw);
+            a.reasoning_content = Some(thought.into());
+            a.reasoning = Some(format!("plain-{thought}"));
+            a.reasoning_details = raw(r#"[{"type":"reasoning.text","text":"sig-kept","signature":"s1"}]"#);
+            a.reasoning_origin = Some("ep-test".into());
+            a
+        };
+
+        let mut messages = vec![ChatMessage::system("SYSTEM_RULES_INTACT"), ChatMessage::user("ORIGINAL_USER_PROMPT")];
+        // Very old (> 12 assistant turns old): large read_file, grep, bash, and >12-turn old error -> all elided.
+        for (i, (tool, body)) in [
+            ("read_file", format!("1 fn f0() {{}}\n{}", "a".repeat(12_000))),
+            ("grep", format!("src/a.rs:1:match\n{}", "b".repeat(12_000))),
+            ("bash", format!("ok output\n{}", "c".repeat(12_000))),
+            ("bash", format!("Error: exit code 1\nancient failure {}", "e".repeat(12_000))),
+            ("read_file", format!("1 fn f4() {{}}\n{}", "d".repeat(12_000))),
+        ].into_iter().enumerate() {
+            let id = format!("ancient_{i}");
+            messages.push(call(&id, tool, &format!("ancient_thought_{i}"), Some(r#"{"google":{"thought_signature":"sig"}}"#)));
+            messages.push(ChatMessage::tool(&id, body));
+        }
+        // Old (between 7 and 12 turns old): special protected outputs must NEVER be elided, plus 1 normal large output that IS elided.
+        // Turn -12: small (< 1,200 B)
+        messages.push(call("small_old", "read_file", "thought_small", None));
+        messages.push(ChatMessage::tool("small_old", "1 small body\n".repeat(40)));
+        // Turn -11: image-bearing tool output
+        messages.push(call("img_old", "read_file", "thought_img", None));
+        let mut img_msg = ChatMessage::tool("img_old", format!("IMAGE_CAPTION_{}", "i".repeat(3_000)));
+        img_msg.images = Some(vec![crate::types::Image { mime: "image/png".into(), data: "AAAA".into(), width: 100, height: 100 }]);
+        messages.push(img_msg);
+        // Turn -10: harness_note tool message
+        messages.push(call("note_flag", "bash", "thought_flag", None));
+        let mut hn = ChatMessage::tool("note_flag", format!("HARNESS_NOTE_BODY_{}", "h".repeat(3_000)));
+        hn.harness_note = true;
+        messages.push(hn);
+        // Turn -9: tool message carrying trailing NOTE_HEADER
+        messages.push(call("trailing_note", "bash", "thought_trail", None));
+        messages.push(ChatMessage::tool("trailing_note", format!("out {}\n{}", "n".repeat(3_000), crate::prompt::NOTE_HEADER)));
+        // Turn -8: failed tool error within last 12 turns -> protected!
+        messages.push(call("recent_err", "bash", "thought_err", None));
+        messages.push(ChatMessage::tool("recent_err", format!("Error: exit code 1\nRECENT_ERR_DETAIL {}", "f".repeat(4_000))));
+        // Turn -7: normal large output -> elided!
+        messages.push(call("mid_large", "read_file", "thought_mid", None));
+        messages.push(ChatMessage::tool("mid_large", format!("1 mid body\n{}", "m".repeat(16_000))));
+        // Last 6 assistant turns (protected tail): huge tool outputs must stay 100% intact.
+        for i in 0..OBS_PRUNE_PROTECTED_TURNS {
+            let id = format!("tail_{i}");
+            messages.push(call(&id, "read_file", &format!("tail_thought_{i}"), None));
+            messages.push(ChatMessage::tool(&id, format!("TAIL_INTACT_{i} {}", "z".repeat(12_000))));
+        }
+
+        let before_snapshot = messages.clone();
+        let prices = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
+        let plan = plan_obs_prune(&messages, &prices, 1.0, &ChatMessage::estimated_tokens).expect("plan must trigger");
+        assert_eq!(plan.count, 6, "5 ancient + 1 mid_large = 6 eligible tool outputs");
+
+        let fixture = Fixture::new("http://127.0.0.1:9");
+        assert!(sessions::save_messages(&fixture.core, &fixture.id, &messages, &mut 0, true));
+        let ctx = CompactionCtx { keep: OBS_PRUNE_KEEP_FLAG | plan.first_masked_idx, cliff: true, ..fixture.ctx() };
+        let mut spend = RequestSpend::new(Some(0));
+        let pruned = compact_messages(&ctx, &mut messages, 1_000, 200_000, 0, false, &mut spend).await.unwrap();
+        assert_eq!(pruned, 6);
+        assert_eq!(spend.tokens, 0, "Tier-1 observation pruning spends 0 LLM summary tokens");
+        assert_eq!(messages.len(), before_snapshot.len(), "message count and adjacency stay identical");
+
+        // System, user, ALL assistant messages, reasoning, tool_calls, and tool_call_id pairing stay 100% untouched.
+        for (orig, now) in before_snapshot.iter().zip(messages.iter()) {
+            assert_eq!(orig.role, now.role);
+            assert_eq!(orig.tool_call_id, now.tool_call_id);
+            assert_eq!(orig.images, now.images);
+            assert_eq!(orig.harness_note, now.harness_note);
+            if orig.role != "tool" {
+                assert_eq!(orig.content, now.content);
+                assert_eq!(orig.reasoning_content, now.reasoning_content);
+                assert_eq!(orig.reasoning, now.reasoning);
+                assert_eq!(orig.reasoning_origin, now.reasoning_origin);
+                assert_eq!(orig.tool_calls.as_ref().map(Vec::len), now.tool_calls.as_ref().map(Vec::len));
+                assert_eq!(
+                    orig.reasoning_details.as_deref().map(serde_json::value::RawValue::get),
+                    now.reasoning_details.as_deref().map(serde_json::value::RawValue::get),
+                );
+            }
+        }
+        let body_of = |id: &str| messages.iter().find(|m| m.tool_call_id.as_deref() == Some(id)).and_then(|m| m.content.as_deref()).unwrap();
+        assert_eq!(body_of("ancient_0"), "[read_file output elided (~12 KB) to save context; re-run if needed]");
+        assert_eq!(body_of("ancient_1"), "[grep output elided (~12 KB) to save context; re-run if needed]");
+        assert_eq!(body_of("ancient_2"), "[bash output elided (~12 KB) to save context; re-run if needed]");
+        assert!(body_of("ancient_3").starts_with("[bash output elided (~"), ">12-turn old error can be elided");
+        assert_eq!(body_of("mid_large"), "[read_file output elided (~16 KB) to save context; re-run if needed]");
+        // Protected non-elided tool outputs:
+        assert!(body_of("small_old").contains("1 small body"));
+        assert!(body_of("img_old").contains("IMAGE_CAPTION_"));
+        assert!(body_of("note_flag").contains("HARNESS_NOTE_BODY_"));
+        assert!(body_of("trailing_note").contains(crate::prompt::NOTE_HEADER));
+        assert!(body_of("recent_err").contains("RECENT_ERR_DETAIL"));
+        for i in 0..OBS_PRUNE_PROTECTED_TURNS {
+            assert!(body_of(&format!("tail_{i}")).contains(&format!("TAIL_INTACT_{i}")));
+        }
+
+        // Emitted Compacted event reports real reduction and saved transcript matches disk.
+        let compacted = fixture.reported().into_iter().find_map(|e| match e {
+            AgentEvent::Compacted { tokens_before, tokens_after, compacted_messages } => Some((tokens_before, tokens_after, compacted_messages)),
+            _ => None,
+        }).expect("Compacted event emitted");
+        assert_eq!(compacted.2, 6);
+        assert!(compacted.1 + 15_000 <= compacted.0, "before={} after={}", compacted.0, compacted.1);
+        let on_disk = sessions::load_messages(&fixture.core, &fixture.id).unwrap().unwrap();
+        assert_eq!(on_disk.len(), messages.len());
+        assert_eq!(on_disk[3].content, messages[3].content);
+    }
+
+    #[test]
+    fn turn_compaction_obs_prune_cooldown_cap_and_destructive_fallback() {
+        use crate::providers::Prices;
+        let est = &ChatMessage::estimated_tokens;
+        let usage = |pt: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: 20, output_tokens: 20, ..Default::default() });
+        let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() }, extra_content: None }];
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
+        let glm = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
+        ep.prices = Some(glm);
+
+        let build_bloated = |tool: &str, old_turns: usize, old_bytes: usize| {
+            let mut m = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+            for i in 0..old_turns {
+                let args = if tool == "read_file" { format!(r#"{{"path":"f{i}.rs"}}"#) } else { format!(r#"{{"command":"run-{i}"}}"#) };
+                let mut a = assistant_with_tools(tool, &args);
+                a.tool_calls.as_mut().unwrap()[0].id = format!("r_{i}");
+                m.push(a);
+                m.push(ChatMessage::tool(format!("r_{i}"), "x".repeat(old_bytes)));
+            }
+            for i in 0..OBS_PRUNE_PROTECTED_TURNS {
+                let mut a = assistant_with_tools("bash", r#"{"command":"echo ok"}"#);
+                a.tool_calls.as_mut().unwrap()[0].id = format!("t_{i}");
+                m.push(a);
+                m.push(ChatMessage::tool(format!("t_{i}"), "ok\n"));
+            }
+            m
+        };
+        let bloated = build_bloated("bash", 12, 32_000); // ~96k tokens (> 87.5k GLM min_tokens), rent_due=true
+
+        // 1. compaction_max_resets=0 disables Tier-1 obs pruning too.
+        let mut tc = TurnCompaction { has_edit: true, rent: 100_000.0, ..Default::default() };
+        let disabled = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };
+        assert!(!tc.plan(&ep, &disabled, 380_000, 500, 1.0, None, true, false, &bloated, est).2);
+
+        // 2. When rent_due is true with large old tool outputs, Tier-1 obs prune intercepts first without consuming priced_resets.
+        let (_, keep1, cliff1) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &bloated, est);
+        assert!(cliff1 && is_obs_prune_keep(keep1), "Tier-1 obs prune must intercept destructive cliff");
+        tc.on_cut(false, true);
+        assert_eq!((tc.obs_prunes, tc.priced_resets, tc.obs_cooldown, tc.cooldown), (1, 0, OBS_PRUNE_COOLDOWN_REQS, CLIFF_COOLDOWN_REQS));
+
+        // 3. After 8 rounds (cooldown==0, obs_cooldown==10 > 0), destructive cliff fires seamlessly if context grows back!
+        for _ in 0..CLIFF_COOLDOWN_REQS {
+            tc.on_response(ep.prices, usage(96_000), &ro_call, true);
+            tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+            tc.end_round(false, false);
+        }
+        assert_eq!((tc.cooldown, tc.obs_cooldown), (0, OBS_PRUNE_COOLDOWN_REQS - CLIFF_COOLDOWN_REQS));
+        tc.rent = 100_000.0;
+        let (_, keep_destr, cliff_destr) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &bloated, est);
+        assert!(cliff_destr && !is_obs_prune_keep(keep_destr), "destructive cliff fires during obs_cooldown");
+        tc.on_cut(false, true);
+        assert_eq!((tc.obs_prunes, tc.priced_resets), (1, 1));
+
+        // 4. Long-horizon standalone Tier-1 on Luna (r_cw=12.5) with read-heavy history: enforces 18-req cooldown and cap of 2.
+        let mut luna_ep = ep.clone();
+        let luna = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
+        luna_ep.prices = Some(luna);
+        let luna_bloated = build_bloated("read_file", 20, 32_000); // ~160k (> 146.25k Luna min_tokens)
+        let mut ltc = TurnCompaction::default();
+        for _ in 0..(OBS_PRUNE_COOLDOWN_REQS - 1) {
+            ltc.on_response(luna_ep.prices, usage(160_000), &ro_call, false);
+            ltc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+            ltc.end_round(false, false);
+        }
+        assert!(!ltc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_bloated, est).2, "waits for 18 reqs standalone");
+        ltc.on_response(luna_ep.prices, usage(160_000), &ro_call, false);
+        ltc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        ltc.end_round(false, false);
+        let (_, lk1, lc1) = ltc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_bloated, est);
+        assert!(lc1 && is_obs_prune_keep(lk1), "standalone Tier-1 obs prune #1 fires on Luna past 146k");
+        ltc.on_cut(false, true);
+        assert_eq!((ltc.obs_prunes, ltc.priced_resets), (1, 0));
+
+        // Cooldown of 18 requests blocks prune #2 through round 17 and unlocks at round 18.
+        for r in 1..=OBS_PRUNE_COOLDOWN_REQS {
+            ltc.on_response(luna_ep.prices, usage(160_000), &ro_call, false);
+            ltc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+            ltc.end_round(false, false);
+            let (_, lk, lc) = ltc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_bloated, est);
+            if r < OBS_PRUNE_COOLDOWN_REQS {
+                assert!(!lc, "obs_cooldown must block prune #2 at round {r}");
+            } else {
+                assert!(lc && is_obs_prune_keep(lk), "obs prune #2 unlocks at round 18");
+            }
+        }
+        ltc.on_cut(false, true);
+        assert_eq!(ltc.obs_prunes, OBS_PRUNE_MAX_PER_TURN);
+
+        // Cap of 2 per turn blocks a 3rd obs prune even after 18+ more requests.
+        for _ in 0..OBS_PRUNE_COOLDOWN_REQS {
+            ltc.on_response(luna_ep.prices, usage(160_000), &ro_call, false);
+            ltc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+            ltc.end_round(false, false);
+        }
+        assert!(!ltc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_bloated, est).2, "cap of 2 per turn blocks 3rd obs prune");
+
+        // 5. Pre-long_above tier_due: Tier-1 intercepts when pruning clears 272k, falls back to destructive tier cut when it cannot.
+        let mut tier_tc = TurnCompaction::default();
+        let near_tier_prunable = build_bloated("bash", 34, 32_000); // ~272k, ~260k droppable -> drops well under 272k
+        let (_, tk1, tc1) = tier_tc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier_prunable, est);
+        assert!(tc1 && is_obs_prune_keep(tk1), "Tier-1 intercepts tier_due when pruning clears 272k");
+        let mut near_tier_unprunable = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+        for i in 0..8 {
+            let mut a = assistant_with_tools("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#));
+            a.tool_calls.as_mut().unwrap()[0].id = format!("r_{i}");
+            near_tier_unprunable.push(a);
+            near_tier_unprunable.push(ChatMessage::tool(format!("r_{i}"), "x".repeat(10_000)));
+        }
+        for _ in 0..124 {
+            near_tier_unprunable.push(msg("user", 4_000));
+            near_tier_unprunable.push(msg("assistant", 4_000));
+        }
+        let (_, tk2, tc2) = tier_tc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier_unprunable, est);
+        assert!(tc2 && !is_obs_prune_keep(tk2) && tier_tc.tier_cut_pending, "falls back to destructive tier_due when obs prune cannot clear 272k");
     }
 }
