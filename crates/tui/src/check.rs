@@ -2270,22 +2270,69 @@ impl Drop for CheckerSettingsGuard<'_> {
 
 /// Whether a background process command line is a short-lived helper (e.g.
 /// `sleep 5`, `curl ...`, `sh -c "sleep 2"`) that naturally exits during
-/// verification rather than a daemon the checker killed.
+/// verification rather than a daemon (or long-running `sleep`) the checker killed.
 #[cold]
 fn is_transient_process_cmd(cmd: &str) -> bool {
     const TRANSIENT: &[&str] = &[
-        "sleep", "timeout", "curl", "wget", "ps", "pgrep", "cat", "tail", "head", "echo", "true",
-        "false", "date", "test", "[",
+        "timeout", "curl", "wget", "ps", "pgrep", "cat", "tail", "head", "echo", "true", "false",
+        "date", "test", "[",
     ];
+    const MAX_TRANSIENT_SLEEP_SECS: f64 = 60.0;
     fn basename(tok: &str) -> &str {
         let t = tok.trim_matches(['"', '\'']);
         t.rsplit('/').next().unwrap_or(t)
     }
+    fn is_short_sleep<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+        let (mut total, mut saw) = (0.0_f64, false);
+        for raw in args {
+            let tok = raw.trim_matches(['"', '\'']);
+            if tok.is_empty() || tok == "--" {
+                continue;
+            }
+            saw = true;
+            let (num, mult) = if let Some(n) = tok.strip_suffix('s') {
+                (n, 1.0)
+            } else if let Some(n) = tok.strip_suffix('m') {
+                (n, 60.0)
+            } else if let Some(n) = tok.strip_suffix('h') {
+                (n, 3600.0)
+            } else if let Some(n) = tok.strip_suffix('d') {
+                (n, 86_400.0)
+            } else {
+                (tok, 1.0)
+            };
+            let Ok(v) = num.parse::<f64>() else {
+                return false;
+            };
+            if !v.is_finite() || v < 0.0 {
+                return false;
+            }
+            total += v * mult;
+            if total > MAX_TRANSIENT_SLEEP_SECS {
+                return false;
+            }
+        }
+        saw && total <= MAX_TRANSIENT_SLEEP_SECS
+    }
+    fn matches_transient<'a>(mut tokens: impl Iterator<Item = &'a str>) -> bool {
+        let Some(first) = tokens.next() else {
+            return false;
+        };
+        let prog = basename(first);
+        if prog == "sleep" {
+            return is_short_sleep(tokens);
+        }
+        TRANSIENT.contains(&prog)
+    }
     let trimmed = cmd.trim();
-    let Some(first) = trimmed.split_whitespace().next() else {
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
         return false;
     };
     let prog = basename(first);
+    if prog == "sleep" {
+        return is_short_sleep(parts);
+    }
     if TRANSIENT.contains(&prog) {
         return true;
     }
@@ -2306,8 +2353,8 @@ fn is_transient_process_cmd(cmd: &str) -> bool {
                 if inner.is_empty() || inner.contains([';', '|', '&', '\n']) {
                     return false;
                 }
-                let inner_cmd = inner.split_whitespace().find(|t| !t.contains('=')).map(basename);
-                return inner_cmd.is_some_and(|b| TRANSIENT.contains(&b));
+                let inner_tokens = inner.split_whitespace().skip_while(|t| t.contains('='));
+                return matches_transient(inner_tokens);
             }
         }
     }
@@ -5418,6 +5465,9 @@ mod tests {
     fn transient_process_cmd_filters_helpers_and_keeps_daemons() {
         for cmd in [
             "sleep 5",
+            "sleep 0.5",
+            "sleep 60s",
+            "sleep 1m",
             "/bin/sleep 10",
             "sh -c \"sleep 2\"",
             "sh -c sleep 2",
@@ -5439,6 +5489,14 @@ mod tests {
             assert!(is_transient_process_cmd(cmd), "expected transient: {cmd:?}");
         }
         for cmd in [
+            "sleep 61",
+            "sleep 300",
+            "sleep 2m",
+            "sleep 1h",
+            "sleep infinity",
+            "sleep",
+            "/bin/sleep 600",
+            "sh -c \"sleep 300\"",
             "nginx -g daemon off;",
             "python3 -m http.server",
             "uvicorn app:app",

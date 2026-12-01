@@ -2997,35 +2997,45 @@ fn is_failure_highlight_line(trimmed: &str) -> bool {
     MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// Scan up to `SPILL_SCAN_BYTES` of a spill log non-blocking for high-signal
-/// failure lines missing from `existing_preview`, capped to `max_bytes`.
-fn extract_failure_highlights(log_path: &Path, existing_preview: &str, max_bytes: usize) -> Option<String> {
-    if max_bytes <= FAILURE_HIGHLIGHTS_HEADER.len() {
-        return None;
-    }
-    // If the head+tail preview is already saturated with error lines (e.g. a
-    // cascading compiler error flood), keep its full root-cause head and summary tail.
-    let (mut prev_lines, mut prev_failures) = (0usize, 0usize);
-    let mut existing = std::collections::HashSet::new();
-    for line in existing_preview.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        prev_lines += 1;
+/// True when `preview` is already saturated with error lines (e.g. a cascading
+/// compiler error flood), so keeping its full unshrunk head+tail is better.
+fn preview_is_error_saturated(preview: &str) -> bool {
+    let (mut lines, mut failures) = (0usize, 0usize);
+    for line in preview.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        lines += 1;
         if is_failure_highlight_line(line) {
-            prev_failures += 1;
+            failures += 1;
         }
-        existing.insert(line);
     }
-    if prev_failures >= 4 && prev_failures * 2 >= prev_lines {
-        return None;
-    }
+    failures >= 4 && failures * 2 >= lines
+}
+
+/// Read up to `SPILL_SCAN_BYTES` of a spill log non-blocking and strip ANSI.
+fn read_spill_text(log_path: &Path) -> Option<String> {
     let (file, _) = open_regular(log_path).ok()?;
     let mut raw = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(file, SPILL_SCAN_BYTES), &mut raw).ok()?;
     let lossy = String::from_utf8_lossy(&raw);
-    let text = strip_ansi(&lossy);
+    Some(strip_ansi(&lossy).into_owned())
+}
+
+/// Select deduplicated failure lines missing from `final_preview`, preserving
+/// any failure lines dropped from `unshrunk_preview` first, capped to `max_bytes`.
+fn select_failure_highlights(
+    log_text: &str,
+    final_preview: &str,
+    unshrunk_preview: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    if max_bytes <= FAILURE_HIGHLIGHTS_HEADER.len() {
+        return None;
+    }
+    let existing: std::collections::HashSet<&str> =
+        final_preview.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let mut seen = std::collections::HashSet::new();
     let mut out = String::from(FAILURE_HIGHLIGHTS_HEADER);
     let mut count = 0usize;
-    for raw_line in text.lines() {
+    for raw_line in unshrunk_preview.lines().chain(log_text.lines()) {
         let trimmed = raw_line.trim();
         if !is_failure_highlight_line(trimmed) || existing.contains(trimmed) {
             continue;
@@ -3095,15 +3105,25 @@ pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) ->
     if spill_preview {
         if let Some(log_path) = output.log_path.as_ref() {
             let hl_budget = (shown / 3).min(MAX_FAILURE_HIGHLIGHTS_BYTES);
-            if let Some(highlights) = extract_failure_highlights(log_path, &text, hl_budget) {
-                let (mut shrunk, shrunk_head_kept) = render_streams(budget.saturating_sub(highlights.len()));
-                if shrunk.len() + highlights.len() <= shown {
-                    insert_failure_highlights(&mut shrunk, &highlights);
-                    (text, head_kept) = (shrunk, shrunk_head_kept);
-                } else if let Some(room) = shown.checked_sub(shrunk.len()) {
-                    if let Some(tighter) = extract_failure_highlights(log_path, &shrunk, room.min(hl_budget)) {
-                        insert_failure_highlights(&mut shrunk, &tighter);
-                        (text, head_kept) = (shrunk, shrunk_head_kept);
+            if hl_budget > FAILURE_HIGHLIGHTS_HEADER.len() && !preview_is_error_saturated(&text) {
+                if let Some(log_text) = read_spill_text(log_path) {
+                    if let Some(probe) = select_failure_highlights(&log_text, &text, "", hl_budget) {
+                        let (mut shrunk, shrunk_head_kept) = render_streams(budget.saturating_sub(probe.len()));
+                        // Re-select against the final shrunk head+tail so no error line
+                        // dropped during shrinking disappears from both preview and highlights.
+                        if let Some(hl) = select_failure_highlights(&log_text, &shrunk, &text, hl_budget) {
+                            if shrunk.len() + hl.len() <= shown {
+                                insert_failure_highlights(&mut shrunk, &hl);
+                                (text, head_kept) = (shrunk, shrunk_head_kept);
+                            } else {
+                                let (mut shrunk, shrunk_head_kept) = render_streams(budget.saturating_sub(hl_budget));
+                                let room = shown.saturating_sub(shrunk.len()).min(hl_budget);
+                                if let Some(final_hl) = select_failure_highlights(&log_text, &shrunk, &text, room) {
+                                    insert_failure_highlights(&mut shrunk, &final_hl);
+                                    (text, head_kept) = (shrunk, shrunk_head_kept);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -7478,6 +7498,92 @@ mod tests {
         let (_, clean_body) = clean_rendered.split_once('\n').unwrap();
         assert!(clean_body.len() <= preview_cap);
         assert!(!clean_body.contains("[failure highlights]"), "{clean_body}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Regression test (Greptile P2): when adding `[failure highlights]` shrinks
+    /// the head+tail preview, error lines that sat inside the unshrunk head or
+    /// tail and fall out after shrinking must be preserved in `[failure highlights]`
+    /// rather than disappearing from both the preview and the highlights.
+    #[test]
+    fn spill_preview_preserves_head_and_tail_errors_dropped_when_shrinking_for_highlights() {
+        let root = temp_project();
+        let log_path = root.join("shrink.log");
+
+        // Unshrunk preview_cap = 2,000 -> head share ~500 bytes, tail share ~1,460 bytes.
+        // Place `error: head_failure_at_400` right around byte 380..425 so it is
+        // visible in the unshrunk 500-byte head, then dropped when the head shrinks
+        // to ~330 bytes to make room for ~600 bytes of highlights.
+        let mut head = String::new();
+        for i in 1..=12 {
+            head.push_str(&format!("setup_step_{i:02}: initializing module ok\n")); // ~31 bytes * 12 = 372 bytes
+        }
+        head.push_str("error: head_failure_at_400_must_survive\n");
+        for i in 13..=60 {
+            head.push_str(&format!("setup_step_{i:02}: initializing module ok\n"));
+        }
+
+        let mut middle = String::new();
+        for i in 1..=200 {
+            middle.push_str(&format!("running test_mid_{i:03} ... passed\n"));
+        }
+        // ~520 bytes of middle failures so probe fills most of hl_budget (666 bytes),
+        // shrinking the head below byte 372 and dropping `head_failure_at_400_must_survive`
+        // as well as the early part of the unshrunk tail.
+        for i in 1..=8 {
+            middle.push_str(&format!("FAILED test_middle_case_{i:02}: expected status 200 got 500\n"));
+        }
+        for i in 201..=400 {
+            middle.push_str(&format!("running test_mid_{i:03} ... passed\n"));
+        }
+
+        // Place `error: tail_failure_near_cut_must_survive` ~1,250 bytes from the end
+        // (inside the ~1,460-byte unshrunk tail, dropped once the tail shrinks to ~1,000 bytes).
+        let mut tail = String::new();
+        for i in 1..=20 {
+            tail.push_str(&format!("teardown_early_{i:02}: draining pool ok\n"));
+        }
+        tail.push_str("error: tail_failure_near_cut_must_survive\n");
+        for i in 1..=35 {
+            tail.push_str(&format!("teardown_final_{i:02}: cleaning state ok\n")); // ~34 bytes * 35 = 1190 bytes
+        }
+
+        let full = format!("{head}{middle}{tail}");
+        std::fs::write(&log_path, &full).unwrap();
+
+        let captured = stream(full.len() as u64, head.as_bytes(), tail.as_bytes());
+        let max_bytes = 8_000;
+        let preview_cap = max_bytes / PREVIEW_DIVISOR;
+        let hl_budget = (preview_cap / 3).min(MAX_FAILURE_HIGHLIGHTS_BYTES);
+
+        // Sanity-check fixture geometry: both errors are in the unshrunk preview,
+        // and BOTH disappear from the raw head+tail once hl_budget is reserved.
+        let unshrunk = kept_stream(&captured, &captured_text(&captured), preview_cap).0;
+        assert!(unshrunk.contains("error: head_failure_at_400_must_survive"), "fixture head error must start in unshrunk preview");
+        assert!(unshrunk.contains("error: tail_failure_near_cut_must_survive"), "fixture tail error must start in unshrunk preview");
+        let raw_shrunk = kept_stream(&captured, &captured_text(&captured), preview_cap - hl_budget).0;
+        assert!(!raw_shrunk.contains("error: head_failure_at_400_must_survive"), "fixture head error must drop when shrinking");
+        assert!(!raw_shrunk.contains("error: tail_failure_near_cut_must_survive"), "fixture tail error must drop when shrinking");
+
+        let output = rendered_output(captured, stream(0, b"", b""), Some(log_path), false);
+        let (rendered, truncated) = render_process_output(&output, max_bytes);
+        assert!(truncated);
+        let (_, body) = rendered.split_once('\n').unwrap();
+        assert!(body.len() <= preview_cap, "body {} > preview_cap {preview_cap}", body.len());
+        assert!(body.contains("[failure highlights]\n"), "{body}");
+        assert!(
+            body.contains("error: head_failure_at_400_must_survive"),
+            "head error dropped by shrinking must survive in highlights:\n{body}"
+        );
+        assert!(
+            body.contains("error: tail_failure_near_cut_must_survive"),
+            "tail error dropped by shrinking must survive in highlights:\n{body}"
+        );
+        assert!(
+            body.contains("FAILED test_middle_case_01"),
+            "middle failure must also appear in highlights:\n{body}"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
