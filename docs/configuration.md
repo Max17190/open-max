@@ -415,8 +415,10 @@ and the run that writes a key already uses it.
   byte per token of `context_tokens`, between 12288 and 14336, so 12288 up
   to a window of about 32,800 tokens and 14336 from about 38,200 tokens up. A
   value set here is the cap at any window, past 14336 too. `read_file`
-  returns up to 16,000 bytes (or an explicit smaller `max_output_bytes`), and ends a
-  read it cuts with the offset to continue from.
+  returns up to 16,000 bytes / 500 default lines on unknown or under-128k
+  windows and up to 32,000 bytes / 800 default lines on 128k+ windows
+  (explicit `limit` up to 1,500 lines, or capped by an explicit smaller
+  `max_output_bytes`), and ends a read it cuts with the offset to continue from.
 
   A result that fits the
   cap is sent whole. One over it spills up to 16 MiB of each

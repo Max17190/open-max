@@ -746,17 +746,18 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // and ceiling to 38,020.
     // The price-scaled hybrid cliff compaction engine (8-round aftermath
     // learning, cache-safe low-effort compaction notes, built-in
-    // `default_model_prices`), calibrated 12,288 high-effort ladder with 24,576
-    // token-budget-gated circular thought eviction and bounded pure-thought
-    // retries, fail-fast edit-failure bash skipping, 12-turn exploration coach,
-    // and decoupled 12/14 KiB bash spill caps add 1,154 lines, raising the
-    // baseline and ceiling from 38,020 to 39,174.
-    const BASELINE: usize = 39_174;
+    // `default_model_prices`), un-choked 24,576 High / 16,384 Medium first-ask
+    // ceilings with 49,152 token-budget-gated circular thought eviction and
+    // bounded pure-thought retries, fail-fast edit-failure bash skipping,
+    // 12-turn exploration coach, quiet micro-nudges, and decoupled 12/14 KiB
+    // bash spill caps with 32 kB / 800-line large-window `read_file` headroom
+    // add 1,197 lines over 38,020, raising the baseline and ceiling to 39,217.
+    const BASELINE: usize = 39_217;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 39_174;
+    const CEILING: usize = 39_217;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
