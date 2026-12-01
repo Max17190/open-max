@@ -3810,11 +3810,11 @@ fn verified_handback_exit_code(code: i32, all_passed: bool) -> i32 {
     if code == 4 && all_passed { 0 } else { code }
 }
 
-/// True when hand-back #1's exit code permits deterministic re-verify hand-back
-/// #2 (consistent with clean-slate recovery gating on `0 | 4`).
+/// True when hand-back #1 exited cleanly so deterministic re-verify hand-back #2
+/// may run without spiraling after a round-limit stop (`4`).
 #[cold]
 fn allows_second_handback(code: i32) -> bool {
-    matches!(code, 0 | 4)
+    code == 0
 }
 
 /// Whether a background process command line is a short-lived helper (e.g.
@@ -8294,7 +8294,7 @@ mod tests {
         assert_eq!(verified_handback_exit_code(3, true), 3);
 
         assert!(allows_second_handback(0));
-        assert!(allows_second_handback(4));
+        assert!(!allows_second_handback(4));
         assert!(!allows_second_handback(1));
         assert!(!allows_second_handback(2));
         assert!(!allows_second_handback(3));
