@@ -2598,7 +2598,10 @@ struct OutsideSnapshot {
 
 #[cold]
 fn is_tmp_outside_path(path: &Path) -> bool {
-    path.starts_with("/tmp/") || path.starts_with("/var/tmp/")
+    path.starts_with("/tmp/")
+        || path.starts_with("/var/tmp/")
+        || path.starts_with("/var/folders/")
+        || path.starts_with(std::env::temp_dir())
 }
 
 #[cold]
