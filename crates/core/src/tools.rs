@@ -34,10 +34,10 @@ const MAX_GREP_CONTEXT: usize = 5;
 /// Every later request re-sends a result; past this the spill log keeps the rest.
 /// The cap when the model's window is unknown, and the least it follows one
 /// down to: a 16k-token window cannot afford more per result.
-const MAX_OUTPUT_BYTES: usize = 10 * 1024;
+const MAX_OUTPUT_BYTES: usize = 12 * 1024;
 /// The most a command result holds however large the window: three eighths
-/// of a byte per window token reaches it at 32,768 tokens.
-const MAX_WINDOW_OUTPUT_BYTES: usize = 12 * 1024;
+/// of a byte per window token reaches it at ~38,229 tokens.
+const MAX_WINDOW_OUTPUT_BYTES: usize = 14 * 1024;
 /// Preview fraction of the cap used when a complete spill log exists on disk.
 const PREVIEW_DIVISOR: usize = 4;
 /// Fraction of a cut stream's share kept from its start (so first compiler
@@ -7063,7 +7063,7 @@ mod tests {
         let (floor, ceiling) = (cap_for(None, None), cap_for(None, Some(usize::MAX)));
         let formula = |tokens: usize| (tokens * 3 / 8).clamp(floor, ceiling);
         assert!(floor < ceiling, "{floor} {ceiling}");
-        for (window, regime) in [(16_384, "floor"), (30_000, "between"), (32_768, "ceiling"), (1_000_000, "ceiling")] {
+        for (window, regime) in [(16_384, "floor"), (35_000, "between"), (38_230, "ceiling"), (1_000_000, "ceiling")] {
             let cap = cap_for(None, Some(window));
             assert_eq!(cap, formula(window), "a {window}-token window");
             let expected = match regime {
@@ -7073,13 +7073,13 @@ mod tests {
             };
             assert_eq!(cap, expected, "a {window}-token window sits at the {regime}");
         }
-        assert!(floor < cap_for(None, Some(30_000)) && cap_for(None, Some(30_000)) < ceiling);
+        assert!(floor < cap_for(None, Some(35_000)) && cap_for(None, Some(35_000)) < ceiling);
         let docs = configuration_doc();
         let documented = format!("three eighths of a byte per token of `context_tokens`, between {floor} and {ceiling}");
         assert!(docs.contains(&documented), "docs/configuration.md does not say {documented}");
     }
 
-    /// An 11.5 KB result of one stream is sent whole to a model whose window
+    /// A 13.5 KB result of one stream is sent whole to a model whose window
     /// lifts the cap above it, and as a quarter-cap preview of its log to one
     /// whose window keeps the cap below it. Over the cap, the preview keeps
     /// its fraction of whichever cap applies.
@@ -7087,7 +7087,7 @@ mod tests {
     async fn a_result_is_whole_on_a_large_window_and_previewed_on_a_small_one() {
         let root = temp_project();
         let data = root.join("data");
-        let size = 11_500;
+        let size = 13_500;
         let caps = |window| OutputCaps::from_settings(&crate::config::Settings::default(), Some(window));
         let (small, large) = (caps(16_384), caps(131_072));
         assert!(small.command_bytes < size && size <= large.command_bytes, "{} {}", small.command_bytes, large.command_bytes);
@@ -7143,16 +7143,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Default bash spills at 10 KiB (unknown window) and 12 KiB (1M window),
+    /// Default bash spills at 12 KiB (unknown window) and 14 KiB (1M window),
     /// while `OutputCaps::read_bytes()` stays decoupled at 16,000 bytes.
     #[tokio::test]
-    async fn bash_spills_at_10k_default_and_12k_large_window_while_read_bytes_stays_16k() {
-        assert_eq!(MAX_OUTPUT_BYTES, 10 * 1024);
-        assert_eq!(MAX_WINDOW_OUTPUT_BYTES, 12 * 1024);
+    async fn bash_spills_at_12k_default_and_14k_large_window_while_read_bytes_stays_16k() {
+        assert_eq!(MAX_OUTPUT_BYTES, 12 * 1024);
+        assert_eq!(MAX_WINDOW_OUTPUT_BYTES, 14 * 1024);
         let default_caps = OutputCaps::from_settings(&crate::config::Settings::default(), None);
         let large_caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(1_000_000));
-        assert_eq!((default_caps.command_bytes, default_caps.read_bytes()), (10 * 1024, 16_000));
-        assert_eq!((large_caps.command_bytes, large_caps.read_bytes()), (12 * 1024, 16_000));
+        assert_eq!((default_caps.command_bytes, default_caps.read_bytes()), (12 * 1024, 16_000));
+        assert_eq!((large_caps.command_bytes, large_caps.read_bytes()), (14 * 1024, 16_000));
 
         let root = temp_project();
         let data = root.join("data");
@@ -7163,14 +7163,14 @@ mod tests {
                 bash_tool(&data, &root, &cmd, caps, Arc::new(CancelToken::default())).await
             }
         };
-        let def_fit = run(10 * 1024, default_caps).await;
-        assert_eq!((def_fit.ok, def_fit.output.len(), def_fit.process_truncated), (true, 10 * 1024, false));
-        let def_spill = run(10 * 1024 + 1, default_caps).await;
+        let def_fit = run(12 * 1024, default_caps).await;
+        assert_eq!((def_fit.ok, def_fit.output.len(), def_fit.process_truncated), (true, 12 * 1024, false));
+        let def_spill = run(12 * 1024 + 1, default_caps).await;
         assert!(def_spill.ok && def_spill.process_truncated && def_spill.output.contains("bounded output log saved to "), "{}", def_spill.output);
 
-        let big_fit = run(12 * 1024, large_caps).await;
-        assert_eq!((big_fit.ok, big_fit.output.len(), big_fit.process_truncated), (true, 12 * 1024, false));
-        let big_spill = run(12 * 1024 + 1, large_caps).await;
+        let big_fit = run(14 * 1024, large_caps).await;
+        assert_eq!((big_fit.ok, big_fit.output.len(), big_fit.process_truncated), (true, 14 * 1024, false));
+        let big_spill = run(14 * 1024 + 1, large_caps).await;
         assert!(big_spill.ok && big_spill.process_truncated && big_spill.output.contains("bounded output log saved to "), "{}", big_spill.output);
         let _ = std::fs::remove_dir_all(root);
     }

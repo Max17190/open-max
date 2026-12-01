@@ -4372,7 +4372,7 @@ fn a_check_re_verifies_still_failing_objections_at_most_once() {
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 
-/// `--second-look` bounds author hand-back #1 at `16` requests (or a smaller
+/// `--second-look` bounds author hand-back #1 at `10` requests (or a smaller
 /// user `--max-agent-iterations` cap) and deterministic re-verify hand-back #2
 /// at `8` requests, restoring `max_agent_iterations` cleanly on drop so a
 /// subsequent clean-slate recovery turn runs with the user's restored cap.
@@ -4387,17 +4387,17 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     })];
     let spin_call = || sse_tool_call("list_dir", serde_json::json!({ "path": "." }));
 
-    // 1. Default cap (300): hand-back #1 stops at HANDBACK_MAX_REQUESTS (16).
+    // 1. Default cap (300): hand-back #1 stops at HANDBACK_MAX_REQUESTS (10).
     let mut hb1_spin = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
     hb1_spin.extend(checker_objects(&single));
     hb1_spin.extend(std::iter::repeat_with(spin_call).take(20));
     let run = checked_run_with("check-hb1-cap", &["--second-look"], CHECKED_TASK, "auto", |_| {}, hb1_spin);
-    assert_eq!((run.code, run.sent.len()), (Some(4), 20), "{}", run.stderr);
+    assert_eq!((run.code, run.sent.len()), (Some(4), 14), "{}", run.stderr);
     assert!(run.stdout.contains("\"stop_reason\":\"max_iterations\""), "{}", run.stdout);
     assert!(run.record().get("second_handed_back").is_none(), "{}", run.record());
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 
-    // 2. Smaller user cap (--max-agent-iterations 4): hand-back #1 respects min(4, 16) = 4.
+    // 2. Smaller user cap (--max-agent-iterations 4): hand-back #1 respects min(4, 10) = 4.
     let mut user_cap = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
     user_cap.extend(checker_objects(&single));
     user_cap.extend(std::iter::repeat_with(spin_call).take(8));
