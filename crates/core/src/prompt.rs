@@ -245,8 +245,8 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
         Rules:\n\
         - Relative paths; API tools only, no JSON/XML.\n\
         - Batch parallel reads/searches; pair edits+check in 1 turn (ordered; edit fail skips bash).\n\
-        - Think briefly, verify empirically; fix failed calls, never repeat.\n\
-        - Once checks pass, stop tools; summarize concisely without repeating file contents."
+        - Verify every requirement and edge case directly; fix failed calls, never repeat.\n\
+        - Once verified, stop tools; summarize without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     // The extension pointer rides the bash schema (`tools::BASH_DESCRIPTION`),

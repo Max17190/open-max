@@ -713,7 +713,7 @@ async fn run_loop(
     let (mut repeats, mut closing) = (RepeatTracker::default(), ClosingCheck::new(project_root));
     // Tracks unchanged text-only `read_file` calls in the active context window;
     // cleared on compaction cuts and invalidated on writes/edits or non-inspect bash.
-    let mut read_cache = tools::ReadCache::new(project_root);
+    let mut read_cache = tools::ReadCache::with_caps(project_root, caps);
     let mut text_calls = 0;
     // Cut replies with no call since the last uncut reply, and a silent reply asked again.
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
@@ -5240,7 +5240,7 @@ mod tests {
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
         "data: [DONE]\n\n",
     );
-    const CUT_NOTE: &str = "[reply cut: it reached max_tokens (1024), the per-turn output cap, while thinking before any tool call; stop re-deriving in prose and immediately emit a concrete tool call or concise answer now.]";
+    const CUT_NOTE: &str = "[reply cut: it reached max_tokens (1024) before any tool call; continue from where it stopped, then act.]";
 
     /// The bug this guards: a reply with no text and no call that finished
     /// `stop` ended the turn as a normal answer, so a print run printed
@@ -5350,9 +5350,9 @@ mod tests {
             .collect::<String>()
                 + "data: [DONE]\n\n"
         }
-        const NOTE: &str = "[reply cut: it reached max_tokens (4096), the per-turn output cap, while thinking before any tool call; stop re-deriving in prose and immediately emit a concrete tool call or concise answer now.]";
+        const NOTE: &str = "[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped, then act.]";
         const RAISED: &str = "[reply cut: it reached max_tokens (4096) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped, then act.]";
-        const RAISED_AGAIN: &str = "[reply cut: it reached max_tokens (16384), the per-turn output cap, while thinking before any tool call; stop re-deriving in prose and immediately emit a concrete tool call or concise answer now.]";
+        const RAISED_AGAIN: &str = "[reply cut: it reached max_tokens (16384) before any tool call; continue from where it stopped, then act.]";
         let gave_up = final_sse("I can't complete this task.", 3100, Some(3080));
         let at_share = final_sse("I can't complete this task.", 2868, Some(2868));
         let output_only = final_sse("Done.", 3000, None);
@@ -5491,7 +5491,7 @@ mod tests {
             ("cut text continues with room", vec![&text, STOP_SSE], None, None, &[4096, 16384], false,
                 &["[reply cut: it reached max_tokens (4096) while writing text. The next reply alone may be up to 16384 tokens: continue the text from exactly where it stopped, without repeating any of it.]"]),
             ("a cut thought gets none", vec![CUT_SSE, STOP_SSE], None, None, &[4096, 4096], false,
-                &["[reply cut: it reached max_tokens (4096), the per-turn output cap, while thinking before any tool call; stop re-deriving in prose and immediately emit a concrete tool call or concise answer now.]"]),
+                &["[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped, then act.]"]),
             ("a chosen limit is a ceiling", vec![&cut, &whole, STOP_SSE], None, Some(2048), &[2048, 2048, 2048], true,
                 &["(max_tokens = 2048) while writing this call, so its arguments were cut off. Send large content in parts"]),
         ];
@@ -5566,7 +5566,7 @@ mod tests {
             let cut = reply(details);
             let (_, limits, notes) = cut_recovery_turn(&[&cut, STOP_SSE], None).await;
             assert_eq!(limits, [4096, 4096], "{notes:?}");
-            assert!(notes[0].contains("the per-turn output cap, while thinking before any tool call"));
+            assert!(notes[0].contains("before any tool call; continue from where it stopped, then act."));
         }
     }
 

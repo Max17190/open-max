@@ -43,10 +43,14 @@ const PREVIEW_DIVISOR: usize = 4;
 /// Fraction of a cut stream's share kept from its start (so first compiler
 /// errors survive) while the larger remainder keeps the tail summary.
 const HEAD_SHARE_DIVISOR: usize = 4;
-/// Default lines returned by `read_file` when `limit` is omitted.
+/// Default lines returned by `read_file` when `limit` is omitted (standard windows).
 const DEFAULT_READ_LINES: usize = 500;
-const MAX_READ_LINES: usize = 1_000;
+/// Default lines returned by `read_file` when `limit` is omitted on large (>= 128k) windows.
+const LARGE_WINDOW_READ_LINES: usize = 800;
+const MAX_READ_LINES: usize = 1_500;
 const MAX_READ_BYTES: usize = 16_000;
+const MAX_LARGE_WINDOW_READ_BYTES: usize = 32_000;
+const LARGE_WINDOW_READ_THRESHOLD: usize = 128_000;
 const MAX_DIR_ENTRIES: usize = 200;
 /// Cap rendered `list_dir` output bytes so directories with long names stay bounded.
 const MAX_LIST_DIR_BYTES: usize = 8 * 1024;
@@ -60,6 +64,9 @@ pub struct OutputCaps {
     /// Explicit `max_output_bytes` from settings (when set), keeping default
     /// `read_file` byte caps decoupled from tighter command spill thresholds.
     pub(crate) explicit_output_bytes: Option<usize>,
+    /// True when the context window is >= 128k tokens, expanding `read_file`
+    /// headroom to 32,000 bytes and 800 default lines.
+    pub(crate) large_window: bool,
     /// read_file shows an image file to the model as an image, and an
     /// external tool's images reach it with the result (`image_input`).
     pub images: bool,
@@ -71,6 +78,7 @@ impl Default for OutputCaps {
         Self {
             command_bytes: MAX_OUTPUT_BYTES,
             explicit_output_bytes: None,
+            large_window: false,
             images: false,
             idle_watch: IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(DEFAULT_STUCK_IDLE_SECS)),
         }
@@ -82,6 +90,7 @@ impl OutputCaps {
     /// `max_output_bytes` wins (floor 1,000), otherwise 3/8 byte per window token.
     pub fn from_settings(settings: &crate::config::Settings, window_tokens: Option<usize>) -> Self {
         let explicit_output_bytes = settings.max_output_bytes.map(|bytes| bytes.max(1_000));
+        let large_window = window_tokens.is_some_and(|tokens| tokens >= LARGE_WINDOW_READ_THRESHOLD);
         let command_bytes = match (explicit_output_bytes, window_tokens) {
             (Some(bytes), _) => bytes,
             (None, Some(tokens)) => (tokens.saturating_mul(3) / 8).clamp(MAX_OUTPUT_BYTES, MAX_WINDOW_OUTPUT_BYTES),
@@ -92,14 +101,21 @@ impl OutputCaps {
             Some(0) => IdleWatch::Off,
             Some(secs) => IdleWatch::AfterIdle(std::time::Duration::from_secs(secs.max(MIN_STUCK_SECS))),
         };
-        Self { command_bytes, explicit_output_bytes, images: settings.image_input == Some(true), idle_watch }
+        Self { command_bytes, explicit_output_bytes, large_window, images: settings.image_input == Some(true), idle_watch }
     }
 
-    /// Bytes one `read_file` call may return: `MAX_READ_BYTES` (16,000) by
-    /// default even when `command_bytes` is smaller, while honoring any smaller
-    /// explicit `max_output_bytes`.
+    /// Bytes one `read_file` call may return: `MAX_READ_BYTES` (16,000) on
+    /// unknown / <128k windows and `MAX_LARGE_WINDOW_READ_BYTES` (32,000) on
+    /// >=128k windows, while honoring any smaller explicit `max_output_bytes`.
     pub(crate) fn read_bytes(self) -> usize {
-        self.explicit_output_bytes.map_or(MAX_READ_BYTES, |bytes| bytes.min(MAX_READ_BYTES))
+        let cap = if self.large_window { MAX_LARGE_WINDOW_READ_BYTES } else { MAX_READ_BYTES };
+        self.explicit_output_bytes.map_or(cap, |bytes| bytes.min(cap))
+    }
+
+    /// Default lines one `read_file` call returns when `limit` is omitted:
+    /// 500 on unknown / <128k windows and 800 on >=128k windows.
+    pub(crate) fn default_read_lines(self) -> usize {
+        if self.large_window { LARGE_WINDOW_READ_LINES } else { DEFAULT_READ_LINES }
     }
 }
 /// Conservative default silence threshold when `stuck_command_secs` is unset (alongside fast OOM-kill watch).
@@ -350,21 +366,22 @@ impl ReadCacheEntry {
 pub(crate) struct ReadCache {
     root: PathBuf,
     root_canon: PathBuf,
+    default_read_lines: usize,
     entries: std::collections::HashMap<PathBuf, Vec<ReadCacheEntry>>,
 }
 
-fn read_line_limit(args: &Value) -> usize {
+fn read_line_limit(args: &Value, default_lines: usize) -> usize {
     match arg(args, "limit", Value::as_u64) {
         Some(limit) => limit.min(MAX_READ_LINES as u64) as usize,
-        None => DEFAULT_READ_LINES,
+        None => default_lines,
     }
 }
 
-fn read_file_key(root: &Path, args: &Value) -> Option<(PathBuf, usize, usize)> {
+fn read_file_key(root: &Path, args: &Value, default_lines: usize) -> Option<(PathBuf, usize, usize)> {
     let rel = file_path_arg(args)?;
     let canon = resolve(root, rel).ok()?;
     let offset = arg(args, "offset", Value::as_u64).unwrap_or(1).max(1) as usize;
-    let limit = read_line_limit(args);
+    let limit = read_line_limit(args, default_lines);
     if limit == 0 {
         return None;
     }
@@ -423,9 +440,14 @@ fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool, String)> {
 }
 
 impl ReadCache {
+    #[cfg(test)]
     pub(crate) fn new(root: &Path) -> Self {
+        Self::with_caps(root, OutputCaps::default())
+    }
+
+    pub(crate) fn with_caps(root: &Path, caps: OutputCaps) -> Self {
         let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        Self { root: root.to_path_buf(), root_canon, entries: std::collections::HashMap::new() }
+        Self { root: root.to_path_buf(), root_canon, default_read_lines: caps.default_read_lines(), entries: std::collections::HashMap::new() }
     }
 
     fn stub_for(root_canon: &Path, canon: &Path, range: &str) -> String {
@@ -447,7 +469,7 @@ impl ReadCache {
         if name != "read_file" {
             return None;
         }
-        let (canon, offset, limit) = read_file_key(&self.root, args)?;
+        let (canon, offset, limit) = read_file_key(&self.root, args, self.default_read_lines)?;
         let entries = self.entries.get(&canon)?;
         let req_end = offset.saturating_add(limit).saturating_sub(1);
         if !entries.iter().any(|e| e.covers(offset, req_end)) {
@@ -484,7 +506,7 @@ impl ReadCache {
                 if !outcome.ok || !outcome.images.is_empty() || outcome.output.starts_with(UNCHANGED_READ_PREFIX) {
                     return;
                 }
-                let Some((canon, offset, limit)) = read_file_key(&self.root, args) else { return };
+                let Some((canon, offset, limit)) = read_file_key(&self.root, args, self.default_read_lines) else { return };
                 let Some(stamp) = outcome.read_stamp else { return };
                 // Cache only when the file on disk still matches the exact bytes
                 // that `read_file` returned, so a concurrent write during a batch
@@ -1016,7 +1038,7 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
     let asked_for_window = offset.is_some() || limit.is_some();
     let mut window = ReadWindow {
         offset: offset.unwrap_or(1).max(1) as usize,
-        limit: read_line_limit(args),
+        limit: read_line_limit(args, caps.default_read_lines()),
         max_bytes,
         out: String::new(),
         cut_at: None,
@@ -7109,50 +7131,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `OutputCaps::read_bytes` caps reads at `MAX_READ_BYTES` (16,000) even on
-    /// large context windows, while still honoring a smaller explicit
-    /// `max_output_bytes`.
+    /// `OutputCaps` scales `read_file` headroom by context window: `(16_000, 500L)`
+    /// on unknown / <128k windows and `(32_000, 800L)` on >=128k windows, while
+    /// honoring any smaller explicit `max_output_bytes`.
     #[tokio::test]
-    async fn read_file_caps_bytes_at_max_read_bytes_and_honors_smaller_setting() {
+    async fn read_file_scales_headroom_for_large_windows_and_honors_smaller_setting() {
         assert_eq!(MAX_READ_BYTES, 16_000);
+        assert_eq!(MAX_LARGE_WINDOW_READ_BYTES, 32_000);
         assert_eq!(DEFAULT_READ_LINES, 500);
-        assert_eq!(MAX_READ_LINES, 1_000);
+        assert_eq!(LARGE_WINDOW_READ_LINES, 800);
+        assert_eq!(MAX_READ_LINES, 1_500);
         assert_eq!(MAX_GREP_BYTES, 10 * 1024);
         assert_eq!(MAX_GREP_RESULTS, 45);
         let root = temp_project();
-        let large = OutputCaps::from_settings(&crate::config::Settings::default(), Some(131_072));
-        let default_read = OutputCaps::default().read_bytes();
-        assert_eq!(default_read, MAX_READ_BYTES);
-        assert_eq!(large.read_bytes(), MAX_READ_BYTES);
-        let set = |bytes| OutputCaps::from_settings(&crate::config::Settings { max_output_bytes: Some(bytes), ..Default::default() }, None);
-        assert_eq!(set(1_000).read_bytes(), 1_000);
-        assert_eq!(set(12_000).read_bytes(), 12_000);
-        assert_eq!(set(usize::MAX).read_bytes(), MAX_READ_BYTES);
+        let unknown = OutputCaps::from_settings(&crate::config::Settings::default(), None);
+        let small32k = OutputCaps::from_settings(&crate::config::Settings::default(), Some(32_768));
+        let edge_below = OutputCaps::from_settings(&crate::config::Settings::default(), Some(127_999));
+        let large128k = OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000));
+        let large1m = OutputCaps::from_settings(&crate::config::Settings::default(), Some(1_000_000));
+        assert_eq!((OutputCaps::default().read_bytes(), OutputCaps::default().default_read_lines()), (16_000, 500));
+        assert_eq!((unknown.read_bytes(), unknown.default_read_lines()), (16_000, 500));
+        assert_eq!((small32k.read_bytes(), small32k.default_read_lines()), (16_000, 500));
+        assert_eq!((edge_below.read_bytes(), edge_below.default_read_lines()), (16_000, 500));
+        assert_eq!((large128k.read_bytes(), large128k.default_read_lines()), (32_000, 800));
+        assert_eq!((large1m.read_bytes(), large1m.default_read_lines()), (32_000, 800));
+        let set = |bytes, window| OutputCaps::from_settings(&crate::config::Settings { max_output_bytes: Some(bytes), ..Default::default() }, window);
+        assert_eq!(set(1_000, None).read_bytes(), 1_000);
+        assert_eq!(set(12_000, None).read_bytes(), 12_000);
+        assert_eq!(set(usize::MAX, None).read_bytes(), MAX_READ_BYTES);
+        assert_eq!(set(12_000, Some(1_000_000)).read_bytes(), 12_000);
+        assert_eq!(set(20_000, Some(1_000_000)).read_bytes(), 20_000);
+        assert_eq!(set(usize::MAX, Some(1_000_000)).read_bytes(), MAX_LARGE_WINDOW_READ_BYTES);
 
+        // ~24 KB file (400 lines * 60B): capped at 16 KB on 32k window, returned whole on 128k window.
         let line = format!("{}\n", "r".repeat(59));
-        let rows = 300usize;
-        std::fs::write(root.join("docs/mid.txt"), line.repeat(rows)).unwrap();
+        std::fs::write(root.join("docs/mid.txt"), line.repeat(400)).unwrap();
         let (args, data) = (json!({"path": "docs/mid.txt"}), root.join("data"));
         let read = |caps| execute("read_file", &args, &data, &root, caps, Arc::new(CancelToken::default()));
-        let on_large = read(large).await;
-        assert!(on_large.ok && on_large.output.len() <= MAX_READ_BYTES + 200, "{}", on_large.output.len());
-        assert!(on_large.output.contains("output limit reached at line"), "{}", on_large.output.lines().last().unwrap_or_default());
-        let tight = read(set(1_000)).await;
+        let on_small = read(small32k).await;
+        assert!(on_small.ok && on_small.output.len() <= MAX_READ_BYTES + 200, "{}", on_small.output.len());
+        assert!(on_small.output.contains("output limit reached at line"), "{}", on_small.output.lines().last().unwrap_or_default());
+        let on_large = read(large128k).await;
+        assert!(on_large.ok && on_large.output.len() > MAX_READ_BYTES && !on_large.output.contains("output limit reached"), "{}", on_large.output.len());
+        // ~42 KB file (700 lines * 60B): capped at 32 KB even on 1M window.
+        std::fs::write(root.join("docs/big.txt"), line.repeat(700)).unwrap();
+        let on_big = execute("read_file", &json!({"path": "docs/big.txt"}), &data, &root, large1m, Arc::new(CancelToken::default())).await;
+        assert!(on_big.ok && on_big.output.len() <= MAX_LARGE_WINDOW_READ_BYTES + 200, "{}", on_big.output.len());
+        assert!(on_big.output.contains("output limit reached at line"), "{}", on_big.output.lines().last().unwrap_or_default());
+        let tight = read(set(1_000, Some(1_000_000))).await;
         assert!(tight.ok && tight.output.len() <= 1_200, "{}", tight.output.len());
         assert!(tight.output.contains("output limit reached at line"), "{}", tight.output.lines().last().unwrap_or_default());
         let _ = std::fs::remove_dir_all(root);
     }
 
     /// Default bash spills at 12 KiB (unknown window) and 14 KiB (1M window),
-    /// while `OutputCaps::read_bytes()` stays decoupled at 16,000 bytes.
+    /// while `OutputCaps::read_bytes()` scales to 16,000 (standard) / 32,000 (>=128k).
     #[tokio::test]
-    async fn bash_spills_at_12k_default_and_14k_large_window_while_read_bytes_stays_16k() {
+    async fn bash_spills_at_12k_default_and_14k_large_window_while_read_bytes_scales() {
         assert_eq!(MAX_OUTPUT_BYTES, 12 * 1024);
         assert_eq!(MAX_WINDOW_OUTPUT_BYTES, 14 * 1024);
         let default_caps = OutputCaps::from_settings(&crate::config::Settings::default(), None);
         let large_caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(1_000_000));
-        assert_eq!((default_caps.command_bytes, default_caps.read_bytes()), (12 * 1024, 16_000));
-        assert_eq!((large_caps.command_bytes, large_caps.read_bytes()), (14 * 1024, 16_000));
+        assert_eq!((default_caps.command_bytes, default_caps.read_bytes(), default_caps.default_read_lines()), (12 * 1024, 16_000, 500));
+        assert_eq!((large_caps.command_bytes, large_caps.read_bytes(), large_caps.default_read_lines()), (14 * 1024, 32_000, 800));
 
         let root = temp_project();
         let data = root.join("data");
@@ -7176,48 +7217,71 @@ mod tests {
     }
 
     #[test]
-    fn read_file_defaults_to_500_lines_and_clamps_explicit_limit_to_1000() {
+    fn read_file_defaults_to_500_or_800_lines_and_clamps_explicit_limit_to_1500() {
         let root = temp_project();
-        let text700: String = (1..=700).map(|i| format!("l{i}\n")).collect();
-        std::fs::write(root.join("docs/f700.txt"), &text700).unwrap();
-        let text1200: String = (1..=1200).map(|i| format!("r{i}\n")).collect();
-        std::fs::write(root.join("docs/f1200.txt"), &text1200).unwrap();
+        let text900: String = (1..=900).map(|i| format!("l{i}\n")).collect();
+        std::fs::write(root.join("docs/f900.txt"), &text900).unwrap();
+        let text1700: String = (1..=1700).map(|i| format!("r{i}\n")).collect();
+        std::fs::write(root.join("docs/f1700.txt"), &text1700).unwrap();
 
-        // Omitting limit returns DEFAULT_READ_LINES (500) with total-line trailer.
-        let def = read_file(&root, &json!({"path": "docs/f700.txt"}));
+        // Standard window: omitting limit returns DEFAULT_READ_LINES (500) with total-line trailer.
+        let def = read_file(&root, &json!({"path": "docs/f900.txt"}));
         assert!(def.ok, "{}", def.output);
         assert!(def.output.contains("500 l500\n"), "{}", def.output);
         assert!(!def.output.contains("501 l501\n"));
         assert!(
-            def.output.ends_with("… 200 more lines (file has 700 lines; continue with offset=501)\n"),
+            def.output.ends_with("… 400 more lines (file has 900 lines; continue with offset=501)\n"),
             "{}",
             def.output.lines().last().unwrap_or_default()
         );
 
-        // Explicit limit: 700 reads all 700 lines cleanly (within byte cap).
-        let all700 = read_file(&root, &json!({"path": "docs/f700.txt", "limit": 700}));
-        assert!(all700.ok, "{}", all700.output);
-        assert!(all700.output.contains("700 l700\n"));
-        assert!(!all700.output.contains("more lines"));
-
-        // Explicit limit above MAX_READ_LINES (1,000) clamps to 1,000 lines.
-        let capped = read_file(&root, &json!({"path": "docs/f1200.txt", "limit": 1_500}));
-        assert!(capped.ok, "{}", capped.output);
-        assert!(capped.output.contains("1000 r1000\n"));
-        assert!(!capped.output.contains("1001 r1001\n"));
+        // Large window (>=128k): omitting limit returns LARGE_WINDOW_READ_LINES (800).
+        let large_caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000));
+        let large_def = super::read_file(&root, &json!({"path": "docs/f900.txt"}), large_caps, &CancelToken::default());
+        assert!(large_def.ok, "{}", large_def.output);
+        assert!(large_def.output.contains("800 l800\n"), "{}", large_def.output);
+        assert!(!large_def.output.contains("801 l801\n"));
         assert!(
-            capped.output.ends_with("… 200 more lines (file has 1200 lines; continue with offset=1001)\n"),
+            large_def.output.ends_with("… 100 more lines (file has 900 lines; continue with offset=801)\n"),
+            "{}",
+            large_def.output.lines().last().unwrap_or_default()
+        );
+
+        // Explicit limit: 900 reads all 900 lines cleanly (within byte cap).
+        let all900 = read_file(&root, &json!({"path": "docs/f900.txt", "limit": 900}));
+        assert!(all900.ok, "{}", all900.output);
+        assert!(all900.output.contains("900 l900\n"));
+        assert!(!all900.output.contains("more lines"));
+
+        // Explicit limit above MAX_READ_LINES (1,500) clamps to 1,500 lines.
+        let capped = read_file(&root, &json!({"path": "docs/f1700.txt", "limit": 2_000}));
+        assert!(capped.ok, "{}", capped.output);
+        assert!(capped.output.contains("1500 r1500\n"));
+        assert!(!capped.output.contains("1501 r1501\n"));
+        assert!(
+            capped.output.ends_with("… 200 more lines (file has 1700 lines; continue with offset=1501)\n"),
             "{}",
             capped.output.lines().last().unwrap_or_default()
         );
 
-        // ReadCache matches omitted limit against DEFAULT_READ_LINES (500) so explicit limit: 700 misses.
+        // ReadCache matches omitted limit against DEFAULT_READ_LINES (500) on standard windows
+        // and LARGE_WINDOW_READ_LINES (800) on large windows.
         let mut cache = ReadCache::new(&root);
         let mut first = def;
-        cache.observe("read_file", &json!({"path": "docs/f700.txt"}), &mut first, false);
-        assert!(cache.lookup("read_file", &json!({"path": "docs/f700.txt"})).is_some());
-        assert!(cache.lookup("read_file", &json!({"path": "docs/f700.txt", "offset": 1, "limit": 500})).is_some());
-        assert!(cache.lookup("read_file", &json!({"path": "docs/f700.txt", "offset": 1, "limit": 700})).is_none());
+        cache.observe("read_file", &json!({"path": "docs/f900.txt"}), &mut first, false);
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f900.txt"})).is_some());
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 500})).is_some());
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 700})).is_none());
+
+        let mut large_cache = ReadCache::with_caps(&root, large_caps);
+        let mut partial = super::read_file(&root, &json!({"path": "docs/f900.txt", "offset": 1, "limit": 500}), large_caps, &CancelToken::default());
+        large_cache.observe("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 500}), &mut partial, false);
+        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt"})).is_none(), "omitted limit (800) must miss a 500-line cached slice");
+        let mut wide = large_def;
+        large_cache.observe("read_file", &json!({"path": "docs/f900.txt"}), &mut wide, false);
+        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt"})).is_some());
+        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 800})).is_some());
+        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 850})).is_none());
 
         let _ = std::fs::remove_dir_all(root);
     }

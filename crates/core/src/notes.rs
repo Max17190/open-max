@@ -560,14 +560,14 @@ struct ClosingState {
     consecutive_non_edit_turns: usize,
     convergence_fires: usize,
     micro_reads: u16,
-    micro_reads_fired: u8,
+    micro_reads_fired: bool,
     micro_edits: u16,
-    micro_edits_fired: u8,
+    micro_edits_fired: bool,
     micro_bash: u16,
-    micro_bash_fired: u8,
+    micro_bash_fired: bool,
     slice_spin_target: Option<String>,
     slice_spin_streak: u16,
-    slice_spin_fired: u8,
+    slice_spin_fired: bool,
     edited_ever: bool,
     edited_since_bash: bool,
     passed_after_edit: bool,
@@ -733,8 +733,8 @@ impl<'a> ClosingCheck<'a> {
             st.executed_rounds += 1;
             if !batch_executed && round_calls == 1 && !round_non_inspect {
                 st.micro_reads = st.micro_reads.saturating_add(1);
-                if st.micro_reads_fired < 2 && matches!(st.micro_reads, 3 | 8) {
-                    st.micro_reads_fired += 1;
+                if !st.micro_reads_fired && st.micro_reads == 5 {
+                    st.micro_reads_fired = true;
                     st.pending_notes.push(MICRO_STEP_NOTE.into());
                 }
             } else {
@@ -742,8 +742,8 @@ impl<'a> ClosingCheck<'a> {
             }
             if !batch_executed && round_calls == 1 && round_edit {
                 st.micro_edits = st.micro_edits.saturating_add(1);
-                if st.micro_edits_fired < 2 && matches!(st.micro_edits, 3 | 8) {
-                    st.micro_edits_fired += 1;
+                if !st.micro_edits_fired && st.micro_edits == 5 {
+                    st.micro_edits_fired = true;
                     st.pending_notes.push(MICRO_EDIT_NOTE.into());
                 }
             } else {
@@ -751,8 +751,8 @@ impl<'a> ClosingCheck<'a> {
             }
             if !batch_executed && round_calls == 1 && round_non_inspect_bash {
                 st.micro_bash = st.micro_bash.saturating_add(1);
-                if st.micro_bash_fired < 2 && matches!(st.micro_bash, 4 | 10) {
-                    st.micro_bash_fired += 1;
+                if !st.micro_bash_fired && st.micro_bash == 6 {
+                    st.micro_bash_fired = true;
                     st.pending_notes.push(MICRO_BASH_NOTE.into());
                 }
             } else {
@@ -766,8 +766,8 @@ impl<'a> ClosingCheck<'a> {
                         st.slice_spin_target = Some(target);
                         st.slice_spin_streak = 1;
                     }
-                    if st.slice_spin_fired < 2 && matches!(st.slice_spin_streak, 10 | 20) {
-                        st.slice_spin_fired += 1;
+                    if !st.slice_spin_fired && st.slice_spin_streak == 10 {
+                        st.slice_spin_fired = true;
                         st.pending_notes.push(MICRO_SLICE_SPIN_NOTE.into());
                     }
                 } else {
@@ -1167,7 +1167,7 @@ pub(crate) fn reply_cut_note(max_tokens: usize, kind: CutKind, room: Option<usiz
         CutKind::Text => format!("[reply cut: it reached max_tokens ({max_tokens}) while writing text. {}]", next("continue the text from exactly where it stopped, without repeating any of it.").unwrap_or_else(|| "Continue the text from exactly where it stopped, without repeating any of it.".into())),
         CutKind::Thought => match (kept, room) {
             (true, Some(room)) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; the next reply may be up to {room} tokens: continue from where it stopped, then act.]"),
-            (true, None) => format!("[reply cut: it reached max_tokens ({max_tokens}), the per-turn output cap, while thinking before any tool call; stop re-deriving in prose and immediately emit a concrete tool call or concise answer now.]"),
+            (true, None) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; continue from where it stopped, then act.]"),
             (false, Some(room)) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call and was not retained; the next reply may be up to {room} tokens: skip long deliberation and act now.]"),
             (false, None) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call and was not retained; skip long deliberation and act now.]"),
         },
@@ -1317,7 +1317,7 @@ mod tests {
     #[test]
     fn a_cut_note_says_when_the_output_did_not_arrive() {
         use crate::client::{CompletionResult, Usage};
-        let before = "[reply cut: it reached max_tokens (4096), the per-turn output cap, while thinking before any tool call; stop re-deriving in prose and immediately emit a concrete tool call or concise answer now.]";
+        let before = "[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped, then act.]";
         let usage = |output: u64, reasoning: Option<u64>| Some(Usage { output_tokens: output, reasoning_tokens: reasoning, ..Default::default() });
         let encrypted = || Some(serde_json::value::RawValue::from_string(format!(r#"[{{"type":"reasoning.encrypted","data":"{}"}}]"#, "e".repeat(40_000))).unwrap());
         let reply = |content: &str, thought: Option<&str>, usage| CompletionResult {
@@ -1931,33 +1931,33 @@ mod tests {
     fn micro_step_caps_spin_breaker_thrash_api_diag_and_long_sleep_guards() {
         let root = Path::new("/repo");
 
-        // 1. MICRO_STEP_NOTE fires at 3 and 8 consecutive single-call inspect rounds,
-        //    and is hard-capped at 2 fires total per turn even if streaks reset.
+        // 1. MICRO_STEP_NOTE fires at 5 consecutive single-call inspect rounds,
+        //    and is hard-capped at 1 fire total per turn even if streaks reset.
         let mut micro = ClosingCheck::new(root);
         for round in 1..=10 {
             micro.record("read_file", &serde_json::json!({"path": format!("f{round}.rs")}), true, true, "1 x\n", 0);
             micro.end_round(false, false);
             let notes = micro.drain_risk_notes();
-            if round == 3 || round == 8 {
+            if round == 5 {
                 assert_eq!(notes, vec![MICRO_STEP_NOTE.to_string()], "round {round}");
             } else {
                 assert!(notes.is_empty(), "round {round}: {notes:?}");
             }
         }
-        // Reset streak via edit and run 3+ single reads again: capped at 2 fires per turn, so stays silent!
+        // Reset streak via edit and run 5+ single reads again: capped at 1 fire per turn, so stays silent!
         micro.record("edit_file", &serde_json::json!({"path": "a.rs"}), true, true, "ok", 0);
         micro.end_round(false, false);
         assert!(micro.drain_risk_notes().is_empty());
-        for round in 1..=5 {
+        for round in 1..=6 {
             micro.record("read_file", &serde_json::json!({"path": format!("g{round}.rs")}), true, true, "1 x\n", 0);
             micro.end_round(false, false);
-            assert!(micro.drain_risk_notes().is_empty(), "MICRO_STEP_NOTE capped at 2 per turn (round {round})");
+            assert!(micro.drain_risk_notes().is_empty(), "MICRO_STEP_NOTE capped at 1 per turn (round {round})");
         }
-        // Fresh instance: reset after 1st fire still allows 2nd fire on streak 3, then caps at 2.
+        // Fresh instance: across multiple streak resets, MICRO_STEP_NOTE fires at most once per turn.
         let mut micro_reset = ClosingCheck::new(root);
         let mut total_micro_reads = 0;
-        for cycle in 0..4 {
-            for r in 1..=3 {
+        for cycle in 0..3 {
+            for r in 1..=5 {
                 micro_reset.record("read_file", &serde_json::json!({"path": format!("c{cycle}_{r}.rs")}), true, true, "1 x\n", 0);
                 micro_reset.end_round(false, false);
                 total_micro_reads += micro_reset.drain_risk_notes().iter().filter(|n| n.as_str() == MICRO_STEP_NOTE).count();
@@ -1966,16 +1966,16 @@ mod tests {
             let batch_notes = micro_reset.drain_risk_notes();
             assert!(!batch_notes.iter().any(|n| n.as_str() == MICRO_STEP_NOTE), "{batch_notes:?}");
         }
-        assert_eq!(total_micro_reads, 2, "MICRO_STEP_NOTE fires at most 2 times across streak resets");
+        assert_eq!(total_micro_reads, 1, "MICRO_STEP_NOTE fires at most once across streak resets");
 
-        // 1b. MICRO_EDIT_NOTE fires at 3 and 8 and is capped at 2 fires per turn.
+        // 1b. MICRO_EDIT_NOTE fires at 5 and is capped at 1 fire per turn.
         let mut micro_edit = ClosingCheck::new(root);
         for round in 1..=10 {
             let tool = if round % 2 == 0 { "write_file" } else { "edit_file" };
             micro_edit.record(tool, &serde_json::json!({"path": format!("e{round}.rs")}), true, true, "ok", 0);
             micro_edit.end_round(false, false);
             let notes = micro_edit.drain_risk_notes();
-            if round == 3 || round == 8 {
+            if round == 5 {
                 assert_eq!(notes, vec![MICRO_EDIT_NOTE.to_string()], "edit round {round}");
             } else {
                 assert!(notes.is_empty(), "edit round {round}: {notes:?}");
@@ -1983,19 +1983,19 @@ mod tests {
         }
         micro_edit.record("bash", &serde_json::json!({"command": "true"}), true, true, "ok", 0);
         micro_edit.end_round(false, false);
-        for round in 1..=4 {
+        for round in 1..=6 {
             micro_edit.record("edit_file", &serde_json::json!({"path": format!("m{round}.rs")}), true, true, "ok", 0);
             micro_edit.end_round(false, false);
-            assert!(micro_edit.drain_risk_notes().is_empty(), "MICRO_EDIT_NOTE capped at 2 per turn");
+            assert!(micro_edit.drain_risk_notes().is_empty(), "MICRO_EDIT_NOTE capped at 1 per turn");
         }
 
-        // 1c. MICRO_BASH_NOTE fires at 4 and 10 and is capped at 2 fires per turn.
+        // 1c. MICRO_BASH_NOTE fires at 6 and is capped at 1 fire per turn.
         let mut micro_bash = ClosingCheck::new(root);
         for round in 1..=12 {
             micro_bash.record("bash", &serde_json::json!({"command": format!("python3 step{round}.py")}), true, true, "ok", 0);
             micro_bash.end_round(false, false);
             let notes = micro_bash.drain_risk_notes();
-            if round == 4 || round == 10 {
+            if round == 6 {
                 assert_eq!(notes, vec![MICRO_BASH_NOTE.to_string()], "bash round {round}");
             } else if round == 12 {
                 assert_eq!(notes, vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "bash round {round}");
@@ -2005,14 +2005,14 @@ mod tests {
         }
         micro_bash.record("read_file", &serde_json::json!({"path": "a.rs"}), true, true, "1 x\n", 0);
         micro_bash.end_round(false, false);
-        for round in 1..=5 {
+        for round in 1..=7 {
             micro_bash.record("bash", &serde_json::json!({"command": format!("python3 extra{round}.py")}), true, true, "ok", 0);
             micro_bash.end_round(false, false);
-            assert!(micro_bash.drain_risk_notes().is_empty(), "MICRO_BASH_NOTE capped at 2 per turn");
+            assert!(micro_bash.drain_risk_notes().is_empty(), "MICRO_BASH_NOTE capped at 1 per turn");
         }
 
-        // 1d. MICRO_SLICE_SPIN_NOTE fires at 10 and 20 consecutive single-call inspections of the
-        //     same file basename (mixing read_file and inspect bash), caps at 2 per turn, and
+        // 1d. MICRO_SLICE_SPIN_NOTE fires at 10 consecutive single-call inspections of the
+        //     same file basename (mixing read_file and inspect bash), caps at 1 per turn, and
         //     resets on edit, build/test, parallel batch, or switching files.
         let mut spin = ClosingCheck::new(root);
         for round in 1..=25 {
@@ -2025,19 +2025,19 @@ mod tests {
             }
             spin.end_round(false, false);
             let notes = spin.drain_risk_notes();
-            if round == 10 || round == 20 {
+            if round == 10 {
                 assert!(notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "round {round}: {notes:?}");
             } else {
                 assert!(!notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "round {round}: {notes:?}");
             }
         }
-        // Capped at 2 fires per turn even after edit reset + 10 more slices.
+        // Capped at 1 fire per turn even after edit reset + 10 more slices.
         spin.record("edit_file", &serde_json::json!({"path": "src/target.c"}), true, true, "ok", 0);
         spin.end_round(false, false);
         for round in 1..=12 {
             spin.record("read_file", &serde_json::json!({"path": "src/target.c", "offset": round, "limit": 5}), true, true, "1 code\n", 0);
             spin.end_round(false, false);
-            assert!(!spin.drain_risk_notes().contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "spin breaker capped at 2 per turn");
+            assert!(!spin.drain_risk_notes().contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "spin breaker capped at 1 per turn");
         }
         // Switching file or running a build/test command resets streak before 10.
         let mut spin_reset = ClosingCheck::new(root);
@@ -2078,7 +2078,7 @@ mod tests {
             thrash.record("bash", &serde_json::json!({"command": "sed -i 's/a/b/' src/app.py"}), true, true, "ok", 0);
             thrash.end_round(false, false);
             let notes = thrash.drain_risk_notes();
-            if i == 4 || i == 10 {
+            if i == 6 {
                 assert_eq!(notes, vec![MICRO_BASH_NOTE.to_string()], "bash edit #{i}");
             } else if i == 8 || i == 16 {
                 assert_eq!(notes.len(), 1, "bash edit #{i}: {notes:?}");
