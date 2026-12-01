@@ -88,11 +88,12 @@ const REVERIFY_MAX_REQUESTS: usize = 8;
 /// Character caps for the last author verification summary shown to the checker.
 const LAST_CHECK_CMD_CHARS: usize = 200;
 const LAST_CHECK_OUTPUT_CHARS: usize = 600;
-/// Pinned `max_tokens` caps for the checker session. `6_144` (distinct from
-/// `Settings::default().max_tokens == 4_096`) keeps `providers::reply_asks`
-/// pinned so Medium effort never expands to 16k+ tokens per checker turn.
-const CHECKER_MAX_TOKENS_LOW: usize = 2_048;
-const CHECKER_MAX_TOKENS_MEDIUM: usize = 6_144;
+/// Pinned `max_tokens` caps for the checker session. Both `8_192` and `16_384`
+/// stay distinct from `Settings::default().max_tokens == 4_096` so
+/// `providers::reply_asks` stays pinned while giving checker turns enough
+/// headroom for thorough verification scripts without Turn-1 reply cuts.
+const CHECKER_MAX_TOKENS_LOW: usize = 8_192;
+const CHECKER_MAX_TOKENS_MEDIUM: usize = 16_384;
 /// How long the harness lets an objection's command run, and how long a
 /// read-only git inspection command may run before its process group is killed.
 const RERUN_LIMIT: Duration = Duration::from_secs(120);
@@ -5474,9 +5475,14 @@ mod tests {
         assert!(RUN.contains("unverified claim"), "{RUN}");
         assert!(RUN.contains("do not reuse or trust the author's own test scripts"), "{RUN}");
         assert!(RUN.contains("{budget}-request budget"), "{RUN}");
-        assert!(RUN.contains("skip redundant directory or file discovery"), "{RUN}");
-        assert!(RUN.contains("In Turn 1, write and run ONE comprehensive verification script"), "{RUN}");
-        assert!(RUN.contains("stop cleanly in Turn 2 when all checks pass"), "{RUN}");
+        assert!(RUN.contains("skip redundant directory discovery"), "{RUN}");
+        assert!(RUN.contains("2-turn contract-first workflow"), "{RUN}");
+        assert!(RUN.contains("Turn 1 (Inspect):"), "{RUN}");
+        assert!(RUN.contains("never guess import paths, enum names, or helper signatures"), "{RUN}");
+        assert!(RUN.contains("Turn 2 (Verify):"), "{RUN}");
+        assert!(RUN.contains("error/exception contract, schema/format rule, and boundary/edge case"), "{RUN}");
+        assert!(RUN.contains("stop cleanly once all checks pass"), "{RUN}");
+        assert!(!RUN.contains("In Turn 1, write and run ONE"), "{RUN}");
         assert!(RUN.contains("pre-existing test suite"), "{RUN}");
         assert!(RUN.contains("passively reading diffs"), "{RUN}");
         assert!(RUN.contains("never spend turns debugging broken scratch scripts"), "{RUN}");
@@ -5488,6 +5494,11 @@ mod tests {
             HANDBACK.contains("Fix the root cause directly and re-verify; avoid invasive environment workarounds or broad unrelated rewrites."),
             "{HANDBACK}"
         );
+        let root_cause = "When an objection reveals a mismatch with a requirement, API contract, or invariant, re-derive and fix the underlying root cause from first principles rather than special-casing or working around the checker's reproduction command.";
+        let parts: Vec<&str> = HANDBACK.split("\n%%\n").map(str::trim).collect();
+        assert_eq!(parts.len(), 6, "{HANDBACK}");
+        assert!(parts[3].contains(root_cause), "hand-back #1 footer missing first-principles guidance: {}", parts[3]);
+        assert!(parts[5].contains(root_cause), "hand-back #2 footer missing first-principles guidance: {}", parts[5]);
         // `{dir}` precedes `{budget}` so prefix matching up to `{dir}` carries no placeholder.
         assert!(RUN.find("{dir}").unwrap() < RUN.find("{budget}").unwrap(), "{RUN}");
     }
@@ -6697,7 +6708,9 @@ mod tests {
             s.max_tokens = default_mt;
         }
 
-        // Fast-path pins max_tokens to CHECKER_MAX_TOKENS_LOW (2,048) and restores on drop.
+        // Fast-path pins max_tokens to CHECKER_MAX_TOKENS_LOW (8,192, distinct from default 4,096) and restores on drop.
+        assert_eq!(CHECKER_MAX_TOKENS_LOW, 8_192);
+        assert_ne!(CHECKER_MAX_TOKENS_LOW, default_mt);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
             let s = core.settings.lock().unwrap().clone();
@@ -6715,9 +6728,10 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Medium effort pins to CHECKER_MAX_TOKENS_MEDIUM (6,144, distinct from default 4,096)
-        // so `providers::resolve` pins both `max_tokens` and `reply_ceiling` at 6,144 instead of 16,384.
-        assert_eq!(CHECKER_MAX_TOKENS_MEDIUM, 6_144);
+        // Medium effort pins to CHECKER_MAX_TOKENS_MEDIUM (16,384, distinct from default 4,096)
+        // so `providers::resolve` pins both `max_tokens` and `reply_ceiling` cleanly at 16,384.
+        assert_eq!(CHECKER_MAX_TOKENS_MEDIUM, 16_384);
+        assert_ne!(CHECKER_MAX_TOKENS_MEDIUM, default_mt);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
             let s = core.settings.lock().unwrap().clone();
@@ -6728,7 +6742,7 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Smaller user-pinned max_tokens is respected and restored on drop.
+        // Smaller user-pinned max_tokens is respected and restored on drop (both Low and Medium).
         core.settings.lock().unwrap().max_tokens = 1_024;
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
@@ -6736,13 +6750,20 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, 1_024);
 
-        // Larger user-pinned max_tokens is capped down to checker_cap and restored on drop.
         core.settings.lock().unwrap().max_tokens = 12_000;
+        {
+            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+
+        // Larger user-pinned max_tokens is capped down to checker_cap and restored on drop.
+        core.settings.lock().unwrap().max_tokens = 24_576;
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
             assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
         }
-        assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 24_576);
 
         let _ = std::fs::remove_dir_all(data);
     }
