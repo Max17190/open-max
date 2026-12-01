@@ -161,8 +161,8 @@ async fn priced_cliff_falls_back_to_action_skeleton_on_summary_error() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
     let replies = vec![
         tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
-        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%12000s' '' | tr ' ' k"}), 55_000),
-        tool_reply("b2", "bash", json!({"command": "printf '%23000s' '' | tr ' ' z"}), 62_000),
+        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%14000s' '' | tr ' ' k"}), 55_000),
+        tool_reply("b2", "bash", json!({"command": "printf '%20000s' '' | tr ' ' z"}), 62_000),
         bad_request(),
         text_reply("cedar-86", 10_000),
     ];
@@ -501,11 +501,11 @@ async fn failing_round_defers_priced_cliff_until_clean_round_while_tier_lookahea
         "long_multiplier": 2.0
     });
     let tier_replies = vec![
-        tool_reply("f1", "bash", json!({"command": "printf '%24000s' '' | tr ' ' e; exit 1"}), 264_000),
+        tool_reply("f1", "bash", json!({"command": "printf '%20000s' '' | tr ' ' e; exit 1"}), 264_000),
         text_reply("Notes: pre-tier handoff despite failure.", 270_000),
         text_reply("done", 10_000),
     ];
-    let (tier_reqs, tier_events) = run_seeded_window("fixture", 400_000, Some(tiered), None, seed(131), tier_replies).await;
+    let (tier_reqs, tier_events) = run_seeded_window("fixture", 400_000, Some(tiered), None, seed(132), tier_replies).await;
     assert_eq!(asks(&tier_reqs), vec![1], "tier lookahead fires immediately after a failing round");
     assert_eq!(compacted_count(&tier_events), 1);
 }

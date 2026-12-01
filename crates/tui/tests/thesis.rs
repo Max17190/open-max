@@ -733,13 +733,16 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // in-turn unchanged-read dedup (`ReadCache` with SHA-256 content stamping),
     // single-pass streaming `grep` hit collection, and `ClosingCheck` bash-edit,
     // saved-test-log, `||` short-circuit, and edit-only fixes add 728 lines,
-    // raising the baseline and ceiling to 37,569.
-    const BASELINE: usize = 37_569;
+    // raising the baseline and ceiling to 37,569. Multi-span subrange SHA-256
+    // `ReadCache` kept warm across `bash`, partial `read_file` EOF trailers,
+    // tighter read/grep/image caps, and inline spill-preview failure highlights
+    // add 204 lines, raising the baseline and ceiling to 37,773.
+    const BASELINE: usize = 37_773;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 37_569;
+    const CEILING: usize = 37_773;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

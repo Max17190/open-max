@@ -12,12 +12,12 @@ use std::path::Path;
 
 #[tokio::test]
 async fn fresh_tool_batch_survives_a_soft_compaction_trigger() {
-    fresh_tool_batch_survives(6, 65_536, false).await;
+    fresh_tool_batch_survives(12, 65_536, false).await;
 }
 
 #[tokio::test]
 async fn fresh_tool_batch_survives_a_hard_context_limit() {
-    fresh_tool_batch_survives(8, 21_504, true).await;
+    fresh_tool_batch_survives(16, 21_504, true).await;
 }
 
 #[tokio::test]
@@ -115,7 +115,7 @@ async fn fresh_tool_batch_survives(call_count: usize, context_tokens: usize, exc
     let calls: Vec<_> = (0..call_count)
         .map(|i| {
             let path = format!("part-{i}.txt");
-            let body = "source text to inspect while checking files on disk.\n".repeat(265)
+            let body = "source text to inspect while checking files on disk.\n".repeat(130)
                 + &format!("END_MARKER_{i}\n");
             std::fs::write(project.join(&path), body).unwrap();
             json!({

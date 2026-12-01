@@ -72,10 +72,15 @@ const PER_FILE_DIFF_BYTES: usize = 4096;
 /// The most paths the checker is shown.
 const SHOWN_PATHS: usize = 200;
 /// Requests the single checker turn may make on complex/risky runs, and on
-/// clean short author turns (`<= 12` requests, zero cuts/compactions/images).
+/// clean short author turns (`<= 16` requests, zero cuts/compactions/images).
 const CHECK_REQUESTS: usize = 6;
 const CHECK_REQUESTS_FAST: usize = 3;
-const FAST_PATH_MAX_AUTHOR_REQUESTS: usize = 12;
+const FAST_PATH_MAX_AUTHOR_REQUESTS: usize = 16;
+/// Pinned `max_tokens` caps for the checker session. `4_000` (distinct from
+/// `Settings::default().max_tokens == 4_096`) keeps `providers::reply_asks`
+/// pinned so Medium effort never expands to 16k+ tokens per checker turn.
+const CHECKER_MAX_TOKENS_LOW: usize = 2_048;
+const CHECKER_MAX_TOKENS_MEDIUM: usize = 4_000;
 /// How long the harness lets an objection's command run, and how long a
 /// read-only git inspection command may run before its process group is killed.
 const RERUN_LIMIT: Duration = Duration::from_secs(120);
@@ -2205,27 +2210,45 @@ fn resolve_checker_effort(
     }
 }
 
-/// Temporarily overrides `max_agent_iterations` (and optionally
-/// `reasoning_effort`) for the checker session, restoring both on drop.
+/// Temporarily overrides `max_agent_iterations`, `max_tokens`, and optionally
+/// `reasoning_effort` for the checker session, restoring all on drop.
 struct CheckerSettingsGuard<'a> {
     core: &'a Core,
     was_iterations: usize,
     was_effort: Option<ReasoningEffort>,
+    was_max_tokens: usize,
     effective_effort: Option<ReasoningEffort>,
 }
 
 impl<'a> CheckerSettingsGuard<'a> {
     #[cold]
-    fn enter(core: &'a Core, requests: usize, effort_override: Option<Option<ReasoningEffort>>) -> Self {
+    fn enter(
+        core: &'a Core,
+        requests: usize,
+        effort_override: Option<Option<ReasoningEffort>>,
+        fast_path: bool,
+    ) -> Self {
         let mut settings = core.settings.lock().unwrap();
         let was_iterations = settings.max_agent_iterations;
         let was_effort = settings.reasoning_effort;
+        let was_max_tokens = settings.max_tokens;
         settings.max_agent_iterations = was_iterations.clamp(1, requests);
         if let Some(target) = effort_override {
             settings.reasoning_effort = target;
         }
         let effective_effort = settings.reasoning_effort;
-        Self { core, was_iterations, was_effort, effective_effort }
+        let checker_cap = if effective_effort == Some(ReasoningEffort::Low) || fast_path {
+            CHECKER_MAX_TOKENS_LOW
+        } else {
+            CHECKER_MAX_TOKENS_MEDIUM
+        };
+        let default_max_tokens = open_max_core::config::Settings::default().max_tokens;
+        settings.max_tokens = if was_max_tokens == default_max_tokens {
+            checker_cap
+        } else {
+            was_max_tokens.min(checker_cap)
+        };
+        Self { core, was_iterations, was_effort, was_max_tokens, effective_effort }
     }
 
     #[cold]
@@ -2241,7 +2264,101 @@ impl Drop for CheckerSettingsGuard<'_> {
         let mut settings = self.core.settings.lock().unwrap();
         settings.max_agent_iterations = self.was_iterations;
         settings.reasoning_effort = self.was_effort;
+        settings.max_tokens = self.was_max_tokens;
     }
+}
+
+/// Whether a background process command line is a short-lived helper (e.g.
+/// `sleep 5`, `curl ...`, `sh -c "sleep 2"`) that naturally exits during
+/// verification rather than a daemon (or long-running `sleep`) the checker killed.
+#[cold]
+fn is_transient_process_cmd(cmd: &str) -> bool {
+    const TRANSIENT: &[&str] = &[
+        "timeout", "curl", "wget", "ps", "pgrep", "cat", "tail", "head", "echo", "true", "false",
+        "date", "test", "[",
+    ];
+    const MAX_TRANSIENT_SLEEP_SECS: f64 = 60.0;
+    fn basename(tok: &str) -> &str {
+        let t = tok.trim_matches(['"', '\'']);
+        t.rsplit('/').next().unwrap_or(t)
+    }
+    fn is_short_sleep<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+        let (mut total, mut saw) = (0.0_f64, false);
+        for raw in args {
+            let tok = raw.trim_matches(['"', '\'']);
+            if tok.is_empty() || tok == "--" {
+                continue;
+            }
+            saw = true;
+            let (num, mult) = if let Some(n) = tok.strip_suffix('s') {
+                (n, 1.0)
+            } else if let Some(n) = tok.strip_suffix('m') {
+                (n, 60.0)
+            } else if let Some(n) = tok.strip_suffix('h') {
+                (n, 3600.0)
+            } else if let Some(n) = tok.strip_suffix('d') {
+                (n, 86_400.0)
+            } else {
+                (tok, 1.0)
+            };
+            let Ok(v) = num.parse::<f64>() else {
+                return false;
+            };
+            if !v.is_finite() || v < 0.0 {
+                return false;
+            }
+            total += v * mult;
+            if total > MAX_TRANSIENT_SLEEP_SECS {
+                return false;
+            }
+        }
+        saw && total <= MAX_TRANSIENT_SLEEP_SECS
+    }
+    fn matches_transient<'a>(mut tokens: impl Iterator<Item = &'a str>) -> bool {
+        let Some(first) = tokens.next() else {
+            return false;
+        };
+        let prog = basename(first);
+        if prog == "sleep" {
+            return is_short_sleep(tokens);
+        }
+        TRANSIENT.contains(&prog)
+    }
+    let trimmed = cmd.trim();
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let prog = basename(first);
+    if prog == "sleep" {
+        return is_short_sleep(parts);
+    }
+    if TRANSIENT.contains(&prog) {
+        return true;
+    }
+    if matches!(prog, "sh" | "bash" | "dash" | "zsh") {
+        let mut rest = trimmed[first.len()..].trim_start();
+        while let Some(flag) = rest.split_whitespace().next() {
+            if !flag.starts_with('-') || flag == "--" {
+                break;
+            }
+            rest = rest[flag.len()..].trim_start();
+            if !flag.starts_with("--") && flag.contains('c') {
+                let inner = rest
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or(rest)
+                    .trim();
+                if inner.is_empty() || inner.contains([';', '|', '&', '\n']) {
+                    return false;
+                }
+                let inner_tokens = inner.split_whitespace().skip_while(|t| t.contains('='));
+                return matches_transient(inner_tokens);
+            }
+        }
+    }
+    false
 }
 
 fn turn(args: &HeadlessArgs, prompt: String, session: Option<String>, internal_checker: bool) -> HeadlessArgs {
@@ -3152,7 +3269,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let held = checkers.hold();
     let mut checker = None;
     let effective_checker_effort = {
-        let settings_guard = CheckerSettingsGuard::enter(&core, check_requests, checker_effort_override);
+        let settings_guard = CheckerSettingsGuard::enter(&core, check_requests, checker_effort_override, fast_path);
         let checker_code = run_session(&core, &mut rx, &turn(&args, text, None, true), Some(&mut checker)).await;
         // If the checker exhausted its request budget before writing any objections,
         // grant one short warm-cache flush turn so confirmed findings are not lost.
@@ -3214,7 +3331,11 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     };
     let (failures, readings) = filter(&core, &project, &author, &checkers, &left.snap, &skip, &left.task, &objections, &checker_removed, &kept, &args.quit, &mut author_cleanup, &mut record).await;
     author_cleanup.clean().await;
-    let ended: Vec<&(i32, String)> = left.running.iter().filter(|(pid, _)| !alive(*pid)).collect();
+    let ended: Vec<&(i32, String)> = left
+        .running
+        .iter()
+        .filter(|(pid, cmd)| !is_transient_process_cmd(cmd) && !alive(*pid))
+        .collect();
     record["ended_while_checked"] = json!(ended);
     if crate::signalled() {
         if let Some(cleanup) = start_cleanup.take() {
@@ -4866,9 +4987,9 @@ mod tests {
     #[test]
     fn author_stats_and_fast_path_adapt_budget_and_checker_effort() {
         assert!(AuthorStats { requests: 1, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
-        assert!(AuthorStats { requests: 12, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
+        assert!(AuthorStats { requests: 16, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
         assert!(!AuthorStats { requests: 0, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
-        assert!(!AuthorStats { requests: 13, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
+        assert!(!AuthorStats { requests: 17, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
         assert!(!AuthorStats { requests: 5, cuts: 1, compactions: 0, images: 0 }.is_clean_short());
         assert!(!AuthorStats { requests: 5, cuts: 0, compactions: 1, images: 0 }.is_clean_short());
         assert!(!AuthorStats { requests: 5, cuts: 0, compactions: 0, images: 1 }.is_clean_short());
@@ -5272,5 +5393,121 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn checker_settings_guard_caps_and_restores_max_tokens() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let data = std::env::temp_dir().join(format!("openmax-check-guard-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        let default_mt = open_max_core::config::Settings::default().max_tokens;
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.base_url = "https://api.example/v1".into();
+            s.api_key = Some("test-key".into());
+            s.model = "test-model".into();
+            s.context_tokens = Some(128_000);
+            s.reasoning_effort = Some(ReasoningEffort::High);
+            s.max_tokens = default_mt;
+        }
+
+        // Fast-path pins max_tokens to CHECKER_MAX_TOKENS_LOW (2,048) and restores on drop.
+        {
+            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
+            let s = core.settings.lock().unwrap().clone();
+            assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_LOW);
+            let ep = open_max_core::providers::resolve(&s, &core.data_dir).unwrap();
+            assert_eq!(ep.max_tokens, CHECKER_MAX_TOKENS_LOW);
+            assert_eq!(ep.reply_ceiling, CHECKER_MAX_TOKENS_LOW);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
+
+        // Low effort without fast_path also pins to CHECKER_MAX_TOKENS_LOW.
+        {
+            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Low)), false);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_LOW);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
+
+        // Medium effort pins to CHECKER_MAX_TOKENS_MEDIUM (4,000, distinct from default 4,096)
+        // so `providers::resolve` pins both `max_tokens` and `reply_ceiling` at 4,000 instead of 16,384.
+        {
+            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
+            let s = core.settings.lock().unwrap().clone();
+            assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
+            let ep = open_max_core::providers::resolve(&s, &core.data_dir).unwrap();
+            assert_eq!(ep.max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
+            assert_eq!(ep.reply_ceiling, CHECKER_MAX_TOKENS_MEDIUM);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
+
+        // Smaller user-pinned max_tokens is respected and restored on drop.
+        core.settings.lock().unwrap().max_tokens = 1_024;
+        {
+            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, 1_024);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 1_024);
+
+        // Larger user-pinned max_tokens is capped down to checker_cap and restored on drop.
+        core.settings.lock().unwrap().max_tokens = 12_000;
+        {
+            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn transient_process_cmd_filters_helpers_and_keeps_daemons() {
+        for cmd in [
+            "sleep 5",
+            "sleep 0.5",
+            "sleep 60s",
+            "sleep 1m",
+            "/bin/sleep 10",
+            "sh -c \"sleep 2\"",
+            "sh -c sleep 2",
+            "/bin/bash -c 'curl http://localhost:8000'",
+            "curl http://localhost:8000",
+            "wget -q http://localhost:8000",
+            "timeout 5 cat out.log",
+            "ps aux",
+            "pgrep uvicorn",
+            "tail -f server.log",
+            "head -n 20 out.txt",
+            "echo ready",
+            "true",
+            "false",
+            "date +%s",
+            "test -f ready",
+            "[ -f ready ]",
+        ] {
+            assert!(is_transient_process_cmd(cmd), "expected transient: {cmd:?}");
+        }
+        for cmd in [
+            "sleep 61",
+            "sleep 300",
+            "sleep 2m",
+            "sleep 1h",
+            "sleep infinity",
+            "sleep",
+            "/bin/sleep 600",
+            "sh -c \"sleep 300\"",
+            "nginx -g daemon off;",
+            "python3 -m http.server",
+            "uvicorn app:app",
+            "node server.js",
+            "postgres -D /var/lib/postgresql/data",
+            "redis-server --port 6379",
+            "sh -c \"sleep 1 && uvicorn app:app\"",
+            "sh -c \"nginx -g 'daemon off;'\"",
+            "",
+        ] {
+            assert!(!is_transient_process_cmd(cmd), "expected daemon/non-transient: {cmd:?}");
+        }
     }
 }

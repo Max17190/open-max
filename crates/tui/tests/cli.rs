@@ -4534,7 +4534,7 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
 
     // 4. Clean short author turn with recorded usage triggers the 3-request
     // fast path and defaults `--effort high` checker to `low`; a long author
-    // turn (> 12 requests) stays on the 6-request budget and `medium` effort.
+    // turn (> 16 requests) stays on the 6-request budget and `medium` effort.
     let bash_with_usage = |command: &str| {
         sse(&[
             serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"u1","type":"function","function":{"name":"bash","arguments":serde_json::json!({"command":command}).to_string()}}]},"finish_reason":null}]}),
@@ -4569,8 +4569,8 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
     assert_eq!(fast.record()["checker_requests"], 3);
     let _ = std::fs::remove_dir_all(fast.project.parent().unwrap());
 
-    let mut long_script: Vec<String> = (0..12).map(|_| bash_with_usage("printf 'one\\n' > out.txt && true")).collect();
-    long_script.push(text_with_usage("wrote one after 13 requests"));
+    let mut long_script: Vec<String> = (0..16).map(|_| bash_with_usage("printf 'one\\n' > out.txt && true")).collect();
+    long_script.push(text_with_usage("wrote one after 17 requests"));
     long_script.extend(checker_objects(&[]));
     let long = checked_run_with(
         "check-long-author",
@@ -4581,8 +4581,8 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
         long_script,
     );
     assert_eq!(long.code, Some(0), "{}", long.stderr);
-    assert_eq!(long.sent[13]["reasoning_effort"], "medium", ">12 author requests stay at medium");
-    assert!(long.last(13).contains("6-request budget"), "{}", long.last(13));
+    assert_eq!(long.sent[17]["reasoning_effort"], "medium", ">16 author requests stay at medium");
+    assert!(long.last(17).contains("6-request budget"), "{}", long.last(17));
     assert_eq!(long.record()["checker_effort"], "medium");
     assert_eq!(long.record()["checker_requests"], 6);
     let _ = std::fs::remove_dir_all(long.project.parent().unwrap());

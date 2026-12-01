@@ -9635,7 +9635,7 @@ echo run >> {}
     #[tokio::test]
     async fn a_cut_that_lands_restores_the_configured_trigger() {
         use crate::state::Core;
-        const ITERATIONS: usize = 70;
+        const ITERATIONS: usize = 85;
 
         let dir = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
         let (core, mut rx) = Core::new(dir.clone()).unwrap();
