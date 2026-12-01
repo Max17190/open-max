@@ -2433,7 +2433,7 @@ fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
 }
 
 #[cold]
-fn shell_prog_and_args(words: &[String]) -> Option<(&str, &[String])> {
+fn shell_prog_and_args(words: &[String]) -> Option<(&str, &str, &[String])> {
     let mut i = 0usize;
     loop {
         while let Some(tok) = words.get(i).map(String::as_str) {
@@ -2471,7 +2471,7 @@ fn shell_prog_and_args(words: &[String]) -> Option<(&str, &[String])> {
                 continue;
             }
         }
-        return Some((prog, &words[i + 1..]));
+        return Some((raw_prog, prog, &words[i + 1..]));
     }
 }
 
@@ -2539,43 +2539,168 @@ fn script_writes_files(prog: &str, code: &str) -> bool {
 }
 
 #[cold]
-fn is_build_or_test_prog(prog: &str) -> bool {
-    matches!(
-        prog,
-        "cargo" | "rustc" | "make" | "cmake" | "ninja" | "npm" | "yarn" | "pnpm" | "bun"
-            | "pytest" | "go" | "mvn" | "gradle" | "pip" | "pip3" | "uv" | "poetry"
-            | "docker" | "gcc" | "g++" | "clang" | "cc" | "ctest" | "tox"
-    )
+fn first_subcommand<'a>(args: &'a [String], valued_flags: &[&str]) -> Option<(&'a str, &'a [String])> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return args.get(i + 1).map(|s| (s.as_str(), &args[i + 2..]));
+        }
+        if valued_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((a, &args[i + 1..]));
+    }
+    None
 }
 
 #[cold]
-fn is_shallow_inspect_or_neutral(prog: &str, args: &[String], ws_redirect: bool) -> bool {
-    if ws_redirect {
-        return false;
-    }
+fn is_pkg_mutating_cmd(prog: &str, args: &[String]) -> bool {
     match prog {
-        "git" => git_subcommand(args).is_some_and(|s| {
-            matches!(s, "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "remote" | "tag" | "add" | "commit")
+        "npm" | "yarn" | "pnpm" | "bun" => first_subcommand(args, &["-C", "--prefix", "--cwd", "--dir"])
+            .is_some_and(|(s, _)| matches!(s, "install" | "i" | "ci" | "add" | "remove" | "rm" | "uninstall" | "update" | "upgrade" | "init" | "create")),
+        "cargo" => first_subcommand(args, &["-C", "--manifest-path", "--target-dir", "--color"])
+            .is_some_and(|(s, _)| matches!(s, "add" | "remove" | "rm" | "install" | "uninstall" | "update" | "init" | "new")),
+        "uv" => first_subcommand(args, &["--directory", "--project", "--python"]).is_some_and(|(s, rest)| {
+            matches!(s, "sync" | "add" | "remove" | "lock" | "init" | "venv")
+                || (s == "pip" && first_subcommand(rest, &[]).is_some_and(|(ps, _)| matches!(ps, "install" | "uninstall" | "sync")))
         }),
-        "find" => !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")),
-        "set" => true,
-        _ => matches!(
-            prog,
-            "ls" | "stat" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "printf"
-                | "cd" | "export" | "unset" | "true" | ":" | "which" | "type"
-                | "dirname" | "basename" | "realpath" | "readlink" | "id" | "whoami" | "uname" | "date" | "sleep"
-        ),
+        "poetry" | "pipenv" | "pdm" | "hatch" => first_subcommand(args, &["-C", "--directory"])
+            .is_some_and(|(s, _)| matches!(s, "install" | "add" | "remove" | "lock" | "update" | "init")),
+        "pip" | "pip3" => first_subcommand(args, &[]).is_some_and(|(s, _)| matches!(s, "install" | "uninstall")),
+        "python" | "python3" => args.iter().position(|a| a == "-m").is_some_and(|pos| {
+            args.get(pos + 1).is_some_and(|m| m == "pip")
+                && first_subcommand(&args[pos + 2..], &[]).is_some_and(|(s, _)| matches!(s, "install" | "uninstall"))
+        }),
+        "bundle" => first_subcommand(args, &[]).is_some_and(|(s, _)| matches!(s, "install" | "add" | "remove" | "update")),
+        _ => false,
+    }
+}
+
+/// True only when a non-mutating command is a recognized verification, test,
+/// build, lint, assertion, or script-execution command (never package installs,
+/// downloads, or shallow inspection commands).
+#[cold]
+fn is_verification_cmd(raw_prog: &str, prog: &str, args: &[String]) -> bool {
+    is_verification_cmd_depth(raw_prog, prog, args, 0)
+}
+
+#[cold]
+fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], depth: u8) -> bool {
+    let check_inner = |rest: &[String], valued: &[&str]| {
+        depth < 2
+            && first_subcommand(rest, valued).is_some_and(|(sub, sub_rest)| {
+                let base = sub.rsplit('/').next().unwrap_or(sub);
+                is_verification_cmd_depth(sub, base, sub_rest, depth + 1)
+            })
+    };
+    let is_info_only = |a: &[String]| {
+        a.iter().all(|x| matches!(x.as_str(), "-v" | "-V" | "--version" | "-h" | "--help"))
+    };
+    match prog {
+        "pytest" | "py.test" | "tox" | "nox" | "ctest" | "jest" | "vitest" | "mocha" | "ava" | "tap"
+        | "playwright" | "cypress" | "rspec" | "minitest" | "phpunit" | "mypy" | "pyright"
+        | "flake8" | "pylint" | "tsc" | "shellcheck" | "hadolint"
+        | "test" | "[" | "diff" | "cmp" | "grep" | "egrep" | "fgrep" | "rg" | "jq" | "yq"
+        | "xmllint" | "sqlite3"
+        | "rustc" | "gcc" | "g++" | "clang" | "clang++" | "cc" | "c++" | "javac" | "java" => true,
+        "eslint" | "biome" => !args.iter().any(|a| matches!(a.as_str(), "--fix" | "--write" | "--unsafe")),
+        "ruff" => first_subcommand(args, &[]).is_some_and(|(s, rest)| {
+            (s == "check" && !rest.iter().any(|a| a == "--fix"))
+                || (s == "format" && rest.iter().any(|a| matches!(a.as_str(), "--check" | "--diff")))
+        }),
+        "rustfmt" | "prettier" | "black" | "isort" => {
+            args.iter().any(|a| matches!(a.as_str(), "--check" | "-c" | "--check-only" | "--diff"))
+        }
+        "cargo" => first_subcommand(args, &["-C", "--manifest-path", "--target-dir", "--color"]).is_some_and(|(s, rest)| {
+            matches!(s, "test" | "t" | "check" | "c" | "clippy" | "build" | "b" | "run" | "r" | "bench" | "doc" | "nextest" | "miri" | "audit")
+                || (s == "fmt" && rest.iter().any(|a| a == "--check"))
+        }),
+        "npm" | "yarn" | "pnpm" | "bun" => first_subcommand(args, &["-C", "--prefix", "--cwd", "--dir"]).is_some_and(|(s, rest)| {
+            matches!(s, "test" | "t" | "check" | "lint" | "typecheck" | "build")
+                || (s == "run" && rest.first().is_some_and(|script| !matches!(script.as_str(), "install" | "setup" | "prepare" | "format" | "fmt")))
+                || (matches!(s, "exec" | "x") && check_inner(rest, &[]))
+        }),
+        "npx" | "bunx" => check_inner(args, &["-p", "--package", "-c"]),
+        "go" => first_subcommand(args, &["-C"]).is_some_and(|(s, _)| matches!(s, "test" | "vet" | "build" | "run")),
+        "uv" | "poetry" | "pipenv" | "pdm" | "hatch" => {
+            first_subcommand(args, &["-C", "--directory", "--project", "--python"])
+                .is_some_and(|(s, rest)| s == "run" && check_inner(rest, &["--extra", "--with", "--python", "-p"]))
+        }
+        "pip" | "pip3" => first_subcommand(args, &[]).is_some_and(|(s, _)| s == "check"),
+        "bundle" => first_subcommand(args, &[]).is_some_and(|(s, rest)| s == "exec" && check_inner(rest, &[])),
+        "dotnet" => first_subcommand(args, &[]).is_some_and(|(s, _)| matches!(s, "test" | "build" | "run")),
+        "zig" | "swift" | "mix" => first_subcommand(args, &[]).is_some_and(|(s, _)| matches!(s, "test" | "build" | "run" | "compile")),
+        "cmake" => args.iter().any(|a| a == "--build") && !args.iter().any(|a| a == "--install"),
+        "make" | "gmake" | "ninja" | "meson" | "scons" | "rake" | "ant" | "sbt" | "bazel" | "buck2" => {
+            let mut targets = Vec::new();
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-C" | "-f" | "-j" | "-l" | "-I" | "-o" | "-W") {
+                    i += 2;
+                    continue;
+                }
+                if !a.starts_with('-') && !a.contains('=') {
+                    targets.push(a);
+                }
+                i += 1;
+            }
+            targets.is_empty()
+                || targets.iter().any(|t| {
+                    !matches!(*t, "install" | "uninstall" | "clean" | "distclean" | "mrproper" | "deps" | "setup" | "init" | "fetch" | "download" | "format" | "fmt" | "help")
+                })
+        }
+        "mvn" | "mvnw" | "gradle" | "gradlew" => args.iter().filter(|a| !a.starts_with('-')).any(|t| {
+            let last = t.rsplit(':').next().unwrap_or(t.as_str());
+            matches!(last, "test" | "check" | "verify" | "compile" | "build" | "package" | "test-compile" | "integration-test" | "checkstyle" | "spotbugs")
+        }),
+        "python" | "python3" => {
+            if is_info_only(args) || script_writes_files(prog, &args.join(" ")) {
+                return false;
+            }
+            if let Some(pos) = args.iter().position(|a| a == "-m") {
+                return args.get(pos + 1).is_some_and(|m| {
+                    !matches!(
+                        m.as_str(),
+                        "pip" | "venv" | "virtualenv" | "ensurepip" | "setuptools"
+                            | "build" | "twine" | "wheel" | "installer" | "site" | "sysconfig" | "http.server"
+                    )
+                });
+            }
+            args.iter().any(|a| a == "-c" || !a.starts_with('-'))
+        }
+        "node" | "tsx" | "ts-node" | "ruby" | "perl" | "php" | "Rscript" | "julia" | "lua" => {
+            !is_info_only(args)
+                && !script_writes_files(prog, &args.join(" "))
+                && args.iter().any(|a| matches!(a.as_str(), "-e" | "-c" | "--eval" | "-p") || !a.starts_with('-'))
+        }
+        "deno" => first_subcommand(args, &[]).is_some_and(|(s, _)| matches!(s, "test" | "check" | "lint" | "run" | "compile" | "bench")),
+        "sh" | "bash" | "dash" | "zsh" => {
+            args.iter().any(|a| a == "-n" || !a.starts_with('-'))
+        }
+        _ => {
+            (raw_prog.starts_with("./") || raw_prog.starts_with("../"))
+                && !matches!(prog, "install" | "install.sh" | "setup" | "setup.sh" | "configure" | "bootstrap" | "bootstrap.sh")
+        }
     }
 }
 
 /// Classify a bash command run by the author into `(edited_workspace, has_check, masks_failure)`.
 ///
-/// - `edited_workspace`: mutates workspace files (redirects, `mv`/`cp`/`rm`/`sed -i`,
-///   `git checkout`/`reset`/`apply`, file-writing `python`/`node`, etc.).
-/// - `has_check`: runs a non-inspect, non-mutating command after any edits in the
-///   same command (e.g., `pytest`, `cargo test`, `python3 verify.py`, `grep -q`).
+/// - `edited_workspace`: mutates workspace files or dependencies (redirects including
+///   test/build redirects into workspace files, `mv`/`cp`/`rm`/`sed -i`/`tee` into
+///   workspace, `git checkout`/`reset`/`apply`, package installs, file-writing
+///   `python`/`node`, etc.).
+/// - `has_check`: runs a recognized verification command after any edits in the
+///   same command (e.g., `pytest`, `cargo test`, `npm test`, `python3 verify.py`, `grep -q`).
 /// - `masks_failure`: swallows a check's non-zero exit code (e.g., `pytest || true`,
-///   `diff a b; echo ok`, or `pytest | tail -n 20` without `pipefail`).
+///   `pytest -q; echo done`, or `pytest | tail -n 20` without `pipefail`).
 #[cold]
 #[inline(never)]
 fn classify_author_bash(cmd: &str) -> (bool, bool, bool) {
@@ -2586,11 +2711,16 @@ fn classify_author_bash(cmd: &str) -> (bool, bool, bool) {
 #[inline(never)]
 fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
     let (mut edited, mut checked, mut masked) = (false, false, false);
-    let (mut pending_op, mut in_or_fallback, mut pipe_is_build_test) = (BashOp::Start, false, false);
-    let (mut has_errexit, mut has_pipefail, mut saw_unguarded_cmp) = (false, false, false);
+    let (mut pending_op, mut in_or_fallback) = (BashOp::Start, false);
+    let (mut has_errexit, mut has_pipefail, mut unguarded_check) = (false, false, false);
 
-    let has_short_flag = |args: &[String], ch: char| {
-        args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(ch))
+    let has_short_flag = |args: &[String], prefix: char, ch: char| {
+        args.iter().any(|a| a.starts_with(prefix) && !a.starts_with("--") && a[1..].contains(ch))
+    };
+    let has_set_opt = |args: &[String], prefix: char, opt: &str| {
+        args.windows(2).any(|w| {
+            w[0].starts_with(prefix) && !w[0].starts_with("--") && w[0].ends_with('o') && w[1] == opt
+        })
     };
 
     for (line, body) in split_heredoc_lines(cmd) {
@@ -2604,102 +2734,114 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
             match op {
                 BashOp::Start | BashOp::Seq => {
                     in_or_fallback = false;
-                    pipe_is_build_test = false;
                 }
                 BashOp::Or => {
                     in_or_fallback = true;
-                    pipe_is_build_test = false;
                 }
-                BashOp::And => {
-                    pipe_is_build_test = false;
-                }
-                BashOp::Pipe => {}
+                BashOp::And | BashOp::Pipe => {}
             }
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
             let (words, ws_redirect) = parse_shell_segment(&raw);
-            let Some((prog, args)) = shell_prog_and_args(&words) else {
+            let Some((raw_prog, prog, args)) = shell_prog_and_args(&words) else {
                 if ws_redirect {
                     edited = true;
                     checked = false;
+                    masked = false;
+                    unguarded_check = false;
                 }
                 continue;
             };
             if prog == "set" {
-                if has_short_flag(args, 'e') || args.windows(2).any(|w| w[0] == "-o" && w[1] == "errexit") {
+                if has_short_flag(args, '-', 'e') || has_set_opt(args, '-', "errexit") {
                     has_errexit = true;
+                } else if has_short_flag(args, '+', 'e') || has_set_opt(args, '+', "errexit") {
+                    has_errexit = false;
                 }
-                if args.windows(2).any(|w| w[0] == "-o" && w[1] == "pipefail") {
+                if has_set_opt(args, '-', "pipefail") {
                     has_pipefail = true;
+                } else if has_set_opt(args, '+', "pipefail") {
+                    has_pipefail = false;
                 }
                 continue;
-            }
-            // Unwrap one level of `sh -c '...'` / `bash -c '...'` when there is no outer redirect.
-            if depth == 0 && !ws_redirect && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
-                if let Some(pos) = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
-                    if let Some(script) = args.get(pos + 1) {
-                        let (sub_e, sub_c, sub_m) = classify_author_bash_depth(script, depth + 1);
-                        if sub_e {
-                            edited = true;
-                            checked = false;
-                        }
-                        if sub_c && !in_or_fallback {
-                            checked = true;
-                            masked |= sub_m;
-                        }
-                        continue;
-                    }
-                }
-            }
-            let build_test = is_build_or_test_prog(prog);
-            let piped_log_tee = op == BashOp::Pipe && pipe_is_build_test && prog == "tee";
-            pipe_is_build_test |= build_test;
-
-            if in_or_fallback {
-                if checked
-                    && (matches!(prog, "true" | ":" | "echo" | "printf")
-                        || (prog == "exit" && args.first().is_none_or(|a| a == "0")))
-                {
-                    masked = true;
-                } else if prog == "exit" || prog == "return" {
-                    // Explicit non-zero exit in `||` branch is fail-fast, not masking.
-                    saw_unguarded_cmp = false;
-                }
-                continue;
-            }
-            if saw_unguarded_cmp && !has_errexit && op == BashOp::Seq && matches!(prog, "echo" | "printf" | "true" | ":") {
-                masked = true;
             }
 
             let script_edits = script_writes_files(prog, &raw)
                 || (!body.is_empty() && unq.contains("<<") && script_writes_files(prog, &body));
             let prog_edits = matches!(prog, "patch")
                 || (matches!(prog, "rm" | "rmdir" | "mkdir" | "touch" | "chmod" | "chown" | "ln" | "truncate" | "tee" | "mv" | "cp" | "install" | "dd")
-                    && !piped_log_tee
                     && shell_targets_workspace(prog, args))
-                || (prog == "sed" && args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || has_short_flag(std::slice::from_ref(a), 'i')))
-                || (prog == "perl" && has_short_flag(args, 'i'))
+                || (prog == "sed" && args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || has_short_flag(std::slice::from_ref(a), '-', 'i')))
+                || (prog == "perl" && has_short_flag(args, '-', 'i'))
                 || (prog == "git" && git_subcommand(args).is_some_and(|s| {
                     matches!(s, "apply" | "revert" | "cherry-pick" | "merge" | "rebase" | "am" | "checkout" | "switch" | "restore" | "reset" | "stash" | "clean" | "rm" | "mv")
-                }));
-            let redirect_edits = ws_redirect && !build_test;
-            let seg_edits = script_edits || prog_edits || redirect_edits;
+                }))
+                || is_pkg_mutating_cmd(prog, args);
+            let seg_edits = script_edits || prog_edits || ws_redirect;
+
+            if in_or_fallback {
+                if seg_edits {
+                    edited = true;
+                    checked = false;
+                    masked = false;
+                    unguarded_check = false;
+                } else if checked {
+                    if prog == "exit" || prog == "return" {
+                        if args.first().is_some_and(|a| a == "0") {
+                            masked = true;
+                        } else {
+                            // Explicit non-zero exit (or bare `exit` propagating `$?`) is fail-fast, not masking.
+                            unguarded_check = false;
+                        }
+                    } else {
+                        // Any other `|| <cmd>` fallback can exit 0 and swallow the check failure.
+                        masked = true;
+                    }
+                }
+                continue;
+            }
+            if unguarded_check && !has_errexit && op == BashOp::Seq {
+                masked = true;
+            }
+            if op == BashOp::Pipe && checked && !has_pipefail {
+                masked = true;
+            }
+
+            // Unwrap one level of `sh -c '...'` / `bash -c '...'` when there is no outer redirect.
+            if depth == 0 && !ws_redirect && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
+                if let Some(pos) = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
+                    if let Some(script) = args.get(pos + 1) {
+                        let (sub_e, sub_c, sub_m) = classify_author_bash_depth(script, depth + 1);
+                        if sub_e && !sub_c {
+                            edited = true;
+                            checked = false;
+                            masked = false;
+                            unguarded_check = false;
+                        } else {
+                            if sub_e {
+                                edited = true;
+                            }
+                            if sub_c {
+                                checked = true;
+                                masked |= sub_m;
+                                unguarded_check = !sub_m;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
 
             if seg_edits {
                 edited = true;
                 checked = false;
                 masked = false;
-                saw_unguarded_cmp = false;
-            } else if op == BashOp::Pipe && checked && !has_pipefail && (piped_log_tee || is_shallow_inspect_or_neutral(prog, args, false)) {
-                // Piping a check into `head`/`tail`/`cat`/`tee` without `pipefail` hides non-zero exit.
-                masked = true;
-            } else if !piped_log_tee && !is_shallow_inspect_or_neutral(prog, args, ws_redirect) {
+                unguarded_check = false;
+            } else if is_verification_cmd(raw_prog, prog, args) {
                 checked = true;
-                let is_cmp = matches!(prog, "diff" | "cmp")
-                    || (prog == "grep" && (has_short_flag(args, 'q') || args.iter().any(|a| a == "--quiet" || a == "--silent")));
-                saw_unguarded_cmp = is_cmp;
+                unguarded_check = true;
             }
         }
     }
@@ -5969,9 +6111,23 @@ mod tests {
         let summary = summary.expect("failed check summary recorded");
         assert!(summary.contains("Status: failed") && summary.contains("FAILED test_core"), "{summary}");
 
-        // 7. Masked checks (`|| true`, non-failfast `; echo`, pipe without pipefail) do not mark verified,
-        // while `set -o pipefail; pytest | tail -n 5` does.
-        for masked_cmd in ["pytest || true", "diff a b; echo done", "pytest | tail -n 10"] {
+        // 7. Masked checks (`|| true`, non-failfast `; echo` / newline after ANY check,
+        // pipe without pipefail) do not mark verified, while `set -e` / `&&` / `|| exit 1` /
+        // `set -o pipefail` / `set -euo pipefail` do.
+        for masked_cmd in [
+            "pytest || true",
+            "pytest -q; echo done",
+            "pytest -q\necho done",
+            "cargo test; git status",
+            "pytest -q && echo ok; echo after",
+            "sh -c 'pytest -q; echo done'",
+            "sh -c 'pytest -q'; echo done",
+            "diff a b; echo done",
+            "pytest | tail -n 10",
+            "pytest | grep -q passed",
+            "pytest | tee /tmp/test.log",
+            "pytest -q || echo failed",
+        ] {
             let log = format!(
                 "{}{}",
                 ev_pair("c1", "write_file", json!({"path": "a", "content": "1"}), true, "ok"),
@@ -5979,12 +6135,84 @@ mod tests {
             );
             assert!(!inspect_author_verification(&log, &[]).0, "masked check must not verify: {masked_cmd}");
         }
-        let pipefail_log = format!(
-            "{}{}",
-            ev_pair("c1", "write_file", json!({"path": "a", "content": "1"}), true, "ok"),
-            ev_pair("c2", "bash", json!({"command": "set -o pipefail; pytest | tail -n 5"}), true, "5 passed\n"),
-        );
-        assert!(inspect_author_verification(&pipefail_log, &[]).0);
+        for unmasked_cmd in [
+            "set -o pipefail; pytest | tail -n 5",
+            "set -euo pipefail; pytest -q | tail -n 5; echo done",
+            "set -e; pytest -q; echo done",
+            "pytest -q && echo done",
+            "pytest -q || exit 1; echo done",
+            "pytest -q > /tmp/test.log",
+            "set -o pipefail; pytest -q | tee /tmp/test.log",
+            "npm test",
+            "npm run build",
+            "uv run pytest -q",
+            "cargo clippy",
+            "go test ./...",
+            "cat out.txt | grep -q ok",
+        ] {
+            let log = format!(
+                "{}{}",
+                ev_pair("c1", "write_file", json!({"path": "a", "content": "1"}), true, "ok"),
+                ev_pair("c2", "bash", json!({"command": unmasked_cmd}), true, "5 passed\n"),
+            );
+            assert!(inspect_author_verification(&log, &[]).0, "unmasked verification must verify: {unmasked_cmd}");
+        }
+
+        // 7b. Package installs, downloads, and non-verification commands never count as verification.
+        for non_check_cmd in [
+            "npm install",
+            "npm ci",
+            "yarn add lodash",
+            "pnpm install",
+            "bun install",
+            "pip install requests",
+            "pip3 install -r requirements.txt",
+            "python3 -m pip install pytest",
+            "python3 -m venv .venv",
+            "python3 --version",
+            "uv sync",
+            "uv pip install pytest",
+            "uv run pip install pytest",
+            "poetry install",
+            "cargo fetch",
+            "cargo add serde",
+            "make install",
+            "make clean",
+            "curl -s https://example.com",
+            "tar -xzf archive.tar.gz",
+            "git push origin main",
+        ] {
+            let log = format!(
+                "{}{}",
+                ev_pair("c1", "write_file", json!({"path": "a", "content": "1"}), true, "ok"),
+                ev_pair("c2", "bash", json!({"command": non_check_cmd}), true, "ok\n"),
+            );
+            assert_eq!(
+                inspect_author_verification(&log, &[]),
+                (false, None),
+                "non-verification command must not verify or record check summary: {non_check_cmd}"
+            );
+        }
+
+        // 7c. Test/build commands redirecting or tee-ing into a workspace file overwrite
+        // workspace state and must never mark the run verified.
+        for overwrite_cmd in [
+            "pytest > out.txt",
+            "cargo test > result.log",
+            "npm test > report.json",
+            "set -o pipefail; pytest | tee out.txt",
+            "uv run python3 -c \"open('a.txt', 'w').write('x')\"",
+        ] {
+            let log = format!(
+                "{}{}",
+                ev_pair("c1", "write_file", json!({"path": "a", "content": "1"}), true, "ok"),
+                ev_pair("c2", "bash", json!({"command": overwrite_cmd}), true, "ok\n"),
+            );
+            assert!(
+                !inspect_author_verification(&log, &[]).0,
+                "workspace-mutating test command must not mark verified: {overwrite_cmd}"
+            );
+        }
 
         // 8. Messages-only fallback works when events log has no paired tool events, and long command/output are bounded.
         let long_cmd = format!("python3 -c '{}'", "a".repeat(300));

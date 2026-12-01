@@ -4725,27 +4725,55 @@ fn a_check_skips_clean_verified_short_runs_unless_effort_forced_or_unverified() 
     );
     let _ = std::fs::remove_dir_all(forced.project.parent().unwrap());
 
-    // 3. Unverified 3-request run (only `cat out.txt`, no passing post-edit check) still runs `--second-look`.
-    let mut unverified_script = vec![
-        tool_with_usage("w1", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})),
-        tool_with_usage("b1", "bash", serde_json::json!({"command": "cat out.txt"})),
-        text_with_usage("wrote out.txt"),
+    // 3. Unverified 3-request runs (`cat out.txt`, install-only `npm install`,
+    // failed `pytest -q; echo done`, or test output redirected into workspace)
+    // must still run `--second-look`.
+    let fake_bin = std::env::temp_dir().join(format!(
+        "openmax-check-fakebin-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    for (name, body) in [
+        ("npm", "#!/bin/sh\necho 'added 12 packages'\nexit 0\n"),
+        ("pytest", "#!/bin/sh\necho '1 failed'\nexit 1\n"),
+    ] {
+        let bin = fake_bin.join(name);
+        std::fs::write(&bin, body).unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let bin_path = fake_bin.display().to_string();
+    let cases = [
+        ("check-unverified-cat", "cat out.txt".to_string()),
+        ("check-unverified-install", format!("PATH='{bin_path}':\"$PATH\" npm install")),
+        ("check-unverified-masked", format!("PATH='{bin_path}':\"$PATH\" pytest -q; echo done")),
+        ("check-unverified-redir", "grep -q one out.txt > report.txt".to_string()),
     ];
-    unverified_script.extend(checker_objects(&[]));
-    let unverified = checked_run_with(
-        "check-unverified-runs",
-        &["--second-look"],
-        CHECKED_TASK,
-        "auto",
-        |_| {},
-        unverified_script,
-    );
-    assert_eq!((unverified.code, unverified.sent.len()), (Some(0), 5), "{}", unverified.stderr);
-    let unv_rec = unverified.record();
-    assert!(unv_rec.get("skipped").is_none(), "unverified run must not skip: {unv_rec}");
-    assert_eq!(unv_rec["checker_requests"], 5, "{unv_rec}");
-    assert!(!unverified.last(3).contains("Last author check"), "{}", unverified.last(3));
-    let _ = std::fs::remove_dir_all(unverified.project.parent().unwrap());
+    for (tag, cmd) in cases {
+        let mut unverified_script = vec![
+            tool_with_usage("w1", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})),
+            tool_with_usage("b1", "bash", serde_json::json!({"command": cmd})),
+            text_with_usage("wrote out.txt"),
+        ];
+        unverified_script.extend(checker_objects(&[]));
+        let unverified = checked_run_with(
+            tag,
+            &["--second-look"],
+            CHECKED_TASK,
+            "auto",
+            |_| {},
+            unverified_script,
+        );
+        assert_eq!((unverified.code, unverified.sent.len()), (Some(0), 5), "{tag}: {}", unverified.stderr);
+        let unv_rec = unverified.record();
+        assert!(unv_rec.get("skipped").is_none(), "{tag} must not skip: {unv_rec}");
+        assert_eq!(unv_rec["checker_requests"], 5, "{tag}: {unv_rec}");
+        if tag == "check-unverified-cat" || tag == "check-unverified-install" {
+            assert!(!unverified.last(3).contains("Last author check"), "{tag}: {}", unverified.last(3));
+        }
+        let _ = std::fs::remove_dir_all(unverified.project.parent().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&fake_bin);
 }
 
 /// Monotonic clean-slate recovery: when deterministic failing checks still
