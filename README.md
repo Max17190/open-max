@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/Max17190/open-max/releases/latest"><img src="docs/assets/release-badge.svg" alt="Latest release"></a>
   <a href="https://github.com/Max17190/open-max/actions/workflows/ci.yml"><img src="https://github.com/Max17190/open-max/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Max17190/open-max/actions/workflows/thesis-macos.yml?query=branch%3Amain"><img src="https://github.com/Max17190/open-max/actions/workflows/thesis-macos.yml/badge.svg?branch=main" alt="Thesis (macOS) on main"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-155e3d" alt="MIT license"></a>
 </p>
 
