@@ -25,10 +25,10 @@ use crate::text::{ceil_char_boundary, floor_char_boundary};
 const MAX_RESULTS: usize = 200;
 /// Grep lines run up to ~300 chars: 200 results could inject ~60KB (≈15k
 /// tokens) into a 16k window in one call, and every one of those tokens is
-/// re-prefilled on every subsequent turn. 50 is plenty to act on.
-const MAX_GREP_RESULTS: usize = 50;
+/// re-prefilled on every subsequent turn. 30 is plenty to act on.
+const MAX_GREP_RESULTS: usize = 30;
 /// Cap rendered grep output bytes so a single match burst never floods context.
-const MAX_GREP_BYTES: usize = 12 * 1024;
+const MAX_GREP_BYTES: usize = 6 * 1024;
 /// Maximum lines of surrounding context `grep` accepts before/after each match.
 const MAX_GREP_CONTEXT: usize = 5;
 /// Every later request re-sends a result; past this the spill log keeps the rest.
@@ -36,15 +36,17 @@ const MAX_GREP_CONTEXT: usize = 5;
 /// down to: a 16k-token window cannot afford more per result.
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 /// The most a command result holds however large the window: three eighths
-/// of a byte per window token reaches it at 64Ki tokens.
-const MAX_WINDOW_OUTPUT_BYTES: usize = 24 * 1024;
+/// of a byte per window token reaches it at ~54.6k tokens.
+const MAX_WINDOW_OUTPUT_BYTES: usize = 20 * 1024;
 /// Preview fraction of the cap used when a complete spill log exists on disk.
 const PREVIEW_DIVISOR: usize = 4;
 /// Fraction of a cut stream's share kept from its start (so first compiler
 /// errors survive) while the larger remainder keeps the tail summary.
 const HEAD_SHARE_DIVISOR: usize = 4;
-const MAX_READ_LINES: usize = 1500;
-const MAX_READ_BYTES: usize = 24_000;
+/// Default lines returned by `read_file` when `limit` is omitted.
+const DEFAULT_READ_LINES: usize = 300;
+const MAX_READ_LINES: usize = 800;
+const MAX_READ_BYTES: usize = 8_000;
 const MAX_DIR_ENTRIES: usize = 200;
 /// Cap rendered `list_dir` output bytes so directories with long names stay bounded.
 const MAX_LIST_DIR_BYTES: usize = 8 * 1024;
@@ -84,10 +86,10 @@ impl OutputCaps {
         Self { command_bytes, images: settings.image_input == Some(true), idle_watch }
     }
 
-    /// Bytes one `read_file` call may return, clamped between `MAX_READ_BYTES`
-    /// and `MAX_WINDOW_OUTPUT_BYTES`.
+    /// Bytes one `read_file` call may return, capped at `MAX_READ_BYTES` while
+    /// respecting a smaller explicit `max_output_bytes`.
     pub(crate) fn read_bytes(self) -> usize {
-        self.command_bytes.clamp(MAX_READ_BYTES, MAX_WINDOW_OUTPUT_BYTES)
+        self.command_bytes.min(MAX_READ_BYTES)
     }
 }
 /// The shortest spell `stuck_command_secs` may set, so a pause between build steps never reads as a hang.
@@ -409,24 +411,56 @@ fn file_path_arg(args: &Value) -> Option<&str> {
 /// Prefix emitted for deduplicated unchanged `read_file` results in a turn.
 pub(crate) const UNCHANGED_READ_PREFIX: &str = "[unchanged: ";
 
+const MAX_READ_CACHE_SPANS_PER_PATH: usize = 16;
+
 struct ReadCacheEntry {
     stamp: [u8; 32],
+    req_offset: usize,
+    req_limit: usize,
+    start_line: usize,
+    end_line: usize,
+    hit_eof: bool,
+    byte_capped: bool,
     range: String,
 }
 
+impl ReadCacheEntry {
+    fn covers(&self, offset: usize, req_end: usize) -> bool {
+        if self.start_line > offset {
+            return false;
+        }
+        if self.hit_eof {
+            self.end_line == 0 || offset <= self.end_line
+        } else {
+            req_end <= self.end_line || (self.byte_capped && offset == self.start_line)
+        }
+    }
+}
+
 /// Tracks completed text-only `read_file` results in the active context window
-/// so unchanged repeat reads return a compact stub until modified or compacted.
+/// so unchanged repeat or covered-subrange reads return a compact stub until
+/// modified or compacted.
 pub(crate) struct ReadCache {
     root: PathBuf,
     root_canon: PathBuf,
-    entries: std::collections::HashMap<(PathBuf, usize, usize), ReadCacheEntry>,
+    entries: std::collections::HashMap<PathBuf, Vec<ReadCacheEntry>>,
+}
+
+fn read_line_limit(args: &Value) -> usize {
+    match arg(args, "limit", Value::as_u64) {
+        Some(limit) => limit.min(MAX_READ_LINES as u64) as usize,
+        None => DEFAULT_READ_LINES,
+    }
 }
 
 fn read_file_key(root: &Path, args: &Value) -> Option<(PathBuf, usize, usize)> {
     let rel = file_path_arg(args)?;
     let canon = resolve(root, rel).ok()?;
     let offset = arg(args, "offset", Value::as_u64).unwrap_or(1).max(1) as usize;
-    let limit = arg(args, "limit", Value::as_u64).unwrap_or(MAX_READ_LINES as u64).min(MAX_READ_LINES as u64) as usize;
+    let limit = read_line_limit(args);
+    if limit == 0 {
+        return None;
+    }
     Some((canon, offset, limit))
 }
 
@@ -455,22 +489,30 @@ pub(crate) fn file_matches_stamp(path: &Path, stamp: [u8; 32]) -> bool {
     file_fingerprint(path) == Some(stamp)
 }
 
-fn read_range_desc(output: &str, offset: usize) -> String {
+fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool, String)> {
     if output == "(empty file)" {
-        return "empty".into();
+        return Some((1, 0, true, false, "empty".into()));
     }
     let (mut first, mut last) = (None, None);
+    let (mut byte_capped, mut more_lines) = (false, false);
     for line in output.lines() {
         if let Some(num) = line.split_once(' ').and_then(|(n, _)| n.parse::<usize>().ok()) {
             first.get_or_insert(num);
             last = Some(num);
+        } else if line.starts_with("… output limit reached at line ") {
+            byte_capped = true;
+        } else if line.starts_with("… ") && line.contains(" more lines (") {
+            more_lines = true;
         }
     }
-    match (first, last) {
-        (Some(a), Some(b)) if a == b => format!("line {a}"),
-        (Some(a), Some(b)) => format!("lines {a}-{b}"),
-        _ => format!("from line {offset}"),
-    }
+    let (start_line, end_line) = (first?, last?);
+    let hit_eof = !byte_capped && !more_lines;
+    let range = if start_line == end_line {
+        format!("line {start_line}")
+    } else {
+        format!("lines {start_line}-{end_line}")
+    };
+    Some((start_line, end_line, hit_eof, byte_capped, range))
 }
 
 impl ReadCache {
@@ -479,11 +521,15 @@ impl ReadCache {
         Self { root: root.to_path_buf(), root_canon, entries: std::collections::HashMap::new() }
     }
 
-    fn stub(&self, canon: &Path, range: &str) -> String {
-        let rel = rel_display(&self.root_canon, canon);
+    fn stub_for(root_canon: &Path, canon: &Path, range: &str) -> String {
+        let rel = rel_display(root_canon, canon);
         format!(
             "{UNCHANGED_READ_PREFIX}{rel} ({range}) is already in context above; edit directly or pass a different offset/limit]"
         )
+    }
+
+    fn stub(&self, canon: &Path, range: &str) -> String {
+        Self::stub_for(&self.root_canon, canon, range)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -495,10 +541,13 @@ impl ReadCache {
             return None;
         }
         let (canon, offset, limit) = read_file_key(&self.root, args)?;
-        let entry = self.entries.get(&(canon.clone(), offset, limit))?;
-        if !file_matches_stamp(&canon, entry.stamp) {
+        let entries = self.entries.get(&canon)?;
+        let req_end = offset.saturating_add(limit).saturating_sub(1);
+        if !entries.iter().any(|e| e.covers(offset, req_end)) {
             return None;
         }
+        let stamp = file_fingerprint(&canon)?;
+        let entry = entries.iter().find(|e| e.stamp == stamp && e.covers(offset, req_end))?;
         let outcome = ToolOutcome::ok(self.stub(&canon, &entry.range));
         Some((canon, entry.stamp, outcome))
     }
@@ -534,31 +583,47 @@ impl ReadCache {
                 // that `read_file` returned, so a concurrent write during a batch
                 // wait never stamps stale output onto a newer file version.
                 if !file_matches_stamp(&canon, stamp) {
-                    self.entries.retain(|(p, _, _), _| p != &canon);
+                    self.entries.remove(&canon);
                     return;
                 }
-                let key = (canon.clone(), offset, limit);
-                if let Some(prev) = self.entries.get(&key) {
-                    if prev.stamp == stamp {
-                        outcome.output = self.stub(&canon, &prev.range);
-                        return;
+                let req_end = offset.saturating_add(limit).saturating_sub(1);
+                let spans = self.entries.entry(canon.clone()).or_default();
+                spans.retain(|e| e.stamp == stamp);
+                if let Some(prev) = spans.iter().find(|e| e.covers(offset, req_end)) {
+                    let exact = prev.req_offset == offset && prev.req_limit == limit;
+                    let stub = Self::stub_for(&self.root_canon, &canon, &prev.range);
+                    if exact || outcome.output.len() > stub.len() {
+                        outcome.output = stub;
                     }
+                    return;
                 }
-                let range = read_range_desc(&outcome.output, offset);
-                self.entries.insert(key, ReadCacheEntry { stamp, range });
+                let Some((start_line, end_line, hit_eof, byte_capped, range)) = parse_read_span(&outcome.output) else {
+                    return;
+                };
+                if spans.len() >= MAX_READ_CACHE_SPANS_PER_PATH {
+                    spans.remove(0);
+                }
+                spans.push(ReadCacheEntry {
+                    stamp,
+                    req_offset: offset,
+                    req_limit: limit,
+                    start_line,
+                    end_line,
+                    hit_eof,
+                    byte_capped,
+                    range,
+                });
             }
             "edit_file" | "write_file" => {
                 if let Some(canon) = file_path_arg(args).and_then(|rel| resolve(&self.root, rel).ok()) {
-                    self.entries.retain(|(p, _, _), _| p != &canon);
+                    self.entries.remove(&canon);
                 } else {
                     self.entries.clear();
                 }
             }
-            "bash" => {
-                if !args["command"].as_str().is_some_and(|c| crate::compaction::is_inspect_cmd(c, true)) {
-                    self.entries.clear();
-                }
-            }
+            // Keep cached reads across `bash` (tests/builds/linters): every
+            // lookup re-verifies on-disk SHA-256, so bash-edited files miss.
+            "bash" => {}
             _ if is_mutating => self.entries.clear(),
             _ => {}
         }
@@ -744,8 +809,9 @@ pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
 /// Per-call image budget (5 MiB raw, 8 images) after downscaling to `MAX_IMAGE_DIM` / `MAX_IMAGE_AREA`.
 const IMAGE_BUDGET: u64 = 5 * 1024 * 1024;
 const MAX_IMAGES: usize = 8;
-const MAX_IMAGE_DIM: u32 = 1568;
-const MAX_IMAGE_AREA: u64 = 1_200_000;
+const MAX_IMAGE_DIM: u32 = 1024;
+const MAX_IMAGE_AREA: u64 = 786_432;
+const MAX_SINGLE_IMAGE_BYTES: u64 = 350 * 1024;
 const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
@@ -910,10 +976,13 @@ pub(crate) fn prepare_images(files: &[(String, PathBuf)], orig: &mut Option<(u32
                     (Some(mime), None) => format!("{mime} whose header gives no size"),
                     (Some(mut mime), Some((mut w, mut h))) => {
                         let left = IMAGE_BUDGET - spent;
-                        if let Some((out_mime, b, [nw, nh, ow, oh])) = downscale_image(mime, &bytes, w, h, left) {
-                            if b.len() as u64 <= left || (bytes.len() as u64 > left && b.len() < bytes.len()) {
+                        let target = left.min(MAX_SINGLE_IMAGE_BYTES);
+                        if let Some((out_mime, b, [nw, nh, ow, oh])) = downscale_image(mime, &bytes, w, h, target) {
+                            let resized = (nw, nh) != (ow, oh);
+                            let fits = b.len() as u64 <= left && (resized || b.len() < bytes.len());
+                            if fits || (bytes.len() as u64 > left && b.len() < bytes.len()) {
                                 (mime, len, bytes, w, h) = (out_mime, b.len() as u64, b, nw, nh);
-                                if (nw, nh) != (ow, oh) {
+                                if resized {
                                     *orig = Some((ow, oh));
                                 }
                             }
@@ -962,7 +1031,7 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
     let asked_for_window = offset.is_some() || limit.is_some();
     let mut window = ReadWindow {
         offset: offset.unwrap_or(1).max(1) as usize,
-        limit: limit.unwrap_or(MAX_READ_LINES as u64).min(MAX_READ_LINES as u64) as usize,
+        limit: read_line_limit(args),
         max_bytes,
         out: String::new(),
         cut_at: None,
@@ -1424,6 +1493,8 @@ impl ReadWindow {
             ));
         } else if total > end {
             out.push_str(&format!("… {} more lines (file has {total} lines; continue with offset={})\n", total - end, end + 1));
+        } else if offset > 1 && total > 0 {
+            out.push_str(&format!("… end of file (showing lines {offset}..{total} of {total})\n"));
         }
         if out.is_empty() {
             out = "(empty file)".into();
@@ -2903,6 +2974,91 @@ fn stream_was_truncated(stream: &execution::CapturedStream) -> bool {
     stream.total_bytes > stream.head.len().saturating_add(stream.tail.len()) as u64
 }
 
+const SPILL_SCAN_BYTES: u64 = 512 * 1024;
+const MAX_FAILURE_HIGHLIGHTS_BYTES: usize = 1_200;
+const FAILURE_HIGHLIGHTS_HEADER: &str = "[failure highlights]\n";
+
+fn is_failure_highlight_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "failed",
+        "error:",
+        "error[",
+        "--- fail:",
+        "assertionerror",
+        "traceback",
+        "exception:",
+        "panic",
+        "fatal:",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Scan up to `SPILL_SCAN_BYTES` of a spill log non-blocking for high-signal
+/// failure lines missing from `existing_preview`, capped to `max_bytes`.
+fn extract_failure_highlights(log_path: &Path, existing_preview: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes <= FAILURE_HIGHLIGHTS_HEADER.len() {
+        return None;
+    }
+    // If the head+tail preview is already saturated with error lines (e.g. a
+    // cascading compiler error flood), keep its full root-cause head and summary tail.
+    let (mut prev_lines, mut prev_failures) = (0usize, 0usize);
+    let mut existing = std::collections::HashSet::new();
+    for line in existing_preview.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        prev_lines += 1;
+        if is_failure_highlight_line(line) {
+            prev_failures += 1;
+        }
+        existing.insert(line);
+    }
+    if prev_failures >= 4 && prev_failures * 2 >= prev_lines {
+        return None;
+    }
+    let (file, _) = open_regular(log_path).ok()?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, SPILL_SCAN_BYTES), &mut raw).ok()?;
+    let lossy = String::from_utf8_lossy(&raw);
+    let text = strip_ansi(&lossy);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::from(FAILURE_HIGHLIGHTS_HEADER);
+    let mut count = 0usize;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if !is_failure_highlight_line(trimmed) || existing.contains(trimmed) {
+            continue;
+        }
+        let display = truncate(trimmed, 240);
+        if existing.contains(display.as_str()) || !seen.insert(display.clone()) {
+            continue;
+        }
+        if out.len() + display.len() + 1 > max_bytes {
+            if count == 0 {
+                let avail = max_bytes.saturating_sub(out.len() + 1);
+                let cut = floor_char_boundary(&display, avail);
+                if cut > 0 {
+                    out.push_str(&display[..cut]);
+                    out.push('\n');
+                    count += 1;
+                }
+            }
+            break;
+        }
+        out.push_str(&display);
+        out.push('\n');
+        count += 1;
+    }
+    (count > 0).then_some(out)
+}
+
+fn insert_failure_highlights(body: &mut String, highlights: &str) {
+    const OMITTED_END: &str = " bytes omitted …]\n";
+    let at = body.find(OMITTED_END).map_or(0, |p| p + OMITTED_END.len());
+    body.insert_str(at, highlights);
+}
+
 /// Format native-process output for bash and external tools, splitting `max_bytes`
 /// (or its `PREVIEW_DIVISOR` preview when a spill log holds the rest) fairly
 /// between stdout and stderr after ANSI and repeated-line hygiene.
@@ -2919,17 +3075,39 @@ pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) ->
         || stream_was_truncated(&output.stdout)
         || stream_was_truncated(&output.stderr)
         || over_cap;
-    let shown = if needs_notice && !output.log_truncated && output.log_path.is_some() { max_bytes / PREVIEW_DIVISOR } else { max_bytes };
+    let spill_preview = needs_notice && !output.log_truncated && output.log_path.is_some();
+    let shown = if spill_preview { max_bytes / PREVIEW_DIVISOR } else { max_bytes };
     let budget = shown.saturating_sub(label.len());
-    let stdout_need = if stream_was_truncated(&output.stdout) { budget } else { stdout.len() };
-    let stderr_need = if stream_was_truncated(&output.stderr) { budget } else { stderr.len() };
-    let stdout_share = stdout_need.min((budget / 2).max(budget.saturating_sub(stderr_need)));
-    let (mut text, mut head_kept) = kept_stream(&output.stdout, &stdout, stdout_share);
-    if !label.is_empty() {
-        let (kept, stderr_head_kept) = kept_stream(&output.stderr, stderr, budget - stdout_share);
-        text.push_str(label);
-        text.push_str(&kept);
-        head_kept |= stderr_head_kept;
+    let render_streams = |b: usize| {
+        let stdout_need = if stream_was_truncated(&output.stdout) { b } else { stdout.len() };
+        let stderr_need = if stream_was_truncated(&output.stderr) { b } else { stderr.len() };
+        let stdout_share = stdout_need.min((b / 2).max(b.saturating_sub(stderr_need)));
+        let (mut text, mut head_kept) = kept_stream(&output.stdout, &stdout, stdout_share);
+        if !label.is_empty() {
+            let (kept, stderr_head_kept) = kept_stream(&output.stderr, stderr, b - stdout_share);
+            text.push_str(label);
+            text.push_str(&kept);
+            head_kept |= stderr_head_kept;
+        }
+        (text, head_kept)
+    };
+    let (mut text, mut head_kept) = render_streams(budget);
+    if spill_preview {
+        if let Some(log_path) = output.log_path.as_ref() {
+            let hl_budget = (shown / 3).min(MAX_FAILURE_HIGHLIGHTS_BYTES);
+            if let Some(highlights) = extract_failure_highlights(log_path, &text, hl_budget) {
+                let (mut shrunk, shrunk_head_kept) = render_streams(budget.saturating_sub(highlights.len()));
+                if shrunk.len() + highlights.len() <= shown {
+                    insert_failure_highlights(&mut shrunk, &highlights);
+                    (text, head_kept) = (shrunk, shrunk_head_kept);
+                } else if let Some(room) = shown.checked_sub(shrunk.len()) {
+                    if let Some(tighter) = extract_failure_highlights(log_path, &shrunk, room.min(hl_budget)) {
+                        insert_failure_highlights(&mut shrunk, &tighter);
+                        (text, head_kept) = (shrunk, shrunk_head_kept);
+                    }
+                }
+            }
+        }
     }
     if needs_notice {
         text = format!("{}\n{text}", truncation_notice(output.log_path.as_ref(), head_kept));
@@ -4379,7 +4557,10 @@ mod tests {
         let out = grep_tool(&root, &json!({"pattern": "alpha", "glob": "*.txt"}));
         assert!(out.ok);
         assert!(
-            out.output.ends_with("… the first 50 of 70 matches in 1 file, by path; narrow it with path, glob or a more specific pattern\n"),
+            out.output.ends_with(&format!(
+                "… the first {MAX_GREP_RESULTS} of {} matches in 1 file, by path; narrow it with path, glob or a more specific pattern\n",
+                MAX_GREP_RESULTS + 20
+            )),
             "{}",
             out.output
         );
@@ -4401,15 +4582,20 @@ mod tests {
         for d in 0..8 {
             std::fs::create_dir_all(root.join(format!("d{d}"))).unwrap();
             for f in 0..40 {
-                std::fs::write(root.join(format!("d{d}/f{f:02}.txt")), "beta\nnone\nbeta\n".repeat(20)).unwrap();
+                std::fs::write(root.join(format!("d{d}/f{f:02}.txt")), "beta\nnone\nbeta\n".repeat(10)).unwrap();
             }
         }
         let first = grep_tool(&root, &json!({"pattern": "beta"})).output;
         assert!(first.starts_with("d0/f00.txt:\n1: beta\n3: beta\n"), "{first}");
-        // 40 hits a file: all of the first, then the first 10 of the second.
+        // 20 hits a file: all of the first, then the first 10 of the second.
         let second = first.split_once("d0/f01.txt:\n").expect("second file header").1;
         assert!(second.contains("\n15: beta\n") && !second.contains("\n16: beta\n"), "{first}");
-        assert!(first.ends_with("the first 50 of 12800 matches in 320 files, by path; narrow it with path, glob or a more specific pattern\n"), "{first}");
+        assert!(
+            first.ends_with(&format!(
+                "the first {MAX_GREP_RESULTS} of 6400 matches in 320 files, by path; narrow it with path, glob or a more specific pattern\n"
+            )),
+            "{first}"
+        );
         for _ in 0..20 {
             assert_eq!(grep_tool(&root, &json!({"pattern": "beta"})).output, first);
         }
@@ -5600,7 +5786,7 @@ mod tests {
         assert!(out.ok, "{}", out.output);
         assert!(out.output.contains("output limit reached at line"), "{}", out.output);
         assert!(out.output.contains("continue with offset="), "{}", out.output);
-        assert!(out.output.len() <= MAX_READ_BYTES + 200, "{}", out.output.len());
+        assert!(out.output.len() <= OutputCaps::default().read_bytes() + 200, "{}", out.output.len());
 
         // The continuation must resume at the first omitted line: an
         // off-by-one silently skips one line per capped read.
@@ -5730,17 +5916,26 @@ mod tests {
             shown[4],
             format!("… {} more lines (file has {total} lines; continue with offset={})", total - (offset + 3), offset + 4)
         );
-        // The same lines in a file small enough to read whole render the same.
+        // The same lines in a file small enough to read whole render the same,
+        // plus the partial-slice EOF trailer naming the exact total line count.
         std::fs::write(root.join("small.log"), lines[..offset + 3].concat()).unwrap();
         let small = read_file(&root, &json!({"path": "small.log", "offset": offset, "limit": 4}));
         assert!(small.ok, "{}", small.output);
-        assert_eq!(shown[..4], small.output.lines().collect::<Vec<_>>()[..], "{}", out.output);
+        let small_lines: Vec<&str> = small.output.lines().collect();
+        assert_eq!(shown[..4], small_lines[..4], "{}", out.output);
+        assert_eq!(
+            small_lines[4],
+            format!("… end of file (showing lines {offset}..{} of {})", offset + 3, offset + 3)
+        );
         assert!(shown[1].contains("[line clipped; 702 more bytes]"), "{}", shown[1]);
         assert!(shown[2].ends_with(" carriage return"), "{:?}", shown[2]);
 
-        // The final line is reachable, and an offset past it says so.
+        // The final line is reachable (with EOF total-line-count trailer), and an offset past it says so.
         let out = read_file(&root, &json!({"path": "big.log", "offset": total}));
-        assert_eq!(out.output, format!("{total} row {total} of a large log\n"));
+        assert_eq!(
+            out.output,
+            format!("{total} row {total} of a large log\n… end of file (showing lines {total}..{total} of {total})\n")
+        );
         let out = read_file(&root, &json!({"path": "big.log", "offset": total + 1}));
         assert!(!out.ok && out.output.contains(&format!("past the end of big.log ({total} lines)")), "{}", out.output);
         // A whole-file read is still refused, and the refusal names only the
@@ -5968,23 +6163,25 @@ mod tests {
         std::fs::write(root.join("large.jpg"), &large_jpg).unwrap();
         let on = OutputCaps { images: true, ..OutputCaps::default() };
 
-        for (name, mime, orig_bytes) in [
-            ("large.png", "image/png", &large_png),
-            ("large.jpg", "image/jpeg", &large_jpg),
+        for (name, orig_bytes) in [
+            ("large.png", &large_png),
+            ("large.jpg", &large_jpg),
         ] {
             let out = super::read_file(&root, &json!({"path": name}), on, &CancelToken::default());
             assert!(out.ok, "{name}: {}", out.output);
             assert_eq!(out.images.len(), 1);
-            assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), (mime, 1264, 948));
+            let out_mime = out.images[0].mime.as_str();
+            assert_eq!((out.images[0].width, out.images[0].height), (1024, 768));
             assert!(u64::from(out.images[0].width) * u64::from(out.images[0].height) <= MAX_IMAGE_AREA);
             let decoded = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
-            assert_eq!(image_mime(&decoded), Some(mime));
-            assert_eq!(image_size(&decoded), Some((1264, 948)));
+            assert_eq!(image_mime(&decoded), Some(out_mime));
+            assert_eq!(image_size(&decoded), Some((1024, 768)));
             assert!(decoded.len() < orig_bytes.len(), "{name}: {} not < {}", decoded.len(), orig_bytes.len());
+            assert!(decoded.len() as u64 <= MAX_SINGLE_IMAGE_BYTES, "{name}: {} > {MAX_SINGLE_IMAGE_BYTES}", decoded.len());
             assert_eq!(
                 out.output,
                 format!(
-                    "{name}: {mime}, 1264x948 (resized from 3200x2400), {} bytes, shown to you as an image",
+                    "{name}: {out_mime}, 1024x768 (resized from 3200x2400), {} bytes, shown to you as an image",
                     decoded.len()
                 )
             );
@@ -6006,11 +6203,11 @@ mod tests {
         std::fs::write(root.join("portrait.jpg"), &portrait_jpg).unwrap();
         let out = super::read_file(&root, &json!({"path": "portrait.jpg"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].width, out.images[0].height), (948, 1264));
-        assert!(out.output.contains("948x1264 (resized from 1200x1600)"), "{}", out.output);
+        assert_eq!((out.images[0].width, out.images[0].height), (768, 1024));
+        assert!(out.output.contains("768x1024 (resized from 1200x1600)"), "{}", out.output);
 
         // EXIF orientation 6 (Rotate90 CW): a raw 1600x1200 image whose top-left
-        // quadrant is red becomes 948x1264 upright with red in the top-right.
+        // quadrant is red becomes 768x1024 upright with red in the top-right.
         let mut rot_buf = Vec::with_capacity(1600 * 1200 * 3);
         for y in 0..1200u32 {
             for x in 0..1600u32 {
@@ -6030,14 +6227,14 @@ mod tests {
         std::fs::write(root.join("rotated.jpg"), &rot_jpg).unwrap();
         let out = super::read_file(&root, &json!({"path": "rotated.jpg"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].width, out.images[0].height), (948, 1264));
-        assert!(out.output.contains("948x1264 (resized from 1200x1600)"), "{}", out.output);
+        assert_eq!((out.images[0].width, out.images[0].height), (768, 1024));
+        assert!(out.output.contains("768x1024 (resized from 1200x1600)"), "{}", out.output);
         let rot_decoded = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
         let mut jdec = jpeg_decoder::Decoder::new(rot_decoded.as_slice());
         let rot_px = jdec.decode().unwrap();
         let rw = usize::from(jdec.info().unwrap().width);
         let px = |x: usize, y: usize| &rot_px[(y * rw + x) * 3..(y * rw + x) * 3 + 3];
-        assert!(px(800, 100)[0] > 200 && px(800, 100)[1] < 40, "top-right should be red: {:?}", px(800, 100));
+        assert!(px(600, 100)[0] > 200 && px(600, 100)[1] < 40, "top-right should be red: {:?}", px(600, 100));
         assert!(px(100, 100)[0] < 60, "top-left should stay dark: {:?}", px(100, 100));
 
         // RGBA PNG with opaque red left, semi-transparent green middle, fully transparent right.
@@ -6052,7 +6249,7 @@ mod tests {
         std::fs::write(root.join("alpha.png"), &alpha_png).unwrap();
         let out = super::read_file(&root, &json!({"path": "alpha.png"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), ("image/png", 1264, 948));
+        assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), ("image/png", 1024, 768));
         let decoded = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
         let mut pdec = png::Decoder::new(std::io::Cursor::new(decoded)).read_info().unwrap();
         let mut pbuf = vec![0u8; pdec.output_buffer_size()];
@@ -6060,9 +6257,9 @@ mod tests {
         assert_eq!(pinfo.color_type, png::ColorType::Rgba);
         let pw = pinfo.width as usize;
         let apx = |x: usize, y: usize| &pbuf[(y * pw + x) * 4..(y * pw + x) * 4 + 4];
-        assert_eq!(apx(100, 500), &[220, 20, 20, 255], "opaque region preserved");
-        assert_eq!(apx(630, 500), &[20, 200, 40, 128], "semi-transparent region preserved");
-        assert_eq!(apx(1100, 500)[3], 0, "fully transparent region preserved");
+        assert_eq!(apx(100, 400), &[220, 20, 20, 255], "opaque region preserved");
+        assert_eq!(apx(512, 400), &[20, 200, 40, 128], "semi-transparent region preserved");
+        assert_eq!(apx(900, 400)[3], 0, "fully transparent region preserved");
 
         let mut raw_buf = Vec::with_capacity(2400 * 1800 * 3);
         for y in 0..1800u32 {
@@ -6076,77 +6273,80 @@ mod tests {
         std::fs::write(root.join("raw.jpg"), &over_five_mib).unwrap();
         let out = super::read_file(&root, &json!({"path": "raw.jpg"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].width, out.images[0].height), (1264, 948));
+        assert_eq!((out.images[0].width, out.images[0].height), (1024, 768));
         let sent = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
         assert!((sent.len() as u64) < IMAGE_BUDGET);
-        assert!(out.output.contains("1264x948 (resized from 2400x1800)"), "{}", out.output);
+        assert!(out.output.contains("1024x768 (resized from 2400x1800)"), "{}", out.output);
         let _ = std::fs::remove_dir_all(root);
     }
 
     /// Square images under MAX_IMAGE_DIM still downscale to MAX_IMAGE_AREA,
-    /// wide banners cap their longest edge at MAX_IMAGE_DIM, and sub-1568px
-    /// opaque PNGs over the remaining byte budget re-encode as compact JPEG.
+    /// wide banners cap their longest edge at MAX_IMAGE_DIM, and sub-1024px
+    /// opaque PNGs over `MAX_SINGLE_IMAGE_BYTES` re-encode as compact JPEG.
     #[test]
     fn image_area_cap_and_sub_dim_over_budget_png_reencode() {
         use base64::Engine;
         let root = temp_project();
         let on = OutputCaps { images: true, ..OutputCaps::default() };
 
-        // 1400x1400 is under MAX_IMAGE_DIM (1568) but over MAX_IMAGE_AREA (1.20 MP).
-        let sq = synthetic_rgb(1400, 1400);
+        // 1000x1000 is under MAX_IMAGE_DIM (1024) but over MAX_IMAGE_AREA (786,432).
+        let sq = synthetic_rgb(1000, 1000);
         let sq_png = encode_png_rgb(&sq);
         let sq_jpg = encode_jpeg_rgb(&sq, 85);
         std::fs::write(root.join("sq.png"), &sq_png).unwrap();
         std::fs::write(root.join("sq.jpg"), &sq_jpg).unwrap();
-        for (name, mime, orig_bytes) in [("sq.png", "image/png", &sq_png), ("sq.jpg", "image/jpeg", &sq_jpg)] {
+        for (name, orig_bytes) in [("sq.png", &sq_png), ("sq.jpg", &sq_jpg)] {
             let out = super::read_file(&root, &json!({"path": name}), on, &CancelToken::default());
             assert!(out.ok, "{name}: {}", out.output);
-            assert_eq!((out.images[0].mime.as_str(), out.images[0].width, out.images[0].height), (mime, 1095, 1095));
+            assert_eq!((out.images[0].width, out.images[0].height), (886, 886));
             assert!(u64::from(out.images[0].width) * u64::from(out.images[0].height) <= MAX_IMAGE_AREA);
             let decoded = base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap();
             assert!(decoded.len() < orig_bytes.len(), "{name}: {} not < {}", decoded.len(), orig_bytes.len());
-            assert!(out.output.contains("1095x1095 (resized from 1400x1400)"), "{}", out.output);
+            assert!(decoded.len() as u64 <= MAX_SINGLE_IMAGE_BYTES, "{name}: {} > {MAX_SINGLE_IMAGE_BYTES}", decoded.len());
+            assert!(out.output.contains("886x886 (resized from 1000x1000)"), "{}", out.output);
         }
 
-        // Wide banner 3200x600 stays capped by MAX_IMAGE_DIM (1568x294 = 460,992 px).
+        // Wide banner 3200x600 stays capped by MAX_IMAGE_DIM (1024x192 = 196,608 px).
         let banner = synthetic_rgb(3200, 600);
         std::fs::write(root.join("banner.png"), encode_png_rgb(&banner)).unwrap();
         let out = super::read_file(&root, &json!({"path": "banner.png"}), on, &CancelToken::default());
         assert!(out.ok, "{}", out.output);
-        assert_eq!((out.images[0].width, out.images[0].height), (1568, 294));
-        assert!(out.output.contains("1568x294 (resized from 3200x600)"), "{}", out.output);
+        assert_eq!((out.images[0].width, out.images[0].height), (1024, 192));
+        assert!(out.output.contains("1024x192 (resized from 3200x600)"), "{}", out.output);
 
-        // Sub-1568px, sub-1.2MP noisy opaque PNG over the remaining byte budget
-        // re-encodes as compact JPEG at the original 1000x800 dimensions.
-        let mut noisy_buf = Vec::with_capacity(1000 * 800 * 3);
-        for y in 0..800u32 {
-            for x in 0..1000u32 {
+        // Sub-1024px, sub-786k px noisy opaque PNG over `MAX_SINGLE_IMAGE_BYTES` (350 KiB)
+        // re-encodes as compact JPEG at the original 900x700 dimensions.
+        let mut noisy_buf = Vec::with_capacity(900 * 700 * 3);
+        for y in 0..700u32 {
+            for x in 0..900u32 {
                 let h = x.wrapping_mul(2654435761) ^ y.wrapping_mul(2246822519);
-                let r = ((x * 240 / 1000) + ((h >> 16) & 15)) as u8;
-                let g = ((y * 240 / 800) + ((h >> 8) & 15)) as u8;
-                let b = (((x + y) * 120 / 1800) + (h & 15)) as u8;
+                let r = ((x * 240 / 900) + ((h >> 16) & 15)) as u8;
+                let g = ((y * 240 / 700) + ((h >> 8) & 15)) as u8;
+                let b = (((x + y) * 120 / 1600) + (h & 15)) as u8;
                 noisy_buf.extend_from_slice(&[r, g, b]);
             }
         }
-        let noisy_png = encode_png_bytes(1000, 800, png::ColorType::Rgb, &noisy_buf);
-        let spent_before = 3_800_000usize;
-        let remaining = IMAGE_BUDGET - spent_before as u64;
-        assert!(noisy_png.len() as u64 > remaining, "fixture PNG ({}) must exceed remaining budget ({remaining})", noisy_png.len());
-        std::fs::write(root.join("a_filler.png"), png(10, 10, spent_before)).unwrap();
+        let noisy_png = encode_png_bytes(900, 700, png::ColorType::Rgb, &noisy_buf);
+        assert!(
+            noisy_png.len() as u64 > MAX_SINGLE_IMAGE_BYTES,
+            "fixture PNG ({}) must exceed MAX_SINGLE_IMAGE_BYTES ({MAX_SINGLE_IMAGE_BYTES})",
+            noisy_png.len()
+        );
         std::fs::write(root.join("b_noisy.png"), &noisy_png).unwrap();
         let mut orig = None;
-        let files = vec![
-            ("a_filler.png".to_string(), root.join("a_filler.png")),
-            ("b_noisy.png".to_string(), root.join("b_noisy.png")),
-        ];
+        let files = vec![("b_noisy.png".to_string(), root.join("b_noisy.png"))];
         let (images, omitted) = prepare_images(&files, &mut orig);
         assert!(omitted.is_empty(), "re-encoded PNG should fit budget: {omitted:?}");
-        assert_eq!(images.len(), 2);
-        assert_eq!((images[1].mime.as_str(), images[1].width, images[1].height), ("image/jpeg", 1000, 800));
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].mime.as_str(), images[0].width, images[0].height), ("image/jpeg", 900, 700));
         assert_eq!(orig, None, "re-encoding at identical dimensions must not mark resized");
-        let sent = base64::engine::general_purpose::STANDARD.decode(&images[1].data).unwrap();
+        let sent = base64::engine::general_purpose::STANDARD.decode(&images[0].data).unwrap();
         assert_eq!(image_mime(&sent), Some("image/jpeg"));
-        assert!(sent.len() as u64 <= remaining, "sent {} > remaining {remaining}", sent.len());
+        assert!(
+            sent.len() as u64 <= MAX_SINGLE_IMAGE_BYTES,
+            "sent {} > MAX_SINGLE_IMAGE_BYTES {MAX_SINGLE_IMAGE_BYTES}",
+            sent.len()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6807,36 +7007,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// read_file shares the command budget, held between its own and the
-    /// large-window ceiling: a file that `cat` would show whole on a large
-    /// window is read whole in one call there, and needs a continuation
-    /// where the cap has no window to follow.
+    /// `OutputCaps::read_bytes` caps reads at `MAX_READ_BYTES` (8,000) even on
+    /// large context windows, while still honoring a smaller explicit
+    /// `max_output_bytes`.
     #[tokio::test]
-    async fn read_file_takes_the_command_cap_when_it_is_larger() {
+    async fn read_file_caps_bytes_at_max_read_bytes_and_honors_smaller_setting() {
         let root = temp_project();
         let large = OutputCaps::from_settings(&crate::config::Settings::default(), Some(131_072));
-        assert_eq!(OutputCaps::default().read_bytes(), MAX_READ_BYTES);
-        assert_eq!(large.read_bytes(), large.command_bytes);
-        // An explicit cap moves reads only within those same bounds.
+        let default_read = OutputCaps::default().read_bytes();
+        assert_eq!(default_read, MAX_READ_BYTES);
+        assert_eq!(large.read_bytes(), MAX_READ_BYTES);
         let set = |bytes| OutputCaps::from_settings(&crate::config::Settings { max_output_bytes: Some(bytes), ..Default::default() }, None);
-        assert_eq!(set(1_000).read_bytes(), MAX_READ_BYTES);
-        assert_eq!(set(usize::MAX).read_bytes(), large.command_bytes);
+        assert_eq!(set(1_000).read_bytes(), 1_000);
+        assert_eq!(set(usize::MAX).read_bytes(), MAX_READ_BYTES);
+
         let line = format!("{}\n", "r".repeat(59));
-        let (mut rows, mut bytes) = (0usize, 0usize);
-        while bytes <= MAX_READ_BYTES {
-            rows += 1;
-            bytes += format!("{rows} {line}").len();
-        }
-        assert!(bytes <= large.command_bytes && rows < MAX_READ_LINES, "{rows} {bytes}");
+        let rows = 180usize;
         std::fs::write(root.join("docs/mid.txt"), line.repeat(rows)).unwrap();
         let (args, data) = (json!({"path": "docs/mid.txt"}), root.join("data"));
         let read = |caps| execute("read_file", &args, &data, &root, caps, Arc::new(CancelToken::default()));
-        let whole = read(large).await;
-        assert!(whole.ok && whole.output.len() > MAX_READ_BYTES, "{}", whole.output.len());
-        assert_eq!(whole.output.lines().count(), rows, "every line and no continuation");
-        let cut = read(OutputCaps::default()).await;
-        assert!(cut.output.len() <= MAX_READ_BYTES + 200, "{}", cut.output.len());
-        assert!(cut.output.contains("output limit reached at line"), "{}", cut.output.lines().last().unwrap_or_default());
+        let on_large = read(large).await;
+        assert!(on_large.ok && on_large.output.len() <= MAX_READ_BYTES + 200, "{}", on_large.output.len());
+        assert!(on_large.output.contains("output limit reached at line"), "{}", on_large.output.lines().last().unwrap_or_default());
+        let tight = read(set(1_000)).await;
+        assert!(tight.ok && tight.output.len() <= 1_200, "{}", tight.output.len());
+        assert!(tight.output.contains("output limit reached at line"), "{}", tight.output.lines().last().unwrap_or_default());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_file_defaults_to_300_lines_and_clamps_explicit_limit_to_800() {
+        let root = temp_project();
+        let text500: String = (1..=500).map(|i| format!("l{i}\n")).collect();
+        std::fs::write(root.join("docs/f500.txt"), &text500).unwrap();
+        let text900: String = (1..=900).map(|i| format!("r{i}\n")).collect();
+        std::fs::write(root.join("docs/f900.txt"), &text900).unwrap();
+
+        // Omitting limit returns DEFAULT_READ_LINES (300) with total-line trailer.
+        let def = read_file(&root, &json!({"path": "docs/f500.txt"}));
+        assert!(def.ok, "{}", def.output);
+        assert!(def.output.contains("300 l300\n"), "{}", def.output);
+        assert!(!def.output.contains("301 l301\n"));
+        assert!(
+            def.output.ends_with("… 200 more lines (file has 500 lines; continue with offset=301)\n"),
+            "{}",
+            def.output.lines().last().unwrap_or_default()
+        );
+
+        // Explicit limit: 500 reads all 500 lines cleanly (within byte cap).
+        let all500 = read_file(&root, &json!({"path": "docs/f500.txt", "limit": 500}));
+        assert!(all500.ok, "{}", all500.output);
+        assert!(all500.output.contains("500 l500\n"));
+        assert!(!all500.output.contains("more lines"));
+
+        // Explicit limit above MAX_READ_LINES (800) clamps to 800 lines.
+        let capped = read_file(&root, &json!({"path": "docs/f900.txt", "limit": 1_200}));
+        assert!(capped.ok, "{}", capped.output);
+        assert!(capped.output.contains("800 r800\n"));
+        assert!(!capped.output.contains("801 r801\n"));
+        assert!(
+            capped.output.ends_with("… 100 more lines (file has 900 lines; continue with offset=801)\n"),
+            "{}",
+            capped.output.lines().last().unwrap_or_default()
+        );
+
+        // ReadCache matches omitted limit against DEFAULT_READ_LINES (300) so explicit limit: 500 misses.
+        let mut cache = ReadCache::new(&root);
+        let mut first = def;
+        cache.observe("read_file", &json!({"path": "docs/f500.txt"}), &mut first, false);
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f500.txt"})).is_some());
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f500.txt", "offset": 1, "limit": 300})).is_some());
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f500.txt", "offset": 1, "limit": 500})).is_none());
+
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6941,20 +7183,21 @@ mod tests {
     }
 
     /// The byte cap stops a read at the first line that would pass it, so
-    /// lines that fill MAX_READ_BYTES exactly are all shown.
+    /// lines that fill the default read byte cap exactly are all shown.
     #[test]
     fn a_read_that_fills_the_byte_cap_exactly_shows_every_line() {
         let root = temp_project();
+        let cap = OutputCaps::default().read_bytes();
         // A line shows as its number, a space, the line and a newline: 99
         // lines of one length, then a 100th sized to fill the cap exactly.
-        let line = "z".repeat(MAX_READ_BYTES / 100 - 4);
+        let line = "z".repeat(cap / 100 - 4);
         let used: usize = (1..100).map(|n| format!("{n} {line}\n").len()).sum();
-        let last = "z".repeat(MAX_READ_BYTES - used - "100 \n".len());
+        let last = "z".repeat(cap - used - "100 \n".len());
         std::fs::write(root.join("docs/full.txt"), format!("{line}\n").repeat(99) + &last + "\n").unwrap();
         let out = read_file(&root, &json!({"path": "docs/full.txt"}));
         assert!(out.ok, "{}", out.output);
         assert_eq!(out.output.lines().last(), Some(format!("100 {last}").as_str()), "the last line is shown");
-        assert_eq!(out.output.len(), MAX_READ_BYTES, "and nothing follows it");
+        assert_eq!(out.output.len(), cap, "and nothing follows it");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7023,6 +7266,79 @@ mod tests {
     }
 
     #[test]
+    fn read_cache_covers_subranges_eof_byte_caps_and_misses_extensions() {
+        let root = temp_project();
+        let long_path = root.join("docs/long.txt");
+        let long_text: String = (1..=300).map(|i| format!("row {i}\n")).collect();
+        std::fs::write(&long_path, &long_text).unwrap();
+        let mid_path = root.join("docs/mid120.txt");
+        let mid_text: String = (1..=120).map(|i| format!("m {i}\n")).collect();
+        std::fs::write(&mid_path, &mid_text).unwrap();
+        let wide_path = root.join("docs/wide.txt");
+        let wide_text: String = (1..=200).map(|i| format!("w{i:03} {}\n", "x".repeat(250))).collect();
+        std::fs::write(&wide_path, &wide_text).unwrap();
+        let empty_path = root.join("docs/empty.txt");
+        std::fs::write(&empty_path, "").unwrap();
+
+        let mut cache = ReadCache::new(&root);
+
+        // 1. Partial read 1..100 of 300-line file: exact repeat + strict subrange hit, extension misses.
+        let r_1_100 = json!({"path": "docs/long.txt", "offset": 1, "limit": 100});
+        let mut out = read_file(&root, &r_1_100);
+        assert!(out.ok && out.output.contains("200 more lines"), "{}", out.output);
+        cache.observe("read_file", &r_1_100, &mut out, false);
+        assert!(cache.lookup("read_file", &r_1_100).is_some(), "exact repeat hits");
+        let sub = cache.lookup("read_file", &json!({"path": "docs/long.txt", "offset": 20, "limit": 50}));
+        assert!(sub.as_ref().is_some_and(|o| o.output.contains("docs/long.txt (lines 1-100)")), "subrange 20..69 hits: {:?}", sub.map(|o| o.output));
+        assert!(cache.lookup("read_file", &json!({"path": "docs/long.txt", "offset": 50, "limit": 101})).is_none(), "extension 50..150 must miss");
+
+        // 2. Wider read 1..200 now covers 50..120 strictly.
+        let r_1_200 = json!({"path": "docs/long.txt", "offset": 1, "limit": 200});
+        let mut out200 = read_file(&root, &r_1_200);
+        cache.observe("read_file", &r_1_200, &mut out200, false);
+        let sub2 = cache.lookup("read_file", &json!({"path": "docs/long.txt", "offset": 50, "limit": 71}));
+        assert!(sub2.as_ref().is_some_and(|o| o.output.contains("docs/long.txt (lines 1-200)")), "1..200 covers 50..120");
+        // Concurrent batch observe deduplicates overlapping subrange against the earlier span.
+        let mut batch_sub = read_file(&root, &json!({"path": "docs/long.txt", "offset": 60, "limit": 40}));
+        cache.observe("read_file", &json!({"path": "docs/long.txt", "offset": 60, "limit": 40}), &mut batch_sub, false);
+        assert!(batch_sub.output.starts_with(UNCHANGED_READ_PREFIX), "batch overlapping read must stub: {}", batch_sub.output);
+
+        // 3. EOF coverage: 1..500 on 120-line file covers 80..120 (and 80..500), while past-EOF 121..130 misses.
+        let r_mid = json!({"path": "docs/mid120.txt", "offset": 1, "limit": 500});
+        let mut out_mid = read_file(&root, &r_mid);
+        assert!(out_mid.ok && !out_mid.output.contains("more lines"));
+        cache.observe("read_file", &r_mid, &mut out_mid, false);
+        assert!(cache.lookup("read_file", &json!({"path": "docs/mid120.txt", "offset": 80, "limit": 41})).is_some(), "EOF covers 80..120");
+        assert!(cache.lookup("read_file", &json!({"path": "docs/mid120.txt", "offset": 80, "limit": 500})).is_some(), "EOF covers 80..500");
+        assert!(cache.lookup("read_file", &json!({"path": "docs/mid120.txt", "offset": 121, "limit": 10})).is_none(), "past-EOF must miss");
+
+        // 4. Empty file hits repeat reads.
+        let r_empty = json!({"path": "docs/empty.txt"});
+        let mut out_empty = read_file(&root, &r_empty);
+        assert_eq!(out_empty.output, "(empty file)");
+        cache.observe("read_file", &r_empty, &mut out_empty, false);
+        assert!(cache.lookup("read_file", &r_empty).is_some_and(|o| o.output.contains("(empty)")));
+
+        // 5. Byte-capped read: exact repeat and inner subrange hit; shifted offset that can reach further misses.
+        let r_wide = json!({"path": "docs/wide.txt"});
+        let mut out_wide = read_file(&root, &r_wide);
+        assert!(out_wide.ok && out_wide.output.contains("output limit reached at line"), "{}", out_wide.output);
+        cache.observe("read_file", &r_wide, &mut out_wide, false);
+        assert!(cache.lookup("read_file", &r_wide).is_some(), "exact repeat of byte-capped read hits");
+        assert!(cache.lookup("read_file", &json!({"path": "docs/wide.txt", "offset": 5, "limit": 10})).is_some(), "subrange within byte-capped read hits");
+        assert!(cache.lookup("read_file", &json!({"path": "docs/wide.txt", "offset": 20, "limit": 100})).is_none(), "shifted offset past byte cap must miss");
+
+        // 6. Edit invalidates only the edited path, leaving other paths cached.
+        let mut edit_out = edit_file(&root, &json!({"path": "docs/long.txt", "old_string": "row 1\n", "new_string": "ROW 1\n"}));
+        assert!(edit_out.ok);
+        cache.observe("edit_file", &json!({"path": "docs/long.txt"}), &mut edit_out, true);
+        assert!(cache.lookup("read_file", &r_1_200).is_none(), "edited file invalidated");
+        assert!(cache.lookup("read_file", &json!({"path": "docs/mid120.txt", "offset": 80, "limit": 41})).is_some(), "unedited file stays cached");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn read_cache_invalidates_on_same_size_same_mtime_external_edit() {
         let root = temp_project();
         let file = root.join("docs/same.txt");
@@ -7036,12 +7352,18 @@ mod tests {
         cache.observe("read_file", &args, &mut first, false);
         assert!(cache.lookup("read_file", &args).is_some());
 
+        // Non-inspect bash (e.g. `echo hi`, `pytest`) preserves warm ReadCache entries.
+        let mut bash_ok = ToolOutcome::ok("hi\n".into());
+        cache.observe("bash", &json!({"command": "echo hi"}), &mut bash_ok, true);
+        assert!(cache.lookup("read_file", &args).is_some(), "ReadCache must stay warm across non-modifying bash");
+
         // Overwrite with equal-length bytes and restore the exact prior mtime.
         std::fs::write(&file, "omega\n").unwrap();
         std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(orig_mtime).unwrap();
         let meta = std::fs::metadata(&file).unwrap();
         assert_eq!(meta.len(), 6);
         assert_eq!(meta.modified().unwrap(), orig_mtime);
+        cache.observe("bash", &json!({"command": "printf 'omega\\n' > docs/same.txt"}), &mut bash_ok, true);
 
         assert!(
             cache.lookup("read_file", &args).is_none(),
@@ -7088,6 +7410,74 @@ mod tests {
         // 3. Queued batch lookup re-check detects external edit before returning the cached stub.
         std::fs::write(&file, "version 4\n").unwrap();
         assert!(!file_matches_stamp(&canon, stamp), "pre-dispatch stamp recheck must miss after external edit");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn spill_preview_surfaces_middle_failure_highlights_within_preview_budget() {
+        let root = temp_project();
+        let log_path = root.join("cmd.log");
+        let mut head = String::new();
+        for i in 1..=80 {
+            head.push_str(&format!("collecting test_head_{i:03} ... ok\n"));
+        }
+        let mut middle = String::new();
+        for i in 1..=250 {
+            middle.push_str(&format!("running test_mid_{i:03} ... passed\n"));
+        }
+        middle.push_str("  FAILED test_foo\n");
+        middle.push_str("  FAILED test_foo\n");
+        middle.push_str("  AssertionError: expected 42\n");
+        middle.push_str("\x1b[31merror[E0308]: mismatched types\x1b[0m\n");
+        for i in 251..=500 {
+            middle.push_str(&format!("running test_mid_{i:03} ... passed\n"));
+        }
+        let mut tail = String::new();
+        for i in 1..=80 {
+            tail.push_str(&format!("cleanup step_{i:03} ... done\n"));
+        }
+        let full = format!("{head}{middle}{tail}");
+        std::fs::write(&log_path, &full).unwrap();
+
+        let output = rendered_output(
+            stream(full.len() as u64, head.as_bytes(), tail.as_bytes()),
+            stream(0, b"", b""),
+            Some(log_path.clone()),
+            false,
+        );
+        let max_bytes = 8_000;
+        let preview_cap = max_bytes / PREVIEW_DIVISOR;
+        let (rendered, truncated) = render_process_output(&output, max_bytes);
+        assert!(truncated);
+        let (notice, body) = rendered.split_once('\n').unwrap();
+        assert!(notice.contains("bounded output log saved to"), "{notice}");
+        assert!(body.len() <= preview_cap, "body {} > preview_cap {preview_cap}", body.len());
+        assert!(body.contains("[failure highlights]\n"), "{body}");
+        assert_eq!(body.matches("FAILED test_foo").count(), 1, "duplicate failure line must be deduplicated: {body}");
+        assert!(body.contains("AssertionError: expected 42"), "{body}");
+        assert!(body.contains("error[E0308]: mismatched types"), "{body}");
+        assert!(!body.contains('\x1b'), "ANSI must be stripped from highlights: {body:?}");
+        // Highlights sit between head and tail.
+        let head_pos = body.find("collecting test_head_001").unwrap();
+        let hl_pos = body.find("[failure highlights]").unwrap();
+        let tail_pos = body.find("cleanup step_080").unwrap();
+        assert!(head_pos < hl_pos && hl_pos < tail_pos, "{body}");
+
+        // Clean log with zero failure markers emits no `[failure highlights]` section.
+        let clean_log = root.join("clean.log");
+        let clean = format!("{head}{}", "all good\n".repeat(400));
+        std::fs::write(&clean_log, &clean).unwrap();
+        let clean_out = rendered_output(
+            stream(clean.len() as u64, head.as_bytes(), tail.as_bytes()),
+            stream(0, b"", b""),
+            Some(clean_log),
+            false,
+        );
+        let (clean_rendered, _) = render_process_output(&clean_out, max_bytes);
+        let (_, clean_body) = clean_rendered.split_once('\n').unwrap();
+        assert!(clean_body.len() <= preview_cap);
+        assert!(!clean_body.contains("[failure highlights]"), "{clean_body}");
 
         let _ = std::fs::remove_dir_all(root);
     }

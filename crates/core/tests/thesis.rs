@@ -852,7 +852,7 @@ async fn cacheable_share_case(gate: &str, wire: WireApi, ratchet: f64, billed_ra
     // 1,300 under it: a prompt a few kilobytes longer compacts at the same
     // request, once.
     for i in 0..14 {
-        let body: String = (0..12).map(|l| format!("pub fn item_{i}_{l}() -> u32 {{ {l} }}\n")).collect();
+        let body: String = (0..16).map(|l| format!("pub fn item_{i}_{l}() -> u32 {{ {l} }}\n")).collect();
         std::fs::write(project.join(format!("f{i}.rs")), body).unwrap();
     }
     let large: String = (0..300).map(|l| format!("pub const LARGE_{l}: &str = \"{l:04}\";\n")).collect();

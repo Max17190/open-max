@@ -554,6 +554,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
     std::fs::write(project.join("b.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(project.join("c.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
     let project = project.canonicalize().unwrap();
 
     let batch_calls = |items: &[(&str, &str, Value)]| -> Value {
@@ -580,8 +581,11 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         call("r1", "read_file", json!({ "path": "a.txt" })),
         // 2. Repeated unchanged read of a.txt -> compact stub.
         call("r2", "read_file", json!({ "path": "a.txt" })),
-        // 3. Different offset/limit on a.txt -> full text for that window.
+        // 3. Subrange of already-covered a.txt -> compact stub.
         call("r3", "read_file", json!({ "path": "a.txt", "offset": 2, "limit": 2 })),
+        // 3b. Partial read of c.txt followed by extending window -> full text for extension.
+        call("rc1", "read_file", json!({ "path": "c.txt", "offset": 1, "limit": 2 })),
+        call("rc2", "read_file", json!({ "path": "c.txt", "offset": 2, "limit": 3 })),
         // 4. Inspect bash does NOT invalidate ReadCache.
         call("b_ls", "bash", json!({ "command": "ls -la" })),
         call("r4", "read_file", json!({ "path": "a.txt" })),
@@ -594,9 +598,12 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
             ("br_b1", "read_file", json!({ "path": "b.txt" })),
             ("br_b2", "read_file", json!({ "path": "b.txt" })),
         ]),
-        // 7. Non-inspect bash invalidates entire cache -> next read of b.txt returns full text.
+        // 7. Non-inspect bash that does not touch b.txt keeps ReadCache warm;
+        //    bash that modifies b.txt invalidates it via on-disk SHA-256 verification.
         call("b_chk", "bash", json!({ "command": "true" })),
         call("r6", "read_file", json!({ "path": "b.txt" })),
+        call("b_mut", "bash", json!({ "command": "printf 'ONE\\ntwo\\n' > b.txt" })),
+        call("r7", "read_file", json!({ "path": "b.txt" })),
         text("all done"),
     ])
     .await;
@@ -623,7 +630,13 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         reply("r2"),
         "[unchanged: a.txt (lines 1-3) is already in context above; edit directly or pass a different offset/limit]"
     );
-    assert_eq!(reply("r3"), "2 beta\n3 gamma\n");
+    assert!(
+        reply("r3").starts_with("[unchanged: a.txt (lines 1-3)"),
+        "covered subrange of full file must dedup: {}",
+        reply("r3")
+    );
+    assert!(reply("rc1").starts_with("1 l1\n2 l2\n"), "partial read returns lines 1-2: {}", reply("rc1"));
+    assert!(reply("rc2").starts_with("2 l2\n3 l3\n4 l4\n"), "extending window past cached end must return full text: {}", reply("rc2"));
     assert!(reply("r4").starts_with("[unchanged: a.txt (lines 1-3)"), "inspect bash must keep cache: {}", reply("r4"));
     assert_eq!(reply("r5"), "1 alpha\n2 BETA\n3 gamma\n", "edit must invalidate cache");
     assert!(reply("br_a").starts_with("[unchanged: a.txt (lines 1-3)"), "batch hit on cached a.txt: {}", reply("br_a"));
@@ -633,7 +646,12 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         "[unchanged: b.txt (lines 1-2) is already in context above; edit directly or pass a different offset/limit]",
         "duplicate read in same batch returns stub"
     );
-    assert_eq!(reply("r6"), "1 one\n2 two\n", "non-inspect bash must clear cache");
+    assert!(
+        reply("r6").starts_with("[unchanged: b.txt (lines 1-2)"),
+        "non-modifying bash must keep ReadCache warm: {}",
+        reply("r6")
+    );
+    assert_eq!(reply("r7"), "1 ONE\n2 two\n", "bash file modification must invalidate via SHA-256");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -643,13 +661,13 @@ async fn post_compaction_reread_returns_full_contents_again() {
     std::fs::create_dir_all(&project).unwrap();
     let big: String = (1..=200).map(|i| format!("line_{i:03} {}\n", "x".repeat(45))).collect();
     std::fs::write(project.join("a.txt"), "keep me\n").unwrap();
-    for i in 1..=4 {
+    for i in 1..=5 {
         std::fs::write(project.join(format!("big{i}.txt")), &big).unwrap();
     }
     let project = project.canonicalize().unwrap();
 
-    // Small context window (12288) triggers one clean compaction after reading big1..big4
-    // (protected tail big3+big4 stays well under budget), clearing ReadCache so reading
+    // Small context window (12288) triggers one clean compaction after reading big1..big5
+    // (protected tail big4+big5 stays well under budget), clearing ReadCache so reading
     // a.txt again after the cut returns full contents.
     let (url, bodies) = recording_endpoint(vec![
         call("r_a1", "read_file", json!({ "path": "a.txt" })),
@@ -658,6 +676,7 @@ async fn post_compaction_reread_returns_full_contents_again() {
         call("r_b2", "read_file", json!({ "path": "big2.txt" })),
         call("r_b3", "read_file", json!({ "path": "big3.txt" })),
         call("r_b4", "read_file", json!({ "path": "big4.txt" })),
+        call("r_b5", "read_file", json!({ "path": "big5.txt" })),
         // Compaction notes reply (plain text)
         text("Changed: none. Open: re-read a.txt."),
         call("r_a3", "read_file", json!({ "path": "a.txt" })),
