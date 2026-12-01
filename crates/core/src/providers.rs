@@ -972,6 +972,12 @@ pub(crate) fn route_supports_effort_updates(wire: WireApi, model: &str, chatgpt:
     !chatgpt && EFFORT_UPDATES.iter().any(|(w, prefix)| *w == wire && model.starts_with(prefix))
 }
 
+/// Whether a Responses API model accepts OpenAI's `text.verbosity` control.
+pub(crate) fn route_supports_text_verbosity(model: &str) -> bool {
+    let model = model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    model.starts_with("gpt-5") || model.starts_with("gpt-6")
+}
+
 /// Reasoning effort levels a route takes where its server refuses the others
 /// with a 400 once the request is spent: host, model id prefix, as in
 /// `CACHE_ROUTES`, then the levels. xAI documents low to xhigh for grok-4.5
