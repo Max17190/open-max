@@ -134,6 +134,17 @@ pub struct DiffInfo {
 }
 
 #[derive(Clone)]
+pub(crate) struct ReadSnapshot {
+    lines: Vec<String>,
+    start_line: usize,
+    end_line: usize,
+    total_lines: usize,
+    hit_eof: bool,
+    byte_capped: bool,
+    is_empty: bool,
+}
+
+#[derive(Clone)]
 #[derive(Default)]
 pub struct ToolOutcome {
     pub ok: bool,
@@ -151,6 +162,9 @@ pub struct ToolOutcome {
     /// Content SHA-256 captured directly from the bytes `read_file` read, so
     /// `ReadCache::observe` never stamps stale output onto a concurrently modified file.
     pub(crate) read_stamp: Option<[u8; 32]>,
+    /// Exact lines and window metadata captured alongside `read_stamp` for
+    /// interval-overlap and post-edit diff-aware `ReadCache` rendering.
+    pub(crate) read_snapshot: Option<ReadSnapshot>,
 }
 
 impl ToolOutcome {
@@ -183,6 +197,7 @@ impl ToolOutcome {
             process_truncated: truncated,
             images: Vec::new(),
             read_stamp: None,
+            read_snapshot: None,
         }
     }
 }
@@ -197,13 +212,248 @@ pub fn is_mutating(name: &str) -> bool {
 pub const TOOL_NAMES: &[&str] =
     &["list_dir", "read_file", "write_file", "edit_file", "glob", "grep", "bash"];
 
+const MAX_BASH_COMMANDS: usize = 8;
+
+/// Optional shell verification command attached to `write_file` or `edit_file`.
+pub(crate) fn verify_command(args: &Value) -> Option<&str> {
+    args["verify"].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Parse `command` and/or `commands` on a `bash` tool call.
+pub(crate) fn parse_bash_commands(args: &Value) -> Result<Vec<String>, String> {
+    let single = args["command"].as_str();
+    if args["commands"].is_null() {
+        return match single {
+            Some(cmd) => Ok(vec![cmd.to_string()]),
+            None => Err("missing required argument: command".into()),
+        };
+    }
+    let bad = || "commands must be a non-empty list of shell command strings".to_string();
+    let raw: Vec<Value> = match &args["commands"] {
+        Value::Array(items) => items.clone(),
+        Value::String(text) => serde_json::from_str(text).map_err(|_| bad())?,
+        _ => return Err(bad()),
+    };
+    let mut list = Vec::with_capacity(raw.len() + usize::from(single.is_some()));
+    if let Some(cmd) = single.filter(|s| !s.trim().is_empty()) {
+        list.push(cmd.to_string());
+    }
+    for (i, item) in raw.iter().enumerate() {
+        let Some(cmd) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+            return Err(format!("commands[{i}] must be a non-empty string"));
+        };
+        list.push(cmd.to_string());
+    }
+    if list.is_empty() {
+        return Err(bad());
+    }
+    if list.len() > MAX_BASH_COMMANDS {
+        return Err(format!("commands accepts at most {MAX_BASH_COMMANDS} commands per call (got {})", list.len()));
+    }
+    Ok(list)
+}
+
+/// Parse `edit_file` targets from top-level `path` and/or `files: [{path, edits|old_string,new_string}]`.
+fn parse_edit_file_entries(args: &Value) -> Result<Vec<Value>, String> {
+    if args["files"].is_null() {
+        return Ok(vec![args.clone()]);
+    }
+    let bad = || "files must be a non-empty list of {path, edits} objects".to_string();
+    let items: Vec<Value> = match &args["files"] {
+        Value::Array(arr) => arr.clone(),
+        Value::String(text) => serde_json::from_str(text).map_err(|_| bad())?,
+        _ => return Err(bad()),
+    };
+    let mut entries = Vec::with_capacity(items.len() + 1);
+    if file_path_arg(args).is_some() {
+        entries.push(args.clone());
+    }
+    for (i, item) in items.into_iter().enumerate() {
+        if !item.is_object() {
+            return Err(format!("files[{i}] must be an object with path and edits"));
+        }
+        entries.push(item);
+    }
+    if entries.is_empty() {
+        return Err(bad());
+    }
+    Ok(entries)
+}
+
+/// Target file paths named by a `write_file` or `edit_file` (including `files` entries).
+pub(crate) fn edit_target_paths(args: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(p) = file_path_arg(args) {
+        paths.push(p.to_string());
+    }
+    let items: Option<Vec<Value>> = match &args["files"] {
+        Value::Array(arr) => Some(arr.clone()),
+        Value::String(text) => serde_json::from_str(text).ok(),
+        _ => None,
+    };
+    if let Some(items) = items {
+        for item in items {
+            if let Some(p) = file_path_arg(&item) {
+                paths.push(p.to_string());
+            }
+        }
+    }
+    paths
+}
+
+/// Best-effort list of shell commands carried by a `bash` call (or `verify` on edit/write).
+pub(crate) fn bash_commands_for_notes(args: &Value) -> Vec<String> {
+    if let Ok(cmds) = parse_bash_commands(args) {
+        return cmds;
+    }
+    args["command"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default()
+}
+
+/// True when a call carries a shell command (`bash` `command`/`commands`, or `edit_file`/`write_file` `verify`).
+pub(crate) fn ran_shell_command(name: &str, args: &Value) -> bool {
+    match name {
+        "bash" => args["command"].is_string() || args["commands"].is_array() || args["commands"].is_string(),
+        "edit_file" | "write_file" => verify_command(args).is_some(),
+        _ => false,
+    }
+}
+
+fn permission_rank(decision: &crate::permissions::PermissionDecision) -> u8 {
+    use crate::permissions::PermissionDecision;
+    match decision {
+        PermissionDecision::Deny { .. } => 3,
+        PermissionDecision::Ask => 2,
+        PermissionDecision::Default => 1,
+        PermissionDecision::Allow => 0,
+    }
+}
+
+fn combine_permission(
+    a: crate::permissions::PermissionDecision,
+    b: crate::permissions::PermissionDecision,
+) -> crate::permissions::PermissionDecision {
+    if permission_rank(&b) > permission_rank(&a) { b } else { a }
+}
+
+/// Evaluate `permissions` across compound `files`, `commands`, and `verify` sub-actions,
+/// keeping the most restrictive decision (`Deny > Ask > Default > Allow`) so compound
+/// parameters can never bypass path or bash rules.
+pub(crate) fn evaluate_permissions(
+    permissions: &crate::permissions::TurnPermissions,
+    name: &str,
+    args: &Value,
+) -> crate::permissions::PermissionDecision {
+    match name {
+        "bash" if !args["commands"].is_null() => match parse_bash_commands(args) {
+            Ok(cmds) => {
+                let mut iter = cmds.into_iter().map(|cmd| permissions.evaluate("bash", &json!({"command": cmd})));
+                let first = iter.next().unwrap_or(crate::permissions::PermissionDecision::Default);
+                iter.fold(first, combine_permission)
+            }
+            Err(_) => permissions.evaluate("bash", args),
+        },
+        "edit_file" if !args["files"].is_null() || verify_command(args).is_some() => {
+            let mut decision = match parse_edit_file_entries(args) {
+                Ok(entries) => {
+                    let mut iter = entries.iter().map(|entry| permissions.evaluate("edit_file", entry));
+                    let first = iter.next().unwrap_or(crate::permissions::PermissionDecision::Default);
+                    iter.fold(first, combine_permission)
+                }
+                Err(_) => permissions.evaluate("edit_file", args),
+            };
+            if let Some(verify) = verify_command(args) {
+                decision = combine_permission(decision, permissions.evaluate("bash", &json!({"command": verify})));
+            }
+            decision
+        }
+        "write_file" if verify_command(args).is_some() => {
+            let file_dec = permissions.evaluate("write_file", args);
+            let bash_dec = permissions.evaluate("bash", &json!({"command": verify_command(args).unwrap()}));
+            combine_permission(file_dec, bash_dec)
+        }
+        _ => permissions.evaluate(name, args),
+    }
+}
+
+/// Run `hooks.pre_tool_use` across compound `files`, `commands`, and `verify` sub-actions
+/// while preserving exact single invocation for plain single-action calls.
+pub(crate) async fn pre_tool_use_checked(
+    hooks: &crate::hooks::Hooks,
+    session_id: &str,
+    name: &str,
+    args: &Value,
+    cwd: &Path,
+    cancel: &Arc<CancelToken>,
+) -> crate::hooks::PreToolResult {
+    use crate::hooks::PreToolResult;
+    match name {
+        "bash" if !args["commands"].is_null() => match parse_bash_commands(args) {
+            Ok(cmds) => {
+                for cmd in cmds {
+                    let res = hooks.pre_tool_use(session_id, "bash", &json!({"command": cmd}), cwd, cancel).await;
+                    if !matches!(res, PreToolResult::Allow) {
+                        return res;
+                    }
+                }
+                PreToolResult::Allow
+            }
+            Err(_) => hooks.pre_tool_use(session_id, "bash", args, cwd, cancel).await,
+        },
+        "edit_file" if !args["files"].is_null() || verify_command(args).is_some() => {
+            match parse_edit_file_entries(args) {
+                Ok(entries) => {
+                    for entry in &entries {
+                        let res = hooks.pre_tool_use(session_id, "edit_file", entry, cwd, cancel).await;
+                        if !matches!(res, PreToolResult::Allow) {
+                            return res;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let res = hooks.pre_tool_use(session_id, "edit_file", args, cwd, cancel).await;
+                    if !matches!(res, PreToolResult::Allow) {
+                        return res;
+                    }
+                }
+            }
+            if let Some(verify) = verify_command(args) {
+                return hooks.pre_tool_use(session_id, "bash", &json!({"command": verify}), cwd, cancel).await;
+            }
+            PreToolResult::Allow
+        }
+        "write_file" if verify_command(args).is_some() => {
+            let res = hooks.pre_tool_use(session_id, "write_file", args, cwd, cancel).await;
+            if !matches!(res, PreToolResult::Allow) {
+                return res;
+            }
+            hooks.pre_tool_use(session_id, "bash", &json!({"command": verify_command(args).unwrap()}), cwd, cancel).await
+        }
+        _ => hooks.pre_tool_use(session_id, name, args, cwd, cancel).await,
+    }
+}
+
 /// One-line human summary of a call, shown in approval prompts and tool cards.
 pub fn summarize_call(name: &str, args: &Value) -> String {
+    let with_verify = |base: String| match verify_command(args) {
+        Some(v) => format!("{base} && verify: {v}"),
+        None => base,
+    };
     match name {
-        "bash" => args["command"].as_str().unwrap_or("?").to_string(),
-        "write_file" | "edit_file" | "read_file" | "list_dir" => {
-            args["path"].as_str().unwrap_or("?").to_string()
+        "bash" => {
+            if !args["commands"].is_null() {
+                if let Ok(cmds) = parse_bash_commands(args) {
+                    return cmds.join("; ");
+                }
+            }
+            args["command"].as_str().unwrap_or("?").to_string()
         }
+        "write_file" => with_verify(args["path"].as_str().unwrap_or("?").to_string()),
+        "edit_file" => {
+            let paths = edit_target_paths(args);
+            let base = if paths.is_empty() { "?".to_string() } else { paths.join(", ") };
+            with_verify(base)
+        }
+        "read_file" | "list_dir" => args["path"].as_str().unwrap_or("?").to_string(),
         "glob" | "grep" => args["pattern"].as_str().unwrap_or("?").to_string(),
         _ => String::new(),
     }
@@ -212,9 +462,9 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
 /// Bash tool description carrying the `openmax --spec` / `--check` extension pointer
 /// here instead of the system prompt so first-turn reasoning is unaffected.
 #[cfg(target_os = "linux")]
-pub(crate) const BASH_DESCRIPTION: &str = "Run a shell command in the project root. Background jobs end with the call; setsid keeps one. Extend Open Max: openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent> prints a contract; openmax --check verifies.";
+pub(crate) const BASH_DESCRIPTION: &str = "Run shell cmd(s) in root; bg ends with call, setsid keeps one. openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent>; openmax --check.";
 #[cfg(not(target_os = "linux"))]
-pub(crate) const BASH_DESCRIPTION: &str = "Run a shell command in the project root. Background processes end with the call; tmux keeps one. Extend Open Max: openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent> prints a contract; openmax --check verifies.";
+pub(crate) const BASH_DESCRIPTION: &str = "Run shell cmd(s) in root; bg ends with call, tmux keeps one. openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent>; openmax --check.";
 
 /// Set when the loaded settings turn `image_input` on: the read_file entry
 /// of every tools array built after says it shows images. Off, the array is
@@ -222,6 +472,11 @@ pub(crate) const BASH_DESCRIPTION: &str = "Run a shell command in the project ro
 pub static IMAGE_INPUT: AtomicBool = AtomicBool::new(false);
 pub(crate) const READ_FILE_DESCRIPTION: &str = "Read a file as numbered lines.";
 pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read a file as numbered lines. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
+
+/// Keys included in the compact approval card detail preview.
+pub(crate) const APPROVAL_DETAIL_KEYS: &[&str] = &[
+    "path", "files", "command", "commands", "verify", "old_string", "new_string", "edits", "content", "pattern", "glob",
+];
 
 /// Tool schemas in the OpenAI `tools` wire format. Kept deliberately small and
 /// strict — small local models do much better with fewer, simpler parameters.
@@ -235,13 +490,13 @@ pub fn tool_schemas() -> &'static Value {
             json!({"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": req}}})
         };
         Value::Array(vec![
-            t("list_dir", "List a directory.", json!({"path": s()}), &["path"]),
+            t("list_dir", "List dir.", json!({"path": s()}), &["path"]),
             t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "offset": {"type": "integer", "description": "1-based"}, "limit": i()}), &["path"]),
-            t("write_file", "Create/rewrite a file; prefer edit_file.", json!({"path": s(), "content": s()}), &["path", "content"]),
-            t("edit_file", "Replace old_string with new_string (unique unless replace_all); atomic.", json!({"path": s(), "edits": {"type": "array", "items": {"type": "object", "properties": {"old_string": s(), "new_string": s(), "replace_all": b()}, "required": ["old_string", "new_string"]}}}), &["path", "edits"]),
-            t("glob", "Glob files, newest first, e.g. **/*.rs", json!({"pattern": s()}), &["pattern"]),
-            t("grep", "Regex search in files.", json!({"pattern": {"type": "string", "description": "Rust regex"}, "path": s(), "glob": s(), "context": {"type": "integer", "description": "0-5"}, "files_only": b()}), &["pattern"]),
-            t("bash", BASH_DESCRIPTION, json!({"command": s(), "timeout_secs": {"type": "integer", "description": format!("Default {BASH_DEFAULT_TIMEOUT_SECS}, max {BASH_MAX_TIMEOUT_SECS}")}}), &["command"]),
+            t("write_file", "Write; prefer edit_file; verify cmd.", json!({"path": s(), "content": s(), "verify": s()}), &["path", "content"]),
+            t("edit_file", "Atomic edit; files:[{path,edits}]; verify.", json!({"path": s(), "edits": {"type": "array", "items": {"type": "object", "properties": {"old_string": s(), "new_string": s(), "replace_all": b()}, "required": ["old_string", "new_string"]}}, "files": {"type": "array", "items": {"type": "object"}}, "verify": s()}), &[]),
+            t("glob", "Glob, newest first.", json!({"pattern": s()}), &["pattern"]),
+            t("grep", "Regex search.", json!({"pattern": s(), "path": s(), "glob": s(), "context": i(), "files_only": b()}), &["pattern"]),
+            t("bash", BASH_DESCRIPTION, json!({"command": s(), "commands": {"type": "array", "items": s()}, "fail_fast": b(), "timeout_secs": {"type": "integer", "description": format!("Default {BASH_DEFAULT_TIMEOUT_SECS}, max {BASH_MAX_TIMEOUT_SECS}")}}), &[]),
         ])
     })
 }
@@ -263,6 +518,35 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err(format!("not a directory: {rel}"));
     }
     Ok(canon)
+}
+
+/// Read-only path resolver for `read_file`: admits paths under the project root
+/// plus absolute files strictly inside canonicalized `<temp_dir>/openmax-check`
+/// or `<temp_dir>/openmax-scratch` (with full symlink-escape checks).
+fn resolve_readable(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    match resolve(root, rel) {
+        Ok(canon) => Ok(canon),
+        Err(err) => {
+            let trimmed = rel.trim();
+            let raw = Path::new(trimmed);
+            if !raw.is_absolute() {
+                return Err(err);
+            }
+            let (canon, names_dir) = canonical_target(raw.to_path_buf())?;
+            let Ok(temp_canon) = std::env::temp_dir().canonicalize() else {
+                return Err(err);
+            };
+            let allowed = [temp_canon.join("openmax-check"), temp_canon.join("openmax-scratch")];
+            if !allowed.iter().any(|dir| canon.starts_with(dir) && canon != *dir) {
+                return Err(err);
+            }
+            let os_refuses = std::fs::metadata(raw).is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory);
+            if os_refuses || (names_dir && !canon.is_dir()) {
+                return Err(format!("not a directory: {trimmed}"));
+            }
+            Ok(canon)
+        }
+    }
 }
 
 /// Canonicalize the deepest existing ancestor of `path` (following dangling
@@ -334,40 +618,291 @@ fn file_path_arg(args: &Value) -> Option<&str> {
 /// Prefix emitted for deduplicated unchanged `read_file` results in a turn.
 pub(crate) const UNCHANGED_READ_PREFIX: &str = "[unchanged: ";
 
-const MAX_READ_CACHE_SPANS_PER_PATH: usize = 16;
+const READ_CACHE_NARROW_LINES: usize = 60;
+const READ_CACHE_OVERLAP_COLLAPSE_MIN: usize = 20;
+const READ_CACHE_OVERLAP_CONTEXT: usize = 3;
+const READ_CACHE_DIFF_CONTEXT: usize = 12;
+const READ_CACHE_DIFF_COLLAPSE_MIN: usize = 25;
+const MAX_READ_CACHE_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
-struct ReadCacheEntry {
-    stamp: [u8; 32],
-    req_offset: usize,
-    req_limit: usize,
-    start_line: usize,
-    end_line: usize,
+type PostEditBase = (Vec<String>, Vec<(usize, usize)>);
+
+#[derive(Default)]
+struct CachedFile {
+    sha256: Option<[u8; 32]>,
+    shown_line_intervals: Vec<(usize, usize)>,
+    lines: Vec<String>,
+    total_lines: usize,
+    is_empty: bool,
     hit_eof: bool,
-    byte_capped: bool,
-    range: String,
+    /// `(start_line, end_line, req_limit)` for byte-capped reads.
+    byte_capped_starts: Vec<(usize, usize, usize)>,
+    /// `(offset, limit)` requests already shown for this stamp, so exact batch duplicates dedup.
+    seen_requests: Vec<(usize, usize)>,
+    /// Last-shown `(lines, shown_line_intervals)` preserved across edits for diff-aware re-reads.
+    post_edit_base: Option<PostEditBase>,
 }
 
-impl ReadCacheEntry {
-    fn covers(&self, offset: usize, req_end: usize) -> bool {
-        if self.start_line > offset {
-            return false;
-        }
-        if self.hit_eof {
-            self.end_line == 0 || offset <= self.end_line
-        } else {
-            req_end <= self.end_line || (self.byte_capped && offset == self.start_line)
-        }
+fn format_line_range(start: usize, end: usize) -> String {
+    if start == end {
+        format!("line {start}")
+    } else {
+        format!("lines {start}-{end}")
     }
 }
 
-/// Tracks completed text-only `read_file` results in the active context window
-/// so unchanged repeat or covered-subrange reads return a compact stub until
-/// modified or compacted.
+fn merge_interval(intervals: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start == 0 || end < start {
+        return;
+    }
+    intervals.push((start, end));
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (a, b) in intervals.drain(..) {
+        match merged.last_mut() {
+            Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    *intervals = merged;
+}
+
+fn intervals_contain(intervals: &[(usize, usize)], line: usize) -> bool {
+    intervals.iter().any(|&(a, b)| a <= line && line <= b)
+}
+
+fn covering_interval(intervals: &[(usize, usize)], start: usize, end: usize) -> Option<(usize, usize)> {
+    intervals.iter().copied().find(|&(a, b)| a <= start && end <= b)
+}
+
+fn overlap_lines(intervals: &[(usize, usize)], start: usize, end: usize) -> usize {
+    if end < start {
+        return 0;
+    }
+    intervals
+        .iter()
+        .map(|&(a, b)| {
+            let lo = a.max(start);
+            let hi = b.min(end);
+            if lo <= hi { hi - lo + 1 } else { 0 }
+        })
+        .sum()
+}
+
+fn read_output_trailer(output: &str) -> Option<&str> {
+    let last = output.trim_end_matches('\n').rsplit('\n').next()?;
+    last.starts_with("… ").then_some(last)
+}
+
+fn collapse_unchanged_overlap(
+    lines: &[String],
+    shown: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    trailer: Option<&str>,
+) -> Option<String> {
+    let span_len = end.saturating_sub(start).saturating_add(1);
+    if span_len <= READ_CACHE_NARROW_LINES || end > lines.len() {
+        return None;
+    }
+    let overlap = overlap_lines(shown, start, end);
+    if overlap.saturating_mul(2) < span_len {
+        return None;
+    }
+    let unseen: Vec<bool> = (start..=end).map(|ln| !intervals_contain(shown, ln)).collect();
+    if unseen.iter().all(|&u| !u) {
+        return None;
+    }
+    let mut keep = vec![false; span_len];
+    for (i, &is_unseen) in unseen.iter().enumerate() {
+        if is_unseen {
+            let lo = i.saturating_sub(READ_CACHE_OVERLAP_CONTEXT);
+            let hi = (i + READ_CACHE_OVERLAP_CONTEXT).min(span_len - 1);
+            for slot in &mut keep[lo..=hi] {
+                *slot = true;
+            }
+        }
+    }
+    render_collapsed_window(
+        lines,
+        start,
+        &keep,
+        READ_CACHE_OVERLAP_COLLAPSE_MIN,
+        " unchanged since earlier read",
+        trailer,
+    )
+}
+
+fn collapse_post_edit_diff(
+    old_lines: &[String],
+    old_shown: &[(usize, usize)],
+    new_lines: &[String],
+    start: usize,
+    end: usize,
+    trailer: Option<&str>,
+) -> Option<String> {
+    let span_len = end.saturating_sub(start).saturating_add(1);
+    if span_len <= READ_CACHE_NARROW_LINES || end > new_lines.len() || old_lines.is_empty() || old_shown.is_empty() {
+        return None;
+    }
+    let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+    let new_refs: Vec<&str> = new_lines.iter().map(String::as_str).collect();
+    let deadline = Instant::now() + DIFF_BUDGET;
+    let diff = TextDiff::configure().deadline(deadline).diff_slices(&old_refs, &new_refs);
+    if Instant::now() > deadline {
+        return None;
+    }
+    let mut matched_shown = vec![false; new_lines.len()];
+    let mut changed = vec![false; new_lines.len()];
+    for op in diff.ops() {
+        match op.tag() {
+            DiffTag::Equal => {
+                let (old_r, new_r) = (op.old_range(), op.new_range());
+                for (oi, ni) in old_r.zip(new_r) {
+                    if intervals_contain(old_shown, oi + 1) {
+                        matched_shown[ni] = true;
+                    }
+                }
+            }
+            DiffTag::Insert | DiffTag::Replace => {
+                for ni in op.new_range() {
+                    changed[ni] = true;
+                }
+            }
+            DiffTag::Delete => {
+                let at = op.new_range().start;
+                if at < new_lines.len() {
+                    changed[at] = true;
+                }
+                if let Some(prev) = at.checked_sub(1).filter(|&p| p < new_lines.len()) {
+                    changed[prev] = true;
+                }
+            }
+        }
+    }
+    let slice_start = start - 1;
+    let matched = (slice_start..end).filter(|&idx| matched_shown[idx]).count();
+    if matched.saturating_mul(100) < span_len.saturating_mul(70) {
+        return None;
+    }
+    let mut keep = vec![false; span_len];
+    for (idx, &is_changed) in changed.iter().enumerate() {
+        if !is_changed {
+            continue;
+        }
+        let lo = idx.saturating_sub(READ_CACHE_DIFF_CONTEXT);
+        let hi = idx.saturating_add(READ_CACHE_DIFF_CONTEXT).min(new_lines.len().saturating_sub(1));
+        let w_lo = lo.max(slice_start);
+        let w_hi = hi.min(end - 1);
+        if w_lo <= w_hi {
+            for slot in &mut keep[(w_lo - slice_start)..=(w_hi - slice_start)] {
+                *slot = true;
+            }
+        }
+    }
+    for (k, slot) in keep.iter_mut().enumerate() {
+        if !matched_shown[slice_start + k] {
+            *slot = true;
+        }
+    }
+    render_collapsed_window(
+        new_lines,
+        start,
+        &keep,
+        READ_CACHE_DIFF_COLLAPSE_MIN,
+        " unchanged",
+        trailer,
+    )
+}
+
+fn render_collapsed_window(
+    lines: &[String],
+    start: usize,
+    keep: &[bool],
+    min_collapse: usize,
+    stub_suffix: &str,
+    trailer: Option<&str>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut collapsed_any = false;
+    let mut i = 0usize;
+    while i < keep.len() {
+        if keep[i] {
+            let ln = start + i;
+            let line = &lines[ln - 1];
+            out.push_str(&numbered_line(ln, line, line.len()));
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < keep.len() && !keep[i] {
+            i += 1;
+        }
+        let run_len = i - run_start;
+        if run_len > min_collapse {
+            let a = start + run_start;
+            let b = start + i - 1;
+            out.push_str(&format!("[lines {a}-{b}{stub_suffix}]\n"));
+            collapsed_any = true;
+        } else {
+            for k in run_start..i {
+                let ln = start + k;
+                let line = &lines[ln - 1];
+                out.push_str(&numbered_line(ln, line, line.len()));
+            }
+        }
+    }
+    if !collapsed_any {
+        return None;
+    }
+    if let Some(trailer) = trailer {
+        out.push_str(trailer);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+impl CachedFile {
+    fn covered_range(&self, offset: usize, req_end: usize, limit: usize) -> Option<String> {
+        self.sha256?;
+        if self.is_empty {
+            return Some("empty".into());
+        }
+        if self.hit_eof {
+            if offset > self.total_lines {
+                return None;
+            }
+            let eff_end = req_end.min(self.total_lines);
+            return covering_interval(&self.shown_line_intervals, offset, eff_end)
+                .map(|(a, b)| format_line_range(a, b));
+        }
+        if let Some((a, b)) = covering_interval(&self.shown_line_intervals, offset, req_end) {
+            return Some(format_line_range(a, b));
+        }
+        self.byte_capped_starts
+            .iter()
+            .find(|&&(start, end, cap_limit)| start == offset && (limit >= cap_limit || req_end >= end))
+            .map(|&(start, end, _)| format_line_range(start, end))
+    }
+
+    fn text_bytes(&self) -> usize {
+        let cur: usize = self.lines.iter().map(String::len).sum();
+        let base: usize = self
+            .post_edit_base
+            .as_ref()
+            .map_or(0, |(lines, _)| lines.iter().map(String::len).sum());
+        cur + base
+    }
+}
+
+/// Tracks completed text-only `read_file` results in the active context window:
+/// full-coverage repeats return a compact stub, unchanged partial overlaps collapse
+/// already-shown stretches, and post-edit wide re-reads return changed hunks +/-12 lines.
 pub(crate) struct ReadCache {
     root: PathBuf,
     root_canon: PathBuf,
     default_read_lines: usize,
-    entries: std::collections::HashMap<PathBuf, Vec<ReadCacheEntry>>,
+    entries: std::collections::HashMap<PathBuf, CachedFile>,
 }
 
 fn read_line_limit(args: &Value, default_lines: usize) -> usize {
@@ -379,7 +914,7 @@ fn read_line_limit(args: &Value, default_lines: usize) -> usize {
 
 fn read_file_key(root: &Path, args: &Value, default_lines: usize) -> Option<(PathBuf, usize, usize)> {
     let rel = file_path_arg(args)?;
-    let canon = resolve(root, rel).ok()?;
+    let canon = resolve_readable(root, rel).ok()?;
     let offset = arg(args, "offset", Value::as_u64).unwrap_or(1).max(1) as usize;
     let limit = read_line_limit(args, default_lines);
     if limit == 0 {
@@ -413,9 +948,9 @@ pub(crate) fn file_matches_stamp(path: &Path, stamp: [u8; 32]) -> bool {
     file_fingerprint(path) == Some(stamp)
 }
 
-fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool, String)> {
+fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool)> {
     if output == "(empty file)" {
-        return Some((1, 0, true, false, "empty".into()));
+        return Some((1, 0, true, false));
     }
     let (mut first, mut last) = (None, None);
     let (mut byte_capped, mut more_lines) = (false, false);
@@ -431,12 +966,7 @@ fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool, String)> {
     }
     let (start_line, end_line) = (first?, last?);
     let hit_eof = !byte_capped && !more_lines;
-    let range = if start_line == end_line {
-        format!("line {start_line}")
-    } else {
-        format!("lines {start_line}-{end_line}")
-    };
-    Some((start_line, end_line, hit_eof, byte_capped, range))
+    Some((start_line, end_line, hit_eof, byte_capped))
 }
 
 impl ReadCache {
@@ -465,20 +995,56 @@ impl ReadCache {
         self.entries.clear();
     }
 
+    fn mark_edited(&mut self, canon: &Path) {
+        let Some(entry) = self.entries.get_mut(canon) else { return };
+        if entry.post_edit_base.is_none() && !entry.lines.is_empty() && !entry.shown_line_intervals.is_empty() {
+            let old_lines = std::mem::take(&mut entry.lines);
+            let old_shown = std::mem::take(&mut entry.shown_line_intervals);
+            entry.post_edit_base = Some((old_lines, old_shown));
+        } else {
+            entry.lines.clear();
+            entry.shown_line_intervals.clear();
+        }
+        entry.sha256 = None;
+        entry.total_lines = 0;
+        entry.is_empty = false;
+        entry.hit_eof = false;
+        entry.byte_capped_starts.clear();
+        entry.seen_requests.clear();
+    }
+
+    fn enforce_memory_cap(&mut self, keep_path: &Path) {
+        let total: usize = self.entries.values().map(CachedFile::text_bytes).sum();
+        if total <= MAX_READ_CACHE_TEXT_BYTES {
+            return;
+        }
+        let mut excess = total - MAX_READ_CACHE_TEXT_BYTES;
+        for (path, entry) in &mut self.entries {
+            if path == keep_path || excess == 0 {
+                continue;
+            }
+            let freed = entry.text_bytes();
+            entry.lines.clear();
+            entry.post_edit_base = None;
+            excess = excess.saturating_sub(freed);
+        }
+    }
+
     pub(crate) fn lookup_stamped(&self, name: &str, args: &Value) -> Option<(PathBuf, [u8; 32], ToolOutcome)> {
         if name != "read_file" {
             return None;
         }
         let (canon, offset, limit) = read_file_key(&self.root, args, self.default_read_lines)?;
-        let entries = self.entries.get(&canon)?;
+        let entry = self.entries.get(&canon)?;
         let req_end = offset.saturating_add(limit).saturating_sub(1);
-        if !entries.iter().any(|e| e.covers(offset, req_end)) {
+        let range = entry.covered_range(offset, req_end, limit)?;
+        let expected_stamp = entry.sha256?;
+        let stamp = file_fingerprint(&canon)?;
+        if stamp != expected_stamp {
             return None;
         }
-        let stamp = file_fingerprint(&canon)?;
-        let entry = entries.iter().find(|e| e.stamp == stamp && e.covers(offset, req_end))?;
-        let outcome = ToolOutcome::ok(self.stub(&canon, &entry.range));
-        Some((canon, entry.stamp, outcome))
+        let outcome = ToolOutcome::ok(self.stub(&canon, &range));
+        Some((canon, expected_stamp, outcome))
     }
 
     pub(crate) fn lookup(&self, name: &str, args: &Value) -> Option<ToolOutcome> {
@@ -515,39 +1081,145 @@ impl ReadCache {
                     self.entries.remove(&canon);
                     return;
                 }
+                let snapshot = outcome.read_snapshot.take();
+                let (start_line, end_line, total_lines, hit_eof, byte_capped, is_empty, new_lines) =
+                    if let Some(snap) = snapshot {
+                        (
+                            snap.start_line,
+                            snap.end_line,
+                            snap.total_lines,
+                            snap.hit_eof,
+                            snap.byte_capped,
+                            snap.is_empty,
+                            snap.lines,
+                        )
+                    } else if let Some((s, e, eof, capped)) = parse_read_span(&outcome.output) {
+                        (s, e, e, eof, capped, outcome.output == "(empty file)", Vec::new())
+                    } else {
+                        return;
+                    };
                 let req_end = offset.saturating_add(limit).saturating_sub(1);
-                let spans = self.entries.entry(canon.clone()).or_default();
-                spans.retain(|e| e.stamp == stamp);
-                if let Some(prev) = spans.iter().find(|e| e.covers(offset, req_end)) {
-                    let exact = prev.req_offset == offset && prev.req_limit == limit;
-                    let stub = Self::stub_for(&self.root_canon, &canon, &prev.range);
-                    if exact || outcome.output.len() > stub.len() {
-                        outcome.output = stub;
+                let trailer = read_output_trailer(&outcome.output).map(str::to_string);
+                let entry = self.entries.entry(canon.clone()).or_default();
+
+                // Same file content as cached: full-coverage batch dedup or partial-overlap collapse.
+                if entry.sha256 == Some(stamp) {
+                    if let Some(range) = entry.covered_range(offset, req_end, limit) {
+                        let exact = entry.seen_requests.contains(&(offset, limit));
+                        let stub = Self::stub_for(&self.root_canon, &canon, &range);
+                        if exact || outcome.output.len() > stub.len() || (is_empty && range == "empty") {
+                            outcome.output = stub;
+                        }
+                        return;
                     }
+                    let span_len = if is_empty || end_line < start_line { 0 } else { end_line - start_line + 1 };
+                    let mut collapsed = false;
+                    if !is_empty && !new_lines.is_empty() && span_len > READ_CACHE_NARROW_LINES {
+                        if let Some(view) = collapse_unchanged_overlap(
+                            &new_lines,
+                            &entry.shown_line_intervals,
+                            start_line,
+                            end_line,
+                            trailer.as_deref(),
+                        ) {
+                            if view.len() < outcome.output.len() {
+                                outcome.output = view;
+                                collapsed = true;
+                            }
+                        } else if let Some((old_lines, old_shown)) = &entry.post_edit_base {
+                            if let Some(view) = collapse_post_edit_diff(
+                                old_lines,
+                                old_shown,
+                                &new_lines,
+                                start_line,
+                                end_line,
+                                trailer.as_deref(),
+                            ) {
+                                if view.len() < outcome.output.len() {
+                                    outcome.output = view;
+                                    collapsed = true;
+                                }
+                            }
+                        }
+                    }
+                    if !is_empty {
+                        merge_interval(&mut entry.shown_line_intervals, start_line, end_line);
+                        if entry.lines.is_empty() && !new_lines.is_empty() {
+                            entry.lines = new_lines;
+                        }
+                        entry.total_lines = entry.total_lines.max(total_lines);
+                        entry.hit_eof |= hit_eof;
+                        if byte_capped && end_line >= start_line {
+                            entry.byte_capped_starts.push((start_line, end_line, limit));
+                        }
+                        if collapsed || span_len > READ_CACHE_NARROW_LINES {
+                            entry.post_edit_base = None;
+                        }
+                    }
+                    if !entry.seen_requests.contains(&(offset, limit)) {
+                        entry.seen_requests.push((offset, limit));
+                    }
+                    self.enforce_memory_cap(&canon);
                     return;
                 }
-                let Some((start_line, end_line, hit_eof, byte_capped, range)) = parse_read_span(&outcome.output) else {
-                    return;
-                };
-                if spans.len() >= MAX_READ_CACHE_SPANS_PER_PATH {
-                    spans.remove(0);
-                }
-                spans.push(ReadCacheEntry {
-                    stamp,
-                    req_offset: offset,
-                    req_limit: limit,
-                    start_line,
-                    end_line,
-                    hit_eof,
-                    byte_capped,
-                    range,
+
+                // File content changed since last cached read (via edit_file, write_file, or bash).
+                let prev_base = entry.post_edit_base.take().or_else(|| {
+                    (!entry.lines.is_empty() && !entry.shown_line_intervals.is_empty())
+                        .then(|| (std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals)))
                 });
+                let span_len = if is_empty || end_line < start_line { 0 } else { end_line - start_line + 1 };
+                let mut keep_base = None;
+                if let Some((old_lines, old_shown)) = prev_base {
+                    if !is_empty && !new_lines.is_empty() && span_len > READ_CACHE_NARROW_LINES {
+                        if let Some(view) = collapse_post_edit_diff(
+                            &old_lines,
+                            &old_shown,
+                            &new_lines,
+                            start_line,
+                            end_line,
+                            trailer.as_deref(),
+                        ) {
+                            if view.len() < outcome.output.len() {
+                                outcome.output = view;
+                            }
+                        }
+                    } else if span_len <= READ_CACHE_NARROW_LINES && !old_lines.is_empty() {
+                        // Preserve baseline across a narrow targeted check so a subsequent wide re-read can still diff.
+                        keep_base = Some((old_lines, old_shown));
+                    }
+                }
+                entry.sha256 = Some(stamp);
+                entry.shown_line_intervals.clear();
+                if !is_empty {
+                    merge_interval(&mut entry.shown_line_intervals, start_line, end_line);
+                }
+                entry.lines = new_lines;
+                entry.total_lines = total_lines;
+                entry.is_empty = is_empty;
+                entry.hit_eof = hit_eof;
+                entry.byte_capped_starts.clear();
+                if byte_capped && !is_empty && end_line >= start_line {
+                    entry.byte_capped_starts.push((start_line, end_line, limit));
+                }
+                entry.seen_requests.clear();
+                entry.seen_requests.push((offset, limit));
+                entry.post_edit_base = keep_base;
+                self.enforce_memory_cap(&canon);
             }
             "edit_file" | "write_file" => {
-                if let Some(canon) = file_path_arg(args).and_then(|rel| resolve(&self.root, rel).ok()) {
-                    self.entries.remove(&canon);
-                } else {
+                if !outcome.ok {
+                    return;
+                }
+                let paths = edit_target_paths(args);
+                if paths.is_empty() {
                     self.entries.clear();
+                    return;
+                }
+                for rel in paths {
+                    if let Ok(canon) = resolve(&self.root, &rel) {
+                        self.mark_edited(&canon);
+                    }
                 }
             }
             // Keep cached reads across `bash` (tests/builds/linters): every
@@ -608,23 +1280,43 @@ pub(crate) async fn execute_in_session(
     // Cancellation may stop waiting for reads. Started mutations must settle
     // before the turn releases ownership of the files they can still change.
     let mutating = is_mutating(name);
+    let verify = matches!(name, "write_file" | "edit_file").then(|| verify_command(args).map(str::to_string)).flatten();
+    let targets_permissions = verify.is_some() && touches_permissions_toml(root, args);
     let name = name.to_string();
-    let args = args.clone();
-    let root = root.to_path_buf();
+    let args_owned = args.clone();
+    let root_owned = root.to_path_buf();
     let task_cancel = cancel.clone();
     let task = tokio::task::spawn_blocking(move || match name.as_str() {
-            "list_dir" => list_dir(&root, &args),
-            "read_file" => read_file(&root, &args, caps, &task_cancel),
-            "write_file" => write_file(&root, &args),
-            "edit_file" => edit_file(&root, &args, &task_cancel),
-            "glob" => glob_tool(&root, &args),
-            "grep" => grep_tool(&root, &args),
+            "list_dir" => list_dir(&root_owned, &args_owned),
+            "read_file" => read_file(&root_owned, &args_owned, caps, &task_cancel),
+            "write_file" => write_file(&root_owned, &args_owned),
+            "edit_file" => edit_file(&root_owned, &args_owned, &task_cancel),
+            "glob" => glob_tool(&root_owned, &args_owned),
+            "grep" => grep_tool(&root_owned, &args_owned),
             other => ToolOutcome::err(format!(
                 "unknown tool: {other}; the available tools are {}",
                 TOOL_NAMES.join(", ")
             )),
         });
-    finish_file_task(task, mutating, cancel).await
+    let mut outcome = finish_file_task(task, mutating, cancel.clone()).await;
+    if outcome.ok {
+        if let Some(verify_cmd) = verify {
+            if targets_permissions {
+                outcome.output.push_str(
+                    "\n[verify skipped: editing .openmax/permissions.toml requires a separate bash call so updated rules apply]",
+                );
+            } else {
+                append_verify_outcome(&mut outcome, data_dir, root, &verify_cmd, args, caps, cancel, background).await;
+            }
+        }
+    }
+    outcome
+}
+
+fn touches_permissions_toml(root: &Path, args: &Value) -> bool {
+    let Ok(root_canon) = root.canonicalize() else { return false };
+    let target = root_canon.join(".openmax/permissions.toml");
+    edit_target_paths(args).into_iter().any(|rel| resolve(root, &rel).is_ok_and(|p| p == target))
 }
 
 async fn finish_file_task(
@@ -1029,7 +1721,7 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
     let Some(rel) = file_path_arg(args) else {
         return ToolOutcome::err("missing required argument: path");
     };
-    let path = match resolve(root, rel) {
+    let path = match resolve_readable(root, rel) {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(e),
     };
@@ -1077,21 +1769,37 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
     // window of one streams instead, and the refusal below tells the model
     // to ask for one: refusing that too would leave it nothing to retry. It
     // names nothing else, because grep skips a file this large.
-    let (total, read_stamp) = if meta.len() <= MAX_FILE_BYTES {
+    let (total, read_stamp, read_snapshot) = if meta.len() <= MAX_FILE_BYTES {
         let text = match read_all(file) {
             Ok(t) => t,
             Err(e) => return read_error(e),
         };
-        for (i, line) in text.lines().enumerate().skip(window.offset - 1).take(window.limit) {
+        let all_lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let mut shown_end = 0usize;
+        for (i, line) in all_lines.iter().enumerate().skip(window.offset - 1).take(window.limit) {
             if !window.push(i + 1, line, line.len()) {
                 break;
             }
+            shown_end = i + 1;
         }
+        let total = all_lines.len();
         let stamp = (text.len() as u64 <= MAX_FILE_BYTES).then(|| sha256_bytes(text.as_bytes()));
-        (text.lines().count(), stamp)
+        let byte_capped = window.cut_at.is_some();
+        let end_bound = (window.offset - 1).saturating_add(window.limit);
+        let hit_eof = !byte_capped && total <= end_bound;
+        let snap = stamp.map(|_| ReadSnapshot {
+            lines: all_lines,
+            start_line: if shown_end == 0 { 1 } else { window.offset },
+            end_line: shown_end,
+            total_lines: total,
+            hit_eof,
+            byte_capped,
+            is_empty: total == 0,
+        });
+        (total, stamp, snap)
     } else if asked_for_window {
         match stream_window(file, &mut window, cancel) {
-            Ok(total) => (total, None),
+            Ok(total) => (total, None, None),
             Err(_) if cancel.is_cancelled() => return ToolOutcome::err("tool cancelled by user"),
             Err(e) => return read_error(e),
         }
@@ -1104,6 +1812,7 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
     let mut outcome = window.finish(rel, total);
     if outcome.ok {
         outcome.read_stamp = read_stamp;
+        outcome.read_snapshot = read_snapshot;
     }
     outcome
 }
@@ -1997,16 +2706,22 @@ fn replacements(args: &Value) -> Result<Vec<(String, String, bool)>, String> {
     Ok(list)
 }
 
-/// Replace exact non-overlapping text in one file atomically (writing only when
-/// every edit matches and skipping identical no-ops), returning a summary line.
-fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
+struct PreparedEdit {
+    path: PathBuf,
+    rel: String,
+    old: String,
+    new: String,
+    normalized_any: bool,
+    noops: Vec<usize>,
+    total: usize,
+}
+
+/// Validate and prepare all replacements for one file without touching disk.
+fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Result<PreparedEdit, String> {
     let Some(rel) = file_path_arg(args) else {
-        return ToolOutcome::err("missing required argument: path");
+        return Err("missing required argument: path".into());
     };
-    let mut list = match replacements(args) {
-        Ok(list) => list,
-        Err(e) => return ToolOutcome::err(e),
-    };
+    let mut list = replacements(args)?;
     // A lone replacement's errors read as they did before a call could carry
     // several; in a list each names its place.
     let total = list.len();
@@ -2017,7 +2732,7 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
         // the ambiguity error would steer the model to replace_all, which
         // splices new_string between every character of the file.
         if old_string.is_empty() {
-            return ToolOutcome::err(format!(
+            return Err(format!(
                 "{}old_string is empty; give the exact text to replace, or use write_file to create or replace a whole file",
                 label(i)
             ));
@@ -2028,16 +2743,12 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
     }
     if noops.len() == total {
         let every = if total == 1 { "" } else { "in every edit, " };
-        return ToolOutcome::err(format!("{every}old_string and new_string are identical"));
+        return Err(format!("{every}old_string and new_string are identical"));
     }
-    let path = match resolve(root, rel) {
-        Ok(p) => p,
-        Err(e) => return ToolOutcome::err(e),
-    };
-    let old = match open_regular(&path).and_then(|(file, _)| read_all(file).map_err(NotRegular::Io)) {
-        Ok(t) => t,
-        Err(e) => return ToolOutcome::err(e.message(rel)),
-    };
+    let path = resolve(root, rel)?;
+    let old = open_regular(&path)
+        .and_then(|(file, _)| read_all(file).map_err(NotRegular::Io))
+        .map_err(|e| e.message(rel))?;
 
     // Uniform CRLF files match LF-copied edits as CRLF to preserve line endings;
     // mixed-ending files stay exact.
@@ -2060,7 +2771,7 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
         // read as CRLF; writing it would report a change that never reached
         // the file.
         if old_string == new_string {
-            return ToolOutcome::err(format!(
+            return Err(format!(
                 "{}old_string and new_string differ only in line endings; {rel} uses CRLF throughout and edit_file keeps it, so use write_file to change line endings",
                 label(i)
             ));
@@ -2106,7 +2817,7 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
                 nums.push(line.to_string());
             }
             let more = if count > 8 { ", ..." } else { "" };
-            return ToolOutcome::err(format!(
+            return Err(format!(
                 "{}old_string matches {count} times (at lines {}{more}); provide a longer unique string or set replace_all to true",
                 label(i),
                 nums.join(", ")
@@ -2119,12 +2830,12 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
                 .then(|| anchored_hint(&old, old_string, deadline, cancel))
                 .flatten();
             let mut hint = if cancel.is_cancelled() {
-                return ToolOutcome::err("tool cancelled by user");
+                return Err("tool cancelled by user".into());
             } else {
                 anchored.unwrap_or_else(|| closest_line_hint_until(&old, old_string, deadline, cancel))
             };
             if cancel.is_cancelled() {
-                return ToolOutcome::err("tool cancelled by user");
+                return Err("tool cancelled by user".into());
             }
             if mixed_endings {
                 hint.push_str(&format!(
@@ -2134,7 +2845,7 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
             if total > 1 {
                 hint.push_str(" Each edit matches the file as it was before this call; nothing was written.");
             }
-            return ToolOutcome::err(format!("{}{hint}", label(i)));
+            return Err(format!("{}{hint}", label(i)));
         }
         // A lone exact replacement streams its matches below; a list or
         // normalized match uses `spans`.
@@ -2148,7 +2859,7 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
     if let Some(w) = spans.windows(2).find(|w| w[1].0 < w[0].1) {
         let (a, b) = (w[0].2.min(w[1].2) + 1, w[0].2.max(w[1].2) + 1);
         let what = if a == b { format!("matches of edit {a}") } else { format!("edits {a} and {b}") };
-        return ToolOutcome::err(format!("{what} overlap in {rel}; merge them into one edit. Nothing was written."));
+        return Err(format!("{what} overlap in {rel}; merge them into one edit. Nothing was written."));
     }
 
     // Splice every replacement in one pass.
@@ -2167,11 +2878,12 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
     }
     new.push_str(&old[at..]);
 
-    if let Err(e) = write_regular(&path, rel, new.as_bytes()) {
-        return ToolOutcome::err(e);
-    }
-    let mut outcome = changed_file("edited", root, &path, &old, &new);
-    if normalized_any {
+    Ok(PreparedEdit { path, rel: rel.to_string(), old, new, normalized_any, noops, total })
+}
+
+fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
+    let mut outcome = changed_file("edited", root, &edit.path, &edit.old, &edit.new);
+    if edit.normalized_any {
         const NOTE: &str = " (matched after normalizing whitespace/CRLF)";
         if let Some(pos) = outcome.output.find(" · counts are an upper bound") {
             outcome.output.insert_str(pos, NOTE);
@@ -2179,15 +2891,108 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
             outcome.output.push_str(NOTE);
         }
     }
-    if !noops.is_empty() {
-        let n: Vec<String> = noops.iter().map(usize::to_string).collect();
+    if !edit.noops.is_empty() {
+        let n: Vec<String> = edit.noops.iter().map(usize::to_string).collect();
         let s = if n.len() == 1 { "" } else { "s" };
         outcome.output.push_str(&format!(
-            "\nedit{s} {} of {total} changed nothing (old_string and new_string are identical); the others were applied",
-            n.join(", ")
+            "\nedit{s} {} of {} changed nothing (old_string and new_string are identical); the others were applied",
+            n.join(", "),
+            edit.total
         ));
     }
     outcome
+}
+
+/// Replace exact non-overlapping text in one or more files atomically (pre-validating
+/// every file before writing any file so partial failure leaves disk clean).
+fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
+    let entries = match parse_edit_file_entries(args) {
+        Ok(entries) => entries,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    if entries.len() == 1 {
+        let edit = match prepare_single_edit(root, &entries[0], cancel) {
+            Ok(edit) => edit,
+            Err(e) => return ToolOutcome::err(e),
+        };
+        if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes()) {
+            return ToolOutcome::err(e);
+        }
+        return format_prepared_edit(root, &edit);
+    }
+
+    let mut prepared = Vec::with_capacity(entries.len());
+    let mut seen_paths = std::collections::HashSet::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let edit = match prepare_single_edit(root, entry, cancel) {
+            Ok(edit) => edit,
+            Err(e) => {
+                let rel = file_path_arg(entry).unwrap_or("?");
+                let suffix = if e.to_ascii_lowercase().contains("nothing was written") {
+                    ""
+                } else {
+                    " Nothing was written."
+                };
+                return ToolOutcome::err(format!("files[{idx}] ({rel}): {e}{suffix}"));
+            }
+        };
+        if !seen_paths.insert(edit.path.clone()) {
+            return ToolOutcome::err(format!(
+                "duplicate path in files: {}; combine edits for the same file into one entry. Nothing was written.",
+                edit.rel
+            ));
+        }
+        prepared.push(edit);
+    }
+
+    for (written, edit) in prepared.iter().enumerate() {
+        if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes()) {
+            let mut rollback_failed = Vec::new();
+            for prev in prepared[..written].iter().rev() {
+                if write_regular(&prev.path, &prev.rel, prev.old.as_bytes()).is_err() {
+                    rollback_failed.push(prev.rel.clone());
+                }
+            }
+            let note = if rollback_failed.is_empty() {
+                " Earlier files in this batch were restored."
+            } else {
+                return ToolOutcome::err(format!(
+                    "{e}; rollback failed for: {}",
+                    rollback_failed.join(", ")
+                ));
+            };
+            return ToolOutcome::err(format!("{e}.{note}"));
+        }
+    }
+
+    let mut lines = Vec::with_capacity(prepared.len());
+    let mut combined_diff = String::new();
+    let (mut total_added, mut total_removed) = (0usize, 0usize);
+    for edit in &prepared {
+        let single = format_prepared_edit(root, edit);
+        lines.push(single.output);
+        if let Some(d) = single.diff {
+            total_added += d.added;
+            total_removed += d.removed;
+            if combined_diff.len() < 40_000 {
+                if !combined_diff.is_empty() && !combined_diff.ends_with('\n') {
+                    combined_diff.push('\n');
+                }
+                combined_diff.push_str(&d.diff);
+            }
+        }
+    }
+    ToolOutcome {
+        ok: true,
+        output: lines.join("\n"),
+        diff: Some(DiffInfo {
+            path: format!("{} files", prepared.len()),
+            diff: truncate(&combined_diff, 40_000),
+            added: total_added,
+            removed: total_removed,
+        }),
+        ..Default::default()
+    }
 }
 
 /// Strip uniform consecutive line-number prefixes (`12 `, `12: `, `12| `) from
@@ -2908,22 +3713,79 @@ fn map_clean_to_raw(spans: &[[usize; 4]], off: usize) -> usize {
     }
 }
 
-/// Optionally strip ANSI sequences, collapse runs of >= 4 identical lines when
-/// shorter in bytes, and optionally record `[c0, c1, r0, r1]` raw-byte spans.
+/// Matches `execution::REDRAW_LINE_BYTES`: lines longer than this preserve their `\r`.
+const CR_OVERWRITE_MAX_BYTES: usize = 8 * 1024;
+
+fn has_bare_cr(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') || text.ends_with('\r')
+}
+
+/// Keep only the final overwritten frame of a `\r`-redrawn progress line while
+/// preserving `\r\n` line endings and any segment longer than `CR_OVERWRITE_MAX_BYTES`.
+fn collapse_cr_line(line: &str) -> Cow<'_, str> {
+    let (body, eol) = match line.strip_suffix("\r\n") {
+        Some(b) => (b, "\r\n"),
+        None => match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        },
+    };
+    if !body.contains('\r') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::new();
+    let mut current = "";
+    for seg in body.split('\r') {
+        if current.len() > CR_OVERWRITE_MAX_BYTES {
+            out.push_str(current);
+            out.push('\r');
+            current = seg;
+        } else if !seg.is_empty() {
+            current = seg;
+        }
+    }
+    out.push_str(current);
+    out.push_str(eol);
+    Cow::Owned(out)
+}
+
+fn clean_line_piece(line: &str, ansi: bool, cr: bool) -> Cow<'_, str> {
+    let s = if ansi { strip_ansi(line) } else { Cow::Borrowed(line) };
+    if !cr {
+        return s;
+    }
+    match s {
+        Cow::Borrowed(b) => collapse_cr_line(b),
+        Cow::Owned(o) => match collapse_cr_line(&o) {
+            Cow::Borrowed(_) => Cow::Owned(o),
+            Cow::Owned(c) => Cow::Owned(c),
+        },
+    }
+}
+
+/// Optionally strip ANSI sequences and `\r` progress-bar overwrite frames,
+/// collapse runs of >= 4 identical lines when shorter in bytes, and optionally
+/// record `[c0, c1, r0, r1]` raw-byte spans.
 fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4]>) {
     use std::fmt::Write;
     fn line_key(s: &str) -> &str {
         strip_line_ending(s).trim_end_matches('\r')
     }
     let ansi = strip && raw.contains('\x1b');
+    let cr = strip && has_bare_cr(raw);
+    let dirty = ansi || cr;
     let flush_range = |out: &mut String, spans: &mut Vec<[usize; 4]>, from: usize, to: usize| {
         if map {
             let mut r0 = from;
             for r in raw[from..to].split_inclusive('\n') {
                 let c0 = out.len();
-                out.push_str(&if ansi { strip_ansi(r) } else { Cow::Borrowed(r) });
+                out.push_str(&clean_line_piece(r, ansi, cr));
                 spans.push([c0, out.len(), r0, r0 + r.len()]);
                 r0 += r.len();
+            }
+        } else if cr {
+            for r in raw[from..to].split_inclusive('\n') {
+                out.push_str(&clean_line_piece(r, ansi, true));
             }
         } else if ansi {
             out.push_str(&strip_ansi(&raw[from..to]));
@@ -2935,7 +3797,7 @@ fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4
     let (mut first_clean, mut run_r0, mut clean_len, mut n, mut nl) =
         (Cow::Borrowed(""), 0usize, 0usize, 0usize, false);
     for item in raw.split_inclusive('\n').map(Some).chain([None]) {
-        let cleaned = item.map(|r| if ansi { strip_ansi(r) } else { Cow::Borrowed(r) });
+        let cleaned = item.map(|r| clean_line_piece(r, ansi, cr));
         let same = cleaned.as_deref().is_some_and(|s| n > 0 && line_key(s) == line_key(&first_clean));
         if same {
             clean_len += cleaned.as_deref().map_or(0, str::len);
@@ -2962,7 +3824,7 @@ fn clean_runs(raw: &str, strip: bool, map: bool) -> (Cow<'_, str>, Vec<[usize; 4
             pos += r.len();
         }
     }
-    if copied == 0 && !ansi {
+    if copied == 0 && !dirty {
         return (Cow::Borrowed(raw), spans);
     }
     flush_range(&mut out, &mut spans, copied, raw.len());
@@ -3022,13 +3884,13 @@ fn preview_is_error_saturated(preview: &str) -> bool {
     failures >= 4 && failures * 2 >= lines
 }
 
-/// Read up to `SPILL_SCAN_BYTES` of a spill log non-blocking and strip ANSI.
+/// Read up to `SPILL_SCAN_BYTES` of a spill log non-blocking and strip ANSI + `\r` progress frames.
 fn read_spill_text(log_path: &Path) -> Option<String> {
     let (file, _) = open_regular(log_path).ok()?;
     let mut raw = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(file, SPILL_SCAN_BYTES), &mut raw).ok()?;
     let lossy = String::from_utf8_lossy(&raw);
-    Some(strip_ansi(&lossy).into_owned())
+    Some(clean_output(&lossy).into_owned())
 }
 
 /// Select deduplicated failure lines missing from `final_preview`, preserving
@@ -3171,7 +4033,7 @@ const COMMAND_VAR: &str = "OPENMAX_COMMAND";
 const RUN_COMMAND: &str = r#"eval "unset OPENMAX_COMMAND; $OPENMAX_COMMAND""#;
 
 /// Default and maximum seconds a bash call may run.
-pub(crate) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub(crate) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
 pub(crate) const BASH_MAX_TIMEOUT_SECS: u64 = 600;
 
 /// The deadline a bash call runs under, and the request it was held down
@@ -3348,14 +4210,22 @@ fn can_wake_sleep(command: &str) -> bool {
     sleep_wake_policy(command) != SleepWake::Off
 }
 
-async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, cancel: Arc<CancelToken>, background: &SessionBackground) -> ToolOutcome {
-    let Some(command) = args["command"].as_str() else { return ToolOutcome::err("missing required argument: command") };
-    let deadline = bash_deadline(args);
+#[allow(clippy::too_many_arguments)]
+async fn run_bash_process(
+    data_dir: &Path,
+    root: &Path,
+    command: &str,
+    timeout: Duration,
+    cap: usize,
+    idle_watch: IdleWatch,
+    cancel: Arc<CancelToken>,
+    background: &SessionBackground,
+) -> (Result<ProcessOutput, ProcessError>, bool, Option<u64>) {
     let request = ProcessRequest {
         program: bash_shell().into(), args: vec!["-c".into(), RUN_COMMAND.into()], cwd: root.to_path_buf(), stdin: StdinMode::Null,
-        timeout: execution::timeout_secs(deadline.secs), idle_watch: caps.idle_watch,
+        timeout, idle_watch,
         capture: CaptureSpec {
-            head_bytes: caps.command_bytes / HEAD_SHARE_DIVISOR, tail_bytes: caps.command_bytes - caps.command_bytes / HEAD_SHARE_DIVISOR,
+            head_bytes: cap / HEAD_SHARE_DIVISOR, tail_bytes: cap - cap / HEAD_SHARE_DIVISOR,
             spill_dir: Some(data_dir.join("cmd-logs")), spill_bytes_per_stream: 16 * 1024 * 1024, redraws: true,
         },
         sandbox: None, env_allowlist: None, self_link: true, env: vec![(COMMAND_VAR.into(), command.into())],
@@ -3367,23 +4237,233 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
     let progress = std::mem::take(&mut *cancel.progress.lock().unwrap());
     let result = execution::run_process_watching(request, cancel, wake, progress).await;
     let memory_stop = result.as_ref().is_ok_and(|p| matches!(p.termination, Termination::Stuck { after_memory_kill: true, .. }));
-    let mut outcome = match result {
-        Err(ProcessError::Spawn(e)) => ToolOutcome::err(format!("failed to spawn shell: {e}")),
-        Err(ProcessError::Wait(e)) => ToolOutcome::err(format!("command failed: {e}")),
+    if let Ok(output) = &result {
+        if !output.detached_pids.is_empty() || output.woke_sleep.is_some() {
+            execution::track_detached(&background.detached, &output.detached_pids);
+        }
+    }
+    let oom_delta = oom_kills()
+        .map(|n| (OOM_KILLS.fetch_max(n + 1, Relaxed), n + 1))
+        .filter(|&(before, now)| !memory_stop && before != 0 && before < now)
+        .map(|(before, now)| now - before);
+    (result, policy == SleepWake::TrailingSleep, oom_delta)
+}
+
+fn process_error_text(err: ProcessError) -> String {
+    match err {
+        ProcessError::Spawn(e) => format!("failed to spawn shell: {e}"),
+        ProcessError::Wait(e) => format!("command failed: {e}"),
         // bash never runs sandboxed (request.sandbox is None above); keep
         // the honest message should that ever change.
-        Err(e @ ProcessError::SandboxUnavailable(_)) => ToolOutcome::err(e.to_string()),
-        Ok(output) => {
-            if !output.detached_pids.is_empty() || output.woke_sleep.is_some() {
-                execution::track_detached(&background.detached, &output.detached_pids);
-            }
-            render_bash_result(&output, deadline, caps.command_bytes, &background.noted, policy == SleepWake::TrailingSleep)
-        }
-    };
-    if let Some((before, now)) = oom_kills().map(|n| (OOM_KILLS.fetch_max(n + 1, Relaxed), n + 1)).filter(|&(before, now)| !memory_stop && before != 0 && before < now) {
-        outcome.output.push_str(&format!("\n[openmax: since the last result, the kernel killed {} process(es) in this cgroup for running out of memory.]", now - before));
+        e @ ProcessError::SandboxUnavailable(_) => e.to_string(),
     }
-    outcome
+}
+
+fn oom_note_suffix(oom_delta: Option<u64>) -> String {
+    match oom_delta {
+        Some(delta) => format!("\n[openmax: since the last result, the kernel killed {delta} process(es) in this cgroup for running out of memory.]"),
+        None => String::new(),
+    }
+}
+
+/// Format one `ProcessOutput` into `(ok, status_label, body_without_exit_prefix, truncated)`
+/// cleanly capped within `cap` bytes (reserving space for `header_len`).
+fn render_labeled_bash_body(
+    output: &ProcessOutput,
+    deadline: &BashDeadline,
+    cap: usize,
+    header_len: usize,
+    background_noted: &AtomicBool,
+    allow_wake_exit: bool,
+) -> (bool, String, String, bool) {
+    match &output.termination {
+        Termination::Cancelled => {
+            let produced = output.stdout.total_bytes.saturating_add(output.stderr.total_bytes);
+            (false, "cancelled".into(), "command cancelled by user".into(), produced > 0)
+        }
+        Termination::Exited(status) => {
+            let woke = allow_wake_exit && output.woke_sleep.is_some_and(|s| woke_sleep_exit(status, s));
+            let ok = status.success() || woke;
+            let status_label = if ok {
+                "exit 0".into()
+            } else if let Some(code) = status.code() {
+                format!("exit {code}")
+            } else {
+                describe_exit(status)
+            };
+            let note = background_and_wake_note(output, background_noted);
+            let reserved = header_len + note.as_ref().map_or(0, |n| n.len() + 1);
+            let budget = cap.saturating_sub(reserved).max(1);
+            let (mut body, truncated) = render_process_output(output, budget);
+            if let Some(note) = note {
+                body.push('\n');
+                body.push_str(&note);
+            }
+            (ok, status_label, body, truncated)
+        }
+        Termination::TimedOut => {
+            let budget = cap.saturating_sub(header_len).max(1);
+            let (body, truncated) = render_process_output(output, budget);
+            (false, format!("timed out after {}s", deadline.secs), body, truncated)
+        }
+        Termination::Stuck { idle, running, after_memory_kill } => {
+            let running = if running.len() > 8 { format!("{} and {} more", running[..8].join(", "), running.len() - 8) } else { running.join(", ") };
+            let reason = if *after_memory_kill {
+                format!("stopped after {}s idle following OOM kill", idle.as_secs())
+            } else {
+                format!("stopped after {}s idle ({running})", idle.as_secs())
+            };
+            let budget = cap.saturating_sub(header_len).max(1);
+            let (body, truncated) = render_process_output(output, budget);
+            (false, reason, body, truncated)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_verify_outcome(
+    outcome: &mut ToolOutcome,
+    data_dir: &Path,
+    root: &Path,
+    verify_cmd: &str,
+    args: &Value,
+    caps: OutputCaps,
+    cancel: Arc<CancelToken>,
+    background: &SessionBackground,
+) {
+    if cancel.is_cancelled() {
+        outcome.output.push_str("\n[verify cancelled]");
+        return;
+    }
+    let deadline = bash_deadline(args);
+    let (result, allow_wake, oom_delta) = run_bash_process(
+        data_dir,
+        root,
+        verify_cmd,
+        execution::timeout_secs(deadline.secs),
+        caps.command_bytes,
+        caps.idle_watch,
+        cancel,
+        background,
+    )
+    .await;
+    match result {
+        Err(err) => {
+            outcome.output.push_str(&format!("\n[verify error]\n{}", process_error_text(err)));
+        }
+        Ok(output) => {
+            let produced = output.stdout.total_bytes.saturating_add(output.stderr.total_bytes);
+            let (_, status_label, body, truncated) = render_labeled_bash_body(
+                &output,
+                &deadline,
+                caps.command_bytes,
+                24,
+                &background.noted,
+                allow_wake,
+            );
+            outcome.process_bytes = Some(produced);
+            outcome.process_truncated = truncated;
+            outcome.output.push_str(&format!("\n[verify {status_label}]\n{body}{}", oom_note_suffix(oom_delta)));
+        }
+    }
+}
+
+async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, cancel: Arc<CancelToken>, background: &SessionBackground) -> ToolOutcome {
+    if args["commands"].is_null() {
+        let Some(command) = args["command"].as_str() else { return ToolOutcome::err("missing required argument: command") };
+        let deadline = bash_deadline(args);
+        let (result, allow_wake, oom_delta) = run_bash_process(
+            data_dir,
+            root,
+            command,
+            execution::timeout_secs(deadline.secs),
+            caps.command_bytes,
+            caps.idle_watch,
+            cancel,
+            background,
+        )
+        .await;
+        let mut outcome = match result {
+            Err(err) => ToolOutcome::err(process_error_text(err)),
+            Ok(output) => render_bash_result(&output, deadline, caps.command_bytes, &background.noted, allow_wake),
+        };
+        outcome.output.push_str(&oom_note_suffix(oom_delta));
+        return outcome;
+    }
+
+    let commands = match parse_bash_commands(args) {
+        Ok(cmds) => cmds,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    let fail_fast = arg(args, "fail_fast", Value::as_bool).unwrap_or(true);
+    let deadline = bash_deadline(args);
+    let total_timeout = execution::timeout_secs(deadline.secs);
+    let deadline_at = Instant::now() + total_timeout;
+    let mut remaining_budget = caps.command_bytes;
+    let mut sections = Vec::with_capacity(commands.len());
+    let (mut all_ok, mut total_bytes, mut any_truncated) = (true, 0u64, false);
+
+    for (idx, cmd) in commands.iter().enumerate() {
+        let label = truncate(&crate::text::one_line(cmd), 100);
+        if cancel.is_cancelled() {
+            sections.push(format!("[{}] {label} (cancelled)\ncommand cancelled by user", idx + 1));
+            all_ok = false;
+            break;
+        }
+        let Some(rem_time) = deadline_at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            sections.push(format!("[{}] {label} (timed out after {}s)", idx + 1, deadline.secs));
+            all_ok = false;
+            break;
+        };
+        let rem_cmds = commands.len() - idx;
+        let slot = (remaining_budget / rem_cmds).max(1);
+        let header_est = label.len() + 24;
+        let (cmd_ok, section) = match run_bash_process(
+            data_dir,
+            root,
+            cmd,
+            rem_time,
+            slot.max(256),
+            caps.idle_watch,
+            cancel.clone(),
+            background,
+        )
+        .await
+        {
+            (Err(err), _, oom_delta) => (false, format!("[{}] {label} (error)\n{}{}", idx + 1, process_error_text(err), oom_note_suffix(oom_delta))),
+            (Ok(output), allow_wake, oom_delta) => {
+                total_bytes = total_bytes.saturating_add(output.stdout.total_bytes.saturating_add(output.stderr.total_bytes));
+                let (ok, status_label, body, truncated) = render_labeled_bash_body(
+                    &output,
+                    &deadline,
+                    slot,
+                    header_est,
+                    &background.noted,
+                    allow_wake,
+                );
+                any_truncated |= truncated;
+                (ok, format!("[{}] {label} ({status_label})\n{body}{}", idx + 1, oom_note_suffix(oom_delta)))
+            }
+        };
+        remaining_budget = remaining_budget.saturating_sub(section.len() + 1);
+        sections.push(section);
+        all_ok &= cmd_ok;
+        if !cmd_ok && fail_fast {
+            let skipped = commands.len() - idx - 1;
+            if skipped > 0 {
+                sections.push(format!("[stopped after command {} failed; {skipped} remaining skipped]", idx + 1));
+            }
+            break;
+        }
+    }
+
+    ToolOutcome {
+        ok: all_ok,
+        output: sections.join("\n"),
+        process_bytes: Some(total_bytes),
+        process_truncated: any_truncated,
+        ..ToolOutcome::default()
+    }
 }
 
 fn render_bash_result(output: &ProcessOutput, deadline: BashDeadline, cap: usize, background_noted: &AtomicBool, allow_wake_exit: bool) -> ToolOutcome {
@@ -3405,6 +4485,20 @@ fn render_bash_result(output: &ProcessOutput, deadline: BashDeadline, cap: usize
     ToolOutcome::from_process(false, format!("{heading}\n{text}"), output, truncated)
 }
 
+fn background_and_wake_note(output: &ProcessOutput, background_noted: &AtomicBool) -> Option<String> {
+    let named = |n: &[String]| if n.len() > 8 { format!("{} and {} more", n[..8].join(", "), n.len() - 8) } else { n.join(", ") };
+    let bg = output.left_running.as_ref().map(|left| match left.detached.is_empty() {
+        false => format!("[openmax: when this command returned, the processes it left in its process group were stopped: {}. Processes they started outside the group are still running: {}.]", named(&left.stopped), named(&left.detached)),
+        true if background_noted.swap(true, std::sync::atomic::Ordering::Relaxed) => BACKGROUND_TERMINATED_AGAIN.to_string(),
+        true => BACKGROUND_TERMINATED_NOTE.to_string(),
+    });
+    match (bg, output.woke_sleep.is_some()) {
+        (Some(bg), true) => Some(format!("{bg}\n{WAKE_SLEEP_NOTE}")),
+        (None, true) => Some(WAKE_SLEEP_NOTE.to_string()),
+        (bg, false) => bg,
+    }
+}
+
 /// Shared exit renderer for bash and external tools, appending the one-time or
 /// short background-termination note while reserving its bytes in `cap`.
 pub(crate) fn exited_outcome(
@@ -3414,17 +4508,7 @@ pub(crate) fn exited_outcome(
     background_noted: &AtomicBool,
     allow_wake_exit: bool,
 ) -> ToolOutcome {
-    let named = |n: &[String]| if n.len() > 8 { format!("{} and {} more", n[..8].join(", "), n.len() - 8) } else { n.join(", ") };
-    let bg = output.left_running.as_ref().map(|left| match left.detached.is_empty() {
-        false => format!("[openmax: when this command returned, the processes it left in its process group were stopped: {}. Processes they started outside the group are still running: {}.]", named(&left.stopped), named(&left.detached)),
-        true if background_noted.swap(true, std::sync::atomic::Ordering::Relaxed) => BACKGROUND_TERMINATED_AGAIN.to_string(),
-        true => BACKGROUND_TERMINATED_NOTE.to_string(),
-    });
-    let note = match (bg, output.woke_sleep.is_some()) {
-        (Some(bg), true) => Some(format!("{bg}\n{WAKE_SLEEP_NOTE}")),
-        (None, true) => Some(WAKE_SLEEP_NOTE.to_string()),
-        (bg, false) => bg,
-    };
+    let note = background_and_wake_note(output, background_noted);
     // The note is the harness speaking, not captured output, but it
     // still has to fit the caller's cap, which `max_output_bytes`
     // can set as low as 1000 bytes. Reserve its length instead of
@@ -8480,5 +9564,485 @@ mod tests {
             assert!(state.detached.lock().unwrap().is_empty(), "{label}");
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compound_edit_and_write_verify_runs_after_success_and_skips_on_failure() {
+        let root = temp_project();
+        let data = root.join("data");
+        let caps = OutputCaps::default();
+        let cancel = Arc::new(CancelToken::default());
+
+        // 1. write_file with passing verify writes file and appends [verify exit 0].
+        let w_ok = execute(
+            "write_file",
+            &json!({"path": "verify_ok.txt", "content": "hello\n", "verify": "cat verify_ok.txt"}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(w_ok.ok, "{}", w_ok.output);
+        assert_eq!(std::fs::read_to_string(root.join("verify_ok.txt")).unwrap(), "hello\n");
+        assert!(w_ok.output.contains("wrote verify_ok.txt") && w_ok.output.contains("\n[verify exit 0]\nhello"), "{}", w_ok.output);
+
+        // 2. write_file with failing verify still writes file, appends [verify exit N], and caps cleanly.
+        let tight = OutputCaps { command_bytes: 1_000, ..caps };
+        let w_fail = execute(
+            "write_file",
+            &json!({"path": "verify_fail.txt", "content": "v2\n", "verify": "printf 'boom\\n'; exit 7"}),
+            &data,
+            &root,
+            tight,
+            cancel.clone(),
+        )
+        .await;
+        assert!(w_fail.ok, "file write succeeded: {}", w_fail.output);
+        assert_eq!(std::fs::read_to_string(root.join("verify_fail.txt")).unwrap(), "v2\n");
+        assert!(w_fail.output.contains("\n[verify exit 7]\nboom"), "{}", w_fail.output);
+
+        // 3. edit_file with passing verify runs after edit lands.
+        let e_ok = execute(
+            "edit_file",
+            &json!({"path": "verify_ok.txt", "edits": [{"old_string": "hello", "new_string": "world"}], "verify": "cat verify_ok.txt"}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(e_ok.ok, "{}", e_ok.output);
+        assert!(e_ok.output.contains("\n[verify exit 0]\nworld"), "{}", e_ok.output);
+
+        // 4. Failed edit_file MUST skip verify completely (never spawns).
+        let e_fail = execute(
+            "edit_file",
+            &json!({"path": "verify_ok.txt", "edits": [{"old_string": "nonexistent", "new_string": "x"}], "verify": "touch should_not_exist"}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(!e_fail.ok, "{}", e_fail.output);
+        assert!(!e_fail.output.contains("[verify"), "{}", e_fail.output);
+        assert!(!root.join("should_not_exist").exists(), "verify must not run after failed edit");
+
+        // 5. Editing .openmax/permissions.toml skips inline verify so narrowed rules apply first.
+        let perm_edit = execute(
+            "write_file",
+            &json!({"path": ".openmax/permissions.toml", "content": "", "verify": "touch perm_bypass"}),
+            &data,
+            &root,
+            caps,
+            cancel,
+        )
+        .await;
+        assert!(perm_edit.ok, "{}", perm_edit.output);
+        assert!(perm_edit.output.contains("[verify skipped:"), "{}", perm_edit.output);
+        assert!(!root.join("perm_bypass").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_files_array_is_atomic_across_multiple_files() {
+        let root = temp_project();
+        let data = root.join("data");
+        std::fs::write(root.join("f1.txt"), "one\n").unwrap();
+        std::fs::write(root.join("f2.txt"), "two\n").unwrap();
+        std::fs::write(root.join("f3.txt"), "three\n").unwrap();
+        let caps = OutputCaps::default();
+        let cancel = Arc::new(CancelToken::default());
+
+        // 1. Pre-validation failure on files[1] leaves f1.txt completely untouched on disk.
+        let failed = execute(
+            "edit_file",
+            &json!({
+                "files": [
+                    {"path": "f1.txt", "edits": [{"old_string": "one", "new_string": "ONE"}]},
+                    {"path": "f2.txt", "edits": [{"old_string": "missing", "new_string": "TWO"}]},
+                    {"path": "f3.txt", "old_string": "three", "new_string": "THREE"}
+                ],
+                "verify": "touch never_runs"
+            }),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(!failed.ok, "{}", failed.output);
+        assert!(failed.output.contains("files[1] (f2.txt):") && failed.output.contains("Nothing was written"), "{}", failed.output);
+        assert_eq!(std::fs::read_to_string(root.join("f1.txt")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(root.join("f2.txt")).unwrap(), "two\n");
+        assert_eq!(std::fs::read_to_string(root.join("f3.txt")).unwrap(), "three\n");
+        assert!(!root.join("never_runs").exists());
+
+        // 2. Duplicate canonical paths in files are rejected before writing anything.
+        let dup = execute(
+            "edit_file",
+            &json!({
+                "files": [
+                    {"path": "f1.txt", "old_string": "one", "new_string": "A"},
+                    {"path": "./f1.txt", "old_string": "one", "new_string": "B"}
+                ]
+            }),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(!dup.ok && dup.output.contains("duplicate path"), "{}", dup.output);
+        assert_eq!(std::fs::read_to_string(root.join("f1.txt")).unwrap(), "one\n");
+
+        // 3. Valid 3-file atomic edit + verify updates all 3 files and runs verify once.
+        let ok = execute(
+            "edit_file",
+            &json!({
+                "files": [
+                    {"path": "f1.txt", "edits": [{"old_string": "one", "new_string": "ONE"}]},
+                    {"path": "f2.txt", "old_string": "two", "new_string": "TWO"},
+                    {"path": "f3.txt", "edits": [{"old_string": "three", "new_string": "THREE"}]}
+                ],
+                "verify": "cat f1.txt f2.txt f3.txt"
+            }),
+            &data,
+            &root,
+            caps,
+            cancel,
+        )
+        .await;
+        assert!(ok.ok, "{}", ok.output);
+        assert_eq!(std::fs::read_to_string(root.join("f1.txt")).unwrap(), "ONE\n");
+        assert_eq!(std::fs::read_to_string(root.join("f2.txt")).unwrap(), "TWO\n");
+        assert_eq!(std::fs::read_to_string(root.join("f3.txt")).unwrap(), "THREE\n");
+        assert!(ok.output.contains("edited f1.txt") && ok.output.contains("edited f2.txt") && ok.output.contains("edited f3.txt"), "{}", ok.output);
+        assert!(ok.output.contains("\n[verify exit 0]\nONE\nTWO\nTHREE"), "{}", ok.output);
+        let diff = ok.diff.expect("combined diff");
+        assert_eq!((diff.added, diff.removed), (3, 3));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bash_commands_array_runs_sequentially_with_fail_fast_and_caps() {
+        let root = temp_project();
+        let data = root.join("data");
+        let caps = OutputCaps::default();
+        let cancel = Arc::new(CancelToken::default());
+
+        // 1. Sequential success returns compact labeled sections.
+        let ok = execute(
+            "bash",
+            &json!({"commands": ["echo one", "echo two", "echo three"]}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(ok.ok, "{}", ok.output);
+        assert!(ok.output.contains("[1] echo one (exit 0)\none"), "{}", ok.output);
+        assert!(ok.output.contains("[2] echo two (exit 0)\ntwo"), "{}", ok.output);
+        assert!(ok.output.contains("[3] echo three (exit 0)\nthree"), "{}", ok.output);
+
+        // 2. Default fail_fast=true stops after first failure and skips remaining commands.
+        let ff = execute(
+            "bash",
+            &json!({"commands": ["echo first", "echo bad; exit 2", "touch skipped_cmd"]}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(!ff.ok, "{}", ff.output);
+        assert!(ff.output.contains("[1] echo first (exit 0)\nfirst"), "{}", ff.output);
+        assert!(ff.output.contains("[2] echo bad; exit 2 (exit 2)\nbad"), "{}", ff.output);
+        assert!(ff.output.contains("1 remaining skipped"), "{}", ff.output);
+        assert!(!root.join("skipped_cmd").exists());
+
+        // 3. fail_fast=false runs all commands even after an intermediate failure.
+        let no_ff = execute(
+            "bash",
+            &json!({"commands": ["echo a", "exit 3", "echo after"], "fail_fast": false}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(!no_ff.ok, "{}", no_ff.output);
+        assert!(no_ff.output.contains("[3] echo after (exit 0)\nafter"), "{}", no_ff.output);
+
+        // 4. Rejects > 8 commands cleanly and enforces default timeout = 60s.
+        assert_eq!(BASH_DEFAULT_TIMEOUT_SECS, 60);
+        let too_many = execute(
+            "bash",
+            &json!({"commands": ["echo 1","echo 2","echo 3","echo 4","echo 5","echo 6","echo 7","echo 8","echo 9"]}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(!too_many.ok && too_many.output.contains("at most 8"), "{}", too_many.output);
+
+        // 5. Proportional output cap bounds noisy multi-command results cleanly.
+        let tight = OutputCaps { command_bytes: 2_000, ..caps };
+        let noisy = execute(
+            "bash",
+            &json!({"commands": ["seq 1 400", "seq 1 400"]}),
+            &data,
+            &root,
+            tight,
+            cancel,
+        )
+        .await;
+        assert!(noisy.ok, "{}", noisy.output);
+        assert!(noisy.output.len() < 3_000, "output should stay bounded: {} bytes", noisy.output.len());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compound_actions_enforce_permissions_and_hooks_for_every_subaction() {
+        use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
+        let root = temp_project();
+        let data = root.join("data");
+        std::fs::create_dir_all(root.join(".openmax/hooks")).unwrap();
+        let perm_path = root.join(".openmax/permissions.toml");
+        let rules = concat!(
+            "[[rules]]\neffect = \"allow\"\ntool = \"edit_file\"\narg_regex = '^src/'\n",
+            "[[rules]]\neffect = \"deny\"\ntool = \"edit_file\"\narg_regex = '^secrets/'\n",
+            "[[rules]]\neffect = \"allow\"\ntool = \"bash\"\narg_regex = '^cargo test$'\n",
+            "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = 'rm -rf'\n",
+        );
+        std::fs::write(&perm_path, rules).unwrap();
+        let perms = TurnPermissions::new(Permissions::discover_for_mode(&root, &data, crate::config::ApprovalMode::Auto));
+
+        // 1. edit_file Allow + verify bash Deny => Deny.
+        assert!(matches!(
+            evaluate_permissions(&perms, "edit_file", &json!({"path": "src/a.rs", "verify": "rm -rf /"})),
+            PermissionDecision::Deny { .. }
+        ));
+        // 2. edit_file Allow + verify bash Default => Default (must prompt in Ask mode!).
+        assert_eq!(
+            evaluate_permissions(&perms, "edit_file", &json!({"path": "src/a.rs", "verify": "echo hi"})),
+            PermissionDecision::Default
+        );
+        // 3. edit_file Allow + verify bash Allow => Allow.
+        assert_eq!(
+            evaluate_permissions(&perms, "edit_file", &json!({"path": "src/a.rs", "verify": "cargo test"})),
+            PermissionDecision::Allow
+        );
+        // 4. edit_file files with one Allow and one Deny => Deny.
+        assert!(matches!(
+            evaluate_permissions(
+                &perms,
+                "edit_file",
+                &json!({"files": [{"path": "src/a.rs"}, {"path": "secrets/key.txt"}]})
+            ),
+            PermissionDecision::Deny { .. }
+        ));
+        // 5. bash commands with one Allow and one Deny => Deny; Allow + Default => Default.
+        assert!(matches!(
+            evaluate_permissions(&perms, "bash", &json!({"commands": ["cargo test", "rm -rf /tmp"]})),
+            PermissionDecision::Deny { .. }
+        ));
+        assert_eq!(
+            evaluate_permissions(&perms, "bash", &json!({"commands": ["cargo test", "echo hi"]})),
+            PermissionDecision::Default
+        );
+        assert_eq!(
+            evaluate_permissions(&perms, "bash", &json!({"commands": ["cargo test", "cargo test"]})),
+            PermissionDecision::Allow
+        );
+
+        // 6. Blocking pre_tool_use hook on bash blocks edit_file verify AND bash commands.
+        let hook_script = root.join(".openmax/hooks/block_bad.sh");
+        std::fs::write(&hook_script, "#!/bin/sh\ngrep -q 'FORBIDDEN' && { echo 'blocked by hook' >&2; exit 2; }\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            root.join(".openmax/hooks/block_bad.toml"),
+            "event = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \".openmax/hooks/block_bad.sh\"\n",
+        )
+        .unwrap();
+        let hooks = crate::hooks::Hooks::discover_for_mode(&root, &data, crate::config::ApprovalMode::Auto);
+        let cancel = Arc::new(CancelToken::default());
+        assert!(matches!(
+            pre_tool_use_checked(&hooks, "s1", "edit_file", &json!({"path": "src/a.rs", "verify": "echo FORBIDDEN"}), &root, &cancel).await,
+            crate::hooks::PreToolResult::Block { .. }
+        ));
+        assert!(matches!(
+            pre_tool_use_checked(&hooks, "s1", "bash", &json!({"commands": ["echo ok", "echo FORBIDDEN"]}), &root, &cancel).await,
+            crate::hooks::PreToolResult::Block { .. }
+        ));
+        assert!(matches!(
+            pre_tool_use_checked(&hooks, "s1", "bash", &json!({"commands": ["echo ok", "echo fine"]}), &root, &cancel).await,
+            crate::hooks::PreToolResult::Allow
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_cache_collapses_unchanged_partial_overlaps_and_post_edit_diffs() {
+        let root = temp_project();
+        let path = root.join("docs/big.txt");
+        let text: String = (1..=250).map(|i| format!("line content number {i:03}\n")).collect();
+        std::fs::write(&path, &text).unwrap();
+        let mut cache = ReadCache::new(&root);
+
+        // 1. Read lines 1..120, then overlapping 1..200 (120/200 = 60% overlap, > 60 lines).
+        let r1 = json!({"path": "docs/big.txt", "offset": 1, "limit": 120});
+        let mut out1 = read_file(&root, &r1);
+        cache.observe("read_file", &r1, &mut out1, false);
+        assert!(out1.output.contains("1 line content number 001\n"));
+
+        let r2 = json!({"path": "docs/big.txt", "offset": 1, "limit": 200});
+        let mut out2 = read_file(&root, &r2);
+        cache.observe("read_file", &r2, &mut out2, false);
+        assert!(
+            out2.output.contains("[lines 1-117 unchanged since earlier read]\n"),
+            "unchanged overlap >20 lines must collapse with 3-line boundary context: {}",
+            out2.output
+        );
+        assert!(out2.output.contains("118 line content number 118\n"), "3 lines boundary context kept");
+        assert!(out2.output.contains("121 line content number 121\n") && out2.output.contains("200 line content number 200\n"));
+        assert!(!out2.output.contains("50 line content number 050\n"), "collapsed stretch omitted");
+        // Merged interval [1..200] now serves subrange 50..150 as a full cache hit.
+        assert!(cache.lookup("read_file", &json!({"path": "docs/big.txt", "offset": 50, "limit": 100})).is_some());
+
+        // 2. Narrow <=60-line overlapping read ALWAYS returns verbatim lines.
+        let r_narrow = json!({"path": "docs/big.txt", "offset": 170, "limit": 50});
+        let mut out_narrow = read_file(&root, &r_narrow);
+        cache.observe("read_file", &r_narrow, &mut out_narrow, false);
+        assert!(
+            !out_narrow.output.contains("unchanged since earlier read") && out_narrow.output.contains("170 line content number 170\n"),
+            "narrow <=60-line read must stay verbatim: {}",
+            out_narrow.output
+        );
+
+        // 3. Post-edit diff-aware re-read: edit line 100, narrow read stays verbatim, wide read returns +/-12 hunk.
+        let mut edit_out = edit_file(
+            &root,
+            &json!({"path": "docs/big.txt", "old_string": "line content number 100\n", "new_string": "EDITED LINE 100\n"}),
+        );
+        assert!(edit_out.ok);
+        cache.observe("edit_file", &json!({"path": "docs/big.txt"}), &mut edit_out, true);
+        assert!(cache.lookup("read_file", &r2).is_none(), "post-edit lookup misses");
+
+        // Narrow targeted check after edit stays verbatim and preserves post_edit_base.
+        let r_post_narrow = json!({"path": "docs/big.txt", "offset": 95, "limit": 15});
+        let mut out_post_narrow = read_file(&root, &r_post_narrow);
+        cache.observe("read_file", &r_post_narrow, &mut out_post_narrow, false);
+        assert!(
+            !out_post_narrow.output.contains("unchanged") && out_post_narrow.output.contains("100 EDITED LINE 100\n"),
+            "narrow post-edit read must be verbatim: {}",
+            out_post_narrow.output
+        );
+
+        // Wide post-edit re-read (1..200) returns only changed hunk +/-12 lines (88..112) with unchanged stretches collapsed.
+        let mut out_diff = read_file(&root, &r2);
+        cache.observe("read_file", &r2, &mut out_diff, false);
+        assert!(out_diff.output.contains("[lines 1-87 unchanged]\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("88 line content number 088\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("100 EDITED LINE 100\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("112 line content number 112\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("[lines 113-200 unchanged]\n"), "{}", out_diff.output);
+        assert!(!out_diff.output.contains("50 line content number 050\n"), "{}", out_diff.output);
+
+        // 4. Heavy rewrite (< 70% matching) falls back to verbatim output.
+        let heavy: String = (1..=250).map(|i| format!("rewritten line {i:03}\n")).collect();
+        std::fs::write(&path, &heavy).unwrap();
+        let mut out_heavy = read_file(&root, &r2);
+        cache.observe("read_file", &r2, &mut out_heavy, false);
+        assert!(!out_heavy.output.contains("unchanged]"), "heavy rewrite must return verbatim: {}", out_heavy.output);
+        assert!(out_heavy.output.contains("1 rewritten line 001\n") && out_heavy.output.contains("200 rewritten line 200\n"));
+
+        // 5. Compaction clear drops intervals and post_edit_base cleanly.
+        cache.clear();
+        assert!(cache.lookup("read_file", &r2).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_file_allows_scoped_temp_check_and_scratch_readonly_only() {
+        let root = temp_project();
+        let nonce = uuid::Uuid::new_v4();
+        let check_dir = std::env::temp_dir().join("openmax-check").join(format!("test-{nonce}"));
+        let scratch_dir = std::env::temp_dir().join("openmax-scratch").join(format!("test-{nonce}"));
+        let other_dir = std::env::temp_dir().join(format!("openmax-other-{nonce}"));
+        std::fs::create_dir_all(&check_dir).unwrap();
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let check_txt = check_dir.join("report.txt");
+        let check_png = check_dir.join("frame_from_bmp.png");
+        let scratch_txt = scratch_dir.join("notes.txt");
+        let other_txt = other_dir.join("secret.txt");
+        std::fs::write(&check_txt, "check ok\n").unwrap();
+        std::fs::write(&check_png, encode_png_rgb(&synthetic_rgb(16, 16))).unwrap();
+        std::fs::write(&scratch_txt, "scratch ok\n").unwrap();
+        std::fs::write(&other_txt, "secret\n").unwrap();
+
+        // 1. read_file succeeds for text & PNG under openmax-check and text under openmax-scratch.
+        let caps_img = OutputCaps { images: true, ..OutputCaps::default() };
+        let r_txt = super::read_file(&root, &json!({"path": check_txt.to_string_lossy()}), caps_img, &CancelToken::default());
+        assert!(r_txt.ok && r_txt.output == "1 check ok\n", "{}", r_txt.output);
+        let r_img = super::read_file(&root, &json!({"path": check_png.to_string_lossy()}), caps_img, &CancelToken::default());
+        assert!(r_img.ok && r_img.images.len() == 1 && r_img.output.contains("shown to you as an image"), "{}", r_img.output);
+        let r_scr = read_file(&root, &json!({"path": scratch_txt.to_string_lossy()}));
+        assert!(r_scr.ok && r_scr.output == "1 scratch ok\n", "{}", r_scr.output);
+
+        // 2. Arbitrary /tmp/other files and /etc/hosts remain strictly rejected.
+        let r_other = read_file(&root, &json!({"path": other_txt.to_string_lossy()}));
+        assert!(!r_other.ok && r_other.output.contains("path escapes the project root"), "{}", r_other.output);
+        let r_etc = read_file(&root, &json!({"path": "/etc/hosts"}));
+        assert!(!r_etc.ok && r_etc.output.contains("path escapes the project root"), "{}", r_etc.output);
+
+        // 3. Symlink inside openmax-check pointing outside openmax-check is rejected.
+        #[cfg(unix)]
+        {
+            let escape_link = check_dir.join("escape.txt");
+            std::os::unix::fs::symlink(&other_txt, &escape_link).unwrap();
+            let r_escape = read_file(&root, &json!({"path": escape_link.to_string_lossy()}));
+            assert!(!r_escape.ok && r_escape.output.contains("path escapes the project root"), "{}", r_escape.output);
+        }
+
+        // 4. write_file and edit_file targeting openmax-check or openmax-scratch remain strictly rejected.
+        for target in [&check_txt, &scratch_txt] {
+            let w = write_file(&root, &json!({"path": target.to_string_lossy(), "content": "hacked\n"}));
+            assert!(!w.ok && w.output.contains("path escapes the project root"), "{}", w.output);
+            let e = edit_file(&root, &json!({"path": target.to_string_lossy(), "old_string": "ok", "new_string": "no"}));
+            assert!(!e.ok && e.output.contains("path escapes the project root"), "{}", e.output);
+        }
+
+        let _ = std::fs::remove_dir_all(&check_dir);
+        let _ = std::fs::remove_dir_all(&scratch_dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn render_process_output_strips_cr_progress_spam_preserving_crlf_and_long_lines() {
+        let raw = "Downloading 10% [==]\rDownloading 50% [=====]\rDownloading 100% [==========]\n\
+                   \x1b[2K\rBuilding 1/10\x1b[2K\rBuilding 10/10\n\
+                   windows\r\n\
+                   warm 10%\rwarm 99%\r";
+        let out = rendered_output(stream(raw.len() as u64, b"", raw.as_bytes()), stream(0, b"", b""), None, false);
+        let (rendered, truncated) = render_process_output(&out, 4_000);
+        assert!(!truncated);
+        assert_eq!(rendered, "Downloading 100% [==========]\nBuilding 10/10\nwindows\r\nwarm 99%");
+
+        // Segments past CR_OVERWRITE_MAX_BYTES preserve their `\r`.
+        let long = format!("{}\rmid\rnext\n", "L".repeat(9_000));
+        let long_out = rendered_output(stream(long.len() as u64, b"", long.as_bytes()), stream(0, b"", b""), None, false);
+        let (rendered_long, _) = render_process_output(&long_out, 12_000);
+        assert_eq!(rendered_long, format!("{}\rnext\n", "L".repeat(9_000)));
     }
 }

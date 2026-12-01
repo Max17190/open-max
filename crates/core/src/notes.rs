@@ -420,6 +420,7 @@ pub(crate) const MICRO_BASH_NOTE: &str = "[note: consecutive single bash command
 pub(crate) const LONG_SLEEP_NOTE: &str = "[note: avoid long fixed sleep polls (sleep >= 30s) that waste wall time and evict KV cache; wait on the process/command directly (e.g. wait, timeout, or parallel -j$(nproc)) instead.]";
 pub(crate) const MICRO_SLICE_SPIN_NOTE: &str = "[note: repeated small inspections on the same file without editing; inspect the full relevant function or section in one command, or synthesize and test your implementation now.]";
 pub(crate) const EXPLORATION_CONVERGENCE_NOTE: &str = "[note: 12 consecutive turns without editing files. Commit to the simplest working solution, implement it, and run one end-to-end check.]";
+pub(crate) const CLEAN_PASS_CONVERGENCE_NOTE: &str = "[note: checks already passed cleanly with no new edits; if every requirement is verified, stop calling tools and present your final summary.]";
 pub(crate) const EDIT_FAIL_SKIP_BASH: &str = "Skipped: an earlier file edit in this turn failed; fix the edit before running verification.";
 
 const EDIT_THRASH_AT: u16 = 8;
@@ -473,14 +474,23 @@ pub(crate) struct FailureStreak {
     sig: Option<u64>,
     count: u8,
     due: bool,
+    round_failed: bool,
     diag_counts: HashMap<u64, u8>,
     diag_due: Option<&'static str>,
 }
 
 impl FailureStreak {
     fn record_diagnostics(&mut self, name: &str, args: &serde_json::Value, ok: bool, output: &str) {
-        let is_inspect_bash = name == "bash" && args["command"].as_str().is_some_and(|c| crate::compaction::is_inspect_cmd(c, true));
-        if ok && (matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "write_file" | "edit_file") || is_inspect_bash) {
+        let is_inspect_bash = name == "bash" && {
+            let cmds = crate::tools::bash_commands_for_notes(args);
+            !cmds.is_empty() && cmds.iter().all(|c| crate::compaction::is_inspect_cmd(c, true))
+        };
+        let verify_failed = matches!(name, "write_file" | "edit_file")
+            && crate::tools::verify_command(args).is_some()
+            && output.contains("\n[verify ")
+            && !output.contains("\n[verify exit 0]\n")
+            && !output.contains("\n[verify skipped:");
+        if ok && !verify_failed && (matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "write_file" | "edit_file") || is_inspect_bash) {
             return;
         }
         const SPECIFIC: &str = "AssertionError|command not found|ModuleNotFoundError|ImportError|TypeError|AttributeError|SyntaxError|Segmentation fault|panicked at";
@@ -516,10 +526,15 @@ impl FailureStreak {
             (self.sig, self.count, self.due) = (None, 0, false);
             return;
         }
+        self.round_failed = true;
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut h);
-        args["command"].as_str().or_else(|| args["path"].as_str()).or_else(|| args["pattern"].as_str()).unwrap_or("").hash(&mut h);
+        if name == "bash" && !args["commands"].is_null() {
+            crate::tools::bash_commands_for_notes(args).hash(&mut h);
+        } else {
+            args["command"].as_str().or_else(|| args["path"].as_str()).or_else(|| args["pattern"].as_str()).unwrap_or("").hash(&mut h);
+        }
         let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty());
         let first = lines.next().unwrap_or("");
         let err_line = if is_output_wrapper(first) {
@@ -535,6 +550,14 @@ impl FailureStreak {
         } else {
             (self.sig, self.count, self.due) = (Some(sig), 1, false);
         }
+    }
+
+    pub(crate) fn mark_round_failed(&mut self) {
+        self.round_failed = true;
+    }
+
+    pub(crate) fn take_round_failed(&mut self) -> bool {
+        std::mem::take(&mut self.round_failed)
     }
 
     pub(crate) fn take_note(&mut self) -> Option<&'static str> {
@@ -554,11 +577,14 @@ struct ClosingState {
     round_non_inspect: bool,
     round_edit: bool,
     round_ok_edit: bool,
+    round_mutated: bool,
     round_non_inspect_bash: bool,
     round_slice_target: Option<String>,
     round_resets_slice_spin: bool,
     consecutive_non_edit_turns: usize,
     convergence_fires: usize,
+    post_edit_clean_streak: u8,
+    post_edit_clean_noted: bool,
     micro_reads: u16,
     micro_reads_fired: bool,
     micro_edits: u16,
@@ -607,9 +633,10 @@ impl<'a> ClosingCheck<'a> {
         let st = &mut self.st;
         st.round_executed = true;
         st.round_calls = st.round_calls.saturating_add(1);
+        let bash_cmds = if name == "bash" { crate::tools::bash_commands_for_notes(args) } else { Vec::new() };
         let is_inspect = (matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "ls")
             && !output.starts_with(crate::tools::UNCHANGED_READ_PREFIX))
-            || (name == "bash" && args["command"].as_str().is_some_and(|c| crate::compaction::is_inspect_cmd(c, true)));
+            || (name == "bash" && !bash_cmds.is_empty() && bash_cmds.iter().all(|c| crate::compaction::is_inspect_cmd(c, true)));
         if !is_inspect {
             st.round_non_inspect = true;
         }
@@ -625,8 +652,8 @@ impl<'a> ClosingCheck<'a> {
         }
         let slice_target = if name == "read_file" {
             args["path"].as_str().and_then(file_basename)
-        } else if name == "bash" {
-            args["command"].as_str().and_then(crate::compaction::inspect_bash_target)
+        } else if name == "bash" && bash_cmds.len() == 1 {
+            crate::compaction::inspect_bash_target(&bash_cmds[0])
         } else {
             None
         };
@@ -637,7 +664,7 @@ impl<'a> ClosingCheck<'a> {
                 st.round_slice_target = None;
             }
         } else if name == "bash"
-            && args["command"].as_str().is_some_and(|c| {
+            && bash_cmds.iter().any(|c| {
                 crate::compaction::is_workspace_edit_cmd(c)
                     || crate::compaction::is_build_or_test_cmd(c)
                     || !crate::compaction::is_inspect_cmd(c, true)
@@ -647,7 +674,6 @@ impl<'a> ClosingCheck<'a> {
         }
         match name {
             "bash" => {
-                let cmd = args["command"].as_str();
                 st.total_bash_ms = st.total_bash_ms.saturating_add(elapsed_ms);
                 if elapsed_ms >= LONG_BASH_MS {
                     st.long_bash_calls = st.long_bash_calls.saturating_add(1);
@@ -656,16 +682,16 @@ impl<'a> ClosingCheck<'a> {
                     st.bash_time_noted = true;
                     st.pending_notes.push(BASH_TIME_NOTE.into());
                 }
-                if !st.long_sleep_noted && cmd.is_some_and(crate::compaction::has_long_sleep_cmd) {
+                if !st.long_sleep_noted && bash_cmds.iter().any(|c| crate::compaction::has_long_sleep_cmd(c)) {
                     st.long_sleep_noted = true;
                     st.pending_notes.push(LONG_SLEEP_NOTE.into());
                 }
                 if ok {
-                    if !st.non_failfast_noted && cmd.is_some_and(crate::compaction::is_non_failfast_check) {
+                    if !st.non_failfast_noted && bash_cmds.iter().any(|c| crate::compaction::is_non_failfast_check(c)) {
                         st.non_failfast_noted = true;
                         st.pending_notes.push(NON_FAILFAST_NOTE.into());
                     }
-                    if cmd.is_some_and(crate::compaction::is_workspace_edit_cmd) {
+                    if bash_cmds.iter().any(|c| crate::compaction::is_workspace_edit_cmd(c)) {
                         st.bash_edits = st.bash_edits.saturating_add(1);
                         if matches!(st.bash_edits, EDIT_THRASH_AT | EDIT_THRASH_AGAIN) {
                             let n = st.bash_edits;
@@ -674,14 +700,21 @@ impl<'a> ClosingCheck<'a> {
                             ));
                         }
                     }
-                    let (bash_edited, bash_checked) =
-                        cmd.map_or((false, true), crate::compaction::classify_bash_for_closing);
-                    if bash_edited {
-                        (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
-                    }
-                    if bash_checked {
+                    if bash_cmds.is_empty() {
                         (st.edited_since_bash, st.last_bash_failed) = (false, false);
                         st.passed_after_edit |= st.edited_ever;
+                    } else {
+                        for cmd in &bash_cmds {
+                            let (bash_edited, bash_checked) = crate::compaction::classify_bash_for_closing(cmd);
+                            if bash_edited {
+                                (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
+                                st.round_mutated = true;
+                            }
+                            if bash_checked {
+                                (st.edited_since_bash, st.last_bash_failed) = (false, false);
+                                st.passed_after_edit |= st.edited_ever;
+                            }
+                        }
                     }
                 } else {
                     let empty_exit_one = output.strip_prefix("exit code 1\n").is_some_and(|r| matches!(r.trim(), "" | "(no output)"));
@@ -691,10 +724,16 @@ impl<'a> ClosingCheck<'a> {
                 }
             }
             "edit_file" | "write_file" if ok => {
-                let rel = args["path"].as_str().and_then(|p| normalize_project_rel(self.root, p));
-                if !rel.as_deref().is_some_and(is_meta_rel) {
+                let raw_paths = crate::tools::edit_target_paths(args);
+                let rels: Vec<String> = raw_paths
+                    .iter()
+                    .filter_map(|p| normalize_project_rel(self.root, p))
+                    .collect();
+                let all_meta = !rels.is_empty() && rels.iter().all(|r| is_meta_rel(r));
+                if !all_meta {
                     (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
-                    if let Some(rel) = rel {
+                    st.round_mutated = true;
+                    for rel in rels.into_iter().filter(|r| !is_meta_rel(r)) {
                         let edits = st.path_edits.entry(rel.clone()).or_insert(0);
                         *edits = edits.saturating_add(1);
                         if matches!(*edits, EDIT_THRASH_AT | EDIT_THRASH_AGAIN) {
@@ -703,6 +742,26 @@ impl<'a> ClosingCheck<'a> {
                                 "[note: {rel} has been edited {n} times this turn without finishing; step back, review the full requirement and architecture, and run a targeted end-to-end check before making more incremental edits.]"
                             ));
                         }
+                    }
+                }
+                if let Some(verify_cmd) = crate::tools::verify_command(args) {
+                    st.total_bash_ms = st.total_bash_ms.saturating_add(elapsed_ms);
+                    if elapsed_ms >= LONG_BASH_MS {
+                        st.long_bash_calls = st.long_bash_calls.saturating_add(1);
+                    }
+                    if !st.bash_time_noted && (st.long_bash_calls >= 2 || st.total_bash_ms >= TOTAL_BASH_MS_WARN) {
+                        st.bash_time_noted = true;
+                        st.pending_notes.push(BASH_TIME_NOTE.into());
+                    }
+                    if output.contains("\n[verify exit 0]\n") {
+                        let (_, bash_checked) = crate::compaction::classify_bash_for_closing(verify_cmd);
+                        if bash_checked {
+                            (st.edited_since_bash, st.last_bash_failed) = (false, false);
+                            st.passed_after_edit |= st.edited_ever;
+                        }
+                    } else if output.contains("\n[verify ") && !output.contains("\n[verify skipped:") {
+                        (st.edited_since_bash, st.last_bash_failed, st.passed_after_edit) = (false, true, false);
+                        self.failures.mark_round_failed();
                     }
                 }
             }
@@ -721,11 +780,13 @@ impl<'a> ClosingCheck<'a> {
     }
 
     pub(crate) fn end_round(&mut self, batch_executed: bool, readonly: bool) {
+        let round_failed = self.failures.take_round_failed();
         let st = &mut self.st;
         let round_calls = std::mem::take(&mut st.round_calls);
         let round_non_inspect = std::mem::take(&mut st.round_non_inspect);
         let round_edit = std::mem::take(&mut st.round_edit);
         let round_ok_edit = std::mem::take(&mut st.round_ok_edit);
+        let round_mutated = std::mem::take(&mut st.round_mutated);
         let round_non_inspect_bash = std::mem::take(&mut st.round_non_inspect_bash);
         let round_slice_target = st.round_slice_target.take();
         let round_resets_slice_spin = std::mem::take(&mut st.round_resets_slice_spin);
@@ -786,6 +847,18 @@ impl<'a> ClosingCheck<'a> {
                     st.consecutive_non_edit_turns = 0;
                     st.convergence_fires += 1;
                     st.pending_notes.push(EXPLORATION_CONVERGENCE_NOTE.into());
+                }
+            }
+            if round_mutated || round_ok_edit {
+                st.post_edit_clean_streak = 0;
+                st.post_edit_clean_noted = false;
+            } else if readonly || round_failed || !st.passed_after_edit || st.edited_since_bash || st.last_bash_failed {
+                st.post_edit_clean_streak = 0;
+            } else {
+                st.post_edit_clean_streak = st.post_edit_clean_streak.saturating_add(1);
+                if st.post_edit_clean_streak >= 2 && !st.post_edit_clean_noted {
+                    st.post_edit_clean_noted = true;
+                    st.pending_notes.push(CLEAN_PASS_CONVERGENCE_NOTE.into());
                 }
             }
         }
@@ -2211,5 +2284,91 @@ mod tests {
             assert!(non_edit(&mut ro, round, false).is_empty(), "post-readonly round {round} silent");
         }
         assert_eq!(non_edit(&mut ro, 12, false), vec![EXPLORATION_CONVERGENCE_NOTE.to_string()]);
+    }
+
+    #[test]
+    fn post_edit_clean_pass_convergence_fires_once_per_edit_cycle_and_tracks_verify() {
+        let root = Path::new("/repo");
+
+        // 1. Never fires before edits or after edits without a passing check.
+        let mut check = ClosingCheck::new(root);
+        for _ in 0..3 {
+            check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+            check.end_round(false, false);
+            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
+        }
+        check.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "edited", 0);
+        check.end_round(false, false);
+        let _ = check.drain_risk_notes();
+        for _ in 0..2 {
+            check.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 x\n", 0);
+            check.end_round(false, false);
+            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "no check passed yet");
+        }
+
+        // 2. Edit -> clean check (round 1) -> clean read/check (round 2) fires once; round 3 stays silent.
+        check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+        check.end_round(false, false);
+        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "round 1 after edit");
+        check.record("bash", &serde_json::json!({"command": "git status"}), true, true, "clean", 0);
+        check.end_round(false, false);
+        assert!(check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string()), "fires on 2nd clean round");
+        check.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 x\n", 0);
+        check.end_round(false, false);
+        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "1-shot per edit cycle");
+
+        // 3. New edit starts a fresh edit cycle; failure resets streak; next 2 clean rounds fire once.
+        check.record("edit_file", &serde_json::json!({"files": [{"path": "src/a.rs"}, {"path": "src/b.rs"}]}), true, true, "edited", 0);
+        check.end_round(false, false);
+        let _ = check.drain_risk_notes();
+        check.record("bash", &serde_json::json!({"commands": ["cargo test", "cargo clippy"]}), true, true, "ok", 0);
+        check.end_round(false, false);
+        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
+        // Failure breaks streak.
+        check.record("bash", &serde_json::json!({"command": "cargo test --extra"}), true, false, "exit code 1\nerr", 0);
+        check.end_round(false, false);
+        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
+        // Two clean rounds after fixing/re-verifying fire once.
+        check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+        check.end_round(false, false);
+        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
+        check.end_round(true, false); // clean parallel readonly batch
+        assert!(check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string()));
+
+        // 4. Inline verify on edit_file satisfies closing check on exit 0 and flags failure on non-zero exit.
+        let mut inline = ClosingCheck::new(root);
+        for _ in 0..3 {
+            inline.record(
+                "edit_file",
+                &serde_json::json!({"path": "src/lib.rs", "verify": "cargo test"}),
+                true,
+                true,
+                "edited src/lib.rs (+1 −1)\n[verify exit 0]\nok",
+                0,
+            );
+            inline.end_round(false, false);
+        }
+        assert!(inline.note_if_due(3, 10, false).is_none(), "inline verify exit 0 satisfies closing check");
+        inline.record(
+            "edit_file",
+            &serde_json::json!({"path": "src/lib.rs", "verify": "cargo test"}),
+            true,
+            true,
+            "edited src/lib.rs (+1 −1)\n[verify exit 1]\nFAILED",
+            0,
+        );
+        inline.end_round(false, false);
+        let due = inline.note_if_due(4, 10, false).expect("failed inline verify triggers closing check");
+        assert!(due.contains("last bash command failed"), "{due}");
+
+        // 5. Readonly mode suppresses the convergence note.
+        let mut ro = ClosingCheck::new(root);
+        ro.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "ok", 0);
+        ro.end_round(false, false);
+        ro.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+        ro.end_round(false, false);
+        ro.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 x\n", 0);
+        ro.end_round(false, true);
+        assert!(!ro.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
     }
 }
