@@ -793,6 +793,8 @@ const CLIFF_KEEP_TOKENS: usize = 16_000;
 const CLIFF_MIN_TOKENS: usize = 80_000;
 /// Executed tool rounds required after any cut before another priced cliff may fire.
 const CLIFF_COOLDOWN_REQS: u32 = 8;
+/// Executed tool rounds after which zero-edit loops activate rent accrual and priced compaction.
+const ZERO_EDIT_SAFETY_ROUNDS: u32 = 35;
 /// Expected output tokens of the cached-prefix handoff notes request.
 const CLIFF_SUMMARY_OUTPUT: f64 = 900.0;
 /// Expected re-read fraction of dropped file reads after handoff-noted cliff cut #1.
@@ -909,7 +911,23 @@ async fn apply_obs_prune(ctx: &CompactionCtx<'_>, messages: &mut [ChatMessage], 
     Ok(pruned)
 }
 
-fn cliff_min_tokens(prices: &crate::providers::Prices) -> usize {
+/// True when `m` is a tool message replaced in place by Tier-1 observation pruning.
+pub fn is_obs_prune_stub(m: &ChatMessage) -> bool {
+    m.role == "tool"
+        && m.content.as_deref().is_some_and(|c| {
+            c.starts_with('[')
+                && c.contains(" output elided (~")
+                && c.ends_with(" to save context; re-run if needed]")
+        })
+}
+
+/// True when `m` is a destructive compaction digest (`[context note: ...]`).
+pub fn is_compaction_digest(m: &ChatMessage) -> bool {
+    is_digest_message(m)
+}
+
+/// Base price-scaled cliff minimum before tiered `long_above` headroom.
+fn cliff_base_tokens(prices: &crate::providers::Prices) -> usize {
     if prices.cached_input <= 0.0 {
         return CLIFF_MIN_TOKENS;
     }
@@ -917,6 +935,13 @@ fn cliff_min_tokens(prices: &crate::providers::Prices) -> usize {
     let r_out = prices.output / prices.cached_input;
     let scaled = 55_000.0 + 2_500.0 * r_cw + 1_200.0 * r_out;
     (scaled.round() as usize).clamp(CLIFF_MIN_TOKENS, 160_000)
+}
+
+/// Minimum context tokens before destructive rent-based cliff compaction may fire.
+fn cliff_min_tokens(prices: &crate::providers::Prices) -> usize {
+    let base = cliff_base_tokens(prices);
+    let tier = prices.long_above.filter(|&t| t >= 200_000);
+    tier.map_or(base, |t| base.max(t.saturating_mul(4) / 5))
 }
 
 pub(crate) fn strip_cliff_reasoning(m: &mut ChatMessage) {
@@ -2055,27 +2080,23 @@ impl TurnCompaction {
                     && c > q.saturating_add(16_000)
                     && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
             });
-            let breaker_open = self.rapid_refills >= 2;
+            let can_act = self.rapid_refills < 2 && !self.last_round_clean_check && self.cooldown == 0;
+            let live_turn = !self.in_cut_retry && self.soft_spent.is_none() && before > 1;
             let emergency = settings.compaction_max_resets.is_none()
                 && self.priced_resets >= max_resets
                 && self.priced_resets < max_resets.saturating_add(3)
                 && c >= (min_tokens * 2).max(160_000);
             let under_cap = self.priced_resets < max_resets && c >= min_tokens;
-            let rent_due = !breaker_open
-                && !self.last_round_clean_check
+            let rent_due = can_act
                 && (under_cap || emergency)
-                && self.has_edit
-                && self.cooldown == 0
+                && (self.has_edit || self.executed_rounds >= ZERO_EDIT_SAFETY_ROUNDS)
                 && (self.consec_fail_rounds == 0 || self.consec_fail_rounds >= 3 || c >= min_tokens * 2)
                 && reset_due(&prices, self.rent, c, q, pinned, a, e, self.mean_output(), CLIFF_SUMMARY_OUTPUT);
-            let obs_standalone = !breaker_open
-                && !self.last_round_clean_check
-                && self.cooldown == 0
-                && c >= min_tokens
+            let obs_min_tokens = cliff_base_tokens(&prices).min(120_000);
+            let obs_standalone = can_act
+                && c >= obs_min_tokens
                 && self.executed_rounds.max(self.reqs) >= OBS_PRUNE_COOLDOWN_REQS;
-            let obs_ready = !self.in_cut_retry
-                && self.soft_spent.is_none()
-                && before > 1
+            let obs_ready = live_turn
                 && self.obs_prunes < OBS_PRUNE_MAX_PER_TURN
                 && self.obs_cooldown == 0
                 && (tier_due || rent_due || obs_standalone);
@@ -2089,7 +2110,7 @@ impl TurnCompaction {
                     return (trigger.min(before - 1), OBS_PRUNE_KEEP_FLAG | plan.first_masked_idx, true);
                 }
             }
-            if (tier_due || rent_due) && !self.in_cut_retry && self.soft_spent.is_none() && before > 1 && can_prune(messages) {
+            if live_turn && (tier_due || rent_due) && can_prune(messages) {
                 self.tier_cut_pending = tier_due;
                 return (trigger.min(before - 1), cliff_keep, true);
             }
@@ -2132,7 +2153,7 @@ impl TurnCompaction {
                     self.rapid_refills = 0;
                 }
             }
-            if let Some(p) = prices.filter(|p| self.has_edit && active && p.is_valid()) {
+            if let Some(p) = prices.filter(|p| (self.has_edit || self.executed_rounds >= ZERO_EDIT_SAFETY_ROUNDS) && active && p.is_valid()) {
                 let post = self.last_rebuilt.saturating_add(self.last_a);
                 self.pending_rent = (pt as f64 * p.cached_input * p.tier_mult(pt)
                     - post as f64 * p.cached_input * p.tier_mult(post))
@@ -4333,8 +4354,15 @@ pub(crate) mod tests {
         assert_eq!(cliff_min_tokens(&deepseek_modal), 128_000); // DeepSeek Modal: r_cw=10, r_out=40
         let deepseek = Prices { input: 0.30, cached_input: 0.007, output: 1.20, cache_write: None, long_above: None, long_multiplier: None };
         assert_eq!(cliff_min_tokens(&deepseek), 160_000); // DeepSeek Board: clamped to 160,000
-        let luna = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
-        assert_eq!(cliff_min_tokens(&luna), 146_250); // Luna ($0.10/$0.01/$0.125/$0.50): r_cw=12.5, r_out=50
+        let luna_untiered = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: None, long_multiplier: None };
+        assert_eq!(cliff_min_tokens(&luna_untiered), 146_250); // non-tiered Luna ($0.10/$0.01/$0.125/$0.50): r_cw=12.5, r_out=50
+        let luna_low_tier = Prices { long_above: Some(150_000), long_multiplier: Some(2.0), ..luna_untiered };
+        assert_eq!(cliff_min_tokens(&luna_low_tier), 146_250); // tier < 200k uses base formula
+        let luna_200k = Prices { long_above: Some(200_000), long_multiplier: Some(2.0), ..luna_untiered };
+        assert_eq!(cliff_min_tokens(&luna_200k), 160_000); // tier >= 200k raises floor to max(base, 4/5 * tier)
+        let luna = Prices { long_above: Some(272_000), long_multiplier: Some(2.0), ..luna_untiered };
+        assert_eq!(cliff_base_tokens(&luna), 146_250);
+        assert_eq!(cliff_min_tokens(&luna), 217_600); // tiered Luna: max(146_250, 272_000 * 4 / 5)
         let scaled_luna = Prices { input: luna.input * 100.0, cached_input: luna.cached_input * 100.0, output: luna.output * 100.0, cache_write: luna.cache_write.map(|c| c * 100.0), ..luna };
         assert_eq!(cliff_min_tokens(&scaled_luna), cliff_min_tokens(&luna));
         // Break-even horizon cap: 10.0 on GLM/Luna/Claude, scaling up to min(25.0, r_cw * 0.55) on DeepSeek.
@@ -6064,5 +6092,119 @@ pub(crate) mod tests {
         }
         let (_, tk2, tc2) = tier_tc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier_unprunable, est);
         assert!(tc2 && !is_obs_prune_keep(tk2) && tier_tc.tier_cut_pending, "falls back to destructive tier_due when obs prune cannot clear 272k");
+    }
+
+    #[test]
+    fn tiered_cliff_floor_obs_standalone_at_120k_zero_edit_valve_and_stub_helpers() {
+        use crate::providers::Prices;
+        let est = &ChatMessage::estimated_tokens;
+        let usage = |pt: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: 20, output_tokens: 20, ..Default::default() });
+        let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() }, extra_content: None }];
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
+
+        // (a) Tiered Luna (long_above=272k): cliff_min_tokens is 217,600 so destructive rent_due stays silent
+        //     at 160k, while non-destructive obs_standalone activates from 120k (and stays silent below 120k).
+        let luna = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
+        let luna_untiered = Prices { long_above: None, long_multiplier: None, ..luna };
+        assert_eq!((cliff_base_tokens(&luna), cliff_min_tokens(&luna), cliff_min_tokens(&luna_untiered)), (146_250, 217_600, 146_250));
+        ep.prices = Some(luna);
+
+        let build_reads = |old_turns: usize, bytes: usize| {
+            let mut m = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+            for i in 0..old_turns {
+                let mut a = assistant_with_tools("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#));
+                a.tool_calls.as_mut().unwrap()[0].id = format!("r_{i}");
+                m.push(a);
+                m.push(ChatMessage::tool(format!("r_{i}"), "x".repeat(bytes)));
+            }
+            for i in 0..OBS_PRUNE_PROTECTED_TURNS {
+                let mut a = assistant_with_tools("bash", r#"{"command":"echo ok"}"#);
+                a.tool_calls.as_mut().unwrap()[0].id = format!("t_{i}");
+                m.push(a);
+                m.push(ChatMessage::tool(format!("t_{i}"), "ok\n"));
+            }
+            m
+        };
+        let luna_110k = build_reads(13, 32_000); // ~105k (< 120k obs_min_tokens)
+        let luna_125k = build_reads(16, 32_000); // ~128k (>= 120k obs_min_tokens, < 217.6k cliff_min_tokens)
+        let mut ltc = TurnCompaction { executed_rounds: OBS_PRUNE_COOLDOWN_REQS, ..Default::default() };
+        assert!(!ltc.plan(&ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_110k, est).2, "obs_standalone stays silent below 120k on Luna");
+        let (_, lk, lc) = ltc.plan(&ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_125k, est);
+        assert!(lc && is_obs_prune_keep(lk), "obs_standalone fires at >=120k on Luna");
+
+        // Destructive rent_due on Luna stays silent at ~160k (< 217,600) even with high rent and obs_prunes exhausted,
+        // and activates once context reaches >= 217,600 (and on untiered Luna at 160k).
+        let mut luna_160k_plain = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+        for _ in 0..80 {
+            luna_160k_plain.push(msg("user", 4_000));
+            luna_160k_plain.push(msg("assistant", 4_000));
+        }
+        let mut ltc_destr = TurnCompaction { has_edit: true, rent: 500_000.0, obs_prunes: OBS_PRUNE_MAX_PER_TURN, ..Default::default() };
+        assert!(!ltc_destr.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &luna_160k_plain, est).2, "tiered Luna blocks destructive cliff below 217.6k");
+        let mut untiered_ep = ep.clone();
+        untiered_ep.prices = Some(luna_untiered);
+        let (_, uk, uc) = ltc_destr.plan(&untiered_ep, &settings, 380_000, 500, 1.0, None, true, false, &luna_160k_plain, est);
+        assert!(uc && !is_obs_prune_keep(uk), "untiered Luna still allows destructive cliff at 160k (> 146.25k)");
+        let mut luna_225k_plain = luna_160k_plain.clone();
+        for _ in 0..33 {
+            luna_225k_plain.push(msg("user", 4_000));
+            luna_225k_plain.push(msg("assistant", 4_000));
+        }
+        let (_, tk, tc) = ltc_destr.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &luna_225k_plain, est);
+        assert!(tc && !is_obs_prune_keep(tk) && !ltc_destr.tier_cut_pending, "tiered Luna allows destructive rent_due once >= 217.6k");
+
+        // (b) Zero-edit high-water safety valve: silent for executed_rounds < 35 (no rent accrual, no rent_due),
+        //     active for executed_rounds >= 35 (accrues rent and fires destructive cliff on non-prunable history).
+        let glm = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
+        let mut glm_ep = ep.clone();
+        glm_ep.prices = Some(glm);
+        let mut plain_95k = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+        for _ in 0..48 {
+            plain_95k.push(msg("user", 4_000));
+            plain_95k.push(msg("assistant", 4_000));
+        }
+        let mut ztc = TurnCompaction::default();
+        for r in 1..ZERO_EDIT_SAFETY_ROUNDS {
+            let (_, _, due) = ztc.plan(&glm_ep, &settings, 380_000, 500, 1.0, None, false, false, &plain_95k, est);
+            assert!(!due, "zero-edit round {r} (< {ZERO_EDIT_SAFETY_ROUNDS}) must not trigger rent_due");
+            ztc.on_response(glm_ep.prices, usage(96_000), &ro_call, false);
+            ztc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+            ztc.end_round(false, false);
+            assert_eq!(ztc.rent, 0.0, "zero-edit round {r} must not accrue rent before {ZERO_EDIT_SAFETY_ROUNDS}");
+        }
+        assert_eq!(ztc.executed_rounds, ZERO_EDIT_SAFETY_ROUNDS - 1);
+        // Round 35 finishes -> executed_rounds hits 35; subsequent responses accrue rent and fire rent_due.
+        ztc.on_response(glm_ep.prices, usage(96_000), &ro_call, false);
+        ztc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        ztc.end_round(false, false);
+        assert_eq!(ztc.executed_rounds, ZERO_EDIT_SAFETY_ROUNDS);
+        let mut fired = false;
+        for _ in 0..10 {
+            let (_, keep, due) = ztc.plan(&glm_ep, &settings, 380_000, 500, 1.0, None, false, false, &plain_95k, est);
+            if due {
+                assert!(!is_obs_prune_keep(keep));
+                fired = true;
+                break;
+            }
+            ztc.on_response(glm_ep.prices, usage(96_000), &ro_call, false);
+            ztc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+            ztc.end_round(false, false);
+        }
+        assert!(ztc.rent > 0.0 && fired, "zero-edit safety valve must accrue rent and fire at >= {ZERO_EDIT_SAFETY_ROUNDS} rounds");
+
+        // (c) Exported helpers distinguish Tier-1 obs-prune stubs from destructive compaction digests.
+        let stub = ChatMessage::tool("c1", "[read_file output elided (~12 KB) to save context; re-run if needed]");
+        assert!(is_obs_prune_stub(&stub));
+        assert!(!is_compaction_digest(&stub));
+        assert!(!is_obs_prune_stub(&ChatMessage::user("[read_file output elided (~12 KB) to save context; re-run if needed]")));
+        assert!(!is_obs_prune_stub(&ChatMessage::tool("c1", "read_file output elided (~12 KB) to save context; re-run if needed]")));
+        assert!(!is_obs_prune_stub(&ChatMessage::tool("c1", "[read_file trimmed to save context; re-run if needed]")));
+        assert!(!is_obs_prune_stub(&ChatMessage::tool("c1", "[read_file output elided (~12 KB) to save context]")));
+        let digest = ChatMessage::user(format!("{DIGEST_PREFIX} 12 earlier messages were compacted]"));
+        assert!(is_compaction_digest(&digest));
+        assert!(!is_obs_prune_stub(&digest));
+        assert!(!is_compaction_digest(&ChatMessage::assistant(Some(format!("{DIGEST_PREFIX} fake]")), None)));
+        assert!(!is_compaction_digest(&ChatMessage::user("plain user prompt")));
     }
 }

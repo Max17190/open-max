@@ -585,15 +585,10 @@ struct ClosingState {
     convergence_fires: usize,
     post_edit_clean_streak: u8,
     post_edit_clean_noted: bool,
-    micro_reads: u16,
-    micro_reads_fired: bool,
-    micro_edits: u16,
-    micro_edits_fired: bool,
-    micro_bash: u16,
-    micro_bash_fired: bool,
+    micro: [(u16, bool); 3],
     slice_spin_target: Option<String>,
     slice_spin_streak: u16,
-    slice_spin_fired: bool,
+    slice_spin_fires: u8,
     edited_ever: bool,
     edited_since_bash: bool,
     passed_after_edit: bool,
@@ -792,58 +787,39 @@ impl<'a> ClosingCheck<'a> {
         let round_resets_slice_spin = std::mem::take(&mut st.round_resets_slice_spin);
         if std::mem::take(&mut st.round_executed) || batch_executed {
             st.executed_rounds += 1;
-            if !batch_executed && round_calls == 1 && !round_non_inspect {
-                st.micro_reads = st.micro_reads.saturating_add(1);
-                if !st.micro_reads_fired && st.micro_reads == 5 {
-                    st.micro_reads_fired = true;
-                    st.pending_notes.push(MICRO_STEP_NOTE.into());
+            let single = !batch_executed && round_calls == 1;
+            let specs = [
+                (single && !round_non_inspect, 5, MICRO_STEP_NOTE),
+                (single && round_edit, 5, MICRO_EDIT_NOTE),
+                (single && round_non_inspect_bash, 6, MICRO_BASH_NOTE),
+            ];
+            for ((count, fired), (hit, at, note)) in st.micro.iter_mut().zip(specs) {
+                *count = if hit { count.saturating_add(1) } else { 0 };
+                if hit && !*fired && *count == at {
+                    *fired = true;
+                    st.pending_notes.push(note.into());
                 }
-            } else {
-                st.micro_reads = 0;
             }
-            if !batch_executed && round_calls == 1 && round_edit {
-                st.micro_edits = st.micro_edits.saturating_add(1);
-                if !st.micro_edits_fired && st.micro_edits == 5 {
-                    st.micro_edits_fired = true;
-                    st.pending_notes.push(MICRO_EDIT_NOTE.into());
-                }
-            } else {
-                st.micro_edits = 0;
-            }
-            if !batch_executed && round_calls == 1 && round_non_inspect_bash {
-                st.micro_bash = st.micro_bash.saturating_add(1);
-                if !st.micro_bash_fired && st.micro_bash == 6 {
-                    st.micro_bash_fired = true;
-                    st.pending_notes.push(MICRO_BASH_NOTE.into());
-                }
-            } else {
-                st.micro_bash = 0;
-            }
-            if !batch_executed && round_calls == 1 && !round_resets_slice_spin {
-                if let Some(target) = round_slice_target {
-                    if st.slice_spin_target.as_deref() == Some(target.as_str()) {
-                        st.slice_spin_streak = st.slice_spin_streak.saturating_add(1);
-                    } else {
-                        st.slice_spin_target = Some(target);
-                        st.slice_spin_streak = 1;
-                    }
-                    if !st.slice_spin_fired && st.slice_spin_streak == 10 {
-                        st.slice_spin_fired = true;
-                        st.pending_notes.push(MICRO_SLICE_SPIN_NOTE.into());
-                    }
+            if let Some(target) = (single && !round_resets_slice_spin).then_some(round_slice_target).flatten() {
+                st.slice_spin_streak = if st.slice_spin_target.as_deref() == Some(target.as_str()) {
+                    st.slice_spin_streak.saturating_add(1)
                 } else {
-                    st.slice_spin_target = None;
-                    st.slice_spin_streak = 0;
+                    st.slice_spin_target = Some(target);
+                    1
+                };
+                let s = st.slice_spin_streak;
+                if s >= 10 && s.is_multiple_of(10) && st.slice_spin_fires < 4 {
+                    st.slice_spin_fires += 1;
+                    st.pending_notes.push(MICRO_SLICE_SPIN_NOTE.into());
                 }
             } else {
-                st.slice_spin_target = None;
-                st.slice_spin_streak = 0;
+                (st.slice_spin_target, st.slice_spin_streak) = (None, 0);
             }
             if round_mutated || round_ok_edit || readonly {
                 st.consecutive_non_edit_turns = 0;
             } else {
                 st.consecutive_non_edit_turns += 1;
-                if st.consecutive_non_edit_turns >= 12 && st.convergence_fires < 2 {
+                if st.consecutive_non_edit_turns >= 12 && st.convergence_fires < 5 {
                     st.consecutive_non_edit_turns = 0;
                     st.convergence_fires += 1;
                     st.pending_notes.push(EXPLORATION_CONVERGENCE_NOTE.into());
@@ -2084,11 +2060,11 @@ mod tests {
             assert!(micro_bash.drain_risk_notes().is_empty(), "MICRO_BASH_NOTE capped at 1 per turn");
         }
 
-        // 1d. MICRO_SLICE_SPIN_NOTE fires at 10 consecutive single-call inspections of the
-        //     same file basename (mixing read_file and inspect bash), caps at 1 per turn, and
-        //     resets on edit, build/test, parallel batch, or switching files.
+        // 1d. MICRO_SLICE_SPIN_NOTE fires periodically at streaks 10, 20, 30, 40 of single-call
+        //     inspections of the same file basename (mixing read_file and inspect bash), caps at
+        //     4 per turn, and resets streak on edit, build/test, parallel batch, or switching files.
         let mut spin = ClosingCheck::new(root);
-        for round in 1..=25 {
+        for round in 1..=55 {
             if round % 3 == 0 {
                 spin.record("bash", &serde_json::json!({"command": format!("sed -n '{},{}p' ./src/target.c", round * 10, round * 10 + 9)}), true, true, "code", 0);
             } else if round % 3 == 1 {
@@ -2098,19 +2074,19 @@ mod tests {
             }
             spin.end_round(false, false);
             let notes = spin.drain_risk_notes();
-            if round == 10 {
+            if matches!(round, 10 | 20 | 30 | 40) {
                 assert!(notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "round {round}: {notes:?}");
             } else {
                 assert!(!notes.contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "round {round}: {notes:?}");
             }
         }
-        // Capped at 1 fire per turn even after edit reset + 10 more slices.
+        // Capped at 4 fires per turn even after edit reset + 10 more slices.
         spin.record("edit_file", &serde_json::json!({"path": "src/target.c"}), true, true, "ok", 0);
         spin.end_round(false, false);
         for round in 1..=12 {
             spin.record("read_file", &serde_json::json!({"path": "src/target.c", "offset": round, "limit": 5}), true, true, "1 code\n", 0);
             spin.end_round(false, false);
-            assert!(!spin.drain_risk_notes().contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "spin breaker capped at 1 per turn");
+            assert!(!spin.drain_risk_notes().contains(&MICRO_SLICE_SPIN_NOTE.to_string()), "spin breaker capped at 4 per turn");
         }
         // Switching file or running a build/test command resets streak before 10.
         let mut spin_reset = ClosingCheck::new(root);
@@ -2211,7 +2187,7 @@ mod tests {
     }
 
     #[test]
-    fn exploration_convergence_fires_at_12_resets_on_edit_caps_at_two_and_skips_readonly() {
+    fn exploration_convergence_fires_at_12_resets_on_edit_caps_at_five_and_skips_readonly() {
         let root = Path::new("/repo");
         let non_edit = |check: &mut ClosingCheck<'_>, round: usize, readonly: bool| -> Vec<String> {
             // Use a 2-call read round (batch_executed = true) so MICRO_STEP_NOTE does not interfere.
@@ -2220,11 +2196,11 @@ mod tests {
             check.drain_risk_notes()
         };
 
-        // 1. Fires at 12 and 24 consecutive non-edit turns, then hard-capped at 2 fires per turn.
+        // 1. Fires at 12, 24, 36, 48, 60 consecutive non-edit turns, then hard-capped at 5 fires per turn.
         let mut coach = ClosingCheck::new(root);
-        for round in 1..=40 {
+        for round in 1..=80 {
             let notes = non_edit(&mut coach, round, false);
-            if round == 12 || round == 24 {
+            if matches!(round, 12 | 24 | 36 | 48 | 60) {
                 assert_eq!(notes, vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "round {round}");
             } else {
                 assert!(notes.is_empty(), "round {round}: {notes:?}");
@@ -2258,10 +2234,16 @@ mod tests {
         for round in 1..=11 {
             assert!(non_edit(&mut reset, round, false).is_empty(), "post-write round {round} silent");
         }
-        // 12th non-edit turn after write_file fires the 2nd (and final) time.
+        // 12th non-edit turn after write_file fires the 2nd time; 3rd..5th fire every 12 rounds, then silent.
         assert_eq!(non_edit(&mut reset, 12, false), vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "2nd fire");
+        for fire in 3..=5 {
+            for round in 1..=11 {
+                assert!(non_edit(&mut reset, round, false).is_empty(), "before fire {fire} round {round}");
+            }
+            assert_eq!(non_edit(&mut reset, 12, false), vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "fire {fire}");
+        }
         for round in 1..=15 {
-            assert!(non_edit(&mut reset, round, false).is_empty(), "capped at 2 fires (round {round})");
+            assert!(non_edit(&mut reset, round, false).is_empty(), "capped at 5 fires (round {round})");
         }
 
         // 3. Unexecuted refused rounds never advance the counter.
