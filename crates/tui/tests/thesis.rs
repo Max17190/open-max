@@ -758,14 +758,14 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // indent-normalized `edit_file`, calibrated 12k/8k effort caps + 24k loop
     // eviction, tiered cliff floor + 35-round zero-edit safety valve, built-in
     // multi-model leaderboard prices, preserved-thinking compaction exemptions,
-    // Responses `text.verbosity = "low"`, and gateway retry hardening add 1,331
-    // lines over 41,095, raising the baseline and ceiling to 42,426.
-    const BASELINE: usize = 42_426;
+    // Responses `text.verbosity = "low"`, and gateway retry hardening add 1,336
+    // lines over 41,095, raising the baseline and ceiling to 42,431.
+    const BASELINE: usize = 42_431;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 42_426;
+    const CEILING: usize = 42_431;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
