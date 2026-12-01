@@ -174,7 +174,7 @@ impl ChatMessage {
         }
         let embedded = replay && self.reasoning_details.as_deref().is_some_and(details_embed_visible);
         if replay {
-            chars += self.reasoning_details.as_deref().map_or(0, |d| d.get().len());
+            chars += self.reasoning_details.as_deref().map_or(0, reasoning_details_chars);
             if let Some(calls) = &self.tool_calls {
                 for c in calls {
                     chars += c.extra_content.as_deref().map_or(0, |e| e.get().len());
@@ -195,6 +195,33 @@ fn details_embed_visible(raw: &RawValue) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return false };
     let items = v.as_array().or_else(|| v.get("content").and_then(serde_json::Value::as_array));
     items.is_some_and(|a| a.iter().any(|b| matches!(b["type"].as_str(), Some("message" | "function_call" | "text" | "tool_use"))))
+}
+
+/// Effective character length of `reasoning_details`, discounting opaque base64
+/// `encrypted_content` blobs by 2/3 (~12 bytes/token instead of 4 bytes/token)
+/// while keeping non-encrypted fields (and plain-text fixtures) at full length.
+fn reasoning_details_chars(raw: &RawValue) -> usize {
+    let total = raw.get().len();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return total };
+    let is_b64 = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    };
+    let items = v.as_array().or_else(|| v.get("content").and_then(serde_json::Value::as_array));
+    let discount: usize = match items {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|item| item.get("encrypted_content").and_then(serde_json::Value::as_str))
+            .filter(|s| is_b64(s))
+            .map(|s| s.len() * 2 / 3)
+            .sum(),
+        None => v
+            .get("encrypted_content")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| is_b64(s))
+            .map_or(0, |s| s.len() * 2 / 3),
+    };
+    total.saturating_sub(discount)
 }
 
 /// The one token estimator (~4 chars per token) behind every context number:
@@ -727,5 +754,49 @@ mod tests {
         let line = r#"{"session_id":"s1","type":"token","text":"hi"}"#;
         let ev: AgentEvent = serde_json::from_str(line).unwrap();
         assert!(matches!(ev, AgentEvent::Token { text } if text == "hi"));
+    }
+
+    #[test]
+    fn encrypted_content_base64_is_discounted_while_plain_reasoning_is_unchanged() {
+        let b64_blob = "gAAAAAB".to_string() + &"A".repeat(11_993);
+        assert_eq!(b64_blob.len(), 12_000);
+        let mut encrypted = ChatMessage::assistant(Some("ok".into()), None);
+        encrypted.reasoning_details = Some(
+            RawValue::from_string(
+                json!([{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":b64_blob}]).to_string(),
+            )
+            .unwrap(),
+        );
+        let est = encrypted.estimated_tokens();
+        assert!((950..=1_150).contains(&est), "12k-byte encrypted_content should estimate ~1,000 tokens, got {est}");
+
+        let mut plain = ChatMessage::assistant(Some("ok".into()), None);
+        plain.reasoning_content = Some("a".repeat(12_000));
+        let plain_est = plain.estimated_tokens();
+        assert!((2_950..=3_100).contains(&plain_est), "plain reasoning should stay ~3,000 tokens, got {plain_est}");
+
+        let mut thinking = ChatMessage::assistant(Some("ok".into()), None);
+        thinking.reasoning_details = Some(
+            RawValue::from_string(
+                json!({"prefix":"0".repeat(64),"content":[{"type":"thinking","thinking":"t".repeat(12_000),"signature":"sig"}]}).to_string(),
+            )
+            .unwrap(),
+        );
+        let thinking_est = thinking.estimated_tokens();
+        assert!(thinking_est >= 3_000, "non-encrypted thinking block must stay at full length, got {thinking_est}");
+
+        let mut interleaved = ChatMessage::assistant(Some("body".repeat(1_000)), None);
+        interleaved.reasoning_details = Some(
+            RawValue::from_string(
+                json!([
+                    {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"B".repeat(12_000)},
+                    {"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"body".repeat(1_000)}]},
+                ])
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        let interleaved_est = interleaved.estimated_tokens();
+        assert!((1_950..=2_250).contains(&interleaved_est), "1k encrypted + 1k message should be ~2,000 tokens, got {interleaved_est}");
     }
 }

@@ -830,22 +830,15 @@ async fn run_loop(
                 if image_refusal.is_none() {
                     let status = message.strip_prefix("backend returned ").and_then(|m| m.get(..3)?.parse::<u16>().ok());
                     let length = crate::compaction::refused_for_length(&message);
-                    // Spend room and raises before trying the reserve, but a vendor's own server that refused a raise keeps the last limit it accepted; content repairs keep the smaller limit.
-                    if endpoint.chatgpt.is_none() && limit > endpoint.reply_reserve && (length || matches!(status, Some(400 | 422))) && iteration + 1 < max_iterations {
-                        if !length && reserve_refusal.is_none() { reserve_refusal = Some(message); }
-                        if let Some(lower) = roomy.is_none().then(|| cs.step_down(&mut endpoint, used_real, limit, accepted)).flatten() { client.reply_bounds.0 = client.reply_bounds.0.min(lower); continue 'turns; }
-                        if endpoint.reports_cuts && cs.raise > 0 && (endpoint.max_tokens..limit).contains(&accepted) { (endpoint.reply_ceiling, client.reply_bounds.0, no_room, cs.base_raise) = (accepted, accepted, true, 0); continue 'turns; }
-                        let usual = endpoint.reply_limit(used_real);
-                        at_reserve = !(endpoint.reply_reserve < usual && usual < limit && (roomy.is_some() || cs.raise > 0));
-                        no_room = true; cs.on_refused(); continue 'turns;
-                    }
-                    // Only an explicit representation error authorizes withholding a saved thought.
+                    // Only an explicit representation error authorizes withholding a saved thought; repair content before tripping reserve fallback.
                     let lone = guard.messages().iter_mut().filter(|m| crate::client::blank_on_wire(m, false) && m.reasoning_origin.as_deref() == Some(origin.as_str()));
-                    let lone = batcher.lock().unwrap().thought_refused && lone.filter_map(|m| m.reasoning_origin.take()).count() > 0;
-                    if status == Some(413) { crate::compaction::learn_image_bytes(core, session_id, guard.messages()).await; }
-                    let size = (status == Some(413)).then(|| size_steps.next(guard.messages(), &message)).flatten();
-                    let images = status != Some(413) && status.is_some_and(|code| (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429)) && drop_images(guard.messages(), &message, false);
+                    let lone = !length && batcher.lock().unwrap().thought_refused && lone.filter_map(|m| m.reasoning_origin.take()).count() > 0;
+                    let try_reserve = endpoint.chatgpt.is_none() && limit > endpoint.reply_reserve && iteration + 1 < max_iterations;
+                    if status == Some(413) && !(length && try_reserve) { crate::compaction::learn_image_bytes(core, session_id, guard.messages()).await; }
+                    let size = (status == Some(413) && !(length && try_reserve)).then(|| size_steps.next(guard.messages(), &message)).flatten();
+                    let images = !length && status != Some(413) && status.is_some_and(|code| (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429)) && drop_images(guard.messages(), &message, false);
                     if lone || images || size.is_some() {
+                        if images { (at_reserve, reserve_refusal, no_room) = (false, None, false); }
                         // A failed rewrite leaves the file stale, so the next save writes it whole.
                         if (lone || images || size.as_ref().is_some_and(|(_, changed)| *changed)) && !save_messages(core, session_id, guard.messages(), true).await {
                             if let Some(data) = core.sessions.lock().await.get_mut(session_id) {
@@ -855,6 +848,15 @@ async fn run_loop(
                         if images { core.send_agent(session_id, AgentEvent::Retry { attempt: 2, max_attempts: 2, reason: format!("the provider refused images a tool just returned ({message}); each is now a line saying so") }); image_refusal = Some(message.clone()); }
                         if let Some((retry, _)) = size { core.send_agent(session_id, retry); }
                         if iteration + 1 < max_iterations { continue 'turns; }
+                    }
+                    // Spend room and raises before trying the reserve, but a vendor's own server that refused a raise keeps the last limit it accepted.
+                    if try_reserve && (length || matches!(status, Some(400 | 422))) {
+                        if !length && reserve_refusal.is_none() { reserve_refusal = Some(message); }
+                        if let Some(lower) = roomy.is_none().then(|| cs.step_down(&mut endpoint, used_real, limit, accepted)).flatten() { client.reply_bounds.0 = client.reply_bounds.0.min(lower); continue 'turns; }
+                        if endpoint.reports_cuts && cs.raise > 0 && (endpoint.max_tokens..limit).contains(&accepted) { (endpoint.reply_ceiling, client.reply_bounds.0, no_room, cs.base_raise) = (accepted, accepted, true, 0); continue 'turns; }
+                        let usual = endpoint.reply_limit(used_real);
+                        at_reserve = !(endpoint.reply_reserve < usual && usual < limit && (roomy.is_some() || cs.raise > 0));
+                        no_room = true; cs.on_refused(); continue 'turns;
                     }
                 }
                 message = reserve_refusal.or(image_refusal).unwrap_or(message);
@@ -1143,7 +1145,7 @@ async fn run_loop(
         // that fails to parse made its own slip, and the parse error is what
         // fixes it. The last one never runs, even when its arguments parse:
         // a server can close a cut call's JSON, and it would run truncated.
-        let is_cut = |call: &crate::types::ToolCall| capped && tool_calls.last().is_some_and(|last| std::ptr::eq(call, last));
+        let is_cut = |call: &crate::types::ToolCall| capped && !result.calls_complete && tool_calls.last().is_some_and(|last| std::ptr::eq(call, last));
         let batch_mode = core.approval_mode_canonical(&canonical_root);
         let segments = partition_concurrent_runs(&tool_calls, |call| {
             !is_cut(call) && batchable_call(
@@ -9635,7 +9637,7 @@ echo run >> {}
     #[tokio::test]
     async fn a_cut_that_lands_restores_the_configured_trigger() {
         use crate::state::Core;
-        const ITERATIONS: usize = 85;
+        const ITERATIONS: usize = 70;
 
         let dir = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
         let (core, mut rx) = Core::new(dir.clone()).unwrap();

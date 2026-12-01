@@ -79,6 +79,9 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
     if let Some(effort) = effort {
         body["reasoning"] = json!({"effort": effort});
     }
+    if crate::providers::route_supports_text_verbosity(&client.model) {
+        body["text"] = json!({"verbosity": "low"});
+    }
     // Both OpenAI routes take it: the subscription one refuses
     // `prompt_cache_retention` and `user`, not this.
     if let Some(key) = &client.cache_key {
@@ -244,11 +247,12 @@ fn complete(value: &Value) -> Result<CompletionResult, String> {
 }
 
 /// A reply the output limit cut (`response.incomplete` for `max_output_tokens`), as Chat Completions reports one:
-/// finish `length` with the text that arrived, so the turn continues. No call in it is kept, since the cut one is
-/// unfinished and the model sends the rest again. Completed reasoning and message phase/order are kept for replay.
+/// finish `length` with the text that arrived, so the turn continues. Completed function calls (valid JSON object
+/// arguments and `status` absent/null/`completed`) are preserved to run; incomplete or truncated calls are dropped.
+/// Completed reasoning and message phase/order are kept for replay.
 fn cut(items: Value, streamed: String, usage: &Value) -> CompletionResult {
     let mut result = CompletionResult { finish_reason: "length".into(), usage: parse_usage(usage), ..cancelled_response() };
-    let mut replay = Vec::new();
+    let (mut replay, mut ids) = (Vec::new(), std::collections::HashSet::new());
     let (mut has_reasoning, mut has_phase, mut interleaved, mut stage) = (false, false, false, 0u8);
     for item in items.as_array().into_iter().flatten() {
         match item["type"].as_str() {
@@ -268,6 +272,28 @@ fn cut(items: Value, streamed: String, usage: &Value) -> CompletionResult {
                 if stage > 0 { interleaved = true; }
                 replay.push(item.clone());
             }
+            Some("function_call") if item.get("status").is_none_or(|s| s.is_null() || s == "completed") => {
+                if result.tool_calls.len() >= MAX_TOOL_CALLS
+                    || item.get("namespace").is_some_and(|n| !n.is_null())
+                {
+                    continue;
+                }
+                let field = |key| item[key].as_str().filter(|s| !s.is_empty());
+                let (Some(id), Some(name), Some(arguments)) = (field("call_id"), field("name"), field("arguments")) else {
+                    continue;
+                };
+                if !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object()) || !ids.insert(id) {
+                    continue;
+                }
+                stage = 2;
+                replay.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":arguments}));
+                result.tool_calls.push(ToolCall {
+                    id: id.into(),
+                    kind: "function".into(),
+                    function: ToolCallFunction { name: name.into(), arguments: arguments.into() },
+                    extra_content: None,
+                });
+            }
             _ => {}
         }
     }
@@ -275,6 +301,7 @@ fn cut(items: Value, streamed: String, usage: &Value) -> CompletionResult {
         result.content = streamed;
         replay.retain(|item| item["type"] == "reasoning");
     }
+    result.calls_complete = !result.tool_calls.is_empty();
     result.reasoning_details = ((has_reasoning || has_phase || interleaved) && !replay.is_empty())
         .then(|| serde_json::value::to_raw_value(&replay).ok())
         .flatten();
@@ -964,5 +991,49 @@ mod tests {
         msg.reasoning_origin = Some(client.origin());
         let body: Value = serde_json::from_slice(&serialize(&client, &[msg], client.reply_reserve, "[]").unwrap()).unwrap();
         assert_eq!(body["input"], json!([r1, {"role":"assistant","content":"partial streamed text"}]));
+
+        let good_1 = json!({"type":"function_call","status":"completed","call_id":"call-ok-1","name":"read_file","arguments":"{\"path\":\"a.rs\"}"});
+        let good_2 = json!({"type":"function_call","call_id":"call-ok-2","name":"list_dir","arguments":"{\"path\":\".\"}"});
+        let bad_json = json!({"type":"function_call","call_id":"call-bad-json","name":"write_file","arguments":"{\"path\":\"b"});
+        let bad_status = json!({"type":"function_call","status":"incomplete","call_id":"call-inc","name":"write_file","arguments":"{\"path\":\"c.rs\",\"content\":\"x\"}"});
+        let mixed = cut(
+            json!([r1, good_1, good_2, bad_json, bad_status]),
+            String::new(),
+            &json!({"input_tokens":10,"output_tokens":4096}),
+        );
+        assert_eq!(mixed.finish_reason, "length");
+        assert!(mixed.calls_complete);
+        assert_eq!(mixed.tool_calls.len(), 2);
+        assert_eq!((mixed.tool_calls[0].id.as_str(), mixed.tool_calls[1].id.as_str()), ("call-ok-1", "call-ok-2"));
+        let mut msg = ChatMessage::assistant(None, Some(mixed.tool_calls));
+        msg.reasoning_details = mixed.reasoning_details;
+        msg.reasoning_origin = Some(client.origin());
+        let body: Value = serde_json::from_slice(&serialize(&client, &[msg], client.reply_reserve, "[]").unwrap()).unwrap();
+        assert_eq!(
+            body["input"],
+            json!([
+                r1,
+                {"type":"function_call","call_id":"call-ok-1","name":"read_file","arguments":"{\"path\":\"a.rs\"}"},
+                {"type":"function_call","call_id":"call-ok-2","name":"list_dir","arguments":"{\"path\":\".\"}"}
+            ])
+        );
+    }
+
+    #[test]
+    fn text_verbosity_low_is_sent_only_for_gpt5_and_gpt6_models() {
+        let serialize_model = |model: &str| -> Value {
+            let mut client = ChatClient::new("https://api.openai.com/v1".into(), None, model.into(), None, 64);
+            client.wire_api = crate::providers::WireApi::Responses;
+            let messages = [ChatMessage::system("rules"), ChatMessage::user("task")];
+            serde_json::from_slice(&serialize(&client, &messages, client.reply_reserve, "[]").unwrap()).unwrap()
+        };
+        for model in ["gpt-6-luna", "openai/GPT-6-luna", "gpt-5.6", "openai/gpt-5-mini"] {
+            let body = serialize_model(model);
+            assert_eq!(body["text"], json!({"verbosity": "low"}), "{model} must send text.verbosity=low");
+        }
+        for model in ["grok-4", "x-ai/grok-4.7", "scripted", "gpt-4o"] {
+            let body = serialize_model(model);
+            assert!(body.get("text").is_none(), "{model} must omit text.verbosity: {body}");
+        }
     }
 }

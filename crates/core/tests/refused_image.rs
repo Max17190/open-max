@@ -223,7 +223,7 @@ async fn older_images_as_lines_are_enough_and_the_history_is_not_cut() {
 /// oldest exchanges to the cut, and the turn finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_text_history_refused_for_its_size_is_cut_and_goes_once_more() {
-    let calls = ["first_read", "second_read", "third_read", "fourth_read", "fifth_read"];
+    let calls = ["first_read", "second_read", "third_read", "fourth_read"];
     let mut replies: Vec<_> = calls.iter().enumerate().map(|(i, id)| reply(json!({"role":"assistant","content":null,"tool_calls":[read(id, &format!("short{}.txt", i + 1))]}), "tool_calls")).collect();
     replies.push(reply(json!({"role":"assistant","content":"done"}), "stop"));
     replies.push(reply(json!({"role":"assistant","content":"done again"}), "stop"));
@@ -231,7 +231,7 @@ async fn a_text_history_refused_for_its_size_is_cut_and_goes_once_more() {
     let (dir, data, project) = sized_project(&url);
     let (core, mut rx) = Core::new(data.clone()).unwrap();
     let session = open_max_core::sessions::create(&core, project.display().to_string()).unwrap().id;
-    let events = common::drive_turn(&core, &mut rx, &session, &project, "read short.txt five times").await;
+    let events = common::drive_turn(&core, &mut rx, &session, &project, "read short.txt four times").await;
     let errors: Vec<_> = events.iter().filter_map(|e| match e { AgentEvent::Error { message } => Some(message.clone()), _ => None }).collect();
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(size_steps(&events), ["the history is cut"]);
@@ -239,10 +239,10 @@ async fn a_text_history_refused_for_its_size_is_cut_and_goes_once_more() {
     {
         let sent = bodies.lock().unwrap();
         let refused = sent.iter().position(|body| body.len() > BODY_LIMIT).expect("a request over the limit");
-        assert!(sent[refused].contains("fifth_read"), "refused after the fifth read");
+        assert!(sent[refused].contains("fourth_read"), "refused after the fourth read");
         let resend = sent.last().unwrap();
-        assert!(resend.len() <= BODY_LIMIT && resend.contains("fifth_read") && !resend.contains("first_read"), "the cut dropped the oldest read: {} bytes", resend.len());
-        assert!(resend.contains("read short.txt five times"), "the prompt stays");
+        assert!(resend.len() <= BODY_LIMIT && resend.contains("fourth_read") && !resend.contains("first_read"), "the cut dropped the oldest read: {} bytes", resend.len());
+        assert!(resend.contains("read short.txt four times"), "the prompt stays");
     }
 
     common::close(&core, &session).await;
@@ -252,7 +252,7 @@ async fn a_text_history_refused_for_its_size_is_cut_and_goes_once_more() {
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
     let sent = bodies.lock().unwrap();
     let reopened = sent.last().unwrap();
-    assert!(reopened.contains("fifth_read") && !reopened.contains("first_read") && reopened.len() <= BODY_LIMIT, "reopened, the cut history goes");
+    assert!(reopened.contains("fourth_read") && !reopened.contains("first_read") && reopened.len() <= BODY_LIMIT, "reopened, the cut history goes");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -454,5 +454,64 @@ async fn a_refusal_for_size_lowers_the_image_bytes_for_the_session() {
     let sent = bodies.lock().unwrap();
     assert_eq!(images_per_request(&sent), [0, 1, 2, 1, 1]);
     assert_eq!(sent.iter().filter(|body| body.len() > BODY_LIMIT).count(), 1, "refused once");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Regression test: on a high-effort session (`max_tokens = 16_384`,
+/// `reply_reserve = 4_096`), an HTTP 400 refusal caused by a tool-returned
+/// image must drop the image directly without falling back to `reply_reserve`
+/// or latching `reserve_only = true`, keeping `max_tokens = 16_384` on the
+/// retry and all subsequent turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn high_effort_refused_image_keeps_16384_and_never_latches_reserve_only() {
+    let read_img = json!({"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.png\"}"}});
+    let list_call = json!({"id":"c2","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}});
+    let (url, bodies) = refusing_images(vec![
+        reply(json!({"role":"assistant","content":null,"tool_calls":[read_img]}), "tool_calls"),
+        reply(json!({"role":"assistant","content":null,"tool_calls":[list_call]}), "tool_calls"),
+        reply(json!({"role":"assistant","content":"done"}), "stop"),
+        reply(json!({"role":"assistant","content":"next turn ok"}), "stop"),
+    ])
+    .await;
+    let dir: PathBuf = std::env::temp_dir().join(format!("openmax-refused-image-high-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let png = [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13][..], b"IHDR", &[0, 0, 0, 9, 0, 0, 0, 9]].concat();
+    std::fs::write(project.join("a.png"), &png).unwrap();
+    let settings = json!({
+        "provider": "test",
+        "model": "seer",
+        "max_tokens": 4096,
+        "reasoning_effort": "high",
+        "image_input": true
+    });
+    std::fs::write(data.join("settings.json"), settings.to_string()).unwrap();
+    std::fs::write(
+        data.join("providers.json"),
+        json!({"providers":{"test":{
+            "base_url": url,
+            "api_key": "fixture-key",
+            "models": [{"id": "seer", "context_tokens": 262_144, "max_tokens": 131_072}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let session = open_max_core::sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = common::drive_turn(&core, &mut rx, &session, &project, "inspect a.png").await;
+    let errors: Vec<_> = events.iter().filter_map(|e| match e { AgentEvent::Error { message } => Some(message.clone()), _ => None }).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Retry { reason, .. } if reason.contains("refused images a tool just returned"))));
+
+    let turn2 = common::drive_turn(&core, &mut rx, &session, &project, "follow up").await;
+    assert!(!turn2.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{turn2:?}");
+
+    let sent = bodies.lock().unwrap();
+    let limits: Vec<u64> = sent.iter().map(|b| serde_json::from_str::<serde_json::Value>(b).unwrap()["max_tokens"].as_u64().unwrap()).collect();
+    assert_eq!(limits, vec![16_384, 16_384, 16_384, 16_384, 16_384], "image 400 refusal must never drop to 4096 or latch reserve_only");
+    assert!(sent[1].contains("image_url") && !sent[2].contains("image_url") && sent[2].contains("not shown: the provider refused it"));
     let _ = std::fs::remove_dir_all(dir);
 }

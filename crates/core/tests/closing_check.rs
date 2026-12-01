@@ -661,13 +661,13 @@ async fn post_compaction_reread_returns_full_contents_again() {
     std::fs::create_dir_all(&project).unwrap();
     let big: String = (1..=200).map(|i| format!("line_{i:03} {}\n", "x".repeat(45))).collect();
     std::fs::write(project.join("a.txt"), "keep me\n").unwrap();
-    for i in 1..=5 {
+    for i in 1..=4 {
         std::fs::write(project.join(format!("big{i}.txt")), &big).unwrap();
     }
     let project = project.canonicalize().unwrap();
 
-    // Small context window (12288) triggers one clean compaction after reading big1..big5
-    // (protected tail big4+big5 stays well under budget), clearing ReadCache so reading
+    // Small context window (12288) triggers one clean compaction after reading big1..big4
+    // (protected tail big3+big4 stays well under budget), clearing ReadCache so reading
     // a.txt again after the cut returns full contents.
     let (url, bodies) = recording_endpoint(vec![
         call("r_a1", "read_file", json!({ "path": "a.txt" })),
@@ -676,7 +676,6 @@ async fn post_compaction_reread_returns_full_contents_again() {
         call("r_b2", "read_file", json!({ "path": "big2.txt" })),
         call("r_b3", "read_file", json!({ "path": "big3.txt" })),
         call("r_b4", "read_file", json!({ "path": "big4.txt" })),
-        call("r_b5", "read_file", json!({ "path": "big5.txt" })),
         // Compaction notes reply (plain text)
         text("Changed: none. Open: re-read a.txt."),
         call("r_a3", "read_file", json!({ "path": "a.txt" })),

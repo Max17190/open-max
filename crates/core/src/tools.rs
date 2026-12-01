@@ -25,10 +25,10 @@ use crate::text::{ceil_char_boundary, floor_char_boundary};
 const MAX_RESULTS: usize = 200;
 /// Grep lines run up to ~300 chars: 200 results could inject ~60KB (≈15k
 /// tokens) into a 16k window in one call, and every one of those tokens is
-/// re-prefilled on every subsequent turn. 30 is plenty to act on.
-const MAX_GREP_RESULTS: usize = 30;
+/// re-prefilled on every subsequent turn. 45 is plenty to act on.
+const MAX_GREP_RESULTS: usize = 45;
 /// Cap rendered grep output bytes so a single match burst never floods context.
-const MAX_GREP_BYTES: usize = 6 * 1024;
+const MAX_GREP_BYTES: usize = 10 * 1024;
 /// Maximum lines of surrounding context `grep` accepts before/after each match.
 const MAX_GREP_CONTEXT: usize = 5;
 /// Every later request re-sends a result; past this the spill log keeps the rest.
@@ -44,9 +44,9 @@ const PREVIEW_DIVISOR: usize = 4;
 /// errors survive) while the larger remainder keeps the tail summary.
 const HEAD_SHARE_DIVISOR: usize = 4;
 /// Default lines returned by `read_file` when `limit` is omitted.
-const DEFAULT_READ_LINES: usize = 300;
-const MAX_READ_LINES: usize = 800;
-const MAX_READ_BYTES: usize = 8_000;
+const DEFAULT_READ_LINES: usize = 500;
+const MAX_READ_LINES: usize = 1_000;
+const MAX_READ_BYTES: usize = 16_000;
 const MAX_DIR_ENTRIES: usize = 200;
 /// Cap rendered `list_dir` output bytes so directories with long names stay bounded.
 const MAX_LIST_DIR_BYTES: usize = 8 * 1024;
@@ -65,7 +65,11 @@ pub struct OutputCaps {
 
 impl Default for OutputCaps {
     fn default() -> Self {
-        Self { command_bytes: MAX_OUTPUT_BYTES, images: false, idle_watch: IdleWatch::AfterMemoryKill }
+        Self {
+            command_bytes: MAX_OUTPUT_BYTES,
+            images: false,
+            idle_watch: IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(DEFAULT_STUCK_IDLE_SECS)),
+        }
     }
 }
 
@@ -79,7 +83,7 @@ impl OutputCaps {
             (None, None) => MAX_OUTPUT_BYTES,
         };
         let idle_watch = match settings.stuck_command_secs {
-            None => IdleWatch::AfterMemoryKill,
+            None => IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(DEFAULT_STUCK_IDLE_SECS)),
             Some(0) => IdleWatch::Off,
             Some(secs) => IdleWatch::AfterIdle(std::time::Duration::from_secs(secs.max(MIN_STUCK_SECS))),
         };
@@ -92,6 +96,8 @@ impl OutputCaps {
         self.command_bytes.min(MAX_READ_BYTES)
     }
 }
+/// Conservative default silence threshold when `stuck_command_secs` is unset (alongside fast OOM-kill watch).
+const DEFAULT_STUCK_IDLE_SECS: u64 = 180;
 /// The shortest spell `stuck_command_secs` may set, so a pause between build steps never reads as a hang.
 const MIN_STUCK_SECS: u64 = 30;
 const MAX_LINE_CHARS: usize = 500;
@@ -200,126 +206,21 @@ pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read a file as numbered li
 pub fn tool_schemas() -> &'static Value {
     static SCHEMAS: OnceLock<Value> = OnceLock::new();
     SCHEMAS.get_or_init(|| {
-        json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "list_dir",
-                "description": "List a directory.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" }
-                    },
-                    "required": ["path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": READ_FILE_DESCRIPTION,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "offset": { "type": "integer", "description": "1-based" },
-                        "limit": { "type": "integer" }
-                    },
-                    "required": ["path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "description": "Create/rewrite a file; prefer edit_file.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" }
-                    },
-                    "required": ["path", "content"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "edit_file",
-                "description": "Replace old_string with new_string (unique unless replace_all); atomic.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "edits": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "old_string": { "type": "string" },
-                                    "new_string": { "type": "string" },
-                                    "replace_all": { "type": "boolean" }
-                                },
-                                "required": ["old_string", "new_string"]
-                            }
-                        }
-                    },
-                    "required": ["path", "edits"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "glob",
-                "description": "Glob files, newest first, e.g. **/*.rs",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string" }
-                    },
-                    "required": ["pattern"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "grep",
-                "description": "Regex search in files.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string", "description": "Rust regex" },
-                        "path": { "type": "string" },
-                        "glob": { "type": "string" },
-                        "context": { "type": "integer", "description": "0-5" },
-                        "files_only": { "type": "boolean" }
-                    },
-                    "required": ["pattern"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "bash",
-                "description": BASH_DESCRIPTION,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string" },
-                        "timeout_secs": { "type": "integer", "description": format!("Default {BASH_DEFAULT_TIMEOUT_SECS}, max {BASH_MAX_TIMEOUT_SECS}") }
-                    },
-                    "required": ["command"]
-                }
-            }
-        }
-    ])
+        let s = || json!({"type": "string"});
+        let i = || json!({"type": "integer"});
+        let b = || json!({"type": "boolean"});
+        let t = |name: &str, desc: &str, props: Value, req: &[&str]| {
+            json!({"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": req}}})
+        };
+        Value::Array(vec![
+            t("list_dir", "List a directory.", json!({"path": s()}), &["path"]),
+            t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "offset": {"type": "integer", "description": "1-based"}, "limit": i()}), &["path"]),
+            t("write_file", "Create/rewrite a file; prefer edit_file.", json!({"path": s(), "content": s()}), &["path", "content"]),
+            t("edit_file", "Replace old_string with new_string (unique unless replace_all); atomic.", json!({"path": s(), "edits": {"type": "array", "items": {"type": "object", "properties": {"old_string": s(), "new_string": s(), "replace_all": b()}, "required": ["old_string", "new_string"]}}}), &["path", "edits"]),
+            t("glob", "Glob files, newest first, e.g. **/*.rs", json!({"pattern": s()}), &["pattern"]),
+            t("grep", "Regex search in files.", json!({"pattern": {"type": "string", "description": "Rust regex"}, "path": s(), "glob": s(), "context": {"type": "integer", "description": "0-5"}, "files_only": b()}), &["pattern"]),
+            t("bash", BASH_DESCRIPTION, json!({"command": s(), "timeout_secs": {"type": "integer", "description": format!("Default {BASH_DEFAULT_TIMEOUT_SECS}, max {BASH_MAX_TIMEOUT_SECS}")}}), &["command"]),
+        ])
     })
 }
 
@@ -863,6 +764,7 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> O
             if sw == 0 || sh == 0 || !needs_work(sw, sh) || u64::from(sw) * u64::from(sh) > MAX_IMAGE_PIXELS { return None; }
             let mut buf = vec![0u8; r.output_buffer_size()];
             let frame = r.next_frame(&mut buf).ok()?;
+            r.finish().ok()?;
             buf.truncate(frame.buffer_size());
             let (buf, ch) = match frame.color_type {
                 png::ColorType::Rgb => (buf, 3),
@@ -953,6 +855,75 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> O
 /// Env var naming the per-call image drop dir for external tools when `image_input` is on.
 pub const IMAGE_DIR_ENV: &str = "OPENMAX_IMAGE_DIR";
 
+/// True when `bytes` contains at least one PNG `IDAT` chunk (real image payload
+/// rather than an `IHDR`-only synthetic header stub).
+fn png_has_idat(bytes: &[u8]) -> bool {
+    let mut i = 8;
+    while let Some(hdr) = bytes.get(i..i + 8) {
+        if !hdr[4..8].iter().all(u8::is_ascii_alphabetic) {
+            break;
+        }
+        if &hdr[4..8] == b"IDAT" {
+            return true;
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let Some(next) = i.checked_add(12).and_then(|n| n.checked_add(len)) else { break };
+        i = next;
+    }
+    false
+}
+
+/// True when `bytes` contains a JPEG Start-of-Scan (`0xFF 0xDA`) marker.
+fn jpeg_has_sos(bytes: &[u8]) -> bool {
+    let mut i = 2;
+    while bytes.get(i) == Some(&0xFF) {
+        while bytes.get(i + 1) == Some(&0xFF) {
+            i += 1;
+        }
+        match bytes.get(i + 1).copied() {
+            Some(0xDA) => return true,
+            Some(0xD9) | None => break,
+            Some(0x00 | 0x01 | 0xD0..=0xD8) => i += 2,
+            Some(_) => {
+                let Some(&[a, b]) = bytes.get(i + 2..i + 4) else { break };
+                let n = usize::from(u16::from_be_bytes([a, b]));
+                if n < 2 {
+                    break;
+                }
+                i += 2 + n;
+            }
+        }
+    }
+    false
+}
+
+/// Full-decode real PNG (`IDAT`) and JPEG (`SOS`) payloads before base64
+/// attachment so truncated/corrupt files never trigger provider HTTP 400s.
+#[cold]
+#[inline(never)]
+fn validate_image_payload(mime: &str, bytes: &[u8]) -> Result<(), String> {
+    let bad = |kind: &str, e: &dyn std::fmt::Display| format!("corrupt or truncated {kind}: {e}");
+    match mime {
+        "image/png" if png_has_idat(bytes) => {
+            let mut r = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().map_err(|e| bad("PNG", &e))?;
+            if u64::from(r.info().width) * u64::from(r.info().height) > MAX_IMAGE_PIXELS {
+                return Ok(());
+            }
+            while r.next_interlaced_row().map_err(|e| bad("PNG", &e))?.is_some() {}
+            r.finish().map_err(|e| bad("PNG", &e))
+        }
+        "image/jpeg" if jpeg_has_sos(bytes) => {
+            let mut dec = jpeg_decoder::Decoder::new(bytes);
+            dec.read_info().map_err(|e| bad("JPEG", &e))?;
+            if dec.info().is_some_and(|i| u64::from(i.width) * u64::from(i.height) > MAX_IMAGE_PIXELS) {
+                return Ok(());
+            }
+            dec.decode().map(|_| ()).map_err(|e| bad("JPEG", &e))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Sniff, downscale oversized PNG/JPEG images to `MAX_IMAGE_DIM`, and hold to 5 MiB.
 #[cold]
 #[inline(never)]
@@ -977,7 +948,9 @@ pub(crate) fn prepare_images(files: &[(String, PathBuf)], orig: &mut Option<(u32
                     (Some(mut mime), Some((mut w, mut h))) => {
                         let left = IMAGE_BUDGET - spent;
                         let target = left.min(MAX_SINGLE_IMAGE_BYTES);
+                        let mut validated = false;
                         if let Some((out_mime, b, [nw, nh, ow, oh])) = downscale_image(mime, &bytes, w, h, target) {
+                            validated = true;
                             let resized = (nw, nh) != (ow, oh);
                             let fits = b.len() as u64 <= left && (resized || b.len() < bytes.len());
                             if fits || (bytes.len() as u64 > left && b.len() < bytes.len()) {
@@ -985,6 +958,12 @@ pub(crate) fn prepare_images(files: &[(String, PathBuf)], orig: &mut Option<(u32
                                 if resized {
                                     *orig = Some((ow, oh));
                                 }
+                            }
+                        }
+                        if !validated {
+                            if let Err(err) = validate_image_payload(mime, &bytes) {
+                                omitted.push(format!("[image {name} ({len} bytes) not shown: {err}]"));
+                                continue;
                             }
                         }
                         if bytes.len() as u64 > left {
@@ -1050,16 +1029,21 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
         Err(e) => return ToolOutcome::err(e.message(rel)),
     };
     let (mut orig, mut head) = (None, [0u8; 12]);
-    if caps.images && std::fs::File::open(&path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && image_mime(&head).is_some() {
-        let (images, omitted) = prepare_images(&[(rel.to_string(), path)], &mut orig);
-        let output = if let Some(i) = images.first() {
-            let from = orig.map_or_else(String::new, |(w, h)| format!(" (resized from {w}x{h})"));
-            let n = i.data.len() / 4 * 3 - i.data.bytes().rev().take_while(|&b| b == b'=').count();
-            format!("{rel}: {}, {}x{}{from}, {n} bytes, shown to you as an image", i.mime, i.width, i.height)
-        } else {
-            omitted.concat()
-        };
-        return ToolOutcome { ok: !images.is_empty(), output, images, ..ToolOutcome::default() };
+    if caps.images && std::fs::File::open(&path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() {
+        if let Some(mime) = image_mime(&head) {
+            let (images, omitted) = prepare_images(&[(rel.to_string(), path)], &mut orig);
+            if let Some(i) = images.first() {
+                let from = orig.map_or_else(String::new, |(w, h)| format!(" (resized from {w}x{h})"));
+                let n = i.data.len() / 4 * 3 - i.data.bytes().rev().take_while(|&b| b == b'=').count();
+                let output = format!("{rel}: {}, {}x{}{from}, {n} bytes, shown to you as an image", i.mime, i.width, i.height);
+                return ToolOutcome { ok: true, output, images, ..ToolOutcome::default() };
+            }
+            let raw = omitted.concat();
+            if let Some(why) = raw.rsplit_once("not shown: ").and_then(|(_, r)| r.strip_suffix(']')).filter(|r| r.starts_with("corrupt or truncated ")) {
+                return ToolOutcome::ok(format!("{rel}: {mime}, {} bytes ({why}; not attached as image)", meta.len()));
+            }
+            return ToolOutcome::err(raw);
+        }
     }
     // The cap keeps a whole-file read of a huge file out of memory. A
     // window of one streams instead, and the refusal below tells the model
@@ -4607,9 +4591,9 @@ mod tests {
         }
         let first = grep_tool(&root, &json!({"pattern": "beta"})).output;
         assert!(first.starts_with("d0/f00.txt:\n1: beta\n3: beta\n"), "{first}");
-        // 20 hits a file: all of the first, then the first 10 of the second.
-        let second = first.split_once("d0/f01.txt:\n").expect("second file header").1;
-        assert!(second.contains("\n15: beta\n") && !second.contains("\n16: beta\n"), "{first}");
+        // 20 hits a file: all of the first two, then the first 5 of the third.
+        let third = first.split_once("d0/f02.txt:\n").expect("third file header").1;
+        assert!(third.contains("\n7: beta\n") && !third.contains("\n9: beta\n"), "{first}");
         assert!(
             first.ends_with(&format!(
                 "the first {MAX_GREP_RESULTS} of 6400 matches in 320 files, by path; narrow it with path, glob or a more specific pattern\n"
@@ -5249,7 +5233,7 @@ mod tests {
         assert!(out.ok && out.output.contains("spun"), "a command using CPU is not stuck: {}", out.output);
     }
 
-    /// The default only watches after a memory kill, 0 is off, and a short spell is held to
+    /// The default watches after a memory kill or conservative silence window, 0 is off, and a short spell is held to
     /// the floor so a pause between a build's steps never reads as a hang.
     #[test]
     fn stuck_command_secs_defaults_to_memory_kills_and_has_a_floor() {
@@ -5257,7 +5241,7 @@ mod tests {
             let settings = crate::config::Settings { stuck_command_secs: secs, ..Default::default() };
             OutputCaps::from_settings(&settings, None).idle_watch
         };
-        assert_eq!(after(None), IdleWatch::AfterMemoryKill);
+        assert_eq!(after(None), IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(DEFAULT_STUCK_IDLE_SECS)));
         assert_eq!(after(Some(0)), IdleWatch::Off);
         assert_eq!(after(Some(5)), IdleWatch::AfterIdle(std::time::Duration::from_secs(MIN_STUCK_SECS)));
         assert_eq!(after(Some(60)), IdleWatch::AfterIdle(std::time::Duration::from_secs(60)));
@@ -6427,6 +6411,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Real PNG payloads (with `IDAT`) and real JPEG payloads (with `SOS`) are
+    /// full-decoded before base64 attachment so corrupt/truncated image files
+    /// return a concise `ToolOutcome::ok` text note with zero attached images
+    /// instead of triggering provider HTTP 400 refusals, while `IDAT`-less PNG
+    /// and `SOS`-less JPEG header stubs still pass through unchanged.
+    #[test]
+    fn pre_validates_corrupt_or_truncated_png_and_jpeg_before_attachment() {
+        use base64::Engine;
+        let root = temp_project();
+        let on = OutputCaps { images: true, ..OutputCaps::default() };
+
+        // (a) Valid real PNG and JPEG attach cleanly.
+        let sample = synthetic_rgb(120, 90);
+        let valid_png = encode_png_rgb(&sample);
+        let valid_jpg = encode_jpeg_rgb(&sample, 85);
+        std::fs::write(root.join("ok.png"), &valid_png).unwrap();
+        std::fs::write(root.join("ok.jpg"), &valid_jpg).unwrap();
+        for (name, mime, expected) in [("ok.png", "image/png", &valid_png), ("ok.jpg", "image/jpeg", &valid_jpg)] {
+            let out = super::read_file(&root, &json!({"path": name}), on, &CancelToken::default());
+            assert!(out.ok, "{name}: {}", out.output);
+            assert_eq!(out.images.len(), 1, "{name} should attach cleanly");
+            assert_eq!(out.images[0].mime, mime);
+            assert_eq!(base64::engine::general_purpose::STANDARD.decode(&out.images[0].data).unwrap(), *expected);
+        }
+
+        // (b1) Truncated PNG containing an IDAT chunk with cut body.
+        let idat_pos = valid_png.windows(4).position(|w| w == b"IDAT").expect("real PNG has IDAT");
+        let trunc_png = &valid_png[..idat_pos + 16];
+        std::fs::write(root.join("trunc.png"), trunc_png).unwrap();
+        let out = super::read_file(&root, &json!({"path": "trunc.png"}), on, &CancelToken::default());
+        assert!(out.ok, "truncated PNG should return ToolOutcome::ok text note: {}", out.output);
+        assert!(out.images.is_empty(), "truncated PNG must not attach broken bytes");
+        assert!(
+            out.output.starts_with(&format!("trunc.png: image/png, {} bytes (corrupt or truncated PNG:", trunc_png.len()))
+                && out.output.ends_with("; not attached as image)"),
+            "{}",
+            out.output
+        );
+
+        // (b2) PNG with corrupt zlib bytes inside IDAT.
+        let mut bad_zlib = valid_png.clone();
+        bad_zlib[idat_pos + 8] ^= 0xFF;
+        bad_zlib[idat_pos + 10] ^= 0xAA;
+        std::fs::write(root.join("bad_zlib.png"), &bad_zlib).unwrap();
+        let out = super::read_file(&root, &json!({"path": "bad_zlib.png"}), on, &CancelToken::default());
+        assert!(out.ok && out.images.is_empty(), "{}", out.output);
+        assert!(out.output.contains("corrupt or truncated PNG") && out.output.contains("not attached as image"), "{}", out.output);
+
+        // (b3) PNG missing trailing IEND chunk (truncated after complete IDAT).
+        let no_iend = &valid_png[..valid_png.len() - 12];
+        std::fs::write(root.join("no_iend.png"), no_iend).unwrap();
+        let out = super::read_file(&root, &json!({"path": "no_iend.png"}), on, &CancelToken::default());
+        assert!(out.ok && out.images.is_empty(), "missing IEND must be caught: {}", out.output);
+        assert!(out.output.contains("corrupt or truncated PNG"), "{}", out.output);
+
+        // (b4) Oversized PNG (> MAX_IMAGE_DIM) truncated mid-IDAT must NOT fall back to attaching broken bytes.
+        let large_png = encode_png_rgb(&synthetic_rgb(1200, 900));
+        let large_idat = large_png.windows(4).position(|w| w == b"IDAT").unwrap();
+        std::fs::write(root.join("large_trunc.png"), &large_png[..large_idat + 64]).unwrap();
+        let out = super::read_file(&root, &json!({"path": "large_trunc.png"}), on, &CancelToken::default());
+        assert!(out.ok && out.images.is_empty(), "oversized truncated PNG must not attach: {}", out.output);
+        assert!(out.output.contains("corrupt or truncated PNG"), "{}", out.output);
+
+        // (c1) Truncated JPEG containing Start-of-Scan (0xFF 0xDA) marker.
+        let sos_pos = valid_jpg.windows(2).position(|w| w == [0xFF, 0xDA]).expect("real JPEG has SOS");
+        let trunc_jpg = &valid_jpg[..sos_pos + 24];
+        std::fs::write(root.join("trunc.jpg"), trunc_jpg).unwrap();
+        let out = super::read_file(&root, &json!({"path": "trunc.jpg"}), on, &CancelToken::default());
+        assert!(out.ok, "truncated JPEG should return ToolOutcome::ok text note: {}", out.output);
+        assert!(out.images.is_empty(), "truncated JPEG must not attach broken bytes");
+        assert!(
+            out.output.starts_with(&format!("trunc.jpg: image/jpeg, {} bytes (corrupt or truncated JPEG:", trunc_jpg.len()))
+                && out.output.ends_with("; not attached as image)"),
+            "{}",
+            out.output
+        );
+
+        // (c2) JPEG missing trailing EOI (0xFF 0xD9).
+        let no_eoi = &valid_jpg[..valid_jpg.len() - 2];
+        std::fs::write(root.join("no_eoi.jpg"), no_eoi).unwrap();
+        let out = super::read_file(&root, &json!({"path": "no_eoi.jpg"}), on, &CancelToken::default());
+        assert!(out.ok && out.images.is_empty(), "missing EOI must be caught: {}", out.output);
+        assert!(out.output.contains("corrupt or truncated JPEG"), "{}", out.output);
+
+        // (d) Synthetic IHDR-only PNG stub (zero IDAT chunks, matching refused_image.rs) still attaches unchanged.
+        let stub = png(9, 9, 24);
+        std::fs::write(root.join("stub.png"), &stub).unwrap();
+        let out = super::read_file(&root, &json!({"path": "stub.png"}), on, &CancelToken::default());
+        assert!(out.ok && out.images.len() == 1, "IHDR-only stub must pass through: {}", out.output);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// read_file discarded the read error and called every failure "not a
     /// UTF-8 text file", so a directory or a call with no path sent the
     /// model looking for an encoding problem.
@@ -7027,11 +7103,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `OutputCaps::read_bytes` caps reads at `MAX_READ_BYTES` (8,000) even on
+    /// `OutputCaps::read_bytes` caps reads at `MAX_READ_BYTES` (16,000) even on
     /// large context windows, while still honoring a smaller explicit
     /// `max_output_bytes`.
     #[tokio::test]
     async fn read_file_caps_bytes_at_max_read_bytes_and_honors_smaller_setting() {
+        assert_eq!(MAX_READ_BYTES, 16_000);
+        assert_eq!(DEFAULT_READ_LINES, 500);
+        assert_eq!(MAX_READ_LINES, 1_000);
+        assert_eq!(MAX_GREP_BYTES, 10 * 1024);
+        assert_eq!(MAX_GREP_RESULTS, 45);
         let root = temp_project();
         let large = OutputCaps::from_settings(&crate::config::Settings::default(), Some(131_072));
         let default_read = OutputCaps::default().read_bytes();
@@ -7042,7 +7123,7 @@ mod tests {
         assert_eq!(set(usize::MAX).read_bytes(), MAX_READ_BYTES);
 
         let line = format!("{}\n", "r".repeat(59));
-        let rows = 180usize;
+        let rows = 300usize;
         std::fs::write(root.join("docs/mid.txt"), line.repeat(rows)).unwrap();
         let (args, data) = (json!({"path": "docs/mid.txt"}), root.join("data"));
         let read = |caps| execute("read_file", &args, &data, &root, caps, Arc::new(CancelToken::default()));
@@ -7056,48 +7137,48 @@ mod tests {
     }
 
     #[test]
-    fn read_file_defaults_to_300_lines_and_clamps_explicit_limit_to_800() {
+    fn read_file_defaults_to_500_lines_and_clamps_explicit_limit_to_1000() {
         let root = temp_project();
-        let text500: String = (1..=500).map(|i| format!("l{i}\n")).collect();
-        std::fs::write(root.join("docs/f500.txt"), &text500).unwrap();
-        let text900: String = (1..=900).map(|i| format!("r{i}\n")).collect();
-        std::fs::write(root.join("docs/f900.txt"), &text900).unwrap();
+        let text700: String = (1..=700).map(|i| format!("l{i}\n")).collect();
+        std::fs::write(root.join("docs/f700.txt"), &text700).unwrap();
+        let text1200: String = (1..=1200).map(|i| format!("r{i}\n")).collect();
+        std::fs::write(root.join("docs/f1200.txt"), &text1200).unwrap();
 
-        // Omitting limit returns DEFAULT_READ_LINES (300) with total-line trailer.
-        let def = read_file(&root, &json!({"path": "docs/f500.txt"}));
+        // Omitting limit returns DEFAULT_READ_LINES (500) with total-line trailer.
+        let def = read_file(&root, &json!({"path": "docs/f700.txt"}));
         assert!(def.ok, "{}", def.output);
-        assert!(def.output.contains("300 l300\n"), "{}", def.output);
-        assert!(!def.output.contains("301 l301\n"));
+        assert!(def.output.contains("500 l500\n"), "{}", def.output);
+        assert!(!def.output.contains("501 l501\n"));
         assert!(
-            def.output.ends_with("… 200 more lines (file has 500 lines; continue with offset=301)\n"),
+            def.output.ends_with("… 200 more lines (file has 700 lines; continue with offset=501)\n"),
             "{}",
             def.output.lines().last().unwrap_or_default()
         );
 
-        // Explicit limit: 500 reads all 500 lines cleanly (within byte cap).
-        let all500 = read_file(&root, &json!({"path": "docs/f500.txt", "limit": 500}));
-        assert!(all500.ok, "{}", all500.output);
-        assert!(all500.output.contains("500 l500\n"));
-        assert!(!all500.output.contains("more lines"));
+        // Explicit limit: 700 reads all 700 lines cleanly (within byte cap).
+        let all700 = read_file(&root, &json!({"path": "docs/f700.txt", "limit": 700}));
+        assert!(all700.ok, "{}", all700.output);
+        assert!(all700.output.contains("700 l700\n"));
+        assert!(!all700.output.contains("more lines"));
 
-        // Explicit limit above MAX_READ_LINES (800) clamps to 800 lines.
-        let capped = read_file(&root, &json!({"path": "docs/f900.txt", "limit": 1_200}));
+        // Explicit limit above MAX_READ_LINES (1,000) clamps to 1,000 lines.
+        let capped = read_file(&root, &json!({"path": "docs/f1200.txt", "limit": 1_500}));
         assert!(capped.ok, "{}", capped.output);
-        assert!(capped.output.contains("800 r800\n"));
-        assert!(!capped.output.contains("801 r801\n"));
+        assert!(capped.output.contains("1000 r1000\n"));
+        assert!(!capped.output.contains("1001 r1001\n"));
         assert!(
-            capped.output.ends_with("… 100 more lines (file has 900 lines; continue with offset=801)\n"),
+            capped.output.ends_with("… 200 more lines (file has 1200 lines; continue with offset=1001)\n"),
             "{}",
             capped.output.lines().last().unwrap_or_default()
         );
 
-        // ReadCache matches omitted limit against DEFAULT_READ_LINES (300) so explicit limit: 500 misses.
+        // ReadCache matches omitted limit against DEFAULT_READ_LINES (500) so explicit limit: 700 misses.
         let mut cache = ReadCache::new(&root);
         let mut first = def;
-        cache.observe("read_file", &json!({"path": "docs/f500.txt"}), &mut first, false);
-        assert!(cache.lookup("read_file", &json!({"path": "docs/f500.txt"})).is_some());
-        assert!(cache.lookup("read_file", &json!({"path": "docs/f500.txt", "offset": 1, "limit": 300})).is_some());
-        assert!(cache.lookup("read_file", &json!({"path": "docs/f500.txt", "offset": 1, "limit": 500})).is_none());
+        cache.observe("read_file", &json!({"path": "docs/f700.txt"}), &mut first, false);
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f700.txt"})).is_some());
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f700.txt", "offset": 1, "limit": 500})).is_some());
+        assert!(cache.lookup("read_file", &json!({"path": "docs/f700.txt", "offset": 1, "limit": 700})).is_none());
 
         let _ = std::fs::remove_dir_all(root);
     }

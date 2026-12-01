@@ -2,7 +2,8 @@
 //!
 //! Request bodies are serialized once before retries so every attempt sends identical bytes.
 //! Retries cover transport failures, retryable statuses (429, 500, 502, 503, 504, 520, 529),
-//! and unfinished streams or retryable in-stream errors (up to `MAX_ATTEMPTS`, or
+//! and unfinished streams or retryable in-stream errors (up to `MAX_ATTEMPTS`,
+//! `GATEWAY_ATTEMPTS` on transient 502/503/504 gateway restarts, or
 //! `RATE_LIMIT_ATTEMPTS` on non-quota rate limits). Once any reply content, tool call, or
 //! non-empty reasoning has streamed, retries are capped at [`CUT_RETRIES`]; silence past
 //! [`IDLE_TIMEOUT`] after visible reply text is reported truncated without retrying.
@@ -125,6 +126,15 @@ pub(crate) fn blank_on_wire(message: &ChatMessage, replay: bool) -> bool {
         && !(replay && (message.reasoning_content.is_some() || message.reasoning.is_some() || message.reasoning_details.is_some()))
 }
 
+/// Compact label for one tool message's images on the Chat Completions wire.
+fn image_label(m: &ChatMessage) -> &str {
+    let first = m.content.as_deref().and_then(|s| s.lines().next()).unwrap_or("").trim();
+    let clean = first.strip_suffix(", shown to you as an image").unwrap_or(first);
+    let end = clean.char_indices().nth(120).map_or(clean.len(), |(i, _)| i);
+    let label = clean[..end].trim();
+    if label.is_empty() { m.tool_call_id.as_deref().unwrap_or("tool result") } else { label }
+}
+
 impl Serialize for WireMessages<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let sent: Vec<&ChatMessage> = self.messages.iter()
@@ -138,8 +148,13 @@ impl Serialize for WireMessages<'_> {
             // which then carries the last message's cache marker.
             if m.role != "tool" { run = at + 1; }
             let ends_run = m.role == "tool" && sent.get(at + 1).is_none_or(|next| next.role != "tool");
-            let images: Vec<&crate::types::Image> = sent[run..=at].iter()
-                .filter(|_| self.images && ends_run).flat_map(|m| m.images.iter().flatten()).collect();
+            let images: Vec<(&str, &crate::types::Image)> = sent[run..=at].iter()
+                .filter(|_| self.images && ends_run)
+                .flat_map(|m| {
+                    let label = image_label(m);
+                    m.images.iter().flatten().map(move |img| (label, img))
+                })
+                .collect();
             let mark = self.marks && ((at == last && images.is_empty()) || m.role == "system");
             let text_mark = mark && matches!(m.role.as_str(), "system" | "user");
             let message = WireMessage {
@@ -153,7 +168,10 @@ impl Serialize for WireMessages<'_> {
                 cache_control: (mark && !text_mark).then(|| serde_json::json!({"type": "ephemeral"})),
             };
             let images = (!images.is_empty()).then(|| {
-                let parts = images.iter().map(|image| serde_json::json!({"type": "image_url", "image_url": {"url": image.data_url()}}));
+                let parts = images.iter().enumerate().flat_map(|(idx, (label, image))| [
+                    serde_json::json!({"type": "text", "text": format!("Image {}: {label}", idx + 1)}),
+                    serde_json::json!({"type": "image_url", "image_url": {"url": image.data_url()}}),
+                ]);
                 let text = serde_json::json!({"type": "text", "text": "The images the tool results above returned."});
                 let mut content: Vec<Value> = std::iter::once(text).chain(parts).collect();
                 if self.marks && at == last {
@@ -336,6 +354,9 @@ pub struct CompletionResult {
     pub finish_reason: String,
     /// Server-reported token accounting, when the backend provides it.
     pub usage: Option<Usage>,
+    /// True when the protocol (Responses / native Messages) verified every call
+    /// in `tool_calls` completed before a `max_tokens` cut, so all kept calls run.
+    pub calls_complete: bool,
 }
 
 impl CompletionResult {
@@ -875,7 +896,11 @@ impl ChatClient {
                 }
                 let exhausted = quota_exhausted(&text)
                     || (self.wire_api == crate::providers::WireApi::Responses && responses::plan_limit(&text));
-                if code == 429 && !exhausted { budget = RATE_LIMIT_ATTEMPTS; }
+                if code == 429 && !exhausted {
+                    budget = budget.max(RATE_LIMIT_ATTEMPTS);
+                } else if is_gateway_status(code) {
+                    budget = budget.max(GATEWAY_ATTEMPTS);
+                }
                 if attempt < budget && is_retryable_status(code) && !exhausted && beyond_cap.is_none() {
                     if !resend_after(attempt, budget, &err, backoff(attempt, asked), &cancelled, &mut on_delta).await {
                         return Ok(cancelled_response());
@@ -1279,7 +1304,7 @@ async fn read_sse(
     }
     let (reasoning_content, reasoning) = reasoning_fields(reasoning_content, reasoning);
     let reasoning_details = Some(reasoning_details).filter(|d| !d.is_empty()).and_then(|d| serde_json::value::to_raw_value(&d).ok());
-    let mut result = CompletionResult { content, tool_calls, reasoning_content, reasoning, reasoning_details, finish_reason, usage };
+    let mut result = CompletionResult { content, tool_calls, reasoning_content, reasoning, reasoning_details, finish_reason, usage, calls_complete: false };
     result.take_refusal(refusal, on_delta);
     (result, unfinished)
 }
@@ -1489,7 +1514,7 @@ fn parse_complete_response(
     let text = |key: &str| msg[key].as_str().map(str::to_string);
     let (reasoning_content, reasoning) = reasoning_fields(text("reasoning_content"), text("reasoning"));
     let reasoning_details = Some(&msg["reasoning_details"]).filter(|d| d.as_array().is_some_and(|a| !a.is_empty())).and_then(opaque);
-    let mut result = CompletionResult { content, tool_calls, reasoning_content, reasoning, reasoning_details, finish_reason, usage };
+    let mut result = CompletionResult { content, tool_calls, reasoning_content, reasoning, reasoning_details, finish_reason, usage, calls_complete: false };
     result.take_refusal(msg["refusal"].as_str().unwrap_or_default().to_string(), on_delta);
     Ok(result)
 }
@@ -1699,6 +1724,8 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 /// Standard transient retry budget (~1 min with exponential backoff up to `BACKOFF_CAP`).
 const MAX_ATTEMPTS: u32 = 8;
+/// Extended retry budget (~2.5-3 min) for transient gateway restarts (502, 503, 504).
+const GATEWAY_ATTEMPTS: u32 = 14;
 /// Extended retry budget (~5 min) for non-quota rate limits (429).
 const RATE_LIMIT_ATTEMPTS: u32 = 20;
 /// Consecutive pre-connect failures before giving up early.
@@ -1718,6 +1745,11 @@ const RETRY_AFTER_CAP_SECS: u64 = 60;
 /// and upstream 5xx/gateway/overload errors.
 fn is_retryable_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504 | 520 | 529)
+}
+
+/// Transient gateway/upstream-restart statuses given [`GATEWAY_ATTEMPTS`].
+fn is_gateway_status(code: u16) -> bool {
+    matches!(code, 502..=504)
 }
 
 /// Whether an error body reports an exhausted quota (`insufficient_quota` as
@@ -2795,7 +2827,7 @@ pub(crate) mod tests {
         assert_eq!(
             deltas,
             [
-                format!("2/{MAX_ATTEMPTS}:backend returned 503 Service Unavailable: busy"),
+                format!("2/{GATEWAY_ATTEMPTS}:backend returned 503 Service Unavailable: busy"),
                 format!("3/4:{refused}"),
                 format!("4/4:{refused}"),
             ]
@@ -3109,17 +3141,61 @@ pub(crate) mod tests {
         for status in ["500 Internal Server Error", "502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout", GATEWAY_520, "529 Overloaded"] {
             let refused = status_response(status, "", r#"{"error":{"message":"upstream overloaded"}}"#);
             let (result, deltas, served) = stream_sequence(vec![refused, FINISHED.into()]).await;
+            let budget = if matches!(&status[..3], "502" | "503" | "504") { GATEWAY_ATTEMPTS } else { MAX_ATTEMPTS };
             assert_eq!(served, 2, "{status} was resent");
             assert_eq!(result.content, "all of it", "{status}");
             assert_eq!(deltas.len(), 2, "{status}: {deltas:?}");
             assert!(
-                deltas[0].starts_with(&format!("retry:2/{MAX_ATTEMPTS}:backend returned {}", &status[..3]))
+                deltas[0].starts_with(&format!("retry:2/{budget}:backend returned {}", &status[..3]))
                     && deltas[0].ends_with("upstream overloaded"),
                 "the resend names the refusal: {}",
                 deltas[0]
             );
             assert_eq!(deltas[1], "content:all of it");
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_restart_statuses_use_extended_retry_budget() {
+        assert_eq!(GATEWAY_ATTEMPTS, 14);
+        assert!(is_gateway_status(502) && is_gateway_status(503) && is_gateway_status(504));
+        for other in [429, 500, 520, 529] {
+            assert!(!is_gateway_status(other), "{other} must not be classified as gateway restart");
+        }
+        // 502/503/504 survive 10 consecutive gateway failures (past MAX_ATTEMPTS = 8).
+        for status in ["502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout"] {
+            let refusal = status_response(status, "", r#"{"error":{"message":"replica restarting"}}"#);
+            let mut replies = vec![refusal; 10];
+            replies.push(FINISHED.into());
+            let (result, deltas, served) = try_stream_sequence(replies).await;
+            assert_eq!(result.expect("gateway restart recovers within GATEWAY_ATTEMPTS").content, "all of it", "{status}");
+            assert_eq!(served, 11, "{status}");
+            assert!(deltas[9].starts_with(&format!("retry:11/{GATEWAY_ATTEMPTS}:backend returned {}", &status[..3])), "{status}: {}", deltas[9]);
+        }
+        // Persistent 502 exhausts GATEWAY_ATTEMPTS (14), while persistent 500 stays at MAX_ATTEMPTS (8).
+        for (status, want_attempts) in [("502 Bad Gateway", GATEWAY_ATTEMPTS), ("500 Internal Server Error", MAX_ATTEMPTS)] {
+            let refusal = status_response(status, "", r#"{"error":{"message":"still down"}}"#);
+            let mut replies = vec![refusal; want_attempts as usize + 1];
+            replies.push(FINISHED.into());
+            let (result, deltas, served) = try_stream_sequence(replies).await;
+            assert!(result.is_err(), "{status} must fail once budget is exhausted");
+            assert_eq!(served, want_attempts as usize, "{status}");
+            assert_eq!(deltas.len(), want_attempts as usize - 1, "{status}");
+        }
+        // Gateway retry remains immediately cancellable via CancelToken.
+        let refusal = status_response("502 Bad Gateway", "Retry-After: 40\r\n", r#"{"error":{"message":"restarting"}}"#);
+        let (url, served) = spawn_sse_sequence(vec![refusal, FINISHED.into()]);
+        let cancelled = Arc::new(crate::state::CancelToken::default());
+        let reply = ChatClient::new(url, None, "m".into(), None, 64)
+            .stream_chat(&[ChatMessage::user("hi")], 64, "[]", cancelled.clone(), |delta| {
+                if matches!(delta, StreamDelta::Retry { .. }) {
+                    cancelled.cancel();
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.finish_reason, "cancelled");
+        assert_eq!(*served.lock().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -4155,6 +4231,7 @@ pub(crate) mod tests {
         assert_eq!(chat["messages"][3]["content"], "plain");
         assert_eq!(chat["messages"][4], json!({"role": "user", "content": [
             {"type": "text", "text": "The images the tool results above returned."},
+            {"type": "text", "text": "Image 1: a.png: image/png, 3 bytes"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
         ]}));
         assert_eq!(chat["messages"].as_array().unwrap().len(), 5);
@@ -4172,7 +4249,7 @@ pub(crate) mod tests {
         // carries the last marker; the tool result before it carries none.
         let marked = serde_json::to_value(WireMessages { messages: &messages[..3], origin: "o", marks: true, prefer_reasoning_details: false, images: true }).unwrap();
         assert_eq!(marked[2].get("cache_control"), None);
-        assert_eq!(marked[3]["content"][1]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(marked[3]["content"][2]["cache_control"], json!({"type": "ephemeral"}));
         client.images = false;
         for wire in [crate::providers::WireApi::ChatCompletions, crate::providers::WireApi::Responses, crate::providers::WireApi::Anthropic] {
             client.wire_api = wire;
@@ -4183,6 +4260,41 @@ pub(crate) mod tests {
             }.unwrap();
             assert_eq!(body(&messages), body(&bare));
         }
+    }
+
+    #[test]
+    fn parallel_image_tool_results_interleave_filename_labels_in_order() {
+        let mk_call = |id: &str, path: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: crate::types::ToolCallFunction { name: "read_file".into(), arguments: json!({"path": path}).to_string() },
+            extra_content: None,
+        };
+        let mut first = ChatMessage::tool("c1", "docs/lxtL9XrYRsVG.jpg: image/jpeg, 1024x768, 42000 bytes, shown to you as an image\n[note: ignored second line]");
+        first.images = Some(vec![crate::types::Image { mime: "image/jpeg".into(), data: "FIRST".into(), width: 1024, height: 768 }]);
+        let mut second = ChatMessage::tool("c2", "docs/vvK89XK847m3.jpg: image/jpeg, 800x600, 31000 bytes, shown to you as an image");
+        second.images = Some(vec![crate::types::Image { mime: "image/jpeg".into(), data: "SECOND".into(), width: 800, height: 600 }]);
+        let messages = vec![
+            ChatMessage::user("compare both"),
+            ChatMessage::assistant(None, Some(vec![mk_call("c1", "docs/lxtL9XrYRsVG.jpg"), mk_call("c2", "docs/vvK89XK847m3.jpg")])),
+            first,
+            second,
+        ];
+        let marked = serde_json::to_value(WireMessages {
+            messages: &messages,
+            origin: "o",
+            marks: true,
+            prefer_reasoning_details: false,
+            images: true,
+        }).unwrap();
+        assert_eq!(marked.as_array().unwrap().len(), 5);
+        assert_eq!(marked[4], json!({"role": "user", "content": [
+            {"type": "text", "text": "The images the tool results above returned."},
+            {"type": "text", "text": "Image 1: docs/lxtL9XrYRsVG.jpg: image/jpeg, 1024x768, 42000 bytes"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,FIRST"}},
+            {"type": "text", "text": "Image 2: docs/vvK89XK847m3.jpg: image/jpeg, 800x600, 31000 bytes"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,SECOND"}, "cache_control": {"type": "ephemeral"}},
+        ]}));
     }
 
     #[test]
@@ -5052,13 +5164,13 @@ pub(crate) mod tests {
         // Plain visible is ~1008 tokens; embedded reasoning adds ~100 tokens, not another ~1000 visible or ~500 plain reasoning.
         assert!(est > plain_tokens && est < plain_tokens + 250, "est={est}, plain={plain_tokens}");
 
-        // Legacy Responses reasoning-only array counts both reasoning and visible payload.
+        // Legacy Responses reasoning-only array counts both reasoning (base64 encrypted_content at ~12 bytes/token) and visible payload.
         let legacy_details = json!([{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"c".repeat(400)}]);
         let mut legacy = plain_msg.clone();
         legacy.reasoning_details = Some(RawValue::from_string(legacy_details.to_string()).unwrap());
         legacy.reasoning_origin = Some(resp_origin.clone());
         let legacy_est = resp_est(&legacy);
-        assert!(legacy_est >= plain_tokens + 100 && legacy_est < plain_tokens + 200, "legacy={legacy_est}, plain={plain_tokens}");
+        assert!(legacy_est >= plain_tokens + 40 && legacy_est < plain_tokens + 100, "legacy={legacy_est}, plain={plain_tokens}");
 
         // Foreign origin excludes reasoning_details, plain reasoning, and extra_content on non-Chat wires.
         let mut foreign = msg;
