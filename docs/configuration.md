@@ -465,7 +465,7 @@ and the run that writes a key already uses it.
   which nothing resizes, so a provider that scales it down costs less. Set it only for a model that takes images: one that does not
   refuses the request. Off, no request changes.
 
-- `image_bytes` (default 8 MiB, 8,388,608): the base64 bytes of images one
+- `image_bytes` (default 16 MiB, 16,777,216): the base64 bytes of images one
   request carries. Every image a tool returned stays in the history and goes
   with each later request, which slows each one's first token and can grow
   the body past what a server takes. Before a request whose images would

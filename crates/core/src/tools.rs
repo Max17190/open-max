@@ -320,7 +320,7 @@ fn rel_display(root: &Path, path: &Path) -> String {
 /// The argument `key` read by `native`, or parsed from a string. Models often
 /// write a number or a boolean as a string (`"5"`, `"true"`), and reading the
 /// JSON type alone dropped it without a word and ran the default instead.
-fn arg<T: std::str::FromStr>(args: &Value, key: &str, native: fn(&Value) -> Option<T>) -> Option<T> {
+pub(crate) fn arg<T: std::str::FromStr>(args: &Value, key: &str, native: fn(&Value) -> Option<T>) -> Option<T> {
     let value = &args[key];
     native(value).or_else(|| value.as_str()?.trim().to_ascii_lowercase().parse().ok())
 }

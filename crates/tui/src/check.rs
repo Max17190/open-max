@@ -610,16 +610,38 @@ fn git_diff_since(root: &Path, start_head: &str, paths: &[PathBuf]) -> Option<St
     (!raw.trim().is_empty()).then(|| cut(&raw, DIFF_BYTES))
 }
 
+/// File identity + metadata stamp used to detect newly created or overwritten
+/// deliverables under task-named outside-project directories even when a copy
+/// command (`cp -p`, `rsync -a`, `shutil.copy2`) preserves an older `mtime`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutsideFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(unix)]
+    id: (u64, u64),
+}
+
+/// Pre-run file listing of a specific outside-project directory named in `task`.
+#[derive(Clone, Debug)]
+struct TaskOutsideDirBaseline {
+    dir: PathBuf,
+    before: BTreeMap<PathBuf, OutsideFileStamp>,
+}
+
 /// The project as it was when the run started: its tree, content hashes for
 /// same-length edit detection, the text of its small files, git `HEAD`,
 /// pre-existing dirty paths relative to `HEAD` when inside a git repository,
-/// and the timestamp captured before the author runs.
+/// pre-run snapshots of task-named outside output directories, and the
+/// timestamp captured before the author runs.
 struct Start {
     tree: Tree,
     hashes: HashMap<PathBuf, u64>,
     text: HashMap<PathBuf, String>,
     head: Option<String>,
     dirty: Option<HashSet<PathBuf>>,
+    outside_dirs: Vec<TaskOutsideDirBaseline>,
     started_at: SystemTime,
 }
 
@@ -679,7 +701,7 @@ fn start(root: &Path, skip: &[PathBuf]) -> Option<Start> {
     let head = git_head(root);
     let dirty = head.as_deref().and_then(|_| git_dirty_paths(root));
     let started_at = SystemTime::now();
-    Some(Start { tree, hashes, text, head, dirty, started_at })
+    Some(Start { tree, hashes, text, head, dirty, outside_dirs: Vec::new(), started_at })
 }
 
 /// The project's files copied when the author ended, the restore's source.
@@ -2385,9 +2407,17 @@ fn read_shell_word(chars: &[char], i: &mut usize) -> Option<String> {
 }
 
 #[cold]
-fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+fn is_null_or_std_target(target: &str) -> bool {
+    target.is_empty()
+        || target == "-"
+        || matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr")
+        || target.starts_with("/dev/fd/")
+}
+
+#[cold]
+fn parse_shell_segment_flags(raw: &str) -> (Vec<String>, bool, bool) {
     let chars: Vec<char> = raw.chars().collect();
-    let (mut i, mut words, mut ws_redirect) = (0usize, Vec::new(), false);
+    let (mut i, mut words, mut ws_redirect, mut any_out_redirect) = (0usize, Vec::new(), false, false);
     while i < chars.len() {
         while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
@@ -2423,8 +2453,13 @@ fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
                 }
             }
             if let Some(target) = read_shell_word(&chars, &mut i) {
-                if is_out && !is_non_ws_target(&target) {
-                    ws_redirect = true;
+                if is_out {
+                    if !is_null_or_std_target(&target) {
+                        any_out_redirect = true;
+                    }
+                    if !is_non_ws_target(&target) {
+                        ws_redirect = true;
+                    }
                 }
             }
             continue;
@@ -2433,6 +2468,12 @@ fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
             words.push(word);
         }
     }
+    (words, ws_redirect, any_out_redirect)
+}
+
+#[cold]
+fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+    let (words, ws_redirect, _) = parse_shell_segment_flags(raw);
     (words, ws_redirect)
 }
 
@@ -3926,13 +3967,327 @@ fn is_temp_outside_path(
     false
 }
 
+const MAX_OUTSIDE_DIR_DEPTH: usize = 8;
+const MAX_OUTSIDE_DIR_FILES: usize = 4_096;
+
+#[cold]
+fn outside_file_stamp(meta: &std::fs::Metadata) -> OutsideFileStamp {
+    #[cfg(unix)]
+    let (ctime, id) = {
+        use std::os::unix::fs::MetadataExt;
+        ((meta.ctime(), meta.ctime_nsec()), file_id(meta))
+    };
+    OutsideFileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ctime,
+        #[cfg(unix)]
+        id,
+    }
+}
+
+#[cold]
+fn metadata_ctime(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = meta.ctime();
+        let nsec = u32::try_from(meta.ctime_nsec()).ok()?;
+        if secs >= 0 {
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, nsec))
+        } else {
+            SystemTime::UNIX_EPOCH
+                .checked_sub(Duration::new(secs.unsigned_abs(), 0))?
+                .checked_add(Duration::new(0, nsec))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        meta.created().ok()
+    }
+}
+
+#[cold]
+fn is_broad_outside_dir(
+    path: &Path,
+    temp_dir: &Path,
+    canon_tmp: Option<&Path>,
+    canon_temp_dir: Option<&Path>,
+) -> bool {
+    let check_one = |p: &Path| -> bool {
+        if p == temp_dir
+            || canon_tmp.is_some_and(|t| p == t)
+            || canon_temp_dir.is_some_and(|t| p == t)
+        {
+            return true;
+        }
+        let normals: Vec<&str> = p
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect();
+        matches!(
+            normals.as_slice(),
+            [] | [_] | ["private", "tmp" | "var"] | ["var", "tmp" | "folders"] | ["home" | "Users", _]
+        )
+    };
+    if check_one(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if check_one(&canon) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+fn scan_outside_dir(
+    dir: &Path,
+    root: &Path,
+    canon_root: &Path,
+    skip: &[PathBuf],
+    canon_skip: &[PathBuf],
+) -> BTreeMap<PathBuf, OutsideFileStamp> {
+    let mut out = BTreeMap::new();
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return out;
+    };
+    if !meta.file_type().is_dir() {
+        return out;
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if out.len() >= MAX_OUTSIDE_DIR_FILES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_OUTSIDE_DIR_FILES {
+                break;
+            }
+            let path = cur.join(entry.file_name());
+            if path.starts_with(root)
+                || path.starts_with(canon_root)
+                || skip.iter().any(|s| path.starts_with(s))
+                || canon_skip.iter().any(|s| path.starts_with(s))
+            {
+                continue;
+            }
+            let Ok(emeta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = emeta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                if canon.starts_with(canon_root) || canon_skip.iter().any(|s| canon.starts_with(s)) {
+                    continue;
+                }
+            }
+            if ft.is_dir() {
+                if depth < MAX_OUTSIDE_DIR_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file() {
+                out.insert(path, outside_file_stamp(&emeta));
+            }
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn snapshot_task_outside_dirs(task: &str, root: &Path, skip: &[PathBuf]) -> Vec<TaskOutsideDirBaseline> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_skip: Vec<PathBuf> = skip
+        .iter()
+        .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+        .collect();
+    let mut cands = BTreeSet::new();
+    extract_outside_candidates_from_text(task, root, &canon_root, skip, &canon_skip, &mut cands);
+
+    let temp_dir = std::env::temp_dir();
+    let canon_tmp = std::fs::canonicalize("/tmp").ok();
+    let canon_temp_dir = std::fs::canonicalize(&temp_dir).ok();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw_cand in cands {
+        let trimmed = raw_cand.to_str().map(|s| s.trim_end_matches('/')).unwrap_or("");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dir = PathBuf::from(trimmed);
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if is_broad_outside_dir(&dir, &temp_dir, canon_tmp.as_deref(), canon_temp_dir.as_deref()) {
+            continue;
+        }
+        let before = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                scan_outside_dir(&dir, root, &canon_root, skip, &canon_skip)
+            }
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => continue,
+        };
+        out.push(TaskOutsideDirBaseline { dir, before });
+    }
+    out
+}
+
+#[cold]
+fn bash_may_write_outside_depth(cmd: &str, depth: u8) -> bool {
+    let has_short_flag = |args: &[String], ch: char| {
+        args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(ch))
+    };
+    let mut pending_op = BashOp::Start;
+    for (line, body) in split_heredoc_lines(cmd) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (segs, next_op) = split_shell_ops(&line, pending_op);
+        pending_op = next_op;
+        for (_, raw, unq) in segs {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let (words, _, any_out_redirect) = parse_shell_segment_flags(&raw);
+            if any_out_redirect {
+                return true;
+            }
+            let Some((_, prog, args)) = shell_prog_and_args(&words) else {
+                continue;
+            };
+            if depth == 0 && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
+                if let Some(pos) = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
+                    if let Some(script) = args.get(pos + 1) {
+                        if bash_may_write_outside_depth(script, depth + 1) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let is_writer = matches!(
+                prog,
+                "cp" | "rsync" | "mv" | "install" | "tar" | "unzip" | "dd" | "tee" | "ln"
+                    | "touch" | "patch" | "chmod" | "chown" | "truncate" | "scp" | "curl" | "wget"
+            ) || (prog == "sed"
+                && args.iter().any(|a| {
+                    a == "--in-place" || a.starts_with("--in-place=") || has_short_flag(std::slice::from_ref(a), 'i')
+                }))
+                || (prog == "perl" && has_short_flag(args, 'i'))
+                || script_writes_files(prog, &raw)
+                || (!body.is_empty() && unq.contains("<<") && script_writes_files(prog, &body));
+            if is_writer {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cold]
+fn collect_successful_author_outside_writes(
+    events_log: &str,
+    messages: &[open_max_core::types::ChatMessage],
+    root: &Path,
+    canon_root: &Path,
+    skip: &[PathBuf],
+    canon_skip: &[PathBuf],
+) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let mut executed: Vec<(String, Value, bool, String)> = Vec::new();
+    let mut started: HashMap<String, (String, Value)> = HashMap::new();
+    for ev in events_log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        match ev["type"].as_str() {
+            Some("tool_start") => {
+                if let (Some(id), Some(name)) = (ev["call_id"].as_str(), ev["name"].as_str()) {
+                    started.insert(id.to_string(), (name.to_string(), ev["args"].clone()));
+                }
+            }
+            Some("tool_end") => {
+                let Some(id) = ev["call_id"].as_str() else { continue };
+                let Some((name, args)) = started.remove(id) else { continue };
+                let ok = ev["ok"].as_bool().unwrap_or(false);
+                let output = ev["output"].as_str().unwrap_or("").to_string();
+                executed.push((name, args, ok, output));
+            }
+            _ => {}
+        }
+    }
+    if executed.is_empty() {
+        let mut pending: HashMap<&str, (&str, Value)> = HashMap::new();
+        for msg in messages {
+            if let Some(tcs) = &msg.tool_calls {
+                for tc in tcs {
+                    let args = serde_json::from_str::<Value>(&tc.function.arguments).unwrap_or(Value::Null);
+                    pending.insert(tc.id.as_str(), (tc.function.name.as_str(), args));
+                }
+            }
+            if msg.role == "tool" {
+                if let Some(id) = msg.tool_call_id.as_deref() {
+                    if let Some((name, args)) = pending.remove(id) {
+                        let output = msg.content.clone().unwrap_or_default();
+                        let ok = !bash_output_looks_failed(&output);
+                        executed.push((name.to_string(), args, ok, output));
+                    }
+                }
+            }
+        }
+    }
+    let mut written_files: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut written_cands: BTreeSet<PathBuf> = BTreeSet::new();
+    for (name, args, ok, output) in executed {
+        if name == "bash" && ok && !bash_output_looks_failed(&output) {
+            let cmd = args["command"].as_str().unwrap_or("");
+            if bash_may_write_outside_depth(cmd, 0) {
+                extract_outside_paths_from_text(cmd, root, canon_root, skip, canon_skip, &mut written_files);
+                extract_outside_candidates_from_text(cmd, root, canon_root, skip, canon_skip, &mut written_cands);
+            }
+        }
+    }
+    let mut written_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for cand in written_cands {
+        let trimmed = cand.to_str().map(|s| s.trim_end_matches('/')).unwrap_or("");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir()) {
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                written_dirs.insert(canon);
+            }
+            written_dirs.insert(p);
+        }
+    }
+    (written_files.into_keys().collect(), written_dirs)
+}
+
 /// Extract outside-project regular files referenced in the task, author tool
-/// calls (`events.jsonl`), or author messages that currently exist on disk.
+/// calls (`events.jsonl`), or author messages that currently exist on disk, plus
+/// newly delivered or modified files under task-named outside directories.
 ///
-/// Paths explicitly named in `task` are kept unconditionally. Paths referenced
-/// only by the author must have been created or modified during the run
-/// (`mtime >= started_at - 1s`), and paths under `/tmp/` (or `std::env::temp_dir()`)
-/// are excluded unless `task` explicitly mentions that temporary directory.
+/// Paths explicitly named in `task` are kept unconditionally. Files newly
+/// created or changed under task-named outside directories are detected by
+/// diffing against the pre-run baseline even when copy tools (`cp -p`,
+/// `rsync -a`, `shutil.copy2`) preserve older modification times. Other paths
+/// referenced only by the author must have a fresh `mtime` (`>= started_at - 1s`)
+/// or come from a successful write/copy command with a fresh inode `ctime`, and
+/// paths under `/tmp/` (or `std::env::temp_dir()`) are excluded unless `task`
+/// explicitly mentions that temporary directory.
+#[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 fn collect_outside_files(
@@ -3943,6 +4298,7 @@ fn collect_outside_files(
     task: &str,
     messages: &[open_max_core::types::ChatMessage],
     started_at: SystemTime,
+    outside_dirs: &[TaskOutsideDirBaseline],
 ) -> Vec<String> {
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let canon_skip: Vec<PathBuf> = skip
@@ -3980,6 +4336,8 @@ fn collect_outside_files(
         walk_json_strings(&line["args"], &mut scan_author);
     }
 
+    let (written_by_author, written_dirs) =
+        collect_successful_author_outside_writes(&log, messages, root, &canon_root, skip, &canon_skip);
     let temp_dir = std::env::temp_dir();
     let canon_tmp = std::fs::canonicalize("/tmp").ok();
     let canon_temp_dir = std::fs::canonicalize(&temp_dir).ok();
@@ -3990,8 +4348,30 @@ fn collect_outside_files(
     let cutoff = started_at.checked_sub(Duration::from_secs(1)).unwrap_or(started_at);
 
     let mut found = task_found;
+    let mut seen_canon: HashSet<PathBuf> = found
+        .keys()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let mut baseline_stamps: HashMap<PathBuf, OutsideFileStamp> = HashMap::new();
+    for baseline in outside_dirs {
+        for (p, stamp) in &baseline.before {
+            let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            baseline_stamps.entry(key).or_insert_with(|| stamp.clone());
+        }
+        let after = scan_outside_dir(&baseline.dir, root, &canon_root, skip, &canon_skip);
+        for (path, stamp) in after {
+            if baseline.before.get(&path) != Some(&stamp) {
+                let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if !found.contains_key(&path) && seen_canon.insert(canon) {
+                    found.insert(path, stamp.len);
+                }
+            }
+        }
+    }
+
     for (path, size) in author_found {
-        if found.contains_key(&path) {
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if found.contains_key(&path) || seen_canon.contains(&canon) {
             continue;
         }
         if !task_mentions_tmp
@@ -3999,10 +4379,17 @@ fn collect_outside_files(
         {
             continue;
         }
-        let modified_during_run = std::fs::symlink_metadata(&path)
-            .and_then(|m| m.modified())
-            .is_ok_and(|mtime| mtime >= cutoff);
-        if modified_during_run {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let mtime_fresh = meta.modified().is_ok_and(|mtime| mtime >= cutoff);
+        let targeted_by_write = written_by_author.contains(&path)
+            || written_dirs.iter().any(|d| path.starts_with(d) || canon.starts_with(d));
+        let written_fresh = targeted_by_write
+            && metadata_ctime(&meta).is_some_and(|ct| ct >= cutoff)
+            && baseline_stamps.get(&canon) != Some(&outside_file_stamp(&meta));
+        if mtime_fresh || written_fresh {
+            seen_canon.insert(canon);
             found.insert(path, size);
         }
     }
@@ -4056,7 +4443,16 @@ fn end(core: &Core, root: &Path, skip: &[PathBuf], start: &Start, mark: &Mark, a
     let snap = Arc::new(snapshot(root, tree, copy)?);
     let (paths, commits, diff) = summarize_changes(root, start, &snap.tree);
     let messages = open_max_core::sessions::load_messages(core, author).ok().flatten().unwrap_or_default();
-    let outside_files = collect_outside_files(core, root, skip, author, &task, &messages, start.started_at);
+    let outside_files = collect_outside_files(
+        core,
+        root,
+        skip,
+        author,
+        &task,
+        &messages,
+        start.started_at,
+        &start.outside_dirs,
+    );
     let (author_stats, last_check_summary) = collect_author_audit(core, author, &messages);
     let last = messages.iter().rev().find(|m| m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
     let message = cut(last.and_then(|m| m.content.as_deref()).unwrap_or(""), MESSAGE_BYTES);
@@ -4155,11 +4551,12 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                 start_cleanup = Some(SnapshotCleanup::new(start_recovery_dir.clone()));
             }
             match crate::until_stopped(args.quit.notified(), &mut None, move || {
-                let begun = start(&root, &skip)?;
+                let mut begun = start(&root, &skip)?;
                 if crate::signalled() {
                     return None;
                 }
                 let expanded = open_max_core::templates::expand_user_input(&data_dir, &root, &raw_prompt);
+                begun.outside_dirs = snapshot_task_outside_dirs(&expanded, &root, &skip);
                 let initial = if recovery_enabled {
                     snapshot(&root, begun.tree.clone(), recovery_dir.join("tree"))
                         .ok()
@@ -6905,7 +7302,7 @@ mod tests {
         let stale_mtime = SystemTime::now().checked_sub(Duration::from_secs(120)).unwrap();
         std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(stale_mtime).unwrap();
 
-        let begun_stale = start(&proj, &skip).unwrap();
+        let mut begun_stale = start(&proj, &skip).unwrap();
         let cat_old_cmd = format!("cat {}", old_file.display());
         let events_stale = format!(
             "{}{}{}",
@@ -6916,6 +7313,7 @@ mod tests {
         let sid_stale = make_session(&events_stale, 4);
         let msgs_stale = bash_msg("c2", &cat_old_cmd, "old log\n");
         let task_mentions_tmp_dir = format!("Inspect logs under {} and fix app.py", scratch_dir.display());
+        begun_stale.outside_dirs = snapshot_task_outside_dirs(&task_mentions_tmp_dir, &proj, &skip);
         let outside_stale = collect_outside_files(
             &core,
             &proj,
@@ -6924,6 +7322,7 @@ mod tests {
             &task_mentions_tmp_dir,
             &msgs_stale,
             begun_stale.started_at,
+            &begun_stale.outside_dirs,
         );
         assert!(outside_stale.is_empty(), "pre-existing stale file must be excluded: {outside_stale:?}");
         let mark = Mark::new(&kept, "t-outside-author".into());
@@ -6949,7 +7348,8 @@ mod tests {
         if let Ok(hosts_meta) = std::fs::symlink_metadata("/etc/hosts") {
             if hosts_meta.file_type().is_file() {
                 let hosts_mtime = hosts_meta.modified().unwrap();
-                let after_hosts = SystemTime::now().max(hosts_mtime + Duration::from_secs(60));
+                let hosts_ctime = metadata_ctime(&hosts_meta).unwrap_or(hosts_mtime);
+                let after_hosts = SystemTime::now().max(hosts_mtime.max(hosts_ctime) + Duration::from_secs(60));
                 let events_hosts = format!(
                     "{}{}{}",
                     ev_pair("h1", "write_file", json!({"path": "app.py", "content": "x = 3\n"}), true, "ok"),
@@ -6966,6 +7366,7 @@ mod tests {
                     "Fix app.py and verify tests pass",
                     &msgs_hosts,
                     after_hosts,
+                    &[],
                 );
                 assert!(
                     outside_hosts.is_empty(),
@@ -6975,6 +7376,29 @@ mod tests {
                 assert!(
                     stats.is_some_and(|s| s.can_skip_clean_verified()),
                     "pre-existing /etc/hosts read must not block clean-verified skip: {stats:?}"
+                );
+
+                // Reading /etc/hosts as a source in `cp -p /etc/hosts ./hosts.bak` still excludes /etc/hosts.
+                let events_cp_src = format!(
+                    "{}{}",
+                    ev_pair("hs1", "bash", json!({"command": "cp -p /etc/hosts ./hosts.bak"}), true, ""),
+                    ev_pair("hs2", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+                );
+                let sid_cp_src = make_session(&events_cp_src, 5);
+                let msgs_cp_src = bash_msg("hs1", "cp -p /etc/hosts ./hosts.bak", "");
+                let outside_cp_src = collect_outside_files(
+                    &core,
+                    &proj,
+                    &skip,
+                    &sid_cp_src,
+                    "Fix app.py and verify tests pass",
+                    &msgs_cp_src,
+                    after_hosts,
+                    &[],
+                );
+                assert!(
+                    outside_cp_src.is_empty(),
+                    "pre-existing /etc/hosts used as cp source must be excluded: {outside_cp_src:?}"
                 );
 
                 // 4. Freshly modified non-/tmp/ outside file (simulated fresh mtime where
@@ -6990,6 +7414,7 @@ mod tests {
                     "Configure local host entries and verify",
                     &msgs_hosts,
                     sim_started_before_hosts,
+                    &[],
                 );
                 assert!(
                     outside_fresh_non_tmp.iter().any(|entry| entry.starts_with("/etc/hosts (")),
@@ -7020,6 +7445,7 @@ mod tests {
             "Fix app.py and make sure pytest passes",
             &msgs_scratch,
             begun_scratch.started_at,
+            &[],
         );
         assert!(
             outside_scratch.is_empty(),
@@ -7058,6 +7484,7 @@ mod tests {
             &task_named,
             &[],
             begun_scratch.started_at,
+            &[],
         );
         assert!(
             outside_named.iter().any(|entry| entry.starts_with(&format!("{} (12 bytes)", deliverable.display()))),
@@ -7073,10 +7500,110 @@ mod tests {
             &task_dir,
             &msgs_scratch,
             begun_scratch.started_at,
+            &[],
         );
         assert!(
             outside_dir_task.iter().any(|entry| entry.starts_with(&format!("{} (8 bytes)", scratch_csv.display()))),
             "fresh author file under temp dir must be included when task mentions temp dir: {outside_dir_task:?}"
+        );
+
+        // 5. Deliverables copied with preserved old mtime (`cp -p`, `rsync -a`, `shutil.copy2`)
+        // into a task-named output directory MUST still be detected (both via pre-run directory
+        // baseline diffing — even when the command only names the directory — and via successful
+        // write commands with fresh ctime), blocking clean-verified skip.
+        let out_dir = base.join("deliverables");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let preexisting_out = out_dir.join("existing.txt");
+        std::fs::write(&preexisting_out, "before\n").unwrap();
+        std::fs::File::options().write(true).open(&preexisting_out).unwrap().set_modified(stale_mtime).unwrap();
+
+        let task_deliver_dir = format!("Deliver built artifacts into {}/", out_dir.display());
+        let mut begun_deliver = start(&proj, &skip).unwrap();
+        begun_deliver.outside_dirs = snapshot_task_outside_dirs(&task_deliver_dir, &proj, &skip);
+
+        // 5a. Directory-level copy (`rsync -a dist/ <out_dir>/`) preserves old mtime and never
+        // names the destination filename in the command.
+        let rsync_delivered = out_dir.join("bundle.tar");
+        std::fs::write(&rsync_delivered, "archive-bytes").unwrap();
+        std::fs::File::options().write(true).open(&rsync_delivered).unwrap().set_modified(stale_mtime).unwrap();
+        let rsync_cmd = format!("rsync -a dist/ {}/", out_dir.display());
+        let events_rsync = format!(
+            "{}{}{}",
+            ev_pair("d1", "write_file", json!({"path": "app.py", "content": "x = 5\n"}), true, "ok"),
+            ev_pair("d2", "bash", json!({"command": rsync_cmd}), true, ""),
+            ev_pair("d3", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+        );
+        let sid_rsync = make_session(&events_rsync, 5);
+        let left_rsync = end(
+            &core,
+            &proj,
+            &skip,
+            &begun_deliver,
+            &mark,
+            &sid_rsync,
+            task_deliver_dir.clone(),
+            kept.join("snap-rsync"),
+        )
+        .unwrap();
+        assert!(
+            left_rsync.author_stats.is_some_and(|s| s.can_skip_clean_verified()),
+            "author qualifies as clean-verified so non-empty outside_files is what keeps --second-look active"
+        );
+        assert!(
+            left_rsync.outside_files.iter().any(|e| e.starts_with(&format!("{} (13 bytes)", rsync_delivered.display()))),
+            "rsync-copied deliverable with preserved old mtime must be detected: {:?}",
+            left_rsync.outside_files
+        );
+        assert!(
+            !left_rsync.outside_files.iter().any(|e| e.contains("existing.txt")),
+            "untouched pre-existing file in output dir must stay excluded: {:?}",
+            left_rsync.outside_files
+        );
+
+        // 5b. Direct `cp -p` / `shutil.copy2` naming the destination file with preserved old mtime
+        // is also caught without a directory baseline (e.g. broad directory or direct call).
+        let cp_delivered = out_dir.join("report.csv");
+        std::fs::write(&cp_delivered, "col\n1\n").unwrap();
+        std::fs::File::options().write(true).open(&cp_delivered).unwrap().set_modified(stale_mtime).unwrap();
+        let cp_cmd = format!("cp -p src/report.csv {}", cp_delivered.display());
+        let py_delivered = out_dir.join("summary.json");
+        std::fs::write(&py_delivered, "{\"n\":1}\n").unwrap();
+        std::fs::File::options().write(true).open(&py_delivered).unwrap().set_modified(stale_mtime).unwrap();
+        let py_cmd = format!(
+            "python3 -c \"import shutil; shutil.copy2('src/summary.json', '{}')\"",
+            py_delivered.display()
+        );
+        let events_copy = format!(
+            "{}{}{}{}",
+            ev_pair("p1", "write_file", json!({"path": "app.py", "content": "x = 6\n"}), true, "ok"),
+            ev_pair("p2", "bash", json!({"command": cp_cmd}), true, ""),
+            ev_pair("p3", "bash", json!({"command": py_cmd}), true, ""),
+            ev_pair("p4", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+        );
+        let sid_copy = make_session(&events_copy, 5);
+        let mut msgs_copy = bash_msg("p2", &cp_cmd, "");
+        msgs_copy.extend(bash_msg("p3", &py_cmd, ""));
+        let outside_copy_no_baseline = collect_outside_files(
+            &core,
+            &proj,
+            &skip,
+            &sid_copy,
+            &task_deliver_dir,
+            &msgs_copy,
+            begun_deliver.started_at,
+            &[],
+        );
+        assert!(
+            outside_copy_no_baseline
+                .iter()
+                .any(|e| e.starts_with(&format!("{} (6 bytes)", cp_delivered.display()))),
+            "cp -p deliverable with preserved old mtime must be detected: {outside_copy_no_baseline:?}"
+        );
+        assert!(
+            outside_copy_no_baseline
+                .iter()
+                .any(|e| e.starts_with(&format!("{} (8 bytes)", py_delivered.display()))),
+            "shutil.copy2 deliverable with preserved old mtime must be detected: {outside_copy_no_baseline:?}"
         );
 
         assert!(text_mentions_dir("Write files to /tmp/", "/tmp"));

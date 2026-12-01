@@ -122,7 +122,7 @@ pub struct Settings {
     pub image_input: Option<bool>,
     /// Base64 bytes of images one request carries: past it, the oldest a tool
     /// returned before the latest reply become lines, down to half of it.
-    /// Unset is 8 MiB (`compaction::IMAGE_BYTES`).
+    /// Unset is 16 MiB (`compaction::IMAGE_BYTES`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_bytes: Option<usize>,
     /// Global compaction ceiling for transcript plus frozen tool schemas.

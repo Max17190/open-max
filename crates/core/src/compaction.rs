@@ -833,21 +833,29 @@ fn build_cliff_header(dropped: &[ChatMessage], max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
     }
-    let (mut modified, mut ws) = (Vec::<String>::new(), WorkingSet::default());
+    let (mut pending_edits, mut modified, mut ws) = (HashMap::<&str, String>::new(), Vec::<String>::new(), WorkingSet::default());
     for msg in dropped {
         ws.record_message(msg);
-        if is_digest_message(msg) || msg.role != "assistant" {
+        if is_digest_message(msg) {
             continue;
         }
-        for call in msg.tool_calls.iter().flatten() {
-            if matches!(call.function.name.as_str(), "edit_file" | "write_file") {
-                if let Ok(v) = serde_json::from_str::<Value>(&call.function.arguments) {
-                    if let Some(p) = v.get("path").and_then(Value::as_str) {
-                        let path = clip_one_line(p, MAX_DIGEST_PATH_BYTES);
-                        if !path.is_empty() && !modified.contains(&path) {
-                            modified.push(path);
+        if msg.role == "assistant" {
+            for call in msg.tool_calls.iter().flatten() {
+                if matches!(call.function.name.as_str(), "edit_file" | "write_file") {
+                    if let Ok(v) = serde_json::from_str::<Value>(&call.function.arguments) {
+                        if let Some(p) = v.get("path").and_then(Value::as_str) {
+                            let path = clip_one_line(p, MAX_DIGEST_PATH_BYTES);
+                            if !path.is_empty() {
+                                pending_edits.insert(call.id.as_str(), path);
+                            }
                         }
                     }
+                }
+            }
+        } else if msg.role == "tool" {
+            if let Some(path) = msg.tool_call_id.as_deref().and_then(|id| pending_edits.remove(id)) {
+                if !looks_like_edit_error(msg.content.as_deref().unwrap_or("")) && !modified.contains(&path) {
+                    modified.push(path);
                 }
             }
         }
@@ -1893,7 +1901,8 @@ impl TurnCompaction {
                     && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
             });
             let breaker_open = self.rapid_refills >= 2;
-            let emergency = self.priced_resets >= max_resets
+            let emergency = settings.compaction_max_resets.is_none()
+                && self.priced_resets >= max_resets
                 && self.priced_resets < max_resets.saturating_add(3)
                 && c >= (min_tokens * 2).max(160_000);
             let under_cap = self.priced_resets < max_resets && c >= min_tokens;
@@ -2266,9 +2275,13 @@ fn norm_tail_path(path: &str) -> String {
 fn looks_like_edit_error(res: &str) -> bool {
     let first = res.lines().next().unwrap_or("").trim();
     first.is_empty()
-        || "Not run:|invalid JSON|cannot |missing |path |error|Error|permission |tool |old_string|This session is read-only|blocked|denied"
+        || is_unrun_tool_reply(res)
+        || "invalid JSON|invalid path|cannot |missing |path |error|Error|permission |tool |old_string|edit |edits |matches of edit |in every edit"
             .split('|')
             .any(|p| first.starts_with(p))
+        || "is a directory|not a UTF-8|not a regular file|escapes the project root|No such file|overlap in |Nothing was written"
+            .split('|')
+            .any(|s| first.contains(s))
 }
 
 /// Replace earlier superseded read/list/grep tool results in the kept post-cut tail
@@ -2287,15 +2300,15 @@ fn elide_superseded_tail_outputs(tail: &mut [ChatMessage]) {
                 }
             }
         } else if msg.role == "tool" {
-            if let Some((turn_idx, name, args)) = msg.tool_call_id.as_deref().and_then(|id| calls.get(id)) {
-                tool_entries.push((idx, *turn_idx, name.clone(), args.clone()));
+            if let Some((turn_idx, name, args)) = msg.tool_call_id.as_deref().and_then(|id| calls.remove(id)) {
+                tool_entries.push((idx, turn_idx, name, args));
             }
         }
     }
     let mut edited_paths: HashSet<String> = HashSet::new();
     let mut read_slices: HashSet<(String, Option<u64>, Option<u64>)> = HashSet::new();
     let mut listed_paths: HashSet<String> = HashSet::new();
-    let mut greps: HashSet<(String, String, String)> = HashSet::new();
+    let mut greps: HashSet<(String, String, String, bool, u64)> = HashSet::new();
     let mut end = tool_entries.len();
     while end > 0 {
         let turn_idx = tool_entries[end - 1].1;
@@ -2309,12 +2322,20 @@ fn elide_superseded_tail_outputs(tail: &mut [ChatMessage]) {
         let mut add_greps = Vec::new();
         for (idx, _, name, args) in &tool_entries[start..end] {
             let msg = &mut tail[*idx];
-            let (eligible, edit_err, read_err) = {
+            let (eligible, edit_err, has_body, has_read_body) = {
                 let content = msg.content.as_deref().unwrap_or("");
+                let trimmed = content.trim_start();
+                let ok_body = !looks_like_read_error(content)
+                    && !is_unrun_tool_reply(content)
+                    && !trimmed.starts_with("[superseded in kept tail ");
+                let read_body = ok_body
+                    && !trimmed.is_empty()
+                    && !trimmed.starts_with(crate::tools::UNCHANGED_READ_PREFIX);
                 (
                     msg.images.is_none() && content.len() > SUPERSEDED_ELIDE_MIN_BYTES,
                     looks_like_edit_error(content),
-                    looks_like_read_error(content),
+                    ok_body,
+                    read_body,
                 )
             };
             let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
@@ -2326,11 +2347,15 @@ fn elide_superseded_tail_outputs(tail: &mut [ChatMessage]) {
                 }
                 "read_file" if !raw_path.is_empty() => {
                     let norm = norm_tail_path(raw_path);
-                    let key = (norm.clone(), args.get("offset").and_then(Value::as_u64), args.get("limit").and_then(Value::as_u64));
+                    let key = (
+                        norm.clone(),
+                        crate::tools::arg(args, "offset", Value::as_u64),
+                        crate::tools::arg(args, "limit", Value::as_u64),
+                    );
                     if eligible && (edited_paths.contains(&norm) || read_slices.contains(&key)) {
                         msg.content = Some(format!("[superseded in kept tail by later read/edit of {raw_path}]"));
                     }
-                    if !read_err {
+                    if has_read_body {
                         add_reads.push(key);
                     }
                 }
@@ -2340,20 +2365,22 @@ fn elide_superseded_tail_outputs(tail: &mut [ChatMessage]) {
                     if eligible && (edited_paths.contains(&norm) || listed_paths.contains(&norm)) {
                         msg.content = Some(format!("[superseded in kept tail by later read/edit of {label}]"));
                     }
-                    if !read_err {
+                    if has_body {
                         add_lists.push(norm);
                     }
                 }
                 "grep" => {
                     let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
                     let glob = args.get("glob").and_then(Value::as_str).unwrap_or("");
+                    let files_only = crate::tools::arg(args, "files_only", Value::as_bool).unwrap_or(false);
+                    let context = if files_only { 0 } else { crate::tools::arg(args, "context", Value::as_u64).unwrap_or(0).min(5) };
                     let norm = if raw_path.is_empty() { String::new() } else { norm_tail_path(raw_path) };
-                    let key = (pat.to_string(), norm.clone(), glob.to_string());
+                    let key = (pat.to_string(), norm.clone(), glob.to_string(), files_only, context);
                     let label = if raw_path.is_empty() { "." } else { raw_path };
                     if eligible && ((!norm.is_empty() && edited_paths.contains(&norm)) || greps.contains(&key)) {
                         msg.content = Some(format!("[superseded in kept tail by later read/edit of {label}]"));
                     }
-                    if !read_err {
+                    if has_body {
                         add_greps.push(key);
                     }
                 }
@@ -5079,6 +5106,15 @@ pub(crate) mod tests {
         assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "hard safety ceiling stops at max_resets + 3");
         let off = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };
         assert!(!tc.plan(&ep, &off, 380_000, 500, 1.0, None, true, false, &big, est).2, "max_resets=0 disables emergency ceiling too");
+
+        // Explicit positive compaction_max_resets stays a hard cap even at >= 160k.
+        let cap_one = crate::config::Settings { compaction_max_resets: Some(1), ..settings.clone() };
+        let mut capped = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
+        assert!(capped.plan(&ep, &cap_one, 380_000, 500, 1.0, None, true, false, &big, est).2, "explicit cap=1 allows first reset");
+        capped.on_cut(false, true);
+        capped.cooldown = 0;
+        capped.rent = 50_000.0;
+        assert!(!capped.plan(&ep, &cap_one, 380_000, 500, 1.0, None, true, false, &big, est).2, "explicit cap=1 never triggers emergency relief past 1");
     }
 
     #[test]
@@ -5213,6 +5249,79 @@ pub(crate) mod tests {
         assert!(digest.message_count > 0);
         let elided = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("tail_r1")).and_then(|m| m.content.as_deref());
         assert_eq!(elided, Some("[superseded in kept tail by later read/edit of src/main.rs]"));
+    }
+
+    #[test]
+    fn tail_elision_preserves_cached_reads_distinct_greps_and_header_skips_failed_edits() {
+        let call = |id: &str, name: &str, args: &str| {
+            let mut m = assistant_with_tools(name, args);
+            m.tool_calls.as_mut().unwrap()[0].id = id.into();
+            m
+        };
+        let big = format!("1 {}\n", "z".repeat(320));
+        let cached = "[unchanged: src/cached.rs (lines 1-50) is already in context above; edit directly or pass a different offset/limit]";
+
+        let mut tail = vec![
+            // Cached [unchanged: ...] follow-up must NOT erase the earlier full read_file result.
+            call("cr1", "read_file", r#"{"path":"src/cached.rs"}"#),
+            ChatMessage::tool("cr1", big.clone()),
+            call("cr2", "read_file", r#"{"path":"src/cached.rs"}"#),
+            ChatMessage::tool("cr2", cached),
+            // A real newer full read_file still supersedes an earlier one even when followed by [unchanged:].
+            call("mr1", "read_file", r#"{"path":"src/multi.rs"}"#),
+            ChatMessage::tool("mr1", big.clone()),
+            call("mr2", "read_file", r#"{"path":"src/multi.rs"}"#),
+            ChatMessage::tool("mr2", big.clone()),
+            call("mr3", "read_file", r#"{"path":"src/multi.rs"}"#),
+            ChatMessage::tool("mr3", cached),
+            // Distinct grep options (files_only / context) must NOT supersede each other.
+            call("gf1", "grep", r#"{"pattern":"needle","path":"src","context":2}"#),
+            ChatMessage::tool("gf1", big.clone()),
+            call("gf2", "grep", r#"{"pattern":"needle","path":"src","files_only":true}"#),
+            ChatMessage::tool("gf2", big.clone()),
+            call("gc1", "grep", r#"{"pattern":"needle","path":"src","context":0}"#),
+            ChatMessage::tool("gc1", big.clone()),
+            // Identical grep options DO supersede the earlier identical call.
+            call("gs1", "grep", r#"{"pattern":"same","path":"src","context":1}"#),
+            ChatMessage::tool("gs1", big.clone()),
+            call("gs2", "grep", r#"{"pattern":"same","path":"src","context":1}"#),
+            ChatMessage::tool("gs2", big.clone()),
+        ];
+        elide_superseded_tail_outputs(&mut tail);
+        let content_of = |id: &str| {
+            tail.iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id))
+                .and_then(|m| m.content.as_deref())
+                .unwrap()
+        };
+        assert_eq!(content_of("cr1"), big.as_str(), "cached read placeholder must not erase earlier file contents");
+        assert_eq!(content_of("cr2"), cached);
+        assert_eq!(content_of("mr1"), "[superseded in kept tail by later read/edit of src/multi.rs]");
+        assert_eq!(content_of("mr2"), big.as_str(), "latest full read survives trailing cached placeholder");
+        assert_eq!(content_of("gf1"), big.as_str(), "files_only=true or context=0 must not elide context=2 grep");
+        assert_eq!(content_of("gf2"), big.as_str(), "context=0 must not elide files_only=true grep");
+        assert_eq!(content_of("gc1"), big.as_str());
+        assert_eq!(content_of("gs1"), "[superseded in kept tail by later read/edit of src]");
+        assert_eq!(content_of("gs2"), big.as_str());
+
+        // Failed or unrun edits must NOT appear in build_cliff_header's Modified files list.
+        let dropped = vec![
+            call("e_miss", "edit_file", r#"{"path":"src/untouched.rs","edits":[]}"#),
+            ChatMessage::tool("e_miss", "old_string not found in src/untouched.rs"),
+            call("e_multi", "edit_file", r#"{"path":"src/overlap.rs","edits":[]}"#),
+            ChatMessage::tool("e_multi", "edit 2 of 2: old_string matches 3 times; nothing was written"),
+            call("e_unrun", "write_file", r#"{"path":"src/skipped.rs","content":"x"}"#),
+            ChatMessage::tool("e_unrun", "Not run: earlier edit failed"),
+            call("e_nores", "edit_file", r#"{"path":"src/orphan.rs","edits":[]}"#),
+            call("e_ok", "edit_file", r#"{"path":"src/changed.rs","edits":[]}"#),
+            ChatMessage::tool("e_ok", "edited src/changed.rs (+1 −1)"),
+            call("w_ok", "write_file", r#"{"path":"src/new.rs","content":"fn f() {}"}"#),
+            ChatMessage::tool("w_ok", "wrote src/new.rs (+1 −0)"),
+        ];
+        let hdr = build_cliff_header(&dropped, 1_000);
+        assert_eq!(hdr, "Modified files: src/changed.rs, src/new.rs", "{hdr}");
+        let skel = build_cliff_skeleton(&dropped, 4_000);
+        assert!(skel.starts_with("Modified files: src/changed.rs, src/new.rs\n"), "{skel}");
     }
 
     #[test]

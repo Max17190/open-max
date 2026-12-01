@@ -751,13 +751,13 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // bounded pure-thought retries, fail-fast edit-failure bash skipping,
     // 12-turn exploration coach, quiet micro-nudges, and decoupled 12/14 KiB
     // bash spill caps with 32 kB / 800-line large-window `read_file` headroom
-    // add 1,197 lines over 38,020, raising the baseline and ceiling to 39,217.
-    const BASELINE: usize = 39_217;
+    // add 1,243 lines over 38,020, raising the baseline and ceiling to 39,263.
+    const BASELINE: usize = 39_263;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 39_217;
+    const CEILING: usize = 39_263;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
