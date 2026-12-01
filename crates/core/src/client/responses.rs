@@ -65,11 +65,10 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         }
         functions.push(Value::Object(function));
     }
-    // This supported input item avoids an extra namespace and leaves tool names
-    // unchanged. It joins the frozen prefix immediately after the instructions.
-    // A server whose input defines no such item refuses the whole request
-    // over it (`providers::TOOLS_FIELD`): there the tools go in `tools`.
-    if !functions.is_empty() && !crate::providers::TOOLS_FIELD.iter().any(|(host, prefix)| crate::providers::serves(&client.base_url, &client.model, host, prefix)) {
+    // OpenAI/loopback Responses takes `additional_tools`; other servers use `tools`.
+    let openai = client.chatgpt.is_some()
+        || crate::providers::url_host(&client.base_url).is_some_and(|h| h == "api.openai.com" || crate::providers::is_loopback_host(&h, false));
+    if !functions.is_empty() && openai && !crate::providers::TOOLS_FIELD.iter().any(|(h, p)| crate::providers::serves(&client.base_url, &client.model, h, p)) {
         let at = usize::from(input.first().is_some_and(|item| item["role"] == "developer"));
         input.insert(at, json!({"type":"additional_tools","role":"developer","tools":std::mem::take(&mut functions)}));
     }
@@ -629,11 +628,11 @@ mod tests {
         }
     }
 
-    /// The table is pinned: a server joins it only with its host and model
-    /// prefix. A request to that host, or for one of its models at any host
-    /// (a proxy or gateway in front of it), carries the tools in `tools` and
-    /// no `additional_tools` item; any other carries the item and no `tools`.
-    /// Either way the same functions go, and none when there are no tools.
+    /// OpenAI's `additional_tools` input item is sent only to OpenAI's own host
+    /// (`api.openai.com`), ChatGPT subscriptions, and loopback (local tests and
+    /// meters) unless `TOOLS_FIELD` excludes the model (`grok-*`). Third-party
+    /// Responses gateways (OpenRouter, Azure OpenAI, LiteLLM, xAI, etc.) get
+    /// the standard top-level `tools` field instead.
     #[test]
     fn a_server_without_the_tools_item_gets_the_tools_field() {
         assert_eq!(crate::providers::TOOLS_FIELD, [("api.x.ai", "grok-")]);
@@ -648,18 +647,41 @@ mod tests {
         let functions = &openai["input"][1]["tools"];
         assert_eq!(functions.as_array().unwrap().len(), 1);
         let messages = json!([{"role":"developer","content":"rules"},{"role":"user","content":"task"}]);
-        for (url, model) in [("https://api.x.ai/v1", "m"), (" https://API.x.ai/v1/ ", "m"), ("http://127.0.0.1:8080/v1", "grok-4.7"),
-            ("https://openrouter.ai/api/v1", "x-ai/Grok-4.7")] {
+        for (url, model) in [
+            ("https://api.x.ai/v1", "m"),
+            (" https://API.x.ai/v1/ ", "m"),
+            ("http://127.0.0.1:8080/v1", "grok-4.7"),
+            ("https://openrouter.ai/api/v1", "x-ai/Grok-4.7"),
+            ("https://openrouter.ai/api/v1", "openai/gpt-5.6"),
+            ("https://openrouter.ai/api/v1", "grok/m"),
+            ("https://my-res.openai.azure.com/openai/v1", "gpt-5.6"),
+            ("https://litellm.example.com/v1", "gpt-5.6"),
+            ("https://api.x.ai.example/v1", "x-grok-4.7"),
+            ("not a url", "grok"),
+        ] {
             let field = body(url, model, &fixture);
             assert_eq!((&field["tools"], &field["input"]), (functions, &messages), "{model} at {url}");
             assert_eq!(body(url, model, "[]").get("tools"), None, "{model} at {url}");
         }
-        for (url, model) in [("http://127.0.0.1:8080/v1", "m"), ("https://api.x.ai.example/v1", "x-grok-4.7"), ("not a url", "grok"),
-            ("https://openrouter.ai/api/v1", "grok/m")] {
+        for (url, model) in [
+            ("https://api.openai.com/v1", "gpt-5.6"),
+            (" https://API.OpenAI.com/v1/ ", "m"),
+            ("http://127.0.0.1:8080/v1", "m"),
+            ("http://localhost:8080/v1", "gpt-5.6"),
+            ("http://[::1]:8080/v1", "x-grok-4.7"),
+            ("http://127.0.0.1:8080/v1", "grok/m"),
+        ] {
             let item = body(url, model, &fixture);
             assert_eq!((&item["input"][1]["tools"], item.get("tools")), (functions, None), "{model} at {url}");
             assert_eq!(body(url, model, "[]")["input"], messages, "{model} at {url}");
         }
+        let dir = std::env::temp_dir().join(format!("omx-resp-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = ChatClient::new(crate::chatgpt::API.into(), None, "gpt-5.6".into(), None, 64);
+        plan.chatgpt = Some(crate::chatgpt::tests::seeded(&dir));
+        let sent: Value = serde_json::from_slice(&serialize(&plan, &[ChatMessage::system("rules"), ChatMessage::user("task")], plan.reply_reserve, &fixture).unwrap()).unwrap();
+        assert_eq!((&sent["input"][1]["tools"], sent.get("tools")), (functions, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A turn that changed the effort keeps its prompt after a cut, so the

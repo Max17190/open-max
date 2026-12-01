@@ -623,8 +623,7 @@ impl ChatClient {
 
     fn prefers_reasoning_details(&self) -> bool {
         self.wire_api == crate::providers::WireApi::ChatCompletions
-            && (self.prefer_reasoning_details || reqwest::Url::parse(self.base_url.trim())
-                .is_ok_and(|url| url.host_str() == Some("openrouter.ai")))
+            && (self.prefer_reasoning_details || crate::providers::url_host(&self.base_url).as_deref() == Some("openrouter.ai"))
     }
 
     pub(crate) fn allows_cliff_reasoning_strip(&self) -> bool {
@@ -663,12 +662,40 @@ impl ChatClient {
         (self.wire_api == crate::providers::WireApi::ChatCompletions && !own).then_some((*name, self.cache_key.as_deref()?))
     }
 
+    fn request_headers(&self, key: Option<&str>, beta: Option<&str>) -> Vec<(String, String)> {
+        let (mut out, mut betas) = (Vec::<(String, String)>::new(), Vec::<&str>::new());
+        let eq = str::eq_ignore_ascii_case;
+        let has = |v: &[(String, String)], k| v.iter().any(|(n, _)| eq(n, k));
+        let user = self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
+        for (n, v) in user.chain(beta.map(|b| ("anthropic-beta", b))) {
+            if eq(n, "anthropic-beta") {
+                for p in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !betas.iter().any(|x| eq(x, p)) { betas.push(p); }
+                }
+            } else if !((eq(n, "content-type") || eq(n, "authorization")) && has(&out, n)) {
+                out.push((n.into(), v.into()));
+            }
+        }
+        let msg = self.wire_api == crate::providers::WireApi::Anthropic;
+        let bearer = !msg && !has(&out, "authorization");
+        let extra = [
+            (!has(&out, "content-type")).then(|| ("content-type", "application/json".into())),
+            key.filter(|_| msg).map(|k| ("x-api-key", k.into())),
+            key.filter(|_| bearer).map(|k| ("authorization", format!("Bearer {k}"))),
+            (msg && !has(&out, "anthropic-version")).then(|| ("anthropic-version", "2023-06-01".into())),
+            (!betas.is_empty()).then(|| ("anthropic-beta", betas.join(","))),
+            self.cache_route().map(|(n, v)| (n, v.into())),
+        ];
+        out.extend(extra.into_iter().flatten().map(|(k, v)| (k.into(), v)));
+        out
+    }
+
     /// Whether this Chat Completions route caches the model's prompt only up
     /// to a `cache_control` marker (`providers::CACHE_MARKS`, by host and
     /// model id, an alias's leading `~` aside): unmarked, every request pays
     /// its whole prompt at the uncached price. See `WireMessages`.
     fn cache_marks(&self) -> bool {
-        let host = reqwest::Url::parse(self.base_url.trim()).ok().and_then(|url| url.host_str().map(str::to_owned));
+        let host = crate::providers::url_host(&self.base_url);
         let model = self.model.trim_start_matches('~').to_ascii_lowercase();
         self.wire_api == crate::providers::WireApi::ChatCompletions
             && crate::providers::CACHE_MARKS.iter().any(|(h, prefix)| host.as_deref() == Some(*h) && model.starts_with(prefix))
@@ -816,7 +843,7 @@ impl ChatClient {
             responses::serialize(self, messages, limit, tools_wire)?
         } else { serialize_chat_request_body(self, messages, limit, tools_wire)? };
         // Native Messages takes an effort change as history under its beta.
-        let beta = (self.wire_api == crate::providers::WireApi::Anthropic && !self.effort_plan(messages).1.is_empty()).then_some(("anthropic-beta", crate::providers::EFFORT_BETA));
+        let beta = (self.wire_api == crate::providers::WireApi::Anthropic && !self.effort_plan(messages).1.is_empty()).then_some(crate::providers::EFFORT_BETA);
 
         let mut attempt = 0u32;
         // Attempts in a row that never reached the endpoint; any other
@@ -827,26 +854,14 @@ impl ChatClient {
         let mut budget = MAX_ATTEMPTS;
         loop {
             attempt += 1;
-            let mut req = self
-                .http
-                .post(self.endpoint())
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.clone());
             let access = if let Some(auth) = &self.chatgpt {
                 tokio::select! {
                     result = auth.access() => Some(result?),
                     _ = cancelled.cancelled() => return Ok(cancelled_response()),
                 }
             } else { None };
-            if let Some(key) = access.as_deref().or(self.api_key.as_deref()).filter(|key| !key.is_empty()) {
-                req = if self.wire_api == crate::providers::WireApi::Anthropic { req.header("x-api-key", key) } else { req.bearer_auth(key) };
-            }
-            if self.wire_api == crate::providers::WireApi::Anthropic && !self.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("anthropic-version")) {
-                req = req.header("anthropic-version", "2023-06-01");
-            }
-            for (name, value) in self.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).chain(self.cache_route()).chain(beta) {
-                req = req.header(name, value);
-            }
+            let key = access.as_deref().or(self.api_key.as_deref()).filter(|key| !key.is_empty());
+            let req = self.request_headers(key, beta).into_iter().fold(self.http.post(self.endpoint()).body(body.clone()), |req, (n, v)| req.header(n, v));
             // An endpoint can spend a long time in prompt processing before the
             // first byte arrives, and a large prompt makes that worse wherever
             // it runs; keep cancellation responsive throughout. Only silence
@@ -1841,13 +1856,7 @@ fn plain_http_refusal(base_url: &str) -> Option<String> {
         return None;
     }
     let host = url.host_str()?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let this_machine = bare.eq_ignore_ascii_case("localhost")
-        || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| {
-            let ip = ip.to_canonical();
-            ip.is_loopback() || ip.is_unspecified()
-        });
-    (!this_machine).then(|| {
+    (!crate::providers::is_loopback_host(host, true)).then(|| {
         format!(
             "refusing to send credentials over plain http to {host}, where anyone on the network path can read them: use an https base_url, or a loopback address (127.0.0.1, ::1, or localhost) for a server on this machine. A server that needs no key works over http once none is configured for it (api_key, api_key_env, OPENMAX_API_KEY, a credential header such as Authorization or X-API-Key, or user:password in the base_url)"
         )
@@ -4877,15 +4886,24 @@ pub(crate) mod tests {
     /// another wire, marks nothing.
     #[test]
     fn an_anthropic_model_through_openrouter_marks_its_cache_entries() {
-        assert_eq!(crate::providers::CACHE_MARKS, [("openrouter.ai", "anthropic/")]);
+        assert_eq!(crate::providers::CACHE_MARKS, [("openrouter.ai", "anthropic/"), ("openrouter.ai", "google/gemini-")]);
         let serving = |url: &str, model: &str| ChatClient::new(url.into(), None, model.into(), None, 64);
-        for model in ["anthropic/claude-sonnet-5.5", "Anthropic/Claude-Opus-5.5", "~anthropic/claude-sonnet-latest"] {
+        for model in [
+            "anthropic/claude-sonnet-5.5",
+            "Anthropic/Claude-Opus-5.5",
+            "~anthropic/claude-sonnet-latest",
+            "google/gemini-2.5-pro",
+            "Google/Gemini-3-Pro",
+            "~google/gemini-2.5-flash",
+        ] {
             assert!(serving(" https://OpenRouter.ai/api/v1/ ", model).cache_marks(), "{model}");
         }
         for (url, model) in [
             ("https://openrouter.ai/api/v1", "openai/gpt-5.6"),
             ("https://openrouter.ai/api/v1", "claude-sonnet-5.5"),
             ("https://openrouter.ai/api/v1", "vendor/anthropic/claude"),
+            ("https://openrouter.ai/api/v1", "google/gemma-3-27b"),
+            ("https://generativelanguage.googleapis.com/v1beta/openai", "google/gemini-2.5-pro"),
             ("https://api.anthropic.com/v1", "anthropic/claude-sonnet-5.5"),
             ("http://127.0.0.1:8080/v1", "anthropic/claude-sonnet-5.5"),
             ("https://openrouter.ai.example/api/v1", "anthropic/claude-sonnet-5.5"),
@@ -4910,10 +4928,12 @@ pub(crate) mod tests {
         expected[0]["content"] = marked("p");
         expected[3]["cache_control"] = json!({ "type": "ephemeral" });
         assert_eq!(sent(&round), expected);
-        let body = serialize_chat_request_body(&serving("https://openrouter.ai/api/v1", "anthropic/claude-sonnet-5.5"), &round, 4096, "").unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["messages"], sent(&round), "the route's requests carry them");
-        assert_eq!(body.to_string().matches("cache_control").count(), 2, "{body}");
+        for model in ["anthropic/claude-sonnet-5.5", "google/gemini-2.5-pro"] {
+            let body = serialize_chat_request_body(&serving("https://openrouter.ai/api/v1", model), &round, 4096, "").unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["messages"], sent(&round), "the route's requests carry them: {model}");
+            assert_eq!(body.to_string().matches("cache_control").count(), 2, "{model}: {body}");
+        }
         let body = serialize_chat_request_body(&serving("https://openrouter.ai/api/v1", "openai/gpt-5.6"), &round, 4096, "").unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["messages"], plain, "another model's do not");
 
@@ -5132,10 +5152,13 @@ pub(crate) mod tests {
         assert_eq!(modal.cache_route(), Some(("modal-routing-affinity-key", key.as_str())));
         assert_eq!(serving("http://127.0.0.1:18080/v1", "deepseek-ai/DeepSeek-V4.1-Flash").cache_route(),
             Some(("modal-routing-affinity-key", key.as_str())), "behind the meter");
+        assert_eq!(serving("https://ws--deepseek.modal.run/v1", "deepseek-ai/DeepSeek-V4.1-Flash").cache_route(),
+            Some(("modal-routing-affinity-key", key.as_str())), "modal.run DeepSeek");
         assert_ne!(serving(MODAL, "deepseek-ai/DeepSeek-V4.1-Flash").for_conversation("other").cache_route(), modal.cache_route());
         for (url, model) in [
             ("https://ws--ep-glm-5-3-flash-nvfp4-server.us-west.modal.direct/v1", "nvidia/GLM-5.3-Flash-NVFP4"),
             ("https://ws--ep-glm-5-3-flash-server.us-west.modal.direct/v1", "zai-org/GLM-5.3-Flash"),
+            ("https://ws--glm.modal.run/v1", "nvidia/GLM-5.3-Flash-NVFP4"),
             ("https://api.deepseek.com", "deepseek-v4.1-flash"),
             ("https://api.deepseek.com", "deepseek-reasoner"),
             ("https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash-1017"),
@@ -5171,6 +5194,56 @@ pub(crate) mod tests {
                 assert_eq!(head.contains(&format!("{name}: {key}")), routed == Some(name), "{model}: {head}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn request_headers_merges_anthropic_beta_and_deduplicates_content_type_and_authorization() {
+        let count = |headers: &[(String, String)], target: &str| {
+            headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(target)).count()
+        };
+        fn get<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
+            headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(target)).map(|(_, v)| v.as_str())
+        }
+        let mut anth = ChatClient::new("https://api.anthropic.com/v1".into(), Some("sk-anth".into()), "claude-sonnet-5-5".into(), None, 64);
+        anth.wire_api = crate::providers::WireApi::Anthropic;
+        anth.headers = vec![
+            ("Anthropic-Beta".into(), "prompt-caching-2024-07-31, interleaved-thinking-2025-05-14".into()),
+            ("anthropic-beta".into(), "prompt-caching-2024-07-31".into()),
+            ("Content-Type".into(), "application/json; charset=utf-8".into()),
+            ("content-type".into(), "text/plain".into()),
+        ];
+        let merged = anth.request_headers(Some("sk-anth"), Some(crate::providers::EFFORT_BETA));
+        assert_eq!(count(&merged, "anthropic-beta"), 1);
+        assert_eq!(
+            get(&merged, "anthropic-beta"),
+            Some(format!("prompt-caching-2024-07-31,interleaved-thinking-2025-05-14,{}", crate::providers::EFFORT_BETA).as_str())
+        );
+        assert_eq!(count(&merged, "content-type"), 1);
+        assert_eq!(get(&merged, "content-type"), Some("application/json; charset=utf-8"));
+        assert_eq!(get(&merged, "x-api-key"), Some("sk-anth"));
+        assert_eq!(get(&merged, "anthropic-version"), Some("2023-06-01"));
+
+        // If user headers already carry EFFORT_BETA, it is not duplicated.
+        anth.headers = vec![("anthropic-beta".into(), format!("{}, extra-beta", crate::providers::EFFORT_BETA))];
+        let dedup_beta = anth.request_headers(Some("sk-anth"), Some(crate::providers::EFFORT_BETA));
+        assert_eq!(get(&dedup_beta, "anthropic-beta"), Some(format!("{},extra-beta", crate::providers::EFFORT_BETA).as_str()));
+
+        // Non-Anthropic: user Authorization and Content-Type do not duplicate built-in headers on the wire.
+        let (url, requests) = spawn_recording_once(finished_response());
+        let mut chat = ChatClient::new(url, Some("sk-key".into()), "m".into(), None, 64);
+        chat.headers = vec![
+            ("Authorization".into(), "Bearer sk-hdr".into()),
+            ("authorization".into(), "Bearer sk-second".into()),
+            ("Content-Type".into(), "application/json; charset=utf-8".into()),
+            ("content-type".into(), "application/json".into()),
+        ];
+        let reply = chat.stream_chat(&[ChatMessage::user("hi")], chat.reply_reserve, "[]", Arc::new(crate::state::CancelToken::default()), |_| {}).await;
+        assert_eq!(reply.unwrap().content, "all of it");
+        let head = requests.recv_timeout(std::time::Duration::from_secs(3)).unwrap().split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
+        assert_eq!(head.matches("\r\nauthorization:").count(), 1, "{head}");
+        assert!(head.contains("\r\nauthorization: bearer sk-hdr\r\n"), "{head}");
+        assert_eq!(head.matches("\r\ncontent-type:").count(), 1, "{head}");
+        assert!(head.contains("\r\ncontent-type: application/json; charset=utf-8\r\n"), "{head}");
     }
 
     /// The bug this guards: a reply was taken at its last event and the rest of its body dropped unread, so the

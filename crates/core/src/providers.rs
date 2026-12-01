@@ -947,14 +947,21 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
 /// id prefix (see `serves`), header. Modal's GLM NVFP4 caches without its key.
 pub const CACHE_ROUTES: &[(&str, &str, &str)] = &[("api.x.ai", "grok-", "x-grok-conv-id"), ("", "deepseek-ai/deepseek-", "modal-routing-affinity-key")];
 
-/// Chat Completions routes that cache a model's prompt only up to a
-/// `cache_control` marker, and so read nothing back from a request without
-/// one: host, model id prefix. OpenRouter serving an Anthropic model is one.
-pub const CACHE_MARKS: &[(&str, &str)] = &[("openrouter.ai", "anthropic/")];
+/// Chat Completions routes needing `cache_control` markers: host, model prefix.
+pub const CACHE_MARKS: &[(&str, &str)] = &[("openrouter.ai", "anthropic/"), ("openrouter.ai", "google/gemini-")];
 
-/// Responses servers whose input has no `additional_tools` item and refuses
-/// the request that carries one: host, model id prefix, as in `CACHE_ROUTES`.
+/// Responses servers that refuse `additional_tools` in `input`: host, model prefix.
 pub const TOOLS_FIELD: &[(&str, &str)] = &[("api.x.ai", "grok-")];
+
+pub(crate) fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url.trim()).ok()?.host_str().map(str::to_owned)
+}
+
+pub(crate) fn is_loopback_host(host: &str, any: bool) -> bool {
+    let h = host.trim_matches(['[', ']']);
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>().is_ok_and(|i| i.to_canonical().is_loopback() || (any && i.to_canonical().is_unspecified()))
+}
 
 /// Models that take a reasoning effort change inside the conversation, so
 /// the effort at a request's top, rendered ahead of the history, need never
@@ -992,7 +999,7 @@ pub fn effort_levels(base: &str, wire: WireApi, model: &str) -> &'static [&'stat
     match EFFORT_LEVELS.iter().find(|(host, prefix, _)| serves(base, model, host, prefix)) {
         Some((.., levels)) => levels,
         None if wire == WireApi::Anthropic => &["default", "low", "medium", "high", "xhigh", "max"],
-        None if reqwest::Url::parse(base.trim()).is_ok_and(|url| url.host_str() == Some("api.anthropic.com")) => &["default"],
+        None if url_host(base).as_deref() == Some("api.anthropic.com") => &["default"],
         None => &crate::config::ReasoningEffort::LEVELS,
     }
 }
@@ -1012,7 +1019,7 @@ pub fn validate_reasoning_effort(base: &str, wire: WireApi, model: &str, effort:
 /// gateway too): over the whole id if it names a vendor, else after any `vendor/`.
 pub(crate) fn serves(base: &str, model: &str, host: &str, prefix: &str) -> bool {
     let (model, whole) = (model.to_ascii_lowercase(), prefix.contains('/'));
-    (!host.is_empty() && reqwest::Url::parse(base.trim()).is_ok_and(|url| url.host_str() == Some(host))) || (if whole { model.as_str() } else { model.rsplit('/').next().unwrap_or_default() }).starts_with(prefix)
+    (!host.is_empty() && url_host(base).as_deref() == Some(host)) || (if whole { model.as_str() } else { model.rsplit('/').next().unwrap_or_default() }).starts_with(prefix)
 }
 
 fn validate_chatgpt(base: &str, wire: WireApi, extra_credentials: bool) -> Result<(), String> {

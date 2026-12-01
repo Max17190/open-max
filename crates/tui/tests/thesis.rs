@@ -760,12 +760,18 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // multi-model leaderboard prices, preserved-thinking compaction exemptions,
     // Responses `text.verbosity = "low"`, and gateway retry hardening add 1,345
     // lines over 41,095, raising the baseline and ceiling to 42,440.
-    const BASELINE: usize = 42_440;
+    // Restricting Responses `additional_tools` to OpenAI/ChatGPT/loopback,
+    // adding OpenRouter Gemini to `CACHE_MARKS`, merging `anthropic-beta` and
+    // deduplicating `content-type`/`authorization` request headers, and
+    // documenting `default_model_prices` and all five `compat` flags in
+    // `--spec providers` add 12 lines over 42,440, raising the baseline and
+    // ceiling to 42,452.
+    const BASELINE: usize = 42_452;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 42_440;
+    const CEILING: usize = 42_452;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

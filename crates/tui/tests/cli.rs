@@ -6975,6 +6975,7 @@ fn familiar_command_line_spellings_point_to_the_supported_options() {
     for (arg, reason) in [
         ("--resume", "invalid option '--resume'; use --continue for the latest session or --session <id> for a named session"),
         ("-r", "invalid option '-r'; use --continue for the latest session or --session <id> for a named session"),
+        ("--max-rounds", "invalid option '--max-rounds'; use --max-agent-iterations <n> to cap rounds per turn"),
         ("help", "'help' is not a command"),
         ("version", "'version' is not a command; use --version to see the version"),
     ] {

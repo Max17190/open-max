@@ -874,13 +874,11 @@ routing needs no key, and the key only keeps each conversation's cache
 entries apart. The key is request metadata the model never sees.
 
 The Responses translation targets OpenAI's Responses API, which defines the
-key, and already uses other constructs that API defines, such as the
-`additional_tools` input item that carries the tools. A Responses server
-whose input has no such item refuses every request that carries one, so
-there the tools go in the request's `tools` field, which every Responses
-server takes. One such server is known, by its host or by its model id
-(after any `vendor/` prefix, so behind a proxy or gateway too): `api.x.ai`,
-whose models are `grok-*`. Chat Completions
+key, and uses OpenAI's `additional_tools` input item on `api.openai.com`,
+ChatGPT subscriptions, and loopback endpoints (used by local proxies and
+tests) unless the model is in `TOOLS_FIELD` (`api.x.ai` / `grok-*`). Third-party
+Responses servers (such as OpenRouter, Azure OpenAI, LiteLLM, or xAI) receive
+tools in the standard top-level `tools` field instead. Chat Completions
 requests do not carry the key as a field: the servers that implement that
 protocol vary, and some refuse a field they do not know. A provider that keeps
 its prompt cache per server and routes a conversation to one server by a
@@ -897,9 +895,9 @@ its value. Native Messages does not define the key.
 
 A Chat Completions route that caches a model's prompt only up to a
 `cache_control` marker reads nothing back from a request without one, so
-every request would pay its whole prompt at the uncached price. One such route
-is known, by its host and the model id: `openrouter.ai` serving an Anthropic
-model (`anthropic/...`). Each request there carries two markers, as on native
+every request would pay its whole prompt at the uncached price. Two such routes
+are known, by host and model id: `openrouter.ai` serving Anthropic models
+(`anthropic/...`) or Gemini models (`google/gemini-...`). Each request there carries two markers, as on native
 Messages: one on the system prompt, which caches the tools and the system
 prompt every session shares, and one on the newest stored message, which the
 next request reads back at the cache price. The system prompt and a user
