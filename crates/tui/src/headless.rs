@@ -79,8 +79,9 @@ pub(crate) async fn run_session(
     run_session_inner(core, core_rx, args, opened, None).await
 }
 
-/// Like `run_session`, but buffers stdout bytes into `capture` (bounded) so
-/// `--second-look` clean-slate recovery can emit Attempt 2's output only if it
+/// Like `run_session`, but spools stdout bytes to a disk-backed `OutputSpool`
+/// so `--second-look` clean-slate recovery can emit Attempt 2's full output
+/// (including multi-MiB JSONL streams and the final `Done` record) only if it
 /// strictly improves verification over Attempt 1.
 #[cold]
 #[inline(never)]
@@ -89,7 +90,7 @@ pub(crate) async fn run_session_captured(
     core_rx: &mut mpsc::UnboundedReceiver<AgentEventEnvelope>,
     args: &HeadlessArgs,
     opened: Option<&mut Option<String>>,
-    capture: &mut Vec<u8>,
+    capture: &mut OutputSpool,
 ) -> i32 {
     run_session_inner(core, core_rx, args, opened, Some(capture)).await
 }
@@ -100,7 +101,7 @@ async fn run_session_inner(
     core_rx: &mut mpsc::UnboundedReceiver<AgentEventEnvelope>,
     args: &HeadlessArgs,
     opened: Option<&mut Option<String>>,
-    mut capture: Option<&mut Vec<u8>>,
+    mut capture: Option<&mut OutputSpool>,
 ) -> i32 {
     let project_key = args.project.display().to_string();
 
@@ -175,7 +176,7 @@ async fn run_prompts(
     session_id: &str,
     args: &HeadlessArgs,
     stop_by: &mut Option<Instant>,
-    capture: &mut Option<&mut Vec<u8>>,
+    capture: &mut Option<&mut OutputSpool>,
 ) -> i32 {
     let project = &args.project;
     let mut exit_code = 0i32;
@@ -255,7 +256,7 @@ async fn run_turn_events(
     stdout: &mut io::Stdout,
     stderr: &mut io::Stderr,
     stop_by: &mut Option<Instant>,
-    capture: &mut Option<&mut Vec<u8>>,
+    capture: &mut Option<&mut OutputSpool>,
 ) -> i32 {
     let json = args.json;
     // Whether this turn's error line is already on stderr.
@@ -529,37 +530,80 @@ async fn watch_output(quit: Arc<Notify>) {
 /// inherited in non-blocking mode answers a full pipe with WouldBlock, so
 /// the write waits until the pipe has room and finishes, as a blocking
 /// write does (`Waiting`).
-const CAPTURE_STDOUT_CAP: usize = 4 << 20;
+/// Disk-backed capture sink for headless output so `--second-look` recovery
+/// preserves arbitrarily large JSONL or text streams without mid-record
+/// truncation and removes its temp file on drop.
+pub(crate) struct OutputSpool {
+    path: PathBuf,
+    writer: io::BufWriter<std::fs::File>,
+    write_error: Option<String>,
+}
 
-fn put_out(stdout: &mut io::Stdout, capture: &mut Option<&mut Vec<u8>>, text: std::fmt::Arguments) -> bool {
-    if let Some(buf) = capture.as_deref_mut() {
-        if buf.len() < CAPTURE_STDOUT_CAP {
-            let start = buf.len();
-            let _ = buf.write_fmt(text);
-            if buf.len() > CAPTURE_STDOUT_CAP {
-                let mut end = CAPTURE_STDOUT_CAP;
-                while end > start && (buf[end] & 0b1100_0000) == 0b1000_0000 {
-                    end -= 1;
-                }
-                buf.truncate(end);
-            }
+impl OutputSpool {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn create(path: PathBuf) -> io::Result<Self> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.open(&path)?;
+        Ok(Self { path, writer: io::BufWriter::with_capacity(64 << 10, file), write_error: None })
+    }
+
+    fn write_fmt(&mut self, args: std::fmt::Arguments) {
+        if self.write_error.is_some() {
+            return;
         }
+        if let Err(e) = self.writer.write_fmt(args) {
+            self.write_error = Some(e.to_string());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn flush_to<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if let Some(why) = &self.write_error {
+            return Err(io::Error::other(why.clone()));
+        }
+        self.writer.flush()?;
+        let mut file = std::fs::File::open(&self.path)?;
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            let n = io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.flush()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn write_to_stdout(&mut self) -> io::Result<bool> {
+        let mut stdout = io::stdout();
+        let mut out = Waiting(&mut stdout);
+        match self.flush_to(&mut out) {
+            Err(e) if reader_left(&e) => Ok(false),
+            Err(e) => Err(e),
+            Ok(()) => Ok(true),
+        }
+    }
+}
+
+impl Drop for OutputSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn put_out(stdout: &mut io::Stdout, capture: &mut Option<&mut OutputSpool>, text: std::fmt::Arguments) -> bool {
+    if let Some(spool) = capture.as_deref_mut() {
+        spool.write_fmt(text);
         return true;
     }
     put(stdout, text)
-}
-
-#[cold]
-pub(crate) fn write_stdout(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    let mut stdout = io::stdout();
-    let mut out = Waiting(&mut stdout);
-    match out.write_all(bytes).and_then(|()| out.flush()) {
-        Err(e) => !reader_left(&e),
-        Ok(()) => true,
-    }
 }
 
 fn put(stdout: &mut io::Stdout, text: std::fmt::Arguments) -> bool {
@@ -874,5 +918,80 @@ mod tests {
         let cut = truncate_line(&long, 20);
         assert_eq!(cut.chars().count(), 20);
         assert!(cut.ends_with('…'));
+    }
+
+    /// Disk-backed `OutputSpool` preserves >4 MiB of JSONL records without
+    /// cutting any record mid-line or dropping the final `Done` event, and
+    /// removes its spool file on drop.
+    #[tokio::test]
+    async fn output_spool_preserves_multi_mib_jsonl_and_final_done_record() {
+        let dir = crate::test_temp_dir("openmax-spool");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let spool_path = dir.join("recovery-stdout.spool");
+        let args = HeadlessArgs {
+            prompts: vec![],
+            project: dir.clone(),
+            continue_session: false,
+            session: None,
+            json: true,
+            second_look: false,
+            check_options: Default::default(),
+            internal_checker: false,
+            quit: Arc::new(Notify::new()),
+        };
+
+        // Emit >5 MiB of JSONL events (320 x 18 KiB tokens) followed by Done.
+        let chunk = "x".repeat(18 * 1024);
+        let token_events = 320usize;
+        for _ in 0..token_events {
+            core.send_agent("s", AgentEvent::Token { text: chunk.clone() });
+        }
+        core.send_agent("s", AgentEvent::Done { stop_reason: "stop".to_string() });
+
+        let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
+        let (mut saw_tokens, mut stop_by) = (false, None);
+        let mut spool = OutputSpool::create(spool_path.clone()).unwrap();
+        let code = {
+            let mut capture = Some(&mut spool);
+            run_turn_events(
+                &core,
+                &mut rx,
+                "s",
+                &args,
+                &mut saw_tokens,
+                &mut stdout,
+                &mut stderr,
+                &mut stop_by,
+                &mut capture,
+            )
+            .await
+        };
+        assert_eq!(code, 0);
+
+        let mut replayed = Vec::new();
+        spool.flush_to(&mut replayed).unwrap();
+        assert!(
+            replayed.len() > (4 << 20),
+            "expected >4 MiB spooled JSONL, got {} bytes",
+            replayed.len()
+        );
+        let text = String::from_utf8(replayed).expect("valid UTF-8 JSONL");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), token_events + 1);
+        for (idx, line) in lines.iter().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("JSONL line {idx} truncated/invalid: {e}"));
+            if idx < token_events {
+                assert_eq!(parsed["type"], "token");
+            } else {
+                assert_eq!(parsed["type"], "done");
+                assert_eq!(parsed["stop_reason"], "stop");
+            }
+        }
+        assert!(spool_path.exists());
+        drop(spool);
+        assert!(!spool_path.exists(), "OutputSpool must remove its temp file on drop");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

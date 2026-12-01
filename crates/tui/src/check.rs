@@ -33,7 +33,7 @@ use open_max_core::types::AgentEventEnvelope;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
-use crate::headless::{run_session, run_session_captured, HeadlessArgs};
+use crate::headless::{run_session, run_session_captured, HeadlessArgs, OutputSpool};
 
 /// Options controlling `--second-look` behavior.
 #[derive(Clone, Debug)]
@@ -91,6 +91,10 @@ const OBJECTIONS_BYTES: u64 = 1 << 20;
 const MAX_COMMAND_BYTES: usize = 2_000;
 /// Maximum outside-project files listed in the checker brief.
 const MAX_OUTSIDE_FILES: usize = 15;
+/// Per-file and total size caps for snapshotting outside-project deliverables
+/// during `--second-look` clean-slate recovery.
+const MAX_OUTSIDE_FILE_BYTES: u64 = 64 << 20;
+const MAX_OUTSIDE_TOTAL_BYTES: u64 = 128 << 20;
 /// Absolute prefixes tracked when referenced by the author outside the project root.
 const OUTSIDE_PREFIXES: &[&str] = &["/tmp/", "/etc/", "/var/", "/usr/local/", "/opt/", "/root/"];
 /// Set in the environment of everything the run starts: to the check's id
@@ -2351,6 +2355,320 @@ fn extract_outside_paths_from_text(
     }
 }
 
+/// Extract candidate outside-project paths under `OUTSIDE_PREFIXES` from `text`
+/// (whether they currently exist or not), excluding paths inside `root` or `skip`.
+#[cold]
+fn extract_outside_candidates_from_text(
+    text: &str,
+    root: &Path,
+    canon_root: &Path,
+    skip: &[PathBuf],
+    canon_skip: &[PathBuf],
+    found: &mut BTreeSet<PathBuf>,
+) {
+    let consider = |raw: &str, found: &mut BTreeSet<PathBuf>| -> bool {
+        if !OUTSIDE_PREFIXES.iter().any(|p| raw.starts_with(p) && raw.len() > p.len()) {
+            return false;
+        }
+        let path = Path::new(raw);
+        if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return false;
+        }
+        if path.starts_with(root)
+            || path.starts_with(canon_root)
+            || skip.iter().any(|s| path.starts_with(s))
+            || canon_skip.iter().any(|s| path.starts_with(s))
+        {
+            return false;
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            if canon.starts_with(canon_root) || canon_skip.iter().any(|s| canon.starts_with(s)) {
+                return false;
+            }
+        } else if let Some(parent) = path.parent() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                if canon_parent.starts_with(canon_root)
+                    || canon_skip.iter().any(|s| canon_parent.starts_with(s))
+                {
+                    return false;
+                }
+            }
+        }
+        found.insert(path.to_path_buf());
+        true
+    };
+
+    for prefix in OUTSIDE_PREFIXES {
+        for (at, _) in text.match_indices(prefix) {
+            if at > 0 && !text[..at].chars().next_back().is_some_and(is_outside_path_boundary) {
+                continue;
+            }
+            let cand: &str = match text[at..].find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '{' | '}' | '[' | ']' | ',' | '\\')
+            }) {
+                Some(len) => &text[at..at + len],
+                None => &text[at..],
+            };
+            let trimmed = cand.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+            let chosen = if std::fs::symlink_metadata(cand).is_ok() {
+                cand
+            } else if !trimmed.is_empty() {
+                trimmed
+            } else {
+                cand
+            };
+            let _ = consider(chosen, found);
+        }
+    }
+}
+
+#[cold]
+fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+#[cold]
+fn copy_regular_nofollow_mode(from: &Path, to: &Path, file_mode: u32) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    }
+    let mut dst = opts.open(to)?;
+    let mut src = open_regular_nofollow(from)?;
+    std::io::copy(&mut src, &mut dst)?;
+    #[cfg(unix)]
+    let _ = dst.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(file_mode));
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum OutsideState {
+    Absent,
+    File { backup: PathBuf, len: u64, mode: u32 },
+}
+
+/// Snapshot of tracked outside-project deliverables (under `OUTSIDE_PREFIXES`)
+/// so clean-slate recovery can reset modified task deliverables before Attempt 2
+/// and monotonically restore Attempt 1's outside files if Attempt 2 loses.
+#[derive(Clone, Debug, Default)]
+struct OutsideSnapshot {
+    entries: BTreeMap<PathBuf, OutsideState>,
+}
+
+#[cold]
+fn is_tmp_outside_path(path: &Path) -> bool {
+    path.starts_with("/tmp/") || path.starts_with("/var/tmp/")
+}
+
+#[cold]
+#[inline(never)]
+fn snapshot_outside_paths(
+    paths: &BTreeMap<PathBuf, bool>,
+    backup_dir: &Path,
+) -> Result<OutsideSnapshot, String> {
+    let mut entries = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    let mut made_dir = false;
+    for (idx, (path, &strict)) in paths.iter().enumerate() {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                entries.insert(path.clone(), OutsideState::Absent);
+            }
+            Err(e) => {
+                if strict || is_tmp_outside_path(path) {
+                    return Err(format!(
+                        "outside-project path {} could not be inspected: {e}",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                let len = meta.len();
+                if len > MAX_OUTSIDE_FILE_BYTES || total_bytes.saturating_add(len) > MAX_OUTSIDE_TOTAL_BYTES {
+                    if strict || is_tmp_outside_path(path) {
+                        return Err(format!(
+                            "outside-project file {} ({len} bytes) exceeds recovery snapshot limit",
+                            path.display()
+                        ));
+                    }
+                    continue;
+                }
+                if !made_dir {
+                    ensure_private_dir(backup_dir)
+                        .map_err(|e| format!("outside snapshot directory could not be created: {e}"))?;
+                    made_dir = true;
+                }
+                let backup = backup_dir.join(format!("file-{idx}"));
+                match copy_regular_nofollow_mode(path, &backup, 0o600) {
+                    Ok(()) => {
+                        total_bytes += len;
+                        entries.insert(
+                            path.clone(),
+                            OutsideState::File { backup, len, mode: mode(&meta) },
+                        );
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&backup);
+                        if strict || is_tmp_outside_path(path) {
+                            return Err(format!(
+                                "outside-project file {} could not be snapshotted: {e}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(meta) => {
+                // Directories or symlinks referenced as explicit task/failure
+                // deliverables (or writable tmp paths) cannot be safely
+                // snapshotted/restored; skip clean-slate recovery instead of
+                // risking un-restorable outside damage.
+                if strict && (meta.file_type().is_symlink() || is_tmp_outside_path(path)) {
+                    return Err(format!(
+                        "outside-project path {} is not a regular file and cannot be safely snapshotted",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(OutsideSnapshot { entries })
+}
+
+#[cold]
+#[inline(never)]
+fn collect_recovery_outside_paths(
+    core: &Core,
+    root: &Path,
+    skip: &[PathBuf],
+    author: &str,
+    task: &str,
+    failures: &[Failure],
+    extra: &[PathBuf],
+) -> BTreeMap<PathBuf, bool> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_skip: Vec<PathBuf> = skip
+        .iter()
+        .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+        .collect();
+    let mut strict_paths = BTreeSet::new();
+    let mut loose_paths = BTreeSet::new();
+    extract_outside_candidates_from_text(task, root, &canon_root, skip, &canon_skip, &mut strict_paths);
+    for (objection, ..) in failures {
+        let cmd = field(objection, "command");
+        extract_outside_candidates_from_text(&cmd, root, &canon_root, skip, &canon_skip, &mut strict_paths);
+    }
+    for path in extra {
+        strict_paths.insert(path.clone());
+    }
+    let messages = open_max_core::sessions::load_messages(core, author).ok().flatten().unwrap_or_default();
+    let mut scan_loose = |s: &str| {
+        extract_outside_candidates_from_text(s, root, &canon_root, skip, &canon_skip, &mut loose_paths);
+    };
+    for msg in &messages {
+        if let Some(content) = &msg.content {
+            scan_loose(content);
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for call in calls {
+                if let Ok(val) = serde_json::from_str::<Value>(&call.function.arguments) {
+                    walk_json_strings(&val, &mut scan_loose);
+                } else {
+                    scan_loose(&call.function.arguments);
+                }
+            }
+        }
+    }
+    let log = std::fs::read_to_string(core.data_dir.join("sessions").join(format!("{author}.events.jsonl")))
+        .unwrap_or_default();
+    for line in log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|l| l["type"] == "tool_start")
+    {
+        walk_json_strings(&line["args"], &mut scan_loose);
+    }
+    let mut out = BTreeMap::new();
+    for path in loose_paths {
+        out.insert(path, false);
+    }
+    for path in strict_paths {
+        out.insert(path, true);
+    }
+    out
+}
+
+impl OutsideSnapshot {
+    /// Restore every tracked outside-project path that differs from this
+    /// snapshot (unchanged files are never written, so read-only system files
+    /// never trigger permission errors). Returns paths that could not be restored.
+    #[cold]
+    #[inline(never)]
+    fn restore(&self) -> Vec<String> {
+        let mut failed = Vec::new();
+        let (mut buf_a, mut buf_b) = (vec![0u8; 64 << 10], vec![0u8; 64 << 10]);
+        for (path, state) in &self.entries {
+            match state {
+                OutsideState::Absent => {
+                    if std::fs::symlink_metadata(path).is_ok() && !remove(path) {
+                        failed.push(path.display().to_string());
+                    }
+                }
+                OutsideState::File { backup, len, mode: want_mode } => {
+                    let unchanged = std::fs::symlink_metadata(path).ok().is_some_and(|meta| {
+                        meta.file_type().is_file()
+                            && meta.len() == *len
+                            && mode(&meta) == *want_mode
+                            && same_bytes_with_buf(path, backup, &mut buf_a, &mut buf_b)
+                    });
+                    if unchanged {
+                        continue;
+                    }
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if !meta.file_type().is_file() && !remove(path) {
+                            failed.push(path.display().to_string());
+                            continue;
+                        }
+                    }
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty()
+                            && !parent.is_dir()
+                            && std::fs::create_dir_all(parent).is_err()
+                        {
+                            failed.push(path.display().to_string());
+                            continue;
+                        }
+                    }
+                    let wrote = copy_regular_nofollow_mode(backup, path, *want_mode).or_else(|e| {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            let _ = std::fs::remove_file(path);
+                            copy_regular_nofollow_mode(backup, path, *want_mode)
+                        } else {
+                            Err(e)
+                        }
+                    });
+                    if wrote.is_err() {
+                        failed.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        failed
+    }
+}
+
 /// Extract outside-project regular files referenced in the task, author tool
 /// calls (`events.jsonl`), or author messages that currently exist on disk.
 #[cold]
@@ -2523,44 +2841,66 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let id = format!("{}-{nanos}", std::process::id());
     let (dir, kept) = (checks.join(&id), core.data_dir.join("checks").join(&id));
-    let start_snap_dir = kept.join("start-init");
+    let start_recovery_dir = kept.join("start-recovery");
     let mut start_cleanup: Option<SnapshotCleanup> = None;
-    let (begun, mut start_snap) = match mode {
+    let (begun, mut start_recovery) = match mode {
         ApprovalMode::Auto => {
-            let (data_dir, root, skip, raw_prompt, snap_dir) = (
+            let (data_dir, root, skip, raw_prompt, recovery_dir) = (
                 core.data_dir.clone(),
                 project.clone(),
                 skip.clone(),
                 args.prompts.concat(),
-                start_snap_dir.clone(),
+                start_recovery_dir.clone(),
             );
             if recovery_enabled {
-                start_cleanup = Some(SnapshotCleanup::new(start_snap_dir.clone()));
+                start_cleanup = Some(SnapshotCleanup::new(start_recovery_dir.clone()));
             }
             match crate::until_stopped(args.quit.notified(), &mut None, move || {
                 let begun = start(&root, &skip)?;
                 if crate::signalled() {
                     return None;
                 }
-                let initial_snap = if recovery_enabled {
-                    snapshot(&root, begun.tree.clone(), snap_dir).ok().map(Arc::new)
+                let expanded = open_max_core::templates::expand_user_input(&data_dir, &root, &raw_prompt);
+                let initial = if recovery_enabled {
+                    snapshot(&root, begun.tree.clone(), recovery_dir.join("tree"))
+                        .ok()
+                        .map(|snap| {
+                            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                            let canon_skip: Vec<PathBuf> = skip
+                                .iter()
+                                .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+                                .collect();
+                            let mut task_outside = BTreeSet::new();
+                            extract_outside_candidates_from_text(
+                                &expanded,
+                                &root,
+                                &canon_root,
+                                &skip,
+                                &canon_skip,
+                                &mut task_outside,
+                            );
+                            let strict_map: BTreeMap<PathBuf, bool> =
+                                task_outside.into_iter().map(|p| (p, true)).collect();
+                            let outside = snapshot_outside_paths(&strict_map, &recovery_dir.join("outside"));
+                            (Arc::new(snap), outside)
+                        })
                 } else {
                     None
                 };
                 if crate::signalled() {
                     return None;
                 }
-                Some((begun, open_max_core::templates::expand_user_input(&data_dir, &root, &raw_prompt), initial_snap))
+                Some((begun, expanded, initial))
             })
             .await
             {
-                Some(Some((begun, expanded, initial_snap))) if !crate::signalled() => {
-                    if initial_snap.is_none() {
+                Some(Some((begun, expanded, initial))) if !crate::signalled() => {
+                    if initial.is_none() {
                         if let Some(cleanup) = start_cleanup.take() {
                             cleanup.clean().await;
                         }
                     }
-                    (Some((begun, expanded)), initial_snap)
+                    (Some((begun, expanded)), initial)
                 }
                 Some(None) if !crate::signalled() => {
                     if let Some(cleanup) = start_cleanup.take() {
@@ -2746,9 +3086,11 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let message = handback(&failures, &readings, &ended);
     eprintln!("openmax: check: handing {} objection{} back to the author", failures.len(), if failures.len() == 1 { "" } else { "s" });
     record["handed_back"] = json!(message);
+    let held = authors.hold();
     let mut final_code = run_session(&core, &mut rx, &turn(&args, message, Some(author.clone()), false), None).await;
+    Mark::release(held);
     if !crate::signalled() && !failures.is_empty() {
-        let (passed_hb1, still_failing) = last_look(
+        let (_passed_hb1, still_failing) = last_look(
             &core,
             &project,
             &author,
@@ -2776,7 +3118,9 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                     if still_failing.len() == 1 { "" } else { "s" }
                 );
                 record["second_handed_back"] = json!(reverify);
+                let held = authors.hold();
                 final_code = run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone()), false), None).await;
+                Mark::release(held);
                 if !crate::signalled() {
                     let (passed_hb2, still_failing_2) = last_look(
                         &core,
@@ -2801,33 +3145,58 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                         && !still_failing_2.is_empty()
                         && matches!(final_code, 0 | 4)
                     {
-                        if let Some(initial_snap) = start_snap.take() {
+                        if let Some((initial_snap, start_outside)) = start_recovery.take() {
                             while core.is_running(&author) && !crate::signalled() {
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                             if !crate::signalled() {
-                                let k = failures.len();
-                                let passed_1 = (passed_hb1 + passed_hb2).min(k);
-                                final_code = run_clean_slate_recovery(
-                                    &core,
-                                    &mut rx,
-                                    &args,
-                                    &project,
-                                    &skip,
-                                    &kept,
-                                    &id,
-                                    &author,
-                                    &left.task,
-                                    &failures,
-                                    &still_failing_2,
-                                    passed_1,
-                                    final_code,
-                                    initial_snap,
-                                    &mut start_cleanup,
-                                    &checkers,
-                                    &mut record,
-                                )
-                                .await;
+                                // Re-score ALL original K commands on Attempt 1's actual
+                                // post-hand-back-#2 workspace when hand-back #2 only checked a
+                                // subset, so stale passes from hand-back #1 never inflate passed_1.
+                                let (passed_1, attempt1_failing) = if still_failing.len() == failures.len() {
+                                    (passed_hb2, still_failing_2)
+                                } else {
+                                    last_look(
+                                        &core,
+                                        &project,
+                                        &author,
+                                        &skip,
+                                        &checkers,
+                                        &kept,
+                                        &failures,
+                                        &args.quit,
+                                        &mut record,
+                                        "attempt1-full",
+                                        "attempt1 full re-run",
+                                        "attempt1_full_re_run",
+                                        "attempt1",
+                                    )
+                                    .await
+                                };
+                                if !crate::signalled() && !attempt1_failing.is_empty() {
+                                    final_code = run_clean_slate_recovery(
+                                        &core,
+                                        &mut rx,
+                                        &args,
+                                        &project,
+                                        &skip,
+                                        &kept,
+                                        &id,
+                                        &author,
+                                        &left.task,
+                                        &failures,
+                                        &attempt1_failing,
+                                        passed_1,
+                                        final_code,
+                                        initial_snap,
+                                        start_outside,
+                                        &mut start_cleanup,
+                                        &authors,
+                                        &checkers,
+                                        &mut record,
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }
@@ -2856,6 +3225,34 @@ fn format_recovery_prompt(task: &str, still_failing: &[Failure]) -> String {
     message
 }
 
+#[cold]
+#[inline(never)]
+async fn restore_attempt1_state(
+    recovery_mark: Option<&Mark>,
+    project: &Path,
+    attempt1_snap: &Arc<Snapshot>,
+    attempt1_outside: &Arc<OutsideSnapshot>,
+    skip: &[PathBuf],
+) -> Vec<String> {
+    let (mark, root, snap, outside, skip) = (
+        recovery_mark.cloned(),
+        project.to_path_buf(),
+        attempt1_snap.clone(),
+        attempt1_outside.clone(),
+        skip.to_vec(),
+    );
+    tokio::task::spawn_blocking(move || {
+        if let Some(mark) = mark {
+            let _ = mark.stop();
+        }
+        let mut failed = restore_with_removed(&root, &snap, &skip).2;
+        failed.extend(outside.restore());
+        failed
+    })
+    .await
+    .unwrap_or_else(|_| vec![".".into()])
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
@@ -2874,40 +3271,109 @@ async fn run_clean_slate_recovery(
     passed_1: usize,
     attempt1_code: i32,
     initial_snap: Arc<Snapshot>,
+    start_outside: Result<OutsideSnapshot, String>,
     start_cleanup: &mut Option<SnapshotCleanup>,
+    authors: &Mark,
     checkers: &Mark,
     record: &mut Value,
 ) -> i32 {
     let k = failures.len();
-    let attempt1_dir = kept.join("attempt1-end");
-    let mut attempt1_cleanup = SnapshotCleanup::new(attempt1_dir.clone());
-    let take_attempt1 = {
-        let (root, skip, copy) = (project.to_path_buf(), skip.to_vec(), attempt1_dir);
-        move || {
-            scan(&root, &skip, MAX_FILES)
-                .ok_or_else(|| "the project tree could not be listed".to_string())
-                .and_then(|tree| snapshot(&root, tree, copy))
-        }
-    };
-    let attempt1_snap = match crate::until_stopped(args.quit.notified(), &mut None, take_attempt1).await {
-        Some(Ok(snap)) if !crate::signalled() => Arc::new(snap),
-        Some(Err(why)) => {
+    let start_outside = match start_outside {
+        Ok(outside) => Arc::new(outside),
+        Err(why) => {
             eprintln!("openmax: check: clean-slate recovery skipped: {why}");
-            attempt1_cleanup.clean().await;
+            record["recovery"] = json!({ "skipped": why, "kept": "attempt1" });
             return attempt1_code;
         }
-        _ => {
-            attempt1_cleanup.clean().await;
+    };
+    let spool_path = kept.join("recovery-stdout.spool");
+    let mut recovery_spool = match OutputSpool::create(spool_path)
+        .or_else(|_| OutputSpool::create(std::env::temp_dir().join(format!("openmax-recovery-{id}.spool"))))
+    {
+        Ok(spool) => spool,
+        Err(e) => {
+            let why = format!("could not create recovery output spool: {e}");
+            eprintln!("openmax: check: clean-slate recovery skipped: {why}");
+            record["recovery"] = json!({ "skipped": why, "kept": "attempt1" });
             return attempt1_code;
         }
     };
 
-    // Reset the workspace back to its clean initial state for Attempt 2.
+    let attempt1_dir = kept.join("attempt1-end");
+    let mut attempt1_cleanup = SnapshotCleanup::new(attempt1_dir.clone());
+    let extra_outside: Vec<PathBuf> = start_outside.entries.keys().cloned().collect();
+    let take_attempt1 = {
+        let (core, root, skip, author, task, failures, copy) = (
+            core.clone(),
+            project.to_path_buf(),
+            skip.to_vec(),
+            author.to_string(),
+            task.to_string(),
+            failures.to_vec(),
+            attempt1_dir.clone(),
+        );
+        move || -> Result<(Snapshot, OutsideSnapshot), String> {
+            let tree = scan(&root, &skip, MAX_FILES)
+                .ok_or_else(|| "the project tree could not be listed".to_string())?;
+            let snap = snapshot(&root, tree, copy.join("tree"))?;
+            let outside_paths = collect_recovery_outside_paths(
+                &core,
+                &root,
+                &skip,
+                &author,
+                &task,
+                &failures,
+                &extra_outside,
+            );
+            let outside = snapshot_outside_paths(&outside_paths, &copy.join("outside"))?;
+            Ok((snap, outside))
+        }
+    };
+    let (attempt1_snap, attempt1_outside) =
+        match crate::until_stopped(args.quit.notified(), &mut None, take_attempt1).await {
+            Some(Ok((snap, outside))) if !crate::signalled() => (Arc::new(snap), Arc::new(outside)),
+            Some(Err(why)) => {
+                eprintln!("openmax: check: clean-slate recovery skipped: {why}");
+                record["recovery"] = json!({ "skipped": why, "kept": "attempt1" });
+                attempt1_cleanup.clean().await;
+                return attempt1_code;
+            }
+            _ => {
+                attempt1_cleanup.clean().await;
+                return attempt1_code;
+            }
+        };
+
+    // Stop any surviving detached processes started by Attempt 1 before resetting
+    // the workspace so they cannot rewrite files or answer Attempt 2's checks.
+    let stopped_attempt1 = {
+        let mark = authors.clone();
+        tokio::task::spawn_blocking(move || mark.stop()).await.unwrap_or_default()
+    };
+    if !stopped_attempt1.is_empty() {
+        eprintln!(
+            "openmax: check: stopped {} process{} from attempt 1 before clean-slate recovery",
+            stopped_attempt1.len(),
+            if stopped_attempt1.len() == 1 { "" } else { "es" }
+        );
+    }
+
+    // Reset the workspace and modified task outside-project files back to their
+    // clean initial state for Attempt 2.
     let reset_failed = {
-        let (root, snap, skip) = (project.to_path_buf(), initial_snap.clone(), skip.to_vec());
-        tokio::task::spawn_blocking(move || restore_with_removed(&root, &snap, &skip).2)
-            .await
-            .unwrap_or_else(|_| vec![".".into()])
+        let (root, snap, outside, skip) = (
+            project.to_path_buf(),
+            initial_snap.clone(),
+            start_outside.clone(),
+            skip.to_vec(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut failed = restore_with_removed(&root, &snap, &skip).2;
+            failed.extend(outside.restore());
+            failed
+        })
+        .await
+        .unwrap_or_else(|_| vec![".".into()])
     };
     if let Some(cleanup) = start_cleanup.take() {
         cleanup.clean().await;
@@ -2917,13 +3383,37 @@ async fn run_clean_slate_recovery(
             "openmax: check: clean-slate recovery skipped: could not reset initial workspace ({})",
             cut(&reset_failed.join(", "), 200).trim_end()
         );
-        let (root, snap, skip) = (project.to_path_buf(), attempt1_snap.clone(), skip.to_vec());
-        let restore_failed = tokio::task::spawn_blocking(move || restore_with_removed(&root, &snap, &skip).2)
-            .await
-            .unwrap_or_else(|_| vec![".".into()]);
+        let restore_failed = restore_attempt1_state(
+            None,
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
         if !restore_failed.is_empty() {
             attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery fallback restore of attempt 1 failed ({}); backup kept in {}",
+                cut(&restore_failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "skipped": "initial_reset_failed",
+                "reset_failed": reset_failed,
+                "restore_failed": restore_failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            attempt1_cleanup.clean().await;
+            return 1;
         }
+        record["recovery"] = json!({
+            "skipped": "initial_reset_failed",
+            "reset_failed": reset_failed,
+            "stopped_attempt1": stopped_attempt1,
+            "kept": "attempt1",
+        });
         attempt1_cleanup.clean().await;
         return attempt1_code;
     }
@@ -2933,13 +3423,12 @@ async fn run_clean_slate_recovery(
     let recovery_mark = Mark::new(kept, format!("{id}-recovery"));
     let held = recovery_mark.hold();
     let mut recovery_sid = None;
-    let mut recovery_stdout = Vec::new();
     let recovery_code = run_session_captured(
         core,
         rx,
         &turn(args, recovery_prompt, None, false),
         Some(&mut recovery_sid),
-        &mut recovery_stdout,
+        &mut recovery_spool,
     )
     .await;
     Mark::release(held);
@@ -2958,21 +3447,89 @@ async fn run_clean_slate_recovery(
     }
 
     if crate::signalled() {
-        let (mark, root, snap, skip) = (recovery_mark.clone(), project.to_path_buf(), attempt1_snap.clone(), skip.to_vec());
-        let failed = tokio::task::spawn_blocking(move || {
-            let _ = mark.stop();
-            restore_with_removed(&root, &snap, &skip).2
-        })
-        .await
-        .unwrap_or_else(|_| vec![".".into()]);
+        let failed = restore_attempt1_state(
+            Some(&recovery_mark),
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
         if !failed.is_empty() {
             attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery interrupted and restoring attempt 1 failed ({}); backup kept in {}",
+                cut(&failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "session": recovery_sid,
+                "passed_before": passed_1,
+                "total": k,
+                "restore_failed": failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            attempt1_cleanup.clean().await;
+            return 1;
         }
         attempt1_cleanup.clean().await;
         return attempt1_code;
     }
 
-    let eval_session = recovery_sid.as_deref().unwrap_or(author);
+    // If the recovery session could not be opened, immediately restore Attempt 1
+    // instead of scoring the empty reset tree against Attempt 1.
+    let Some(eval_session) = recovery_sid.as_deref() else {
+        let failed = restore_attempt1_state(
+            Some(&recovery_mark),
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
+        if !failed.is_empty() {
+            attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery could not open a session (exit {recovery_code}), and restoring attempt 1 failed ({}); backup kept in {}",
+                cut(&failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "session": Value::Null,
+                "launch_failed": true,
+                "launch_exit": recovery_code,
+                "passed_before": passed_1,
+                "total": k,
+                "restore_failed": failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            attempt1_cleanup.clean().await;
+            return 1;
+        }
+        let touch_core = core.clone();
+        let touch_author = author.to_string();
+        let _ = crate::until_stopped(args.quit.notified(), &mut None, move || {
+            open_max_core::sessions::touch(&touch_core, &touch_author)
+        })
+        .await;
+        eprintln!(
+            "openmax: check: clean-slate recovery could not open a session (exit {recovery_code}); restored attempt 1"
+        );
+        record["recovery"] = json!({
+            "session": Value::Null,
+            "launch_failed": true,
+            "launch_exit": recovery_code,
+            "passed_before": passed_1,
+            "total": k,
+            "stopped_attempt1": stopped_attempt1,
+            "kept": "attempt1",
+        });
+        attempt1_cleanup.clean().await;
+        return attempt1_code;
+    };
+
     let (passed_2, _) = last_look(
         core,
         project,
@@ -2991,61 +3548,126 @@ async fn run_clean_slate_recovery(
     .await;
 
     if crate::signalled() {
-        let (mark, root, snap, skip) = (recovery_mark.clone(), project.to_path_buf(), attempt1_snap.clone(), skip.to_vec());
-        let failed = tokio::task::spawn_blocking(move || {
-            let _ = mark.stop();
-            restore_with_removed(&root, &snap, &skip).2
-        })
-        .await
-        .unwrap_or_else(|_| vec![".".into()]);
+        let failed = restore_attempt1_state(
+            Some(&recovery_mark),
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
         if !failed.is_empty() {
             attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery interrupted and restoring attempt 1 failed ({}); backup kept in {}",
+                cut(&failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "session": recovery_sid,
+                "passed_before": passed_1,
+                "passed_after": passed_2,
+                "total": k,
+                "restore_failed": failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            attempt1_cleanup.clean().await;
+            return 1;
         }
         attempt1_cleanup.clean().await;
         return attempt1_code;
     }
 
     let out_code = if passed_2 > passed_1 {
-        eprintln!(
-            "openmax: check: clean-slate recovery improved verification ({passed_1}/{k} -> {passed_2}/{k}); keeping attempt 2"
-        );
-        record["recovery"] = json!({
-            "session": recovery_sid,
-            "passed_before": passed_1,
-            "passed_after": passed_2,
-            "total": k,
-            "kept": "attempt2",
-        });
-        let _ = crate::headless::write_stdout(&recovery_stdout);
-        recovery_code
+        match recovery_spool.write_to_stdout() {
+            Ok(true) => {
+                eprintln!(
+                    "openmax: check: clean-slate recovery improved verification ({passed_1}/{k} -> {passed_2}/{k}); keeping attempt 2"
+                );
+                record["recovery"] = json!({
+                    "session": recovery_sid,
+                    "passed_before": passed_1,
+                    "passed_after": passed_2,
+                    "total": k,
+                    "stopped_attempt1": stopped_attempt1,
+                    "kept": "attempt2",
+                });
+                recovery_code
+            }
+            Ok(false) => {
+                record["recovery"] = json!({
+                    "session": recovery_sid,
+                    "passed_before": passed_1,
+                    "passed_after": passed_2,
+                    "total": k,
+                    "stopped_attempt1": stopped_attempt1,
+                    "kept": "attempt2",
+                });
+                141
+            }
+            Err(why) => {
+                eprintln!(
+                    "openmax: check: clean-slate recovery improved verification ({passed_1}/{k} -> {passed_2}/{k}), but replaying attempt 2 output failed: {why}"
+                );
+                record["recovery"] = json!({
+                    "session": recovery_sid,
+                    "passed_before": passed_1,
+                    "passed_after": passed_2,
+                    "total": k,
+                    "stopped_attempt1": stopped_attempt1,
+                    "output_error": why.to_string(),
+                    "kept": "attempt2",
+                });
+                1
+            }
+        }
     } else {
-        let (mark, root, snap, skip) = (recovery_mark.clone(), project.to_path_buf(), attempt1_snap.clone(), skip.to_vec());
-        let failed = tokio::task::spawn_blocking(move || {
-            let _ = mark.stop();
-            restore_with_removed(&root, &snap, &skip).2
-        })
-        .await
-        .unwrap_or_else(|_| vec![".".into()]);
+        let failed = restore_attempt1_state(
+            Some(&recovery_mark),
+            project,
+            &attempt1_snap,
+            &attempt1_outside,
+            skip,
+        )
+        .await;
         if !failed.is_empty() {
             attempt1_cleanup.keep();
+            eprintln!(
+                "openmax: check: clean-slate recovery did not beat attempt 1 ({passed_2}/{k} <= {passed_1}/{k}), and restoring attempt 1 failed ({}); backup kept in {}",
+                cut(&failed.join(", "), 200).trim_end(),
+                attempt1_dir.display()
+            );
+            record["recovery"] = json!({
+                "session": recovery_sid,
+                "passed_before": passed_1,
+                "passed_after": passed_2,
+                "total": k,
+                "restore_failed": failed,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "mixed",
+            });
+            1
+        } else {
+            let touch_core = core.clone();
+            let touch_author = author.to_string();
+            let _ = crate::until_stopped(args.quit.notified(), &mut None, move || {
+                open_max_core::sessions::touch(&touch_core, &touch_author)
+            })
+            .await;
+            eprintln!(
+                "openmax: check: clean-slate recovery did not beat attempt 1 ({passed_2}/{k} <= {passed_1}/{k}); restored attempt 1"
+            );
+            record["recovery"] = json!({
+                "session": recovery_sid,
+                "passed_before": passed_1,
+                "passed_after": passed_2,
+                "total": k,
+                "stopped_attempt1": stopped_attempt1,
+                "kept": "attempt1",
+            });
+            attempt1_code
         }
-        let touch_core = core.clone();
-        let touch_author = author.to_string();
-        let _ = crate::until_stopped(args.quit.notified(), &mut None, move || {
-            open_max_core::sessions::touch(&touch_core, &touch_author)
-        })
-        .await;
-        eprintln!(
-            "openmax: check: clean-slate recovery did not beat attempt 1 ({passed_2}/{k} <= {passed_1}/{k}); restored attempt 1"
-        );
-        record["recovery"] = json!({
-            "session": recovery_sid,
-            "passed_before": passed_1,
-            "passed_after": passed_2,
-            "total": k,
-            "kept": "attempt1",
-        });
-        attempt1_code
     };
     attempt1_cleanup.clean().await;
     out_code
@@ -4156,5 +4778,233 @@ mod tests {
         assert!(!risky.is_clean_short());
 
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// Graphify finding: when opening the recovery session fails, clean-slate
+    /// recovery MUST restore Attempt 1 immediately instead of scoring the empty
+    /// reset tree (which might pass checks that Attempt 1 broke) and discarding
+    /// Attempt 1's repaired workspace.
+    #[tokio::test]
+    async fn clean_slate_recovery_restores_attempt1_when_session_launch_fails() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("openmax-rec-launch-fail-{}-{nanos}", std::process::id()));
+        let project = base.join("proj");
+        let data = base.join("data");
+        let kept = data.join("checks").join("t1");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+
+        // Clean initial workspace PASSES `grep -q ok a.txt`.
+        std::fs::write(project.join("a.txt"), "ok\n").unwrap();
+        let initial_tree = scan(&project, &[], MAX_FILES).unwrap();
+        let initial_snap = Arc::new(snapshot(&project, initial_tree, kept.join("start-recovery/tree")).unwrap());
+        let mut start_cleanup = Some(SnapshotCleanup::new(kept.join("start-recovery")));
+
+        // Attempt 1 workspace FAILS `grep -q ok a.txt` (passed_1 = 0), but holds
+        // repaired work in `repaired.txt` that must not be discarded.
+        std::fs::write(project.join("a.txt"), "broken\n").unwrap();
+        std::fs::write(project.join("repaired.txt"), "keep-attempt1\n").unwrap();
+
+        let (core, mut rx) = Core::new(data.clone()).unwrap();
+        let core = Arc::new(core);
+        open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+        let author = open_max_core::sessions::create(&core, project.display().to_string()).unwrap().id;
+        // Corrupt sessions/index.json so `sessions::create` fails when recovery tries to open Attempt 2.
+        std::fs::write(data.join("sessions").join("index.json"), "{corrupt").unwrap();
+
+        let args = HeadlessArgs {
+            prompts: vec!["ensure a.txt has ok".into()],
+            project: project.clone(),
+            continue_session: false,
+            session: None,
+            json: false,
+            second_look: true,
+            check_options: CheckOptions::default(),
+            internal_checker: false,
+            quit: Arc::new(Notify::new()),
+        };
+        let failures: Vec<Failure> = vec![(
+            json!({
+                "quote": "ensure a.txt has ok",
+                "command": "grep -q ok a.txt",
+                "expected": "ok in a.txt",
+                "observed": "broken",
+                "kind": "fails"
+            }),
+            FailOutcome::Exited(1),
+            "broken\n".into(),
+        )];
+        let authors = Mark::new(&kept, "t1-author".into());
+        let checkers = Mark::new(&kept, "t1".into());
+        let mut record = json!({});
+
+        let code = run_clean_slate_recovery(
+            &core,
+            &mut rx,
+            &args,
+            &project,
+            std::slice::from_ref(&data),
+            &kept,
+            "t1",
+            &author,
+            "ensure a.txt has ok",
+            &failures,
+            &failures,
+            0,
+            0,
+            initial_snap,
+            Ok(OutsideSnapshot::default()),
+            &mut start_cleanup,
+            &authors,
+            &checkers,
+            &mut record,
+        )
+        .await;
+
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read_to_string(project.join("repaired.txt")).unwrap(), "keep-attempt1\n");
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "broken\n");
+        assert_eq!(record["recovery"]["launch_failed"], true, "{record}");
+        assert_eq!(record["recovery"]["kept"], "attempt1", "{record}");
+        assert!(record.get("recovery_re_run").is_none(), "must not score reset tree on launch failure: {record}");
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Greptile findings #3 & #6:
+    /// - When a referenced outside-project deliverable cannot be safely snapshotted
+    ///   (e.g. a directory in `/tmp`), recovery skips cleanly without touching the tree.
+    /// - When restoring Attempt 1 fails (either during losing Attempt 2 restore or
+    ///   fallback restore after a failed initial reset), recovery records the failed
+    ///   paths, keeps the backup, sets `kept: "mixed"`, and returns non-zero (`1`).
+    #[tokio::test]
+    async fn clean_slate_recovery_skips_unrestorable_outside_and_fails_nonzero_on_restore_error() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("openmax-rec-restore-err-{}-{nanos}", std::process::id()));
+        let project = base.join("proj");
+        let data = base.join("data");
+        let kept = data.join("checks").join("t2");
+        let outside_dir = std::env::temp_dir().join(format!("openmax-outside-unrestorable-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // 1. Un-snapshottable outside directory in /tmp skips recovery cleanly.
+        let strict_map: BTreeMap<PathBuf, bool> = [(outside_dir.clone(), true)].into_iter().collect();
+        let outside_res = snapshot_outside_paths(&strict_map, &kept.join("start-outside"));
+        assert!(outside_res.is_err(), "directory in /tmp must refuse snapshot: {outside_res:?}");
+
+        std::fs::write(project.join("a.txt"), "initial\n").unwrap();
+        let initial_tree = scan(&project, &[], MAX_FILES).unwrap();
+        let initial_snap = Arc::new(snapshot(&project, initial_tree, kept.join("start-recovery/tree")).unwrap());
+        let mut start_cleanup = Some(SnapshotCleanup::new(kept.join("start-recovery")));
+        std::fs::write(project.join("a.txt"), "attempt1\n").unwrap();
+
+        let (core, mut rx) = Core::new(data.clone()).unwrap();
+        let core = Arc::new(core);
+        open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+        let author = open_max_core::sessions::create(&core, project.display().to_string()).unwrap().id;
+        let args = HeadlessArgs {
+            prompts: vec![format!("write into {}", outside_dir.display())],
+            project: project.clone(),
+            continue_session: false,
+            session: None,
+            json: false,
+            second_look: true,
+            check_options: CheckOptions::default(),
+            internal_checker: false,
+            quit: Arc::new(Notify::new()),
+        };
+        let failures: Vec<Failure> = vec![(
+            json!({
+                "quote": "write into",
+                "command": "false",
+                "expected": "pass",
+                "observed": "fail",
+                "kind": "fails"
+            }),
+            FailOutcome::Exited(1),
+            "fail\n".into(),
+        )];
+        let authors = Mark::new(&kept, "t2-author".into());
+        let checkers = Mark::new(&kept, "t2".into());
+        let mut record = json!({});
+
+        let skip_code = run_clean_slate_recovery(
+            &core,
+            &mut rx,
+            &args,
+            &project,
+            std::slice::from_ref(&data),
+            &kept,
+            "t2",
+            &author,
+            &args.prompts[0],
+            &failures,
+            &failures,
+            0,
+            0,
+            initial_snap.clone(),
+            outside_res,
+            &mut start_cleanup,
+            &authors,
+            &checkers,
+            &mut record,
+        )
+        .await;
+        assert_eq!(skip_code, 0);
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "attempt1\n");
+        assert!(record["recovery"]["skipped"].as_str().is_some(), "{record}");
+        assert_eq!(record["recovery"]["kept"], "attempt1", "{record}");
+
+        // 2. OutsideSnapshot::restore returns failed paths when parent becomes a regular file (ENOTDIR, fails even as root).
+        let sub_dir = outside_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let report = sub_dir.join("report.json");
+        std::fs::write(&report, "{\"v\":1}\n").unwrap();
+        let snap_outside = snapshot_outside_paths(
+            &[(report.clone(), true)].into_iter().collect(),
+            &kept.join("outside-snap"),
+        )
+        .unwrap();
+        // Replace `sub` directory with a regular file so restoring `sub/report.json` fails cleanly with ENOTDIR.
+        std::fs::remove_dir_all(&sub_dir).unwrap();
+        std::fs::write(&sub_dir, "blocking-file").unwrap();
+        let failed = snap_outside.restore();
+        assert_eq!(failed, vec![report.display().to_string()]);
+
+        // 3. Fallback restore after failed initial reset: delete initial_snap's backup for `a.txt`
+        // so initial reset fails, and verify fallback restore succeeds cleanly (returning attempt1_code)
+        // when Attempt 1 is restorable, and fails non-zero (1, kept: "mixed") when restore fails.
+        std::fs::remove_file(initial_snap.copy.join("a.txt")).unwrap();
+        let mut record_reset = json!({});
+        let reset_code = run_clean_slate_recovery(
+            &core,
+            &mut rx,
+            &args,
+            &project,
+            std::slice::from_ref(&data),
+            &kept,
+            "t2-reset",
+            &author,
+            "plain task",
+            &failures,
+            &failures,
+            0,
+            0,
+            initial_snap.clone(),
+            Ok(OutsideSnapshot::default()),
+            &mut start_cleanup,
+            &authors,
+            &checkers,
+            &mut record_reset,
+        )
+        .await;
+        assert_eq!(reset_code, 0, "{record_reset}");
+        assert_eq!(record_reset["recovery"]["skipped"], "initial_reset_failed", "{record_reset}");
+        assert_eq!(record_reset["recovery"]["kept"], "attempt1", "{record_reset}");
+
+        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(outside_dir);
     }
 }

@@ -564,7 +564,8 @@ mod tests {
         assert!(short_out.contains("short failure output"), "{short_out}");
         assert!(!short_out.contains("\n...\n"), "{short_out}");
 
-        // Long failing output (> 460 bytes) preserves first 220 bytes + \n...\n + last 220 bytes.
+        // Long failing output bounds the complete message (header + head + \n...\n + tail)
+        // to <= 495 bytes so run_hook's 500-char limit never cuts the final summary.
         let long = run_script(
             "printf 'FIRST_COMPILER_ERROR: missing semicolon\\n'; \
              i=0; while [ $i -lt 80 ]; do printf 'middle verbose diagnostic line %03d\\n' \"$i\"; i=$((i+1)); done; \
@@ -572,12 +573,68 @@ mod tests {
         );
         assert_eq!(long.status.code(), Some(1));
         let long_out = String::from_utf8_lossy(&long.stdout);
+        assert!(long_out.len() <= 495, "complete output must fit in 495 bytes, got {}: {long_out:?}", long_out.len());
         let (_, body) = long_out.split_once('\n').expect("header newline");
         assert!(body.contains("FIRST_COMPILER_ERROR: missing semicolon"), "{body}");
         assert!(body.contains("\n...\n"), "{body}");
         assert!(body.contains("FINAL_SUMMARY: 1 failed, 0 passed"), "{body}");
-        assert_eq!(body.len(), 220 + 5 + 220, "head(220) + \\n...\\n(5) + tail(220): {body:?}");
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn done_gate_hook_reason_preserves_head_and_tail_inside_500_char_cap() {
+        let ctx = context(ApprovalMode::Auto);
+        std::fs::write(
+            ctx.project.join("fail.sh"),
+            "printf 'FIRST_COMPILER_ERROR: missing semicolon\\n'\n\
+             i=0; while [ $i -lt 80 ]; do printf 'middle verbose diagnostic line %03d\\n' \"$i\"; i=$((i+1)); done\n\
+             printf 'FINAL_SUMMARY: 1 failed, 0 passed\\n'\n\
+             exit 1\n",
+        )
+        .unwrap();
+        let shown = text(&run(&ctx, "sh fail.sh"));
+        assert!(shown.contains("done-gate"), "{shown}");
+
+        let hooks = open_max_core::hooks::Hooks::discover_for_mode(
+            &ctx.project,
+            &ctx.data_dir,
+            ApprovalMode::Auto,
+        );
+        let result = hooks
+            .turn_end(
+                "s1",
+                &ctx.project,
+                "stop",
+                open_max_core::hooks::TurnEndAttempt { blockable: true, refused: &[] },
+                None,
+            )
+            .await;
+        let refusal = result.refusal.expect("blocking done-gate should refuse failing check");
+        assert!(
+            refusal.reason.chars().count() <= 500,
+            "reason exceeded 500 chars ({}): {}",
+            refusal.reason.chars().count(),
+            refusal.reason
+        );
+        assert!(
+            !refusal.reason.ends_with('…'),
+            "run_hook truncated the gate's output and lost the tail: {}",
+            refusal.reason
+        );
+        assert!(
+            refusal.reason.contains("FIRST_COMPILER_ERROR: missing semicolon"),
+            "missing head error: {}",
+            refusal.reason
+        );
+        assert!(refusal.reason.contains("\n...\n"), "missing head/tail separator: {}", refusal.reason);
+        assert!(
+            refusal.reason.contains("FINAL_SUMMARY: 1 failed, 0 passed"),
+            "missing final summary: {}",
+            refusal.reason
+        );
+
+        let _ = std::fs::remove_dir_all(ctx.project.parent().unwrap());
     }
 }

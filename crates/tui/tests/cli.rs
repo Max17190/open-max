@@ -4664,7 +4664,7 @@ fn a_check_clean_slate_recovery_is_monotonic() {
     assert_eq!(rec_record["recovery"]["passed_before"], 1, "{rec_record}");
     assert_eq!(rec_record["recovery"]["passed_after"], 2, "{rec_record}");
     let check_dir = std::fs::read_dir(win.home.join(".openmax").join("checks")).unwrap().flatten().next().unwrap().path();
-    for snap in ["start-init", "author-end", "second-end", "final-end", "attempt1-end", "recovery-end"] {
+    for snap in ["start-init", "start-recovery", "author-end", "second-end", "final-end", "attempt1-end", "recovery-end", "recovery-stdout.spool"] {
         assert!(!check_dir.join(snap).exists(), "snapshot {snap} leaked in {check_dir:?}");
     }
     let _ = std::fs::remove_dir_all(win.project.parent().unwrap());
@@ -4695,10 +4695,280 @@ fn a_check_clean_slate_recovery_is_monotonic() {
     assert_eq!(tie_record["recovery"]["passed_before"], 1, "{tie_record}");
     assert_eq!(tie_record["recovery"]["passed_after"], 1, "{tie_record}");
     let check_dir = std::fs::read_dir(tie.home.join(".openmax").join("checks")).unwrap().flatten().next().unwrap().path();
-    for snap in ["start-init", "author-end", "second-end", "final-end", "attempt1-end", "recovery-end"] {
+    for snap in ["start-init", "start-recovery", "author-end", "second-end", "final-end", "attempt1-end", "recovery-end", "recovery-stdout.spool"] {
         assert!(!check_dir.join(snap).exists(), "snapshot {snap} leaked in {check_dir:?}");
     }
     let _ = std::fs::remove_dir_all(tie.project.parent().unwrap());
+}
+
+/// Greptile P1: when hand-back #2 fixes or attempts check B while regressing
+/// check A (which passed after hand-back #1), clean-slate recovery MUST re-run
+/// all original K commands on Attempt 1's actual workspace before computing
+/// `passed_1`, so stale passes never cause a better Attempt 2 to be rejected.
+#[test]
+fn a_check_clean_slate_recovery_rescores_all_commands_when_handback_two_regresses() {
+    let objections = [
+        serde_json::json!({
+            "quote": "Write the word one",
+            "command": "cat a.txt; grep -q alpha a.txt",
+            "expected": "alpha in a.txt",
+            "observed": "bad_a",
+            "kind": "fails"
+        }),
+        serde_json::json!({
+            "quote": "list the files",
+            "command": "cat b.txt; grep -q beta b.txt",
+            "expected": "beta in b.txt",
+            "observed": "bad_b",
+            "kind": "fails"
+        }),
+    ];
+    let mut script = vec![
+        bash_call("printf 'bad_a\\n' > a.txt && printf 'bad_b\\n' > b.txt"),
+        sse_text("wrote a and b"),
+    ];
+    script.extend(checker_objects(&objections));
+    // Hand-back #1: fixes a.txt (passes check A), leaves b.txt failing (1/2).
+    script.extend([
+        bash_call("printf 'alpha\\n' > a.txt && printf 'bad_b\\n' > b.txt"),
+        sse_text("fixed a"),
+    ]);
+    // Hand-back #2: accidentally breaks a.txt AND leaves b.txt failing (true score is 0/2!).
+    script.extend([
+        bash_call("printf 'regressed_a\\n' > a.txt && printf 'still_bad_b\\n' > b.txt"),
+        sse_text("attempt 1 broke a"),
+    ]);
+    // Attempt 2: passes check A (1/2). Because Attempt 1's true score is 0/2
+    // (NOT stale 1/2), 1 > 0 strictly improves and Attempt 2 MUST be kept.
+    script.extend([
+        bash_call("printf 'alpha\\n' > a.txt && printf 'bad_b_2\\n' > b.txt"),
+        sse_text("attempt 2 beat regressed attempt 1"),
+        sse_text("should never loop"),
+    ]);
+
+    let run = checked_run_with("check-recovery-rescore-all", &["--second-look"], CHECKED_TASK, "auto", |_| {}, script);
+    assert_eq!((run.code, run.sent.len()), (Some(0), 10), "{}", run.stderr);
+    // Recovery prompt must include the regressed check A as well as check B.
+    let rec_prompt = run.last(8);
+    assert!(rec_prompt.contains("regressed_a"), "regressed check A missing from recovery prompt: {rec_prompt}");
+    assert!(rec_prompt.contains("still_bad_b"), "failing check B missing from recovery prompt: {rec_prompt}");
+    let rec = run.record();
+    assert_eq!(rec["recovery"]["passed_before"], 0, "stale pass must not inflate passed_1: {rec}");
+    assert_eq!(rec["recovery"]["passed_after"], 1, "{rec}");
+    assert_eq!(rec["recovery"]["kept"], "attempt2", "{rec}");
+    assert_eq!(rec["attempt1_full_re_run"].as_array().map(Vec::len), Some(2), "{rec}");
+    assert_eq!(std::fs::read_to_string(run.project.join("a.txt")).unwrap(), "alpha\n");
+    assert!(run.stdout.contains("attempt 2 beat regressed attempt 1"), "{}", run.stdout);
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+}
+
+/// Greptile P1s (#3, #4, #6):
+/// - Attempt 1's detached background processes are stopped before resetting the
+///   workspace for Attempt 2, and Attempt 2's detached processes are stopped
+///   before restoring Attempt 1 if Attempt 2 loses.
+/// - Outside-project deliverables damaged by a losing Attempt 2 are restored to
+///   Attempt 1's exact bytes.
+/// - When restoring Attempt 1 fails (e.g. losing Attempt 2 replaces an outside
+///   file's parent directory with a regular file -> ENOTDIR), recovery records
+///   `kept: "mixed"` + `restore_failed`, keeps the backup, logs an explicit
+///   error instead of claiming success, and exits non-zero (`1`).
+#[cfg(unix)]
+#[test]
+fn a_check_clean_slate_recovery_restores_outside_stops_processes_and_fails_on_restore_error() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let outside_dir = std::env::temp_dir().join(format!("openmax-cli-outside-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("report.json");
+    let held1 = outside_dir.join("held1.txt");
+    let held2 = outside_dir.join("held2.txt");
+    let bin = std::env::current_exe().unwrap();
+
+    // Subcase A: outside deliverable restored + Attempt 1 & Attempt 2 detached processes stopped.
+    let task = format!(
+        "Write the word one to {} and list the files into b.txt.",
+        outside_file.display()
+    );
+    let objections = [
+        serde_json::json!({
+            "quote": "Write the word one",
+            "command": format!("grep -q '\"v\":1' '{}'", outside_file.display()),
+            "expected": "v:1 in outside report",
+            "observed": "v:0",
+            "kind": "fails"
+        }),
+        serde_json::json!({
+            "quote": "list the files",
+            "command": "cat b.txt; grep -q good b.txt",
+            "expected": "good in b.txt",
+            "observed": "bad_b",
+            "kind": "fails"
+        }),
+    ];
+    let spawn_detached = |held: &Path| {
+        format!(
+            "OPENMAX_TEST_HELD='{held}' perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' '{bin}' \
+             --exact a_listener_held_for_the_tui_test --ignored </dev/null >/dev/null 2>&1; \
+             i=0; while [ ! -s '{held}' ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done",
+            held = held.display(),
+            bin = bin.display(),
+        )
+    };
+    let mut script = vec![
+        bash_call(&format!(
+            "printf '{{\"v\":0}}\\n' > '{}' && printf 'bad_b\\n' > b.txt && {}",
+            outside_file.display(),
+            spawn_detached(&held1),
+        )),
+        sse_text("wrote initial outside and spawned detached listener"),
+    ];
+    script.extend(checker_objects(&objections));
+    // Hand-back #1: fixes outside report (`v:1`, passes check 1), leaves b.txt failing (1/2).
+    script.extend([
+        bash_call(&format!("printf '{{\"v\":1}}\\n' > '{}' && printf 'bad_b\\n' > b.txt", outside_file.display())),
+        sse_text("fixed outside report"),
+    ]);
+    // Hand-back #2: still leaves b.txt failing (1/2).
+    script.extend([
+        bash_call("printf 'still_bad_b\\n' > b.txt"),
+        sse_text("attempt 1 final"),
+    ]);
+    // Attempt 2:
+    // 1. Verifies outside file was reset to absent AND Attempt 1's detached PID is ALREADY DEAD.
+    // 2. Damages outside file (`v:damaged`), spawns its OWN detached listener, and fails BOTH checks (0/2 <= 1/2).
+    script.extend([
+        bash_call(&format!(
+            "pid1=$(awk '{{print $1}}' '{}'); \
+             if kill -0 \"$pid1\" 2>/dev/null; then echo ATTEMPT1_STILL_ALIVE; else echo ATTEMPT1_ALREADY_DEAD; fi; \
+             if [ -e '{}' ]; then echo OUTSIDE_NOT_RESET; else echo OUTSIDE_WAS_RESET; fi; \
+             printf '{{\"v\":\"damaged\"}}\\n' > '{}' && printf 'bad2\\n' > b.txt && {}",
+            held1.display(),
+            outside_file.display(),
+            outside_file.display(),
+            spawn_detached(&held2),
+        )),
+        sse_text("attempt 2 damaged outside"),
+        sse_text("should never loop"),
+    ]);
+
+    let run = checked_run_with("check-recovery-outside-procs", &["--second-look"], &task, "auto", |_| {}, script);
+    let pid1: i32 = std::fs::read_to_string(&held1)
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .expect("attempt 1 detached pid recorded");
+    let pid2: i32 = std::fs::read_to_string(&held2)
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .expect("attempt 2 detached pid recorded");
+    let is_alive = |pid: i32| {
+        (unsafe { libc::kill(pid, 0) == 0 })
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    };
+    // Ensure cleanup even if an assertion below fails.
+    let a1_alive_after = is_alive(pid1);
+    let a2_alive_after = is_alive(pid2);
+    if a1_alive_after {
+        unsafe { libc::kill(pid1, libc::SIGKILL) };
+    }
+    if a2_alive_after {
+        unsafe { libc::kill(pid2, libc::SIGKILL) };
+    }
+
+    assert_eq!((run.code, run.sent.len()), (Some(0), 10), "{}", run.stderr);
+    assert!(!a1_alive_after, "attempt 1 detached process {pid1} outlived recovery");
+    assert!(!a2_alive_after, "attempt 2 detached process {pid2} outlived losing recovery");
+    // Attempt 2's own tool output (seen in request 9) proves Attempt 1's process was
+    // stopped and the outside file was reset BEFORE Attempt 2 ran.
+    let a2_tool_result = run.sent[9].to_string();
+    assert!(a2_tool_result.contains("ATTEMPT1_ALREADY_DEAD"), "{a2_tool_result}");
+    assert!(a2_tool_result.contains("OUTSIDE_WAS_RESET"), "{a2_tool_result}");
+    // Losing Attempt 2's damage to the outside deliverable was monotonically restored to Attempt 1!
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).unwrap(),
+        "{\"v\":1}\n",
+        "outside deliverable must be restored to attempt 1"
+    );
+    let rec = run.record();
+    assert_eq!(rec["recovery"]["kept"], "attempt1", "{rec}");
+    let stopped_a1: Vec<i64> = rec["recovery"]["stopped_attempt1"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    assert!(stopped_a1.contains(&(pid1 as i64)), "expected pid1={pid1} in stopped_attempt1: {rec}");
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // Subcase B: losing Attempt 2 makes restoring Attempt 1 fail (replaces outside file's parent
+    // dir with a regular file -> ENOTDIR, fails even as root) -> MUST exit non-zero (1), record
+    // kept="mixed" + restore_failed, keep backup, and NOT claim Attempt 1 was restored cleanly.
+    let sub_dir = outside_dir.join("nested");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let nested_report = sub_dir.join("report.json");
+    let task_b = format!(
+        "Write the word one to {} and list the files into b.txt.",
+        nested_report.display()
+    );
+    let objections_b = [serde_json::json!({
+        "quote": "list the files",
+        "command": "cat b.txt; grep -q good b.txt",
+        "expected": "good in b.txt",
+        "observed": "bad_b",
+        "kind": "fails"
+    })];
+    let mut script_b = vec![
+        bash_call(&format!(
+            "printf '{{\"v\":1}}\\n' > '{}' && printf 'bad_b\\n' > b.txt",
+            nested_report.display()
+        )),
+        sse_text("wrote nested outside"),
+    ];
+    script_b.extend(checker_objects(&objections_b));
+    // Hand-back #1 and #2 keep failing b.txt (0/1).
+    script_b.extend([
+        bash_call("printf 'bad_b_1\\n' > b.txt"),
+        sse_text("hb1"),
+        bash_call("printf 'bad_b_2\\n' > b.txt"),
+        sse_text("hb2"),
+    ]);
+    // Attempt 2 replaces `sub_dir` with a regular file and still fails b.txt (0/1 <= 0/1).
+    script_b.extend([
+        bash_call(&format!(
+            "rm -rf '{}' && printf 'blocking-file' > '{}' && printf 'bad_b_a2\\n' > b.txt",
+            sub_dir.display(),
+            sub_dir.display(),
+        )),
+        sse_text("attempt 2 broke parent dir"),
+        sse_text("should never loop"),
+    ]);
+
+    let fail_run = checked_run_with("check-recovery-restore-fail", &["--second-look"], &task_b, "auto", |_| {}, script_b);
+    assert_eq!(fail_run.code, Some(1), "failed restore must return non-zero: {}", fail_run.stderr);
+    assert!(fail_run.stderr.contains("restoring attempt 1 failed"), "{}", fail_run.stderr);
+    assert!(
+        !fail_run.stderr.contains("restored attempt 1"),
+        "must not claim restore succeeded on error: {}",
+        fail_run.stderr
+    );
+    let fail_rec = fail_run.record();
+    assert_eq!(fail_rec["recovery"]["kept"], "mixed", "{fail_rec}");
+    let restore_failed: Vec<&str> = fail_rec["recovery"]["restore_failed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        restore_failed.iter().any(|p| *p == nested_report.display().to_string()),
+        "restore_failed must name {}: {fail_rec}",
+        nested_report.display()
+    );
+    let check_dir = std::fs::read_dir(fail_run.home.join(".openmax").join("checks")).unwrap().flatten().next().unwrap().path();
+    assert!(check_dir.join("attempt1-end").exists(), "backup must be kept when restore fails");
+
+    let _ = std::fs::remove_dir_all(fail_run.project.parent().unwrap());
+    let _ = std::fs::remove_dir_all(outside_dir);
 }
 
 /// `--subagent --readonly` runs in place without requiring a git repository or
