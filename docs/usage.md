@@ -238,17 +238,23 @@ status 0. A new session in the same project gets the prompt, the paths the run
 changed, a short list of commits if git `HEAD` moved, outside-project regular
 files referenced by the run that exist on disk (under `/tmp`, `/etc`, `/var`,
 `/usr/local`, `/opt`, or `/root`, up to 15 paths with sizes), their diff (cut
-at 4 KB per file and 16 KB overall) and the run's final message, never its
-reasoning or its calls, runs focused checks in one bounded turn with a
-risk-adaptive request budget (at most 3 requests on clean short author turns
-with recorded usage of at most 12 requests and no reply cuts, compactions, or
-images; otherwise at most 6 requests, plus one 2-request flush turn if the
-budget runs out before any objection is written) using a folder of its own
-under the temporary directory (`openmax-check/<id>`), and appends each concrete
-failure to `objections.jsonl` there. When `--check-effort` is unset and the
-author runs at `high`, `xhigh`, or `max`, the checker session defaults to `low`
-(falling back to `medium`) on clean short turns and `medium` otherwise when
-supported by the endpoint (`--check-effort <level>` overrides it explicitly).
+at 4 KB per file and 16 KB overall), the author's last non-inspect check
+summary (when present, labeled unverified to avoid redundant discovery), and
+the run's final message, never its reasoning or its calls. When `--check-effort`
+is unset, clean verified short runs (3 to 16 author requests with zero reply
+cuts or compactions, at most 4 images, no outside-project deliverables, and a
+passing post-edit verification command) skip the checker session cleanly.
+Otherwise, the checker runs focused checks in one bounded turn with a
+risk-adaptive request budget (at most 5 requests on clean short author turns
+with recorded usage of at most 16 requests, no reply cuts or compactions, and
+at most 4 images; otherwise at most 8 requests, plus one 2-request flush turn
+if the budget runs out before any objection is written) using a folder of its
+own under the temporary directory (`openmax-check/<id>`), and appends each
+concrete failure to `objections.jsonl` there. When `--check-effort` is unset
+and the author runs at `high`, `xhigh`, or `max`, the checker session defaults
+to `low` (falling back to `medium`) on clean short turns and `medium` otherwise
+when supported by the endpoint (`--check-effort <level>` overrides it
+explicitly).
 The checker's own internal `done` event is suppressed from `--json` stdout so a
 checker budget exhaustion (`max_iterations`) never overwrites a clean author
 `stop_reason`.
@@ -263,14 +269,14 @@ matching for `reading` objections; normalized substring or token-overlap
 matching for `fails`/`missing` objections), whose command is empty or longer
 than 2,000 bytes (bounded multi-line commands are supported), or whose command
 passes when Open Max runs it again itself (for at most 120 seconds, through the
-project's permission rules and `pre_tool_use` hooks), keeps a difference of
-reading aside as information, and sends what is left, at most five, with the
-output it just got, to the run's own session in one message. After that turn
-finishes, Open Max runs those commands again to verify the fixes; if that turn
-exited 0 and any command still fails, it sends only the still-failing commands
-and their fresh output back to the run's own session one final time (with no
-second checker session) and runs them once more to record the final pass/fail
-status. If deterministic failures still remain after that second repair turn
+project's permission rules and `pre_tool_use` hooks), keeps a difference of reading aside as information, and sends what is left, at
+most five, with the output it just got, to the run's own session in one message
+(bounded at 16 requests, or a smaller `--max-agent-iterations` cap). After that
+turn finishes, Open Max runs those commands again to verify the fixes; if that
+turn exited 0 and any command still fails, it sends only the still-failing
+commands and their fresh output back to the run's own session one final time
+(bounded at 8 requests, with no second checker session) and runs them once more
+to record the final pass/fail status. If deterministic failures still remain after that second repair turn
 and a clean initial workspace snapshot was captured (enabled by default;
 disable with `--no-recovery` or `OPENMAX_CHECK_NO_RECOVERY=1`), Open Max
 snapshots Attempt 1, resets the workspace to the clean initial state, and runs

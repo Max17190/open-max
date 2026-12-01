@@ -572,3 +572,43 @@ async fn changing_responses_endpoints_withholds_opaque_reasoning_but_keeps_text(
     assert!(!requests[0].to_string().contains("private-state"));
     assert!(!input.iter().any(|item| item["type"] == "reasoning"));
 }
+
+/// On Responses `response.incomplete` (`max_output_tokens`), completed
+/// `function_call` items execute cleanly in the turn while an incomplete
+/// trailing call is discarded, and completed replay items stay intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_max_output_tokens_executes_completed_calls_and_drops_incomplete_trailing_call() {
+    let scratch = Scratch::new();
+    let reasoning = json!({"type":"reasoning","id":"rs_1","status":"completed","summary":[],"encrypted_content":"opaque-cut"});
+    let done_call_1 = json!({"type":"function_call","status":"completed","call_id":"c1","name":"write_file","arguments":json!({"path":"first.txt","content":"one"}).to_string()});
+    let done_call_2 = json!({"type":"function_call","call_id":"c2","name":"write_file","arguments":json!({"path":"second.txt","content":"two"}).to_string()});
+    let cut_call = json!({"type":"function_call","status":"incomplete","call_id":"c3","name":"write_file","arguments":"{\"path\":\"third.txt\",\"content\":\"trunc"});
+    let first = event(json!({
+        "type": "response.incomplete",
+        "response": {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [reasoning, done_call_1, done_call_2, cut_call],
+            "usage": {"input_tokens": 120, "output_tokens": 4096}
+        }
+    }));
+    let second = done(json!([message("finished after cut")]));
+    let (url, requests, job) = server(vec![first, second]).await;
+    scratch.configure(&url);
+    open_max_core::trust::grant_trust(&scratch.data(), &scratch.project(), ApprovalMode::Auto).unwrap();
+    let (core, mut rx) = Core::new(scratch.data()).unwrap();
+    let events = common::drive_turn(&core, &mut rx, "cut-calls", &scratch.project(), "write files").await;
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")), "{events:?}");
+    assert_eq!(std::fs::read_to_string(scratch.project().join("first.txt")).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(scratch.project().join("second.txt")).unwrap(), "two");
+    assert!(!scratch.project().join("third.txt").exists());
+    job.await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let second_input = requests[1]["input"].as_array().unwrap();
+    assert!(second_input.contains(&reasoning));
+    assert!(second_input.iter().any(|i| i["type"] == "function_call_output" && i["call_id"] == "c1"));
+    assert!(second_input.iter().any(|i| i["type"] == "function_call_output" && i["call_id"] == "c2"));
+    assert!(!requests[1].to_string().contains("\"c3\""), "incomplete call must not be replayed: {}", requests[1]);
+}

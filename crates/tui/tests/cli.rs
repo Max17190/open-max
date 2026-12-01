@@ -4372,6 +4372,68 @@ fn a_check_re_verifies_still_failing_objections_at_most_once() {
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 
+/// `--second-look` bounds author hand-back #1 at `16` requests (or a smaller
+/// user `--max-agent-iterations` cap) and deterministic re-verify hand-back #2
+/// at `8` requests, restoring `max_agent_iterations` cleanly on drop so a
+/// subsequent clean-slate recovery turn runs with the user's restored cap.
+#[test]
+fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
+    let single = [serde_json::json!({
+        "quote": "Write the word one",
+        "command": "cat out.txt; grep -q two out.txt",
+        "expected": "the word two",
+        "observed": "one",
+        "kind": "fails"
+    })];
+    let spin_call = || sse_tool_call("list_dir", serde_json::json!({ "path": "." }));
+
+    // 1. Default cap (300): hand-back #1 stops at HANDBACK_MAX_REQUESTS (16).
+    let mut hb1_spin = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
+    hb1_spin.extend(checker_objects(&single));
+    hb1_spin.extend(std::iter::repeat_with(spin_call).take(20));
+    let run = checked_run_with("check-hb1-cap", &["--second-look"], CHECKED_TASK, "auto", |_| {}, hb1_spin);
+    assert_eq!((run.code, run.sent.len()), (Some(4), 20), "{}", run.stderr);
+    assert!(run.stdout.contains("\"stop_reason\":\"max_iterations\""), "{}", run.stdout);
+    assert!(run.record().get("second_handed_back").is_none(), "{}", run.record());
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // 2. Smaller user cap (--max-agent-iterations 4): hand-back #1 respects min(4, 16) = 4.
+    let mut user_cap = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
+    user_cap.extend(checker_objects(&single));
+    user_cap.extend(std::iter::repeat_with(spin_call).take(8));
+    let run = checked_run_with(
+        "check-hb1-user-cap",
+        &["--second-look", "--max-agent-iterations", "4"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        user_cap,
+    );
+    assert_eq!((run.code, run.sent.len()), (Some(4), 8), "{}", run.stderr);
+    assert!(run.stdout.contains("\"stop_reason\":\"max_iterations\""), "{}", run.stdout);
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // 3. Hand-back #2 stops at REVERIFY_MAX_REQUESTS (8) and restores max_agent_iterations
+    // before clean-slate recovery, which then succeeds in 10 (> 8) requests.
+    let mut hb2_spin = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
+    hb2_spin.extend(checker_objects(&single));
+    hb2_spin.extend([bash_call("printf 'still_one\\n' > out.txt"), sse_text("tried once")]);
+    hb2_spin.extend(std::iter::repeat_with(spin_call).take(8));
+    hb2_spin.extend(std::iter::repeat_with(spin_call).take(8));
+    hb2_spin.extend([bash_call("printf 'two\\n' > out.txt && test -s out.txt"), sse_text("recovered in 10 requests")]);
+    let run = checked_run_with("check-hb2-cap-restore", &["--second-look"], CHECKED_TASK, "auto", |_| {}, hb2_spin);
+    assert_eq!((run.code, run.sent.len()), (Some(0), 24), "{}", run.stderr);
+    // Request 14 (0-indexed) is the start of clean-slate recovery right after 8 re-verify requests (6..14).
+    let recovery_prompt = run.last(14);
+    assert!(
+        recovery_prompt.contains("still_one") && recovery_prompt.contains("clean") || recovery_prompt.contains("Previous attempt"),
+        "expected recovery prompt at index 14 after 8-req reverify cap: {recovery_prompt}"
+    );
+    assert_eq!(std::fs::read_to_string(run.project.join("out.txt")).unwrap(), "two\n");
+    assert_eq!(run.record()["recovery"]["kept"], "attempt2", "{}", run.record());
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+}
+
 /// Non-blind outside-root deliverable tracking, relaxed token-overlap quote
 /// matching (while keeping strict quotes for `"reading"`), and bounded
 /// multi-line verification commands.
@@ -4511,17 +4573,17 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
     assert_eq!(run.record()["checker_effort"], "high");
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 
-    // 3. Checker hits `CHECK_REQUESTS = 6` (`max_iterations`) and its 2-request
+    // 3. Checker hits `CHECK_REQUESTS = 8` (`max_iterations`) and its 2-request
     // flush turn also hits `max_iterations` -> exit is still 0 and last `done`
     // event on `--json` stdout stays `"stop"` (never `"max_iterations"`).
     let mut script = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("author finished cleanly")];
-    for _ in 0..8 {
+    for _ in 0..10 {
         script.push(bash_call("true"));
     }
     let run = checked_run_with("check-clean-stop-reason", &["--second-look"], CHECKED_TASK, "auto", |_| {}, script);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert_eq!(run.sent.len(), 10, "2 author + 6 checker + 2 flush: {}", run.stderr);
-    assert_eq!(run.record()["checker_requests"], 6);
+    assert_eq!(run.sent.len(), 12, "2 author + 8 checker + 2 flush: {}", run.stderr);
+    assert_eq!(run.record()["checker_requests"], 8);
     let dones: Vec<serde_json::Value> = run
         .stdout
         .lines()
@@ -4532,9 +4594,9 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
     assert_eq!(dones[0]["stop_reason"], "stop", "{dones:?}");
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 
-    // 4. Clean short author turn with recorded usage triggers the 3-request
+    // 4. Clean short author turn with recorded usage triggers the 5-request
     // fast path and defaults `--effort high` checker to `low`; a long author
-    // turn (> 16 requests) stays on the 6-request budget and `medium` effort.
+    // turn (> 16 requests) stays on the 8-request budget and `medium` effort.
     let bash_with_usage = |command: &str| {
         sse(&[
             serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"u1","type":"function","function":{"name":"bash","arguments":serde_json::json!({"command":command}).to_string()}}]},"finish_reason":null}]}),
@@ -4550,7 +4612,7 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
         ])
     };
     let mut fast_script = vec![bash_with_usage("printf 'one\\n' > out.txt"), text_with_usage("wrote one")];
-    for _ in 0..5 {
+    for _ in 0..7 {
         fast_script.push(bash_call("true"));
     }
     let fast = checked_run_with(
@@ -4562,11 +4624,11 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
         fast_script,
     );
     assert_eq!(fast.code, Some(0), "{}", fast.stderr);
-    assert_eq!(fast.sent.len(), 7, "2 author + 3 fast checker + 2 flush: {}", fast.stderr);
+    assert_eq!(fast.sent.len(), 9, "2 author + 5 fast checker + 2 flush: {}", fast.stderr);
     assert_eq!(fast.sent[2]["reasoning_effort"], "low", "clean short turn downshifts high -> low");
-    assert!(fast.last(2).contains("3-request budget"), "{}", fast.last(2));
+    assert!(fast.last(2).contains("5-request budget"), "{}", fast.last(2));
     assert_eq!(fast.record()["checker_effort"], "low");
-    assert_eq!(fast.record()["checker_requests"], 3);
+    assert_eq!(fast.record()["checker_requests"], 5);
     let _ = std::fs::remove_dir_all(fast.project.parent().unwrap());
 
     let mut long_script: Vec<String> = (0..16).map(|_| bash_with_usage("printf 'one\\n' > out.txt && true")).collect();
@@ -4582,10 +4644,108 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
     );
     assert_eq!(long.code, Some(0), "{}", long.stderr);
     assert_eq!(long.sent[17]["reasoning_effort"], "medium", ">16 author requests stay at medium");
-    assert!(long.last(17).contains("6-request budget"), "{}", long.last(17));
+    assert!(long.last(17).contains("8-request budget"), "{}", long.last(17));
     assert_eq!(long.record()["checker_effort"], "medium");
-    assert_eq!(long.record()["checker_requests"], 6);
+    assert_eq!(long.record()["checker_requests"], 8);
     let _ = std::fs::remove_dir_all(long.project.parent().unwrap());
+}
+
+/// Clean verified short author runs (3..=16 requests, zero cuts/compactions,
+/// no outside-project files, passing post-edit non-inspect check) skip
+/// `--second-look` with zero checker calls unless `--check-effort` is set,
+/// while unverified runs still run `--second-look` normally.
+#[test]
+fn a_check_skips_clean_verified_short_runs_unless_effort_forced_or_unverified() {
+    let tool_with_usage = |id: &str, name: &str, args: serde_json::Value| {
+        sse(&[
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":null}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            serde_json::json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50}}),
+        ])
+    };
+    let text_with_usage = |text: &str| {
+        sse(&[
+            serde_json::json!({"choices":[{"delta":{"content":text},"finish_reason":null}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            serde_json::json!({"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":40}}),
+        ])
+    };
+    let verified_author = || {
+        vec![
+            tool_with_usage("w1", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})),
+            tool_with_usage("b1", "bash", serde_json::json!({"command": "grep -q one out.txt && echo VERIFIED_OK"})),
+            text_with_usage("wrote and verified out.txt"),
+        ]
+    };
+
+    // 1. Clean 3-request verified run skips `--second-look` (0 checker calls).
+    let mut skip_script = verified_author();
+    skip_script.push(sse_text("checker must not be called"));
+    let skipped = checked_run_with("check-skip-clean-verified", &["--second-look"], CHECKED_TASK, "auto", |_| {}, skip_script);
+    assert_eq!((skipped.code, skipped.sent.len()), (Some(0), 3), "{}", skipped.stderr);
+    assert!(
+        skipped.stderr.contains("openmax: check: skipping clean verified short run (3 reqs)"),
+        "{}",
+        skipped.stderr
+    );
+    assert!(!skipped.stderr.contains("a new session checks the work"), "{}", skipped.stderr);
+    let rec = skipped.record();
+    assert_eq!(rec["skipped"], "clean_verified", "{rec}");
+    assert_eq!(rec["author_requests"], 3, "{rec}");
+    let check_dir = std::fs::read_dir(skipped.home.join(".openmax").join("checks")).unwrap().flatten().next().unwrap().path();
+    assert!(!check_dir.join("author-end").exists() && !check_dir.join("start-recovery").exists(), "snapshots must be cleaned");
+    let _ = std::fs::remove_dir_all(skipped.project.parent().unwrap());
+
+    // 2. Explicit `--check-effort low` forces `--second-look` even on a clean verified run,
+    // and the checker brief carries the author's last verification check summary.
+    let mut forced_script = verified_author();
+    forced_script.extend(checker_objects(&[]));
+    let forced = checked_run_with(
+        "check-skip-overridden-by-effort",
+        &["--effort", "high", "--second-look", "--check-effort", "low"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        forced_script,
+    );
+    assert_eq!((forced.code, forced.sent.len()), (Some(0), 5), "{}", forced.stderr);
+    assert_eq!(forced.sent[3]["reasoning_effort"], "low", "explicit --check-effort low honored");
+    let forced_rec = forced.record();
+    assert!(forced_rec.get("skipped").is_none(), "explicit --check-effort must not skip: {forced_rec}");
+    let checker_prompt = forced.last(3);
+    assert!(
+        checker_prompt.contains("Last author check (unverified; do not trust as proof, use only to avoid redundant discovery):"),
+        "{checker_prompt}"
+    );
+    assert!(
+        checker_prompt.contains("Command: grep -q one out.txt && echo VERIFIED_OK")
+            && checker_prompt.contains("Status: passed")
+            && checker_prompt.contains("VERIFIED_OK"),
+        "{checker_prompt}"
+    );
+    let _ = std::fs::remove_dir_all(forced.project.parent().unwrap());
+
+    // 3. Unverified 3-request run (only `cat out.txt`, no passing post-edit check) still runs `--second-look`.
+    let mut unverified_script = vec![
+        tool_with_usage("w1", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})),
+        tool_with_usage("b1", "bash", serde_json::json!({"command": "cat out.txt"})),
+        text_with_usage("wrote out.txt"),
+    ];
+    unverified_script.extend(checker_objects(&[]));
+    let unverified = checked_run_with(
+        "check-unverified-runs",
+        &["--second-look"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        unverified_script,
+    );
+    assert_eq!((unverified.code, unverified.sent.len()), (Some(0), 5), "{}", unverified.stderr);
+    let unv_rec = unverified.record();
+    assert!(unv_rec.get("skipped").is_none(), "unverified run must not skip: {unv_rec}");
+    assert_eq!(unv_rec["checker_requests"], 5, "{unv_rec}");
+    assert!(!unverified.last(3).contains("Last author check"), "{}", unverified.last(3));
+    let _ = std::fs::remove_dir_all(unverified.project.parent().unwrap());
 }
 
 /// Monotonic clean-slate recovery: when deterministic failing checks still

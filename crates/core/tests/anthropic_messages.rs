@@ -204,7 +204,7 @@ async fn native_invalid_and_incomplete_streams_never_return_executable_tools() {
     let valid=tool_response();
     let truncated=valid.replace(&event(json!({"type":"message_stop"})),"");
     let malformed=valid.replace("note.txt","note\\\".txt");
-    let bad_stop=valid.replace("\"stop_reason\":\"tool_use\"","\"stop_reason\":\"max_tokens\"");
+    let bad_stop=valid.replace("\"stop_reason\":\"tool_use\"","\"stop_reason\":\"end_turn\"");
     let error=valid.replace(&end("tool_use"),&event(json!({"type":"error","error":{"type":"invalid_request_error","message":"fixture rejected"}})));
     let duplicate=valid.replace(&end("tool_use"),&(event(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call-fixture","name":"inspect","input":{}}}))+&end("tool_use")));
     let missing_signature=valid.replace("fixture-signature", "");
@@ -523,4 +523,48 @@ async fn native_signed_thinking_requires_unchanged_prefix_and_assistant_payload(
     let edited:Value=serde_json::from_slice(&records[7].body).unwrap();assert_eq!(edited["messages"][3]["content"][0]["text"],"edited assistant text");
     let edited:Value=serde_json::from_slice(&records[8].body).unwrap();assert_eq!(edited["messages"][3]["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").unwrap()["input"]["path"],"edited.txt");
     assert!(records.iter().all(|r| !String::from_utf8_lossy(&r.body).contains("reasoning_origin")));
+}
+
+/// On `max_tokens`, Messages preserves tool_use blocks that already received
+/// `content_block_stop` with valid JSON arguments, dropping only an unclosed
+/// trailing tool_use block, and sets `calls_complete` so all kept calls run.
+#[tokio::test]
+async fn native_max_tokens_preserves_closed_tool_calls_and_drops_unclosed_trailing_call() {
+    let closed_plus_open = start()
+        + &event(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}))
+        + &event(json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan two calls"}}))
+        + &event(json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}))
+        + &event(json!({"type":"content_block_stop","index":0}))
+        + &event(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call-done","name":"inspect","input":{}}}))
+        + &event(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"done.txt\"}"}}))
+        + &event(json!({"type":"content_block_stop","index":1}))
+        + &event(json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call-cut","name":"inspect","input":{}}}))
+        + &event(json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"trunc"}}))
+        + &end("max_tokens");
+    let all_closed = start()
+        + &event(json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"inspect","input":{}}}))
+        + &event(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}))
+        + &event(json!({"type":"content_block_stop","index":0}))
+        + &event(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c2","name":"inspect","input":{}}}))
+        + &event(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"b.txt\"}"}}))
+        + &event(json!({"type":"content_block_stop","index":1}))
+        + &end("max_tokens");
+    let scratch = Scratch::new();
+    let (base, server) = serve(vec![(200, closed_plus_open), (200, all_closed)]).await;
+    let native = client(&scratch, &base, None);
+    let r1 = run(&native, &[ChatMessage::user("inspect")]).await.unwrap();
+    assert_eq!(r1.finish_reason, "length");
+    assert!(r1.calls_complete);
+    assert_eq!(r1.tool_calls.len(), 1);
+    assert_eq!(r1.tool_calls[0].id, "call-done");
+    assert_eq!(serde_json::from_str::<Value>(&r1.tool_calls[0].function.arguments).unwrap(), json!({"path":"done.txt"}));
+    let stored = r1.reasoning_details.unwrap().get().to_string();
+    assert!(stored.contains("sig-1") && stored.contains("call-done") && !stored.contains("call-cut"), "{stored}");
+
+    let r2 = run(&native, &[ChatMessage::user("inspect")]).await.unwrap();
+    assert_eq!(r2.finish_reason, "length");
+    assert!(r2.calls_complete);
+    assert_eq!(r2.tool_calls.len(), 2);
+    assert_eq!((r2.tool_calls[0].id.as_str(), r2.tool_calls[1].id.as_str()), ("c1", "c2"));
+    assert_eq!(server.await.unwrap().len(), 2);
 }

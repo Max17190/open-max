@@ -72,10 +72,22 @@ const PER_FILE_DIFF_BYTES: usize = 4096;
 /// The most paths the checker is shown.
 const SHOWN_PATHS: usize = 200;
 /// Requests the single checker turn may make on complex/risky runs, and on
-/// clean short author turns (`<= 16` requests, zero cuts/compactions/images).
-const CHECK_REQUESTS: usize = 6;
-const CHECK_REQUESTS_FAST: usize = 3;
+/// clean short author turns (`<= 16` requests, zero cuts/compactions, `<= 4` images).
+const CHECK_REQUESTS: usize = 8;
+const CHECK_REQUESTS_FAST: usize = 5;
 const FAST_PATH_MAX_AUTHOR_REQUESTS: usize = 16;
+const FAST_PATH_MAX_IMAGES: usize = 4;
+/// Author-request range eligible for skipping `--second-look` when the turn is
+/// clean, has no outside-project deliverables, and passed a post-edit check.
+const CLEAN_VERIFIED_MIN_REQUESTS: usize = 3;
+const CLEAN_VERIFIED_MAX_REQUESTS: usize = 16;
+/// Request caps for author hand-back #1 and deterministic re-verify hand-back #2
+/// so a surgical fix never turns into an unbounded rewrite spiral.
+const HANDBACK_MAX_REQUESTS: usize = 16;
+const REVERIFY_MAX_REQUESTS: usize = 8;
+/// Character caps for the last author verification summary shown to the checker.
+const LAST_CHECK_CMD_CHARS: usize = 200;
+const LAST_CHECK_OUTPUT_CHARS: usize = 600;
 /// Pinned `max_tokens` caps for the checker session. `4_000` (distinct from
 /// `Settings::default().max_tokens == 4_096`) keeps `providers::reply_asks`
 /// pinned so Medium effort never expands to 16k+ tokens per checker turn.
@@ -2089,13 +2101,15 @@ async fn allowed(core: &Core, project: &Path, session: &str, command: &str, mark
     !crate::signalled() && core.approval_mode(project) == ApprovalMode::Auto && matches!(res, hooks::PreToolResult::Allow)
 }
 
-/// Recorded author-turn stats used to pick the checker's request budget and effort.
+/// Recorded author-turn stats used to pick the checker's request budget, effort,
+/// and clean-verified skip eligibility.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AuthorStats {
     requests: usize,
     cuts: usize,
     compactions: usize,
     images: usize,
+    verified_after_last_edit: bool,
 }
 
 impl AuthorStats {
@@ -2105,29 +2119,759 @@ impl AuthorStats {
             && self.requests <= FAST_PATH_MAX_AUTHOR_REQUESTS
             && self.cuts == 0
             && self.compactions == 0
-            && self.images == 0
+            && self.images <= FAST_PATH_MAX_IMAGES
+    }
+
+    #[cold]
+    fn can_skip_clean_verified(&self) -> bool {
+        self.requests >= CLEAN_VERIFIED_MIN_REQUESTS
+            && self.requests <= CLEAN_VERIFIED_MAX_REQUESTS
+            && self.cuts == 0
+            && self.compactions == 0
+            && self.images <= FAST_PATH_MAX_IMAGES
+            && self.verified_after_last_edit
     }
 }
 
-/// Read the author's recorded request, cut, compaction, and image counts from
-/// `usage.jsonl`, `events.jsonl`, and saved messages. Returns `None` when
-/// usage data is unavailable (e.g. endpoints that omit `usage`) so the checker
-/// falls back to the standard 6-request budget and `medium` effort.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BashOp {
+    Start,
+    Seq,
+    And,
+    Or,
+    Pipe,
+}
+
+/// Split a shell command into `(command_line, attached_heredoc_bodies)` pairs so
+/// heredoc payloads are inspected alongside their launching command rather than
+/// parsed as standalone shell commands.
+#[cold]
+fn split_heredoc_lines(cmd: &str) -> Vec<(String, String)> {
+    let mut pending: std::collections::VecDeque<(String, bool)> = std::collections::VecDeque::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in cmd.lines() {
+        if let Some((delim, strip_tabs)) = pending.front() {
+            let trimmed = if *strip_tabs { line.trim_start_matches('\t') } else { line };
+            if trimmed == delim {
+                pending.pop_front();
+            } else if let Some((_, body)) = out.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            }
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let (mut i, mut quote) = (0usize, None::<char>);
+        while i < chars.len() {
+            let c = chars[i];
+            if let Some(q) = quote {
+                if q == '"' && c == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == '\'' || c == '"' {
+                quote = Some(c);
+                i += 1;
+                continue;
+            }
+            if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+                break;
+            }
+            if c == '<' && chars.get(i + 1) == Some(&'<') {
+                if chars.get(i + 2) == Some(&'<') {
+                    i += 3;
+                    continue;
+                }
+                i += 2;
+                let strip_tabs = chars.get(i) == Some(&'-');
+                if strip_tabs {
+                    i += 1;
+                }
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                    i += 1;
+                }
+                let (mut delim, mut dq) = (String::new(), None::<char>);
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if let Some(q) = dq {
+                        if ch == q {
+                            dq = None;
+                        } else {
+                            delim.push(ch);
+                        }
+                        i += 1;
+                    } else if ch.is_whitespace() || matches!(ch, '<' | '>' | ';' | '|' | '&' | ')') {
+                        break;
+                    } else if ch == '\\' && i + 1 < chars.len() {
+                        delim.push(chars[i + 1]);
+                        i += 2;
+                    } else if ch == '\'' || ch == '"' {
+                        dq = Some(ch);
+                        i += 1;
+                    } else {
+                        delim.push(ch);
+                        i += 1;
+                    }
+                }
+                if !delim.is_empty() {
+                    pending.push_back((delim, strip_tabs));
+                }
+                continue;
+            }
+            i += 1;
+        }
+        out.push((line.to_string(), String::new()));
+    }
+    out
+}
+
+#[cold]
+fn split_shell_ops(line: &str, mut op: BashOp) -> (Vec<(BashOp, String, String)>, BashOp) {
+    let chars: Vec<char> = line.chars().collect();
+    let (mut segs, mut raw, mut unq, mut quote, mut i) = (Vec::new(), String::new(), String::new(), None::<char>, 0usize);
+    let push = |segs: &mut Vec<(BashOp, String, String)>, op: BashOp, raw: &mut String, unq: &mut String| {
+        if !raw.trim().is_empty() {
+            segs.push((op, std::mem::take(raw), std::mem::take(unq)));
+        } else {
+            raw.clear();
+            unq.clear();
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            raw.push(c);
+            if q == '"' && c == '\\' && i + 1 < chars.len() {
+                raw.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            raw.push(c);
+            raw.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            raw.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+            break;
+        }
+        if c == ';' {
+            push(&mut segs, op, &mut raw, &mut unq);
+            op = BashOp::Seq;
+            i += 1;
+            continue;
+        }
+        if c == '|' {
+            if chars.get(i + 1) == Some(&'|') {
+                push(&mut segs, op, &mut raw, &mut unq);
+                op = BashOp::Or;
+                i += 2;
+                continue;
+            }
+            if i > 0 && chars[i - 1] == '>' {
+                raw.push(c);
+                unq.push(c);
+                i += 1;
+                continue;
+            }
+            push(&mut segs, op, &mut raw, &mut unq);
+            op = BashOp::Pipe;
+            i += 1;
+            continue;
+        }
+        if c == '&' {
+            let is_redir = chars.get(i + 1) == Some(&'>')
+                || (i > 0 && matches!(chars[i - 1], '>' | '<'));
+            if !is_redir {
+                if chars.get(i + 1) == Some(&'&') {
+                    push(&mut segs, op, &mut raw, &mut unq);
+                    op = BashOp::And;
+                    i += 2;
+                    continue;
+                }
+                push(&mut segs, op, &mut raw, &mut unq);
+                op = BashOp::Seq;
+                i += 1;
+                continue;
+            }
+        }
+        raw.push(c);
+        unq.push(c);
+        i += 1;
+    }
+    let has_tail = !raw.trim().is_empty();
+    push(&mut segs, op, &mut raw, &mut unq);
+    let next_op = if has_tail { BashOp::Seq } else { op };
+    (segs, next_op)
+}
+
+#[cold]
+fn is_non_ws_target(target: &str) -> bool {
+    target.is_empty()
+        || target == "-"
+        || matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/tmp" | "/var/tmp")
+        || target.starts_with("/dev/fd/")
+        || target.starts_with("/tmp/")
+        || target.starts_with("/var/tmp/")
+}
+
+#[cold]
+fn read_shell_word(chars: &[char], i: &mut usize) -> Option<String> {
+    while *i < chars.len() && chars[*i].is_whitespace() {
+        *i += 1;
+    }
+    if *i >= chars.len() || matches!(chars[*i], '<' | '>') {
+        return None;
+    }
+    let (mut word, mut quote) = (String::new(), None::<char>);
+    while *i < chars.len() {
+        let c = chars[*i];
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' && *i + 1 < chars.len() {
+                *i += 1;
+                word.push(chars[*i]);
+            } else if c == q {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+            *i += 1;
+            continue;
+        }
+        if c.is_whitespace() || matches!(c, '<' | '>') {
+            break;
+        }
+        if c == '\\' && *i + 1 < chars.len() {
+            *i += 1;
+            word.push(chars[*i]);
+            *i += 1;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            *i += 1;
+            continue;
+        }
+        word.push(c);
+        *i += 1;
+    }
+    Some(word)
+}
+
+#[cold]
+fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+    let chars: Vec<char> = raw.chars().collect();
+    let (mut i, mut words, mut ws_redirect) = (0usize, Vec::new(), false);
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let mut p = i;
+        if chars[p] == '&' && chars.get(p + 1) == Some(&'>') {
+            p += 1;
+        } else {
+            while p < chars.len() && chars[p].is_ascii_digit() {
+                p += 1;
+            }
+        }
+        if matches!(chars.get(p), Some('>' | '<')) {
+            let op = chars[p];
+            i = p + 1;
+            let mut is_out = op == '>';
+            if op == '>' {
+                if chars.get(i) == Some(&'>') || chars.get(i) == Some(&'|') {
+                    i += 1;
+                } else if chars.get(i) == Some(&'&') {
+                    i += 1;
+                    is_out = false;
+                }
+            } else if chars.get(i) == Some(&'>') {
+                i += 1;
+                is_out = true;
+            } else {
+                while matches!(chars.get(i), Some('<' | '&')) {
+                    i += 1;
+                }
+            }
+            if let Some(target) = read_shell_word(&chars, &mut i) {
+                if is_out && !is_non_ws_target(&target) {
+                    ws_redirect = true;
+                }
+            }
+            continue;
+        }
+        if let Some(word) = read_shell_word(&chars, &mut i) {
+            words.push(word);
+        }
+    }
+    (words, ws_redirect)
+}
+
+#[cold]
+fn shell_prog_and_args(words: &[String]) -> Option<(&str, &[String])> {
+    let mut i = 0usize;
+    loop {
+        while let Some(tok) = words.get(i).map(String::as_str) {
+            let is_env = tok.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+            if is_env || matches!(tok, "sudo" | "command" | "env" | "time" | "{" | "(") {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        let raw_prog = words.get(i)?.as_str();
+        let prog = raw_prog.rsplit('/').next().unwrap_or(raw_prog);
+        if prog == "timeout" {
+            let mut j = i + 1;
+            while let Some(arg) = words.get(j).map(String::as_str) {
+                if arg == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(arg, "-s" | "--signal" | "-k" | "--kill-after") {
+                    j += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            // Skip duration token and unwrap the timed command when present.
+            if j + 1 < words.len() {
+                i = j + 1;
+                continue;
+            }
+        }
+        return Some((prog, &words[i + 1..]));
+    }
+}
+
+#[cold]
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a);
+    }
+    None
+}
+
+#[cold]
+fn shell_targets_workspace(prog: &str, args: &[String]) -> bool {
+    if prog == "dd" {
+        return args.iter().filter_map(|a| a.strip_prefix("of=")).any(|t| !is_non_ws_target(t));
+    }
+    if matches!(prog, "cp" | "mv" | "install" | "ln") {
+        let (mut target_dir, mut i) = (None, 0usize);
+        while i < args.len() {
+            if let Some(d) = args[i].strip_prefix("--target-directory=") {
+                target_dir = Some(d);
+            } else if matches!(args[i].as_str(), "-t" | "--target-directory") {
+                i += 1;
+                target_dir = args.get(i).map(String::as_str);
+            }
+            i += 1;
+        }
+        if let Some(d) = target_dir {
+            return !is_non_ws_target(d);
+        }
+        return args.iter().map(String::as_str).rfind(|a| !a.starts_with('-')).is_some_and(|dst| !is_non_ws_target(dst));
+    }
+    args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).any(|p| !is_non_ws_target(p))
+}
+
+#[cold]
+fn script_writes_files(prog: &str, code: &str) -> bool {
+    if matches!(prog, "python" | "python3") {
+        let writes_open = code.contains("open(")
+            && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| code.contains(m));
+        const PY_MUT: &[&str] = &[
+            ".write_text(", ".write_bytes(", "shutil.copy", "shutil.move", "shutil.rmtree",
+            "os.remove", "os.unlink", "os.rename", "os.replace", "os.makedirs", ".unlink(", ".rename(",
+        ];
+        return writes_open || PY_MUT.iter().any(|m| code.contains(m));
+    }
+    if prog == "node" {
+        const NODE_MUT: &[&str] = &[
+            "writeFile", "appendFile", "createWriteStream", "cpSync", "copyFile",
+            "unlink", "renameSync", "mkdirSync", "rmSync",
+        ];
+        return NODE_MUT.iter().any(|m| code.contains(m));
+    }
+    false
+}
+
+#[cold]
+fn is_build_or_test_prog(prog: &str) -> bool {
+    matches!(
+        prog,
+        "cargo" | "rustc" | "make" | "cmake" | "ninja" | "npm" | "yarn" | "pnpm" | "bun"
+            | "pytest" | "go" | "mvn" | "gradle" | "pip" | "pip3" | "uv" | "poetry"
+            | "docker" | "gcc" | "g++" | "clang" | "cc" | "ctest" | "tox"
+    )
+}
+
+#[cold]
+fn is_shallow_inspect_or_neutral(prog: &str, args: &[String], ws_redirect: bool) -> bool {
+    if ws_redirect {
+        return false;
+    }
+    match prog {
+        "git" => git_subcommand(args).is_some_and(|s| {
+            matches!(s, "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "remote" | "tag" | "add" | "commit")
+        }),
+        "find" => !args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")),
+        "set" => true,
+        _ => matches!(
+            prog,
+            "ls" | "stat" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "printf"
+                | "cd" | "export" | "unset" | "true" | ":" | "which" | "type"
+                | "dirname" | "basename" | "realpath" | "readlink" | "id" | "whoami" | "uname" | "date" | "sleep"
+        ),
+    }
+}
+
+/// Classify a bash command run by the author into `(edited_workspace, has_check, masks_failure)`.
+///
+/// - `edited_workspace`: mutates workspace files (redirects, `mv`/`cp`/`rm`/`sed -i`,
+///   `git checkout`/`reset`/`apply`, file-writing `python`/`node`, etc.).
+/// - `has_check`: runs a non-inspect, non-mutating command after any edits in the
+///   same command (e.g., `pytest`, `cargo test`, `python3 verify.py`, `grep -q`).
+/// - `masks_failure`: swallows a check's non-zero exit code (e.g., `pytest || true`,
+///   `diff a b; echo ok`, or `pytest | tail -n 20` without `pipefail`).
 #[cold]
 #[inline(never)]
-fn collect_author_stats(
+fn classify_author_bash(cmd: &str) -> (bool, bool, bool) {
+    classify_author_bash_depth(cmd, 0)
+}
+
+#[cold]
+#[inline(never)]
+fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
+    let (mut edited, mut checked, mut masked) = (false, false, false);
+    let (mut pending_op, mut in_or_fallback, mut pipe_is_build_test) = (BashOp::Start, false, false);
+    let (mut has_errexit, mut has_pipefail, mut saw_unguarded_cmp) = (false, false, false);
+
+    let has_short_flag = |args: &[String], ch: char| {
+        args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(ch))
+    };
+
+    for (line, body) in split_heredoc_lines(cmd) {
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
+            continue;
+        }
+        let (segs, next_op) = split_shell_ops(&line, pending_op);
+        pending_op = next_op;
+        for (op, raw, unq) in segs {
+            match op {
+                BashOp::Start | BashOp::Seq => {
+                    in_or_fallback = false;
+                    pipe_is_build_test = false;
+                }
+                BashOp::Or => {
+                    in_or_fallback = true;
+                    pipe_is_build_test = false;
+                }
+                BashOp::And => {
+                    pipe_is_build_test = false;
+                }
+                BashOp::Pipe => {}
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (words, ws_redirect) = parse_shell_segment(&raw);
+            let Some((prog, args)) = shell_prog_and_args(&words) else {
+                if ws_redirect {
+                    edited = true;
+                    checked = false;
+                }
+                continue;
+            };
+            if prog == "set" {
+                if has_short_flag(args, 'e') || args.windows(2).any(|w| w[0] == "-o" && w[1] == "errexit") {
+                    has_errexit = true;
+                }
+                if args.windows(2).any(|w| w[0] == "-o" && w[1] == "pipefail") {
+                    has_pipefail = true;
+                }
+                continue;
+            }
+            // Unwrap one level of `sh -c '...'` / `bash -c '...'` when there is no outer redirect.
+            if depth == 0 && !ws_redirect && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
+                if let Some(pos) = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
+                    if let Some(script) = args.get(pos + 1) {
+                        let (sub_e, sub_c, sub_m) = classify_author_bash_depth(script, depth + 1);
+                        if sub_e {
+                            edited = true;
+                            checked = false;
+                        }
+                        if sub_c && !in_or_fallback {
+                            checked = true;
+                            masked |= sub_m;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let build_test = is_build_or_test_prog(prog);
+            let piped_log_tee = op == BashOp::Pipe && pipe_is_build_test && prog == "tee";
+            pipe_is_build_test |= build_test;
+
+            if in_or_fallback {
+                if checked
+                    && (matches!(prog, "true" | ":" | "echo" | "printf")
+                        || (prog == "exit" && args.first().is_none_or(|a| a == "0")))
+                {
+                    masked = true;
+                } else if prog == "exit" || prog == "return" {
+                    // Explicit non-zero exit in `||` branch is fail-fast, not masking.
+                    saw_unguarded_cmp = false;
+                }
+                continue;
+            }
+            if saw_unguarded_cmp && !has_errexit && op == BashOp::Seq && matches!(prog, "echo" | "printf" | "true" | ":") {
+                masked = true;
+            }
+
+            let script_edits = script_writes_files(prog, &raw)
+                || (!body.is_empty() && unq.contains("<<") && script_writes_files(prog, &body));
+            let prog_edits = matches!(prog, "patch")
+                || (matches!(prog, "rm" | "rmdir" | "mkdir" | "touch" | "chmod" | "chown" | "ln" | "truncate" | "tee" | "mv" | "cp" | "install" | "dd")
+                    && !piped_log_tee
+                    && shell_targets_workspace(prog, args))
+                || (prog == "sed" && args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || has_short_flag(std::slice::from_ref(a), 'i')))
+                || (prog == "perl" && has_short_flag(args, 'i'))
+                || (prog == "git" && git_subcommand(args).is_some_and(|s| {
+                    matches!(s, "apply" | "revert" | "cherry-pick" | "merge" | "rebase" | "am" | "checkout" | "switch" | "restore" | "reset" | "stash" | "clean" | "rm" | "mv")
+                }));
+            let redirect_edits = ws_redirect && !build_test;
+            let seg_edits = script_edits || prog_edits || redirect_edits;
+
+            if seg_edits {
+                edited = true;
+                checked = false;
+                masked = false;
+                saw_unguarded_cmp = false;
+            } else if op == BashOp::Pipe && checked && !has_pipefail && (piped_log_tee || is_shallow_inspect_or_neutral(prog, args, false)) {
+                // Piping a check into `head`/`tail`/`cat`/`tee` without `pipefail` hides non-zero exit.
+                masked = true;
+            } else if !piped_log_tee && !is_shallow_inspect_or_neutral(prog, args, ws_redirect) {
+                checked = true;
+                let is_cmp = matches!(prog, "diff" | "cmp")
+                    || (prog == "grep" && (has_short_flag(args, 'q') || args.iter().any(|a| a == "--quiet" || a == "--silent")));
+                saw_unguarded_cmp = is_cmp;
+            }
+        }
+    }
+    (edited, checked, masked)
+}
+
+#[cold]
+fn bash_output_looks_failed(output: &str) -> bool {
+    let first = output.trim_start().lines().next().unwrap_or("");
+    if let Some(rest) = first.strip_prefix("exit code ") {
+        if rest.split_whitespace().next().unwrap_or("") != "0" {
+            return true;
+        }
+    }
+    first.starts_with("killed by signal ")
+        || first.starts_with("command timed out")
+        || first.starts_with("command stopped")
+        || first.starts_with("command cancelled")
+        || first.starts_with("failed to spawn shell")
+        || first.starts_with("command failed:")
+        || first.starts_with("Not run:")
+        || first.starts_with("missing required argument:")
+        || first.starts_with("tool cancelled")
+        || first.starts_with("tool execution failed:")
+        || first.starts_with("blocked by ")
+        || first.starts_with("denied ")
+        || first.starts_with("permission denied")
+}
+
+#[cold]
+fn truncate_head_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+#[cold]
+fn truncate_tail_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return "(no output)".to_string();
+    }
+    let total = trimmed.chars().count();
+    if total <= max_chars {
+        return trimmed.to_string();
+    }
+    let tail: String = trimmed.chars().skip(total - max_chars).collect();
+    format!("...\n{tail}")
+}
+
+#[cold]
+fn format_last_check_summary(cmd: &str, passed: bool, output: &str) -> String {
+    let cmd_line = truncate_head_chars(&one_space(cmd), LAST_CHECK_CMD_CHARS);
+    let status = if passed { "passed" } else { "failed" };
+    let tail = truncate_tail_chars(output, LAST_CHECK_OUTPUT_CHARS);
+    format!("Command: {cmd_line}\nStatus: {status}\nOutput tail:\n{tail}")
+}
+
+/// Inspect the author's executed tool calls from `events.jsonl` (falling back to
+/// saved `messages` when no paired events exist) to determine whether a passing,
+/// unmasked non-inspect `bash` check ran after the author's final mutating edit
+/// and to extract a bounded summary of the last non-inspect check command.
+#[cold]
+#[inline(never)]
+fn inspect_author_verification(
+    events_log: &str,
+    messages: &[open_max_core::types::ChatMessage],
+) -> (bool, Option<String>) {
+    let mut calls: Vec<(String, Value, bool, String)> = Vec::new();
+    let mut started: HashMap<String, (String, Value)> = HashMap::new();
+    for ev in events_log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        match ev["type"].as_str() {
+            Some("tool_start") => {
+                if let (Some(id), Some(name)) = (ev["call_id"].as_str(), ev["name"].as_str()) {
+                    started.insert(id.to_string(), (name.to_string(), ev["args"].clone()));
+                }
+            }
+            Some("tool_end") => {
+                let Some(id) = ev["call_id"].as_str() else { continue };
+                let Some((name, args)) = started.remove(id) else { continue };
+                let ok = ev["ok"].as_bool().unwrap_or(false);
+                let output = ev["output"].as_str().unwrap_or("").to_string();
+                calls.push((name, args, ok, output));
+            }
+            _ => {}
+        }
+    }
+    let has_unfinished_mutating = started
+        .values()
+        .any(|(name, _)| matches!(name.as_str(), "edit_file" | "write_file" | "bash"));
+    if calls.is_empty() && !has_unfinished_mutating {
+        let mut pending: HashMap<&str, (&str, Value)> = HashMap::new();
+        for msg in messages {
+            if let Some(tcs) = &msg.tool_calls {
+                for tc in tcs {
+                    let args = serde_json::from_str::<Value>(&tc.function.arguments).unwrap_or(Value::Null);
+                    pending.insert(tc.id.as_str(), (tc.function.name.as_str(), args));
+                }
+            }
+            if msg.role == "tool" {
+                if let Some(id) = msg.tool_call_id.as_deref() {
+                    if let Some((name, args)) = pending.remove(id) {
+                        let output = msg.content.clone().unwrap_or_default();
+                        let ok = !bash_output_looks_failed(&output);
+                        calls.push((name.to_string(), args, ok, output));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut verified_after_last_edit = false;
+    let mut last_bash_failed = false;
+    let mut last_check: Option<(String, bool, String)> = None;
+
+    for (name, args, ok, output) in calls {
+        match name.as_str() {
+            "edit_file" | "write_file" => {
+                verified_after_last_edit = false;
+            }
+            "bash" => {
+                let cmd = args["command"].as_str().unwrap_or("");
+                let passed = ok && !bash_output_looks_failed(&output);
+                last_bash_failed = !passed;
+                let (edited, checked, masked) = classify_author_bash(cmd);
+                if edited {
+                    verified_after_last_edit = false;
+                }
+                if checked {
+                    last_check = Some((cmd.to_string(), passed, output));
+                    if passed {
+                        if !masked {
+                            verified_after_last_edit = true;
+                        }
+                    } else {
+                        verified_after_last_edit = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let verified = verified_after_last_edit && !last_bash_failed && !has_unfinished_mutating;
+    let summary = last_check.map(|(cmd, passed, output)| format_last_check_summary(&cmd, passed, &output));
+    (verified, summary)
+}
+
+/// Read the author's recorded stats and last verification summary from
+/// `usage.jsonl`, `events.jsonl`, and saved messages. Returns `None` for stats
+/// when usage data is unavailable (e.g. endpoints that omit `usage`) so the
+/// checker falls back to the standard 8-request budget and `medium` effort.
+#[cold]
+#[inline(never)]
+fn collect_author_audit(
     core: &Core,
     author: &str,
     messages: &[open_max_core::types::ChatMessage],
-) -> Option<AuthorStats> {
-    let requests = open_max_core::sessions::load_usage(core, author).len();
-    if requests == 0 {
-        return None;
-    }
+) -> (Option<AuthorStats>, Option<String>) {
     let log = std::fs::read_to_string(
         core.data_dir.join("sessions").join(format!("{author}.events.jsonl")),
     )
     .unwrap_or_default();
+    let (verified_after_last_edit, last_check_summary) = inspect_author_verification(&log, messages);
+    let requests = open_max_core::sessions::load_usage(core, author).len();
+    if requests == 0 {
+        return (None, last_check_summary);
+    }
     let (mut cuts, mut compactions, mut images) = (0usize, 0usize, 0usize);
     for ev in log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
         match ev["type"].as_str() {
@@ -2170,7 +2914,19 @@ fn collect_author_stats(
         })
         .sum();
     images = images.max(msg_images);
-    Some(AuthorStats { requests, cuts, compactions, images })
+    (
+        Some(AuthorStats { requests, cuts, compactions, images, verified_after_last_edit }),
+        last_check_summary,
+    )
+}
+
+#[cfg(test)]
+fn collect_author_stats(
+    core: &Core,
+    author: &str,
+    messages: &[open_max_core::types::ChatMessage],
+) -> Option<AuthorStats> {
+    collect_author_audit(core, author, messages).0
 }
 
 /// Compute the checker's reasoning effort override, or `None` to keep the
@@ -2265,6 +3021,32 @@ impl Drop for CheckerSettingsGuard<'_> {
         settings.max_agent_iterations = self.was_iterations;
         settings.reasoning_effort = self.was_effort;
         settings.max_tokens = self.was_max_tokens;
+    }
+}
+
+/// Temporarily caps `max_agent_iterations` to `min(prev, cap)` for an author
+/// hand-back turn without modifying `reasoning_effort` or `max_tokens`,
+/// restoring the original cap on drop.
+struct HandbackIterationsGuard<'a> {
+    core: &'a Core,
+    was_iterations: usize,
+}
+
+impl<'a> HandbackIterationsGuard<'a> {
+    #[cold]
+    fn enter(core: &'a Core, cap: usize) -> Self {
+        let mut settings = core.settings.lock().unwrap();
+        let was_iterations = settings.max_agent_iterations;
+        settings.max_agent_iterations = was_iterations.clamp(1, cap);
+        Self { core, was_iterations }
+    }
+}
+
+impl Drop for HandbackIterationsGuard<'_> {
+    #[cold]
+    fn drop(&mut self) {
+        let mut settings = self.core.settings.lock().unwrap();
+        settings.max_agent_iterations = self.was_iterations;
     }
 }
 
@@ -2388,6 +3170,7 @@ struct End {
     message: String,
     running: Vec<(i32, String)>,
     author_stats: Option<AuthorStats>,
+    last_check_summary: Option<String>,
 }
 
 #[cold]
@@ -3010,8 +3793,14 @@ fn format_checker_prompt(shown: &str, budget: usize, left: &End) -> String {
     } else {
         format!("\n\nOutside-project files referenced and present:\n{}", left.outside_files.join("\n"))
     };
+    let last_check = match left.last_check_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => format!(
+            "\n\nLast author check (unverified; do not trust as proof, use only to avoid redundant discovery):\n{s}"
+        ),
+        None => String::new(),
+    };
     format!(
-        "{}\nThe request:\n{}\n\nThe paths they created, changed or removed:\n{}{commits}{outside}\n\nWhat changed in their text files, cut short where long:\n{}\n\nTheir final message:\n{}",
+        "{}\nThe request:\n{}\n\nThe paths they created, changed or removed:\n{}{commits}{outside}\n\nWhat changed in their text files, cut short where long:\n{}\n\nTheir final message:\n{}{last_check}",
         RUN.replace("{dir}", shown).replace("{budget}", &budget.to_string()),
         left.task.trim_end(),
         paths,
@@ -3029,10 +3818,10 @@ fn end(core: &Core, root: &Path, skip: &[PathBuf], start: &Start, mark: &Mark, a
     let (paths, commits, diff) = summarize_changes(root, start, &snap.tree);
     let messages = open_max_core::sessions::load_messages(core, author).ok().flatten().unwrap_or_default();
     let outside_files = collect_outside_files(core, root, skip, author, &task, &messages);
-    let author_stats = collect_author_stats(core, author, &messages);
+    let (author_stats, last_check_summary) = collect_author_audit(core, author, &messages);
     let last = messages.iter().rev().find(|m| m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
     let message = cut(last.and_then(|m| m.content.as_deref()).unwrap_or(""), MESSAGE_BYTES);
-    Ok(End { snap, paths, commits, outside_files, diff, task, message, running: mark.running(), author_stats })
+    Ok(End { snap, paths, commits, outside_files, diff, task, message, running: mark.running(), author_stats, last_check_summary })
 }
 
 /// The URLs named in the commands of session `id`, from its event log.
@@ -3248,8 +4037,6 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         }
         Some(Ok(left)) => left,
     };
-    let _ = ensure_private_dir(&dir);
-    eprintln!("openmax: check: a new session checks the work; its files are in {}, the harness's record in {}", dir.display(), kept.display());
     let mut record = json!({ "author_session": author, "paths": left.paths, "left_running": left.running });
     if let Some(commits) = &left.commits {
         record["commits"] = json!(commits);
@@ -3257,6 +4044,21 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     if !left.outside_files.is_empty() {
         record["outside_files"] = json!(left.outside_files);
     }
+    if args.check_options.effort.is_none() && left.outside_files.is_empty() {
+        if let Some(stats) = left.author_stats.filter(|s| s.can_skip_clean_verified()) {
+            record["skipped"] = json!("clean_verified");
+            record["author_requests"] = json!(stats.requests);
+            eprintln!("openmax: check: skipping clean verified short run ({} reqs)", stats.requests);
+            author_cleanup.clean().await;
+            if let Some(cleanup) = start_cleanup.take() {
+                cleanup.clean().await;
+            }
+            save(&kept, &record);
+            return code;
+        }
+    }
+    let _ = ensure_private_dir(&dir);
+    eprintln!("openmax: check: a new session checks the work; its files are in {}, the harness's record in {}", dir.display(), kept.display());
 
     // The checker: one bounded independent turn seeing the request, paths, commits, outside-project files, diff and final message.
     let shown = dir.display().to_string();
@@ -3362,7 +4164,10 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     eprintln!("openmax: check: handing {} objection{} back to the author", failures.len(), if failures.len() == 1 { "" } else { "s" });
     record["handed_back"] = json!(message);
     let held = authors.hold();
-    let mut final_code = run_session(&core, &mut rx, &turn(&args, message, Some(author.clone()), false), None).await;
+    let mut final_code = {
+        let _iterations_guard = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+        run_session(&core, &mut rx, &turn(&args, message, Some(author.clone()), false), None).await
+    };
     Mark::release(held);
     if !crate::signalled() && !failures.is_empty() {
         let (_passed_hb1, still_failing) = last_look(
@@ -3394,7 +4199,10 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                 );
                 record["second_handed_back"] = json!(reverify);
                 let held = authors.hold();
-                final_code = run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone()), false), None).await;
+                final_code = {
+                    let _iterations_guard = HandbackIterationsGuard::enter(&core, REVERIFY_MAX_REQUESTS);
+                    run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone()), false), None).await
+                };
                 Mark::release(held);
                 if !crate::signalled() {
                     let (passed_hb2, still_failing_2) = last_look(
@@ -4422,13 +5230,15 @@ mod tests {
     fn checker_prompt_and_limits_enforce_independent_verification() {
         assert_eq!(MAX_FILES, 50_000);
         assert_eq!(MAX_BYTES, 2u64 << 30);
-        assert_eq!(CHECK_REQUESTS, 6);
-        assert_eq!(CHECK_REQUESTS_FAST, 3);
+        assert_eq!(CHECK_REQUESTS, 8);
+        assert_eq!(CHECK_REQUESTS_FAST, 5);
         assert_eq!(RERUN_LIMIT, Duration::from_secs(120));
         assert!(RUN.contains("unverified claim"), "{RUN}");
         assert!(RUN.contains("do not reuse or trust the author's own test scripts"), "{RUN}");
         assert!(RUN.contains("{budget}-request budget"), "{RUN}");
-        assert!(RUN.contains("ONE comprehensive verification script"), "{RUN}");
+        assert!(RUN.contains("skip redundant directory or file discovery"), "{RUN}");
+        assert!(RUN.contains("In Turn 1, write and run ONE comprehensive verification script"), "{RUN}");
+        assert!(RUN.contains("stop cleanly in Turn 2 when all checks pass"), "{RUN}");
         assert!(RUN.contains("pre-existing test suite"), "{RUN}");
         assert!(RUN.contains("passively reading diffs"), "{RUN}");
         assert!(RUN.contains("never spend turns debugging broken scratch scripts"), "{RUN}");
@@ -4436,6 +5246,10 @@ mod tests {
         assert!(RUN.contains("via bash rather than write_file"), "{RUN}");
         assert!(RUN.contains("git branch or commit names"), "{RUN}");
         assert!(!RUN.contains("speculative"), "{RUN}");
+        assert!(
+            HANDBACK.contains("Fix the root cause directly and re-verify; avoid invasive environment workarounds or broad unrelated rewrites."),
+            "{HANDBACK}"
+        );
         // `{dir}` precedes `{budget}` so prefix matching up to `{dir}` carries no placeholder.
         assert!(RUN.find("{dir}").unwrap() < RUN.find("{budget}").unwrap(), "{RUN}");
     }
@@ -4676,10 +5490,12 @@ mod tests {
             message: "done".into(),
             running: Vec::new(),
             author_stats: None,
+            last_check_summary: None,
         };
         let prompt = format_checker_prompt("/tmp/chk", CHECK_REQUESTS, &end);
         assert!(!prompt.contains("Commits since start:"), "{prompt}");
-        assert!(prompt.contains("6-request budget"), "{prompt}");
+        assert!(!prompt.contains("Last author check"), "{prompt}");
+        assert!(prompt.contains("8-request budget"), "{prompt}");
 
         // Checker mutates source, drops a stray file, and creates a new `.pytest_cache`.
         std::fs::write(dir.join("src/index.ts"), "broken").unwrap();
@@ -4756,11 +5572,17 @@ mod tests {
             message: "committed".into(),
             running: Vec::new(),
             author_stats: None,
+            last_check_summary: Some("Command: cargo test\nStatus: passed\nOutput tail:\nok".into()),
         };
         let prompt = format_checker_prompt("/tmp/chk", CHECK_REQUESTS_FAST, &end);
-        assert!(prompt.contains("3-request budget"), "{prompt}");
+        assert!(prompt.contains("5-request budget"), "{prompt}");
         assert!(prompt.contains("Commits since start:\n") && prompt.contains("feat: update answer"), "{prompt}");
         assert!(prompt.find("Commits since start:").unwrap() < prompt.find("What changed in their text files").unwrap());
+        assert!(
+            prompt.contains("Last author check (unverified; do not trust as proof, use only to avoid redundant discovery):\nCommand: cargo test\nStatus: passed\nOutput tail:\nok"),
+            "{prompt}"
+        );
+        assert!(prompt.find("Their final message:").unwrap() < prompt.find("Last author check").unwrap());
 
         // Per-file git diff fallback recovers diffs even when earlier text was omitted from `start.text`.
         before.text.remove(Path::new("src/lib.rs"));
@@ -4986,13 +5808,36 @@ mod tests {
 
     #[test]
     fn author_stats_and_fast_path_adapt_budget_and_checker_effort() {
-        assert!(AuthorStats { requests: 1, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
-        assert!(AuthorStats { requests: 16, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
-        assert!(!AuthorStats { requests: 0, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
-        assert!(!AuthorStats { requests: 17, cuts: 0, compactions: 0, images: 0 }.is_clean_short());
-        assert!(!AuthorStats { requests: 5, cuts: 1, compactions: 0, images: 0 }.is_clean_short());
-        assert!(!AuthorStats { requests: 5, cuts: 0, compactions: 1, images: 0 }.is_clean_short());
-        assert!(!AuthorStats { requests: 5, cuts: 0, compactions: 0, images: 1 }.is_clean_short());
+        let mk = |requests, cuts, compactions, images, verified_after_last_edit| AuthorStats {
+            requests,
+            cuts,
+            compactions,
+            images,
+            verified_after_last_edit,
+        };
+        // Fast path allows <= 16 requests, 0 cuts/compactions, and <= 4 images.
+        assert!(mk(1, 0, 0, 0, false).is_clean_short());
+        assert!(mk(16, 0, 0, 0, false).is_clean_short());
+        assert!(mk(5, 0, 0, 1, false).is_clean_short());
+        assert!(mk(5, 0, 0, 4, false).is_clean_short());
+        assert!(!mk(0, 0, 0, 0, false).is_clean_short());
+        assert!(!mk(17, 0, 0, 0, false).is_clean_short());
+        assert!(!mk(5, 1, 0, 0, false).is_clean_short());
+        assert!(!mk(5, 0, 1, 0, false).is_clean_short());
+        assert!(!mk(5, 0, 0, 5, false).is_clean_short());
+
+        // Zero-cost clean-verified skip requires 3..=16 requests, 0 cuts/compactions, <= 4 images, and post-edit verification.
+        assert!(mk(3, 0, 0, 0, true).can_skip_clean_verified());
+        assert!(mk(4, 0, 0, 1, true).can_skip_clean_verified());
+        assert!(mk(10, 0, 0, 4, true).can_skip_clean_verified());
+        assert!(mk(11, 0, 0, 0, true).can_skip_clean_verified());
+        assert!(mk(16, 0, 0, 4, true).can_skip_clean_verified());
+        assert!(!mk(2, 0, 0, 0, true).can_skip_clean_verified());
+        assert!(!mk(17, 0, 0, 0, true).can_skip_clean_verified());
+        assert!(!mk(5, 0, 0, 0, false).can_skip_clean_verified());
+        assert!(!mk(5, 1, 0, 0, true).can_skip_clean_verified());
+        assert!(!mk(5, 0, 1, 0, true).can_skip_clean_verified());
+        assert!(!mk(5, 0, 0, 5, true).can_skip_clean_verified());
 
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let data = std::env::temp_dir().join(format!("openmax-check-stats-{}-{nanos}", std::process::id()));
@@ -5033,10 +5878,10 @@ mod tests {
             },
         );
         let clean = collect_author_stats(&core, &sid, &[]).expect("usage recorded");
-        assert_eq!(clean, AuthorStats { requests: 1, cuts: 0, compactions: 0, images: 0 });
+        assert_eq!(clean, mk(1, 0, 0, 0, false));
         assert!(clean.is_clean_short());
 
-        // Cut, compaction, and image events each mark the author turn risky (disabling fast path).
+        // Cut and compaction events mark the author turn risky (disabling fast path).
         let events_path = data.join("sessions").join(format!("{sid}.events.jsonl"));
         std::fs::write(
             &events_path,
@@ -5049,10 +5894,123 @@ mod tests {
         )
         .unwrap();
         let risky = collect_author_stats(&core, &sid, &[]).expect("usage recorded");
-        assert_eq!(risky, AuthorStats { requests: 1, cuts: 1, compactions: 1, images: 1 });
+        assert_eq!(risky, mk(1, 1, 1, 1, false));
         assert!(!risky.is_clean_short());
 
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn author_verification_extraction_tracks_post_edit_checks_and_bounds_summary() {
+        let ev_pair = |id: &str, name: &str, args: Value, ok: bool, output: &str| {
+            format!(
+                "{}\n{}\n",
+                json!({"type": "tool_start", "call_id": id, "name": name, "args": args}),
+                json!({"type": "tool_end", "call_id": id, "ok": ok, "output": output}),
+            )
+        };
+
+        // 1. Edit followed by passing non-inspect bash check -> verified + summary captured.
+        let passing_log = format!(
+            "{}{}",
+            ev_pair("c1", "write_file", json!({"path": "app.py", "content": "x=1"}), true, "wrote app.py"),
+            ev_pair("c2", "bash", json!({"command": "pytest -q"}), true, "3 passed in 0.12s\n"),
+        );
+        let (verified, summary) = inspect_author_verification(&passing_log, &[]);
+        assert!(verified, "passing post-edit pytest must mark verified");
+        let summary = summary.expect("last check summary present");
+        assert!(summary.contains("Command: pytest -q"), "{summary}");
+        assert!(summary.contains("Status: passed"), "{summary}");
+        assert!(summary.contains("3 passed in 0.12s"), "{summary}");
+
+        // 2. Trailing shallow inspect (`git status`) after passing check preserves verified + summary.
+        let with_status = format!(
+            "{passing_log}{}",
+            ev_pair("c3", "bash", json!({"command": "git status"}), true, "On branch main\n"),
+        );
+        let (verified, summary) = inspect_author_verification(&with_status, &[]);
+        assert!(verified, "passing git status after check must keep verified");
+        assert!(summary.as_deref().is_some_and(|s| s.contains("Command: pytest -q")), "{summary:?}");
+
+        // 3. Edit followed ONLY by shallow inspect (`cat`) or pure bash edit -> unverified, no check summary.
+        let inspect_only = format!(
+            "{}{}",
+            ev_pair("c1", "write_file", json!({"path": "out.txt", "content": "one\n"}), true, "wrote out.txt"),
+            ev_pair("c2", "bash", json!({"command": "cat out.txt"}), true, "one\n"),
+        );
+        assert_eq!(inspect_author_verification(&inspect_only, &[]), (false, None));
+        let pure_bash_edit = ev_pair("c1", "bash", json!({"command": "printf 'one\\n' > out.txt"}), true, "");
+        assert_eq!(inspect_author_verification(&pure_bash_edit, &[]), (false, None));
+
+        // 4. Trailing edit after a passing check invalidates verification.
+        let edit_after_check = format!(
+            "{passing_log}{}",
+            ev_pair("c3", "edit_file", json!({"path": "app.py", "edits": []}), true, "edited"),
+        );
+        let (verified, summary) = inspect_author_verification(&edit_after_check, &[]);
+        assert!(!verified, "edit after check must invalidate verification");
+        assert!(summary.is_some(), "last check summary still available for checker");
+
+        // 5. Trailing failing bash (even shallow inspect) invalidates verification.
+        let fail_after_check = format!(
+            "{passing_log}{}",
+            ev_pair("c3", "bash", json!({"command": "cat missing.txt"}), false, "exit code 1\ncat: missing.txt: No such file\n"),
+        );
+        assert!(!inspect_author_verification(&fail_after_check, &[]).0);
+
+        // 6. Failing check command records Status: failed and keeps verified = false.
+        let failing_check = format!(
+            "{}{}",
+            ev_pair("c1", "write_file", json!({"path": "app.py", "content": "x=1"}), true, "ok"),
+            ev_pair("c2", "bash", json!({"command": "pytest -q"}), false, "exit code 1\nFAILED test_core\n"),
+        );
+        let (verified, summary) = inspect_author_verification(&failing_check, &[]);
+        assert!(!verified);
+        let summary = summary.expect("failed check summary recorded");
+        assert!(summary.contains("Status: failed") && summary.contains("FAILED test_core"), "{summary}");
+
+        // 7. Masked checks (`|| true`, non-failfast `; echo`, pipe without pipefail) do not mark verified,
+        // while `set -o pipefail; pytest | tail -n 5` does.
+        for masked_cmd in ["pytest || true", "diff a b; echo done", "pytest | tail -n 10"] {
+            let log = format!(
+                "{}{}",
+                ev_pair("c1", "write_file", json!({"path": "a", "content": "1"}), true, "ok"),
+                ev_pair("c2", "bash", json!({"command": masked_cmd}), true, "ok\n"),
+            );
+            assert!(!inspect_author_verification(&log, &[]).0, "masked check must not verify: {masked_cmd}");
+        }
+        let pipefail_log = format!(
+            "{}{}",
+            ev_pair("c1", "write_file", json!({"path": "a", "content": "1"}), true, "ok"),
+            ev_pair("c2", "bash", json!({"command": "set -o pipefail; pytest | tail -n 5"}), true, "5 passed\n"),
+        );
+        assert!(inspect_author_verification(&pipefail_log, &[]).0);
+
+        // 8. Messages-only fallback works when events log has no paired tool events, and long command/output are bounded.
+        let long_cmd = format!("python3 -c '{}'", "a".repeat(300));
+        let long_out = format!("{}TAIL_MARKER_END", "x".repeat(900));
+        let msgs = vec![
+            open_max_core::types::ChatMessage::assistant(
+                None,
+                Some(vec![open_max_core::types::ToolCall {
+                    id: "m1".into(),
+                    kind: "function".into(),
+                    function: open_max_core::types::ToolCallFunction {
+                        name: "bash".into(),
+                        arguments: json!({"command": long_cmd}).to_string(),
+                    },
+                    extra_content: None,
+                }]),
+            ),
+            open_max_core::types::ChatMessage::tool("m1", long_out),
+        ];
+        let (verified, summary) = inspect_author_verification("", &msgs);
+        assert!(verified, "messages fallback detects passing check");
+        let summary = summary.expect("summary present");
+        let cmd_line = summary.lines().next().unwrap();
+        assert!(cmd_line.starts_with("Command: ") && cmd_line.ends_with("..."), "{cmd_line}");
+        assert!(cmd_line.chars().count() <= "Command: ".len() + LAST_CHECK_CMD_CHARS + 3, "{cmd_line}");
+        assert!(summary.contains("...\n") && summary.ends_with("TAIL_MARKER_END"), "{summary}");
     }
 
     /// Graphify finding: when opening the recovery session fails, clean-slate
@@ -5457,6 +6415,64 @@ mod tests {
             assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn handback_iterations_guard_caps_and_restores_without_touching_effort_or_max_tokens() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let data = std::env::temp_dir().join(format!("openmax-hb-guard-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.max_agent_iterations = 300;
+            s.reasoning_effort = Some(ReasoningEffort::High);
+            s.max_tokens = 12_000;
+        }
+
+        // Hand-back #1 caps max_agent_iterations at HANDBACK_MAX_REQUESTS (16) while leaving effort/max_tokens untouched.
+        {
+            let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+            let s = core.settings.lock().unwrap();
+            assert_eq!(s.max_agent_iterations, HANDBACK_MAX_REQUESTS);
+            assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
+            assert_eq!(s.max_tokens, 12_000);
+        }
+        {
+            let s = core.settings.lock().unwrap();
+            assert_eq!(s.max_agent_iterations, 300);
+            assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
+            assert_eq!(s.max_tokens, 12_000);
+        }
+
+        // Hand-back #2 (reverify) caps max_agent_iterations at REVERIFY_MAX_REQUESTS (8) and restores on drop.
+        {
+            let _g = HandbackIterationsGuard::enter(&core, REVERIFY_MAX_REQUESTS);
+            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, REVERIFY_MAX_REQUESTS);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 300);
+
+        // Smaller user cap is preserved (`min(user_cap, cap)`) and restored on drop.
+        core.settings.lock().unwrap().max_agent_iterations = 12;
+        {
+            let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 12);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 12);
+        {
+            let _g = HandbackIterationsGuard::enter(&core, REVERIFY_MAX_REQUESTS);
+            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, REVERIFY_MAX_REQUESTS);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 12);
+
+        core.settings.lock().unwrap().max_agent_iterations = 5;
+        {
+            let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 5);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 5);
 
         let _ = std::fs::remove_dir_all(data);
     }

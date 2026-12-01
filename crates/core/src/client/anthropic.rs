@@ -217,8 +217,12 @@ fn complete(blocks: Vec<Value>, reason: &str, usage: Value) -> Result<Completion
     if reason == "tool_use" && reply.tool_calls.is_empty() {
         return Err("Messages stopped for tool use without a call".into());
     }
-    if reason != "tool_use" && !reply.tool_calls.is_empty() {
+    let is_cut = matches!(reason, "max_tokens" | "model_context_window_exceeded");
+    if reason != "tool_use" && !is_cut && !reply.tool_calls.is_empty() {
         return Err("Messages returned tool calls without a tool-use stop".into());
+    }
+    if is_cut && !reply.tool_calls.is_empty() {
+        reply.calls_complete = true;
     }
     if blocks.iter().any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
         reply.reasoning_details = Some(serde_json::value::to_raw_value(&blocks).map_err(|_| "invalid Messages reasoning")?);
@@ -413,9 +417,10 @@ pub(super) async fn read(
                     }
                     Some("message_delta") => {
                         let stop = event["delta"]["stop_reason"].as_str();
-                        // A cut can end inside a block with no content_block_stop: keep its text; no call from a cut reply runs.
+                        // A cut can end inside a block with no content_block_stop: keep its text and any already-closed
+                        // tool_use blocks (validated at content_block_stop), dropping only unclosed trailing blocks.
                         if started && matches!(stop, Some("max_tokens" | "model_context_window_exceeded")) {
-                            blocks.retain_mut(|b| { b.closed |= b.value["type"] == "text"; b.closed && b.value["type"] != "tool_use" });
+                            blocks.retain_mut(|b| { b.closed |= b.value["type"] == "text"; b.closed });
                         }
                         if !started || blocks.iter().any(|b| !b.closed) {
                             return Err("Messages ended with an open block".into());

@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::{
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -196,6 +196,10 @@ pub enum IdleWatch {
     AfterIdle(Duration),
     /// Watch only after a new kernel memory kill in the launch cgroup.
     AfterMemoryKill,
+    /// Fast watch after a new kernel memory kill in the launch cgroup, plus a
+    /// conservative fallback after `Duration` of total silence/inactivity
+    /// without timed or socket waits.
+    AfterMemoryKillOrIdle(Duration),
 }
 
 pub(crate) enum Termination {
@@ -629,6 +633,7 @@ async fn drain_stream<R>(
     name: &'static str,
     stop: Arc<CancelToken>,
     progress: Option<Arc<Progress>>,
+    output_bytes: Option<Arc<AtomicU64>>,
 ) -> io::Result<FinishedStream>
 where
     R: AsyncRead + Unpin,
@@ -646,6 +651,9 @@ where
                         p.saw(&[], &mut mid, true);
                     }
                     return buffered.finish().await;
+                }
+                if let Some(counter) = &output_bytes {
+                    counter.fetch_add(count as u64, Ordering::Relaxed);
                 }
                 buffered.push(&chunk[..count]).await;
                 due = progress.as_ref().and_then(|p| p.saw(&chunk[..count], &mut mid, false));
@@ -1020,7 +1028,7 @@ pub(crate) async fn run_process_watching(
     hold_before_exec(&mut command);
 
     let memory = match request.idle_watch {
-        IdleWatch::AfterMemoryKill if cfg!(target_os = "linux") => memory_kill_counter(),
+        IdleWatch::AfterMemoryKill | IdleWatch::AfterMemoryKillOrIdle(_) if cfg!(target_os = "linux") => memory_kill_counter(),
         _ => None,
     };
     let (mut child, group) = GroupGuard::spawn(&mut command)?;
@@ -1030,9 +1038,10 @@ pub(crate) async fn run_process_watching(
     let stderr = child.stderr.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stderr pipe unavailable")))?;
 
     let drain_stop = Arc::new(CancelToken::default());
+    let output_bytes = Arc::new(AtomicU64::new(0));
     let progress = progress.map(Arc::new);
-    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone()));
-    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress));
+    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone(), Some(output_bytes.clone())));
+    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress, Some(output_bytes.clone())));
     let stdin_task = match request.stdin {
         StdinMode::Null => None,
         StdinMode::Bytes(bytes) => child.stdin.take().map(|mut stdin| {
@@ -1049,7 +1058,7 @@ pub(crate) async fn run_process_watching(
     };
 
     let (termination, left_running, mut detached_pids, woke_sleep) =
-        supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit).await?;
+        supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit, &output_bytes).await?;
     group.settled();
     if let Some(tag) = call_tag.as_deref() {
         detached_pids.extend(detached_with_tag(tag, leader_start));
@@ -1209,20 +1218,38 @@ async fn supervise_child(
     (idle_watch, memory): (IdleWatch, Option<(PathBuf, u64)>),
     cancel: &CancelToken,
     wake_on_exit: Vec<(u32, u64)>,
+    output_bytes: &AtomicU64,
 ) -> Result<(Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>), ProcessError> {
     let stuck = async {
-        let Some(pid) = pid else { return std::future::pending().await };
-        let after = match (idle_watch, memory) {
-            (IdleWatch::AfterIdle(after), _) => after,
+        let Some(pid) = pid else { return std::future::pending::<(Duration, Vec<String>, bool)>().await };
+        match (idle_watch, memory) {
+            (IdleWatch::AfterIdle(after), _) => {
+                let (idle, running) = watch_for_stuck(pid, after, false, output_bytes).await;
+                (idle, running, false)
+            }
             (IdleWatch::AfterMemoryKill, Some((path, before))) => {
-                while !read_memory_kills(&path).is_some_and(|now| now > before) {
-                    tokio::time::sleep(timeout_secs(5)).await;
+                wait_for_memory_kill(&path, before).await;
+                let (idle, running) = watch_for_stuck(pid, timeout_secs(60), false, output_bytes).await;
+                (idle, running, true)
+            }
+            (IdleWatch::AfterMemoryKillOrIdle(after), mem) => {
+                let mem_watch = async {
+                    let Some((path, before)) = mem else { return std::future::pending().await };
+                    wait_for_memory_kill(&path, before).await;
+                    let (idle, running) = watch_for_stuck(pid, timeout_secs(30), false, output_bytes).await;
+                    (idle, running, true)
+                };
+                let idle_fallback = async {
+                    let (idle, running) = watch_for_stuck(pid, after, true, output_bytes).await;
+                    (idle, running, false)
+                };
+                tokio::select! {
+                    res = mem_watch => res,
+                    res = idle_fallback => res,
                 }
-                timeout_secs(60)
             }
             _ => std::future::pending().await,
-        };
-        watch_for_stuck(pid, after).await
+        }
     };
     let woke_sleep = AtomicI32::new(0);
     let watch_detached = async {
@@ -1240,7 +1267,7 @@ async fn supervise_child(
         }
         _ = cancel.cancelled() => Termination::Cancelled,
         _ = tokio::time::sleep(timeout) => Termination::TimedOut,
-        (idle, running) = stuck => Termination::Stuck { idle, running, after_memory_kill: idle_watch == IdleWatch::AfterMemoryKill },
+        (idle, running, after_memory_kill) = stuck => Termination::Stuck { idle, running, after_memory_kill },
         _ = watch_detached => unreachable!(),
     };
     if let (Some(leader), Termination::TimedOut | Termination::Stuck { .. }) = (pid, &termination) {
@@ -1248,6 +1275,12 @@ async fn supervise_child(
     }
     terminate_process_group(child, pid).await?;
     Ok((termination, None, Vec::new(), None))
+}
+
+async fn wait_for_memory_kill(path: &Path, before: u64) {
+    while !read_memory_kills(path).is_some_and(|now| now > before) {
+        tokio::time::sleep(timeout_secs(5)).await;
+    }
 }
 
 #[inline(never)]
@@ -1287,40 +1320,92 @@ fn read_memory_kills(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
 
-/// Resolves once the processes of the session `session` leads have used no CPU, read or written nothing and had no thread in a
-/// wait with a deadline (`sleep 300` is a wait asked for) for `after`, sampled every twelfth of it; returns how long and what still ran.
-async fn watch_for_stuck(session: u32, after: Duration) -> (Duration, Vec<String>) {
+/// Resolves once the processes of the session `session` leads have emitted no stdout/stderr bytes,
+/// used no CPU, read or written nothing, and had no thread in a protected wait (`timed_wait`, plus
+/// socket/network/futex/poll/hrtimer waits when `conservative` is true) for `after`, sampled every
+/// twelfth of it; returns how long and what still ran.
+async fn watch_for_stuck(session: u32, after: Duration, conservative: bool, output_bytes: &AtomicU64) -> (Duration, Vec<String>) {
     let (sample, mut last, mut idle) = ((after / 12).clamp(Duration::from_millis(50), Duration::from_secs(5)), None, Duration::ZERO);
     loop {
         tokio::time::sleep(sample).await;
-        let now = tokio::task::spawn_blocking(move || session_activity(session)).await.ok().flatten();
-        idle = match (&now, &last) { (Some((now, false, _)), Some((last, _, _))) if now == last => idle + sample, _ => Duration::ZERO };
-        if idle >= after { return (idle, now.map(|n| n.2).unwrap_or_default()) }
-        last = now;
+        let bytes = output_bytes.load(Ordering::Relaxed);
+        let now = tokio::task::spawn_blocking(move || session_activity(session, conservative)).await.ok().flatten();
+        let snap = now.map(|(counters, protected, running)| ((counters, bytes), protected, running));
+        idle = match (&snap, &last) { (Some((now, false, _)), Some((last, _, _))) if now == last => idle + sample, _ => Duration::ZERO };
+        if idle >= after { return (idle, snap.map(|n| n.2).unwrap_or_default()) }
+        last = snap;
     }
 }
 
 type Activity = Option<(Vec<(u32, u64, u64, u64)>, bool, Vec<String>)>;
 /// Per process of the session, zombies too, in pid order: its threads' CPU ns (`schedstat`) and its `io` rchar and wchar; whether a
-/// thread is in a wait with a deadline ([`timed_wait`]); and each one's `name (pid)`. `None` when any of it cannot be read.
+/// thread is in a protected wait ([`timed_wait`], or [`conservative_wait`] when `conservative`); and each one's `name (pid)`. `None` when any of it cannot be read.
 #[cfg(target_os = "linux")]
-fn session_activity(session: u32) -> Activity {
+fn session_activity(session: u32, conservative: bool) -> Activity {
     let read = |p: PathBuf| std::fs::read_to_string(p).ok();
     let mut pids: Vec<(u32, String)> = std::fs::read_dir("/proc").ok()?.flatten().filter_map(|e| { let stat = read(e.path().join("stat"))?; matches!(stat_group(&stat), Some((_, of, _)) if of == session).then_some((e.file_name().to_str()?.parse().ok()?, stat)) }).collect();
     pids.sort_unstable_by_key(|p| p.0);
-    let (mut counters, mut timed, mut running) = (Vec::new(), false, Vec::new());
+    let (mut counters, mut protected, mut running) = (Vec::new(), false, Vec::new());
     for (pid, stat) in pids {
         let (dir, mut cpu) = (Path::new("/proc").join(pid.to_string()), 0);
         let io = read(dir.join("io"))?;
         let field = |key| io.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok());
         for task in std::fs::read_dir(dir.join("task")).ok()?.flatten().map(|t| t.path()) {
             cpu += read(task.join("schedstat"))?.split_whitespace().next()?.parse::<u64>().ok()?;
-            timed |= timed_wait(&read(task.join("syscall"))?);
+            let syscall = read(task.join("syscall"))?;
+            let wchan = read(task.join("wchan")).unwrap_or_default();
+            protected |= if conservative {
+                conservative_wait(&wchan, &syscall)
+            } else {
+                wchan.trim() != "do_signal_stop" && timed_wait(&syscall)
+            };
         }
         counters.push((pid, cpu, field("rchar:")?, field("wchar:")?));
         running.push(format!("{} ({pid})", stat.split_once('(').and_then(|(_, r)| r.rsplit_once(')')).map_or("?", |n| n.0)));
     }
-    (!counters.is_empty()).then_some((counters, timed, running))
+    (!counters.is_empty()).then_some((counters, protected, running))
+}
+
+/// True when a thread is in a legitimate timed, network/socket, poll, or futex wait
+/// that the conservative always-on watchdog must not interrupt. Stopped tasks (`SIGSTOP`)
+/// return false even if their interrupted syscall slot holds a sleep/poll syscall.
+#[cfg(target_os = "linux")]
+fn conservative_wait(wchan: &str, syscall_line: &str) -> bool {
+    let w = wchan.trim();
+    if w == "do_signal_stop" {
+        return false;
+    }
+    if timed_wait(syscall_line) {
+        return true;
+    }
+    const WCHANS: &[&str] = &[
+        "tcp_recvmsg",
+        "sk_wait_data",
+        "unix_stream_read_generic",
+        "unix_dgram_recvmsg",
+        "inet_csk_accept",
+        "poll",
+        "ep_poll",
+        "select",
+        "hrtimer",
+        "futex_wait_queue",
+        "futex_do_wait",
+    ];
+    if WCHANS.iter().any(|pat| w.contains(pat)) {
+        return true;
+    }
+    const SOCK_SYSCALLS: &[u64] = if cfg!(target_arch = "x86_64") {
+        &[42, 43, 45, 47, 288, 299]
+    } else if cfg!(target_arch = "aarch64") {
+        &[202, 203, 207, 212, 242, 243]
+    } else {
+        &[]
+    };
+    syscall_line
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|n| SOCK_SYSCALLS.contains(&n))
 }
 
 /// A `/proc/<pid>/task/<tid>/syscall` line of a thread blocked in nanosleep, or in select, poll, epoll or futex given a timeout:
@@ -1335,7 +1420,7 @@ fn timed_wait(line: &str) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn session_activity(_: u32) -> Activity { None }
+fn session_activity(_: u32, _: bool) -> Activity { None }
 
 /// Add newly detached `(pid, start_time)` entries, prune exited or reused pids,
 /// and return the live snapshot.
@@ -2604,12 +2689,58 @@ mod tests {
         let (mut child, group) = GroupGuard::spawn(&mut command).unwrap();
         let pid = child.id();
         let cancel = CancelToken::default();
+        let output_bytes = AtomicU64::new(0);
         let supervise = supervise_child(&mut child, pid, Duration::from_secs(10),
-            (IdleWatch::AfterMemoryKill, Some((counter.clone(), 3))), &cancel, Vec::new());
+            (IdleWatch::AfterMemoryKill, Some((counter.clone(), 3))), &cancel, Vec::new(), &output_bytes);
         tokio::pin!(supervise);
         assert!(tokio::time::timeout(Duration::from_secs(1), &mut supervise).await.is_err());
         assert!(dir.join("fifo").exists());
         set(4);
+        let (termination, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
+        assert!(matches!(termination, Termination::Stuck { after_memory_kill: true, running, .. }
+            if running.iter().any(|name| name.starts_with("cat ("))));
+        group.settled();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn memory_kill_or_idle_triggers_fast_on_oom_and_protects_socket_waits() {
+        assert!(!conservative_wait("anon_pipe_read", "0 0x0 0x1 0x2"));
+        assert!(!conservative_wait("wait_for_partner", "257 0x1 0x2"));
+        assert!(!conservative_wait("do_signal_stop", "230 0x0 0x0 0x7ffe19ee9ce0"));
+        assert!(conservative_wait("tcp_recvmsg", "0 0x0"));
+        assert!(conservative_wait("sk_wait_data", "0 0x0"));
+        assert!(conservative_wait("unix_stream_read_generic", "0 0x0"));
+        assert!(conservative_wait("ep_poll", "0 0x0"));
+        assert!(conservative_wait("hrtimer_nanosleep", "0 0x0"));
+        assert!(conservative_wait("futex_wait_queue", "0 0x0"));
+        assert!(conservative_wait("wait_woken", if cfg!(target_arch = "aarch64") { "207 0x3" } else { "45 0x3" }));
+
+        let _second = short_seconds(Duration::from_millis(10));
+        let dir = std::env::temp_dir().join(format!("openmax-oom-or-idle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let counter = dir.join("memory.events");
+        std::fs::write(&counter, "oom_kill 5\n").unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&dir).args(["-c", "mkfifo fifo && exec cat fifo"]).kill_on_drop(true);
+        configure_process_group(command.as_std_mut(), true);
+        let (mut child, group) = GroupGuard::spawn(&mut command).unwrap();
+        let pid = child.id();
+        let cancel = CancelToken::default();
+        let output_bytes = AtomicU64::new(0);
+        let supervise = supervise_child(
+            &mut child,
+            pid,
+            Duration::from_secs(10),
+            (IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(60)), Some((counter.clone(), 5))),
+            &cancel,
+            Vec::new(),
+            &output_bytes,
+        );
+        tokio::pin!(supervise);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut supervise).await.is_err());
+        std::fs::write(&counter, "oom_kill 6\n").unwrap();
         let (termination, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
         assert!(matches!(termination, Termination::Stuck { after_memory_kill: true, running, .. }
             if running.iter().any(|name| name.starts_with("cat ("))));
@@ -4055,6 +4186,7 @@ mod tests {
             },
             "stdout",
             stop.clone(),
+            None,
             None,
         ));
         writer.write_all(b"partial").await.unwrap();

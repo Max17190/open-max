@@ -736,13 +736,20 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // raising the baseline and ceiling to 37,569. Multi-span subrange SHA-256
     // `ReadCache` kept warm across `bash`, partial `read_file` EOF trailers,
     // tighter read/grep/image caps, and inline spill-preview failure highlights
-    // add 204 lines, raising the baseline and ceiling to 37,773.
-    const BASELINE: usize = 37_773;
+    // add 204 lines, raising the baseline and ceiling to 37,773. HTTP 400
+    // image-refusal `reserve_only` latch fix, PNG `IDAT` / JPEG `SOS`
+    // integrity pre-validation, 180 s idle/OOM stuck-command watch, 502/503/504
+    // gateway retry resilience (`GATEWAY_ATTEMPTS = 14`), per-image Chat
+    // labels, completed-call preservation on `max_tokens` cuts, Responses low
+    // text verbosity for GPT-5/6, and base64 `encrypted_content` discounting
+    // add 247 lines (net of compacting `tool_schemas()`), raising the baseline
+    // and ceiling to 38,020.
+    const BASELINE: usize = 38_020;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 37_773;
+    const CEILING: usize = 38_020;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
