@@ -77,14 +77,22 @@ const CHECK_REQUESTS: usize = 8;
 const CHECK_REQUESTS_FAST: usize = 5;
 const FAST_PATH_MAX_AUTHOR_REQUESTS: usize = 16;
 const FAST_PATH_MAX_IMAGES: usize = 4;
-/// Author-request range eligible for skipping `--second-look` when the turn is
-/// clean, has no outside-project deliverables, and passed a post-edit check.
+/// Minimum author requests eligible for skipping `--second-look` when the turn
+/// is clean (zero cuts/compactions, no outside-project deliverables, zero images
+/// past 16 requests or `<= 4` on short runs, passing unmasked post-edit check,
+/// and no caveats in the author's summary or last check output).
 const CLEAN_VERIFIED_MIN_REQUESTS: usize = 3;
-const CLEAN_VERIFIED_MAX_REQUESTS: usize = 16;
 /// Request caps for author hand-back #1 and deterministic re-verify hand-back #2
 /// so a surgical fix never turns into an unbounded rewrite spiral.
-const HANDBACK_MAX_REQUESTS: usize = 10;
+const HANDBACK_MAX_REQUESTS: usize = 8;
 const REVERIFY_MAX_REQUESTS: usize = 8;
+/// Cumulative output-token budget across author hand-back turns (`16_384`), plus
+/// the pinned per-request `max_tokens` ceiling (distinct from
+/// `Settings::default().max_tokens == 4_096` so `providers::reply_asks` stays
+/// pinned and prevents 24k+ per-request runaway hand-back output).
+const HANDBACK_MAX_OUTPUT_TOKENS: u64 = 16_384;
+const HANDBACK_MAX_TOKENS: usize = HANDBACK_MAX_OUTPUT_TOKENS as usize;
+const HANDBACK_MIN_MAX_TOKENS: usize = 2_048;
 /// Character caps for the last author verification summary shown to the checker.
 const LAST_CHECK_CMD_CHARS: usize = 200;
 const LAST_CHECK_OUTPUT_CHARS: usize = 600;
@@ -2146,6 +2154,7 @@ struct AuthorStats {
     compactions: usize,
     images: usize,
     verified_after_last_edit: bool,
+    reported_no_caveats: bool,
 }
 
 impl AuthorStats {
@@ -2159,14 +2168,303 @@ impl AuthorStats {
     }
 
     #[cold]
-    fn can_skip_clean_verified(&self) -> bool {
-        self.requests >= CLEAN_VERIFIED_MIN_REQUESTS
-            && self.requests <= CLEAN_VERIFIED_MAX_REQUESTS
+    fn can_skip_clean_verified(
+        &self,
+        effort: Option<Option<ReasoningEffort>>,
+        outside_files: &[String],
+    ) -> bool {
+        let images_ok = if self.requests <= FAST_PATH_MAX_AUTHOR_REQUESTS {
+            self.images <= FAST_PATH_MAX_IMAGES
+        } else {
+            self.images == 0
+        };
+        effort.is_none()
+            && outside_files.is_empty()
+            && self.requests >= CLEAN_VERIFIED_MIN_REQUESTS
             && self.cuts == 0
             && self.compactions == 0
-            && self.images <= FAST_PATH_MAX_IMAGES
+            && images_ok
             && self.verified_after_last_edit
+            && self.reported_no_caveats
     }
+}
+
+#[cold]
+fn is_caveat_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cold]
+fn is_zero_token(tok: &str) -> bool {
+    !tok.is_empty() && tok.bytes().all(|b| b == b'0')
+}
+
+#[cold]
+fn is_nonzero_int_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.bytes().all(|b| b.is_ascii_digit())
+        && tok.bytes().any(|b| b != b'0')
+}
+
+/// Read up to three whitespace-separated word tokens immediately preceding
+/// `pos` within the same clause (stopping at punctuation/newline delimiters),
+/// returned nearest-first `(prev1, prev2, prev3)`.
+#[cold]
+fn prev_clause_tokens(s: &str, pos: usize) -> (Option<&str>, Option<&str>, Option<&str>) {
+    let bytes = s.as_bytes();
+    let mut i = pos;
+    let read_prev = |idx: &mut usize| -> Option<&str> {
+        while *idx > 0 && matches!(bytes[*idx - 1], b' ' | b'\t') {
+            *idx -= 1;
+        }
+        let end = *idx;
+        while *idx > 0 && is_caveat_word_byte(bytes[*idx - 1]) {
+            *idx -= 1;
+        }
+        (*idx < end).then(|| &s[*idx..end])
+    };
+    let prev1 = read_prev(&mut i);
+    let prev2 = if prev1.is_some() { read_prev(&mut i) } else { None };
+    let prev3 = if prev2.is_some() { read_prev(&mut i) } else { None };
+    (prev1, prev2, prev3)
+}
+
+/// True when `pos` (start of a failure/caveat token) is immediately negated or
+/// zero-counted in the same clause, e.g. `0 failed`, `0 tests failed`,
+/// `no errors`, `no failing`, `without error`, or `not broken`.
+#[cold]
+fn has_zero_or_negation_prefix(s: &str, pos: usize) -> bool {
+    let is_neg = |w: &str| {
+        is_zero_token(w) || matches!(w, "no" | "zero" | "none" | "not" | "without" | "never")
+    };
+    let is_unit = |w: &str| {
+        matches!(
+            w,
+            "test"
+                | "tests"
+                | "check"
+                | "checks"
+                | "case"
+                | "cases"
+                | "spec"
+                | "specs"
+                | "suite"
+                | "suites"
+                | "assertion"
+                | "assertions"
+                | "item"
+                | "items"
+                | "task"
+                | "tasks"
+                | "step"
+                | "steps"
+                | "build"
+                | "builds"
+                | "lint"
+                | "type"
+                | "compile"
+                | "runtime"
+                | "syntax"
+                | "validation"
+        )
+    };
+    let (prev1, prev2, _) = prev_clause_tokens(s, pos);
+    prev1.is_some_and(is_neg) || (prev1.is_some_and(is_unit) && prev2.is_some_and(is_neg))
+}
+
+/// True when `end` (right after a keyword such as `failed`, `skipped`, `error:`,
+/// or `errors:`) is followed by a zero/none count value like `: 0`, `=0`, `(0)`,
+/// `="0"`, or `: none`.
+#[cold]
+fn has_zero_or_none_suffix(s: &str, end: usize, after_colon: bool) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = end;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if !after_colon {
+        if i >= bytes.len() || !matches!(bytes[i], b':' | b'=' | b'(') {
+            return false;
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && is_caveat_word_byte(bytes[i]) {
+        i += 1;
+    }
+    if start == i {
+        return false;
+    }
+    let val = &s[start..i];
+    is_zero_token(val) || matches!(val, "none" | "false")
+}
+
+/// True when `end` is followed by a nonzero count assignment such as `: 2`,
+/// `=3`, `="2"`, or `(1)`.
+#[cold]
+fn has_nonzero_assignment_suffix(s: &str, end: usize) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = end;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() || !matches!(bytes[i], b':' | b'=' | b'(') {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && is_caveat_word_byte(bytes[i]) {
+        i += 1;
+    }
+    is_nonzero_int_token(&s[start..i])
+}
+
+#[cold]
+#[inline(never)]
+fn text_has_caveat(text: &str, is_final_message: bool) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    let left_boundary = |at: usize| at == 0 || !is_caveat_word_byte(bytes[at - 1]);
+    let right_boundary = |end: usize| end == bytes.len() || !is_caveat_word_byte(bytes[end]);
+
+    // 1. Word-boundary failure/skip/broken words with zero/negation exclusions.
+    for word in ["failed", "failing", "skipped", "broken"] {
+        for (at, _) in lower.match_indices(word) {
+            let end = at + word.len();
+            if left_boundary(at)
+                && right_boundary(end)
+                && !has_zero_or_negation_prefix(&lower, at)
+                && !has_zero_or_none_suffix(&lower, end, false)
+            {
+                return true;
+            }
+        }
+    }
+
+    // 2. Explicit `error:` / `errors:` markers (excluding Rust `::` paths and zero/none values).
+    for kw in ["error:", "errors:"] {
+        for (at, _) in lower.match_indices(kw) {
+            let end = at + kw.len();
+            let left_ok = left_boundary(at) && (at == 0 || bytes[at - 1] != b':');
+            let right_ok = end == bytes.len() || bytes[end] != b':';
+            if left_ok
+                && right_ok
+                && !has_zero_or_negation_prefix(&lower, at)
+                && !has_zero_or_none_suffix(&lower, end, true)
+            {
+                return true;
+            }
+        }
+    }
+
+    // 3. Nonzero error counts (`2 errors`, `1 test error`, `errors=2`), while
+    // allowing `0 errors`, `no errors`, `without error`, and prose like `error handling`.
+    let is_fix_verb = |w: &str| {
+        matches!(w, "fixed" | "resolved" | "corrected" | "repaired" | "eliminated" | "cleared")
+    };
+    let is_err_qual = |w: &str| {
+        matches!(
+            w,
+            "test" | "tests" | "type" | "lint" | "build" | "compile" | "runtime" | "syntax" | "validation"
+        )
+    };
+    for kw in ["error", "errors"] {
+        for (at, _) in lower.match_indices(kw) {
+            let end = at + kw.len();
+            if !left_boundary(at) || !right_boundary(end) || has_zero_or_negation_prefix(&lower, at) {
+                continue;
+            }
+            let (p1, p2, p3) = prev_clause_tokens(&lower, at);
+            let nonzero_direct = p1.is_some_and(is_nonzero_int_token)
+                && !(is_final_message && p2.is_some_and(is_fix_verb));
+            let nonzero_qualified = p1.is_some_and(is_err_qual)
+                && p2.is_some_and(is_nonzero_int_token)
+                && !(is_final_message && p3.is_some_and(is_fix_verb));
+            if nonzero_direct || nonzero_qualified {
+                return true;
+            }
+            if kw == "errors" && has_nonzero_assignment_suffix(&lower, end) {
+                return true;
+            }
+        }
+    }
+
+    // 4. Nonzero ignored test counts (e.g., cargo test `3 ignored`, `ignored: 2`),
+    // allowing `0 ignored` and prose like `ignored whitespace`.
+    for (at, _) in lower.match_indices("ignored") {
+        let end = at + "ignored".len();
+        if !left_boundary(at) || !right_boundary(end) {
+            continue;
+        }
+        let (p1, p2, _) = prev_clause_tokens(&lower, at);
+        let nonzero_before = p1.is_some_and(is_nonzero_int_token)
+            || (p1.is_some_and(|w| matches!(w, "test" | "tests" | "case" | "cases"))
+                && p2.is_some_and(is_nonzero_int_token));
+        if nonzero_before || has_nonzero_assignment_suffix(&lower, end) {
+            return true;
+        }
+    }
+
+    // 5. Standalone caveat words and phrases (case-insensitive, word-bounded).
+    for phrase in [
+        "could not verify",
+        "couldn't verify",
+        "could not run",
+        "couldn't run",
+        "could not test",
+        "couldn't test",
+        "unable to verify",
+        "unable to run",
+        "unable to test",
+        "unable to complete",
+        "not verified",
+        "unverified",
+        "did not run",
+        "didn't run",
+        "partial",
+        "incomplete",
+        "with errors",
+        "with an error",
+        "remaining errors",
+        "unresolved errors",
+        "traceback (most recent call last):",
+    ] {
+        for (at, _) in lower.match_indices(phrase) {
+            let end = at + phrase.len();
+            let right_ok = phrase.ends_with(':') || right_boundary(end);
+            if left_boundary(at) && right_ok && !has_zero_or_negation_prefix(&lower, at) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// True only when neither the author's final message nor the last verification
+/// command's output mentions failing, skipped, broken, partial, or unverified
+/// work (while allowing explicit zero-failure summaries such as `0 failed`,
+/// `0 errors`, `no errors`, and `without error`).
+#[cold]
+fn author_reported_no_caveats(final_message: &str, last_check_output: Option<&str>) -> bool {
+    !text_has_caveat(final_message, true)
+        && last_check_output.is_none_or(|out| !text_has_caveat(out, false))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2970,14 +3268,15 @@ fn format_last_check_summary(cmd: &str, passed: bool, output: &str) -> String {
 
 /// Inspect the author's executed tool calls from `events.jsonl` (falling back to
 /// saved `messages` when no paired events exist) to determine whether a passing,
-/// unmasked non-inspect `bash` check ran after the author's final mutating edit
-/// and to extract a bounded summary of the last non-inspect check command.
+/// unmasked non-inspect `bash` check ran after the author's final mutating edit,
+/// extract a bounded summary of the last non-inspect check command, and return
+/// the raw last check output for caveat inspection.
 #[cold]
 #[inline(never)]
-fn inspect_author_verification(
+fn inspect_author_verification_detail(
     events_log: &str,
     messages: &[open_max_core::types::ChatMessage],
-) -> (bool, Option<String>) {
+) -> (bool, Option<String>, Option<String>) {
     let mut calls: Vec<(String, Value, bool, String)> = Vec::new();
     let mut started: HashMap<String, (String, Value)> = HashMap::new();
     for ev in events_log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
@@ -3054,7 +3353,22 @@ fn inspect_author_verification(
     }
 
     let verified = verified_after_last_edit && !last_bash_failed && !has_unfinished_mutating;
-    let summary = last_check.map(|(cmd, passed, output)| format_last_check_summary(&cmd, passed, &output));
+    let (summary, last_output) = match last_check {
+        Some((cmd, passed, output)) => {
+            let summary = format_last_check_summary(&cmd, passed, &output);
+            (Some(summary), Some(output))
+        }
+        None => (None, None),
+    };
+    (verified, summary, last_output)
+}
+
+#[cfg(test)]
+fn inspect_author_verification(
+    events_log: &str,
+    messages: &[open_max_core::types::ChatMessage],
+) -> (bool, Option<String>) {
+    let (verified, summary, _) = inspect_author_verification_detail(events_log, messages);
     (verified, summary)
 }
 
@@ -3073,7 +3387,8 @@ fn collect_author_audit(
         core.data_dir.join("sessions").join(format!("{author}.events.jsonl")),
     )
     .unwrap_or_default();
-    let (verified_after_last_edit, last_check_summary) = inspect_author_verification(&log, messages);
+    let (verified_after_last_edit, last_check_summary, last_check_output) =
+        inspect_author_verification_detail(&log, messages);
     let requests = open_max_core::sessions::load_usage(core, author).len();
     if requests == 0 {
         return (None, last_check_summary);
@@ -3120,8 +3435,23 @@ fn collect_author_audit(
         })
         .sum();
     images = images.max(msg_images);
+    let final_message = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty()))
+        .and_then(|m| m.content.as_deref())
+        .unwrap_or("");
+    let reported_no_caveats =
+        author_reported_no_caveats(final_message, last_check_output.as_deref());
     (
-        Some(AuthorStats { requests, cuts, compactions, images, verified_after_last_edit }),
+        Some(AuthorStats {
+            requests,
+            cuts,
+            compactions,
+            images,
+            verified_after_last_edit,
+            reported_no_caveats,
+        }),
         last_check_summary,
     )
 }
@@ -3230,21 +3560,36 @@ impl Drop for CheckerSettingsGuard<'_> {
     }
 }
 
-/// Temporarily caps `max_agent_iterations` to `min(prev, cap)` for an author
-/// hand-back turn without modifying `reasoning_effort` or `max_tokens`,
-/// restoring the original cap on drop.
+/// Temporarily caps `max_agent_iterations` to `min(prev, cap)` and pins
+/// `max_tokens` to at most `max_tokens_cap` (distinct from
+/// `Settings::default().max_tokens == 4_096` so `providers::reply_asks` stays
+/// pinned) for an author hand-back turn without modifying `reasoning_effort`,
+/// restoring both original settings on drop.
 struct HandbackIterationsGuard<'a> {
     core: &'a Core,
     was_iterations: usize,
+    was_max_tokens: usize,
 }
 
 impl<'a> HandbackIterationsGuard<'a> {
     #[cold]
     fn enter(core: &'a Core, cap: usize) -> Self {
+        Self::enter_with_max_tokens(core, cap, HANDBACK_MAX_TOKENS)
+    }
+
+    #[cold]
+    fn enter_with_max_tokens(core: &'a Core, cap: usize, max_tokens_cap: usize) -> Self {
         let mut settings = core.settings.lock().unwrap();
         let was_iterations = settings.max_agent_iterations;
+        let was_max_tokens = settings.max_tokens;
         settings.max_agent_iterations = was_iterations.clamp(1, cap);
-        Self { core, was_iterations }
+        let default_max_tokens = open_max_core::config::Settings::default().max_tokens;
+        settings.max_tokens = if was_max_tokens == default_max_tokens {
+            max_tokens_cap
+        } else {
+            was_max_tokens.min(max_tokens_cap)
+        };
+        Self { core, was_iterations, was_max_tokens }
     }
 }
 
@@ -3253,6 +3598,36 @@ impl Drop for HandbackIterationsGuard<'_> {
     fn drop(&mut self) {
         let mut settings = self.core.settings.lock().unwrap();
         settings.max_agent_iterations = self.was_iterations;
+        settings.max_tokens = self.was_max_tokens;
+    }
+}
+
+/// Completion tokens recorded for `session` starting from usage entry index
+/// `start_len` (captured right before hand-back #1).
+#[cold]
+fn handback_output_tokens_since(core: &Core, session: &str, start_len: usize) -> u64 {
+    open_max_core::sessions::load_usage(core, session)
+        .get(start_len..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|u| u.completion_tokens)
+        .sum()
+}
+
+/// Pinned per-request `max_tokens` ceiling for a follow-up hand-back turn given
+/// `spent` output tokens already consumed in hand-back #1. Always stays within
+/// `[HANDBACK_MIN_MAX_TOKENS, HANDBACK_MAX_TOKENS]` and distinct from
+/// `Settings::default().max_tokens == 4_096` so `providers::reply_asks` stays
+/// pinned.
+#[cold]
+fn handback_remaining_max_tokens(spent: u64) -> usize {
+    let remaining = HANDBACK_MAX_OUTPUT_TOKENS.saturating_sub(spent) as usize;
+    let clamped = remaining.clamp(HANDBACK_MIN_MAX_TOKENS, HANDBACK_MAX_TOKENS);
+    let default_max_tokens = open_max_core::config::Settings::default().max_tokens;
+    if clamped == default_max_tokens {
+        clamped.saturating_sub(1)
+    } else {
+        clamped
     }
 }
 
@@ -3382,10 +3757,10 @@ struct End {
 
 impl End {
     fn clean_verified_skip_stats(&self) -> Option<AuthorStats> {
-        if !self.outside_files.is_empty() || self.outside_dirs_truncated {
+        if self.outside_dirs_truncated {
             return None;
         }
-        self.author_stats.filter(|s| s.can_skip_clean_verified())
+        self.author_stats.filter(|s| s.can_skip_clean_verified(None, &self.outside_files))
     }
 }
 
@@ -4783,7 +5158,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         if let Some(stats) = left.clean_verified_skip_stats() {
             record["skipped"] = json!("clean_verified");
             record["author_requests"] = json!(stats.requests);
-            eprintln!("openmax: check: skipping clean verified short run ({} reqs)", stats.requests);
+            eprintln!("openmax: check: skipping clean verified run ({} reqs)", stats.requests);
             author_cleanup.clean().await;
             if let Some(cleanup) = start_cleanup.take() {
                 cleanup.clean().await;
@@ -4898,12 +5273,17 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let message = handback(&failures, &readings, &ended);
     eprintln!("openmax: check: handing {} objection{} back to the author", failures.len(), if failures.len() == 1 { "" } else { "s" });
     record["handed_back"] = json!(message);
+    let hb_usage_start = open_max_core::sessions::load_usage(&core, &author).len();
     let held = authors.hold();
     let mut final_code = {
         let _iterations_guard = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
         run_session(&core, &mut rx, &turn(&args, message, Some(author.clone()), false), None).await
     };
     Mark::release(held);
+    let hb1_output_tokens = handback_output_tokens_since(&core, &author, hb_usage_start);
+    if hb1_output_tokens > 0 {
+        record["handback_output_tokens"] = json!(hb1_output_tokens);
+    }
     if !crate::signalled() && !failures.is_empty() {
         let (_passed_hb1, still_failing) = last_look(
             &core,
@@ -4922,98 +5302,115 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         )
         .await;
         if final_code == 0 && !crate::signalled() && !still_failing.is_empty() {
-            while core.is_running(&author) && !crate::signalled() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            if !crate::signalled() {
-                let reverify = reverify_handback(&still_failing);
+            if hb1_output_tokens >= HANDBACK_MAX_OUTPUT_TOKENS {
+                record["handback_output_capped"] = json!(true);
                 eprintln!(
-                    "openmax: check: handing {} still-failing objection{} back to the author",
-                    still_failing.len(),
-                    if still_failing.len() == 1 { "" } else { "s" }
+                    "openmax: check: skipping second hand-back (hand-back output cap reached: {hb1_output_tokens} >= {HANDBACK_MAX_OUTPUT_TOKENS} tokens)"
                 );
-                record["second_handed_back"] = json!(reverify);
-                let held = authors.hold();
-                final_code = {
-                    let _iterations_guard = HandbackIterationsGuard::enter(&core, REVERIFY_MAX_REQUESTS);
-                    run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone()), false), None).await
-                };
-                Mark::release(held);
+            } else {
+                while core.is_running(&author) && !crate::signalled() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 if !crate::signalled() {
-                    let (passed_hb2, still_failing_2) = last_look(
-                        &core,
-                        &project,
-                        &author,
-                        &skip,
-                        &checkers,
-                        &kept,
-                        &still_failing,
-                        &args.quit,
-                        &mut record,
-                        "final-2",
-                        "final re-run",
-                        "final_re_run",
-                        "final",
-                    )
-                    .await;
-                    // Monotonic clean-slate recovery: ONLY when deterministic
-                    // failing commands remain after hand-back #2 and we have a
-                    // valid clean initial snapshot.
-                    if !crate::signalled()
-                        && !still_failing_2.is_empty()
-                        && matches!(final_code, 0 | 4)
-                    {
-                        if let Some((initial_snap, start_outside)) = start_recovery.take() {
-                            while core.is_running(&author) && !crate::signalled() {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                            if !crate::signalled() {
-                                // Re-score ALL original K commands on Attempt 1's actual
-                                // post-hand-back-#2 workspace when hand-back #2 only checked a
-                                // subset, so stale passes from hand-back #1 never inflate passed_1.
-                                let (passed_1, attempt1_failing) = if still_failing.len() == failures.len() {
-                                    (passed_hb2, still_failing_2)
-                                } else {
-                                    last_look(
-                                        &core,
-                                        &project,
-                                        &author,
-                                        &skip,
-                                        &checkers,
-                                        &kept,
-                                        &failures,
-                                        &args.quit,
-                                        &mut record,
-                                        "attempt1-full",
-                                        "attempt1 full re-run",
-                                        "attempt1_full_re_run",
-                                        "attempt1",
-                                    )
-                                    .await
-                                };
-                                if !crate::signalled() && !attempt1_failing.is_empty() {
-                                    final_code = run_clean_slate_recovery(
-                                        &core,
-                                        &mut rx,
-                                        &args,
-                                        &project,
-                                        &skip,
-                                        &kept,
-                                        &id,
-                                        &author,
-                                        &left.task,
-                                        &failures,
-                                        &attempt1_failing,
-                                        passed_1,
-                                        final_code,
-                                        initial_snap,
-                                        start_outside,
-                                        &mut start_cleanup,
-                                        &authors,
-                                        &checkers,
-                                        &mut record,
-                                    )
-                                    .await;
+                    let reverify = reverify_handback(&still_failing);
+                    eprintln!(
+                        "openmax: check: handing {} still-failing objection{} back to the author",
+                        still_failing.len(),
+                        if still_failing.len() == 1 { "" } else { "s" }
+                    );
+                    record["second_handed_back"] = json!(reverify);
+                    let hb2_max_tokens = handback_remaining_max_tokens(hb1_output_tokens);
+                    let held = authors.hold();
+                    final_code = {
+                        let _iterations_guard = HandbackIterationsGuard::enter_with_max_tokens(
+                            &core,
+                            REVERIFY_MAX_REQUESTS,
+                            hb2_max_tokens,
+                        );
+                        run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone()), false), None).await
+                    };
+                    Mark::release(held);
+                    let hb_total_output_tokens =
+                        handback_output_tokens_since(&core, &author, hb_usage_start);
+                    if hb_total_output_tokens > 0 {
+                        record["handback_output_tokens"] = json!(hb_total_output_tokens);
+                    }
+                    if !crate::signalled() {
+                        let (passed_hb2, still_failing_2) = last_look(
+                            &core,
+                            &project,
+                            &author,
+                            &skip,
+                            &checkers,
+                            &kept,
+                            &still_failing,
+                            &args.quit,
+                            &mut record,
+                            "final-2",
+                            "final re-run",
+                            "final_re_run",
+                            "final",
+                        )
+                        .await;
+                        // Monotonic clean-slate recovery: ONLY when deterministic
+                        // failing commands remain after hand-back #2 and we have a
+                        // valid clean initial snapshot.
+                        if !crate::signalled()
+                            && !still_failing_2.is_empty()
+                            && matches!(final_code, 0 | 4)
+                        {
+                            if let Some((initial_snap, start_outside)) = start_recovery.take() {
+                                while core.is_running(&author) && !crate::signalled() {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                }
+                                if !crate::signalled() {
+                                    // Re-score ALL original K commands on Attempt 1's actual
+                                    // post-hand-back-#2 workspace when hand-back #2 only checked a
+                                    // subset, so stale passes from hand-back #1 never inflate passed_1.
+                                    let (passed_1, attempt1_failing) = if still_failing.len() == failures.len() {
+                                        (passed_hb2, still_failing_2)
+                                    } else {
+                                        last_look(
+                                            &core,
+                                            &project,
+                                            &author,
+                                            &skip,
+                                            &checkers,
+                                            &kept,
+                                            &failures,
+                                            &args.quit,
+                                            &mut record,
+                                            "attempt1-full",
+                                            "attempt1 full re-run",
+                                            "attempt1_full_re_run",
+                                            "attempt1",
+                                        )
+                                        .await
+                                    };
+                                    if !crate::signalled() && !attempt1_failing.is_empty() {
+                                        final_code = run_clean_slate_recovery(
+                                            &core,
+                                            &mut rx,
+                                            &args,
+                                            &project,
+                                            &skip,
+                                            &kept,
+                                            &id,
+                                            &author,
+                                            &left.task,
+                                            &failures,
+                                            &attempt1_failing,
+                                            passed_1,
+                                            final_code,
+                                            initial_snap,
+                                            start_outside,
+                                            &mut start_cleanup,
+                                            &authors,
+                                            &checkers,
+                                            &mut record,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                         }
@@ -6555,36 +6952,56 @@ mod tests {
 
     #[test]
     fn author_stats_and_fast_path_adapt_budget_and_checker_effort() {
-        let mk = |requests, cuts, compactions, images, verified_after_last_edit| AuthorStats {
+        let mk = |requests, cuts, compactions, images, verified_after_last_edit, reported_no_caveats| AuthorStats {
             requests,
             cuts,
             compactions,
             images,
             verified_after_last_edit,
+            reported_no_caveats,
         };
-        // Fast path allows <= 16 requests, 0 cuts/compactions, and <= 4 images.
-        assert!(mk(1, 0, 0, 0, false).is_clean_short());
-        assert!(mk(16, 0, 0, 0, false).is_clean_short());
-        assert!(mk(5, 0, 0, 1, false).is_clean_short());
-        assert!(mk(5, 0, 0, 4, false).is_clean_short());
-        assert!(!mk(0, 0, 0, 0, false).is_clean_short());
-        assert!(!mk(17, 0, 0, 0, false).is_clean_short());
-        assert!(!mk(5, 1, 0, 0, false).is_clean_short());
-        assert!(!mk(5, 0, 1, 0, false).is_clean_short());
-        assert!(!mk(5, 0, 0, 5, false).is_clean_short());
+        let no_outside: Vec<String> = Vec::new();
+        let with_outside = vec!["/tmp/deliverable.json (12 bytes)".to_string()];
 
-        // Zero-cost clean-verified skip requires 3..=16 requests, 0 cuts/compactions, <= 4 images, and post-edit verification.
-        assert!(mk(3, 0, 0, 0, true).can_skip_clean_verified());
-        assert!(mk(4, 0, 0, 1, true).can_skip_clean_verified());
-        assert!(mk(10, 0, 0, 4, true).can_skip_clean_verified());
-        assert!(mk(11, 0, 0, 0, true).can_skip_clean_verified());
-        assert!(mk(16, 0, 0, 4, true).can_skip_clean_verified());
-        assert!(!mk(2, 0, 0, 0, true).can_skip_clean_verified());
-        assert!(!mk(17, 0, 0, 0, true).can_skip_clean_verified());
-        assert!(!mk(5, 0, 0, 0, false).can_skip_clean_verified());
-        assert!(!mk(5, 1, 0, 0, true).can_skip_clean_verified());
-        assert!(!mk(5, 0, 1, 0, true).can_skip_clean_verified());
-        assert!(!mk(5, 0, 0, 5, true).can_skip_clean_verified());
+        // Fast path allows <= 16 requests, 0 cuts/compactions, and <= 4 images.
+        assert!(mk(1, 0, 0, 0, false, true).is_clean_short());
+        assert!(mk(16, 0, 0, 0, false, true).is_clean_short());
+        assert!(mk(5, 0, 0, 1, false, true).is_clean_short());
+        assert!(mk(5, 0, 0, 4, false, true).is_clean_short());
+        assert!(!mk(0, 0, 0, 0, false, true).is_clean_short());
+        assert!(!mk(17, 0, 0, 0, false, true).is_clean_short());
+        assert!(!mk(5, 1, 0, 0, false, true).is_clean_short());
+        assert!(!mk(5, 0, 1, 0, false, true).is_clean_short());
+        assert!(!mk(5, 0, 0, 5, false, true).is_clean_short());
+
+        // Evidence-based clean-verified skip: >= 3 requests (no arbitrary <= 16 cap),
+        // no forced effort, no outside files, 0 cuts/compactions, <= 4 images for <= 16
+        // reqs or 0 images for > 16 reqs, post-edit verification, and no caveats.
+        assert!(mk(3, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(4, 0, 0, 1, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(10, 0, 0, 4, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(11, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(16, 0, 0, 4, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(17, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(mk(45, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+
+        // Guard rails that must still run `--second-look`:
+        assert!(!mk(2, 0, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(5, 0, 0, 0, false, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(5, 1, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(5, 0, 1, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(5, 0, 0, 5, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(17, 0, 0, 1, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(45, 0, 0, 1, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(45, 1, 0, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(45, 0, 1, 0, true, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(45, 0, 0, 0, false, true).can_skip_clean_verified(None, &no_outside));
+        assert!(!mk(45, 0, 0, 0, true, false).can_skip_clean_verified(None, &no_outside));
+        assert!(
+            !mk(45, 0, 0, 0, true, true)
+                .can_skip_clean_verified(Some(Some(ReasoningEffort::Low)), &no_outside)
+        );
+        assert!(!mk(45, 0, 0, 0, true, true).can_skip_clean_verified(None, &with_outside));
 
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let data = std::env::temp_dir().join(format!("openmax-check-stats-{}-{nanos}", std::process::id()));
@@ -6625,7 +7042,7 @@ mod tests {
             },
         );
         let clean = collect_author_stats(&core, &sid, &[]).expect("usage recorded");
-        assert_eq!(clean, mk(1, 0, 0, 0, false));
+        assert_eq!(clean, mk(1, 0, 0, 0, false, true));
         assert!(clean.is_clean_short());
 
         // Cut and compaction events mark the author turn risky (disabling fast path).
@@ -6641,8 +7058,151 @@ mod tests {
         )
         .unwrap();
         let risky = collect_author_stats(&core, &sid, &[]).expect("usage recorded");
-        assert_eq!(risky, mk(1, 1, 1, 1, false));
+        assert_eq!(risky, mk(1, 1, 1, 1, false, true));
         assert!(!risky.is_clean_short());
+
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn author_reported_no_caveats_catches_failures_and_allows_zero_counts() {
+        for (msg, out) in [
+            ("Fixed bug and verified all tests pass.", Some("12 passed in 0.14s\n")),
+            (
+                "All checks passed (0 failed, 0 errors).",
+                Some("test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"),
+            ),
+            (
+                "Ran suite with no errors and without error in stderr.",
+                Some("Tests: 0 failed, 0 skipped, 14 passed\n"),
+            ),
+            (
+                "Updated std::error::Error handling in parser.rs and fixed 2 lint errors.",
+                Some("test parser::test_failed_login ... ok\ntest parser::test_partial_read ... ok\n"),
+            ),
+            ("Done.", Some("passed: 8, failed: 0, errors: 0, skipped: 0\n")),
+            ("All tests ran cleanly; no tests failed and no failing checks remain.", None),
+            ("Implemented fix; error: none reported.", Some("ok\n")),
+            ("", None),
+        ] {
+            assert!(
+                author_reported_no_caveats(msg, out),
+                "expected clean (no caveats): msg={msg:?} out={out:?}"
+            );
+        }
+
+        for (msg, out) in [
+            ("Done, though 2 tests failed.", Some("ok\n")),
+            ("Done.", Some("10 passed, 2 failed in 0.3s\n")),
+            ("Done.", Some("10 failed\n")),
+            ("Unit tests: 0 failed. Integration tests: 1 failed.", Some("ok\n")),
+            ("One test is still failing.", Some("ok\n")),
+            ("Finished, note error: connection refused during smoke check.", Some("ok\n")),
+            ("Done.", Some("ERROR: schema mismatch\n")),
+            ("Could not verify the daemon endpoint.", Some("5 passed\n")),
+            ("Unable to run the full benchmark suite here.", Some("5 passed\n")),
+            ("This is a partial implementation of the spec.", Some("5 passed\n")),
+            ("Done.", Some("10 passed, 2 skipped in 0.4s\n")),
+            ("Done.", Some("test result: ok. 10 passed; 0 failed; 3 ignored\n")),
+            ("2 tests are broken after the refactor.", Some("ok\n")),
+            ("Done.", Some("Completed with 2 errors\n")),
+            ("Done.", Some("Traceback (most recent call last):\n  File \"x.py\", line 1\n")),
+            ("Done, but integration tests were not verified.", Some("5 passed\n")),
+        ] {
+            assert!(
+                !author_reported_no_caveats(msg, out),
+                "expected caveat detected: msg={msg:?} out={out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_author_audit_gates_long_clean_verified_skip_on_evidence_and_caveats() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let data = std::env::temp_dir().join(format!("openmax-long-skip-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+
+        let ev_pair = |id: &str, name: &str, args: Value, ok: bool, output: &str| {
+            format!(
+                "{}\n{}\n",
+                json!({"type": "tool_start", "call_id": id, "name": name, "args": args}),
+                json!({"type": "tool_end", "call_id": id, "ok": ok, "output": output}),
+            )
+        };
+        let make_45_req_session = |events: &str| -> String {
+            let sid = open_max_core::sessions::create(&core, data.display().to_string()).unwrap().id;
+            for i in 0..45 {
+                open_max_core::sessions::append_usage(
+                    &core,
+                    &sid,
+                    &open_max_core::sessions::TokenUsage {
+                        ts: (i + 1) as u64,
+                        prompt_tokens: 2_000,
+                        completion_tokens: 150,
+                        cached_tokens: None,
+                        cache_write_tokens: None,
+                    },
+                );
+            }
+            std::fs::write(data.join("sessions").join(format!("{sid}.events.jsonl")), events).unwrap();
+            sid
+        };
+
+        let base_events = format!(
+            "{}{}",
+            ev_pair("e1", "write_file", json!({"path": "app.py", "content": "x = 1\n"}), true, "ok"),
+            ev_pair("e2", "bash", json!({"command": "pytest -q"}), true, "14 passed in 0.21s\n"),
+        );
+        let clean_msgs = vec![open_max_core::types::ChatMessage::assistant(
+            Some("Implemented fix and verified with pytest (14 passed, 0 failed).".into()),
+            None,
+        )];
+        let caveat_msgs = vec![open_max_core::types::ChatMessage::assistant(
+            Some("Implemented fix, though 2 tests failed in the optional suite.".into()),
+            None,
+        )];
+
+        // (a) Clean 45-req run with 0 cuts, 0 compactions, 0 images, unmasked passing pytest,
+        // and clean final summary -> skips cleanly.
+        let sid_clean = make_45_req_session(&base_events);
+        let (stats_clean, _) = collect_author_audit(&core, &sid_clean, &clean_msgs);
+        let stats_clean = stats_clean.expect("45 usage entries recorded");
+        assert_eq!(stats_clean.requests, 45);
+        assert!(stats_clean.can_skip_clean_verified(None, &[]), "{stats_clean:?}");
+
+        // (b1) Same 45-req run with a caveat in the final message -> does NOT skip.
+        let (stats_caveat, _) = collect_author_audit(&core, &sid_clean, &caveat_msgs);
+        assert!(!stats_caveat.unwrap().can_skip_clean_verified(None, &[]));
+
+        // (b2) 45-req run with 1 cut -> does NOT skip.
+        let cut_events = format!(
+            "{base_events}{}\n",
+            json!({"type": "harness_note", "call_id": "", "text": "[reply cut: it reached max_tokens (4096)]"}),
+        );
+        let sid_cut = make_45_req_session(&cut_events);
+        assert!(!collect_author_audit(&core, &sid_cut, &clean_msgs).0.unwrap().can_skip_clean_verified(None, &[]));
+
+        // (b3) 45-req run with 1 compaction -> does NOT skip.
+        let compact_events = format!(
+            "{base_events}{}\n",
+            json!({"type": "compacted", "tokens_before": 90000, "tokens_after": 20000, "compacted_messages": 12}),
+        );
+        let sid_compact = make_45_req_session(&compact_events);
+        assert!(
+            !collect_author_audit(&core, &sid_compact, &clean_msgs)
+                .0
+                .unwrap()
+                .can_skip_clean_verified(None, &[])
+        );
+
+        // (b4) 45-req run with 1 image -> does NOT skip (> 16 reqs require images == 0).
+        let img_events = format!(
+            "{base_events}{}\n",
+            json!({"type": "tool_end", "call_id": "img1", "ok": true, "output": "plot.png: image/png, 10x10, 40 bytes, shown to you as an image"}),
+        );
+        let sid_img = make_45_req_session(&img_events);
+        assert!(!collect_author_audit(&core, &sid_img, &clean_msgs).0.unwrap().can_skip_clean_verified(None, &[]));
 
         let _ = std::fs::remove_dir_all(data);
     }
@@ -7267,42 +7827,86 @@ mod tests {
     }
 
     #[test]
-    fn handback_iterations_guard_caps_and_restores_without_touching_effort_or_max_tokens() {
+    fn handback_iterations_guard_caps_and_restores_iterations_and_max_tokens_without_touching_effort() {
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let data = std::env::temp_dir().join(format!("openmax-hb-guard-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
         let (core, _rx) = Core::new(data.clone()).unwrap();
+        let default_mt = open_max_core::config::Settings::default().max_tokens;
         {
             let mut s = core.settings.lock().unwrap();
+            s.base_url = "https://api.example/v1".into();
+            s.api_key = Some("test-key".into());
+            s.model = "test-model".into();
+            s.context_tokens = Some(128_000);
             s.max_agent_iterations = 300;
             s.reasoning_effort = Some(ReasoningEffort::High);
-            s.max_tokens = 12_000;
+            s.max_tokens = default_mt;
         }
 
-        // Hand-back #1 caps max_agent_iterations at HANDBACK_MAX_REQUESTS (10) while leaving effort/max_tokens untouched.
-        assert_eq!(HANDBACK_MAX_REQUESTS, 10);
+        // Hand-back #1 caps max_agent_iterations at HANDBACK_MAX_REQUESTS (8) and pins
+        // default max_tokens (4,096) to HANDBACK_MAX_TOKENS (16,384) while leaving effort untouched.
+        assert_eq!(HANDBACK_MAX_REQUESTS, 8);
+        assert_eq!(REVERIFY_MAX_REQUESTS, 8);
+        assert_eq!(HANDBACK_MAX_OUTPUT_TOKENS, 16_384);
+        assert_eq!(HANDBACK_MAX_TOKENS, 16_384);
+        assert_ne!(HANDBACK_MAX_TOKENS, default_mt);
         {
             let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
-            let s = core.settings.lock().unwrap();
+            let s = core.settings.lock().unwrap().clone();
             assert_eq!(s.max_agent_iterations, HANDBACK_MAX_REQUESTS);
             assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
-            assert_eq!(s.max_tokens, 12_000);
+            assert_eq!(s.max_tokens, HANDBACK_MAX_TOKENS);
+            let ep = open_max_core::providers::resolve(&s, &core.data_dir).unwrap();
+            assert_eq!(ep.max_tokens, HANDBACK_MAX_TOKENS);
+            assert_eq!(ep.reply_ceiling, HANDBACK_MAX_TOKENS);
         }
         {
             let s = core.settings.lock().unwrap();
             assert_eq!(s.max_agent_iterations, 300);
             assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
-            assert_eq!(s.max_tokens, 12_000);
+            assert_eq!(s.max_tokens, default_mt);
         }
+
+        // Smaller user-pinned max_tokens (12,000 < 16,384) is preserved and restored on drop.
+        core.settings.lock().unwrap().max_tokens = 12_000;
+        {
+            let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+
+        // Larger user-pinned max_tokens (24,576 > 16,384) is capped down to 16,384 and restored on drop.
+        core.settings.lock().unwrap().max_tokens = 24_576;
+        {
+            let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, HANDBACK_MAX_TOKENS);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 24_576);
+        core.settings.lock().unwrap().max_tokens = default_mt;
 
         // Hand-back #2 (reverify) caps max_agent_iterations at REVERIFY_MAX_REQUESTS (8) and restores on drop.
         {
-            let _g = HandbackIterationsGuard::enter(&core, REVERIFY_MAX_REQUESTS);
-            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, REVERIFY_MAX_REQUESTS);
+            let _g = HandbackIterationsGuard::enter_with_max_tokens(
+                &core,
+                REVERIFY_MAX_REQUESTS,
+                handback_remaining_max_tokens(10_000),
+            );
+            let s = core.settings.lock().unwrap();
+            assert_eq!(s.max_agent_iterations, REVERIFY_MAX_REQUESTS);
+            assert_eq!(s.max_tokens, 6_384);
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 300);
+        assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Larger user cap (12 > 10) is capped down to HANDBACK_MAX_REQUESTS (10) and restored on drop.
+        // Remaining hand-back max_tokens never collides with default 4,096.
+        assert_eq!(handback_remaining_max_tokens(0), 16_384);
+        assert_eq!(handback_remaining_max_tokens(10_000), 6_384);
+        assert_eq!(handback_remaining_max_tokens(12_288), 4_095);
+        assert_ne!(handback_remaining_max_tokens(12_288), default_mt);
+        assert_eq!(handback_remaining_max_tokens(15_000), HANDBACK_MIN_MAX_TOKENS);
+
+        // Larger user iteration cap (12 > 8) is capped down to HANDBACK_MAX_REQUESTS (8) and restored on drop.
         core.settings.lock().unwrap().max_agent_iterations = 12;
         {
             let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
@@ -7314,7 +7918,7 @@ mod tests {
         core.settings.lock().unwrap().max_agent_iterations = 9;
         {
             let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
-            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 9);
+            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, HANDBACK_MAX_REQUESTS);
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 9);
         {
@@ -7442,7 +8046,9 @@ mod tests {
         .unwrap();
         assert!(left_stale.outside_files.is_empty(), "{:?}", left_stale.outside_files);
         assert!(
-            left_stale.author_stats.is_some_and(|s| s.can_skip_clean_verified()),
+            left_stale
+                .author_stats
+                .is_some_and(|s| s.can_skip_clean_verified(None, &left_stale.outside_files)),
             "pre-existing file read must not block clean-verified skip: {:?}",
             left_stale.author_stats
         );
@@ -7477,7 +8083,7 @@ mod tests {
                 );
                 let (stats, _) = collect_author_audit(&core, &sid_hosts, &msgs_hosts);
                 assert!(
-                    stats.is_some_and(|s| s.can_skip_clean_verified()),
+                    stats.is_some_and(|s| s.can_skip_clean_verified(None, &outside_hosts)),
                     "pre-existing /etc/hosts read must not block clean-verified skip: {stats:?}"
                 );
 
@@ -7567,7 +8173,9 @@ mod tests {
         .unwrap();
         assert!(left_scratch.outside_files.is_empty(), "{:?}", left_scratch.outside_files);
         assert!(
-            left_scratch.author_stats.is_some_and(|s| s.can_skip_clean_verified()),
+            left_scratch
+                .author_stats
+                .is_some_and(|s| s.can_skip_clean_verified(None, &left_scratch.outside_files)),
             "unrequested /tmp/ scratch file must not block clean-verified skip: {:?}",
             left_scratch.author_stats
         );
