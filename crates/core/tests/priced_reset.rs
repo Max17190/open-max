@@ -12,7 +12,7 @@ use open_max_core::state::Core;
 use open_max_core::types::{AgentEvent, ChatMessage};
 use serde_json::{json, Value};
 
-const WINDOW: usize = 262_144;
+const WINDOW: usize = 200_000;
 const TASK: &str = "Report the receipt code.";
 const ASK: &str = "[context note: earlier exchanges";
 
@@ -818,4 +818,84 @@ async fn destructive_cliff_fires_cleanly_after_tier1_obs_prune_when_context_regr
     assert_eq!(compacted_count(&events), 2, "1 Tier-1 obs prune + 1 destructive cliff");
     assert!(requests[3].to_string().contains("[grep output elided (~"), "req 3 sent with Tier-1 elided stubs");
     assert!(requests.last().unwrap().to_string().contains("0xbeef"), "destructive cliff handoff notes survive");
+}
+
+/// End-to-end zero-reasoning collapse breaker: after initial reasoning, 10
+/// consecutive zero-reasoning tool calls emit the reflection harness note via
+/// `agent.rs`, and 15 consecutive zero-reasoning calls bypass Tier-1 obs prune
+/// to force a tight-tail cliff compaction that evicts the collapsed turns.
+#[tokio::test]
+async fn zero_reason_collapse_breaker_emits_note_and_forces_tight_cliff_compaction() {
+    let reason_call = |id: &str, cmd: &str, rt: u64, pt: usize| -> WireReply {
+        let delta = json!({
+            "tool_calls": [{
+                "index": 0,
+                "id": id,
+                "type": "function",
+                "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}
+            }]
+        });
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":delta,"finish_reason":null}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":pt,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":rt}}}),
+        );
+        (200, "text/event-stream", body)
+    };
+    let mut replies = vec![reason_call("r0", "echo step-0", 80, 30_000)];
+    for i in 1..=15 {
+        replies.push(reason_call(&format!("c{i}"), &format!("echo probe-{i}"), 0, 30_000 + i * 500));
+    }
+    replies.push(text_reply("Notes: evicted 15 collapsed probe turns.", 38_000));
+    replies.push(text_reply("recovered", 6_000));
+
+    let (url, requests) = common::recording_http_script(replies).await;
+    let dir = std::env::temp_dir().join(format!("openmax-collapse-cliff-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    sessions::write_atomic(
+        &data.join("settings.json"),
+        json!({
+            "provider": "fixture",
+            "model": "glm-5.3-flash",
+            "reasoning_effort": "medium",
+            "max_tokens": 4096,
+            "max_agent_iterations": 40
+        })
+        .to_string(),
+    )
+    .unwrap();
+    sessions::write_atomic(
+        &data.join("providers.json"),
+        json!({"providers": {"fixture": {
+            "base_url": url,
+            "api_key": "fixture-key",
+            "models": [{"id": "glm-5.3-flash", "context_tokens": 1_048_576}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = common::drive_turn(&core, &mut rx, &id, &project, "Fix the bug.").await;
+    common::close(&core, &id).await;
+    let bodies: Vec<Value> = requests.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text.contains("10 tool calls without explicit reasoning or edits"))),
+        "reflection note must emit at streak 10"
+    );
+    assert_eq!(asks(&bodies), vec![16], "collapse cliff summary fires immediately after 15th zero-reason turn");
+    assert_eq!(compacted_count(&events), 1);
+    let post_msgs = bodies[17]["messages"].as_array().unwrap();
+    assert!(
+        post_msgs.len() <= 9,
+        "tight-tail collapse compaction must evict collapsed turns (kept {} messages)",
+        post_msgs.len()
+    );
+    assert!(bodies[17].to_string().contains("evicted 15 collapsed probe turns"));
 }
