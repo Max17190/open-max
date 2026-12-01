@@ -2832,6 +2832,12 @@ fn parse_shell_segment_flags(raw: &str) -> (Vec<String>, bool, bool) {
 }
 
 #[cold]
+fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+    let (words, ws_redirect, _) = parse_shell_segment_flags(raw);
+    (words, ws_redirect)
+}
+
+#[cold]
 fn shell_prog_and_args(words: &[String]) -> Option<(&str, &str, &[String])> {
     let mut i = 0usize;
     loop {
@@ -2994,17 +3000,24 @@ fn is_pkg_mutating_cmd(prog: &str, args: &[String]) -> bool {
 /// build, lint, assertion, or script-execution command (never package installs,
 /// downloads, or shallow inspection commands).
 #[cold]
-fn is_verification_cmd(raw_prog: &str, prog: &str, args: &[String], has_heredoc: bool) -> bool {
-    is_verification_cmd_depth(raw_prog, prog, args, has_heredoc, 0)
+fn is_verification_cmd(raw_prog: &str, prog: &str, args: &[String], has_heredoc: bool, heredoc_body: &str) -> bool {
+    is_verification_cmd_depth(raw_prog, prog, args, has_heredoc, heredoc_body, 0)
 }
 
 #[cold]
-fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], has_heredoc: bool, depth: u8) -> bool {
+fn is_verification_cmd_depth(
+    raw_prog: &str,
+    prog: &str,
+    args: &[String],
+    has_heredoc: bool,
+    heredoc_body: &str,
+    depth: u8,
+) -> bool {
     let check_inner = |rest: &[String], valued: &[&str]| {
         depth < 2
             && first_subcommand(rest, valued).is_some_and(|(sub, sub_rest)| {
                 let base = sub.rsplit('/').next().unwrap_or(sub);
-                is_verification_cmd_depth(sub, base, sub_rest, has_heredoc, depth + 1)
+                is_verification_cmd_depth(sub, base, sub_rest, has_heredoc, heredoc_body, depth + 1)
             })
     };
     let is_info_only = |a: &[String]| {
@@ -3069,7 +3082,10 @@ fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], has_he
             matches!(last, "test" | "check" | "verify" | "compile" | "build" | "package" | "test-compile" | "integration-test" | "checkstyle" | "spotbugs")
         }),
         "python" | "python3" => {
-            if is_info_only(args) || script_writes_files(prog, &args.join(" ")) {
+            if is_info_only(args)
+                || script_writes_files(prog, &args.join(" "))
+                || (has_heredoc && !heredoc_body.is_empty() && script_writes_files(prog, heredoc_body))
+            {
                 return false;
             }
             if let Some(pos) = args.iter().position(|a| a == "-m") {
@@ -3087,6 +3103,7 @@ fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], has_he
         "node" | "tsx" | "ts-node" | "ruby" | "perl" | "php" | "Rscript" | "julia" | "lua" => {
             !is_info_only(args)
                 && !script_writes_files(prog, &args.join(" "))
+                && !(has_heredoc && !heredoc_body.is_empty() && script_writes_files(prog, heredoc_body))
                 && (args.iter().any(|a| {
                     matches!(a.as_str(), "-e" | "-c" | "--eval" | "-p")
                         || !a.starts_with('-')
@@ -3104,26 +3121,32 @@ fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], has_he
     }
 }
 
+/// Unwrap runner wrappers (`uv run`, `poetry run`, `npx`, `npm exec`, `bundle exec`, etc.)
+/// to inspect the underlying interpreter for script-based workspace writes.
 #[cold]
-fn is_passive_inspect_cmd(prog: &str) -> bool {
-    matches!(
-        prog,
-        "echo" | "printf" | "ls" | "head" | "tail" | "cat" | "stat" | "md5sum" | "sha256sum" | "wc" | "file" | "od" | "du"
-    )
-}
-
-#[cold]
-fn is_silent_exit_check(prog: &str) -> bool {
-    matches!(prog, "diff" | "cmp" | "test" | "[" | "grep" | "egrep" | "fgrep" | "rg")
-}
-
-#[cold]
-fn is_pipe_assert_or_warn_filter(prog: &str, args: &[String]) -> bool {
-    matches!(prog, "cmp" | "diff" | "test" | "[" | "jq")
-        || (matches!(prog, "grep" | "egrep" | "fgrep" | "rg")
-            && args.iter().any(|a| {
-                a == "--invert-match" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('v'))
-            }))
+fn unwrap_runner_prog<'a>(mut prog: &'a str, mut args: &'a [String]) -> (&'a str, &'a [String]) {
+    for _ in 0..2 {
+        let next = match prog {
+            "uv" | "poetry" | "pipenv" | "pdm" | "hatch" => first_subcommand(
+                args,
+                &["-C", "--directory", "--project", "--python"],
+            )
+            .filter(|(s, _)| *s == "run")
+            .and_then(|(_, rest)| first_subcommand(rest, &["--extra", "--with", "--python", "-p"])),
+            "npm" | "yarn" | "pnpm" | "bun" => first_subcommand(args, &["-C", "--prefix", "--cwd", "--dir"])
+                .filter(|(s, _)| matches!(*s, "exec" | "x"))
+                .and_then(|(_, rest)| first_subcommand(rest, &[])),
+            "npx" | "bunx" => first_subcommand(args, &["-p", "--package", "-c"]),
+            "bundle" => first_subcommand(args, &[])
+                .filter(|(s, _)| *s == "exec")
+                .and_then(|(_, rest)| first_subcommand(rest, &[])),
+            _ => None,
+        };
+        let Some((sub, sub_rest)) = next else { break };
+        prog = sub.rsplit('/').next().unwrap_or(sub);
+        args = sub_rest;
+    }
+    (prog, args)
 }
 
 /// Classify a bash command run by the author into `(edited_workspace, has_check, masks_failure)`.
@@ -3135,21 +3158,19 @@ fn is_pipe_assert_or_warn_filter(prog: &str, args: &[String]) -> bool {
 /// - `has_check`: runs a recognized verification command after any edits in the
 ///   same command (e.g., `pytest`, `cargo test`, `npm test`, `python3 verify.py`, `grep -q`).
 /// - `masks_failure`: swallows a check's non-zero exit code (e.g., `pytest || true`,
-///   `diff a b; echo done`, `cargo test; git status`, or `pytest | tail -n 20` without `pipefail`).
+///   `pytest -q; echo done`, or `pytest | tail -n 20` without `pipefail`).
 #[cold]
 #[inline(never)]
 fn classify_author_bash(cmd: &str) -> (bool, bool, bool) {
-    let (edited, checked, masked, _) = classify_author_bash_depth(cmd, 0);
-    (edited, checked, masked)
+    classify_author_bash_depth(cmd, 0)
 }
 
 #[cold]
 #[inline(never)]
-fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) {
+fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
     let (mut edited, mut checked, mut masked) = (false, false, false);
     let (mut pending_op, mut in_or_fallback) = (BashOp::Start, false);
-    let (mut has_errexit, mut has_pipefail, mut unguarded_check) = (false, false, false);
-    let (mut unguarded_silent_check, mut in_post_check_seq, mut pipe_checked) = (false, false, false);
+    let (mut has_errexit, mut has_pipefail, mut unguarded_check, mut pipe_checked) = (false, false, false, false);
 
     let has_short_flag = |args: &[String], prefix: char, ch: char| {
         args.iter().any(|a| a.starts_with(prefix) && !a.starts_with("--") && a[1..].contains(ch))
@@ -3186,15 +3207,13 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) 
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let (words, ws_redirect, any_out_redirect) = parse_shell_segment_flags(&raw);
+            let (words, ws_redirect) = parse_shell_segment(&raw);
             let Some((raw_prog, prog, args)) = shell_prog_and_args(&words) else {
                 if ws_redirect {
                     edited = true;
                     checked = false;
                     masked = false;
                     unguarded_check = false;
-                    unguarded_silent_check = false;
-                    in_post_check_seq = false;
                     pipe_checked = false;
                 }
                 continue;
@@ -3214,8 +3233,12 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) 
             }
 
             let has_heredoc = unq.contains("<<") && (!body.is_empty() || unq.contains("<<<"));
+            let (inner_prog, _) = unwrap_runner_prog(prog, args);
             let script_edits = script_writes_files(prog, &raw)
-                || (!body.is_empty() && unq.contains("<<") && script_writes_files(prog, &body));
+                || script_writes_files(inner_prog, &raw)
+                || (!body.is_empty()
+                    && unq.contains("<<")
+                    && (script_writes_files(prog, &body) || script_writes_files(inner_prog, &body)));
             let prog_edits = matches!(prog, "patch")
                 || (matches!(prog, "rm" | "rmdir" | "mkdir" | "touch" | "chmod" | "chown" | "ln" | "truncate" | "tee" | "mv" | "cp" | "install" | "dd")
                     && shell_targets_workspace(prog, args))
@@ -3233,8 +3256,6 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) 
                     checked = false;
                     masked = false;
                     unguarded_check = false;
-                    unguarded_silent_check = false;
-                    in_post_check_seq = false;
                     pipe_checked = false;
                 } else if checked {
                     if prog == "exit" || prog == "return" {
@@ -3243,8 +3264,6 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) 
                         } else {
                             // Explicit non-zero exit (or bare `exit` propagating `$?`) is fail-fast, not masking.
                             unguarded_check = false;
-                            unguarded_silent_check = false;
-                            in_post_check_seq = false;
                         }
                     } else {
                         // Any other `|| <cmd>` fallback can exit 0 and swallow the check failure.
@@ -3253,14 +3272,10 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) 
                 }
                 continue;
             }
-            let passive_readonly = is_passive_inspect_cmd(prog) && !seg_edits && !any_out_redirect;
-            if !has_errexit && (in_post_check_seq || (unguarded_check && op == BashOp::Seq)) {
-                in_post_check_seq = true;
-                if unguarded_silent_check || !passive_readonly {
-                    masked = true;
-                }
+            if unguarded_check && !has_errexit && op == BashOp::Seq {
+                masked = true;
             }
-            if op == BashOp::Pipe && pipe_checked && !has_pipefail && !is_pipe_assert_or_warn_filter(prog, args) {
+            if op == BashOp::Pipe && pipe_checked && !has_pipefail {
                 masked = true;
             }
 
@@ -3268,14 +3283,12 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) 
             if depth == 0 && !ws_redirect && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
                 if let Some(pos) = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
                     if let Some(script) = args.get(pos + 1) {
-                        let (sub_e, sub_c, sub_m, sub_silent) = classify_author_bash_depth(script, depth + 1);
+                        let (sub_e, sub_c, sub_m) = classify_author_bash_depth(script, depth + 1);
                         if sub_e && !sub_c {
                             edited = true;
                             checked = false;
                             masked = false;
                             unguarded_check = false;
-                            unguarded_silent_check = false;
-                            in_post_check_seq = false;
                             pipe_checked = false;
                         } else {
                             if sub_e {
@@ -3285,7 +3298,6 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) 
                                 checked = true;
                                 masked |= sub_m;
                                 unguarded_check = !sub_m;
-                                unguarded_silent_check = !sub_m && sub_silent;
                                 pipe_checked = true;
                             }
                         }
@@ -3299,18 +3311,15 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool, bool) 
                 checked = false;
                 masked = false;
                 unguarded_check = false;
-                unguarded_silent_check = false;
-                in_post_check_seq = false;
                 pipe_checked = false;
-            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc) {
+            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc, &body) {
                 checked = true;
                 unguarded_check = true;
-                unguarded_silent_check = is_silent_exit_check(prog);
                 pipe_checked = true;
             }
         }
     }
-    (edited, checked, masked, unguarded_silent_check)
+    (edited, checked, masked)
 }
 
 #[cold]
@@ -7645,27 +7654,28 @@ mod tests {
         let summary = summary.expect("failed check summary recorded");
         assert!(summary.contains("Status: failed") && summary.contains("FAILED test_core"), "{summary}");
 
-        // 7. Masked checks (`|| true`, non-passive `;` / newline after a check, `;` after silent
-        // exit-code checks like `diff`/`cmp`, and non-asserting pipes like `| head`/`| tail`/`| cat`
-        // without pipefail) do not mark verified; passive read-only inspection after verbose checks,
-        // asserting/warning-filtering pipe endpoints (`cmp`, `diff`, `jq`, `grep -v`), heredoc
-        // scripts (`python3 - <<'EOF'`), and `set -e` / `&&` / `|| exit 1` / `pipefail` do.
+        // 7. Masked checks (`|| true`, non-failfast `; echo` / newline after ANY check,
+        // pipe without pipefail including `| jq` / `| grep -v` / `| head` / `| tail` / `| cat`)
+        // do not mark verified, while `set -e` / `&&` / `|| exit 1` / `set -o pipefail` /
+        // `set -euo pipefail`, separate post-`&&` inspection pipes, final-stage `cmp` pipes,
+        // and heredoc verification scripts (`python3 - <<'EOF'`, `uv run python3 - <<'EOF'`) do.
         for masked_cmd in [
             "pytest || true",
+            "pytest -q; echo done",
+            "pytest -q\necho done",
+            "python3 -c 'import sys; sys.exit(1)'; echo done",
             "cargo test; git status",
-            "pytest -q; true",
-            "pytest -q; echo ok; git status",
-            "pytest -q; echo ok > /tmp/flag.txt",
-            "sh -c 'pytest -q; git status'",
-            "sh -c 'diff a b'; echo done",
+            "pytest -q && echo ok; echo after",
+            "sh -c 'pytest -q; echo done'",
+            "sh -c 'pytest -q'; echo done",
             "diff a b; echo done",
-            "cmp a b; ls -la",
             "pytest | head",
             "pytest | cat",
             "pytest | tail -n 10",
             "pytest | grep -q passed",
+            "pytest | grep -v DeprecationWarning",
+            "python3 -c 'import sys; print(\"{}\"); sys.exit(1)' | jq .",
             "pytest | tee /tmp/test.log",
-            "./decomp out | cmp - ref | head -n 5",
             "pytest -q || echo failed",
         ] {
             let log = format!(
@@ -7677,22 +7687,22 @@ mod tests {
         }
         for unmasked_cmd in [
             "set -o pipefail; pytest | tail -n 5",
+            "set -o pipefail; pytest 2>&1 | grep -v DeprecationWarning",
+            "set -o pipefail; python3 run.py | jq -e '.ok'",
             "set -euo pipefail; pytest -q | tail -n 5; echo done",
             "set -e; pytest -q; echo done",
+            "set -e; pytest -q; ls -la",
             "pytest -q && echo done",
-            "pytest && echo done; ls -la",
-            "pytest -q; echo done; sha256sum a",
-            "pytest -q\nls -la; wc -l a",
+            "pytest -q && cat summary.txt | head -n 20",
+            "cargo test && ls -la | wc -l",
             "pytest -q || exit 1; echo done",
             "pytest -q > /tmp/test.log",
             "set -o pipefail; pytest -q | tee /tmp/test.log",
             "cat out | decomp | cmp - ref",
-            "cat out | ./decomp | cmp - ref",
-            "python3 run.py | diff - expected.txt",
-            "python3 run.py | jq -e '.ok'",
-            "pytest 2>&1 | grep -v DeprecationWarning",
+            "set -o pipefail; cat out | ./decomp | cmp - ref",
             "python3 - <<'EOF'\nassert 1 + 1 == 2\nEOF",
             "python3 <<'EOF'\nassert True\nEOF",
+            "uv run python3 - <<'EOF'\nassert True\nEOF",
             "node - <<'EOF'\nconsole.log('ok')\nEOF",
             "perl - <<'EOF'\nexit 0;\nEOF",
             "ruby - <<'EOF'\nexit 0\nEOF",
@@ -7761,6 +7771,8 @@ mod tests {
             "set -o pipefail; pytest | tee out.txt",
             "uv run python3 -c \"open('a.txt', 'w').write('x')\"",
             "python3 - <<'EOF'\nopen('a.txt', 'w').write('x')\nEOF",
+            "uv run python3 - <<'EOF'\nopen('a.txt', 'w').write('x')\nEOF",
+            "npx node - <<'EOF'\nrequire('fs').writeFileSync('a.txt', 'x')\nEOF",
         ] {
             let log = format!(
                 "{}{}",
@@ -7772,6 +7784,11 @@ mod tests {
                 "workspace-mutating test command must not mark verified: {overwrite_cmd}"
             );
         }
+        assert_eq!(
+            classify_author_bash("uv run python3 - <<'EOF'\nopen('a.txt', 'w').write('x')\nEOF"),
+            (true, false, false),
+            "wrapped mutating heredoc must classify as workspace edit"
+        );
 
         // 8. Messages-only fallback works when events log has no paired tool events, and long command/output are bounded.
         let long_cmd = format!("python3 -c '{}'", "a".repeat(300));
