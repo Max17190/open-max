@@ -1520,12 +1520,16 @@ mod first_frame {
         assert!(shown.contains("fixture reply"), "{shown}");
     }
 
-    /// A reply streamed faster than a display refreshes paints at most 120
+    /// A reply streamed faster than a display refreshes paints at most 144
     /// frames a second: frames that show only the agent's work wait for that
-    /// cap, so the ones between two refreshes of a 120 Hz display, which
+    /// cap, so the ones between two refreshes of a 144 Hz display, which
     /// nobody sees, are never drawn. At the 5.5 ms cap every frame had before,
     /// this stream painted 157 and 160 frames a second in two runs on an
-    /// Apple M5, and 103 to 111 at the cap.
+    /// Apple M5, 103 to 111 at a 120 cap paced from the last paint, and 135
+    /// to 142 in nine runs at the 144 cap paced on its schedule. How close a
+    /// run comes to the cap is the machine's to decide, so only the cap is
+    /// asserted here; the pacer's unit test holds the floor under it in
+    /// virtual time.
     ///
     /// Method: a local endpoint holds its reply until the prompt's own frames
     /// have painted, then streams 600 deltas a millisecond apart. The span
@@ -1535,8 +1539,8 @@ mod first_frame {
     /// machine paints fewer frames, never more. A count, so it asserts in
     /// every build.
     #[test]
-    fn a_streamed_reply_paints_at_most_120_frames_a_second() {
-        const BOUND: u32 = 120;
+    fn a_streamed_reply_paints_at_most_144_frames_a_second() {
+        const BOUND: u32 = 144;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let (asked_tx, asked) = std::sync::mpsc::channel();
@@ -1595,7 +1599,7 @@ mod first_frame {
         let allowed = (span.as_secs_f64() * f64::from(BOUND)).floor() as u32 + 2;
         let rate = f64::from(frames) / span.as_secs_f64();
         println!(
-            "MEASURE a_streamed_reply_paints_at_most_120_frames_a_second frames={frames} in {span:?} ({rate:.0} a second), allowed {allowed} at {BOUND} a second"
+            "MEASURE a_streamed_reply_paints_at_most_144_frames_a_second frames={frames} in {span:?} ({rate:.0} a second), allowed {allowed} at {BOUND} a second"
         );
         assert!(frames <= allowed, "{frames} frames in {span:?}, over {allowed} at {BOUND} a second");
     }
