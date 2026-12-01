@@ -316,7 +316,9 @@ async fn summarize_compaction(
     let estimated = to_real(messages.iter().map(ctx.estimate).sum::<usize>() + request_overhead(schemas), factor);
     if !spend.admits(estimated) { return Err("the notes request would pass the turn's token ceiling".into()); }
     let base_limit = if cliff {
-        let cap = if low_client.is_some() { CLIFF_SUMMARY_MAX_TOKENS_LOW } else { CLIFF_SUMMARY_MAX_TOKENS };
+        use crate::config::ReasoningEffort as E;
+        let low = low_client.is_some() || matches!(client.reasoning_effort, Some(E::None | E::Minimal | E::Low));
+        let cap = if low { CLIFF_SUMMARY_MAX_TOKENS_LOW } else { CLIFF_SUMMARY_MAX_TOKENS };
         cap.min(notes_client.reply_reserve)
     } else {
         notes_client.reply_reserve
@@ -2048,7 +2050,7 @@ impl TurnCompaction {
             let pinned_est = schema_tokens + messages[..head].iter().map(estimate).sum::<usize>();
             let pinned = to_real(pinned_est, real_factor);
             let tail = protected_tail_start(messages, head);
-            let strip_tail = !format!("{} {}", endpoint.model, endpoint.base_url).to_ascii_lowercase().contains("deepseek");
+            let strip_tail = crate::client::allows_cliff_reasoning_strip(&endpoint.model, &endpoint.base_url);
             let tail_est: usize = messages[tail..]
                 .iter()
                 .chain(restored_prompt(&messages[tail..], &messages[head..tail]))
@@ -4911,13 +4913,26 @@ pub(crate) mod tests {
         assert_eq!(cut_thought.reasoning_content.as_deref(), Some("partial thought"));
         assert!(cut_thought.reasoning_details.is_some());
 
-        // Client DeepSeek guard.
-        let ds_model = ChatClient::new("http://127.0.0.1:9/v1".into(), None, "deepseek-ai/DeepSeek-V4.1-Flash".into(), None, 512);
-        let ds_host = ChatClient::new("https://api.deepseek.com/v1".into(), None, "custom-alias".into(), None, 512);
-        let glm = ChatClient::new("http://127.0.0.1:9/v1".into(), None, "glm-5.3-flash".into(), None, 512);
-        assert!(!ds_model.allows_cliff_reasoning_strip());
-        assert!(!ds_host.allows_cliff_reasoning_strip());
-        assert!(glm.allows_cliff_reasoning_strip());
+        // Preserved-thinking plaintext-reasoning families are exempt from cliff tail stripping.
+        for (url, model) in [
+            ("http://127.0.0.1:9/v1", "deepseek-ai/DeepSeek-V4.1-Flash"),
+            ("https://api.deepseek.com/v1", "custom-alias"),
+            ("http://127.0.0.1:9/v1", "glm-5.3-flash"),
+            ("http://127.0.0.1:9/v1", "Ripple-65B-Preview"),
+            ("http://127.0.0.1:9/v1", "flint-preview"),
+            ("http://127.0.0.1:9/v1", "Inkling-8B"),
+            ("http://127.0.0.1:9/v1", "moonshotai/kimi-k2.5"),
+            ("http://127.0.0.1:9/v1", "qwen3-coder"),
+        ] {
+            let c = ChatClient::new(url.into(), None, model.into(), None, 512);
+            assert!(!c.allows_cliff_reasoning_strip(), "{model} @ {url}");
+            assert!(!crate::client::allows_cliff_reasoning_strip(model, url), "{model} @ {url}");
+        }
+        for model in ["gpt-6-luna", "gpt-5.4", "claude-opus-5-5", "claude-sonnet-4-latest", "gemini-2.5-pro", "grok-4.5"] {
+            let c = ChatClient::new("http://127.0.0.1:9/v1".into(), None, model.into(), None, 512);
+            assert!(c.allows_cliff_reasoning_strip(), "{model}");
+            assert!(crate::client::allows_cliff_reasoning_strip(model, "http://127.0.0.1:9/v1"), "{model}");
+        }
     }
 
     #[tokio::test]
@@ -4966,17 +4981,41 @@ pub(crate) mod tests {
         let archive = std::fs::read_to_string(sessions::archive_display(&fixture.core, &fixture.id)).unwrap();
         assert!(archive.contains("ARCHIVED_DROPPED_REASONING"), "archive must keep dropped reasoning verbatim");
 
-        // DeepSeek route never strips kept-tail reasoning.
-        let mut ds_fixture = Fixture::new("http://127.0.0.1:9");
-        ds_fixture.client = ChatClient::new("http://127.0.0.1:9".into(), None, "deepseek-ai/DeepSeek-V4.1-Flash".into(), None, 512);
-        let mut ds_messages = build_transcript();
-        assert!(sessions::save_messages(&ds_fixture.core, &ds_fixture.id, &ds_messages, &mut 0, true));
-        let ds_ctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..ds_fixture.ctx() };
-        let mut ds_spend = RequestSpend::new(Some(0));
-        let ds_dropped = compact_messages(&ds_ctx, &mut ds_messages, 20_000, 100_000, 0, false, &mut ds_spend).await.unwrap();
-        assert!(ds_dropped > 0);
-        let ds_tail = ds_messages.iter().rev().find(|m| m.role == "assistant").unwrap();
-        assert!(ds_tail.reasoning_content.is_some(), "DeepSeek kept-tail reasoning_content must stay intact");
+        // Preserved-thinking families (DeepSeek, GLM, Ripple, Flint, Inkling, Kimi, Qwen) never strip kept-tail reasoning,
+        // while GPT and Claude still strip unsigned reasoning text.
+        for preserved in [
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "glm-5.3-flash",
+            "Ripple-65B-Preview",
+            "flint-preview",
+            "Inkling-8B",
+            "moonshotai/kimi-k2.5",
+            "qwen3-coder",
+        ] {
+            let mut pf = Fixture::new("http://127.0.0.1:9");
+            pf.client = ChatClient::new("http://127.0.0.1:9".into(), None, preserved.into(), None, 512);
+            let mut p_messages = build_transcript();
+            assert!(sessions::save_messages(&pf.core, &pf.id, &p_messages, &mut 0, true));
+            let p_ctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..pf.ctx() };
+            let mut p_spend = RequestSpend::new(Some(0));
+            let p_dropped = compact_messages(&p_ctx, &mut p_messages, 20_000, 100_000, 0, false, &mut p_spend).await.unwrap();
+            assert!(p_dropped > 0, "{preserved}");
+            let p_tail = p_messages.iter().rev().find(|m| m.role == "assistant").unwrap();
+            assert!(p_tail.reasoning_content.is_some(), "{preserved} kept-tail reasoning_content must stay intact");
+        }
+        for stripped in ["gpt-6-luna", "claude-sonnet-4-latest"] {
+            let mut sf = Fixture::new("http://127.0.0.1:9");
+            sf.client = ChatClient::new("http://127.0.0.1:9".into(), None, stripped.into(), None, 512);
+            let mut s_messages = build_transcript();
+            assert!(sessions::save_messages(&sf.core, &sf.id, &s_messages, &mut 0, true));
+            let s_ctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..sf.ctx() };
+            let mut s_spend = RequestSpend::new(Some(0));
+            let s_dropped = compact_messages(&s_ctx, &mut s_messages, 20_000, 100_000, 0, false, &mut s_spend).await.unwrap();
+            assert!(s_dropped > 0, "{stripped}");
+            let s_tail = s_messages.iter().rev().find(|m| m.role == "assistant").unwrap();
+            assert!(s_tail.reasoning_content.is_none(), "{stripped} unsigned tail reasoning_content must be stripped");
+            assert!(s_tail.reasoning_details.is_none(), "{stripped} unsigned reasoning.text must be stripped");
+        }
     }
 
     #[tokio::test]
@@ -5665,6 +5704,29 @@ pub(crate) mod tests {
         assert!(rbody["input"].as_array().unwrap().iter().any(|item| item["type"] == "configuration_update" && item["reasoning"]["effort"] == "low"));
         let rnote = rmsgs[pinned_head(&rmsgs)].content.clone().unwrap();
         assert!(rnote.contains("Modified files: src/main.rs") && rnote.contains("offset=0x401080"), "{rnote}");
+
+        // 3. Chat Completions already running at None/Minimal/Low effort caps cliff summary at CLIFF_SUMMARY_MAX_TOKENS_LOW (1,500).
+        for effort in [
+            crate::config::ReasoningEffort::None,
+            crate::config::ReasoningEffort::Minimal,
+            crate::config::ReasoningEffort::Low,
+        ] {
+            let (low_url, low_reqs) = crate::client::tests::spawn_recording_once(
+                reply("Key facts: low-effort summary.", false),
+            );
+            let mut low_fixture = Fixture::new(&low_url);
+            low_fixture.client = ChatClient::new(low_url.clone(), None, "glm-5.3-flash".into(), None, 4_096);
+            low_fixture.client.reasoning_effort = Some(effort);
+            let mut lmsgs = session(30, 2_000);
+            assert!(sessions::save_messages(&low_fixture.core, &low_fixture.id, &lmsgs, &mut 0, true));
+            let lctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..low_fixture.ctx() };
+            let mut lspend = RequestSpend::new(None);
+            let ldropped = compact_messages(&lctx, &mut lmsgs, 10_000, 100_000, 0, false, &mut lspend).await.unwrap();
+            assert!(ldropped > 0, "{effort:?}");
+            let lreq = low_reqs.recv().unwrap();
+            let lbody: Value = serde_json::from_str(lreq.split_once("\r\n\r\n").map_or(lreq.as_str(), |(_, b)| b)).unwrap();
+            assert_eq!(lbody["max_tokens"], CLIFF_SUMMARY_MAX_TOKENS_LOW, "{effort:?}");
+        }
     }
 
     #[test]

@@ -362,7 +362,7 @@ async fn high_effort_raises_default_first_ask_and_falls_back_to_reserve_on_refus
         (limits, events)
     };
 
-    // High and Medium effort open at 12,288; Low stays at 4096; a 400 refusal falls back to 4096.
+    // High and Medium open at 12,288; Low opens at 8,192; Minimal/unset stay at 4096; a 400 refusal falls back to 4096.
     let (high_limits, high_events) = run_case(Some("high"), vec![sse_ok.clone()]).await;
     assert_eq!(high_limits, vec![12_288]);
     assert!(high_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
@@ -371,7 +371,13 @@ async fn high_effort_raises_default_first_ask_and_falls_back_to_reserve_on_refus
     assert_eq!(med_limits, vec![12_288]);
 
     let (low_limits, _) = run_case(Some("low"), vec![sse_ok.clone()]).await;
-    assert_eq!(low_limits, vec![4096]);
+    assert_eq!(low_limits, vec![8_192]);
+
+    let (min_limits, _) = run_case(Some("minimal"), vec![sse_ok.clone()]).await;
+    assert_eq!(min_limits, vec![4096]);
+
+    let (low_fallback_limits, _) = run_case(Some("low"), vec![refused.clone(), sse_ok.clone()]).await;
+    assert_eq!(low_fallback_limits, vec![8_192, 4096]);
 
     let (fallback_limits, fallback_events) = run_case(Some("max"), vec![refused, sse_ok]).await;
     assert_eq!(fallback_limits, vec![12_288, 4096]);
@@ -452,9 +458,14 @@ async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room(
     assert!(med_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
     // A cut tool call still receives full 4x reply_room (49,152) for one retry, then returns to 12,288.
-    let (call_limits, call_events) = run("high", vec![cut_call, ok_call.clone(), done.clone()]).await;
+    let (call_limits, call_events) = run("high", vec![cut_call.clone(), ok_call.clone(), done.clone()]).await;
     assert_eq!(call_limits, vec![12_288, 49_152, 12_288]);
     assert!(call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+
+    // Low opens at 8,192, gives cut tool calls 4x reply_room (32,768), and snaps back to 8,192 without latching 32k.
+    let (low_call_limits, low_call_events) = run("low", vec![cut_call, ok_call.clone(), done.clone()]).await;
+    assert_eq!(low_call_limits, vec![8_192, 32_768, 8_192]);
+    assert!(low_call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
     // Switching from cut text (escalated to 98,304) to a kept cut pure thought clamps the next ask back to 12,288.
     let cut_text = |used: u64| json_reply(json!({

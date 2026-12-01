@@ -405,13 +405,15 @@ async fn cliff_strips_tail_reasoning_except_on_deepseek() {
     assert!(after < 20_000, "non-DeepSeek cliff must strip kept-tail reasoning: tokens_after={after}");
     assert!(!requests[4].to_string().contains("reasoning_content"), "wire tail must omit stripped reasoning");
 
-    let (ds_requests, ds_events) = run_seeded("deepseek-ai/DeepSeek-V4.1-Flash", Some(prices), None, seed(42), make_replies()).await;
-    assert_eq!(asks(&ds_requests), vec![3]);
-    assert_eq!(ds_requests.len(), 5);
-    assert_eq!(compacted_count(&ds_events), 1);
-    let ds_after = ds_events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
-    assert!(ds_after > after + 5_000, "DeepSeek cliff must keep tail reasoning: ds_after={ds_after}, after={after}");
-    assert!(ds_requests[4].to_string().contains("reasoning_content"), "DeepSeek wire tail must preserve reasoning_content");
+    for preserved in ["deepseek-ai/DeepSeek-V4.1-Flash", "glm-5.3-flash", "Ripple-65B-Preview", "flint-preview", "Inkling-8B"] {
+        let (p_requests, p_events) = run_seeded(preserved, Some(prices.clone()), None, seed(42), make_replies()).await;
+        assert_eq!(asks(&p_requests), vec![3], "{preserved}");
+        assert_eq!(p_requests.len(), 5, "{preserved}");
+        assert_eq!(compacted_count(&p_events), 1, "{preserved}");
+        let p_after = p_events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
+        assert!(p_after > after + 5_000, "{preserved} cliff must keep tail reasoning: p_after={p_after}, after={after}");
+        assert!(p_requests[4].to_string().contains("reasoning_content"), "{preserved} wire tail must preserve reasoning_content");
+    }
 }
 
 /// Concurrent read-only batches (2x read_file / 2x grep in one response) settle
