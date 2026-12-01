@@ -274,11 +274,10 @@ pub(crate) async fn report_schemas_over_budget(
 
 /// Execution policy notice shown to the model on first prompt and mode changes.
 pub(crate) fn execution_policy_note(mode: ApprovalMode) -> String {
-    let scratch = std::env::temp_dir().join("openmax-scratch");
     let detail = match mode {
-        ApprovalMode::Auto => format!("do authorized work without asking, extensions included; deny rules and validation still apply; scratch dir {} is read/write", scratch.display()),
-        ApprovalMode::Ask => format!("mutating calls need approval unless a permission allows them; unapproved tool content always does; scratch dir {} is read/write", scratch.display()),
-        ApprovalMode::Readonly => "mutating calls and calls needing approval are disabled".into(),
+        ApprovalMode::Auto => "run authorized work & extensions; deny/validation apply; r/w /tmp/openmax-scratch",
+        ApprovalMode::Ask => "mutating calls need approval unless allowed; r/w /tmp/openmax-scratch",
+        ApprovalMode::Readonly => "mutating calls and calls needing approval are disabled",
     };
     format!("[execution policy: {}; {detail}.]", mode.as_str())
 }

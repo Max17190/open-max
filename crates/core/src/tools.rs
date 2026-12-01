@@ -741,10 +741,20 @@ fn resolve_scoped_temp(root: &Path, rel: &str, allow_write: bool) -> Result<Path
             if canon.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
                 return Err(err);
             }
-            let Ok(temp_canon) = std::env::temp_dir().canonicalize() else {
-                return Err(err);
-            };
-            let allowed = [temp_canon.join("openmax-check"), temp_canon.join("openmax-scratch")];
+            let mut bases = Vec::with_capacity(2);
+            if let Ok(t) = std::env::temp_dir().canonicalize() {
+                bases.push(t);
+            }
+            #[cfg(unix)]
+            if let Ok(t) = Path::new("/tmp").canonicalize() {
+                if !bases.contains(&t) {
+                    bases.push(t);
+                }
+            }
+            let allowed: Vec<PathBuf> = bases
+                .iter()
+                .flat_map(|b| [b.join("openmax-check"), b.join("openmax-scratch")])
+                .collect();
             let Some(allowed_root) = allowed.iter().find(|dir| canon.starts_with(dir) && canon != **dir) else {
                 return Err(err);
             };
