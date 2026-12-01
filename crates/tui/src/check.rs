@@ -2922,23 +2922,176 @@ fn shell_targets_workspace(prog: &str, args: &[String]) -> bool {
     args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).any(|p| !is_non_ws_target(p))
 }
 
+const MAX_INSPECT_SCRIPT_BYTES: usize = 65_536;
+
+#[cold]
+fn is_python_prog(prog: &str) -> bool {
+    matches!(prog, "python" | "python3")
+        || prog
+            .strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+#[cold]
+fn is_python_write_mode(mode: &str) -> bool {
+    if mode.starts_with("w:") || mode.starts_with("a:") || mode.starts_with("x:") {
+        return true;
+    }
+    (1..=4).contains(&mode.len())
+        && mode.bytes().all(|b| matches!(b, b'r' | b'w' | b'a' | b'x' | b'b' | b't' | b'+' | b'U'))
+        && mode.bytes().any(|b| matches!(b, b'w' | b'a' | b'x' | b'+'))
+}
+
+#[cold]
+fn is_python_read_mode(mode: &str) -> bool {
+    (1..=3).contains(&mode.len())
+        && mode.bytes().all(|b| matches!(b, b'r' | b'b' | b't' | b'U'))
+        && mode.bytes().any(|b| b == b'r')
+}
+
+/// Detect Python `open(...)` / `Path.open(...)` calls that pass a writing mode
+/// (`w`, `a`, `x`, `+`, tarfile `w:*`, or non-readonly `mode=...`) without
+/// false-positiving on unrelated string literals in read-only scripts.
+#[cold]
+fn has_python_write_open(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    for (idx, _) in code.match_indices("open(") {
+        if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_') {
+            continue;
+        }
+        let line_start = code[..idx].rfind('\n').map_or(0, |p| p + 1);
+        if code[line_start..idx].trim_start().starts_with('#') {
+            continue;
+        }
+        let is_path_method = idx > 0 && bytes[idx - 1] == b'.' && {
+            let mod_end = idx - 1;
+            let mod_start = bytes[..mod_end]
+                .iter()
+                .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
+                .map_or(0, |p| p + 1);
+            !matches!(
+                &code[mod_start..mod_end],
+                "io" | "codecs" | "gzip" | "bz2" | "lzma" | "tarfile" | "os"
+            )
+        };
+        let mut i = idx + "open(".len();
+        let end = (i + 512).min(bytes.len());
+        let (mut depth, mut saw_comma, mut saw_mode_kw) = (1usize, false, false);
+        while i < end {
+            match bytes[i] {
+                b'#' => {
+                    while i < end && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                b',' if depth == 1 => {
+                    saw_comma = true;
+                    saw_mode_kw = false;
+                    i += 1;
+                }
+                b'm' if depth == 1 && bytes[i..].starts_with(b"mode") => {
+                    let prev_ok = i == idx + "open(".len()
+                        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    let mut j = i + 4;
+                    while j < end && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if prev_ok && j < end && bytes[j] == b'=' && bytes.get(j + 1) != Some(&b'=') {
+                        j += 1;
+                        while j < end && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < end && !matches!(bytes[j], b'\'' | b'"') {
+                            return true;
+                        }
+                        saw_mode_kw = true;
+                        i = j;
+                        continue;
+                    }
+                    i += 1;
+                }
+                q @ (b'\'' | b'"') => {
+                    let start = i + 1;
+                    i = start;
+                    while i < end {
+                        if bytes[i] == b'\\' && i + 1 < end {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let lit = &code[start..i.min(bytes.len())];
+                    if depth == 1 {
+                        if saw_mode_kw {
+                            if !is_python_read_mode(lit) {
+                                return true;
+                            }
+                            saw_mode_kw = false;
+                        } else if (saw_comma || is_path_method) && is_python_write_mode(lit) {
+                            return true;
+                        }
+                    }
+                    i = i.saturating_add(1);
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    false
+}
+
 #[cold]
 fn script_writes_files(prog: &str, code: &str) -> bool {
-    if matches!(prog, "python" | "python3") {
-        let writes_open = code.contains("open(")
-            && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| code.contains(m));
+    let any_non_comment = |comment: &str, needles: &[&str]| {
+        code.lines()
+            .filter(|l| !l.trim_start().starts_with(comment))
+            .any(|l| needles.iter().any(|m| l.contains(m)))
+    };
+    if is_python_prog(prog) {
         const PY_MUT: &[&str] = &[
             ".write_text(", ".write_bytes(", "shutil.copy", "shutil.move", "shutil.rmtree",
             "os.remove", "os.unlink", "os.rename", "os.replace", "os.makedirs", ".unlink(", ".rename(",
+            "json.dump(", ".to_csv(", ".to_json(", ".to_parquet(", ".to_excel(", ".to_pickle(",
+            ".savefig(", "np.save(", "np.savez(", "np.savetxt(", "imwrite(", "torch.save(",
+            "pickle.dump(", "yaml.dump(", "yaml.safe_dump(", "O_WRONLY", "O_CREAT",
         ];
-        return writes_open || PY_MUT.iter().any(|m| code.contains(m));
+        return has_python_write_open(code) || any_non_comment("#", PY_MUT);
     }
-    if prog == "node" {
+    if matches!(prog, "node" | "tsx" | "ts-node" | "deno" | "bun") {
         const NODE_MUT: &[&str] = &[
             "writeFile", "appendFile", "createWriteStream", "cpSync", "copyFile",
-            "unlink", "renameSync", "mkdirSync", "rmSync",
+            "unlink", "renameSync", "mkdirSync", "rmSync", "writeTextFile", "Bun.write(",
+            "fs.rm(", "promises.rm(", "fs.rename(", "fs.mkdir(",
         ];
-        return NODE_MUT.iter().any(|m| code.contains(m));
+        return any_non_comment("//", NODE_MUT);
+    }
+    if prog == "ruby" {
+        const RUBY_MUT: &[&str] = &[
+            "File.write(", "IO.write(", "FileUtils.", "File.delete(", "File.unlink(", "File.rename(", "Dir.mkdir(",
+        ];
+        return any_non_comment("#", RUBY_MUT)
+            || (code.contains("File.open(") && has_python_write_open(code));
+    }
+    if prog == "perl" {
+        const PERL_MUT: &[&str] = &["spew(", "unlink(", "rename("];
+        let perl_write_open = code.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| {
+            l.contains("open(") && ["'>'", "\">\"", "'>>'", "\">>\"", "'>", "\">"].iter().any(|m| l.contains(m))
+        });
+        return perl_write_open || any_non_comment("#", PERL_MUT);
     }
     false
 }
@@ -3081,7 +3234,7 @@ fn is_verification_cmd_depth(
             let last = t.rsplit(':').next().unwrap_or(t.as_str());
             matches!(last, "test" | "check" | "verify" | "compile" | "build" | "package" | "test-compile" | "integration-test" | "checkstyle" | "spotbugs")
         }),
-        "python" | "python3" => {
+        p if is_python_prog(p) => {
             if is_info_only(args)
                 || script_writes_files(prog, &args.join(" "))
                 || (has_heredoc && !heredoc_body.is_empty() && script_writes_files(prog, heredoc_body))
@@ -3122,9 +3275,13 @@ fn is_verification_cmd_depth(
 }
 
 /// Unwrap runner wrappers (`uv run`, `poetry run`, `npx`, `npm exec`, `bundle exec`, etc.)
-/// to inspect the underlying interpreter for script-based workspace writes.
+/// to inspect the underlying interpreter and script arguments for workspace writes.
 #[cold]
-fn unwrap_runner_prog<'a>(mut prog: &'a str, mut args: &'a [String]) -> (&'a str, &'a [String]) {
+fn unwrap_runner_prog<'a>(
+    mut raw: &'a str,
+    mut prog: &'a str,
+    mut args: &'a [String],
+) -> (&'a str, &'a str, &'a [String]) {
     for _ in 0..2 {
         let next = match prog {
             "uv" | "poetry" | "pipenv" | "pdm" | "hatch" => first_subcommand(
@@ -3143,10 +3300,234 @@ fn unwrap_runner_prog<'a>(mut prog: &'a str, mut args: &'a [String]) -> (&'a str
             _ => None,
         };
         let Some((sub, sub_rest)) = next else { break };
+        raw = sub;
         prog = sub.rsplit('/').next().unwrap_or(sub);
         args = sub_rest;
     }
-    (prog, args)
+    (raw, prog, args)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptOutcome {
+    None,
+    Writes,
+    ShellResult { edited: bool, checked: bool, masked: bool },
+    ReadOnly,
+    Unverifiable,
+}
+
+#[cold]
+fn extract_invoked_script<'a>(
+    raw_prog: &'a str,
+    prog: &'a str,
+    args: &'a [String],
+) -> Option<(&'a str, &'a str)> {
+    let first_pos = |a: &'a [String], stop_flags: &[&str], valued: &[&str]| -> Option<&'a str> {
+        let mut i = 0usize;
+        while i < a.len() {
+            let tok = a[i].as_str();
+            if tok == "--" {
+                return a.get(i + 1).map(String::as_str).filter(|s| *s != "-");
+            }
+            if stop_flags.contains(&tok) || tok == "-" {
+                return None;
+            }
+            if valued.contains(&tok) {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            return Some(tok);
+        }
+        None
+    };
+    if is_python_prog(prog) {
+        return first_pos(args, &["-c", "-m"], &["-W", "-X", "--check-hash-based-pycs"])
+            .map(|p| ("python", p));
+    }
+    match prog {
+        "node" | "tsx" | "ts-node" => {
+            if prog == "node" && args.iter().any(|a| a == "--test") {
+                return None;
+            }
+            first_pos(
+                args,
+                &["-e", "--eval", "-p", "--print"],
+                &["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file", "--input-type"],
+            )
+            .map(|p| ("node", p))
+        }
+        "deno" => first_subcommand(args, &[])
+            .filter(|(s, _)| *s == "run")
+            .and_then(|(_, rest)| first_pos(rest, &[], &["--config", "-c", "--import-map", "--env-file"]))
+            .map(|p| ("node", p)),
+        "ruby" => first_pos(args, &["-e"], &["-I", "-r", "-C"]).map(|p| ("ruby", p)),
+        "perl" => first_pos(args, &["-e", "-E"], &["-I", "-M", "-m", "-C"]).map(|p| ("perl", p)),
+        "sh" | "bash" | "dash" | "zsh" => {
+            let mut i = 0usize;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                if tok == "--" {
+                    return args.get(i + 1).map(String::as_str).filter(|s| *s != "-").map(|p| ("sh", p));
+                }
+                if matches!(tok, "-o" | "+o") {
+                    i += 2;
+                    continue;
+                }
+                if matches!(tok, "-" | "-s") {
+                    return None;
+                }
+                if tok.starts_with('-') && !tok.starts_with("--") {
+                    if tok[1..].contains('c') || tok[1..].contains('n') || tok[1..].contains('s') {
+                        return None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if tok.starts_with('-') || tok.starts_with('+') {
+                    i += 1;
+                    continue;
+                }
+                return Some(("sh", tok));
+            }
+            None
+        }
+        _ if raw_prog.starts_with("./") || raw_prog.starts_with("../") => {
+            let interp = match Path::new(raw_prog).extension().and_then(|e| e.to_str()) {
+                Some("py") => "python",
+                Some("js" | "mjs" | "cjs" | "ts" | "mts") => "node",
+                Some("sh" | "bash" | "zsh" | "dash") => "sh",
+                Some("rb") => "ruby",
+                Some("pl") => "perl",
+                _ => return None,
+            };
+            Some((interp, raw_prog))
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+fn expand_tmpdir_prefix(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("$TMPDIR/").or_else(|| raw.strip_prefix("${TMPDIR}/")) {
+        std::env::temp_dir().join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+#[cold]
+fn has_parent_dir(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+#[cold]
+fn temp_script_roots() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp"), std::env::temp_dir()];
+    let mut extra = Vec::new();
+    for r in &roots {
+        if let Ok(canon) = std::fs::canonicalize(r) {
+            if !roots.contains(&canon) && !extra.contains(&canon) {
+                extra.push(canon);
+            }
+        }
+    }
+    roots.extend(extra);
+    roots
+}
+
+#[cold]
+fn read_script_bounded(path: &Path) -> Option<(String, bool)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_INSPECT_SCRIPT_BYTES + 1));
+    file.take((MAX_INSPECT_SCRIPT_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+    let truncated = buf.len() > MAX_INSPECT_SCRIPT_BYTES;
+    if truncated {
+        buf.truncate(MAX_INSPECT_SCRIPT_BYTES);
+    }
+    if buf.contains(&0) {
+        return None;
+    }
+    let text = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) if truncated => String::from_utf8_lossy(&e.into_bytes()).into_owned(),
+        Err(_) => return None,
+    };
+    Some((text, truncated))
+}
+
+#[cold]
+fn inspect_invoked_script(
+    raw_prog: &str,
+    prog: &str,
+    args: &[String],
+    depth: u8,
+    current_dir: Option<&Path>,
+    project_root: Option<&Path>,
+) -> ScriptOutcome {
+    let Some((interp, script_arg)) = extract_invoked_script(raw_prog, prog, args) else {
+        return ScriptOutcome::None;
+    };
+    let raw_path = expand_tmpdir_prefix(script_arg);
+    let tmp_roots = temp_script_roots();
+    let is_temp_like = tmp_roots.iter().any(|r| raw_path.starts_with(r));
+    let resolved = if is_temp_like {
+        if has_parent_dir(&raw_path) {
+            return ScriptOutcome::Unverifiable;
+        }
+        let Ok(canon) = std::fs::canonicalize(&raw_path) else {
+            return ScriptOutcome::Unverifiable;
+        };
+        if !tmp_roots.iter().any(|r| canon.starts_with(r)) {
+            return ScriptOutcome::Unverifiable;
+        }
+        canon
+    } else if let Some(root) = project_root {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
+            return ScriptOutcome::None;
+        };
+        let cand = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            current_dir.unwrap_or(root).join(&raw_path)
+        };
+        match std::fs::canonicalize(&cand) {
+            Ok(canon) if canon.starts_with(&canon_root) => canon,
+            Ok(_) => return ScriptOutcome::Unverifiable,
+            Err(_) => return ScriptOutcome::None,
+        }
+    } else {
+        return ScriptOutcome::None;
+    };
+    let Some((text, truncated)) = read_script_bounded(&resolved) else {
+        return ScriptOutcome::Unverifiable;
+    };
+    if interp == "sh" {
+        if depth >= 2 {
+            return ScriptOutcome::Unverifiable;
+        }
+        let (sub_e, sub_c, sub_m) = classify_author_bash_depth(&text, depth + 1, current_dir, project_root);
+        if sub_e && !sub_c {
+            ScriptOutcome::Writes
+        } else if truncated {
+            ScriptOutcome::Unverifiable
+        } else {
+            ScriptOutcome::ShellResult { edited: sub_e, checked: sub_c, masked: sub_m }
+        }
+    } else if script_writes_files(interp, &text) {
+        ScriptOutcome::Writes
+    } else if truncated {
+        ScriptOutcome::Unverifiable
+    } else {
+        ScriptOutcome::ReadOnly
+    }
 }
 
 /// Classify a bash command run by the author into `(edited_workspace, has_check, masks_failure)`.
@@ -3154,23 +3535,36 @@ fn unwrap_runner_prog<'a>(mut prog: &'a str, mut args: &'a [String]) -> (&'a str
 /// - `edited_workspace`: mutates workspace files or dependencies (redirects including
 ///   test/build redirects into workspace files, `mv`/`cp`/`rm`/`sed -i`/`tee` into
 ///   workspace, `git checkout`/`reset`/`apply`, package installs, file-writing
-///   `python`/`node`, etc.).
+///   `python`/`node` inline or script-file invocations, etc.).
 /// - `has_check`: runs a recognized verification command after any edits in the
 ///   same command (e.g., `pytest`, `cargo test`, `npm test`, `python3 verify.py`, `grep -q`).
 /// - `masks_failure`: swallows a check's non-zero exit code (e.g., `pytest || true`,
 ///   `pytest -q; echo done`, or `pytest | tail -n 20` without `pipefail`).
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 fn classify_author_bash(cmd: &str) -> (bool, bool, bool) {
-    classify_author_bash_depth(cmd, 0)
+    classify_author_bash_in(cmd, None)
 }
 
 #[cold]
 #[inline(never)]
-fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
+fn classify_author_bash_in(cmd: &str, project_root: Option<&Path>) -> (bool, bool, bool) {
+    classify_author_bash_depth(cmd, 0, project_root, project_root)
+}
+
+#[cold]
+#[inline(never)]
+fn classify_author_bash_depth(
+    cmd: &str,
+    depth: u8,
+    initial_dir: Option<&Path>,
+    project_root: Option<&Path>,
+) -> (bool, bool, bool) {
     let (mut edited, mut checked, mut masked) = (false, false, false);
     let (mut pending_op, mut in_or_fallback) = (BashOp::Start, false);
     let (mut has_errexit, mut has_pipefail, mut unguarded_check, mut pipe_checked) = (false, false, false, false);
+    let mut current_dir = initial_dir.map(Path::to_path_buf);
 
     let has_short_flag = |args: &[String], prefix: char, ch: char| {
         args.iter().any(|a| a.starts_with(prefix) && !a.starts_with("--") && a[1..].contains(ch))
@@ -3231,10 +3625,34 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
                 }
                 continue;
             }
+            if prog == "cd" && !in_or_fallback {
+                let target = args.iter().find(|a| !matches!(a.as_str(), "-L" | "-P" | "--"));
+                match target.map(String::as_str) {
+                    Some(t) if !t.is_empty() && t != "-" && !t.starts_with('$') && !t.starts_with('~') => {
+                        let p = Path::new(t);
+                        current_dir = if p.is_absolute() {
+                            Some(p.to_path_buf())
+                        } else {
+                            current_dir.as_ref().map(|d| d.join(p))
+                        };
+                    }
+                    _ => current_dir = None,
+                }
+                continue;
+            }
 
             let has_heredoc = unq.contains("<<") && (!body.is_empty() || unq.contains("<<<"));
-            let (inner_prog, _) = unwrap_runner_prog(prog, args);
-            let script_edits = script_writes_files(prog, &raw)
+            let (inner_raw, inner_prog, inner_args) = unwrap_runner_prog(raw_prog, prog, args);
+            let script_outcome = inspect_invoked_script(
+                inner_raw,
+                inner_prog,
+                inner_args,
+                depth,
+                current_dir.as_deref(),
+                project_root,
+            );
+            let script_edits = script_outcome == ScriptOutcome::Writes
+                || script_writes_files(prog, &raw)
                 || script_writes_files(inner_prog, &raw)
                 || (!body.is_empty()
                     && unq.contains("<<")
@@ -3251,7 +3669,9 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
             let seg_edits = script_edits || prog_edits || ws_redirect;
 
             if in_or_fallback {
-                if seg_edits {
+                let fallback_edits = seg_edits
+                    || matches!(script_outcome, ScriptOutcome::ShellResult { edited: true, .. });
+                if fallback_edits {
                     edited = true;
                     checked = false;
                     masked = false;
@@ -3283,7 +3703,8 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
             if depth == 0 && !ws_redirect && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
                 if let Some(pos) = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
                     if let Some(script) = args.get(pos + 1) {
-                        let (sub_e, sub_c, sub_m) = classify_author_bash_depth(script, depth + 1);
+                        let (sub_e, sub_c, sub_m) =
+                            classify_author_bash_depth(script, depth + 1, current_dir.as_deref(), project_root);
                         if sub_e && !sub_c {
                             edited = true;
                             checked = false;
@@ -3312,7 +3733,19 @@ fn classify_author_bash_depth(cmd: &str, depth: u8) -> (bool, bool, bool) {
                 masked = false;
                 unguarded_check = false;
                 pipe_checked = false;
-            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc, &body) {
+            } else if let ScriptOutcome::ShellResult { edited: sub_e, checked: sub_c, masked: sub_m } = script_outcome {
+                if sub_e {
+                    edited = true;
+                }
+                if sub_c {
+                    checked = true;
+                    masked |= sub_m;
+                    unguarded_check = !sub_m;
+                    pipe_checked = true;
+                }
+            } else if script_outcome != ScriptOutcome::Unverifiable
+                && is_verification_cmd(raw_prog, prog, args, has_heredoc, &body)
+            {
                 checked = true;
                 unguarded_check = true;
                 pipe_checked = true;
@@ -3385,10 +3818,11 @@ fn apply_author_bash_cmd(
     cmd: &str,
     passed: bool,
     output: &str,
+    project_root: Option<&Path>,
     verified_after_last_edit: &mut bool,
     last_check: &mut Option<(String, bool, String)>,
 ) {
-    let (edited, checked, masked) = classify_author_bash(cmd);
+    let (edited, checked, masked) = classify_author_bash_in(cmd, project_root);
     if edited {
         *verified_after_last_edit = false;
     }
@@ -3447,6 +3881,7 @@ fn format_last_check_summary(cmd: &str, passed: bool, output: &str) -> String {
 fn inspect_author_verification_detail(
     events_log: &str,
     messages: &[open_max_core::types::ChatMessage],
+    project_root: Option<&Path>,
 ) -> (bool, Option<String>, Option<String>) {
     let mut calls: Vec<(String, Value, bool, String)> = Vec::new();
     let mut started: HashMap<String, (String, Value)> = HashMap::new();
@@ -3511,6 +3946,7 @@ fn inspect_author_verification_detail(
                                     verify_cmd,
                                     passed,
                                     body,
+                                    project_root,
                                     &mut verified_after_last_edit,
                                     &mut last_check,
                                 );
@@ -3533,6 +3969,7 @@ fn inspect_author_verification_detail(
                                     cmd,
                                     passed,
                                     &output,
+                                    project_root,
                                     &mut verified_after_last_edit,
                                     &mut last_check,
                                 );
@@ -3551,6 +3988,7 @@ fn inspect_author_verification_detail(
                         cmd,
                         passed,
                         &output,
+                        project_root,
                         &mut verified_after_last_edit,
                         &mut last_check,
                     );
@@ -3576,7 +4014,7 @@ fn inspect_author_verification(
     events_log: &str,
     messages: &[open_max_core::types::ChatMessage],
 ) -> (bool, Option<String>) {
-    let (verified, summary, _) = inspect_author_verification_detail(events_log, messages);
+    let (verified, summary, _) = inspect_author_verification_detail(events_log, messages, None);
     (verified, summary)
 }
 
@@ -3586,8 +4024,9 @@ fn inspect_author_verification(
 /// checker falls back to the standard 8-request budget and `medium` effort.
 #[cold]
 #[inline(never)]
-fn collect_author_audit(
+fn collect_author_audit_in(
     core: &Core,
+    root: Option<&Path>,
     author: &str,
     messages: &[open_max_core::types::ChatMessage],
 ) -> (Option<AuthorStats>, Option<String>) {
@@ -3596,7 +4035,7 @@ fn collect_author_audit(
     )
     .unwrap_or_default();
     let (verified_after_last_edit, last_check_summary, last_check_output) =
-        inspect_author_verification_detail(&log, messages);
+        inspect_author_verification_detail(&log, messages, root);
     let requests = open_max_core::sessions::load_usage(core, author).len();
     if requests == 0 {
         return (None, last_check_summary);
@@ -3669,6 +4108,15 @@ fn collect_author_audit(
         }),
         last_check_summary,
     )
+}
+
+#[cfg(test)]
+fn collect_author_audit(
+    core: &Core,
+    author: &str,
+    messages: &[open_max_core::types::ChatMessage],
+) -> (Option<AuthorStats>, Option<String>) {
+    collect_author_audit_in(core, None, author, messages)
 }
 
 #[cfg(test)]
@@ -5165,7 +5613,7 @@ fn end(core: &Core, root: &Path, skip: &[PathBuf], start: &Start, mark: &Mark, a
         MAX_OUTSIDE_DIR_ENTRIES,
     );
     let outside_dirs_truncated = start.outside_dirs_truncated || post_truncated;
-    let (author_stats, last_check_summary) = collect_author_audit(core, author, &messages);
+    let (author_stats, last_check_summary) = collect_author_audit_in(core, Some(root), author, &messages);
     let last = messages.iter().rev().find(|m| m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
     let message = cut(last.and_then(|m| m.content.as_deref()).unwrap_or(""), MESSAGE_BYTES);
     Ok(End {
@@ -9043,5 +9491,119 @@ mod tests {
             "edited .openmax/permissions.toml (+1 −1)\n[verify skipped: editing .openmax/permissions.toml requires a separate bash call so updated rules apply]",
         );
         assert!(!inspect_author_verification(&log_verify_skip, &[]).0);
+    }
+
+    #[test]
+    fn classify_author_bash_inspects_invoked_script_files_and_blocks_mutating_clean_skip() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let scratch_dir = std::env::temp_dir().join("openmax-scratch").join(format!("m25-check-{}-{nanos}", std::process::id()));
+        let proj_dir = std::env::temp_dir().join(format!("openmax-m25-proj-{}-{nanos}", std::process::id()));
+        let sub_dir = proj_dir.join("scripts");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let gen_py = scratch_dir.join("gen.py");
+        std::fs::write(&gen_py, "with open('/app/result.txt', 'w') as f:\n    f.write('answer\\n')\n").unwrap();
+        let check_py = scratch_dir.join("check.py");
+        std::fs::write(
+            &check_py,
+            "# open('/app/result.txt', 'w') comment must not false-positive\n\
+             with open('/app/result.txt', 'r', encoding='utf-8') as f:\n\
+                 data = f.read()\n\
+             assert 'winner' in data and 'all ok' in data\n",
+        )
+        .unwrap();
+        let missing_py = scratch_dir.join("deleted.py");
+        let gen_sh = scratch_dir.join("gen.sh");
+        std::fs::write(&gen_sh, "#!/bin/sh\necho done > /app/result.txt\n").unwrap();
+        let check_sh = scratch_dir.join("check.sh");
+        std::fs::write(&check_sh, "#!/bin/sh\nset -e\npytest -q\n").unwrap();
+        let ws_gen = proj_dir.join("generate.py");
+        std::fs::write(&ws_gen, "import json\njson.dump({'k': 1}, open('out.json', 'w'))\n").unwrap();
+        let ws_sub_gen = sub_dir.join("emit.js");
+        std::fs::write(&ws_sub_gen, "const fs = require('fs'); fs.writeFileSync('out.txt', 'hi');\n").unwrap();
+        let ws_readonly = proj_dir.join("verify.py");
+        std::fs::write(&ws_readonly, "from pathlib import Path\nassert Path('out.txt').read_text().strip() == 'world'\n").unwrap();
+
+        // 1. Mutating scratch Python script -> (edited=true, checked=false) and blocks verification.
+        let run_gen = format!("python {}", gen_py.display());
+        assert_eq!(classify_author_bash(&run_gen), (true, false, false));
+        let run_uv_gen = format!("uv run python3 -u {}", gen_py.display());
+        assert_eq!(classify_author_bash(&run_uv_gen), (true, false, false));
+
+        // 2. Exact mteb-retrieve pattern: `sed -i ... && python <scratch/gen.py>` -> (edited=true, checked=false).
+        let mteb_cmd = format!("sed -i 's/answer/updated/' {} && python {}", gen_py.display(), gen_py.display());
+        assert_eq!(classify_author_bash(&mteb_cmd), (true, false, false));
+
+        // 3. Read-only scratch assertion script (even with 'winner' / 'all ok' string literals & comment) -> (false, true, false).
+        let run_check = format!("python {}", check_py.display());
+        assert_eq!(classify_author_bash(&run_check), (false, true, false));
+
+        // 4. Missing scratch script cannot be proven read-only -> NOT verified!
+        let run_missing = format!("python {}", missing_py.display());
+        assert_eq!(classify_author_bash(&run_missing), (false, false, false));
+
+        // 5. Shell scripts on disk are recursively classified; syntax-only `bash -n` is not mutating.
+        assert_eq!(classify_author_bash(&format!("bash {}", gen_sh.display())), (true, false, false));
+        assert_eq!(classify_author_bash(&format!("bash -n {}", gen_sh.display())), (false, true, false));
+        assert_eq!(classify_author_bash(&format!("sh {}", check_sh.display())), (false, true, false));
+
+        // 6. Relative workspace scripts (including via `cd`) and direct `./script.py` are inspected against project_root.
+        assert_eq!(classify_author_bash_in("python3 generate.py", Some(&proj_dir)), (true, false, false));
+        assert_eq!(classify_author_bash_in("./generate.py", Some(&proj_dir)), (true, false, false));
+        assert_eq!(classify_author_bash_in("cd scripts && node emit.js", Some(&proj_dir)), (true, false, false));
+        assert_eq!(classify_author_bash_in("python3 verify.py", Some(&proj_dir)), (false, true, false));
+
+        // 7. End-to-end audit: mutating scratch script blocks clean_verified_skip, while read-only assert script allows it.
+        let ev_pair = |id: &str, name: &str, args: Value, ok: bool, out: &str| {
+            format!(
+                "{}\n{}\n",
+                json!({"type": "tool_start", "call_id": id, "name": name, "args": args}),
+                json!({"type": "tool_end", "call_id": id, "ok": ok, "output": out}),
+            )
+        };
+        let data = proj_dir.join("data");
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        let seed_session = |events: &str| {
+            let sid = open_max_core::sessions::create(&core, proj_dir.display().to_string()).unwrap().id;
+            for _ in 0..5 {
+                open_max_core::sessions::append_usage(
+                    &core,
+                    &sid,
+                    &open_max_core::sessions::TokenUsage {
+                        ts: 1,
+                        prompt_tokens: 1000,
+                        completion_tokens: 100,
+                        cached_tokens: None,
+                        cache_write_tokens: None,
+                    },
+                );
+            }
+            std::fs::write(data.join("sessions").join(format!("{sid}.events.jsonl")), events).unwrap();
+            sid
+        };
+        let done_msgs = vec![open_max_core::types::ChatMessage::assistant(Some("Done.".into()), None)];
+        let gen_events = format!(
+            "{}{}",
+            ev_pair("e1", "write_file", json!({"path": gen_py.display().to_string(), "content": "x"}), true, "ok"),
+            ev_pair("b1", "bash", json!({"command": mteb_cmd}), true, "ok\n"),
+        );
+        let sid_gen = seed_session(&gen_events);
+        let stats_gen = collect_author_audit_in(&core, Some(&proj_dir), &sid_gen, &done_msgs).0.unwrap();
+        assert!(!stats_gen.verified_after_last_edit, "deliverable-generating scratch script must not mark verified");
+        assert!(!stats_gen.can_skip_clean_verified(None, &[]), "must block clean_verified_skip");
+
+        let check_events = format!(
+            "{}{}",
+            ev_pair("e1", "write_file", json!({"path": "out.txt", "content": "world\n"}), true, "ok"),
+            ev_pair("b1", "bash", json!({"command": run_check}), true, "ok\n"),
+        );
+        let sid_check = seed_session(&check_events);
+        let stats_check = collect_author_audit_in(&core, Some(&proj_dir), &sid_check, &done_msgs).0.unwrap();
+        assert!(stats_check.verified_after_last_edit, "read-only scratch assert script verifies cleanly");
+        assert!(stats_check.can_skip_clean_verified(None, &[]));
+
+        let _ = std::fs::remove_dir_all(&scratch_dir);
+        let _ = std::fs::remove_dir_all(&proj_dir);
     }
 }

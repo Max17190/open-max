@@ -881,7 +881,7 @@ async fn run_loop(
         // Charged in the units admission used, so a reply without usage pays
         // the calibrated estimate rather than a raw one that undercounts it.
         spend.record(core, session_id, retry.map_or(used_real, |(input, _)| input), &result);
-        tc.on_response(endpoint.prices, result.usage, &result.tool_calls, edited);
+        tc.on_response(&endpoint, &result, edited);
 
         // Only the API tool_calls field carries executable calls.
         let mut content = result.content.clone();
@@ -1472,7 +1472,7 @@ async fn run_loop(
         closing.end_round(batch_executed, policy_mode == ApprovalMode::Readonly);
         tc.end_round(batch_executed, batch_failed);
         repeats.note_if_repeating(core, session_id, &tool_calls, guard.messages());
-        for note in closing.drain_risk_notes() {
+        for note in closing.drain_risk_notes().into_iter().chain(tc.take_note()) {
             append_and_emit_note(core, session_id, guard.messages(), &note);
         }
         let paced = settings.request_budget_cycles.filter(|&cycles| cycles > 0.0 && settings.request_budget.is_none() && ran);

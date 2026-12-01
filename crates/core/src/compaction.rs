@@ -12,7 +12,7 @@ use crate::notes::report_hook_failures;
 use crate::sessions;
 use crate::state::{CancelToken, Core};
 use crate::transcript::save_messages;
-use crate::types::{estimate_tokens, AgentEvent, ChatMessage, ToolCall};
+use crate::types::{estimate_tokens, AgentEvent, ChatMessage};
 
 pub(crate) const DIGEST_PREFIX: &str = "[context note:";
 
@@ -812,6 +812,7 @@ const OBS_PRUNE_MIN_DROPPABLE_TOKENS: usize = 15_000;
 const OBS_PRUNE_BREAKEVEN_TURNS: f64 = 12.0;
 const OBS_PRUNE_COOLDOWN_REQS: u32 = 18;
 const OBS_PRUNE_MAX_PER_TURN: u32 = 2;
+const ZERO_REASON_NOTE: &str = "[note: 10 tool calls without explicit reasoning or edits — pause, summarize what you know so far, form a concrete hypothesis, and make a targeted edit or test.]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ObsPrunePlan {
@@ -940,10 +941,13 @@ fn cliff_base_tokens(prices: &crate::providers::Prices) -> usize {
 }
 
 /// Minimum context tokens before destructive rent-based cliff compaction may fire.
-fn cliff_min_tokens(prices: &crate::providers::Prices) -> usize {
+fn cliff_min_tokens(prices: &crate::providers::Prices, ctx: usize) -> usize {
     let base = cliff_base_tokens(prices);
-    let tier = prices.long_above.filter(|&t| t >= 200_000);
-    tier.map_or(base, |t| base.max(t.saturating_mul(4) / 5))
+    match prices.long_above {
+        Some(t) if t >= 200_000 => base.max(t.saturating_mul(4) / 5),
+        None if ctx >= 256_000 => base.max(150_000),
+        _ => base,
+    }
 }
 
 pub(crate) fn strip_cliff_reasoning(m: &mut ChatMessage) {
@@ -1989,6 +1993,11 @@ pub(crate) struct TurnCompaction {
     tier_cut_pending: bool,
     obs_prune_pending: bool,
     spin_cut_pending: bool,
+    collapse_cut_pending: bool,
+    seen_reasoning: bool,
+    consec_zero_reason: u16,
+    collapse_compactions: u8,
+    pending_note: Option<&'static str>,
     rent: f64,
     pending_rent: f64,
     pending_round: bool,
@@ -2030,6 +2039,10 @@ impl TurnCompaction {
         if self.reqs > 0 { self.total_output as f64 / self.reqs as f64 } else { 0.0 }
     }
 
+    pub fn take_note(&mut self) -> Option<String> {
+        self.pending_note.take().map(str::to_string)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &mut self,
@@ -2046,9 +2059,8 @@ impl TurnCompaction {
     ) -> (usize, usize, bool) {
         let keep = requested_keep(settings.compaction_keep_tokens, prompt_ratio);
         self.has_edit |= edited;
-        self.tier_cut_pending = false;
-        self.obs_prune_pending = false;
-        self.spin_cut_pending = false;
+        (self.tier_cut_pending, self.obs_prune_pending) = (false, false);
+        (self.spin_cut_pending, self.collapse_cut_pending) = (false, false);
         self.in_cut_retry = messages.last().is_some_and(|m| {
             m.harness_note
                 && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:") || c.starts_with("[empty reply:"))
@@ -2061,10 +2073,18 @@ impl TurnCompaction {
         if forced {
             return (trigger, size_keep(keep, messages, estimate), false);
         }
-        let max_resets = settings.compaction_max_resets.unwrap_or(DEFAULT_MAX_PRICED_RESETS);
+        let before = schema_tokens + messages.iter().map(estimate).sum::<usize>();
+        let live_turn = !self.in_cut_retry && self.soft_spent.is_none() && before > 1;
+        let cap = settings.compaction_max_resets;
+        let cuts = self.priced_resets + self.resets + u32::from(self.collapse_compactions);
+        let cap_ok = self.collapse_compactions < 2 && cap.is_none_or(|c| cuts < c);
+        if live_turn && self.consec_zero_reason >= 15 && cap_ok && can_prune(messages) {
+            self.collapse_cut_pending = true;
+            return (trigger.min(before - 1), 0, true);
+        }
+        let max_resets = cap.unwrap_or(DEFAULT_MAX_PRICED_RESETS);
         if let Some(prices) = endpoint.prices.filter(|p| max_resets > 0 && p.is_valid()) {
             let real_factor = setting_factor(prompt_ratio);
-            let before = schema_tokens + messages.iter().map(estimate).sum::<usize>();
             let c = to_real(before, real_factor);
             let cliff_keep = if settings.compaction_keep_tokens.is_some() {
                 keep
@@ -2097,7 +2117,7 @@ impl TurnCompaction {
             let live = self.aftermath.as_ref().map(|af| (af.growth, af.reqs as f64));
             let (a, e) = [self.learned, live].into_iter().flatten().fold((a_prior, e_prior), |(a, e), (la, le)| (a.max(la), e.max(le)));
             (self.last_rebuilt, self.last_a) = (q, a);
-            let min_tokens = cliff_min_tokens(&prices);
+            let min_tokens = cliff_min_tokens(&prices, endpoint.context_tokens);
             let tier_headroom = (self.mean_growth().round() as usize).clamp(4_000, 16_000) + 1_024;
             let tier_due = prices.long_above.is_some_and(|tier| {
                 tier > min_tokens
@@ -2109,7 +2129,6 @@ impl TurnCompaction {
                     && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
             });
             let can_act = self.rapid_refills < 2 && !self.last_round_clean_check && self.cooldown == 0;
-            let live_turn = !self.in_cut_retry && self.soft_spent.is_none() && before > 1;
             let emergency = settings.compaction_max_resets.is_none()
                 && self.priced_resets >= max_resets
                 && self.priced_resets < max_resets.saturating_add(3)
@@ -2155,19 +2174,24 @@ impl TurnCompaction {
         (trigger, keep, false)
     }
 
-    pub fn on_response(
-        &mut self,
-        prices: Option<crate::providers::Prices>,
-        usage: Option<crate::client::Usage>,
-        tool_calls: &[ToolCall],
-        edited: bool,
-    ) {
+    pub fn on_response(&mut self, ep: &crate::providers::ActiveEndpoint, result: &CompletionResult, edited: bool) {
+        use crate::config::ReasoningEffort as E;
         self.has_edit |= edited;
-        let active = !self.in_cut_retry && !tool_calls.is_empty();
+        let calls = &result.tool_calls;
+        let active = !self.in_cut_retry && !calls.is_empty();
         (self.pending_rent, self.pending_round, self.round_executed, self.round_failed, self.round_edited, self.round_clean_check) =
             (0.0, active, false, false, false, false);
+        let rt = result.usage.and_then(|u| u.reasoning_tokens).unwrap_or(0);
+        let long_r = |s: &Option<String>| s.as_deref().is_some_and(|t| t.trim().len() > 16);
+        let effort = !matches!(ep.reasoning_effort, None | Some(E::None | E::Minimal));
+        if rt > 4 || long_r(&result.reasoning_content) || long_r(&result.reasoning) {
+            (self.seen_reasoning, self.consec_zero_reason, self.pending_note) = (true, 0, None);
+        } else if effort && self.seen_reasoning && active && result.content.trim().len() <= 24 {
+            self.consec_zero_reason = self.consec_zero_reason.saturating_add(1);
+            if self.consec_zero_reason == 10 { self.pending_note = Some(ZERO_REASON_NOTE); }
+        }
         let mut step_growth = 0usize;
-        if let Some(u) = usage {
+        if let Some(u) = result.usage {
             let pt = u.prompt_tokens as usize;
             if let Some(prev) = self.prev_prompt {
                 step_growth = pt.saturating_sub(prev);
@@ -2177,7 +2201,7 @@ impl TurnCompaction {
             self.prev_prompt = Some(pt);
             self.reqs = self.reqs.saturating_add(1);
             self.total_output = self.total_output.saturating_add(u.output_tokens as usize);
-            let min_tokens = prices.map_or(CLIFF_MIN_TOKENS, |p| cliff_min_tokens(&p));
+            let min_tokens = ep.prices.map_or(80_000, |p| cliff_min_tokens(&p, ep.context_tokens));
             if self.priced_resets > 0 && pt > 0 {
                 if pt >= min_tokens
                     && !self.cut_refill_counted
@@ -2190,7 +2214,7 @@ impl TurnCompaction {
                     self.rapid_refills = 0;
                 }
             }
-            if let Some(p) = prices.filter(|p| (self.has_edit || self.executed_rounds >= ZERO_EDIT_SAFETY_ROUNDS) && active && p.is_valid()) {
+            if let Some(p) = ep.prices.filter(|p| (self.has_edit || self.executed_rounds >= ZERO_EDIT_SAFETY_ROUNDS) && active && p.is_valid()) {
                 let post = self.last_rebuilt.saturating_add(self.last_a);
                 self.pending_rent = (pt as f64 * p.cached_input * p.tier_mult(pt)
                     - post as f64 * p.cached_input * p.tier_mult(post))
@@ -2203,8 +2227,8 @@ impl TurnCompaction {
             } else if af.prev_readonly {
                 af.growth = af.growth.saturating_add(step_growth.saturating_sub(af.pre_mean_growth));
             }
-            let any_readonly = tool_calls.iter().any(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments));
-            let all_readonly = tool_calls.iter().all(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments));
+            let any_readonly = calls.iter().any(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments));
+            let all_readonly = calls.iter().all(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments));
             af.prev_readonly = any_readonly;
             af.rounds = af.rounds.saturating_add(1);
             if all_readonly {
@@ -2239,6 +2263,7 @@ impl TurnCompaction {
         self.has_edit |= ws_edit;
         self.edited_since_cut |= ws_edit;
         self.round_edited |= ws_edit;
+        if ws_edit { (self.consec_zero_reason, self.pending_note) = (0, None); }
         self.round_clean_check |= ok && cmd.is_some_and(is_clean_check_cmd);
         let slice_target = if name == "read_file" {
             let sliced = !args["offset"].is_null() || !args["limit"].is_null() || !args["ranges"].is_null();
@@ -2289,6 +2314,7 @@ impl TurnCompaction {
         let tier_cut = std::mem::take(&mut self.tier_cut_pending);
         let obs_prune = std::mem::take(&mut self.obs_prune_pending);
         let spin_cut = std::mem::take(&mut self.spin_cut_pending);
+        let collapse_cut = std::mem::take(&mut self.collapse_cut_pending);
         if cliff && !forced && obs_prune {
             self.obs_prunes = self.obs_prunes.saturating_add(1);
             self.obs_cooldown = OBS_PRUNE_COOLDOWN_REQS;
@@ -2296,12 +2322,13 @@ impl TurnCompaction {
             return;
         }
         (self.slice_spin_target, self.slice_spin_streak) = (None, 0);
-        if spin_cut {
-            self.zero_edit_spin_cuts = self.zero_edit_spin_cuts.saturating_add(1);
-        }
+        let is_collapse = collapse_cut || (cliff && self.consec_zero_reason >= 15);
+        self.collapse_compactions = self.collapse_compactions.saturating_add(u8::from(is_collapse));
+        (self.consec_zero_reason, self.pending_note) = (0, None);
+        self.zero_edit_spin_cuts = self.zero_edit_spin_cuts.saturating_add(u8::from(spin_cut));
         (self.since_cut, self.cut_refill_counted, self.edited_since_cut, self.last_round_clean_check) = (0, false, false, false);
         self.obs_cooldown = self.obs_cooldown.max(OBS_PRUNE_COOLDOWN_REQS);
-        if cliff {
+        if cliff && !is_collapse {
             if tier_cut {
                 self.tier_resets = self.tier_resets.saturating_add(1);
             } else {
@@ -2316,7 +2343,7 @@ impl TurnCompaction {
                 awaiting_first_prompt: true,
                 prev_readonly: false,
             });
-        } else if !forced {
+        } else if !cliff && !forced {
             self.resets = self.resets.saturating_add(1);
         }
     }
@@ -2676,7 +2703,7 @@ pub(crate) mod tests {
     use std::time::Duration;
     use crate::notes::execution_policy_note;
     use crate::config::ApprovalMode;
-    use crate::types::ToolCallFunction;
+    use crate::types::{ToolCall, ToolCallFunction};
 
     pub(crate) fn msg(role: &str, len: usize) -> ChatMessage {
         ChatMessage { role: role.into(), content: Some("x".repeat(len)), tool_calls: None, tool_call_id: None, reasoning_content: None, reasoning: None, reasoning_details: None, reasoning_origin: None, effort: None, harness_note: false, archived_tool_output: None, images: None }
@@ -4414,25 +4441,30 @@ pub(crate) mod tests {
         let high_ratio = Prices { input: 0.28, cached_input: 0.028, output: 0.42, cache_write: None, long_above: None, long_multiplier: None };
         assert!(!reset_due(&high_ratio, 6_719.0, 80_000, 16_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
         assert!(reset_due(&high_ratio, 6_721.0, 80_000, 16_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
-        // Scale-invariant cliff floor: clamp(round(55_000 + 2_500 * r_cw + 1_200 * r_out), 80_000, 160_000).
+        // Scale-invariant cliff floor: clamp(round(55_000 + 2_500 * r_cw + 1_200 * r_out), 80_000, 160_000),
+        // raised to 150_000 for flat-priced large-window (>= 256k) models and 4/5 * tier for >= 200k tiers.
         let floor_only = Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: None, long_above: None, long_multiplier: None };
-        assert_eq!(cliff_min_tokens(&floor_only), 80_000);
-        assert_eq!(cliff_min_tokens(&low), 87_500); // GLM ($0.15/$0.03/$0.50): r_cw=5, r_out=50/3
+        assert_eq!(cliff_min_tokens(&floor_only, 200_000), 80_000);
+        assert_eq!(cliff_min_tokens(&floor_only, 256_000), 150_000);
+        assert_eq!(cliff_min_tokens(&low, 200_000), 87_500); // GLM ($0.15/$0.03/$0.50) <256k: r_cw=5, r_out=50/3
+        assert_eq!(cliff_min_tokens(&low, 1_000_000), 150_000); // GLM 1M flat-priced floor: 150,000
         let deepseek_modal = Prices { input: 0.30, cached_input: 0.03, output: 1.20, cache_write: None, long_above: None, long_multiplier: None };
-        assert_eq!(cliff_min_tokens(&deepseek_modal), 128_000); // DeepSeek Modal: r_cw=10, r_out=40
+        assert_eq!(cliff_min_tokens(&deepseek_modal, 131_072), 128_000); // DeepSeek Modal: r_cw=10, r_out=40
         let deepseek = Prices { input: 0.30, cached_input: 0.007, output: 1.20, cache_write: None, long_above: None, long_multiplier: None };
-        assert_eq!(cliff_min_tokens(&deepseek), 160_000); // DeepSeek Board: clamped to 160,000
+        assert_eq!(cliff_min_tokens(&deepseek, 131_072), 160_000); // DeepSeek Board: clamped to 160,000
+        assert_eq!(cliff_min_tokens(&deepseek, 1_000_000), 160_000); // base > 150k stays 160,000
         let luna_untiered = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: None, long_multiplier: None };
-        assert_eq!(cliff_min_tokens(&luna_untiered), 146_250); // non-tiered Luna ($0.10/$0.01/$0.125/$0.50): r_cw=12.5, r_out=50
+        assert_eq!(cliff_min_tokens(&luna_untiered, 200_000), 146_250); // non-tiered Luna <256k: r_cw=12.5, r_out=50
+        assert_eq!(cliff_min_tokens(&luna_untiered, 400_000), 150_000); // non-tiered Luna >=256k: raised to 150,000
         let luna_low_tier = Prices { long_above: Some(150_000), long_multiplier: Some(2.0), ..luna_untiered };
-        assert_eq!(cliff_min_tokens(&luna_low_tier), 146_250); // tier < 200k uses base formula
+        assert_eq!(cliff_min_tokens(&luna_low_tier, 400_000), 146_250); // tier < 200k uses base formula even on >=256k window
         let luna_200k = Prices { long_above: Some(200_000), long_multiplier: Some(2.0), ..luna_untiered };
-        assert_eq!(cliff_min_tokens(&luna_200k), 160_000); // tier >= 200k raises floor to max(base, 4/5 * tier)
+        assert_eq!(cliff_min_tokens(&luna_200k, 400_000), 160_000); // tier >= 200k raises floor to max(base, 4/5 * tier)
         let luna = Prices { long_above: Some(272_000), long_multiplier: Some(2.0), ..luna_untiered };
         assert_eq!(cliff_base_tokens(&luna), 146_250);
-        assert_eq!(cliff_min_tokens(&luna), 217_600); // tiered Luna: max(146_250, 272_000 * 4 / 5)
+        assert_eq!(cliff_min_tokens(&luna, 400_000), 217_600); // tiered Luna: max(146_250, 272_000 * 4 / 5)
         let scaled_luna = Prices { input: luna.input * 100.0, cached_input: luna.cached_input * 100.0, output: luna.output * 100.0, cache_write: luna.cache_write.map(|c| c * 100.0), ..luna };
-        assert_eq!(cliff_min_tokens(&scaled_luna), cliff_min_tokens(&luna));
+        assert_eq!(cliff_min_tokens(&scaled_luna, 400_000), cliff_min_tokens(&luna, 400_000));
         // Break-even horizon cap: 10.0 on GLM/Luna/Claude, scaling up to min(25.0, r_cw * 0.55) on DeepSeek.
         assert!(!reset_due(&low, 1_000_000.0, 50_000, 40_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
         let edge = Prices { input: 0.11, cached_input: 0.01, output: 0.0, cache_write: None, long_above: None, long_multiplier: None };
@@ -4451,7 +4483,7 @@ pub(crate) mod tests {
         assert!(!reset_due(&low, 999_999.0, 10_000, 8_000, 0, 2_000, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
         let free_cache = Prices { cached_input: 0.0, ..low };
         assert!(!reset_due(&free_cache, 999_999.0, 80_000, 16_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
-        assert_eq!(cliff_min_tokens(&free_cache), 80_000);
+        assert_eq!(cliff_min_tokens(&free_cache, 200_000), 80_000);
     }
 
     #[test]
@@ -4772,11 +4804,15 @@ pub(crate) mod tests {
         assert!(ChatMessage::user(note).estimated_tokens() <= DIGEST_NOTE_ALLOWANCE_TOKENS);
     }
 
+    fn mock_resp(usage: Option<crate::client::Usage>, tool_calls: &[ToolCall]) -> CompletionResult {
+        CompletionResult { usage, tool_calls: tool_calls.to_vec(), ..Default::default() }
+    }
+
     #[test]
     fn turn_compaction_tracks_aftermath_and_respects_pre_edit_and_max_resets() {
         use crate::providers::Prices;
         let prices = Prices { input: 0.10, cached_input: 0.04, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
-        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(262_144), ..Default::default() };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(200_000), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         ep.prices = Some(prices);
 
@@ -4799,7 +4835,7 @@ pub(crate) mod tests {
         // Pre-edit: even after large rent (or a /dev/tcp probe), cliff does not fire.
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff);
-        tc.on_response(ep.prices, usage(84_000, 100), &ro_call, false);
+        tc.on_response(&ep, &mock_resp(usage(84_000, 100), &ro_call), false);
         tc.note_executed("bash", &serde_json::json!({"command": "cat < /dev/null > /dev/tcp/example.com/80"}), true);
         assert!(!tc.has_edit, "/dev/tcp redirect must not flip has_edit");
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
@@ -4807,20 +4843,20 @@ pub(crate) mod tests {
 
         // An executed workspace-writing bash call unlocks cliff, but edit #1
         // itself does not trigger immediately because pre-edit turns accrued 0 rent.
-        tc.on_response(ep.prices, usage(86_000, 100), &bash_write, false);
+        tc.on_response(&ep, &mock_resp(usage(86_000, 100), &bash_write), false);
         tc.note_executed("bash", &serde_json::json!({"command": "echo x > a.rs"}), true);
         assert!(tc.has_edit);
         let (_, _, cliff_immediate) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_immediate, "pre-edit turns must not pre-load rent for edit #1");
 
         // Blocked post-edit calls (no note_executed) do not accrue rent.
-        tc.on_response(ep.prices, usage(88_000, 100), &ro_call, true);
+        tc.on_response(&ep, &mock_resp(usage(88_000, 100), &ro_call), true);
         let (_, _, cliff_blocked) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_blocked, "fully blocked batch must not add rent");
 
         // Post-edit executed rounds accrue rent, but below CLIFF_MIN_TOKENS never cuts.
         for pt in [90_000, 92_000] {
-            tc.on_response(ep.prices, usage(pt, 100), &ro_call, true);
+            tc.on_response(&ep, &mock_resp(usage(pt, 100), &ro_call), true);
             tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         }
         let (_, _, cliff_small) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &small, est);
@@ -4839,22 +4875,22 @@ pub(crate) mod tests {
         // on the first non-readonly call (edit/bash). Here round 1 is a write, rounds 2-3 are
         // readonly reads adding +5,000 then +3,000 above pre-cliff mean growth (2,000), and
         // rounds 4-8 are non-readonly work; learned finalizes at round 8 with (4_000, 2.0).
-        tc.on_response(ep.prices, usage(8_000, 50), &bash_write, true);
+        tc.on_response(&ep, &mock_resp(usage(8_000, 50), &bash_write), true);
         tc.note_executed("bash", &serde_json::json!({"command": "echo x > a.rs"}), true);
         tc.note_executed("bash", &serde_json::json!({"command": "echo y > b.rs"}), true); // Same batch: cooldown ticks once.
         assert_eq!(tc.cooldown, CLIFF_COOLDOWN_REQS - 1);
         assert!(tc.learned.is_none() && tc.aftermath.is_some(), "non-readonly round 1 must not terminate aftermath with (0, 0)");
-        tc.on_response(ep.prices, usage(10_000, 50), &ro_call, true);
+        tc.on_response(&ep, &mock_resp(usage(10_000, 50), &ro_call), true);
         tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
-        tc.on_response(ep.prices, usage(15_000, 50), &ro_call, true);
+        tc.on_response(&ep, &mock_resp(usage(15_000, 50), &ro_call), true);
         tc.note_executed("read_file", &serde_json::json!({"path": "b.rs"}), true);
-        tc.on_response(ep.prices, usage(18_000, 50), &bash_write, true);
+        tc.on_response(&ep, &mock_resp(usage(18_000, 50), &bash_write), true);
         tc.note_executed("bash", &serde_json::json!({"command": "echo z > a.rs"}), true);
         assert!(tc.learned.is_none() && tc.aftermath.is_some(), "aftermath keeps measuring until round {CLIFF_COOLDOWN_REQS}");
 
         // Huge rent before cooldown expires must not trigger cut #2; once round 8 finishes, learned commits and cut #2 fires.
         for i in 0..CLIFF_COOLDOWN_REQS - 4 {
-            tc.on_response(ep.prices, usage(120_000, 50), &bash_write, true);
+            tc.on_response(&ep, &mock_resp(usage(120_000, 50), &bash_write), true);
             tc.note_executed("bash", &serde_json::json!({"command": "echo z > a.rs"}), true);
             if i + 1 < CLIFF_COOLDOWN_REQS - 4 {
                 let (_, _, early) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
@@ -4872,7 +4908,7 @@ pub(crate) mod tests {
     fn turn_compaction_skips_pre_edit_and_cut_reply_rent_and_keeps_aftermath() {
         use crate::providers::Prices;
         let prices = Prices { input: 0.10, cached_input: 0.04, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
-        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(262_144), ..Default::default() };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(200_000), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         ep.prices = Some(prices);
 
@@ -4889,11 +4925,11 @@ pub(crate) mod tests {
 
         // Pre-edit cut-reply retries accrue zero rent and do not trigger on edit #1.
         let _ = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
-        tc.on_response(ep.prices, usage(88_000, 200), &[], false);
+        tc.on_response(&ep, &mock_resp(usage(88_000, 200), &[]), false);
         messages.push(ChatMessage::note("[reply cut: reached output cap]"));
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff && tc.in_cut_retry);
-        tc.on_response(ep.prices, usage(88_000, 200), &write_call, false);
+        tc.on_response(&ep, &mock_resp(usage(88_000, 200), &write_call), false);
         tc.note_executed("write_file", &serde_json::json!({"path": "a.rs"}), true);
         messages.pop();
         assert_eq!(tc.rent, 0.0, "pre-edit turns and cut retries must accrue zero rent");
@@ -4901,7 +4937,7 @@ pub(crate) mod tests {
         assert!(!cliff_after_edit1, "edit #1 must not immediately fire a cliff");
 
         // Post-edit executed response accrues rent, but a cut-reply continuation blocks cliff and rent.
-        tc.on_response(ep.prices, usage(120_000, 100), &ro_call, true);
+        tc.on_response(&ep, &mock_resp(usage(120_000, 100), &ro_call), true);
         assert_eq!(tc.rent, 0.0, "rent stays pending until a tool actually executes");
         tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         assert!(tc.rent > 0.0);
@@ -4909,7 +4945,7 @@ pub(crate) mod tests {
         messages.push(ChatMessage::note("[empty reply: try again]"));
         let (_, _, cliff_during_retry) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_during_retry, "cliff must not fire during a cut or empty reply retry");
-        tc.on_response(ep.prices, usage(120_000, 100), &ro_call, true);
+        tc.on_response(&ep, &mock_resp(usage(120_000, 100), &ro_call), true);
         tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         assert_eq!(tc.rent, rent_before_retry, "cut retry response accrues no rent");
         messages.pop();
@@ -4919,19 +4955,19 @@ pub(crate) mod tests {
 
         // During aftermath, an empty-tool cut reply and its retry keep aftermath intact,
         // and non-readonly calls stay inside the 8-round window until round 8 commits learned.
-        tc.on_response(ep.prices, usage(8_000, 50), &ro_call, true);
-        tc.on_response(ep.prices, usage(12_000, 50), &[], true);
+        tc.on_response(&ep, &mock_resp(usage(8_000, 50), &ro_call), true);
+        tc.on_response(&ep, &mock_resp(usage(12_000, 50), &[]), true);
         assert!(tc.learned.is_none() && tc.aftermath.is_some(), "cut reply must not terminate aftermath");
         messages.push(ChatMessage::note("[reply cut: reached output cap]"));
         let _ = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
-        tc.on_response(ep.prices, usage(13_000, 50), &write_call, true);
+        tc.on_response(&ep, &mock_resp(usage(13_000, 50), &write_call), true);
         assert!(tc.learned.is_none() && tc.aftermath.is_some(), "cut retry must keep aftermath intact");
         messages.pop();
         let _ = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
-        tc.on_response(ep.prices, usage(15_000, 50), &write_call, true);
+        tc.on_response(&ep, &mock_resp(usage(15_000, 50), &write_call), true);
         assert!(tc.learned.is_none() && tc.aftermath.is_some(), "early write call keeps aftermath measuring");
         for i in 0..CLIFF_COOLDOWN_REQS - 2 {
-            tc.on_response(ep.prices, usage(16_000 + u64::from(i) * 500, 50), &write_call, true);
+            tc.on_response(&ep, &mock_resp(usage(16_000 + u64::from(i) * 500, 50), &write_call), true);
         }
         assert!(tc.learned.is_some() && tc.aftermath.is_none(), "aftermath commits once {CLIFF_COOLDOWN_REQS} active rounds finish");
     }
@@ -5116,7 +5152,7 @@ pub(crate) mod tests {
 
         // 1. Read-heavy dropped_reads uses 40% re-read prior and triggers cut #1 above 80k floor once rent pays for it.
         let prices = Prices { input: 0.10, cached_input: 0.03, output: 0.0, cache_write: Some(0.10), long_above: None, long_multiplier: None };
-        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(200_000), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         ep.prices = Some(prices);
         let mut read_heavy = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
@@ -5134,13 +5170,13 @@ pub(crate) mod tests {
         let _ = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
         assert!(tc.last_a > 15_000 && tc.last_a < 17_000, "40% prior on ~40k dropped reads: last_a={}", tc.last_a);
         for pt in [88_000, 90_000, 92_000, 94_000] {
-            tc.on_response(ep.prices, usage(pt, 20), &ro_call, true);
+            tc.on_response(&ep, &mock_resp(usage(pt, 20), &ro_call), true);
             tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         }
         let (_, _, early_cliff) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
         assert!(!early_cliff, "4 rounds of rent must not trigger cliff under 40% re-read prior");
         for pt in [96_000, 98_000, 100_000, 102_000] {
-            tc.on_response(ep.prices, usage(pt, 20), &ro_call, true);
+            tc.on_response(&ep, &mock_resp(usage(pt, 20), &ro_call), true);
             tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         }
         let (_, _, cliff) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
@@ -5176,6 +5212,7 @@ pub(crate) mod tests {
         // 4. Pre-long_above tier lookahead fires before 272k without edit or rent, respects MAX_TIER_RESETS & max_resets=0.
         let tiered = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
         let mut tier_ep = ep.clone();
+        tier_ep.context_tokens = 400_000;
         tier_ep.prices = Some(tiered);
         let mut near_tier = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
         for _ in 0..134 {
@@ -5194,7 +5231,7 @@ pub(crate) mod tests {
             let (_, _, immediate) = tc_tier.plan(&tier_ep, &settings, 380_000, 500, 1.0, None, false, false, &near_tier, est);
             assert!(!immediate, "cooldown > 6 blocks immediate repeat tier cut");
             for _ in 0..2 {
-                tc_tier.on_response(tier_ep.prices, usage(20_000, 20), &ro_call, false);
+                tc_tier.on_response(&tier_ep, &mock_resp(usage(20_000, 20), &ro_call), false);
                 tc_tier.end_round(true, false);
             }
         }
@@ -5216,7 +5253,7 @@ pub(crate) mod tests {
     fn turn_compaction_defers_rent_during_failure_rounds_and_defaults_to_three_resets() {
         use crate::providers::Prices;
         let prices = Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
-        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(200_000), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         ep.prices = Some(prices);
         let est = &ChatMessage::estimated_tokens;
@@ -5249,7 +5286,7 @@ pub(crate) mod tests {
         // Failing rounds 1 and 2 defer rent_due below 2 * CLIFF_MIN_TOKENS (160k), while >= 160k still allows it.
         let mut guard_tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
         for fail_round in 1..=2 {
-            guard_tc.on_response(ep.prices, usage(88_000, 50), &ro_call, true);
+            guard_tc.on_response(&ep, &mock_resp(usage(88_000, 50), &ro_call), true);
             guard_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
             guard_tc.end_round(false, false);
             assert_eq!(guard_tc.consec_fail_rounds, fail_round);
@@ -5260,7 +5297,7 @@ pub(crate) mod tests {
         }
 
         // Third consecutive failing round unlocks rent_due to recover stuck turns.
-        guard_tc.on_response(ep.prices, usage(88_000, 50), &ro_call, true);
+        guard_tc.on_response(&ep, &mock_resp(usage(88_000, 50), &ro_call), true);
         guard_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
         guard_tc.end_round(false, false);
         assert_eq!(guard_tc.consec_fail_rounds, 3);
@@ -5269,12 +5306,12 @@ pub(crate) mod tests {
 
         // A clean round resets consec_fail_rounds to 0 and unlocks rent_due.
         let mut clean_tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
-        clean_tc.on_response(ep.prices, usage(88_000, 50), &ro_call, true);
+        clean_tc.on_response(&ep, &mock_resp(usage(88_000, 50), &ro_call), true);
         clean_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
         clean_tc.end_round(false, false);
         let (_, _, deferred) = clean_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
         assert!(!deferred);
-        clean_tc.on_response(ep.prices, usage(88_000, 50), &ro_call, true);
+        clean_tc.on_response(&ep, &mock_resp(usage(88_000, 50), &ro_call), true);
         clean_tc.note_executed("bash", &serde_json::json!({"command": "test"}), true);
         clean_tc.end_round(false, false);
         assert_eq!(clean_tc.consec_fail_rounds, 0);
@@ -5283,6 +5320,7 @@ pub(crate) mod tests {
 
         // Pre-long_above tier lookahead stays unblocked during failing rounds.
         let mut tier_ep = ep.clone();
+        tier_ep.context_tokens = 400_000;
         tier_ep.prices = Some(Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) });
         let mut near_tier = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
         for _ in 0..134 {
@@ -5329,7 +5367,7 @@ pub(crate) mod tests {
     fn turn_compaction_rapid_refill_breaker_and_emergency_safety_ceiling() {
         use crate::providers::Prices;
         let prices = Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
-        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(200_000), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         ep.prices = Some(prices);
         let est = &ChatMessage::estimated_tokens;
@@ -5350,15 +5388,15 @@ pub(crate) mod tests {
         let mut tc = TurnCompaction { has_edit: true, ..Default::default() };
         tc.on_cut(false, true);
         assert_eq!(tc.priced_resets, 1);
-        tc.on_response(ep.prices, usage(82_000), &call, true);
-        tc.on_response(ep.prices, usage(84_000), &call, true);
+        tc.on_response(&ep, &mock_resp(usage(82_000), &call), true);
+        tc.on_response(&ep, &mock_resp(usage(84_000), &call), true);
         assert_eq!(tc.rapid_refills, 1, "at most one rapid-refill strike per cut");
         tc.cooldown = 0;
         tc.rent = 50_000.0;
         let (_, _, cut2) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
         assert!(cut2, "single rapid refill keeps breaker closed");
         tc.on_cut(false, true);
-        tc.on_response(ep.prices, usage(82_000), &call, true);
+        tc.on_response(&ep, &mock_resp(usage(82_000), &call), true);
         assert_eq!(tc.rapid_refills, 2);
         tc.cooldown = 0;
         tc.rent = 50_000.0;
@@ -5367,6 +5405,7 @@ pub(crate) mod tests {
 
         // Pre-long_above tier lookahead stays active even while the rapid-refill breaker is open.
         let mut tier_ep = ep.clone();
+        tier_ep.context_tokens = 400_000;
         tier_ep.prices = Some(Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) });
         let mut near_tier = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
         for _ in 0..134 {
@@ -5382,7 +5421,7 @@ pub(crate) mod tests {
         for _ in 0..4 {
             tc.end_round(true, false);
         }
-        tc.on_response(ep.prices, usage(30_000), &call, true);
+        tc.on_response(&ep, &mock_resp(usage(30_000), &call), true);
         assert_eq!(tc.rapid_refills, 0, "stable low context after edit closes rapid-refill breaker");
         tc.cooldown = 0;
         tc.rent = 50_000.0;
@@ -5397,13 +5436,13 @@ pub(crate) mod tests {
         for _ in 0..8 {
             amnesia.end_round(true, false);
         }
-        amnesia.on_response(ep.prices, usage(84_000), &call, true);
+        amnesia.on_response(&ep, &mock_resp(usage(84_000), &call), true);
         assert_eq!(amnesia.rapid_refills, 1, "8-round zero-edit refill counts as amnesia strike #1");
         amnesia.on_cut(false, true);
         for _ in 0..10 {
             amnesia.end_round(true, false);
         }
-        amnesia.on_response(ep.prices, usage(84_000), &call, true);
+        amnesia.on_response(&ep, &mock_resp(usage(84_000), &call), true);
         assert_eq!(amnesia.rapid_refills, 2, "10-round zero-edit refill opens rapid_refills breaker");
         amnesia.cooldown = 0;
         amnesia.rent = 50_000.0;
@@ -5856,7 +5895,7 @@ pub(crate) mod tests {
         use crate::providers::Prices;
         let est = &ChatMessage::estimated_tokens;
         let usage = |pt: u64, out: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: out, output_tokens: out, ..Default::default() });
-        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "gpt-6-luna".into(), context_tokens: Some(400_000), ..Default::default() };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "gpt-6-luna".into(), context_tokens: Some(200_000), ..Default::default() };
         let mut easy_ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         easy_ep.prices = Some(Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None });
         let call_of = |name: &str, args: &str| vec![ToolCall { id: "c1".into(), kind: "function".into(), function: ToolCallFunction { name: name.into(), arguments: args.into() }, extra_content: None }];
@@ -5873,39 +5912,40 @@ pub(crate) mod tests {
         let mut defer_tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
         for check_cmd in ["cargo test", "pytest -q", "git diff --stat", "git status"] {
             let args = serde_json::json!({"command": check_cmd});
-            defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("bash", &args.to_string()), true);
+            defer_tc.on_response(&easy_ep, &mock_resp(usage(88_000, 50), &call_of("bash", &args.to_string())), true);
             defer_tc.note_executed("bash", &args, true);
             defer_tc.end_round(false, false);
             assert!(defer_tc.last_round_clean_check);
             assert!(!defer_tc.plan(&easy_ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2, "deferred after `{check_cmd}`");
         }
         let fail_args = serde_json::json!({"command": "cargo test"});
-        defer_tc.on_response(easy_ep.prices, usage(168_000, 50), &call_of("bash", &fail_args.to_string()), true);
+        defer_tc.on_response(&easy_ep, &mock_resp(usage(168_000, 50), &call_of("bash", &fail_args.to_string())), true);
         defer_tc.note_executed("bash", &fail_args, false);
         defer_tc.end_round(false, false);
         assert!(!defer_tc.last_round_clean_check);
         assert!(defer_tc.plan(&easy_ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2);
         let ok_args = serde_json::json!({"command": "pytest"});
-        defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("bash", &ok_args.to_string()), true);
+        defer_tc.on_response(&easy_ep, &mock_resp(usage(88_000, 50), &call_of("bash", &ok_args.to_string())), true);
         defer_tc.note_executed("bash", &ok_args, true);
         defer_tc.end_round(false, false);
         assert!(!defer_tc.plan(&easy_ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2);
         let edit_args = serde_json::json!({"path": "a.rs"});
-        defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("edit_file", &edit_args.to_string()), true);
+        defer_tc.on_response(&easy_ep, &mock_resp(usage(88_000, 50), &call_of("edit_file", &edit_args.to_string())), true);
         defer_tc.note_executed("edit_file", &edit_args, true);
         defer_tc.end_round(false, false);
         assert!(!defer_tc.last_round_clean_check);
         assert!(defer_tc.plan(&easy_ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2);
         let compound = serde_json::json!({"command": "sed -i 's/a/b/' a.py && pytest"});
-        defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("bash", &compound.to_string()), true);
+        defer_tc.on_response(&easy_ep, &mock_resp(usage(88_000, 50), &call_of("bash", &compound.to_string())), true);
         defer_tc.note_executed("bash", &compound, true);
         defer_tc.end_round(false, false);
         assert!(!defer_tc.last_round_clean_check);
         // Pre-long_above tier_due is never blocked by end-of-task deferral.
-        defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("bash", &ok_args.to_string()), true);
+        defer_tc.on_response(&easy_ep, &mock_resp(usage(88_000, 50), &call_of("bash", &ok_args.to_string())), true);
         defer_tc.note_executed("bash", &ok_args, true);
         defer_tc.end_round(false, false);
         let mut luna_ep = easy_ep.clone();
+        luna_ep.context_tokens = 400_000;
         luna_ep.prices = Some(Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) });
         let near_tier = build_tx(134);
         assert!(defer_tc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, true, false, &near_tier, est).2 && defer_tc.tier_cut_pending);
@@ -6114,7 +6154,7 @@ pub(crate) mod tests {
         let est = &ChatMessage::estimated_tokens;
         let usage = |pt: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: 20, output_tokens: 20, ..Default::default() });
         let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() }, extra_content: None }];
-        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(200_000), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
         let glm = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
         ep.prices = Some(glm);
@@ -6136,7 +6176,7 @@ pub(crate) mod tests {
             }
             m
         };
-        let bloated = build_bloated("bash", 12, 32_000); // ~96k tokens (> 87.5k GLM min_tokens), rent_due=true
+        let bloated = build_bloated("bash", 12, 32_000); // ~96k tokens (> 87.5k GLM <256k min_tokens), rent_due=true
 
         // 1. compaction_max_resets=0 disables Tier-1 obs pruning too.
         let mut tc = TurnCompaction { has_edit: true, rent: 100_000.0, ..Default::default() };
@@ -6151,7 +6191,7 @@ pub(crate) mod tests {
 
         // 3. After 8 rounds (cooldown==0, obs_cooldown==10 > 0), destructive cliff fires seamlessly if context grows back!
         for _ in 0..CLIFF_COOLDOWN_REQS {
-            tc.on_response(ep.prices, usage(96_000), &ro_call, true);
+            tc.on_response(&ep, &mock_resp(usage(96_000), &ro_call), true);
             tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
             tc.end_round(false, false);
         }
@@ -6164,17 +6204,18 @@ pub(crate) mod tests {
 
         // 4. Long-horizon standalone Tier-1 on Luna (r_cw=12.5) with read-heavy history: enforces 18-req cooldown and cap of 2.
         let mut luna_ep = ep.clone();
+        luna_ep.context_tokens = 400_000;
         let luna = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
         luna_ep.prices = Some(luna);
         let luna_bloated = build_bloated("read_file", 20, 32_000); // ~160k (> 146.25k Luna min_tokens)
         let mut ltc = TurnCompaction::default();
         for _ in 0..(OBS_PRUNE_COOLDOWN_REQS - 1) {
-            ltc.on_response(luna_ep.prices, usage(160_000), &ro_call, false);
+            ltc.on_response(&luna_ep, &mock_resp(usage(160_000), &ro_call), false);
             ltc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
             ltc.end_round(false, false);
         }
         assert!(!ltc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_bloated, est).2, "waits for 18 reqs standalone");
-        ltc.on_response(luna_ep.prices, usage(160_000), &ro_call, false);
+        ltc.on_response(&luna_ep, &mock_resp(usage(160_000), &ro_call), false);
         ltc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         ltc.end_round(false, false);
         let (_, lk1, lc1) = ltc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_bloated, est);
@@ -6184,7 +6225,7 @@ pub(crate) mod tests {
 
         // Cooldown of 18 requests blocks prune #2 through round 17 and unlocks at round 18.
         for r in 1..=OBS_PRUNE_COOLDOWN_REQS {
-            ltc.on_response(luna_ep.prices, usage(160_000), &ro_call, false);
+            ltc.on_response(&luna_ep, &mock_resp(usage(160_000), &ro_call), false);
             ltc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
             ltc.end_round(false, false);
             let (_, lk, lc) = ltc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_bloated, est);
@@ -6199,7 +6240,7 @@ pub(crate) mod tests {
 
         // Cap of 2 per turn blocks a 3rd obs prune even after 18+ more requests.
         for _ in 0..OBS_PRUNE_COOLDOWN_REQS {
-            ltc.on_response(luna_ep.prices, usage(160_000), &ro_call, false);
+            ltc.on_response(&luna_ep, &mock_resp(usage(160_000), &ro_call), false);
             ltc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
             ltc.end_round(false, false);
         }
@@ -6238,7 +6279,7 @@ pub(crate) mod tests {
         //     at 160k, while non-destructive obs_standalone activates from 120k (and stays silent below 120k).
         let luna = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
         let luna_untiered = Prices { long_above: None, long_multiplier: None, ..luna };
-        assert_eq!((cliff_base_tokens(&luna), cliff_min_tokens(&luna), cliff_min_tokens(&luna_untiered)), (146_250, 217_600, 146_250));
+        assert_eq!((cliff_base_tokens(&luna), cliff_min_tokens(&luna, 400_000), cliff_min_tokens(&luna_untiered, 200_000), cliff_min_tokens(&luna_untiered, 400_000)), (146_250, 217_600, 146_250, 150_000));
         ep.prices = Some(luna);
 
         let build_reads = |old_turns: usize, bytes: usize| {
@@ -6276,7 +6317,7 @@ pub(crate) mod tests {
         let mut untiered_ep = ep.clone();
         untiered_ep.prices = Some(luna_untiered);
         let (_, uk, uc) = ltc_destr.plan(&untiered_ep, &settings, 380_000, 500, 1.0, None, true, false, &luna_160k_plain, est);
-        assert!(uc && !is_obs_prune_keep(uk), "untiered Luna still allows destructive cliff at 160k (> 146.25k)");
+        assert!(uc && !is_obs_prune_keep(uk), "untiered Luna still allows destructive cliff at 160k (> 150k)");
         let mut luna_225k_plain = luna_160k_plain.clone();
         for _ in 0..33 {
             luna_225k_plain.push(msg("user", 4_000));
@@ -6289,6 +6330,7 @@ pub(crate) mod tests {
         //     active for executed_rounds >= 35 (accrues rent and fires destructive cliff on non-prunable history).
         let glm = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
         let mut glm_ep = ep.clone();
+        glm_ep.context_tokens = 200_000;
         glm_ep.prices = Some(glm);
         let mut plain_95k = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
         for _ in 0..48 {
@@ -6299,14 +6341,14 @@ pub(crate) mod tests {
         for r in 1..ZERO_EDIT_SAFETY_ROUNDS {
             let (_, _, due) = ztc.plan(&glm_ep, &settings, 380_000, 500, 1.0, None, false, false, &plain_95k, est);
             assert!(!due, "zero-edit round {r} (< {ZERO_EDIT_SAFETY_ROUNDS}) must not trigger rent_due");
-            ztc.on_response(glm_ep.prices, usage(96_000), &ro_call, false);
+            ztc.on_response(&glm_ep, &mock_resp(usage(96_000), &ro_call), false);
             ztc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
             ztc.end_round(false, false);
             assert_eq!(ztc.rent, 0.0, "zero-edit round {r} must not accrue rent before {ZERO_EDIT_SAFETY_ROUNDS}");
         }
         assert_eq!(ztc.executed_rounds, ZERO_EDIT_SAFETY_ROUNDS - 1);
         // Round 35 finishes -> executed_rounds hits 35; subsequent responses accrue rent and fire rent_due.
-        ztc.on_response(glm_ep.prices, usage(96_000), &ro_call, false);
+        ztc.on_response(&glm_ep, &mock_resp(usage(96_000), &ro_call), false);
         ztc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         ztc.end_round(false, false);
         assert_eq!(ztc.executed_rounds, ZERO_EDIT_SAFETY_ROUNDS);
@@ -6318,7 +6360,7 @@ pub(crate) mod tests {
                 fired = true;
                 break;
             }
-            ztc.on_response(glm_ep.prices, usage(96_000), &ro_call, false);
+            ztc.on_response(&glm_ep, &mock_resp(usage(96_000), &ro_call), false);
             ztc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
             ztc.end_round(false, false);
         }
@@ -6350,7 +6392,7 @@ pub(crate) mod tests {
         assert!(!spin_tc.has_edit, "scratch write must not arm has_edit");
         spin_tc.end_round(false, false);
         for _ in 0..=ZERO_EDIT_SAFETY_ROUNDS {
-            spin_tc.on_response(glm_ep.prices, usage(40_000), &ro_call, false);
+            spin_tc.on_response(&glm_ep, &mock_resp(usage(40_000), &ro_call), false);
             spin_tc.note_executed("bash", &serde_json::json!({"command": "awk -v s=1 'NR>=s' /tmp/openmax-scratch/main.asm"}), true);
             spin_tc.end_round(false, false);
         }
@@ -6358,5 +6400,156 @@ pub(crate) mod tests {
         assert!(due && !is_obs_prune_keep(keep) && spin_tc.spin_cut_pending, "zero-edit micro-slice spin triggers synthesis cliff compaction below 80k");
         spin_tc.on_cut(false, true);
         assert_eq!((spin_tc.zero_edit_spin_cuts, spin_tc.slice_spin_streak), (1, 0));
+    }
+
+    #[test]
+    fn zero_reason_collapse_breaker_and_large_window_flat_priced_floor() {
+        use crate::config::ReasoningEffort;
+        use crate::providers::Prices;
+        let est = &ChatMessage::estimated_tokens;
+        let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() }, extra_content: None }];
+        let settings = crate::config::Settings {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "glm-5.3-flash".into(),
+            context_tokens: Some(1_048_576),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            ..Default::default()
+        };
+        let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
+        let glm = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
+        ep.prices = Some(glm);
+
+        let reasoned = |rt: u64| CompletionResult {
+            usage: Some(crate::client::Usage { prompt_tokens: 40_000, completion_tokens: 100, output_tokens: 100, reasoning_tokens: Some(rt), ..Default::default() }),
+            tool_calls: ro_call.clone(),
+            ..Default::default()
+        };
+        let collapsed = |rt: u64, content: &str| CompletionResult {
+            content: content.into(),
+            usage: Some(crate::client::Usage { prompt_tokens: 40_000, completion_tokens: 20, output_tokens: 20, reasoning_tokens: Some(rt), ..Default::default() }),
+            tool_calls: ro_call.clone(),
+            ..Default::default()
+        };
+
+        // Build a prunable history with large old tool outputs (~96k) so Tier-1 obs_prune would normally intercept.
+        let mut bloated = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+        for i in 0..12 {
+            let mut a = assistant_with_tools("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#));
+            a.tool_calls.as_mut().unwrap()[0].id = format!("r_{i}");
+            bloated.push(a);
+            bloated.push(ChatMessage::tool(format!("r_{i}"), "x".repeat(32_000)));
+        }
+        for i in 0..OBS_PRUNE_PROTECTED_TURNS {
+            let mut a = assistant_with_tools("bash", r#"{"command":"echo ok"}"#);
+            a.tool_calls.as_mut().unwrap()[0].id = format!("t_{i}");
+            bloated.push(a);
+            bloated.push(ChatMessage::tool(format!("t_{i}"), "ok\n"));
+        }
+
+        // (a) Before any reasoning is seen, zero-reasoning rounds never trip the breaker (non-reasoning models stay safe).
+        let mut unseen = TurnCompaction::default();
+        for _ in 0..16 {
+            unseen.on_response(&ep, &collapsed(0, ""), false);
+            assert!(unseen.take_note().is_none());
+        }
+        assert!(!unseen.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est).2);
+
+        // (b) Effort unset/None/Minimal never trips the breaker even after seeing reasoning.
+        let mut no_effort = ep.clone();
+        no_effort.reasoning_effort = Some(ReasoningEffort::Minimal);
+        let mut off_tc = TurnCompaction::default();
+        off_tc.on_response(&no_effort, &reasoned(50), false);
+        for _ in 0..16 {
+            off_tc.on_response(&no_effort, &collapsed(0, ""), false);
+            assert!(off_tc.take_note().is_none());
+        }
+        assert!(!off_tc.plan(&no_effort, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est).2);
+
+        // (c) 10 consecutive zero-reasoning tool calls emit reflection note; 15 bypass Tier-1 obs_prune and force tight-tail cliff; capped at 2.
+        let mut tc = TurnCompaction::default();
+        tc.on_response(&ep, &reasoned(40), false);
+        for round in 1..=9 {
+            tc.on_response(&ep, &collapsed(if round % 2 == 0 { 4 } else { 0 }, "<think></think>"), false);
+            assert!(tc.take_note().is_none(), "no note before round 10 (at {round})");
+        }
+        // Substantive prose (> 24 chars) does not increment streak.
+        tc.on_response(&ep, &collapsed(0, "Checking the parser entry point before editing."), false);
+        assert_eq!(tc.consec_zero_reason, 9);
+        assert!(tc.take_note().is_none());
+        // Round 10 emits the reflection note once.
+        tc.on_response(&ep, &collapsed(0, ""), false);
+        assert_eq!(tc.take_note().as_deref(), Some(ZERO_REASON_NOTE));
+        assert!(tc.take_note().is_none(), "note drained once");
+        for _ in 11..=14 {
+            tc.on_response(&ep, &collapsed(2, ""), false);
+            assert!(tc.take_note().is_none());
+        }
+        assert!(!tc.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est).2, "below 15 does not force collapse cut");
+        // Round 15 bypasses Tier-1 obs_prune and forces tight-tail (keep == 0) destructive cliff!
+        tc.on_response(&ep, &collapsed(0, ""), false);
+        let disabled = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };
+        assert!(!tc.plan(&ep, &disabled, 900_000, 500, 1.0, None, false, false, &bloated, est).2, "compaction_max_resets=0 disables collapse cut");
+        let (trig1, keep1, cliff1) = tc.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est);
+        assert!(cliff1 && !is_obs_prune_keep(keep1) && keep1 == 0 && trig1 < 100_000, "collapse cut #1 bypasses Tier-1 obs_prune with tight tail");
+        tc.on_cut(false, true);
+        assert_eq!((tc.collapse_compactions, tc.consec_zero_reason, tc.priced_resets), (1, 0, 0));
+
+        // Second collapse compaction fires after 15 more zero-reasoning rounds (even post-edit).
+        for _ in 1..=15 {
+            tc.on_response(&ep, &collapsed(0, ""), true);
+        }
+        let (_, keep2, cliff2) = tc.plan(&ep, &settings, 900_000, 500, 1.0, None, true, false, &bloated, est);
+        assert!(cliff2 && !is_obs_prune_keep(keep2) && keep2 == 0, "collapse cut #2 fires post-edit");
+        tc.on_cut(false, true);
+        assert_eq!((tc.collapse_compactions, tc.consec_zero_reason), (2, 0));
+
+        // Capped at 2 collapse compactions per turn.
+        for _ in 1..=15 {
+            tc.on_response(&ep, &collapsed(0, ""), true);
+        }
+        assert!(!tc.plan(&ep, &settings, 900_000, 500, 1.0, None, true, false, &bloated, est).2, "capped at 2 collapse compactions per turn");
+
+        // (d) Real workspace edit or substantive reasoning (>4 tokens or >16 chars text) resets streak; scratch write does NOT.
+        let mut reset_tc = TurnCompaction::default();
+        let text_reason = CompletionResult { reasoning_content: Some("Tracing parser edge case in detail.".into()), tool_calls: ro_call.clone(), ..Default::default() };
+        reset_tc.on_response(&ep, &text_reason, false);
+        assert!(reset_tc.seen_reasoning);
+        for _ in 0..9 {
+            reset_tc.on_response(&ep, &collapsed(0, ""), false);
+        }
+        assert_eq!(reset_tc.consec_zero_reason, 9);
+        assert!(!reset_tc.note_executed("write_file", &serde_json::json!({"path": "/tmp/openmax-scratch/run.py"}), true));
+        assert_eq!(reset_tc.consec_zero_reason, 9, "scratch write must not reset zero-reason streak");
+        // Round 10 triggers pending_note, then a real workspace edit clears BOTH streak and pending_note!
+        reset_tc.on_response(&ep, &collapsed(0, ""), false);
+        assert!(reset_tc.note_executed("edit_file", &serde_json::json!({"path": "src/main.rs"}), true));
+        assert_eq!(reset_tc.consec_zero_reason, 0);
+        assert!(reset_tc.take_note().is_none(), "real edit on round 10 clears pending collapse note");
+        for _ in 0..8 {
+            reset_tc.on_response(&ep, &collapsed(0, ""), true);
+        }
+        reset_tc.on_response(&ep, &reasoned(5), true);
+        assert_eq!(reset_tc.consec_zero_reason, 0, "rt > 4 resets streak cleanly");
+
+        // (e) Flat-priced 1M-window GLM ($0.15/$0.03/$0.50): holds destructive cliff until >= 150k
+        //     while still allowing lossless Tier-1 obs_prune around ~88k.
+        let mut plain_120k = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+        for _ in 0..60 {
+            plain_120k.push(msg("user", 4_000));
+            plain_120k.push(msg("assistant", 4_000));
+        }
+        let mut plain_155k = plain_120k.clone();
+        for _ in 0..18 {
+            plain_155k.push(msg("user", 4_000));
+            plain_155k.push(msg("assistant", 4_000));
+        }
+        let mut glm_tc = TurnCompaction { has_edit: true, rent: 500_000.0, executed_rounds: OBS_PRUNE_COOLDOWN_REQS, ..Default::default() };
+        assert!(!glm_tc.plan(&ep, &settings, 900_000, 500, 1.0, None, true, false, &plain_120k, est).2, "flat-priced 1M GLM blocks destructive cliff at 120k (< 150k)");
+        // Lossless Tier-1 obs_prune still activates at ~96k (>= 87.5k cliff_base_tokens).
+        let (_, obs_k, obs_c) = glm_tc.plan(&ep, &settings, 900_000, 500, 1.0, None, true, false, &bloated, est);
+        assert!(obs_c && is_obs_prune_keep(obs_k), "flat-priced 1M GLM allows Tier-1 obs_prune around ~88-96k");
+        // Once context reaches >= 150k on non-prunable history, destructive cliff fires normally.
+        let (_, destr_k, destr_c) = glm_tc.plan(&ep, &settings, 900_000, 500, 1.0, None, true, false, &plain_155k, est);
+        assert!(destr_c && !is_obs_prune_keep(destr_k), "flat-priced 1M GLM allows destructive cliff at >= 150k");
     }
 }

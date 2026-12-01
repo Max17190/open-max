@@ -777,12 +777,17 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // day-zero Amazon Ergo 1.0 pricing/reasoning/effort handling, and removing
     // the unused `read_file.files` parameter remove 87 net lines from 42,469,
     // lowering the baseline and ceiling to 42,382.
-    const BASELINE: usize = 42_382;
+    // Adding the model-agnostic zero-reasoning collapse circuit breaker (10-turn
+    // reflection note + 15-turn tight-tail cliff compaction bypassing Tier-1
+    // obs-prune, capped at 2) and raising the flat-priced large-window (>= 256k)
+    // destructive cliff floor to 150k add 42 net lines over 42,382, raising the
+    // baseline and ceiling to 42,424.
+    const BASELINE: usize = 42_424;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 42_382;
+    const CEILING: usize = 42_424;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
