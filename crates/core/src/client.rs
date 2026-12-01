@@ -908,7 +908,7 @@ impl ChatClient {
                 let body = match read_body(resp, &cancelled, self.idle_timeout).await {
                     Ok(Some(body)) => body,
                     Ok(None) => return Ok(cancelled_response()),
-                    Err(_) if (is_gateway_status(code) || code == 429) && !cancelled.is_cancelled() => Vec::new(),
+                    Err(_) if (is_gateway_status(code) || matches!(code, 408 | 429)) && !cancelled.is_cancelled() => Vec::new(),
                     Err(e) => return Err(format!("backend returned {status}: {e}")),
                 };
                 let text = String::from_utf8_lossy(&body);
@@ -3246,12 +3246,17 @@ pub(crate) mod tests {
         assert_eq!(res.expect("HTTP-200 JSON 524 recovers within GATEWAY_ATTEMPTS").content, "all of it");
         assert_eq!(served, 11);
         assert!(deltas[9].starts_with(&format!("retry:11/{GATEWAY_ATTEMPTS}:backend reported an error (524)")), "{}", deltas[9]);
-        // Retryable status whose error body fails to read (broken TCP EOF mid-body) still retries.
+        // Retryable gateway/408/429 statuses whose error body fails to read (broken TCP EOF mid-body) still retry.
         let broken_502 = "RAW:HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"error\":".to_string();
         let (res, deltas, served) = try_stream_sequence(vec![broken_502, FINISHED.into()]).await;
         assert_eq!(res.expect("broken 502 error body still retries").content, "all of it");
         assert_eq!(served, 2);
         assert!(deltas[0].starts_with(&format!("retry:2/{GATEWAY_ATTEMPTS}:backend returned 502")), "{}", deltas[0]);
+        let broken_408 = "RAW:HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"error\":".to_string();
+        let (res, deltas, served) = try_stream_sequence(vec![broken_408, FINISHED.into()]).await;
+        assert_eq!(res.expect("broken 408 error body still retries").content, "all of it");
+        assert_eq!(served, 2);
+        assert!(deltas[0].starts_with(&format!("retry:2/{MAX_ATTEMPTS}:backend returned 408")), "{}", deltas[0]);
         // Non-retryable status with broken error body still aborts immediately without retrying.
         let broken_400 = "RAW:HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"error\":".to_string();
         let (res, deltas, served) = try_stream_sequence(vec![broken_400, FINISHED.into()]).await;

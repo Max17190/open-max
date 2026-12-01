@@ -3804,10 +3804,14 @@ fn handback_remaining_max_tokens(spent: u64) -> usize {
 }
 
 /// Normalize a hand-back budget/iteration stop (`4`) to `0` once `last_look`
-/// deterministically proves every previously failing check now passes.
+/// deterministically proves every previously failing check actually ran and passed.
 #[cold]
-fn verified_handback_exit_code(code: i32, all_passed: bool) -> i32 {
-    if code == 4 && all_passed { 0 } else { code }
+fn verified_handback_exit_code(code: i32, passed: usize, checked: usize, still_failing: usize) -> i32 {
+    if code == 4 && checked > 0 && passed == checked && still_failing == 0 {
+        0
+    } else {
+        code
+    }
 }
 
 /// True when hand-back #1 exited cleanly so deterministic re-verify hand-back #2
@@ -5480,7 +5484,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         record["handback_output_capped"] = json!(true);
     }
     if !crate::signalled() && !failures.is_empty() {
-        let (_passed_hb1, still_failing) = last_look(
+        let (passed_hb1, still_failing) = last_look(
             &core,
             &project,
             &author,
@@ -5497,7 +5501,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         )
         .await;
         if !crate::signalled() {
-            final_code = verified_handback_exit_code(final_code, still_failing.is_empty());
+            final_code = verified_handback_exit_code(final_code, passed_hb1, failures.len(), still_failing.len());
         }
         if !crate::signalled() && !still_failing.is_empty() {
             if hb1_output_tokens >= HANDBACK_MAX_OUTPUT_TOKENS {
@@ -5556,7 +5560,12 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                         )
                         .await;
                         if !crate::signalled() {
-                            final_code = verified_handback_exit_code(final_code, still_failing_2.is_empty());
+                            final_code = verified_handback_exit_code(
+                                final_code,
+                                passed_hb2,
+                                still_failing.len(),
+                                still_failing_2.len(),
+                            );
                         }
                         // Monotonic clean-slate recovery: ONLY when deterministic
                         // failing commands remain after hand-back #2 and we have a
@@ -8286,12 +8295,18 @@ mod tests {
 
     #[test]
     fn verified_handback_exit_code_normalizes_budget_stop_and_gates_second_handback() {
-        assert_eq!(verified_handback_exit_code(4, true), 0);
-        assert_eq!(verified_handback_exit_code(4, false), 4);
-        assert_eq!(verified_handback_exit_code(0, true), 0);
-        assert_eq!(verified_handback_exit_code(0, false), 0);
-        assert_eq!(verified_handback_exit_code(1, true), 1);
-        assert_eq!(verified_handback_exit_code(3, true), 3);
+        // Every checked command actually ran and passed -> normalize 4 to 0.
+        assert_eq!(verified_handback_exit_code(4, 2, 2, 0), 0);
+        // Unverified / skipped / snapshot-failed re-runs keep still_failing empty but
+        // passed < checked: must NOT turn exit 4 into success.
+        assert_eq!(verified_handback_exit_code(4, 0, 2, 0), 4);
+        assert_eq!(verified_handback_exit_code(4, 1, 2, 0), 4);
+        assert_eq!(verified_handback_exit_code(4, 0, 0, 0), 4);
+        assert_eq!(verified_handback_exit_code(4, 1, 2, 1), 4);
+        assert_eq!(verified_handback_exit_code(0, 2, 2, 0), 0);
+        assert_eq!(verified_handback_exit_code(0, 0, 2, 2), 0);
+        assert_eq!(verified_handback_exit_code(1, 2, 2, 0), 1);
+        assert_eq!(verified_handback_exit_code(3, 2, 2, 0), 3);
 
         assert!(allows_second_handback(0));
         assert!(!allows_second_handback(4));

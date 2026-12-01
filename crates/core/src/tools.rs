@@ -2226,11 +2226,8 @@ fn stream_ranges(
             (span_start, span_end) = (0, 0);
             r_idx += 1;
         }
-        let want = cut_at.is_none()
-            && emitted_lines < MAX_READ_LINES
-            && r_idx < merged.len()
-            && next_n >= merged[r_idx].0
-            && next_n <= merged[r_idx].1;
+        let in_range = r_idx < merged.len() && next_n >= merged[r_idx].0 && next_n <= merged[r_idx].1;
+        let want = cut_at.is_none() && emitted_lines < MAX_READ_LINES && in_range;
         let keep = if want { MAX_LINE_CHARS } else { 0 };
         let Some(len) = next_line(&mut reader, &mut kept, keep)? else {
             flush_span(&mut out, &mut span_buf, &mut shown_spans, span_start, span_end);
@@ -2238,6 +2235,11 @@ fn stream_ranges(
         };
         n += 1;
         if keep == 0 {
+            if cut_at.is_none() && in_range {
+                flush_span(&mut out, &mut span_buf, &mut shown_spans, span_start, span_end);
+                (span_start, span_end) = (0, 0);
+                cut_at = Some(n);
+            }
             continue;
         }
         let line = match std::str::from_utf8(&kept) {
@@ -4758,7 +4760,7 @@ fn is_passing_or_progress_line(line: &str) -> bool {
     }
     let dot_len = trimmed
         .bytes()
-        .take_while(|b| matches!(b, b'.' | b's' | b'F' | b'x' | b'X' | b'E' | b'e'))
+        .take_while(|b| matches!(b, b'.' | b's' | b'x'))
         .count();
     if dot_len >= 15 {
         let rest = trimmed[dot_len..].trim();
@@ -11458,6 +11460,29 @@ mod tests {
         let eof = read_file(&root, &json!({"path": "src/multi.txt", "ranges": [[300, 310]]}));
         assert!(!eof.ok && eof.output.contains("past the end"), "{}", eof.output);
 
+        // 6. Huge (> MAX_FILE_BYTES) streamed multi-range read hitting MAX_READ_LINES before
+        // max_bytes records cut_at and emits a continuation notice (and does not spuriously cut
+        // when the requested range ends at MAX_READ_LINES).
+        let mut huge = String::with_capacity(MAX_FILE_BYTES as usize + 8_192);
+        for _ in 1..=1_600 {
+            huge.push_str("a\n");
+        }
+        huge.push_str(&"z".repeat(MAX_FILE_BYTES as usize));
+        huge.push('\n');
+        std::fs::write(root.join("src/huge_ranges.txt"), &huge).unwrap();
+        let cut = read_file(&root, &json!({"path": "src/huge_ranges.txt", "ranges": [[1, 1600]]}));
+        assert!(cut.ok, "{}", cut.output);
+        assert!(cut.output.contains("--- lines 1-1500 ---\n"), "{}", cut.output);
+        assert!(!cut.output.contains("1501 a\n"), "{}", cut.output);
+        assert!(
+            cut.output.contains("output limit reached at line 1501 (file has 1601 lines; continue with offset=1501)"),
+            "{}",
+            cut.output
+        );
+        let exact = read_file(&root, &json!({"path": "src/huge_ranges.txt", "ranges": [[1, 1500]]}));
+        assert!(exact.ok, "{}", exact.output);
+        assert!(!exact.output.contains("output limit reached"), "{}", exact.output);
+
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -11680,6 +11705,27 @@ mod tests {
             clean_output(dots),
             ".................... [ 20%]\n[... 3 passing/progress lines collapsed ...]\n.................... [100%]\n"
         );
+
+        // 1b. Pytest dot grid lines containing failure/error/xpass markers (F/E/e/X) are NEVER collapsed.
+        for bad in [
+            ".........F.......... [ 60%]",
+            "....................F [ 60%]",
+            ".........E.......... [ 60%]",
+            ".........e.......... [ 60%]",
+            ".........X.......... [ 60%]",
+        ] {
+            let mixed = format!(
+                "\
+.................... [ 20%]\n\
+.................... [ 40%]\n\
+{bad}\n\
+.................... [ 80%]\n\
+.................... [100%]\n"
+            );
+            let out = clean_output(&mixed);
+            assert!(out.contains(&format!("{bad}\n")), "failure/error grid line must stay visible: {out}");
+            assert!(!out.contains("collapsed"), "run split by failure grid line must not collapse: {out}");
+        }
 
         // 2. Cargo/pytest/go/jest passing lines & pip/apt install chatter collapse at >= 5, stay verbatim at <= 4.
         let four = "test t1 ... ok\ntest t2 ... ok\ntest t3 ... ok\ntest t4 ... ok\n";
