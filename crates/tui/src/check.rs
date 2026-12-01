@@ -95,12 +95,12 @@ const HANDBACK_MAX_TOKENS: usize = HANDBACK_MAX_OUTPUT_TOKENS as usize;
 /// Character caps for the last author verification summary shown to the checker.
 const LAST_CHECK_CMD_CHARS: usize = 200;
 const LAST_CHECK_OUTPUT_CHARS: usize = 600;
-/// Pinned `max_tokens` caps for the checker session. Both `8_192` and `16_384`
+/// Pinned `max_tokens` caps for the checker session. Both `8_192` and `12_288`
 /// stay distinct from `Settings::default().max_tokens == 4_096` so
 /// `providers::reply_asks` stays pinned while giving checker turns enough
 /// headroom for thorough verification scripts without Turn-1 reply cuts.
 const CHECKER_MAX_TOKENS_LOW: usize = 8_192;
-const CHECKER_MAX_TOKENS_MEDIUM: usize = 16_384;
+const CHECKER_MAX_TOKENS_MEDIUM: usize = 12_288;
 /// How long the harness lets an objection's command run, and how long a
 /// read-only git inspection command may run before its process group is killed.
 const RERUN_LIMIT: Duration = Duration::from_secs(120);
@@ -2330,6 +2330,55 @@ fn has_nonzero_assignment_suffix(s: &str, end: usize) -> bool {
     is_nonzero_int_token(&s[start..i])
 }
 
+/// True when `"skipped"` at `at` in lowercased `lower` is part of a routine
+/// passing test-runner summary line (e.g. `269 passed, 4 skipped, 1 xfailed`
+/// or `test result: ok. 42 passed; 0 failed; 3 skipped`): the token immediately
+/// before `"skipped"` is a positive integer, the same line contains a positive
+/// count followed by `"passed"` or `"ok"`, and that line contains no nonzero
+/// `"failed"`/`"error"`/`"errors"` count.
+#[cold]
+fn is_passing_test_summary_skip(lower: &str, at: usize) -> bool {
+    let (prev1, _, _) = prev_clause_tokens(lower, at);
+    if !prev1.is_some_and(is_nonzero_int_token) {
+        return false;
+    }
+    let prev_nl = lower[..at].rfind('\n').map_or(0, |i| i + 1);
+    let next_nl = lower[at..].find('\n').map_or(lower.len(), |i| at + i);
+    let line = &lower[prev_nl..next_nl];
+    let bytes = line.as_bytes();
+    let left_boundary = |pos: usize| pos == 0 || !is_caveat_word_byte(bytes[pos - 1]);
+    let right_boundary = |end: usize| end == bytes.len() || !is_caveat_word_byte(bytes[end]);
+
+    let has_nonzero_pass = ["passed", "ok"].into_iter().any(|kw| {
+        line.match_indices(kw).any(|(pos, _)| {
+            let end = pos + kw.len();
+            left_boundary(pos)
+                && right_boundary(end)
+                && prev_clause_tokens(line, pos).0.is_some_and(is_nonzero_int_token)
+        })
+    });
+    if !has_nonzero_pass {
+        return false;
+    }
+
+    let has_nonzero_failure = ["failed", "error", "errors"].into_iter().any(|kw| {
+        line.match_indices(kw).any(|(pos, _)| {
+            let end = pos + kw.len();
+            if !left_boundary(pos) || !right_boundary(end) {
+                return false;
+            }
+            if has_zero_or_negation_prefix(line, pos) || has_zero_or_none_suffix(line, end, false) {
+                return false;
+            }
+            let (p1, p2, _) = prev_clause_tokens(line, pos);
+            let nonzero_before = p1.is_some_and(is_nonzero_int_token)
+                || (p1.is_some() && p2.is_some_and(is_nonzero_int_token));
+            nonzero_before || has_nonzero_assignment_suffix(line, end)
+        })
+    });
+    !has_nonzero_failure
+}
+
 #[cold]
 #[inline(never)]
 fn text_has_caveat(text: &str, is_final_message: bool) -> bool {
@@ -2350,6 +2399,7 @@ fn text_has_caveat(text: &str, is_final_message: bool) -> bool {
                 && right_boundary(end)
                 && !has_zero_or_negation_prefix(&lower, at)
                 && !has_zero_or_none_suffix(&lower, end, false)
+                && !(word == "skipped" && is_passing_test_summary_skip(&lower, at))
             {
                 return true;
             }
@@ -3512,6 +3562,13 @@ fn collect_author_audit(
             _ => {}
         }
     }
+    if compactions > 0
+        && messages.iter().any(open_max_core::is_obs_prune_stub)
+        && open_max_core::sessions::last_compaction(core, author).is_none()
+        && !messages.iter().any(open_max_core::is_compaction_digest)
+    {
+        compactions = 0;
+    }
     let msg_images: usize = messages
         .iter()
         .map(|m| {
@@ -3579,7 +3636,7 @@ fn resolve_checker_effort(
         }
         let mut candidate = settings.clone();
         candidate.reasoning_effort = target;
-        open_max_core::providers::resolve(&candidate, &core.data_dir).ok().map(|_| target)
+        open_max_core::providers::resolve_endpoint(&candidate, &core.data_dir).ok().map(|_| target)
     };
     match requested {
         Some(explicit) => try_target(explicit),
@@ -3624,7 +3681,11 @@ impl<'a> CheckerSettingsGuard<'a> {
             settings.reasoning_effort = target;
         }
         let effective_effort = settings.reasoning_effort;
-        let checker_cap = if effective_effort == Some(ReasoningEffort::Low) || fast_path {
+        let checker_cap = if matches!(
+            effective_effort,
+            Some(ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low)
+        ) || fast_path
+        {
             CHECKER_MAX_TOKENS_LOW
         } else {
             CHECKER_MAX_TOKENS_MEDIUM
@@ -3656,11 +3717,13 @@ impl Drop for CheckerSettingsGuard<'_> {
 }
 
 /// Temporarily caps `max_agent_iterations` to `min(prev, cap)`, pins
-/// `max_tokens` to at most `max_tokens_cap` (distinct from
-/// `Settings::default().max_tokens == 4_096` so `providers::reply_asks` stays
-/// pinned), and binds a shared cumulative `max_agent_output_tokens` ceiling
-/// enforced before every request across hand-back turns without modifying
-/// `reasoning_effort`, restoring all original settings on drop.
+/// `max_tokens` to at most `max_tokens_cap` (or `CHECKER_MAX_TOKENS_LOW` when
+/// `max_tokens` is at its default under `None`/`Minimal`/`Low` effort, staying
+/// distinct from `Settings::default().max_tokens == 4_096` so
+/// `providers::reply_asks` stays pinned), and binds a shared cumulative
+/// `max_agent_output_tokens` ceiling enforced before every request across
+/// hand-back turns without modifying `reasoning_effort`, restoring all original
+/// settings on drop.
 struct HandbackIterationsGuard<'a> {
     core: &'a Core,
     was_iterations: usize,
@@ -3694,8 +3757,16 @@ impl<'a> HandbackIterationsGuard<'a> {
         let was_output_tokens = settings.max_agent_output_tokens.take();
         settings.max_agent_iterations = was_iterations.clamp(1, cap);
         let default_max_tokens = open_max_core::config::Settings::default().max_tokens;
-        settings.max_tokens = if was_max_tokens == default_max_tokens {
+        let default_cap = if matches!(
+            settings.reasoning_effort,
+            Some(ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low)
+        ) {
+            max_tokens_cap.min(CHECKER_MAX_TOKENS_LOW)
+        } else {
             max_tokens_cap
+        };
+        settings.max_tokens = if was_max_tokens == default_max_tokens {
+            default_cap
         } else {
             was_max_tokens.min(max_tokens_cap)
         };
@@ -3730,6 +3801,20 @@ fn handback_remaining_max_tokens(spent: u64) -> usize {
     } else {
         clamped
     }
+}
+
+/// Normalize a hand-back budget/iteration stop (`4`) to `0` once `last_look`
+/// deterministically proves every previously failing check now passes.
+#[cold]
+fn verified_handback_exit_code(code: i32, all_passed: bool) -> i32 {
+    if code == 4 && all_passed { 0 } else { code }
+}
+
+/// True when hand-back #1's exit code permits deterministic re-verify hand-back
+/// #2 (consistent with clean-slate recovery gating on `0 | 4`).
+#[cold]
+fn allows_second_handback(code: i32) -> bool {
+    matches!(code, 0 | 4)
 }
 
 /// Whether a background process command line is a short-lived helper (e.g.
@@ -5411,13 +5496,16 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
             "second",
         )
         .await;
+        if !crate::signalled() {
+            final_code = verified_handback_exit_code(final_code, still_failing.is_empty());
+        }
         if !crate::signalled() && !still_failing.is_empty() {
             if hb1_output_tokens >= HANDBACK_MAX_OUTPUT_TOKENS {
                 record["handback_output_capped"] = json!(true);
                 eprintln!(
                     "openmax: check: skipping second hand-back (hand-back output cap reached: {hb1_output_tokens} >= {HANDBACK_MAX_OUTPUT_TOKENS} tokens)"
                 );
-            } else if final_code == 0 {
+            } else if allows_second_handback(final_code) {
                 while core.is_running(&author) && !crate::signalled() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -5467,6 +5555,9 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                             "final",
                         )
                         .await;
+                        if !crate::signalled() {
+                            final_code = verified_handback_exit_code(final_code, still_failing_2.is_empty());
+                        }
                         // Monotonic clean-slate recovery: ONLY when deterministic
                         // failing commands remain after hand-back #2 and we have a
                         // valid clean initial snapshot.
@@ -7196,6 +7287,12 @@ mod tests {
                 Some("test parser::test_failed_login ... ok\ntest parser::test_partial_read ... ok\n"),
             ),
             ("Done.", Some("passed: 8, failed: 0, errors: 0, skipped: 0\n")),
+            ("Done.", Some("10 passed, 2 skipped in 0.4s\n")),
+            ("Done.", Some("=== 269 passed, 4 skipped, 1 xfailed in 12.34s ===\n")),
+            ("Done.", Some("2832 passed, 28 skipped in 45.1s\n")),
+            ("Done.", Some("814 passed, 2 skipped\n")),
+            ("Done.", Some("test result: ok. 42 passed; 0 failed; 3 skipped\n")),
+            ("Done.", Some("12 ok, 3 skipped\n")),
             ("All tests ran cleanly; no tests failed and no failing checks remain.", None),
             ("Implemented fix; error: none reported.", Some("ok\n")),
             ("", None),
@@ -7217,7 +7314,13 @@ mod tests {
             ("Could not verify the daemon endpoint.", Some("5 passed\n")),
             ("Unable to run the full benchmark suite here.", Some("5 passed\n")),
             ("This is a partial implementation of the spec.", Some("5 passed\n")),
-            ("Done.", Some("10 passed, 2 skipped in 0.4s\n")),
+            ("Done.", Some("0 passed, 4 skipped in 0.4s\n")),
+            ("Done.", Some("1 failed, 4 skipped in 0.4s\n")),
+            ("Done.", Some("10 passed, 1 failed, 4 skipped in 0.4s\n")),
+            ("Done.", Some("10 passed, 2 errors, 4 skipped in 0.4s\n")),
+            ("Done; skipped tests in integration suite.", Some("10 passed\n")),
+            ("Done; skipped verification.", Some("10 passed\n")),
+            ("Done.", Some("269 passed, 4 skipped\nskipped verification\n")),
             ("Done.", Some("test result: ok. 10 passed; 0 failed; 3 ignored\n")),
             ("2 tests are broken after the refactor.", Some("ok\n")),
             ("Done.", Some("Completed with 2 errors\n")),
@@ -7229,6 +7332,87 @@ mod tests {
                 "expected caveat detected: msg={msg:?} out={out:?}"
             );
         }
+    }
+
+    #[test]
+    fn collect_author_audit_ignores_tier1_obs_prune_without_destructive_compaction() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let data = std::env::temp_dir().join(format!("openmax-obs-prune-audit-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+
+        let make_session = || -> String {
+            let sid = open_max_core::sessions::create(&core, data.display().to_string()).unwrap().id;
+            for i in 0..5 {
+                open_max_core::sessions::append_usage(
+                    &core,
+                    &sid,
+                    &open_max_core::sessions::TokenUsage {
+                        ts: (i + 1) as u64,
+                        prompt_tokens: 4_000,
+                        completion_tokens: 200,
+                        cached_tokens: None,
+                        cache_write_tokens: None,
+                    },
+                );
+            }
+            let events = format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                json!({"type": "tool_start", "call_id": "e1", "name": "write_file", "args": {"path": "app.py", "content": "x = 1\n"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "ok"}),
+                json!({"type": "compacted", "tokens_before": 90_000, "tokens_after": 60_000, "compacted_messages": 3}),
+                json!({"type": "tool_start", "call_id": "e2", "name": "bash", "args": {"command": "pytest -q"}}),
+                json!({"type": "tool_end", "call_id": "e2", "ok": true, "output": "269 passed, 4 skipped, 1 xfailed\n"}),
+            );
+            std::fs::write(data.join("sessions").join(format!("{sid}.events.jsonl")), events).unwrap();
+            sid
+        };
+
+        let obs_stub = open_max_core::types::ChatMessage::tool(
+            "r1",
+            "[read_file output elided (~18 KB) to save context; re-run if needed]",
+        );
+        let final_msg = open_max_core::types::ChatMessage::assistant(
+            Some("Verified with pytest (269 passed, 4 skipped, 1 xfailed).".into()),
+            None,
+        );
+
+        // Tier-1 obs-prune stub only (no compaction.jsonl record, no digest message) -> compactions == 0.
+        let sid_obs = make_session();
+        let obs_only_msgs = vec![obs_stub.clone(), final_msg.clone()];
+        let stats_obs = collect_author_audit(&core, &sid_obs, &obs_only_msgs).0.unwrap();
+        assert_eq!(stats_obs.compactions, 0);
+        assert!(stats_obs.can_skip_clean_verified(None, &[]), "{stats_obs:?}");
+
+        // Real destructive compaction digest present -> compactions >= 1 (blocks clean skip).
+        let digest = open_max_core::types::ChatMessage::user("[context note: 12 earlier messages were compacted]");
+        let digest_msgs = vec![digest, obs_stub.clone(), final_msg.clone()];
+        let stats_digest = collect_author_audit(&core, &sid_obs, &digest_msgs).0.unwrap();
+        assert!(stats_digest.compactions >= 1);
+        assert!(!stats_digest.can_skip_clean_verified(None, &[]), "{stats_digest:?}");
+
+        // Committed compaction record present -> compactions >= 1 even without digest in slice.
+        let sid_committed = make_session();
+        let rec = open_max_core::sessions::CompactionRecord {
+            ts: 1,
+            message_count: 12,
+            tools: vec!["read_file".into()],
+            paths: vec!["app.py".into()],
+            user_snippets: vec!["fix app".into()],
+            prompts: Vec::new(),
+            prompts_omitted: 0,
+            digest: "[context note: 12 earlier messages were compacted]".into(),
+        };
+        std::fs::write(
+            data.join("sessions").join(format!("{sid_committed}.compaction.jsonl")),
+            format!("{}\n", serde_json::to_string(&rec).unwrap()),
+        )
+        .unwrap();
+        let stats_committed = collect_author_audit(&core, &sid_committed, &obs_only_msgs).0.unwrap();
+        assert!(stats_committed.compactions >= 1);
+        assert!(!stats_committed.can_skip_clean_verified(None, &[]), "{stats_committed:?}");
+
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]
@@ -7888,28 +8072,28 @@ mod tests {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
             let s = core.settings.lock().unwrap().clone();
             assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_LOW);
-            let ep = open_max_core::providers::resolve(&s, &core.data_dir).unwrap();
+            let ep = open_max_core::providers::resolve_endpoint(&s, &core.data_dir).unwrap();
             assert_eq!(ep.max_tokens, CHECKER_MAX_TOKENS_LOW);
             assert_eq!(ep.reply_ceiling, CHECKER_MAX_TOKENS_LOW);
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Low effort without fast_path also pins to CHECKER_MAX_TOKENS_LOW.
-        {
-            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Low)), false);
-            assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_LOW);
+        // Low, Minimal, and None effort without fast_path all pin to CHECKER_MAX_TOKENS_LOW (8,192).
+        for effort in [ReasoningEffort::Low, ReasoningEffort::Minimal, ReasoningEffort::None] {
+            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(effort)), false);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_LOW, "{effort:?}");
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Medium effort pins to CHECKER_MAX_TOKENS_MEDIUM (16,384, distinct from default 4,096)
-        // so `providers::resolve` pins both `max_tokens` and `reply_ceiling` cleanly at 16,384.
-        assert_eq!(CHECKER_MAX_TOKENS_MEDIUM, 16_384);
+        // Medium effort pins to CHECKER_MAX_TOKENS_MEDIUM (12,288, distinct from default 4,096)
+        // so `providers::resolve_endpoint` pins both `max_tokens` and `reply_ceiling` cleanly at 12,288.
+        assert_eq!(CHECKER_MAX_TOKENS_MEDIUM, 12_288);
         assert_ne!(CHECKER_MAX_TOKENS_MEDIUM, default_mt);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
             let s = core.settings.lock().unwrap().clone();
             assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
-            let ep = open_max_core::providers::resolve(&s, &core.data_dir).unwrap();
+            let ep = open_max_core::providers::resolve_endpoint(&s, &core.data_dir).unwrap();
             assert_eq!(ep.max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
             assert_eq!(ep.reply_ceiling, CHECKER_MAX_TOKENS_MEDIUM);
         }
@@ -7973,7 +8157,7 @@ mod tests {
             assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
             assert_eq!(s.max_tokens, HANDBACK_MAX_TOKENS);
             assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(HANDBACK_MAX_OUTPUT_TOKENS as usize));
-            let ep = open_max_core::providers::resolve(&s, &core.data_dir).unwrap();
+            let ep = open_max_core::providers::resolve_endpoint(&s, &core.data_dir).unwrap();
             assert_eq!(ep.max_tokens, HANDBACK_MAX_TOKENS);
             assert_eq!(ep.reply_ceiling, HANDBACK_MAX_TOKENS);
         }
@@ -7984,6 +8168,45 @@ mod tests {
             assert_eq!(s.max_tokens, default_mt);
             assert!(s.max_agent_output_tokens.is_none());
         }
+
+        // Low, Minimal, and None effort with default max_tokens cap per-request max_tokens at
+        // CHECKER_MAX_TOKENS_LOW (8,192), bounded by remaining cumulative output budget.
+        for effort in [ReasoningEffort::Low, ReasoningEffort::Minimal, ReasoningEffort::None] {
+            core.settings.lock().unwrap().reasoning_effort = Some(effort);
+            {
+                let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+                let s = core.settings.lock().unwrap();
+                assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_LOW, "{effort:?} hb1");
+                assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(HANDBACK_MAX_OUTPUT_TOKENS as usize));
+            }
+            {
+                let _g = HandbackIterationsGuard::enter_with_budget(
+                    &core,
+                    REVERIFY_MAX_REQUESTS,
+                    handback_remaining_max_tokens(2_000),
+                    (HANDBACK_MAX_OUTPUT_TOKENS - 2_000) as usize,
+                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                );
+                let s = core.settings.lock().unwrap();
+                assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_LOW, "{effort:?} hb2 >8k remaining");
+                assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(14_384));
+            }
+            {
+                let _g = HandbackIterationsGuard::enter_with_budget(
+                    &core,
+                    REVERIFY_MAX_REQUESTS,
+                    handback_remaining_max_tokens(10_000),
+                    (HANDBACK_MAX_OUTPUT_TOKENS - 10_000) as usize,
+                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                );
+                let s = core.settings.lock().unwrap();
+                assert_eq!(s.max_tokens, 6_384, "{effort:?} hb2 <8k remaining");
+                assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(6_384));
+            }
+            assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
+            assert!(core.settings.lock().unwrap().max_agent_output_tokens.is_none());
+        }
+        core.settings.lock().unwrap().reasoning_effort = Some(ReasoningEffort::High);
 
         // Smaller user-pinned max_tokens (12,000 < 16,384) is preserved and restored on drop.
         core.settings.lock().unwrap().max_tokens = 12_000;
@@ -8059,6 +8282,22 @@ mod tests {
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 5);
 
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn verified_handback_exit_code_normalizes_budget_stop_and_gates_second_handback() {
+        assert_eq!(verified_handback_exit_code(4, true), 0);
+        assert_eq!(verified_handback_exit_code(4, false), 4);
+        assert_eq!(verified_handback_exit_code(0, true), 0);
+        assert_eq!(verified_handback_exit_code(0, false), 0);
+        assert_eq!(verified_handback_exit_code(1, true), 1);
+        assert_eq!(verified_handback_exit_code(3, true), 3);
+
+        assert!(allows_second_handback(0));
+        assert!(allows_second_handback(4));
+        assert!(!allows_second_handback(1));
+        assert!(!allows_second_handback(2));
+        assert!(!allows_second_handback(3));
     }
 
     #[test]

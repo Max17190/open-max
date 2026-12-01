@@ -73,7 +73,7 @@ while it does.
 | `/export [path]` | Write the transcript as markdown (default `openmax-<session>.md` in the project) |
 | `/<template> [args]` | Run a prompt template from `.agents/prompts/` |
 | `/status` | Endpoint, cache, token totals, performance, privacy, and network details, and the processes commands left running |
-| `/usage` · `/cost` | What this session has spent in tokens: tokens in, of which cached, and tokens out, summed from the usage the provider reported for each request. They are read from the usage record the session keeps, one line for each request whose reply reported usage, so a resumed session shows everything it spent, each request once, and `/new` starts them again. If the record could not take a request's line (a full disk, say), a note under the totals says how many requests that arrived in this sitting they leave out. A provider that reports no usage shows "not reported", not zero. Tokens only: Open Max has no price table, so it shows no prices |
+| `/usage` · `/cost` | What this session has spent in tokens: tokens in, of which cached, and tokens out, summed from the usage the provider reported for each request. They are read from the usage record the session keeps, one line for each request whose reply reported usage, so a resumed session shows everything it spent, each request once, and `/new` starts them again. If the record could not take a request's line (a full disk, say), a note under the totals says how many requests that arrived in this sitting they leave out. A provider that reports no usage shows "not reported", not zero. Tokens only: `/usage` prints token counts rather than monetary totals (compaction uses built-in default price ratios unless a model entry overrides `prices`) |
 | `/update` | Update to the latest release, then resume this session in it |
 | `/quit` · `/exit` | Exit. The session runs on the alternate screen, so once it has saved a session it prints on the shell the last answer as plain text (up to 20 rows of the terminal, then how many lines it left out; `/export` in the resumed session writes them all), how many files the edit and write tools changed with their lines added and removed, as `/diff` counts them, then any processes the session's commands left running, and last the command that resumes the session. A session that saved nothing prints none of these |
 
@@ -170,8 +170,9 @@ or `--subagent` run then exits 4 and in text mode its stop line names the
 flag, while a `--stdio` run exits as [stdio](stdio-protocol.md) says, so its
 client reads the `stop_reason`. A value that is not a positive whole number
 is a usage error (exit 2), and so is either flag on an interactive session.
-There is no ceiling in money: Open Max counts tokens and does not know their
-price.
+There is no ceiling in money: Open Max caps turns in tokens (compaction uses
+built-in default price ratios unless a model entry sets `prices`, while `/usage`
+and CLI budgets count tokens only).
 
 `--session <id>` continues that session instead of the latest one, in a
 session or with `-p` or `--stdio`, and implies `--continue`; it is a separate option because
@@ -242,9 +243,11 @@ paths with sizes), their diff (cut
 at 4 KB per file and 16 KB overall), the author's last non-inspect check
 summary (when present, labeled unverified to avoid redundant discovery), and
 the run's final message, never its reasoning or its calls. When `--check-effort`
-is unset, clean verified short runs (3 to 16 author requests with zero reply
-cuts or compactions, at most 4 images, no outside-project deliverables, and a
-passing post-edit verification command) skip the checker session cleanly.
+is unset, clean verified runs (at least 3 author requests with zero reply
+cuts or destructive compactions, at most 4 images up to 16 requests and 0 images
+past 16 requests, no outside-project deliverables, a passing post-edit
+verification command, and no caveats in the author's summary or last check
+output) skip the checker session cleanly.
 Otherwise, the checker runs focused checks in one bounded turn with a
 risk-adaptive request budget (at most 5 requests on clean short author turns
 with recorded usage of at most 16 requests, no reply cuts or compactions, and
@@ -272,9 +275,9 @@ than 2,000 bytes (bounded multi-line commands are supported), or whose command
 passes when Open Max runs it again itself (for at most 120 seconds, through the
 project's permission rules and `pre_tool_use` hooks), keeps a difference of reading aside as information, and sends what is left, at
 most five, with the output it just got, to the run's own session in one message
-(bounded at 8 requests and 16,384 completion tokens, or a smaller `--max-agent-iterations` cap). After that
+(bounded at 8 requests and 16,384 cumulative completion tokens, with a per-request cap of 8,192 at `low`/`minimal`/`none` effort, or a smaller `--max-agent-iterations` cap). After that
 turn finishes, Open Max runs those commands again to verify the fixes; if that
-turn exited 0 and any command still fails, it sends only the still-failing
+turn exited 0 or 4 and any command still fails (while cumulative hand-back output stays under 16,384 tokens), it sends only the still-failing
 commands and their fresh output back to the run's own session one final time
 (bounded at 8 requests, with no second checker session) and runs them once more
 to record the final pass/fail status. If deterministic failures still remain after that second repair turn
