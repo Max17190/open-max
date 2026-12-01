@@ -4886,37 +4886,61 @@ fn a_check_skips_clean_verified_short_runs_unless_effort_forced_or_unverified() 
     assert_eq!(caveat_rec["checker_requests"], 8, "{caveat_rec}");
     let _ = std::fs::remove_dir_all(long_caveat.project.parent().unwrap());
 
-    // 6. A 45-request verified run with a reply cut (cuts > 0) MUST still run `--second-look`.
+    // 6a. A 45-request verified run with 1 recovered reply cut (`cuts <= 1`) skips cleanly.
     let cut_reply = sse(&[
         serde_json::json!({"choices":[{"delta":{"content":"partial thought"},"finish_reason":null}]}),
         serde_json::json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
         serde_json::json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50}}),
     ]);
-    let mut long_cut_script = vec![cut_reply];
-    long_cut_script.extend(
+    let mut one_cut_script = vec![cut_reply.clone()];
+    one_cut_script.extend(
         (0..41).map(|i| tool_with_usage(&format!("c{i}"), "list_dir", serde_json::json!({"path": "."}))),
     );
-    long_cut_script.push(tool_with_usage("w43", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})));
-    long_cut_script.push(tool_with_usage(
+    one_cut_script.push(tool_with_usage("w43", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})));
+    one_cut_script.push(tool_with_usage(
         "b44",
         "bash",
         serde_json::json!({"command": "grep -q one out.txt && echo '12 passed, 0 failed'"}),
     ));
-    long_cut_script.push(text_with_usage("Updated out.txt cleanly."));
-    long_cut_script.extend(checker_objects(&[]));
-    let long_cut = checked_run_with(
-        "check-noskip-long-45-cut",
+    one_cut_script.push(text_with_usage("Updated out.txt cleanly."));
+    let one_cut = checked_run_with(
+        "check-skip-long-45-one-cut",
         &["--second-look", "--context-tokens", "128000"],
         CHECKED_TASK,
         "auto",
         |_| {},
-        long_cut_script,
+        one_cut_script,
     );
-    assert_eq!((long_cut.code, long_cut.sent.len()), (Some(0), 47), "{}", long_cut.stderr);
-    let cut_rec = long_cut.record();
-    assert!(cut_rec.get("skipped").is_none(), "cut run must not skip: {cut_rec}");
+    assert_eq!((one_cut.code, one_cut.sent.len()), (Some(0), 45), "{}", one_cut.stderr);
+    assert_eq!(one_cut.record()["skipped"], "clean_verified", "{}", one_cut.record());
+    let _ = std::fs::remove_dir_all(one_cut.project.parent().unwrap());
+
+    // 6b. A 45-request verified run with 2 reply cuts (`cuts > 1`) MUST still run `--second-look`.
+    let mut two_cut_script = vec![cut_reply.clone(), cut_reply];
+    two_cut_script.extend(
+        (0..40).map(|i| tool_with_usage(&format!("c{i}"), "list_dir", serde_json::json!({"path": "."}))),
+    );
+    two_cut_script.push(tool_with_usage("w43", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})));
+    two_cut_script.push(tool_with_usage(
+        "b44",
+        "bash",
+        serde_json::json!({"command": "grep -q one out.txt && echo '12 passed, 0 failed'"}),
+    ));
+    two_cut_script.push(text_with_usage("Updated out.txt cleanly."));
+    two_cut_script.extend(checker_objects(&[]));
+    let two_cut = checked_run_with(
+        "check-noskip-long-45-two-cuts",
+        &["--second-look", "--context-tokens", "128000"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        two_cut_script,
+    );
+    assert_eq!((two_cut.code, two_cut.sent.len()), (Some(0), 47), "{}", two_cut.stderr);
+    let cut_rec = two_cut.record();
+    assert!(cut_rec.get("skipped").is_none(), "2-cut run must not skip: {cut_rec}");
     assert_eq!(cut_rec["checker_requests"], 8, "{cut_rec}");
-    let _ = std::fs::remove_dir_all(long_cut.project.parent().unwrap());
+    let _ = std::fs::remove_dir_all(two_cut.project.parent().unwrap());
 }
 
 /// Monotonic clean-slate recovery: when deterministic failing checks still

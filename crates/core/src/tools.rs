@@ -52,7 +52,6 @@ const DEFAULT_READ_LINES: usize = 500;
 /// Default lines returned by `read_file` when `limit` is omitted on large (>= 128k) windows.
 const LARGE_WINDOW_READ_LINES: usize = 800;
 const MAX_READ_LINES: usize = 1_500;
-const MAX_READ_FILES: usize = 8;
 /// Un-ranged `read_file` calls on files above this line count return lines `1..=OUTLINE_HEAD_LINES`
 /// verbatim plus a deterministic structural symbol outline of the remainder.
 const OUTLINE_THRESHOLD_LINES: usize = 250;
@@ -180,11 +179,8 @@ pub struct ToolOutcome {
     /// `ReadCache::observe` never stamps stale output onto a concurrently modified file.
     pub(crate) read_stamp: Option<[u8; 32]>,
     /// Exact lines and span metadata captured per file for interval-overlap,
-    /// multi-range, multi-file, and post-edit diff-aware `ReadCache` rendering.
+    /// multi-range, and post-edit diff-aware `ReadCache` rendering.
     pub(crate) read_snapshots: Vec<ReadSnapshot>,
-    /// Multi-file `read_file` (`files[]`) sections as `(rel, body, snapshot_idx)`
-    /// so `ReadCache::observe` can dedup/collapse individual files cleanly.
-    pub(crate) multi_read_sections: Vec<(String, String, Option<usize>)>,
     /// Executed shell sub-action outcomes (inline `verify` on edit/write, or
     /// individual `commands[]` items on `bash`) so `post_tool_use` hooks for
     /// `bash` observe every executed command with its own `tool_ok` and output.
@@ -222,7 +218,6 @@ impl ToolOutcome {
             images: Vec::new(),
             read_stamp: None,
             read_snapshots: Vec::new(),
-            multi_read_sections: Vec::new(),
             shell_sub_outcomes: Vec::new(),
         }
     }
@@ -277,40 +272,6 @@ pub fn parse_bash_commands(args: &Value) -> Result<Vec<String>, String> {
         return Err(format!("commands accepts at most {MAX_BASH_COMMANDS} commands per call (got {})", list.len()));
     }
     Ok(list)
-}
-
-/// Parse `read_file` targets from top-level `path`/`file` and/or `files: [{path|file, offset?, limit?, ranges?}]`.
-fn parse_read_file_entries(args: &Value) -> Result<Vec<Value>, String> {
-    if args["files"].is_null() {
-        if file_path_arg(args).is_some() {
-            return Ok(vec![args.clone()]);
-        }
-        return Err("missing required argument: path".into());
-    }
-    let bad = || "files must be a non-empty list of {path, offset?, limit?, ranges?} objects".to_string();
-    let items: Vec<Value> = match &args["files"] {
-        Value::Array(arr) => arr.clone(),
-        Value::String(text) => serde_json::from_str(text).map_err(|_| bad())?,
-        _ => return Err(bad()),
-    };
-    let mut entries = Vec::with_capacity(items.len() + 1);
-    if file_path_arg(args).is_some() {
-        entries.push(args.clone());
-    }
-    for (i, item) in items.into_iter().enumerate() {
-        match item {
-            Value::Object(_) => entries.push(item),
-            Value::String(path) if !path.trim().is_empty() => entries.push(json!({"path": path})),
-            _ => return Err(format!("files[{i}] must be an object with path")),
-        }
-    }
-    if entries.is_empty() {
-        return Err(bad());
-    }
-    if entries.len() > MAX_READ_FILES {
-        return Err(format!("files accepts at most {MAX_READ_FILES} files per call (got {})", entries.len()));
-    }
-    Ok(entries)
 }
 
 fn parse_usize_value(v: &Value) -> Option<usize> {
@@ -476,16 +437,7 @@ pub(crate) fn evaluate_permissions(
             }
             Err(_) => permissions.evaluate("bash", args),
         },
-        "read_file" => match parse_read_file_entries(args) {
-            Ok(entries) => {
-                let mut iter = entries.iter().map(|entry| {
-                    permissions.evaluate("read_file", &with_canonical_path_key(entry))
-                });
-                let first = iter.next().unwrap_or(crate::permissions::PermissionDecision::Default);
-                iter.fold(first, combine_permission)
-            }
-            Err(_) => permissions.evaluate("read_file", &with_canonical_path_key(args)),
-        },
+        "read_file" => permissions.evaluate("read_file", &with_canonical_path_key(args)),
         "edit_file" => {
             let mut decision = match parse_edit_file_entries(args) {
                 Ok(entries) => {
@@ -537,19 +489,6 @@ pub(crate) async fn pre_tool_use_checked(
                 PreToolResult::Allow
             }
             Err(_) => hooks.pre_tool_use(session_id, "bash", args, cwd, cancel).await,
-        },
-        "read_file" if !args["files"].is_null() => match parse_read_file_entries(args) {
-            Ok(entries) => {
-                for entry in &entries {
-                    let norm = with_canonical_path_key(entry);
-                    let res = hooks.pre_tool_use(session_id, "read_file", &norm, cwd, cancel).await;
-                    if !matches!(res, PreToolResult::Allow) {
-                        return res;
-                    }
-                }
-                PreToolResult::Allow
-            }
-            Err(_) => hooks.pre_tool_use(session_id, "read_file", &with_canonical_path_key(args), cwd, cancel).await,
         },
         "read_file" => {
             let norm = with_canonical_path_key(args);
@@ -642,17 +581,7 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
             let base = if paths.is_empty() { "?".to_string() } else { paths.join(", ") };
             with_verify(base)
         }
-        "read_file" => {
-            if !args["files"].is_null() {
-                if let Ok(entries) = parse_read_file_entries(args) {
-                    let paths: Vec<&str> = entries.iter().filter_map(file_path_arg).collect();
-                    if !paths.is_empty() {
-                        return paths.join(", ");
-                    }
-                }
-            }
-            file_path_arg(args).unwrap_or("?").to_string()
-        }
+        "read_file" => file_path_arg(args).unwrap_or("?").to_string(),
         "list_dir" => args["path"].as_str().unwrap_or("?").to_string(),
         "glob" | "grep" => args["pattern"].as_str().unwrap_or("?").to_string(),
         _ => String::new(),
@@ -670,8 +599,8 @@ pub(crate) const BASH_DESCRIPTION: &str = "Cmd; bg ends with call, tmux keeps on
 /// of every tools array built after says it shows images. Off, the array is
 /// exactly `tool_schemas()`.
 pub static IMAGE_INPUT: AtomicBool = AtomicBool::new(false);
-pub(crate) const READ_FILE_DESCRIPTION: &str = "Read 1-based; ranges/files.";
-pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read 1-based; ranges/files. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
+pub(crate) const READ_FILE_DESCRIPTION: &str = "Read 1-based; ranges.";
+pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read 1-based; ranges. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
 
 /// Keys included in the compact approval card detail preview.
 pub(crate) const APPROVAL_DETAIL_KEYS: &[&str] = &[
@@ -691,7 +620,7 @@ pub fn tool_schemas() -> &'static Value {
         };
         Value::Array(vec![
             t("list_dir", "Ls.", json!({"path": s()}), &["path"]),
-            t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "offset": i(), "limit": i(), "ranges": {"type": "array", "items": {"type": "array", "items": i()}}, "files": {"type": "array", "items": {"type": "object"}}}), &[]),
+            t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "offset": i(), "limit": i(), "ranges": {"type": "array", "items": {"type": "array", "items": i()}}}), &["path"]),
             t("write_file", "prefer edit_file.", json!({"path": s(), "content": s(), "verify": s()}), &["path", "content"]),
             t("edit_file", "Edit.", json!({"path": s(), "edits": {"type": "array", "items": {"type": "object", "properties": {"old_string": s(), "new_string": s(), "replace_all": b()}, "required": ["old_string", "new_string"]}}, "files": {"type": "array", "items": {"type": "object"}}, "verify": s()}), &[]),
             t("glob", "newest first", json!({"pattern": s()}), &["pattern"]),
@@ -1338,7 +1267,7 @@ impl ReadCache {
     }
 
     pub(crate) fn lookup_stamped(&self, name: &str, args: &Value) -> Option<(PathBuf, [u8; 32], ToolOutcome)> {
-        if name != "read_file" || !args["files"].is_null() {
+        if name != "read_file" {
             return None;
         }
         let rel = file_path_arg(args)?;
@@ -1564,33 +1493,6 @@ impl ReadCache {
                     return;
                 }
                 let mut snapshots = std::mem::take(&mut outcome.read_snapshots);
-                let mut sections = std::mem::take(&mut outcome.multi_read_sections);
-                if !sections.is_empty() {
-                    let mut snap_slots: Vec<Option<ReadSnapshot>> = snapshots.into_iter().map(Some).collect();
-                    let mut any_changed = false;
-                    for (_, body, snap_idx) in &mut sections {
-                        if let Some(idx) = *snap_idx {
-                            if let Some(snap) = snap_slots.get_mut(idx).and_then(Option::take) {
-                                any_changed |= self.observe_snapshot(snap, body);
-                            }
-                        }
-                    }
-                    if any_changed {
-                        let mut rebuilt = String::new();
-                        for (idx, (rel, body, _)) in sections.iter().enumerate() {
-                            if idx > 0 && !rebuilt.ends_with('\n') {
-                                rebuilt.push('\n');
-                            }
-                            rebuilt.push_str(&format!("=== {rel} ===\n"));
-                            rebuilt.push_str(body);
-                            if !body.ends_with('\n') {
-                                rebuilt.push('\n');
-                            }
-                        }
-                        outcome.output = rebuilt;
-                    }
-                    return;
-                }
                 if let Some(snap) = snapshots.pop() {
                     self.observe_snapshot(snap, &mut outcome.output);
                     return;
@@ -2332,13 +2234,8 @@ fn read_ranges_in_memory(
     outcome
 }
 
-fn read_single_file(
-    root: &Path,
-    args: &Value,
-    caps: OutputCaps,
-    max_bytes: usize,
-    cancel: &CancelToken,
-) -> ToolOutcome {
+fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) -> ToolOutcome {
+    let max_bytes = caps.read_bytes();
     let Some(rel) = file_path_arg(args) else {
         return ToolOutcome::err("missing required argument: path");
     };
@@ -2496,74 +2393,6 @@ fn read_single_file(
         }
     }
     outcome
-}
-
-fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) -> ToolOutcome {
-    if args["files"].is_null() {
-        return read_single_file(root, args, caps, caps.read_bytes(), cancel);
-    }
-    let entries = match parse_read_file_entries(args) {
-        Ok(entries) => entries,
-        Err(e) => return ToolOutcome::err(e),
-    };
-    let mut remaining_budget = caps.read_bytes();
-    let mut out = String::new();
-    let mut images = Vec::new();
-    let mut read_snapshots = Vec::new();
-    let mut multi_read_sections = Vec::with_capacity(entries.len());
-    let mut all_ok = true;
-
-    for (idx, entry) in entries.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return ToolOutcome::err("tool cancelled by user");
-        }
-        let rel = file_path_arg(entry).unwrap_or("?").to_string();
-        let rem = entries.len() - idx;
-        let header = format!("=== {rel} ===\n");
-        let slot = (remaining_budget / rem).saturating_sub(header.len()).max(256).min(remaining_budget.max(1));
-        let mut sub = read_single_file(root, entry, caps, slot, cancel);
-        let body = if sub.ok {
-            let snap_idx = if sub.images.is_empty() {
-                sub.read_snapshots.pop().map(|snap| {
-                    let i = read_snapshots.len();
-                    read_snapshots.push(snap);
-                    i
-                })
-            } else {
-                for img in sub.images {
-                    if images.len() < MAX_IMAGES {
-                        images.push(img);
-                    }
-                }
-                None
-            };
-            multi_read_sections.push((rel.clone(), sub.output.clone(), snap_idx));
-            sub.output
-        } else {
-            all_ok = false;
-            let err_body = format!("Error: {}", sub.output);
-            multi_read_sections.push((rel.clone(), err_body.clone(), None));
-            err_body
-        };
-        if idx > 0 && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&header);
-        out.push_str(&body);
-        if !body.ends_with('\n') {
-            out.push('\n');
-        }
-        let used = header.len() + body.len() + usize::from(!body.ends_with('\n'));
-        remaining_budget = remaining_budget.saturating_sub(used);
-    }
-    ToolOutcome {
-        ok: all_ok,
-        output: out,
-        images,
-        read_snapshots,
-        multi_read_sections,
-        ..ToolOutcome::default()
-    }
 }
 
 /// Why `open_regular` or `write_regular` found no regular file to read or
@@ -11487,57 +11316,28 @@ mod tests {
     }
 
     #[test]
-    fn read_file_multi_file_splits_budget_enforces_security_and_updates_read_cache() {
+    fn read_file_schema_omits_files_and_keeps_ranges_and_file_alias_permissions() {
         let root = temp_project();
         std::fs::write(root.join("src/a.txt"), "a1\na2\na3\n").unwrap();
-        std::fs::write(root.join("src/b.txt"), "b1\nb2\nb3\nb4\nb5\n").unwrap();
-        let big = format!("{}\n", "x".repeat(200)).repeat(120);
-        std::fs::write(root.join("src/big.txt"), &big).unwrap();
-        let mut cache = ReadCache::new(&root);
 
-        // 1. Multi-file read with `file` alias, `offset`/`limit`, and `ranges`, updating ReadCache per file.
-        let args = json!({
-            "files": [
-                {"path": "src/a.txt"},
-                {"file": "src/b.txt", "ranges": [[2, 4]]}
-            ]
-        });
-        assert_eq!(summarize_call("read_file", &args), "src/a.txt, src/b.txt");
-        let mut out = read_file(&root, &args);
-        assert!(out.ok, "{}", out.output);
-        assert!(out.output.contains("=== src/a.txt ===\n1 a1\n2 a2\n3 a3\n"), "{}", out.output);
-        assert!(out.output.contains("=== src/b.txt ===\n--- lines 2-4 ---\n2 b2\n3 b3\n4 b4\n"), "{}", out.output);
-        cache.observe("read_file", &args, &mut out, false);
-        assert!(cache.lookup("read_file", &json!({"path": "src/a.txt"})).is_some());
-        assert!(cache.lookup("read_file", &json!({"path": "src/b.txt", "ranges": [[2, 4]]})).is_some());
+        let schema = tool_schemas()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "read_file")
+            .unwrap();
+        let params = &schema["function"]["parameters"];
+        assert!(params["properties"].get("files").is_none(), "read_file schema must omit dead files param: {params}");
+        assert!(params["properties"].get("ranges").is_some(), "read_file schema must keep ranges: {params}");
+        assert_eq!(params["required"], json!(["path"]));
 
-        // Repeat multi-file read stubs cached file `src/a.txt` while showing new file `src/b.txt` line 1..5.
-        let args2 = json!({"files": [{"path": "src/a.txt"}, {"path": "src/b.txt", "offset": 1, "limit": 5}]});
-        let mut out2 = read_file(&root, &args2);
-        cache.observe("read_file", &args2, &mut out2, false);
-        assert!(out2.output.contains("=== src/a.txt ===\n[unchanged: src/a.txt"), "{}", out2.output);
-        assert!(out2.output.contains("1 b1\n"), "{}", out2.output);
+        // Passing removed `files` without `path` fails cleanly with missing required argument: path.
+        let missing = read_file(&root, &json!({"files": [{"path": "src/a.txt"}]}));
+        assert!(!missing.ok && missing.output.contains("missing required argument: path"), "{}", missing.output);
 
-        // 2. Fair budget split prevents one large file from starving subsequent files.
-        let tight = OutputCaps { explicit_output_bytes: Some(4_000), ..OutputCaps::default() };
-        let fair = super::read_file(
-            &root,
-            &json!({"files": [{"path": "src/big.txt"}, {"path": "src/a.txt"}]}),
-            tight,
-            &CancelToken::default(),
-        );
-        assert!(fair.ok, "{}", fair.output);
-        assert!(fair.output.contains("=== src/big.txt ===") && fair.output.contains("output limit reached"), "{}", fair.output);
-        assert!(fair.output.contains("=== src/a.txt ===\n1 a1\n2 a2\n3 a3\n"), "{}", fair.output);
-
-        // 3. Path escape in files[] is rejected without leaking outside file contents, and > 8 entries fail.
-        let esc = read_file(&root, &json!({"files": [{"path": "src/a.txt"}, {"path": "/etc/hosts"}]}));
-        assert!(!esc.ok && esc.output.contains("path escapes the project root"), "{}", esc.output);
-        let nine: Vec<Value> = (0..9).map(|_| json!({"path": "src/a.txt"})).collect();
-        let too_many = read_file(&root, &json!({"files": nine}));
-        assert!(!too_many.ok && too_many.output.contains("at most 8"), "{}", too_many.output);
-
-        // 4. Permissions evaluate every entry in read_file files[] (including `file` alias).
+        // Single-file `file` alias still works and is enforced by permissions.
+        let alias = read_file(&root, &json!({"file": "src/a.txt", "ranges": [[2, 3]]}));
+        assert!(alias.ok && alias.output.contains("2 a2\n3 a3\n"), "{}", alias.output);
         let data = root.join("data");
         std::fs::create_dir_all(root.join(".openmax")).unwrap();
         std::fs::write(
@@ -11551,7 +11351,7 @@ mod tests {
             crate::config::ApprovalMode::Auto,
         ));
         assert!(matches!(
-            evaluate_permissions(&perms, "read_file", &json!({"files": [{"path": "src/a.txt"}, {"file": "secrets/k.txt"}]})),
+            evaluate_permissions(&perms, "read_file", &json!({"file": "secrets/k.txt"})),
             crate::permissions::PermissionDecision::Deny { .. }
         ));
 
