@@ -3968,7 +3968,7 @@ fn is_temp_outside_path(
 }
 
 const MAX_OUTSIDE_DIR_DEPTH: usize = 8;
-const MAX_OUTSIDE_DIR_FILES: usize = 4_096;
+const MAX_OUTSIDE_DIR_ENTRIES: usize = 4_096;
 
 #[cold]
 fn outside_file_stamp(meta: &std::fs::Metadata) -> OutsideFileStamp {
@@ -4052,26 +4052,34 @@ fn scan_outside_dir(
     canon_root: &Path,
     skip: &[PathBuf],
     canon_skip: &[PathBuf],
-) -> BTreeMap<PathBuf, OutsideFileStamp> {
+    budget: &mut usize,
+) -> (BTreeMap<PathBuf, OutsideFileStamp>, bool) {
     let mut out = BTreeMap::new();
+    if *budget == 0 {
+        return (out, true);
+    }
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
-        return out;
+        return (out, false);
     };
     if !meta.file_type().is_dir() {
-        return out;
+        return (out, false);
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut truncated = false;
     while let Some((cur, depth)) = stack.pop() {
-        if out.len() >= MAX_OUTSIDE_DIR_FILES {
+        if *budget == 0 {
+            truncated = true;
             break;
         }
         let Ok(entries) = std::fs::read_dir(&cur) else {
             continue;
         };
         for entry in entries.flatten() {
-            if out.len() >= MAX_OUTSIDE_DIR_FILES {
+            if *budget == 0 {
+                truncated = true;
                 break;
             }
+            *budget -= 1;
             let path = cur.join(entry.file_name());
             if path.starts_with(root)
                 || path.starts_with(canon_root)
@@ -4101,7 +4109,7 @@ fn scan_outside_dir(
             }
         }
     }
-    out
+    (out, truncated)
 }
 
 #[cold]
@@ -4119,6 +4127,7 @@ fn snapshot_task_outside_dirs(task: &str, root: &Path, skip: &[PathBuf]) -> Vec<
     let canon_tmp = std::fs::canonicalize("/tmp").ok();
     let canon_temp_dir = std::fs::canonicalize(&temp_dir).ok();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut budget = MAX_OUTSIDE_DIR_ENTRIES;
     let mut out = Vec::new();
     for raw_cand in cands {
         let trimmed = raw_cand.to_str().map(|s| s.trim_end_matches('/')).unwrap_or("");
@@ -4134,7 +4143,12 @@ fn snapshot_task_outside_dirs(task: &str, root: &Path, skip: &[PathBuf]) -> Vec<
         }
         let before = match std::fs::symlink_metadata(&dir) {
             Ok(meta) if meta.file_type().is_dir() => {
-                scan_outside_dir(&dir, root, &canon_root, skip, &canon_skip)
+                let (entries, truncated) =
+                    scan_outside_dir(&dir, root, &canon_root, skip, &canon_skip, &mut budget);
+                if truncated {
+                    continue;
+                }
+                entries
             }
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
@@ -4353,12 +4367,14 @@ fn collect_outside_files(
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .collect();
     let mut baseline_stamps: HashMap<PathBuf, OutsideFileStamp> = HashMap::new();
+    let mut dir_budget = MAX_OUTSIDE_DIR_ENTRIES;
     for baseline in outside_dirs {
         for (p, stamp) in &baseline.before {
             let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
             baseline_stamps.entry(key).or_insert_with(|| stamp.clone());
         }
-        let after = scan_outside_dir(&baseline.dir, root, &canon_root, skip, &canon_skip);
+        let (after, _) =
+            scan_outside_dir(&baseline.dir, root, &canon_root, skip, &canon_skip, &mut dir_budget);
         for (path, stamp) in after {
             if baseline.before.get(&path) != Some(&stamp) {
                 let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -7610,6 +7626,26 @@ mod tests {
         assert!(text_mentions_dir("Save under /tmp.", "/tmp"));
         assert!(!text_mentions_dir("Edit /app/tmp/data.csv", "/tmp"));
         assert!(!text_mentions_dir("Inspect /tmpfs/mount", "/tmp"));
+
+        // 6. scan_outside_dir counts visited directories (including empty/excluded dirs)
+        // against the shared scan budget and stops cleanly with truncated=true.
+        let wide_dir = base.join("wide-empty");
+        std::fs::create_dir_all(&wide_dir).unwrap();
+        for i in 0..20 {
+            let sub = wide_dir.join(format!("empty-{i:02}"));
+            std::fs::create_dir_all(sub.join("nested")).unwrap();
+        }
+        let canon_proj = std::fs::canonicalize(&proj).unwrap_or_else(|_| proj.clone());
+        let canon_skip: Vec<PathBuf> = skip
+            .iter()
+            .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+            .collect();
+        let mut small_budget = 8usize;
+        let (scanned, truncated) =
+            scan_outside_dir(&wide_dir, &proj, &canon_proj, &skip, &canon_skip, &mut small_budget);
+        assert!(truncated, "empty directory tree past budget must truncate");
+        assert_eq!(small_budget, 0, "visited directories must consume scan budget");
+        assert!(scanned.is_empty());
 
         let _ = std::fs::remove_dir_all(base);
     }
