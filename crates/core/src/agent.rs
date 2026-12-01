@@ -10806,6 +10806,7 @@ echo run >> {}
             }
         });
 
+        let spent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let mut s = core.settings.lock().unwrap();
             s.base_url = format!("http://{addr}/v1");
@@ -10813,7 +10814,7 @@ echo run >> {}
             s.context_tokens = Some(128_000);
             s.max_tokens = 16_384;
             s.max_agent_iterations = 8;
-            s.max_agent_output_tokens = Some(16_384);
+            s.max_agent_output_tokens = Some((16_384, spent.clone()));
             s.approval_mode = ApprovalMode::Auto;
         }
 
@@ -10822,6 +10823,7 @@ echo run >> {}
         assert_eq!(stop, "budget_exhausted", "turn must stop before 3rd request once 16,384 output tokens are spent");
         let caps = sent_max_tokens.lock().unwrap().clone();
         assert_eq!(caps, vec![16_384, 7_384], "request 2 must be clamped to remaining 7,384 output tokens and request 3 never sent");
+        assert_eq!(spent.load(std::sync::atomic::Ordering::Relaxed), 16_384);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

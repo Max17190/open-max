@@ -3658,28 +3658,40 @@ impl Drop for CheckerSettingsGuard<'_> {
 /// Temporarily caps `max_agent_iterations` to `min(prev, cap)`, pins
 /// `max_tokens` to at most `max_tokens_cap` (distinct from
 /// `Settings::default().max_tokens == 4_096` so `providers::reply_asks` stays
-/// pinned), and enforces a cumulative `max_agent_output_tokens` ceiling before
-/// every request in an author hand-back turn without modifying
+/// pinned), and binds a shared cumulative `max_agent_output_tokens` ceiling
+/// enforced before every request across hand-back turns without modifying
 /// `reasoning_effort`, restoring all original settings on drop.
 struct HandbackIterationsGuard<'a> {
     core: &'a Core,
     was_iterations: usize,
     was_max_tokens: usize,
-    was_output_tokens: Option<usize>,
+    was_output_tokens: Option<(usize, Arc<std::sync::atomic::AtomicUsize>)>,
 }
 
 impl<'a> HandbackIterationsGuard<'a> {
     #[cfg(test)]
     fn enter(core: &'a Core, cap: usize) -> Self {
-        Self::enter_with_budget(core, cap, HANDBACK_MAX_TOKENS, HANDBACK_MAX_OUTPUT_TOKENS as usize)
+        Self::enter_with_budget(
+            core,
+            cap,
+            HANDBACK_MAX_TOKENS,
+            HANDBACK_MAX_OUTPUT_TOKENS as usize,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )
     }
 
     #[cold]
-    fn enter_with_budget(core: &'a Core, cap: usize, max_tokens_cap: usize, output_budget: usize) -> Self {
+    fn enter_with_budget(
+        core: &'a Core,
+        cap: usize,
+        max_tokens_cap: usize,
+        output_budget: usize,
+        spent: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
         let mut settings = core.settings.lock().unwrap();
         let was_iterations = settings.max_agent_iterations;
         let was_max_tokens = settings.max_tokens;
-        let was_output_tokens = settings.max_agent_output_tokens;
+        let was_output_tokens = settings.max_agent_output_tokens.take();
         settings.max_agent_iterations = was_iterations.clamp(1, cap);
         let default_max_tokens = open_max_core::config::Settings::default().max_tokens;
         settings.max_tokens = if was_max_tokens == default_max_tokens {
@@ -3687,8 +3699,7 @@ impl<'a> HandbackIterationsGuard<'a> {
         } else {
             was_max_tokens.min(max_tokens_cap)
         };
-        settings.max_agent_output_tokens =
-            Some(was_output_tokens.map_or(output_budget, |prev| prev.min(output_budget)));
+        settings.max_agent_output_tokens = Some((output_budget, spent));
         Self { core, was_iterations, was_max_tokens, was_output_tokens }
     }
 }
@@ -3699,41 +3710,8 @@ impl Drop for HandbackIterationsGuard<'_> {
         let mut settings = self.core.settings.lock().unwrap();
         settings.max_agent_iterations = self.was_iterations;
         settings.max_tokens = self.was_max_tokens;
-        settings.max_agent_output_tokens = self.was_output_tokens;
+        settings.max_agent_output_tokens = self.was_output_tokens.take();
     }
-}
-
-/// Completion tokens recorded for `session` starting from usage entry index
-/// `start_len` (captured right before hand-back #1), falling back to estimated
-/// assistant output tokens from messages appended since `start_messages` when
-/// the provider omits `usage`.
-#[cold]
-fn handback_output_tokens_since(
-    core: &Core,
-    session: &str,
-    start_len: usize,
-    start_messages: usize,
-) -> u64 {
-    let usage = open_max_core::sessions::load_usage(core, session);
-    let recent = usage.get(start_len..).unwrap_or(&[]);
-    if !recent.is_empty() {
-        return recent.iter().map(|u| u.completion_tokens).sum();
-    }
-    let msgs = open_max_core::sessions::load_messages(core, session).ok().flatten().unwrap_or_default();
-    msgs.get(start_messages..)
-        .unwrap_or(&[])
-        .iter()
-        .filter(|m| m.role == "assistant")
-        .map(|m| {
-            let bytes = m.content.as_ref().map_or(0, String::len)
-                + m.reasoning_content.as_ref().map_or(0, String::len)
-                + m.reasoning.as_ref().map_or(0, String::len)
-                + m.tool_calls
-                    .as_ref()
-                    .map_or(0, |calls| calls.iter().map(|c| c.function.arguments.len()).sum::<usize>());
-            open_max_core::types::estimate_tokens(bytes) as u64
-        })
-        .sum()
 }
 
 /// Pinned per-request `max_tokens` ceiling for a follow-up hand-back turn given
@@ -5396,11 +5374,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     let message = handback(&failures, &readings, &ended);
     eprintln!("openmax: check: handing {} objection{} back to the author", failures.len(), if failures.len() == 1 { "" } else { "s" });
     record["handed_back"] = json!(message);
-    let hb_usage_start = open_max_core::sessions::load_usage(&core, &author).len();
-    let hb_msg_start = open_max_core::sessions::load_messages(&core, &author)
-        .ok()
-        .flatten()
-        .map_or(0, |m| m.len());
+    let hb_output_spent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let held = authors.hold();
     let mut final_code = {
         let _iterations_guard = HandbackIterationsGuard::enter_with_budget(
@@ -5408,12 +5382,12 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
             HANDBACK_MAX_REQUESTS,
             HANDBACK_MAX_TOKENS,
             HANDBACK_MAX_OUTPUT_TOKENS as usize,
+            hb_output_spent.clone(),
         );
         run_session(&core, &mut rx, &turn(&args, message, Some(author.clone()), false), None).await
     };
     Mark::release(held);
-    let hb1_output_tokens =
-        handback_output_tokens_since(&core, &author, hb_usage_start, hb_msg_start);
+    let hb1_output_tokens = hb_output_spent.load(std::sync::atomic::Ordering::Relaxed) as u64;
     if hb1_output_tokens > 0 {
         record["handback_output_tokens"] = json!(hb1_output_tokens);
     }
@@ -5455,8 +5429,6 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                         if still_failing.len() == 1 { "" } else { "s" }
                     );
                     record["second_handed_back"] = json!(reverify);
-                    let hb2_remaining_output =
-                        HANDBACK_MAX_OUTPUT_TOKENS.saturating_sub(hb1_output_tokens) as usize;
                     let hb2_max_tokens = handback_remaining_max_tokens(hb1_output_tokens);
                     let held = authors.hold();
                     final_code = {
@@ -5464,15 +5436,19 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                             &core,
                             REVERIFY_MAX_REQUESTS,
                             hb2_max_tokens,
-                            hb2_remaining_output,
+                            HANDBACK_MAX_OUTPUT_TOKENS as usize,
+                            hb_output_spent.clone(),
                         );
                         run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone()), false), None).await
                     };
                     Mark::release(held);
                     let hb_total_output_tokens =
-                        handback_output_tokens_since(&core, &author, hb_usage_start, hb_msg_start);
+                        hb_output_spent.load(std::sync::atomic::Ordering::Relaxed) as u64;
                     if hb_total_output_tokens > 0 {
                         record["handback_output_tokens"] = json!(hb_total_output_tokens);
+                    }
+                    if hb_total_output_tokens >= HANDBACK_MAX_OUTPUT_TOKENS {
+                        record["handback_output_capped"] = json!(true);
                     }
                     if !crate::signalled() {
                         let (passed_hb2, still_failing_2) = last_look(
@@ -7996,7 +7972,7 @@ mod tests {
             assert_eq!(s.max_agent_iterations, HANDBACK_MAX_REQUESTS);
             assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
             assert_eq!(s.max_tokens, HANDBACK_MAX_TOKENS);
-            assert_eq!(s.max_agent_output_tokens, Some(HANDBACK_MAX_OUTPUT_TOKENS as usize));
+            assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(HANDBACK_MAX_OUTPUT_TOKENS as usize));
             let ep = open_max_core::providers::resolve(&s, &core.data_dir).unwrap();
             assert_eq!(ep.max_tokens, HANDBACK_MAX_TOKENS);
             assert_eq!(ep.reply_ceiling, HANDBACK_MAX_TOKENS);
@@ -8006,7 +7982,7 @@ mod tests {
             assert_eq!(s.max_agent_iterations, 300);
             assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
             assert_eq!(s.max_tokens, default_mt);
-            assert_eq!(s.max_agent_output_tokens, None);
+            assert!(s.max_agent_output_tokens.is_none());
         }
 
         // Smaller user-pinned max_tokens (12,000 < 16,384) is preserved and restored on drop.
@@ -8026,22 +8002,26 @@ mod tests {
         assert_eq!(core.settings.lock().unwrap().max_tokens, 24_576);
         core.settings.lock().unwrap().max_tokens = default_mt;
 
-        // Hand-back #2 (reverify) caps max_agent_iterations and remaining cumulative output budget, restoring on drop.
+        // Hand-back #2 (reverify) shares the same AtomicUsize spent counter and restores all caps on drop.
         {
+            let shared_spent = Arc::new(std::sync::atomic::AtomicUsize::new(10_000));
             let _g = HandbackIterationsGuard::enter_with_budget(
                 &core,
                 REVERIFY_MAX_REQUESTS,
                 handback_remaining_max_tokens(10_000),
-                (HANDBACK_MAX_OUTPUT_TOKENS - 10_000) as usize,
+                HANDBACK_MAX_OUTPUT_TOKENS as usize,
+                shared_spent,
             );
             let s = core.settings.lock().unwrap();
             assert_eq!(s.max_agent_iterations, REVERIFY_MAX_REQUESTS);
             assert_eq!(s.max_tokens, 6_384);
-            assert_eq!(s.max_agent_output_tokens, Some(6_384));
+            let (cap, counter) = s.max_agent_output_tokens.as_ref().unwrap();
+            assert_eq!(*cap, 16_384);
+            assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 10_000);
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 300);
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
-        assert_eq!(core.settings.lock().unwrap().max_agent_output_tokens, None);
+        assert!(core.settings.lock().unwrap().max_agent_output_tokens.is_none());
 
         // Remaining hand-back max_tokens never exceeds remaining budget and never collides with default 4,096.
         assert_eq!(handback_remaining_max_tokens(0), 16_384);
@@ -8077,21 +8057,6 @@ mod tests {
             assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 5);
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 5);
-
-        // When provider omits `usage`, handback_output_tokens_since falls back to
-        // estimating completion tokens from appended assistant messages so HB2
-        // still sees HB1 spend.
-        let sid = open_max_core::sessions::create(&core, data.display().to_string()).unwrap().id;
-        let mut persisted = 0usize;
-        let prior = vec![open_max_core::types::ChatMessage::user("initial")];
-        assert!(open_max_core::sessions::save_messages(&core, &sid, &prior, &mut persisted, true));
-        let mut after = prior;
-        let mut reply = open_max_core::types::ChatMessage::assistant(Some("x".repeat(4_000)), None);
-        reply.reasoning_content = Some("r".repeat(4_000));
-        after.push(reply);
-        assert!(open_max_core::sessions::save_messages(&core, &sid, &after, &mut persisted, false));
-        let est = handback_output_tokens_since(&core, &sid, 0, 1);
-        assert!(est >= 1_500, "expected fallback estimate from appended assistant reply, got {est}");
 
         let _ = std::fs::remove_dir_all(data);
     }

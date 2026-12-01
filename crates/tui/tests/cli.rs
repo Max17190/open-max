@@ -4513,6 +4513,7 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     assert_eq!(run.sent[6]["max_tokens"], 6_384, "hb2 req 1: {}", run.sent[6]);
     assert_eq!(run.sent[7]["max_tokens"], 2_384, "hb2 req 2 must clamp to remaining 2,384: {}", run.sent[7]);
     assert_eq!(run.record()["handback_output_tokens"], 16_384, "{}", run.record());
+    assert_eq!(run.record()["handback_output_capped"], true, "{}", run.record());
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 

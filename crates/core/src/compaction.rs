@@ -397,28 +397,37 @@ fn is_truncation_only_note(msg: &ChatMessage) -> bool {
 /// One admission counter for every model request made during a turn.
 pub(crate) struct RequestSpend {
     tokens: usize,
-    output_tokens: usize,
     limit: Option<usize>,
-    output_limit: Option<usize>,
+    output_limit: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
 }
 
 impl RequestSpend {
     pub(crate) fn new(limit: Option<usize>) -> Self {
-        Self { tokens: 0, output_tokens: 0, limit, output_limit: None }
+        Self { tokens: 0, limit, output_limit: None }
     }
 
     pub(crate) fn for_settings(settings: &crate::config::Settings) -> Self {
-        Self { tokens: 0, output_tokens: 0, limit: settings.max_agent_tokens, output_limit: settings.max_agent_output_tokens }
+        Self { tokens: 0, limit: settings.max_agent_tokens, output_limit: settings.max_agent_output_tokens.clone() }
     }
 
     pub(crate) fn admits_output(&self) -> bool {
-        self.output_limit.is_none_or(|cap| self.output_tokens < cap)
+        self.output_limit
+            .as_ref()
+            .is_none_or(|(cap, spent)| spent.load(std::sync::atomic::Ordering::Relaxed) < *cap)
     }
 
     pub(crate) fn cap_reply(&self, limit: usize) -> usize {
-        match self.output_limit {
-            Some(cap) => limit.min(cap.saturating_sub(self.output_tokens).max(1)),
+        match &self.output_limit {
+            Some((cap, spent)) => {
+                limit.min(cap.saturating_sub(spent.load(std::sync::atomic::Ordering::Relaxed)).max(1))
+            }
             None => limit,
+        }
+    }
+
+    fn add_output(&self, out: usize) {
+        if let Some((_, spent)) = &self.output_limit {
+            spent.fetch_add(out, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -437,7 +446,7 @@ impl RequestSpend {
                         + result.tool_calls.iter().map(|c| c.function.arguments.len()).sum::<usize>(),
                 );
                 self.tokens = self.tokens.saturating_add(estimated.saturating_add(out));
-                self.output_tokens = self.output_tokens.saturating_add(out);
+                self.add_output(out);
             }
         }
     }
@@ -457,7 +466,7 @@ impl RequestSpend {
             cached_tokens: u.cached_tokens,
         });
         self.tokens = self.tokens.saturating_add(u.prompt_tokens.saturating_add(u.output_tokens) as usize);
-        self.output_tokens = self.output_tokens.saturating_add(u.output_tokens as usize);
+        self.add_output(u.output_tokens as usize);
     }
 }
 

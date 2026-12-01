@@ -364,7 +364,7 @@ async fn run_turn_events(
                         }
                     } else if stop_reason == "budget_exhausted" {
                         let settings = core.settings.lock().unwrap();
-                        if let Some(cap) = settings.max_agent_output_tokens.filter(|_| settings.max_agent_tokens.is_none()) {
+                        if let Some((cap, _)) = settings.max_agent_output_tokens.as_ref().filter(|_| settings.max_agent_tokens.is_none()) {
                             let _ = writeln!(stderr, "openmax: stopped (budget_exhausted): the turn reached its output ceiling of {cap} completion tokens");
                         } else {
                             let by = if core.run_only("max_agent_tokens") { "--max-agent-tokens for this run" } else { "max_agent_tokens in settings.json" };
