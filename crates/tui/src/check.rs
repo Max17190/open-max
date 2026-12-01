@@ -83,16 +83,17 @@ const CLEAN_VERIFIED_MIN_REQUESTS: usize = 3;
 const CLEAN_VERIFIED_MAX_REQUESTS: usize = 16;
 /// Request caps for author hand-back #1 and deterministic re-verify hand-back #2
 /// so a surgical fix never turns into an unbounded rewrite spiral.
-const HANDBACK_MAX_REQUESTS: usize = 16;
+const HANDBACK_MAX_REQUESTS: usize = 10;
 const REVERIFY_MAX_REQUESTS: usize = 8;
 /// Character caps for the last author verification summary shown to the checker.
 const LAST_CHECK_CMD_CHARS: usize = 200;
 const LAST_CHECK_OUTPUT_CHARS: usize = 600;
-/// Pinned `max_tokens` caps for the checker session. `4_000` (distinct from
-/// `Settings::default().max_tokens == 4_096`) keeps `providers::reply_asks`
-/// pinned so Medium effort never expands to 16k+ tokens per checker turn.
-const CHECKER_MAX_TOKENS_LOW: usize = 2_048;
-const CHECKER_MAX_TOKENS_MEDIUM: usize = 4_000;
+/// Pinned `max_tokens` caps for the checker session. Both `8_192` and `16_384`
+/// stay distinct from `Settings::default().max_tokens == 4_096` so
+/// `providers::reply_asks` stays pinned while giving checker turns enough
+/// headroom for thorough verification scripts without Turn-1 reply cuts.
+const CHECKER_MAX_TOKENS_LOW: usize = 8_192;
+const CHECKER_MAX_TOKENS_MEDIUM: usize = 16_384;
 /// How long the harness lets an objection's command run, and how long a
 /// read-only git inspection command may run before its process group is killed.
 const RERUN_LIMIT: Duration = Duration::from_secs(120);
@@ -609,15 +610,40 @@ fn git_diff_since(root: &Path, start_head: &str, paths: &[PathBuf]) -> Option<St
     (!raw.trim().is_empty()).then(|| cut(&raw, DIFF_BYTES))
 }
 
+/// File identity + metadata stamp used to detect newly created or overwritten
+/// deliverables under task-named outside-project directories even when a copy
+/// command (`cp -p`, `rsync -a`, `shutil.copy2`) preserves an older `mtime`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutsideFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(unix)]
+    id: (u64, u64),
+}
+
+/// Pre-run file listing of a specific outside-project directory named in `task`.
+#[derive(Clone, Debug)]
+struct TaskOutsideDirBaseline {
+    dir: PathBuf,
+    before: BTreeMap<PathBuf, OutsideFileStamp>,
+}
+
 /// The project as it was when the run started: its tree, content hashes for
-/// same-length edit detection, the text of its small files, git `HEAD`, and
-/// pre-existing dirty paths relative to `HEAD` when inside a git repository.
+/// same-length edit detection, the text of its small files, git `HEAD`,
+/// pre-existing dirty paths relative to `HEAD` when inside a git repository,
+/// pre-run snapshots of task-named outside output directories, and the
+/// timestamp captured before the author runs.
 struct Start {
     tree: Tree,
     hashes: HashMap<PathBuf, u64>,
     text: HashMap<PathBuf, String>,
     head: Option<String>,
     dirty: Option<HashSet<PathBuf>>,
+    outside_dirs: Vec<TaskOutsideDirBaseline>,
+    outside_dirs_truncated: bool,
+    started_at: SystemTime,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -675,7 +701,17 @@ fn start(root: &Path, skip: &[PathBuf]) -> Option<Start> {
     }
     let head = git_head(root);
     let dirty = head.as_deref().and_then(|_| git_dirty_paths(root));
-    Some(Start { tree, hashes, text, head, dirty })
+    let started_at = SystemTime::now();
+    Some(Start {
+        tree,
+        hashes,
+        text,
+        head,
+        dirty,
+        outside_dirs: Vec::new(),
+        outside_dirs_truncated: false,
+        started_at,
+    })
 }
 
 /// The project's files copied when the author ended, the restore's source.
@@ -2381,9 +2417,17 @@ fn read_shell_word(chars: &[char], i: &mut usize) -> Option<String> {
 }
 
 #[cold]
-fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+fn is_null_or_std_target(target: &str) -> bool {
+    target.is_empty()
+        || target == "-"
+        || matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr")
+        || target.starts_with("/dev/fd/")
+}
+
+#[cold]
+fn parse_shell_segment_flags(raw: &str) -> (Vec<String>, bool, bool) {
     let chars: Vec<char> = raw.chars().collect();
-    let (mut i, mut words, mut ws_redirect) = (0usize, Vec::new(), false);
+    let (mut i, mut words, mut ws_redirect, mut any_out_redirect) = (0usize, Vec::new(), false, false);
     while i < chars.len() {
         while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
@@ -2419,8 +2463,13 @@ fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
                 }
             }
             if let Some(target) = read_shell_word(&chars, &mut i) {
-                if is_out && !is_non_ws_target(&target) {
-                    ws_redirect = true;
+                if is_out {
+                    if !is_null_or_std_target(&target) {
+                        any_out_redirect = true;
+                    }
+                    if !is_non_ws_target(&target) {
+                        ws_redirect = true;
+                    }
                 }
             }
             continue;
@@ -2429,6 +2478,12 @@ fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
             words.push(word);
         }
     }
+    (words, ws_redirect, any_out_redirect)
+}
+
+#[cold]
+fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+    let (words, ws_redirect, _) = parse_shell_segment_flags(raw);
     (words, ws_redirect)
 }
 
@@ -3316,12 +3371,22 @@ struct End {
     paths: Vec<String>,
     commits: Option<String>,
     outside_files: Vec<String>,
+    outside_dirs_truncated: bool,
     diff: String,
     task: String,
     message: String,
     running: Vec<(i32, String)>,
     author_stats: Option<AuthorStats>,
     last_check_summary: Option<String>,
+}
+
+impl End {
+    fn clean_verified_skip_stats(&self) -> Option<AuthorStats> {
+        if !self.outside_files.is_empty() || self.outside_dirs_truncated {
+            return None;
+        }
+        self.author_stats.filter(|s| s.can_skip_clean_verified())
+    }
 }
 
 #[cold]
@@ -3874,38 +3939,441 @@ impl OutsideSnapshot {
     }
 }
 
-/// Extract outside-project regular files referenced in the task, author tool
-/// calls (`events.jsonl`), or author messages that currently exist on disk.
+#[cold]
+fn text_mentions_dir(text: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    if dir.is_empty() {
+        return false;
+    }
+    text.match_indices(dir).any(|(at, _)| {
+        let left_ok = at == 0 || text[..at].chars().next_back().is_some_and(is_outside_path_boundary);
+        let rest = &text[at + dir.len()..];
+        let right_ok = rest.is_empty()
+            || rest.starts_with('/')
+            || rest.chars().next().is_some_and(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '`' | '.' | ',' | ':' | ';' | '!' | '?' | ')' | ']' | '}' | '>' | '|' | '&'
+                    )
+            });
+        left_ok && right_ok
+    })
+}
+
+#[cold]
+fn is_temp_outside_path(
+    path: &Path,
+    canon_tmp: Option<&Path>,
+    temp_dir: &Path,
+    canon_temp_dir: Option<&Path>,
+) -> bool {
+    if path.starts_with("/tmp")
+        || path.starts_with(temp_dir)
+        || canon_tmp.is_some_and(|t| path.starts_with(t))
+        || canon_temp_dir.is_some_and(|t| path.starts_with(t))
+    {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if canon.starts_with("/tmp")
+            || canon.starts_with(temp_dir)
+            || canon_tmp.is_some_and(|t| canon.starts_with(t))
+            || canon_temp_dir.is_some_and(|t| canon.starts_with(t))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+const MAX_OUTSIDE_DIR_DEPTH: usize = 8;
+const MAX_OUTSIDE_DIR_ENTRIES: usize = 4_096;
+
+#[cold]
+fn outside_file_stamp(meta: &std::fs::Metadata) -> OutsideFileStamp {
+    #[cfg(unix)]
+    let (ctime, id) = {
+        use std::os::unix::fs::MetadataExt;
+        ((meta.ctime(), meta.ctime_nsec()), file_id(meta))
+    };
+    OutsideFileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ctime,
+        #[cfg(unix)]
+        id,
+    }
+}
+
+#[cold]
+fn metadata_ctime(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = meta.ctime();
+        let nsec = u32::try_from(meta.ctime_nsec()).ok()?;
+        if secs >= 0 {
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, nsec))
+        } else {
+            SystemTime::UNIX_EPOCH
+                .checked_sub(Duration::new(secs.unsigned_abs(), 0))?
+                .checked_add(Duration::new(0, nsec))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        meta.created().ok()
+    }
+}
+
+#[cold]
+fn is_broad_outside_dir(
+    path: &Path,
+    temp_dir: &Path,
+    canon_tmp: Option<&Path>,
+    canon_temp_dir: Option<&Path>,
+) -> bool {
+    let check_one = |p: &Path| -> bool {
+        if p == temp_dir
+            || canon_tmp.is_some_and(|t| p == t)
+            || canon_temp_dir.is_some_and(|t| p == t)
+        {
+            return true;
+        }
+        let normals: Vec<&str> = p
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect();
+        matches!(
+            normals.as_slice(),
+            [] | [_] | ["private", "tmp" | "var"] | ["var", "tmp" | "folders"] | ["home" | "Users", _]
+        )
+    };
+    if check_one(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if check_one(&canon) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+fn scan_outside_dir(
+    dir: &Path,
+    root: &Path,
+    canon_root: &Path,
+    skip: &[PathBuf],
+    canon_skip: &[PathBuf],
+    budget: &mut usize,
+) -> (BTreeMap<PathBuf, OutsideFileStamp>, bool) {
+    let mut out = BTreeMap::new();
+    if *budget == 0 {
+        return (out, true);
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return (out, false);
+    };
+    if !meta.file_type().is_dir() {
+        return (out, false);
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut truncated = false;
+    while let Some((cur, depth)) = stack.pop() {
+        if *budget == 0 {
+            truncated = true;
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if *budget == 0 {
+                truncated = true;
+                break;
+            }
+            *budget -= 1;
+            let path = cur.join(entry.file_name());
+            if path.starts_with(root)
+                || path.starts_with(canon_root)
+                || skip.iter().any(|s| path.starts_with(s))
+                || canon_skip.iter().any(|s| path.starts_with(s))
+            {
+                continue;
+            }
+            let Ok(emeta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = emeta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                if canon.starts_with(canon_root) || canon_skip.iter().any(|s| canon.starts_with(s)) {
+                    continue;
+                }
+            }
+            if ft.is_dir() {
+                if depth < MAX_OUTSIDE_DIR_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file() {
+                out.insert(path, outside_file_stamp(&emeta));
+            }
+        }
+    }
+    (out, truncated)
+}
+
 #[cold]
 #[inline(never)]
-fn collect_outside_files(
+fn snapshot_task_outside_dirs_with_budget(
+    task: &str,
+    root: &Path,
+    skip: &[PathBuf],
+    max_entries: usize,
+) -> (Vec<TaskOutsideDirBaseline>, bool) {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_skip: Vec<PathBuf> = skip
+        .iter()
+        .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+        .collect();
+    let mut cands = BTreeSet::new();
+    extract_outside_candidates_from_text(task, root, &canon_root, skip, &canon_skip, &mut cands);
+
+    let temp_dir = std::env::temp_dir();
+    let canon_tmp = std::fs::canonicalize("/tmp").ok();
+    let canon_temp_dir = std::fs::canonicalize(&temp_dir).ok();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut budget = max_entries;
+    let mut any_truncated = false;
+    let mut out = Vec::new();
+    for raw_cand in cands {
+        let trimmed = raw_cand.to_str().map(|s| s.trim_end_matches('/')).unwrap_or("");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dir = PathBuf::from(trimmed);
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if is_broad_outside_dir(&dir, &temp_dir, canon_tmp.as_deref(), canon_temp_dir.as_deref()) {
+            continue;
+        }
+        let before = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                let (entries, truncated) =
+                    scan_outside_dir(&dir, root, &canon_root, skip, &canon_skip, &mut budget);
+                if truncated {
+                    any_truncated = true;
+                    continue;
+                }
+                entries
+            }
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => continue,
+        };
+        out.push(TaskOutsideDirBaseline { dir, before });
+    }
+    (out, any_truncated)
+}
+
+#[cold]
+#[inline(never)]
+fn snapshot_task_outside_dirs(
+    task: &str,
+    root: &Path,
+    skip: &[PathBuf],
+) -> (Vec<TaskOutsideDirBaseline>, bool) {
+    snapshot_task_outside_dirs_with_budget(task, root, skip, MAX_OUTSIDE_DIR_ENTRIES)
+}
+
+#[cold]
+fn bash_may_write_outside_depth(cmd: &str, depth: u8) -> bool {
+    let has_short_flag = |args: &[String], ch: char| {
+        args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(ch))
+    };
+    let mut pending_op = BashOp::Start;
+    for (line, body) in split_heredoc_lines(cmd) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (segs, next_op) = split_shell_ops(&line, pending_op);
+        pending_op = next_op;
+        for (_, raw, unq) in segs {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let (words, _, any_out_redirect) = parse_shell_segment_flags(&raw);
+            if any_out_redirect {
+                return true;
+            }
+            let Some((_, prog, args)) = shell_prog_and_args(&words) else {
+                continue;
+            };
+            if depth == 0 && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
+                if let Some(pos) = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
+                    if let Some(script) = args.get(pos + 1) {
+                        if bash_may_write_outside_depth(script, depth + 1) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let is_writer = matches!(
+                prog,
+                "cp" | "rsync" | "mv" | "install" | "tar" | "unzip" | "dd" | "tee" | "ln"
+                    | "touch" | "patch" | "chmod" | "chown" | "truncate" | "scp" | "curl" | "wget"
+            ) || (prog == "sed"
+                && args.iter().any(|a| {
+                    a == "--in-place" || a.starts_with("--in-place=") || has_short_flag(std::slice::from_ref(a), 'i')
+                }))
+                || (prog == "perl" && has_short_flag(args, 'i'))
+                || script_writes_files(prog, &raw)
+                || (!body.is_empty() && unq.contains("<<") && script_writes_files(prog, &body));
+            if is_writer {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cold]
+fn collect_successful_author_outside_writes(
+    events_log: &str,
+    messages: &[open_max_core::types::ChatMessage],
+    root: &Path,
+    canon_root: &Path,
+    skip: &[PathBuf],
+    canon_skip: &[PathBuf],
+) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let mut executed: Vec<(String, Value, bool, String)> = Vec::new();
+    let mut started: HashMap<String, (String, Value)> = HashMap::new();
+    for ev in events_log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        match ev["type"].as_str() {
+            Some("tool_start") => {
+                if let (Some(id), Some(name)) = (ev["call_id"].as_str(), ev["name"].as_str()) {
+                    started.insert(id.to_string(), (name.to_string(), ev["args"].clone()));
+                }
+            }
+            Some("tool_end") => {
+                let Some(id) = ev["call_id"].as_str() else { continue };
+                let Some((name, args)) = started.remove(id) else { continue };
+                let ok = ev["ok"].as_bool().unwrap_or(false);
+                let output = ev["output"].as_str().unwrap_or("").to_string();
+                executed.push((name, args, ok, output));
+            }
+            _ => {}
+        }
+    }
+    if executed.is_empty() {
+        let mut pending: HashMap<&str, (&str, Value)> = HashMap::new();
+        for msg in messages {
+            if let Some(tcs) = &msg.tool_calls {
+                for tc in tcs {
+                    let args = serde_json::from_str::<Value>(&tc.function.arguments).unwrap_or(Value::Null);
+                    pending.insert(tc.id.as_str(), (tc.function.name.as_str(), args));
+                }
+            }
+            if msg.role == "tool" {
+                if let Some(id) = msg.tool_call_id.as_deref() {
+                    if let Some((name, args)) = pending.remove(id) {
+                        let output = msg.content.clone().unwrap_or_default();
+                        let ok = !bash_output_looks_failed(&output);
+                        executed.push((name.to_string(), args, ok, output));
+                    }
+                }
+            }
+        }
+    }
+    let mut written_files: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut written_cands: BTreeSet<PathBuf> = BTreeSet::new();
+    for (name, args, ok, output) in executed {
+        if name == "bash" && ok && !bash_output_looks_failed(&output) {
+            let cmd = args["command"].as_str().unwrap_or("");
+            if bash_may_write_outside_depth(cmd, 0) {
+                extract_outside_paths_from_text(cmd, root, canon_root, skip, canon_skip, &mut written_files);
+                extract_outside_candidates_from_text(cmd, root, canon_root, skip, canon_skip, &mut written_cands);
+            }
+        }
+    }
+    let mut written_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for cand in written_cands {
+        let trimmed = cand.to_str().map(|s| s.trim_end_matches('/')).unwrap_or("");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir()) {
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                written_dirs.insert(canon);
+            }
+            written_dirs.insert(p);
+        }
+    }
+    (written_files.into_keys().collect(), written_dirs)
+}
+
+/// Extract outside-project regular files referenced in the task, author tool
+/// calls (`events.jsonl`), or author messages that currently exist on disk, plus
+/// newly delivered or modified files under task-named outside directories.
+///
+/// Paths explicitly named in `task` are kept unconditionally. Files newly
+/// created or changed under task-named outside directories are detected by
+/// diffing against the pre-run baseline even when copy tools (`cp -p`,
+/// `rsync -a`, `shutil.copy2`) preserve older modification times. Other paths
+/// referenced only by the author must have a fresh `mtime` (`>= started_at - 1s`)
+/// or come from a successful write/copy command with a fresh inode `ctime`, and
+/// paths under `/tmp/` (or `std::env::temp_dir()`) are excluded unless `task`
+/// explicitly mentions that temporary directory.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn collect_outside_files_with_budget(
     core: &Core,
     root: &Path,
     skip: &[PathBuf],
     author: &str,
     task: &str,
     messages: &[open_max_core::types::ChatMessage],
-) -> Vec<String> {
+    started_at: SystemTime,
+    outside_dirs: &[TaskOutsideDirBaseline],
+    max_entries: usize,
+) -> (Vec<String>, bool) {
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let canon_skip: Vec<PathBuf> = skip
         .iter()
         .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
         .collect();
-    let mut found: BTreeMap<PathBuf, u64> = BTreeMap::new();
-    let mut scan_str = |s: &str| {
-        extract_outside_paths_from_text(s, root, &canon_root, skip, &canon_skip, &mut found);
+    let mut task_found: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    extract_outside_paths_from_text(task, root, &canon_root, skip, &canon_skip, &mut task_found);
+
+    let mut author_found: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut scan_author = |s: &str| {
+        extract_outside_paths_from_text(s, root, &canon_root, skip, &canon_skip, &mut author_found);
     };
-    scan_str(task);
     for msg in messages {
         if let Some(content) = &msg.content {
-            scan_str(content);
+            scan_author(content);
         }
         if let Some(calls) = &msg.tool_calls {
             for call in calls {
                 if let Ok(val) = serde_json::from_str::<Value>(&call.function.arguments) {
-                    walk_json_strings(&val, &mut scan_str);
+                    walk_json_strings(&val, &mut scan_author);
                 } else {
-                    scan_str(&call.function.arguments);
+                    scan_author(&call.function.arguments);
                 }
             }
         }
@@ -3917,8 +4385,71 @@ fn collect_outside_files(
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|l| l["type"] == "tool_start")
     {
-        walk_json_strings(&line["args"], &mut scan_str);
+        walk_json_strings(&line["args"], &mut scan_author);
     }
+
+    let (written_by_author, written_dirs) =
+        collect_successful_author_outside_writes(&log, messages, root, &canon_root, skip, &canon_skip);
+    let temp_dir = std::env::temp_dir();
+    let canon_tmp = std::fs::canonicalize("/tmp").ok();
+    let canon_temp_dir = std::fs::canonicalize(&temp_dir).ok();
+    let task_mentions_tmp = text_mentions_dir(task, "/tmp")
+        || canon_tmp.as_deref().and_then(Path::to_str).is_some_and(|t| text_mentions_dir(task, t))
+        || temp_dir.to_str().is_some_and(|t| text_mentions_dir(task, t))
+        || canon_temp_dir.as_deref().and_then(Path::to_str).is_some_and(|t| text_mentions_dir(task, t));
+    let cutoff = started_at.checked_sub(Duration::from_secs(1)).unwrap_or(started_at);
+
+    let mut found = task_found;
+    let mut seen_canon: HashSet<PathBuf> = found
+        .keys()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let mut baseline_stamps: HashMap<PathBuf, OutsideFileStamp> = HashMap::new();
+    let mut dir_budget = max_entries;
+    let mut post_truncated = false;
+    for baseline in outside_dirs {
+        for (p, stamp) in &baseline.before {
+            let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            baseline_stamps.entry(key).or_insert_with(|| stamp.clone());
+        }
+        let (after, truncated) =
+            scan_outside_dir(&baseline.dir, root, &canon_root, skip, &canon_skip, &mut dir_budget);
+        post_truncated |= truncated;
+        for (path, stamp) in after {
+            if baseline.before.get(&path) != Some(&stamp) {
+                let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if !found.contains_key(&path) && seen_canon.insert(canon) {
+                    found.insert(path, stamp.len);
+                }
+            }
+        }
+    }
+
+    for (path, size) in author_found {
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if found.contains_key(&path) || seen_canon.contains(&canon) {
+            continue;
+        }
+        if !task_mentions_tmp
+            && is_temp_outside_path(&path, canon_tmp.as_deref(), &temp_dir, canon_temp_dir.as_deref())
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let mtime_fresh = meta.modified().is_ok_and(|mtime| mtime >= cutoff);
+        let targeted_by_write = written_by_author.contains(&path)
+            || written_dirs.iter().any(|d| path.starts_with(d) || canon.starts_with(d));
+        let written_fresh = targeted_by_write
+            && metadata_ctime(&meta).is_some_and(|ct| ct >= cutoff)
+            && baseline_stamps.get(&canon) != Some(&outside_file_stamp(&meta));
+        if mtime_fresh || written_fresh {
+            seen_canon.insert(canon);
+            found.insert(path, size);
+        }
+    }
+
     let total = found.len();
     let mut out: Vec<String> = found
         .into_iter()
@@ -3928,7 +4459,33 @@ fn collect_outside_files(
     if total > MAX_OUTSIDE_FILES {
         out.push(format!("and {} more", total - MAX_OUTSIDE_FILES));
     }
-    out
+    (out, post_truncated)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn collect_outside_files(
+    core: &Core,
+    root: &Path,
+    skip: &[PathBuf],
+    author: &str,
+    task: &str,
+    messages: &[open_max_core::types::ChatMessage],
+    started_at: SystemTime,
+    outside_dirs: &[TaskOutsideDirBaseline],
+) -> Vec<String> {
+    collect_outside_files_with_budget(
+        core,
+        root,
+        skip,
+        author,
+        task,
+        messages,
+        started_at,
+        outside_dirs,
+        MAX_OUTSIDE_DIR_ENTRIES,
+    )
+    .0
 }
 
 #[cold]
@@ -3968,11 +4525,34 @@ fn end(core: &Core, root: &Path, skip: &[PathBuf], start: &Start, mark: &Mark, a
     let snap = Arc::new(snapshot(root, tree, copy)?);
     let (paths, commits, diff) = summarize_changes(root, start, &snap.tree);
     let messages = open_max_core::sessions::load_messages(core, author).ok().flatten().unwrap_or_default();
-    let outside_files = collect_outside_files(core, root, skip, author, &task, &messages);
+    let (outside_files, post_truncated) = collect_outside_files_with_budget(
+        core,
+        root,
+        skip,
+        author,
+        &task,
+        &messages,
+        start.started_at,
+        &start.outside_dirs,
+        MAX_OUTSIDE_DIR_ENTRIES,
+    );
+    let outside_dirs_truncated = start.outside_dirs_truncated || post_truncated;
     let (author_stats, last_check_summary) = collect_author_audit(core, author, &messages);
     let last = messages.iter().rev().find(|m| m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
     let message = cut(last.and_then(|m| m.content.as_deref()).unwrap_or(""), MESSAGE_BYTES);
-    Ok(End { snap, paths, commits, outside_files, diff, task, message, running: mark.running(), author_stats, last_check_summary })
+    Ok(End {
+        snap,
+        paths,
+        commits,
+        outside_files,
+        outside_dirs_truncated,
+        diff,
+        task,
+        message,
+        running: mark.running(),
+        author_stats,
+        last_check_summary,
+    })
 }
 
 /// The URLs named in the commands of session `id`, from its event log.
@@ -4067,11 +4647,15 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                 start_cleanup = Some(SnapshotCleanup::new(start_recovery_dir.clone()));
             }
             match crate::until_stopped(args.quit.notified(), &mut None, move || {
-                let begun = start(&root, &skip)?;
+                let mut begun = start(&root, &skip)?;
                 if crate::signalled() {
                     return None;
                 }
                 let expanded = open_max_core::templates::expand_user_input(&data_dir, &root, &raw_prompt);
+                let (outside_dirs, outside_dirs_truncated) =
+                    snapshot_task_outside_dirs(&expanded, &root, &skip);
+                begun.outside_dirs = outside_dirs;
+                begun.outside_dirs_truncated = outside_dirs_truncated;
                 let initial = if recovery_enabled {
                     snapshot(&root, begun.tree.clone(), recovery_dir.join("tree"))
                         .ok()
@@ -4195,8 +4779,8 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     if !left.outside_files.is_empty() {
         record["outside_files"] = json!(left.outside_files);
     }
-    if args.check_options.effort.is_none() && left.outside_files.is_empty() {
-        if let Some(stats) = left.author_stats.filter(|s| s.can_skip_clean_verified()) {
+    if args.check_options.effort.is_none() {
+        if let Some(stats) = left.clean_verified_skip_stats() {
             record["skipped"] = json!("clean_verified");
             record["author_requests"] = json!(stats.requests);
             eprintln!("openmax: check: skipping clean verified short run ({} reqs)", stats.requests);
@@ -5387,9 +5971,14 @@ mod tests {
         assert!(RUN.contains("unverified claim"), "{RUN}");
         assert!(RUN.contains("do not reuse or trust the author's own test scripts"), "{RUN}");
         assert!(RUN.contains("{budget}-request budget"), "{RUN}");
-        assert!(RUN.contains("skip redundant directory or file discovery"), "{RUN}");
-        assert!(RUN.contains("In Turn 1, write and run ONE comprehensive verification script"), "{RUN}");
-        assert!(RUN.contains("stop cleanly in Turn 2 when all checks pass"), "{RUN}");
+        assert!(RUN.contains("skip redundant directory discovery"), "{RUN}");
+        assert!(RUN.contains("2-turn contract-first workflow"), "{RUN}");
+        assert!(RUN.contains("Turn 1 (Inspect):"), "{RUN}");
+        assert!(RUN.contains("never guess import paths, enum names, or helper signatures"), "{RUN}");
+        assert!(RUN.contains("Turn 2 (Verify):"), "{RUN}");
+        assert!(RUN.contains("error/exception contract, schema/format rule, and boundary/edge case"), "{RUN}");
+        assert!(RUN.contains("stop cleanly once all checks pass"), "{RUN}");
+        assert!(!RUN.contains("In Turn 1, write and run ONE"), "{RUN}");
         assert!(RUN.contains("pre-existing test suite"), "{RUN}");
         assert!(RUN.contains("passively reading diffs"), "{RUN}");
         assert!(RUN.contains("never spend turns debugging broken scratch scripts"), "{RUN}");
@@ -5401,6 +5990,11 @@ mod tests {
             HANDBACK.contains("Fix the root cause directly and re-verify; avoid invasive environment workarounds or broad unrelated rewrites."),
             "{HANDBACK}"
         );
+        let root_cause = "When an objection reveals a mismatch with a requirement, API contract, or invariant, re-derive and fix the underlying root cause from first principles rather than special-casing or working around the checker's reproduction command.";
+        let parts: Vec<&str> = HANDBACK.split("\n%%\n").map(str::trim).collect();
+        assert_eq!(parts.len(), 6, "{HANDBACK}");
+        assert!(parts[3].contains(root_cause), "hand-back #1 footer missing first-principles guidance: {}", parts[3]);
+        assert!(parts[5].contains(root_cause), "hand-back #2 footer missing first-principles guidance: {}", parts[5]);
         // `{dir}` precedes `{budget}` so prefix matching up to `{dir}` carries no placeholder.
         assert!(RUN.find("{dir}").unwrap() < RUN.find("{budget}").unwrap(), "{RUN}");
     }
@@ -5636,6 +6230,7 @@ mod tests {
             paths,
             commits,
             outside_files: Vec::new(),
+            outside_dirs_truncated: false,
             diff,
             task: "update version".into(),
             message: "done".into(),
@@ -5718,6 +6313,7 @@ mod tests {
             paths,
             commits,
             outside_files: Vec::new(),
+            outside_dirs_truncated: false,
             diff,
             task: "return 42".into(),
             message: "committed".into(),
@@ -6610,7 +7206,9 @@ mod tests {
             s.max_tokens = default_mt;
         }
 
-        // Fast-path pins max_tokens to CHECKER_MAX_TOKENS_LOW (2,048) and restores on drop.
+        // Fast-path pins max_tokens to CHECKER_MAX_TOKENS_LOW (8,192, distinct from default 4,096) and restores on drop.
+        assert_eq!(CHECKER_MAX_TOKENS_LOW, 8_192);
+        assert_ne!(CHECKER_MAX_TOKENS_LOW, default_mt);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
             let s = core.settings.lock().unwrap().clone();
@@ -6628,8 +7226,10 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Medium effort pins to CHECKER_MAX_TOKENS_MEDIUM (4,000, distinct from default 4,096)
-        // so `providers::resolve` pins both `max_tokens` and `reply_ceiling` at 4,000 instead of 16,384.
+        // Medium effort pins to CHECKER_MAX_TOKENS_MEDIUM (16,384, distinct from default 4,096)
+        // so `providers::resolve` pins both `max_tokens` and `reply_ceiling` cleanly at 16,384.
+        assert_eq!(CHECKER_MAX_TOKENS_MEDIUM, 16_384);
+        assert_ne!(CHECKER_MAX_TOKENS_MEDIUM, default_mt);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
             let s = core.settings.lock().unwrap().clone();
@@ -6640,7 +7240,7 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Smaller user-pinned max_tokens is respected and restored on drop.
+        // Smaller user-pinned max_tokens is respected and restored on drop (both Low and Medium).
         core.settings.lock().unwrap().max_tokens = 1_024;
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
@@ -6648,13 +7248,20 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, 1_024);
 
-        // Larger user-pinned max_tokens is capped down to checker_cap and restored on drop.
         core.settings.lock().unwrap().max_tokens = 12_000;
+        {
+            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+
+        // Larger user-pinned max_tokens is capped down to checker_cap and restored on drop.
+        core.settings.lock().unwrap().max_tokens = 24_576;
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
             assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
         }
-        assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 24_576);
 
         let _ = std::fs::remove_dir_all(data);
     }
@@ -6672,7 +7279,8 @@ mod tests {
             s.max_tokens = 12_000;
         }
 
-        // Hand-back #1 caps max_agent_iterations at HANDBACK_MAX_REQUESTS (16) while leaving effort/max_tokens untouched.
+        // Hand-back #1 caps max_agent_iterations at HANDBACK_MAX_REQUESTS (10) while leaving effort/max_tokens untouched.
+        assert_eq!(HANDBACK_MAX_REQUESTS, 10);
         {
             let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
             let s = core.settings.lock().unwrap();
@@ -6694,18 +7302,26 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 300);
 
-        // Smaller user cap is preserved (`min(user_cap, cap)`) and restored on drop.
+        // Larger user cap (12 > 10) is capped down to HANDBACK_MAX_REQUESTS (10) and restored on drop.
         core.settings.lock().unwrap().max_agent_iterations = 12;
         {
             let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
-            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 12);
+            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, HANDBACK_MAX_REQUESTS);
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 12);
+
+        // Smaller user cap is preserved (`min(user_cap, cap)`) and restored on drop.
+        core.settings.lock().unwrap().max_agent_iterations = 9;
+        {
+            let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+            assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 9);
+        }
+        assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 9);
         {
             let _g = HandbackIterationsGuard::enter(&core, REVERIFY_MAX_REQUESTS);
             assert_eq!(core.settings.lock().unwrap().max_agent_iterations, REVERIFY_MAX_REQUESTS);
         }
-        assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 12);
+        assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 9);
 
         core.settings.lock().unwrap().max_agent_iterations = 5;
         {
@@ -6715,6 +7331,470 @@ mod tests {
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 5);
 
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn collect_outside_files_filters_preexisting_system_and_unrequested_tmp_scratch() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("openmax-outside-filter-{}-{nanos}", std::process::id()));
+        let proj = base.join("proj");
+        let data = base.join("data");
+        let scratch_dir = base.join("scratch");
+        let kept = data.join("checks").join("t-outside");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(proj.join("app.py"), "x = 1\n").unwrap();
+
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        let skip = vec![data.clone()];
+
+        let make_session = |events: &str, reqs: usize| -> String {
+            let sid = open_max_core::sessions::create(&core, proj.display().to_string()).unwrap().id;
+            for i in 0..reqs {
+                open_max_core::sessions::append_usage(
+                    &core,
+                    &sid,
+                    &open_max_core::sessions::TokenUsage {
+                        ts: (i + 1) as u64,
+                        prompt_tokens: 1_000,
+                        completion_tokens: 100,
+                        cached_tokens: None,
+                        cache_write_tokens: None,
+                    },
+                );
+            }
+            std::fs::write(data.join("sessions").join(format!("{sid}.events.jsonl")), events).unwrap();
+            sid
+        };
+
+        let ev_pair = |id: &str, name: &str, args: Value, ok: bool, output: &str| {
+            format!(
+                "{}\n{}\n",
+                json!({"type": "tool_start", "call_id": id, "name": name, "args": args}),
+                json!({"type": "tool_end", "call_id": id, "ok": ok, "output": output}),
+            )
+        };
+
+        let bash_msg = |id: &str, cmd: &str, out: &str| {
+            vec![
+                open_max_core::types::ChatMessage::assistant(
+                    None,
+                    Some(vec![open_max_core::types::ToolCall {
+                        id: id.into(),
+                        kind: "function".into(),
+                        function: open_max_core::types::ToolCallFunction {
+                            name: "bash".into(),
+                            arguments: json!({"command": cmd}).to_string(),
+                        },
+                        extra_content: None,
+                    }]),
+                ),
+                open_max_core::types::ChatMessage::tool(id, out),
+            ]
+        };
+
+        // 1. Pre-existing read-only system file (/etc/hosts) and stale pre-existing file
+        // (mtime older than started_at - 10s) referenced by `cat` in author messages/events
+        // are NOT included in outside_files and do NOT block clean-verified skip.
+        let old_file = scratch_dir.join("preexisting.log");
+        std::fs::write(&old_file, "old log\n").unwrap();
+        let stale_mtime = SystemTime::now().checked_sub(Duration::from_secs(120)).unwrap();
+        std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(stale_mtime).unwrap();
+
+        let mut begun_stale = start(&proj, &skip).unwrap();
+        let cat_old_cmd = format!("cat {}", old_file.display());
+        let events_stale = format!(
+            "{}{}{}",
+            ev_pair("c1", "write_file", json!({"path": "app.py", "content": "x = 2\n"}), true, "ok"),
+            ev_pair("c2", "bash", json!({"command": cat_old_cmd}), true, "old log\n"),
+            ev_pair("c3", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+        );
+        let sid_stale = make_session(&events_stale, 4);
+        let msgs_stale = bash_msg("c2", &cat_old_cmd, "old log\n");
+        let task_mentions_tmp_dir = format!("Inspect logs under {} and fix app.py", scratch_dir.display());
+        let (stale_dirs, stale_trunc) = snapshot_task_outside_dirs(&task_mentions_tmp_dir, &proj, &skip);
+        begun_stale.outside_dirs = stale_dirs;
+        begun_stale.outside_dirs_truncated = stale_trunc;
+        let outside_stale = collect_outside_files(
+            &core,
+            &proj,
+            &skip,
+            &sid_stale,
+            &task_mentions_tmp_dir,
+            &msgs_stale,
+            begun_stale.started_at,
+            &begun_stale.outside_dirs,
+        );
+        assert!(outside_stale.is_empty(), "pre-existing stale file must be excluded: {outside_stale:?}");
+        let mark = Mark::new(&kept, "t-outside-author".into());
+        let left_stale = end(
+            &core,
+            &proj,
+            &skip,
+            &begun_stale,
+            &mark,
+            &sid_stale,
+            task_mentions_tmp_dir,
+            kept.join("snap-stale"),
+        )
+        .unwrap();
+        assert!(left_stale.outside_files.is_empty(), "{:?}", left_stale.outside_files);
+        assert!(
+            left_stale.author_stats.is_some_and(|s| s.can_skip_clean_verified()),
+            "pre-existing file read must not block clean-verified skip: {:?}",
+            left_stale.author_stats
+        );
+
+        #[cfg(unix)]
+        if let Ok(hosts_meta) = std::fs::symlink_metadata("/etc/hosts") {
+            if hosts_meta.file_type().is_file() {
+                let hosts_mtime = hosts_meta.modified().unwrap();
+                let hosts_ctime = metadata_ctime(&hosts_meta).unwrap_or(hosts_mtime);
+                let after_hosts = SystemTime::now().max(hosts_mtime.max(hosts_ctime) + Duration::from_secs(60));
+                let events_hosts = format!(
+                    "{}{}{}",
+                    ev_pair("h1", "write_file", json!({"path": "app.py", "content": "x = 3\n"}), true, "ok"),
+                    ev_pair("h2", "bash", json!({"command": "cat /etc/hosts"}), true, "127.0.0.1 localhost\n"),
+                    ev_pair("h3", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+                );
+                let sid_hosts = make_session(&events_hosts, 5);
+                let msgs_hosts = bash_msg("h2", "cat /etc/hosts", "127.0.0.1 localhost\n");
+                let outside_hosts = collect_outside_files(
+                    &core,
+                    &proj,
+                    &skip,
+                    &sid_hosts,
+                    "Fix app.py and verify tests pass",
+                    &msgs_hosts,
+                    after_hosts,
+                    &[],
+                );
+                assert!(
+                    outside_hosts.is_empty(),
+                    "pre-existing /etc/hosts read must be excluded: {outside_hosts:?}"
+                );
+                let (stats, _) = collect_author_audit(&core, &sid_hosts, &msgs_hosts);
+                assert!(
+                    stats.is_some_and(|s| s.can_skip_clean_verified()),
+                    "pre-existing /etc/hosts read must not block clean-verified skip: {stats:?}"
+                );
+
+                // Reading /etc/hosts as a source in `cp -p /etc/hosts ./hosts.bak` still excludes /etc/hosts.
+                let events_cp_src = format!(
+                    "{}{}",
+                    ev_pair("hs1", "bash", json!({"command": "cp -p /etc/hosts ./hosts.bak"}), true, ""),
+                    ev_pair("hs2", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+                );
+                let sid_cp_src = make_session(&events_cp_src, 5);
+                let msgs_cp_src = bash_msg("hs1", "cp -p /etc/hosts ./hosts.bak", "");
+                let outside_cp_src = collect_outside_files(
+                    &core,
+                    &proj,
+                    &skip,
+                    &sid_cp_src,
+                    "Fix app.py and verify tests pass",
+                    &msgs_cp_src,
+                    after_hosts,
+                    &[],
+                );
+                assert!(
+                    outside_cp_src.is_empty(),
+                    "pre-existing /etc/hosts used as cp source must be excluded: {outside_cp_src:?}"
+                );
+
+                // 4. Freshly modified non-/tmp/ outside file (simulated fresh mtime where
+                // started_at <= hosts_mtime) IS included in outside_files.
+                let sim_started_before_hosts = hosts_mtime
+                    .checked_sub(Duration::from_secs(5))
+                    .unwrap_or(hosts_mtime);
+                let outside_fresh_non_tmp = collect_outside_files(
+                    &core,
+                    &proj,
+                    &skip,
+                    &sid_hosts,
+                    "Configure local host entries and verify",
+                    &msgs_hosts,
+                    sim_started_before_hosts,
+                    &[],
+                );
+                assert!(
+                    outside_fresh_non_tmp.iter().any(|entry| entry.starts_with("/etc/hosts (")),
+                    "freshly modified non-/tmp/ outside file must be included: {outside_fresh_non_tmp:?}"
+                );
+            }
+        }
+
+        // 2. Author-created /tmp/... scratch file NOT mentioned in task is NOT included
+        // in outside_files and does NOT block clean-verified skip.
+        let begun_scratch = start(&proj, &skip).unwrap();
+        let scratch_csv = scratch_dir.join("test.csv");
+        std::fs::write(&scratch_csv, "a,b\n1,2\n").unwrap();
+        let scratch_cmd = format!("printf 'a,b\\n1,2\\n' > {}", scratch_csv.display());
+        let events_scratch = format!(
+            "{}{}{}",
+            ev_pair("s1", "write_file", json!({"path": "app.py", "content": "x = 4\n"}), true, "ok"),
+            ev_pair("s2", "bash", json!({"command": scratch_cmd}), true, ""),
+            ev_pair("s3", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+        );
+        let sid_scratch = make_session(&events_scratch, 6);
+        let msgs_scratch = bash_msg("s2", &scratch_cmd, "");
+        let outside_scratch = collect_outside_files(
+            &core,
+            &proj,
+            &skip,
+            &sid_scratch,
+            "Fix app.py and make sure pytest passes",
+            &msgs_scratch,
+            begun_scratch.started_at,
+            &[],
+        );
+        assert!(
+            outside_scratch.is_empty(),
+            "unrequested /tmp/ scratch file must be excluded: {outside_scratch:?}"
+        );
+        let left_scratch = end(
+            &core,
+            &proj,
+            &skip,
+            &begun_scratch,
+            &mark,
+            &sid_scratch,
+            "Fix app.py and make sure pytest passes".into(),
+            kept.join("snap-scratch"),
+        )
+        .unwrap();
+        assert!(left_scratch.outside_files.is_empty(), "{:?}", left_scratch.outside_files);
+        assert!(
+            left_scratch.author_stats.is_some_and(|s| s.can_skip_clean_verified()),
+            "unrequested /tmp/ scratch file must not block clean-verified skip: {:?}",
+            left_scratch.author_stats
+        );
+
+        // 3. A /tmp/... deliverable explicitly named in task IS included in outside_files
+        // unconditionally (even if pre-existing), and when task mentions the temp dir,
+        // freshly created author files there are also included.
+        let deliverable = scratch_dir.join("deliverable.json");
+        std::fs::write(&deliverable, "{\"ok\":true}\n").unwrap();
+        std::fs::File::options().write(true).open(&deliverable).unwrap().set_modified(stale_mtime).unwrap();
+        let task_named = format!("Write the verified report to {}", deliverable.display());
+        let outside_named = collect_outside_files(
+            &core,
+            &proj,
+            &skip,
+            &sid_scratch,
+            &task_named,
+            &[],
+            begun_scratch.started_at,
+            &[],
+        );
+        assert!(
+            outside_named.iter().any(|entry| entry.starts_with(&format!("{} (12 bytes)", deliverable.display()))),
+            "task-named /tmp/ deliverable must be included unconditionally: {outside_named:?}"
+        );
+
+        let task_dir = format!("Save generated CSV files under {}", scratch_dir.display());
+        let outside_dir_task = collect_outside_files(
+            &core,
+            &proj,
+            &skip,
+            &sid_scratch,
+            &task_dir,
+            &msgs_scratch,
+            begun_scratch.started_at,
+            &[],
+        );
+        assert!(
+            outside_dir_task.iter().any(|entry| entry.starts_with(&format!("{} (8 bytes)", scratch_csv.display()))),
+            "fresh author file under temp dir must be included when task mentions temp dir: {outside_dir_task:?}"
+        );
+
+        // 5. Deliverables copied with preserved old mtime (`cp -p`, `rsync -a`, `shutil.copy2`)
+        // into a task-named output directory MUST still be detected (both via pre-run directory
+        // baseline diffing — even when the command only names the directory — and via successful
+        // write commands with fresh ctime), blocking clean-verified skip.
+        let out_dir = base.join("deliverables");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let preexisting_out = out_dir.join("existing.txt");
+        std::fs::write(&preexisting_out, "before\n").unwrap();
+        std::fs::File::options().write(true).open(&preexisting_out).unwrap().set_modified(stale_mtime).unwrap();
+
+        let task_deliver_dir = format!("Deliver built artifacts into {}/", out_dir.display());
+        let mut begun_deliver = start(&proj, &skip).unwrap();
+        let (deliver_dirs, deliver_trunc) = snapshot_task_outside_dirs(&task_deliver_dir, &proj, &skip);
+        begun_deliver.outside_dirs = deliver_dirs;
+        begun_deliver.outside_dirs_truncated = deliver_trunc;
+
+        // 5a. Directory-level copy (`rsync -a dist/ <out_dir>/`) preserves old mtime and never
+        // names the destination filename in the command.
+        let rsync_delivered = out_dir.join("bundle.tar");
+        std::fs::write(&rsync_delivered, "archive-bytes").unwrap();
+        std::fs::File::options().write(true).open(&rsync_delivered).unwrap().set_modified(stale_mtime).unwrap();
+        let rsync_cmd = format!("rsync -a dist/ {}/", out_dir.display());
+        let events_rsync = format!(
+            "{}{}{}",
+            ev_pair("d1", "write_file", json!({"path": "app.py", "content": "x = 5\n"}), true, "ok"),
+            ev_pair("d2", "bash", json!({"command": rsync_cmd}), true, ""),
+            ev_pair("d3", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+        );
+        let sid_rsync = make_session(&events_rsync, 5);
+        let left_rsync = end(
+            &core,
+            &proj,
+            &skip,
+            &begun_deliver,
+            &mark,
+            &sid_rsync,
+            task_deliver_dir.clone(),
+            kept.join("snap-rsync"),
+        )
+        .unwrap();
+        assert!(
+            left_rsync.author_stats.is_some_and(|s| s.can_skip_clean_verified()),
+            "author qualifies as clean-verified so non-empty outside_files is what keeps --second-look active"
+        );
+        assert!(
+            left_rsync.outside_files.iter().any(|e| e.starts_with(&format!("{} (13 bytes)", rsync_delivered.display()))),
+            "rsync-copied deliverable with preserved old mtime must be detected: {:?}",
+            left_rsync.outside_files
+        );
+        assert!(
+            !left_rsync.outside_files.iter().any(|e| e.contains("existing.txt")),
+            "untouched pre-existing file in output dir must stay excluded: {:?}",
+            left_rsync.outside_files
+        );
+
+        // 5b. Direct `cp -p` / `shutil.copy2` naming the destination file with preserved old mtime
+        // is also caught without a directory baseline (e.g. broad directory or direct call).
+        let cp_delivered = out_dir.join("report.csv");
+        std::fs::write(&cp_delivered, "col\n1\n").unwrap();
+        std::fs::File::options().write(true).open(&cp_delivered).unwrap().set_modified(stale_mtime).unwrap();
+        let cp_cmd = format!("cp -p src/report.csv {}", cp_delivered.display());
+        let py_delivered = out_dir.join("summary.json");
+        std::fs::write(&py_delivered, "{\"n\":1}\n").unwrap();
+        std::fs::File::options().write(true).open(&py_delivered).unwrap().set_modified(stale_mtime).unwrap();
+        let py_cmd = format!(
+            "python3 -c \"import shutil; shutil.copy2('src/summary.json', '{}')\"",
+            py_delivered.display()
+        );
+        let events_copy = format!(
+            "{}{}{}{}",
+            ev_pair("p1", "write_file", json!({"path": "app.py", "content": "x = 6\n"}), true, "ok"),
+            ev_pair("p2", "bash", json!({"command": cp_cmd}), true, ""),
+            ev_pair("p3", "bash", json!({"command": py_cmd}), true, ""),
+            ev_pair("p4", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+        );
+        let sid_copy = make_session(&events_copy, 5);
+        let mut msgs_copy = bash_msg("p2", &cp_cmd, "");
+        msgs_copy.extend(bash_msg("p3", &py_cmd, ""));
+        let outside_copy_no_baseline = collect_outside_files(
+            &core,
+            &proj,
+            &skip,
+            &sid_copy,
+            &task_deliver_dir,
+            &msgs_copy,
+            begun_deliver.started_at,
+            &[],
+        );
+        assert!(
+            outside_copy_no_baseline
+                .iter()
+                .any(|e| e.starts_with(&format!("{} (6 bytes)", cp_delivered.display()))),
+            "cp -p deliverable with preserved old mtime must be detected: {outside_copy_no_baseline:?}"
+        );
+        assert!(
+            outside_copy_no_baseline
+                .iter()
+                .any(|e| e.starts_with(&format!("{} (8 bytes)", py_delivered.display()))),
+            "shutil.copy2 deliverable with preserved old mtime must be detected: {outside_copy_no_baseline:?}"
+        );
+
+        assert!(text_mentions_dir("Write files to /tmp/", "/tmp"));
+        assert!(text_mentions_dir("Save under /tmp.", "/tmp"));
+        assert!(!text_mentions_dir("Edit /app/tmp/data.csv", "/tmp"));
+        assert!(!text_mentions_dir("Inspect /tmpfs/mount", "/tmp"));
+
+        // 6. scan_outside_dir counts visited directories (including empty/excluded dirs)
+        // against the shared scan budget, and an incomplete pre-run or post-run scan sets
+        // `outside_dirs_truncated` so `clean_verified` skip never bypasses --second-look.
+        let wide_dir = base.join("wide-empty");
+        std::fs::create_dir_all(&wide_dir).unwrap();
+        for i in 0..20 {
+            let sub = wide_dir.join(format!("empty-{i:02}"));
+            std::fs::create_dir_all(sub.join("nested")).unwrap();
+        }
+        let canon_proj = std::fs::canonicalize(&proj).unwrap_or_else(|_| proj.clone());
+        let canon_skip: Vec<PathBuf> = skip
+            .iter()
+            .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+            .collect();
+        let mut small_budget = 8usize;
+        let (scanned, truncated) =
+            scan_outside_dir(&wide_dir, &proj, &canon_proj, &skip, &canon_skip, &mut small_budget);
+        assert!(truncated, "empty directory tree past budget must truncate");
+        assert_eq!(small_budget, 0, "visited directories must consume scan budget");
+        assert!(scanned.is_empty());
+
+        let task_wide = format!("Deliver outputs into {}/", wide_dir.display());
+        let (wide_baselines, wide_pre_truncated) =
+            snapshot_task_outside_dirs_with_budget(&task_wide, &proj, &skip, 8);
+        assert!(wide_pre_truncated, "oversized task-named output dir must report pre-run truncation");
+        assert!(wide_baselines.is_empty(), "incomplete pre-run baseline is not stored");
+        let mut begun_wide = start(&proj, &skip).unwrap();
+        begun_wide.outside_dirs = wide_baselines;
+        begun_wide.outside_dirs_truncated = wide_pre_truncated;
+        let rsync_wide_cmd = format!("rsync -a dist/ {}/", wide_dir.display());
+        let events_wide = format!(
+            "{}{}{}",
+            ev_pair("w1", "write_file", json!({"path": "app.py", "content": "x = 7\n"}), true, "ok"),
+            ev_pair("w2", "bash", json!({"command": rsync_wide_cmd}), true, ""),
+            ev_pair("w3", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+        );
+        let sid_wide = make_session(&events_wide, 5);
+        let left_wide = end(
+            &core,
+            &proj,
+            &skip,
+            &begun_wide,
+            &mark,
+            &sid_wide,
+            task_wide,
+            kept.join("snap-wide"),
+        )
+        .unwrap();
+        assert!(left_wide.outside_files.is_empty());
+        assert!(left_wide.outside_dirs_truncated, "pre-run truncation propagates to End");
+        assert!(left_wide.author_stats.is_some_and(|s| s.can_skip_clean_verified()));
+        assert!(
+            left_wide.clean_verified_skip_stats().is_none(),
+            "incomplete pre-run directory scan must block clean_verified skip"
+        );
+
+        let post_wide = base.join("post-wide");
+        std::fs::create_dir_all(&post_wide).unwrap();
+        let task_post_wide = format!("Deliver outputs into {}/", post_wide.display());
+        let (post_baselines, post_pre_truncated) =
+            snapshot_task_outside_dirs_with_budget(&task_post_wide, &proj, &skip, 8);
+        assert!(!post_pre_truncated && post_baselines.len() == 1);
+        for i in 0..12 {
+            std::fs::create_dir_all(post_wide.join(format!("sub-{i:02}"))).unwrap();
+        }
+        let (_, post_truncated) = collect_outside_files_with_budget(
+            &core,
+            &proj,
+            &skip,
+            &sid_wide,
+            &task_post_wide,
+            &[],
+            begun_wide.started_at,
+            &post_baselines,
+            8,
+        );
+        assert!(post_truncated, "post-run directory scan exceeding budget must report truncation");
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

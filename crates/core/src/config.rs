@@ -122,7 +122,7 @@ pub struct Settings {
     pub image_input: Option<bool>,
     /// Base64 bytes of images one request carries: past it, the oldest a tool
     /// returned before the latest reply become lines, down to half of it.
-    /// Unset is 8 MiB (`compaction::IMAGE_BYTES`).
+    /// Unset is 16 MiB (`compaction::IMAGE_BYTES`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_bytes: Option<usize>,
     /// Global compaction ceiling for transcript plus frozen tool schemas.
@@ -137,7 +137,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_keep_tokens: Option<usize>,
     /// Maximum number of priced cliff compactions per turn when the active
-    /// model entry declares `prices`. Unset defaults to 2; 0 disables them.
+    /// model has declared or built-in default `prices`. Unset defaults to 3; 0 disables them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_max_resets: Option<u32>,
     /// Ceiling on the tokens one turn may spend across the agent requests it

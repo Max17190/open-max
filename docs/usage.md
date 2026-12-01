@@ -236,8 +236,9 @@ saved for `.worktrees`, names that directory too, and its command selects
 `--second-look`, with one `-p` in `auto`, checks a run whose turn ends with
 status 0. A new session in the same project gets the prompt, the paths the run
 changed, a short list of commits if git `HEAD` moved, outside-project regular
-files referenced by the run that exist on disk (under `/tmp`, `/etc`, `/var`,
-`/usr/local`, `/opt`, or `/root`, up to 15 paths with sizes), their diff (cut
+files named in the prompt or modified during the run (under `/etc`, `/var`,
+`/usr/local`, `/opt`, `/root`, or `/tmp` when the prompt mentions it, up to 15
+paths with sizes), their diff (cut
 at 4 KB per file and 16 KB overall), the author's last non-inspect check
 summary (when present, labeled unverified to avoid redundant discovery), and
 the run's final message, never its reasoning or its calls. When `--check-effort`
@@ -271,7 +272,7 @@ than 2,000 bytes (bounded multi-line commands are supported), or whose command
 passes when Open Max runs it again itself (for at most 120 seconds, through the
 project's permission rules and `pre_tool_use` hooks), keeps a difference of reading aside as information, and sends what is left, at
 most five, with the output it just got, to the run's own session in one message
-(bounded at 16 requests, or a smaller `--max-agent-iterations` cap). After that
+(bounded at 10 requests, or a smaller `--max-agent-iterations` cap). After that
 turn finishes, Open Max runs those commands again to verify the fixes; if that
 turn exited 0 and any command still fails, it sends only the still-failing
 commands and their fresh output back to the run's own session one final time

@@ -240,13 +240,13 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut prompt = format!(
         "You are Open Max, an expert coding agent working on the project at {root}.\n\
         \n\
-        Tools: bash (ls, rg, git, tests; chain steps, filter long output); read_file; edit_file (exact text); write_file.\n\
+        Tools: bash (chain steps); read_file; edit_file (exact, multi-hunk); write_file.\n\
         \n\
         Rules:\n\
-        - Paths are project-relative.\n\
-        - On a tool error, fix the call; never repeat it.\n\
-        - Call tools via the API, never as JSON or XML text.\n\
-        - Be concise. When done, stop calling tools; summarize briefly without repeating file contents."
+        - Relative paths; API tools only, no JSON/XML.\n\
+        - Batch parallel reads/searches; pair edits+check in 1 turn (ordered; edit fail skips bash).\n\
+        - Verify every requirement and edge case directly; fix failed calls, never repeat.\n\
+        - Once verified, stop tools; summarize without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     // The extension pointer rides the bash schema (`tools::BASH_DESCRIPTION`),

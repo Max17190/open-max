@@ -428,6 +428,7 @@ pub struct Usage {
 
 /// Streaming client for Chat Completions, Responses, and native Messages APIs,
 /// including compatible local servers, cloud gateways, and private proxies.
+#[derive(Clone)]
 pub struct ChatClient {
     wire_api: crate::providers::WireApi,
     chatgpt: Option<crate::chatgpt::Connection>,
@@ -724,6 +725,39 @@ impl ChatClient {
     /// Effort and route stamp for `effort_plan`.
     pub(crate) fn effort_stamp(&self) -> String {
         format!("{} {}", self.reasoning_effort.map_or("default", ReasoningEffort::as_str), self.origin())
+    }
+
+    /// Whether this route supports mid-conversation effort updates without changing top-level effort.
+    pub(crate) fn supports_effort_updates(&self) -> bool {
+        crate::providers::route_supports_effort_updates(self.wire_api, &self.model, self.chatgpt.is_some())
+    }
+
+    /// Build a cache-safe `Low`-effort client and notes transcript for `summarize_compaction`
+    /// on `EFFORT_UPDATES`-capable endpoints when current effort is above `Low`.
+    /// Returns `None` if downgrading would alter the top-level effort or any earlier update.
+    pub(crate) fn low_effort_notes(&self, sent: &[ChatMessage]) -> Option<(Self, Vec<ChatMessage>)> {
+        self.low_effort_notes_with_ask(sent, crate::compaction::NOTES_ASK)
+    }
+
+    /// Cache-safe `Low`-effort notes builder for a specific compaction ask prompt.
+    pub(crate) fn low_effort_notes_with_ask(&self, sent: &[ChatMessage], ask: &str) -> Option<(Self, Vec<ChatMessage>)> {
+        use ReasoningEffort::{High, Low, Max, Medium, XHigh};
+        if !self.supports_effort_updates()
+            || !matches!(self.reasoning_effort, Some(Medium | High | XHigh | Max))
+            || !crate::providers::effort_levels(&self.base_url, self.wire_api, &self.model).contains(&"low")
+        {
+            return None;
+        }
+        let orig_notes = crate::compaction::notes_messages_with_ask(self, sent, ask);
+        let orig_plan = self.effort_plan(&orig_notes);
+        let mut low = self.clone();
+        low.reasoning_effort = Some(Low);
+        let low_notes = crate::compaction::notes_messages_with_ask(&low, sent, ask);
+        let low_plan = low.effort_plan(&low_notes);
+        let prior = |changes: &[(usize, ReasoningEffort)]| -> Vec<_> {
+            changes.iter().copied().filter(|(i, _)| *i < sent.len()).collect()
+        };
+        (low_plan.0 == orig_plan.0 && prior(&low_plan.1) == prior(&orig_plan.1)).then_some((low, low_notes))
     }
 
     /// 16-hex-char hash of route (normalized base_url, model, wire, credential,

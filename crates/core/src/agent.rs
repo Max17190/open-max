@@ -83,6 +83,8 @@ enum ApprovalOutcome {
 /// answered nothing, so the turn goes on after a note (`notes::reply_cut_note`), the limit doubling from the second
 /// in a row up to its ceiling; cut where it cannot grow, this many times more, and one more ends the turn `length`.
 const MAX_CUT_CONTINUATIONS: usize = 4;
+/// Cap evicted pure-thought retries at the 2x ceiling so a stuck loop stops after 2 retries instead of 4.
+const MAX_THOUGHT_LOOP_STALLS: usize = 2;
 
 /// The one failure persisted without the `Error: ` prefix: the model must
 /// read the timeout as an instruction to stop, not as tool noise. Everything
@@ -711,7 +713,7 @@ async fn run_loop(
     let (mut repeats, mut closing) = (RepeatTracker::default(), ClosingCheck::new(project_root));
     // Tracks unchanged text-only `read_file` calls in the active context window;
     // cleared on compaction cuts and invalidated on writes/edits or non-inspect bash.
-    let mut read_cache = tools::ReadCache::new(project_root);
+    let mut read_cache = tools::ReadCache::with_caps(project_root, caps);
     let mut text_calls = 0;
     // Cut replies with no call since the last uncut reply, and a silent reply asked again.
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
@@ -903,9 +905,11 @@ async fn run_loop(
         let hit = result.hit_output_cap(if endpoint.reports_cuts { usize::MAX } else { limit });
         let near = !endpoint.reports_cuts && endpoint.chatgpt.is_none() && tool_calls.is_empty() && !hit && content.trim().len() < 256 && !matches!(result.finish_reason.as_str(), "cancelled" | TRUNCATED) && result.usage.is_some_and(|u| u.reasoning_tokens.unwrap_or_else(|| u.completion_tokens.saturating_sub(2 * crate::types::estimate_tokens(content.len()) as u64)) * 10 >= limit as u64 * 7);
         let capped = result.finish_reason != "refusal" && (hit || (silent && repeated) || near);
+        let kind = if near { crate::notes::CutKind::Thought } else { crate::notes::cut_kind(limit, &result) };
         let cut_thought = capped
             && (result.reasoning_content.is_some() || result.reasoning.is_some() || result.reasoning_details.is_some());
-        let kept = cut_thought || !content.is_empty();
+        let thought_loop = cs.note_thought_cut(cut_thought && silent && kind == crate::notes::CutKind::Thought, limit, endpoint.reply_ceiling);
+        let kept = !thought_loop && (cut_thought || !content.is_empty());
         if kept || !tool_calls.is_empty() {
             // A call whose arguments are not JSON (a model's slip, or a call a
             // cancel or a cut stream left unfinished) is recorded with `{}`:
@@ -970,7 +974,6 @@ async fn run_loop(
         // the one it was still writing, is refused with the cause, so the
         // model can split the work. The client keeps its raw arguments even
         // when the cut lands before the first byte. Then the room the next request may carry, when this reply was cut and was not itself the one given room.
-        let kind = if near { crate::notes::CutKind::Thought } else { crate::notes::cut_kind(limit, &result) };
         if !capped { cs.on_uncut(no_room || endpoint.keeps_base_ask()); } else { cs.on_cut(); if roomy.is_some() && (!tool_calls.is_empty() || kind != crate::notes::CutKind::Thought) { (spent, cs.floor) = (true, cs.floor.max(limit)) } }
         let grant = (capped && roomy.is_none() && !no_room && !spent && iteration + 1 < max_iterations).then(|| endpoint.reply_room(used_real + limit)).filter(|&room| room > limit);
         if !tool_calls.is_empty() { room = grant; cs.stalled += usize::from(capped && spent); }
@@ -991,14 +994,18 @@ async fn run_loop(
             // next request, and the loop goes round. Never on the last
             // iteration, which has no request left to carry the note. A second cut in a row doubles the limit, so the
             // limit alone never ends a turn while it can grow; past a spent room, to the first doubling above it, but a cut thought plainly. A silent reply below the limit is asked again once per turn.
+            if thought_loop && crate::notes::drop_trailing_cut_thoughts(guard.messages()) {
+                save_messages(core, session_id, guard.messages(), true).await;
+            }
             let next = to_real(schema_tokens + guard.messages().iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
             let thought = kind == crate::notes::CutKind::Thought;
             let up = cs.advance(&endpoint, next, capped, thought, no_room, cut_thought);
-            if (capped && cs.stalled < MAX_CUT_CONTINUATIONS || silent && !capped && !asked) && iteration + 1 < max_iterations {
+            let max_stalls = if thought_loop && endpoint.keeps_base_ask() { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
+            if (capped && cs.stalled < max_stalls || silent && !capped && !asked) && iteration + 1 < max_iterations {
                 room = grant.filter(|_| kind != crate::notes::CutKind::Thought);
                 let ask = room.into_iter().chain(up.map(|_| endpoint.raised_limit(next, cs.raise))).max();
-                let note = crate::notes::continuation_note(capped, &mut asked, limit, kind, ask, kept);
+                let note = crate::notes::continuation_note(capped, &mut asked, limit, kind, ask, kept, thought_loop);
                 save_note(core, session_id, guard.messages(), note).await;
                 continue 'turns;
             }
@@ -1135,7 +1142,7 @@ async fn run_loop(
         text_calls = 0;
         // True once any serial mutating call executed (including failed ones) so
         // extension fingerprints re-check before the next request.
-        let (mut extensions_touched, mut batch_executed, mut batch_failed) = (false, false, false);
+        let (mut extensions_touched, mut batch_executed, mut batch_failed, mut edit_failed_in_turn) = (false, false, false, false);
         // The memory accesses this iteration's calls add after these: a
         // memory written with the file tools refreshes the note below.
         let memory_seen = turn_usage.lock().unwrap_or_else(|e| e.into_inner()).memory.len();
@@ -1208,10 +1215,15 @@ async fn run_loop(
                     break 'turns;
                 }
                 let name = call.function.name.as_str();
+                let skip_bash = name == "bash" && edit_failed_in_turn;
+                let mut finish = |o: &tools::ToolOutcome, m: &mut Vec<ChatMessage>| {
+                    end_call(core, session_id, &call.id, o, m);
+                    edit_failed_in_turn |= matches!(name, "write_file" | "edit_file") && !o.ok;
+                };
                 if name.is_empty() {
                     let msg = "tool call has an empty function name; use a known tool name from the schema";
                     core.send_agent(session_id, AgentEvent::ToolStart { call_id: call.id.clone(), name: String::new(), args: Value::Null });
-                    end_call(core, session_id, &call.id, &tools::ToolOutcome::err(msg), guard.messages());
+                    finish(&tools::ToolOutcome::err(msg), guard.messages());
                     continue;
                 }
                 let parsed = if is_cut(call) { Err(None) } else { serde_json::from_str::<Value>(&call.function.arguments).map_err(Some) };
@@ -1226,7 +1238,7 @@ async fn run_loop(
                         };
                         let msg = format!("{cause} Arguments sent: {sent}");
                         core.send_agent(session_id, AgentEvent::ToolStart { call_id: call.id.clone(), name: name.into(), args: Value::Null });
-                        end_call(core, session_id, &call.id, &tools::ToolOutcome::err(msg), guard.messages());
+                        finish(&tools::ToolOutcome::err(msg), guard.messages());
                         continue;
                     }
                 };
@@ -1236,6 +1248,10 @@ async fn run_loop(
                     name: name.into(),
                     args: args.clone(),
                 });
+                if skip_bash {
+                    finish(&tools::ToolOutcome::err(crate::notes::EDIT_FAIL_SKIP_BASH), guard.messages());
+                    continue;
+                }
 
                 // Order: hooks pre → permissions → approval_mode → execute.
                 // Denies never prompt the user.
@@ -1249,7 +1265,7 @@ async fn run_loop(
                 }
                 match pre {
                     PreToolResult::Block { reason } => {
-                        end_call(core, session_id, &call.id, &tools::ToolOutcome::err(reason), guard.messages());
+                        finish(&tools::ToolOutcome::err(reason), guard.messages());
                         continue;
                     }
                     PreToolResult::Cancelled => {
@@ -1270,7 +1286,7 @@ async fn run_loop(
 
                 let perm = permissions.evaluate(name, &args);
                 if let PermissionDecision::Deny { reason } = &perm {
-                    end_call(core, session_id, &call.id, &tools::ToolOutcome::err(reason.clone()), guard.messages());
+                    finish(&tools::ToolOutcome::err(reason.clone()), guard.messages());
                     continue;
                 }
 
@@ -1425,7 +1441,7 @@ async fn run_loop(
                     report_hook_failures(core, session_id, failures);
                 }
 
-                end_call(core, session_id, &call.id, &outcome, guard.messages());
+                finish(&outcome, guard.messages());
                 if executed {
                     count_usage(&turn_usage, &registry, project_root, name, &args, outcome.ok);
                     // A command that ran after a file change, whatever its exit, sets a paced budget.
@@ -1450,7 +1466,7 @@ async fn run_loop(
 
         // Every call above executed; this only annotates the reply the model
         // reads next when the iteration repeated the previous one exactly.
-        closing.end_round(batch_executed);
+        closing.end_round(batch_executed, policy_mode == ApprovalMode::Readonly);
         tc.end_round(batch_executed, batch_failed);
         repeats.note_if_repeating(core, session_id, &tool_calls, guard.messages());
         for note in closing.drain_risk_notes() {
@@ -5224,7 +5240,7 @@ mod tests {
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
         "data: [DONE]\n\n",
     );
-    const CUT_NOTE: &str = "[reply cut: it reached max_tokens (1024) before any tool call; continue from where it stopped: think briefly, then act.]";
+    const CUT_NOTE: &str = "[reply cut: it reached max_tokens (1024) before any tool call; continue from where it stopped, then act.]";
 
     /// The bug this guards: a reply with no text and no call that finished
     /// `stop` ended the turn as a normal answer, so a print run printed
@@ -5334,9 +5350,9 @@ mod tests {
             .collect::<String>()
                 + "data: [DONE]\n\n"
         }
-        const NOTE: &str = "[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped: think briefly, then act.]";
+        const NOTE: &str = "[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped, then act.]";
         const RAISED: &str = "[reply cut: it reached max_tokens (4096) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped, then act.]";
-        const RAISED_AGAIN: &str = "[reply cut: it reached max_tokens (16384) before any tool call; continue from where it stopped: think briefly, then act.]";
+        const RAISED_AGAIN: &str = "[reply cut: it reached max_tokens (16384) before any tool call; continue from where it stopped, then act.]";
         let gave_up = final_sse("I can't complete this task.", 3100, Some(3080));
         let at_share = final_sse("I can't complete this task.", 2868, Some(2868));
         let output_only = final_sse("Done.", 3000, None);
@@ -5475,7 +5491,7 @@ mod tests {
             ("cut text continues with room", vec![&text, STOP_SSE], None, None, &[4096, 16384], false,
                 &["[reply cut: it reached max_tokens (4096) while writing text. The next reply alone may be up to 16384 tokens: continue the text from exactly where it stopped, without repeating any of it.]"]),
             ("a cut thought gets none", vec![CUT_SSE, STOP_SSE], None, None, &[4096, 4096], false,
-                &["[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped: think briefly, then act.]"]),
+                &["[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped, then act.]"]),
             ("a chosen limit is a ceiling", vec![&cut, &whole, STOP_SSE], None, Some(2048), &[2048, 2048, 2048], true,
                 &["(max_tokens = 2048) while writing this call, so its arguments were cut off. Send large content in parts"]),
         ];
@@ -5550,7 +5566,7 @@ mod tests {
             let cut = reply(details);
             let (_, limits, notes) = cut_recovery_turn(&[&cut, STOP_SSE], None).await;
             assert_eq!(limits, [4096, 4096], "{notes:?}");
-            assert!(notes[0].contains("think briefly, then act"));
+            assert!(notes[0].contains("before any tool call; continue from where it stopped, then act."));
         }
     }
 
@@ -10615,6 +10631,71 @@ echo run >> {}
         let limits = turn_limits(&bodies);
         assert_eq!(limits.len(), 3, "one request after the two refused: {limits:?}");
         assert!(limits[2] > 16_000, "it asks for the room its prompt leaves: {limits:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn fail_fast_edit_verify_pipelining_skips_bash_after_failed_edit_and_runs_after_ok_edit() {
+        use crate::state::Core;
+
+        let dir = std::env::temp_dir().join(format!("openmax-failfast-{}", uuid::Uuid::new_v4()));
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a.txt"), "hello\n").unwrap();
+        crate::trust::trust_project(&core.data_dir, &project).unwrap();
+
+        let fail_then_bash = raw_calls_sse(
+            &[
+                ("e_fail", "edit_file", r#"{"path":"a.txt","edits":[{"old_string":"missing","new_string":"x"}]}"#),
+                ("b_skip", "bash", r#"{"command":"touch should_not_exist"}"#),
+            ],
+            "tool_calls",
+            None,
+        );
+        let ok_then_bash = raw_calls_sse(
+            &[
+                ("e_ok", "edit_file", r#"{"path":"a.txt","edits":[{"old_string":"hello","new_string":"world"}]}"#),
+                ("b_run", "bash", r#"{"command":"touch should_exist"}"#),
+            ],
+            "tool_calls",
+            None,
+        );
+        let (base_url, _) = scripted_endpoint(&[&fail_then_bash, &ok_then_bash, STOP_SSE]).await;
+        {
+            let mut s = core.settings.lock().unwrap();
+            (s.base_url, s.model, s.context_tokens, s.approval_mode) =
+                (base_url, "stub".into(), Some(65_536), ApprovalMode::Auto);
+        }
+        let id = "sess-failfast";
+        start_turn(core.clone(), id.into(), project.clone(), "edit and check".into()).unwrap();
+        let (stop, events) = drive_turn_events(&mut rx).await;
+        assert_eq!(stop, "stop");
+        assert!(!project.join("should_not_exist").exists(), "bash after failed edit must be skipped without spawning");
+        assert!(project.join("should_exist").exists(), "bash after succeeding edit on next turn must run");
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "world\n");
+
+        let messages = transcript(&core, id).await;
+        let tool_reply = |cid: &str| {
+            messages
+                .iter()
+                .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(cid))
+                .and_then(|m| m.content.as_deref())
+                .unwrap()
+        };
+        assert!(
+            tool_reply("b_skip").contains("Skipped: an earlier file edit in this turn failed; fix the edit before running verification."),
+            "got: {}",
+            tool_reply("b_skip")
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: false, output, .. } if call_id == "b_skip" && output.contains("Skipped:"))),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: true, .. } if call_id == "b_run")),
+            "{events:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

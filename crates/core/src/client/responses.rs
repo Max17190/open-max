@@ -79,9 +79,6 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
     if let Some(effort) = effort {
         body["reasoning"] = json!({"effort": effort});
     }
-    if crate::providers::route_supports_text_verbosity(&client.model) {
-        body["text"] = json!({"verbosity": "low"});
-    }
     // Both OpenAI routes take it: the subscription one refuses
     // `prompt_cache_retention` and `user`, not this.
     if let Some(key) = &client.cache_key {
@@ -1020,20 +1017,36 @@ mod tests {
     }
 
     #[test]
-    fn text_verbosity_low_is_sent_only_for_gpt5_and_gpt6_models() {
+    fn low_effort_notes_preserves_serialized_prefix_bytes_on_gpt6() {
+        use crate::config::ReasoningEffort::High;
+        let mut client = ChatClient::new("https://api.openai.com/v1".into(), None, "gpt-6.1-sol".into(), None, 64);
+        client.wire_api = crate::providers::WireApi::Responses;
+        client.reasoning_effort = Some(High);
+        let history = vec![
+            ChatMessage::system("rules"),
+            ChatMessage { effort: Some(client.effort_stamp()), ..ChatMessage::user("task 1") },
+            ChatMessage::assistant(Some("working".into()), None),
+        ];
+        let before: Value = serde_json::from_slice(&serialize(&client, &history, client.reply_reserve, "[]").unwrap()).unwrap();
+        let (low_client, low_msgs) = client.low_effort_notes(&history).expect("gpt-6 Responses downgrades notes");
+        let after: Value = serde_json::from_slice(&serialize(&low_client, &low_msgs, low_client.reply_reserve, "[]").unwrap()).unwrap();
+        assert_eq!(after["reasoning"], before["reasoning"], "top-level effort stays High for cache hit");
+        let (b_in, a_in) = (before["input"].as_array().unwrap(), after["input"].as_array().unwrap());
+        assert_eq!(&a_in[..b_in.len()], &b_in[..], "every prefix item before configuration_update is byte-identical");
+        assert_eq!(a_in[b_in.len()], json!({"type":"configuration_update","reasoning":{"effort":"low"}}));
+    }
+
+    #[test]
+    fn responses_omits_text_verbosity_by_default() {
         let serialize_model = |model: &str| -> Value {
             let mut client = ChatClient::new("https://api.openai.com/v1".into(), None, model.into(), None, 64);
             client.wire_api = crate::providers::WireApi::Responses;
             let messages = [ChatMessage::system("rules"), ChatMessage::user("task")];
             serde_json::from_slice(&serialize(&client, &messages, client.reply_reserve, "[]").unwrap()).unwrap()
         };
-        for model in ["gpt-6-luna", "openai/GPT-6-luna", "gpt-5.6", "openai/gpt-5-mini"] {
+        for model in ["gpt-6-luna", "openai/GPT-6-luna", "gpt-5.6", "openai/gpt-5-mini", "grok-4", "x-ai/grok-4.7", "scripted", "gpt-4o"] {
             let body = serialize_model(model);
-            assert_eq!(body["text"], json!({"verbosity": "low"}), "{model} must send text.verbosity=low");
-        }
-        for model in ["grok-4", "x-ai/grok-4.7", "scripted", "gpt-4o"] {
-            let body = serialize_model(model);
-            assert!(body.get("text").is_none(), "{model} must omit text.verbosity: {body}");
+            assert!(body.get("text").is_none(), "{model} must not force text.verbosity by default: {body}");
         }
     }
 }
