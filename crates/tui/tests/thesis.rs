@@ -766,12 +766,17 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // documenting `default_model_prices` and all five `compat` flags in
     // `--spec providers` add 12 lines over 42,440, raising the baseline and
     // ceiling to 42,452.
-    const BASELINE: usize = 42_452;
+    // Unwrapping nested `event["error"]` objects in Responses SSE `error`
+    // events and detecting uncoded `"rate limit reached"` / `"too many
+    // requests"` messages in `server_failure` (while excluding exhausted
+    // quotas and plan limits) add 17 lines over 42,452, raising the baseline
+    // and ceiling to 42,469.
+    const BASELINE: usize = 42_469;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 42_452;
+    const CEILING: usize = 42_469;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 
