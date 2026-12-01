@@ -8259,7 +8259,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            left_rsync.author_stats.is_some_and(|s| s.can_skip_clean_verified()),
+            left_rsync.author_stats.is_some_and(|s| s.can_skip_clean_verified(None, &[])),
             "author qualifies as clean-verified so non-empty outside_files is what keeps --second-look active"
         );
         assert!(
@@ -8374,7 +8374,7 @@ mod tests {
         .unwrap();
         assert!(left_wide.outside_files.is_empty());
         assert!(left_wide.outside_dirs_truncated, "pre-run truncation propagates to End");
-        assert!(left_wide.author_stats.is_some_and(|s| s.can_skip_clean_verified()));
+        assert!(left_wide.author_stats.is_some_and(|s| s.can_skip_clean_verified(None, &[])));
         assert!(
             left_wide.clean_verified_skip_stats().is_none(),
             "incomplete pre-run directory scan must block clean_verified skip"

@@ -839,7 +839,7 @@ impl<'a> ClosingCheck<'a> {
                 st.slice_spin_target = None;
                 st.slice_spin_streak = 0;
             }
-            if round_ok_edit || readonly {
+            if round_mutated || round_ok_edit || readonly {
                 st.consecutive_non_edit_turns = 0;
             } else {
                 st.consecutive_non_edit_turns += 1;
@@ -2156,8 +2156,6 @@ mod tests {
             } else if i == 8 || i == 16 {
                 assert_eq!(notes.len(), 1, "bash edit #{i}: {notes:?}");
                 assert!(notes[0].contains(&format!("{i} workspace edits have been made via bash")) && notes[0].contains("prefer edit_file"), "{notes:?}");
-            } else if i == 12 {
-                assert_eq!(notes, vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "bash edit #{i}");
             } else {
                 assert!(notes.is_empty(), "bash edit #{i}: {notes:?}");
             }
