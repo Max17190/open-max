@@ -27,13 +27,17 @@ const MAX_RESULTS: usize = 200;
 /// tokens) into a 16k window in one call, and every one of those tokens is
 /// re-prefilled on every subsequent turn. 50 is plenty to act on.
 const MAX_GREP_RESULTS: usize = 50;
+/// Cap rendered grep output bytes so a single match burst never floods context.
+const MAX_GREP_BYTES: usize = 12 * 1024;
+/// Maximum lines of surrounding context `grep` accepts before/after each match.
+const MAX_GREP_CONTEXT: usize = 5;
 /// Every later request re-sends a result; past this the spill log keeps the rest.
 /// The cap when the model's window is unknown, and the least it follows one
 /// down to: a 16k-token window cannot afford more per result.
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 /// The most a command result holds however large the window: three eighths
-/// of a byte per window token reaches it at 128Ki tokens.
-const MAX_WINDOW_OUTPUT_BYTES: usize = 48 * 1024;
+/// of a byte per window token reaches it at 64Ki tokens.
+const MAX_WINDOW_OUTPUT_BYTES: usize = 24 * 1024;
 /// Preview fraction of the cap used when a complete spill log exists on disk.
 const PREVIEW_DIVISOR: usize = 4;
 /// Fraction of a cut stream's share kept from its start (so first compiler
@@ -42,6 +46,8 @@ const HEAD_SHARE_DIVISOR: usize = 4;
 const MAX_READ_LINES: usize = 1500;
 const MAX_READ_BYTES: usize = 24_000;
 const MAX_DIR_ENTRIES: usize = 200;
+/// Cap rendered `list_dir` output bytes so directories with long names stay bounded.
+const MAX_LIST_DIR_BYTES: usize = 8 * 1024;
 
 /// Output limits threaded into command-running tools (bash and external
 /// tools) and read_file. Settings can widen or tighten the command cap;
@@ -112,6 +118,9 @@ pub struct ToolOutcome {
     /// Images the result shows the model beside `output` (read_file on an
     /// image with `image_input` on).
     pub images: Vec<crate::types::Image>,
+    /// Content SHA-256 captured directly from the bytes `read_file` read, so
+    /// `ReadCache::observe` never stamps stale output onto a concurrently modified file.
+    pub(crate) read_stamp: Option<[u8; 32]>,
 }
 
 impl ToolOutcome {
@@ -143,6 +152,7 @@ impl ToolOutcome {
             ),
             process_truncated: truncated,
             images: Vec::new(),
+            read_stamp: None,
         }
     }
 }
@@ -212,7 +222,7 @@ pub fn tool_schemas() -> &'static Value {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
-                        "offset": { "type": "integer", "description": "1-based start line" },
+                        "offset": { "type": "integer", "description": "1-based" },
                         "limit": { "type": "integer" }
                     },
                     "required": ["path"]
@@ -223,7 +233,7 @@ pub fn tool_schemas() -> &'static Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Create or rewrite a file; prefer edit_file for changes.",
+                "description": "Create/rewrite a file; prefer edit_file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -238,7 +248,7 @@ pub fn tool_schemas() -> &'static Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Replace old_string (exact; unique unless replace_all) with new_string, all or none.",
+                "description": "Replace old_string with new_string (unique unless replace_all); atomic.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -264,7 +274,7 @@ pub fn tool_schemas() -> &'static Value {
             "type": "function",
             "function": {
                 "name": "glob",
-                "description": "Find files by glob, newest first, e.g. **/*.rs",
+                "description": "Glob files, newest first, e.g. **/*.rs",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -278,13 +288,15 @@ pub fn tool_schemas() -> &'static Value {
             "type": "function",
             "function": {
                 "name": "grep",
-                "description": "Search file contents by regex.",
+                "description": "Regex search in files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "pattern": { "type": "string", "description": "Rust regex, no lookaround or backrefs" },
+                        "pattern": { "type": "string", "description": "Rust regex" },
                         "path": { "type": "string" },
-                        "glob": { "type": "string" }
+                        "glob": { "type": "string" },
+                        "context": { "type": "integer", "description": "0-5" },
+                        "files_only": { "type": "boolean" }
                     },
                     "required": ["pattern"]
                 }
@@ -392,6 +404,165 @@ fn arg<T: std::str::FromStr>(args: &Value, key: &str, native: fn(&Value) -> Opti
 /// it reached the project root, and the error that followed named nothing.
 fn file_path_arg(args: &Value) -> Option<&str> {
     args["path"].as_str().filter(|p| !p.trim().is_empty())
+}
+
+/// Prefix emitted for deduplicated unchanged `read_file` results in a turn.
+pub(crate) const UNCHANGED_READ_PREFIX: &str = "[unchanged: ";
+
+struct ReadCacheEntry {
+    stamp: [u8; 32],
+    range: String,
+}
+
+/// Tracks completed text-only `read_file` results in the active context window
+/// so unchanged repeat reads return a compact stub until modified or compacted.
+pub(crate) struct ReadCache {
+    root: PathBuf,
+    root_canon: PathBuf,
+    entries: std::collections::HashMap<(PathBuf, usize, usize), ReadCacheEntry>,
+}
+
+fn read_file_key(root: &Path, args: &Value) -> Option<(PathBuf, usize, usize)> {
+    let rel = file_path_arg(args)?;
+    let canon = resolve(root, rel).ok()?;
+    let offset = arg(args, "offset", Value::as_u64).unwrap_or(1).max(1) as usize;
+    let limit = arg(args, "limit", Value::as_u64).unwrap_or(MAX_READ_LINES as u64).min(MAX_READ_LINES as u64) as usize;
+    Some((canon, offset, limit))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Content SHA-256 of regular files within `MAX_FILE_BYTES`, opened non-blocking
+/// so same-size, same-mtime edits still invalidate cached reads without blocking
+/// on special files or reading unbounded data.
+fn file_fingerprint(path: &Path) -> Option<[u8; 32]> {
+    let (file, meta) = open_regular(path).ok()?;
+    if meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut limited = std::io::Read::take(file, MAX_FILE_BYTES + 1);
+    std::io::Read::read_to_end(&mut limited, &mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_FILE_BYTES).then(|| sha256_bytes(&bytes))
+}
+
+pub(crate) fn file_matches_stamp(path: &Path, stamp: [u8; 32]) -> bool {
+    file_fingerprint(path) == Some(stamp)
+}
+
+fn read_range_desc(output: &str, offset: usize) -> String {
+    if output == "(empty file)" {
+        return "empty".into();
+    }
+    let (mut first, mut last) = (None, None);
+    for line in output.lines() {
+        if let Some(num) = line.split_once(' ').and_then(|(n, _)| n.parse::<usize>().ok()) {
+            first.get_or_insert(num);
+            last = Some(num);
+        }
+    }
+    match (first, last) {
+        (Some(a), Some(b)) if a == b => format!("line {a}"),
+        (Some(a), Some(b)) => format!("lines {a}-{b}"),
+        _ => format!("from line {offset}"),
+    }
+}
+
+impl ReadCache {
+    pub(crate) fn new(root: &Path) -> Self {
+        let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        Self { root: root.to_path_buf(), root_canon, entries: std::collections::HashMap::new() }
+    }
+
+    fn stub(&self, canon: &Path, range: &str) -> String {
+        let rel = rel_display(&self.root_canon, canon);
+        format!(
+            "{UNCHANGED_READ_PREFIX}{rel} ({range}) is already in context above; edit directly or pass a different offset/limit]"
+        )
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn lookup_stamped(&self, name: &str, args: &Value) -> Option<(PathBuf, [u8; 32], ToolOutcome)> {
+        if name != "read_file" {
+            return None;
+        }
+        let (canon, offset, limit) = read_file_key(&self.root, args)?;
+        let entry = self.entries.get(&(canon.clone(), offset, limit))?;
+        if !file_matches_stamp(&canon, entry.stamp) {
+            return None;
+        }
+        let outcome = ToolOutcome::ok(self.stub(&canon, &entry.range));
+        Some((canon, entry.stamp, outcome))
+    }
+
+    pub(crate) fn lookup(&self, name: &str, args: &Value) -> Option<ToolOutcome> {
+        self.lookup_stamped(name, args).map(|(_, _, out)| out)
+    }
+
+    pub(crate) async fn run(
+        &self,
+        registry: &crate::registry::Registry,
+        name: &str,
+        args: &Value,
+        core: &crate::state::Core,
+        caps: OutputCaps,
+        cancel: &Arc<CancelToken>,
+    ) -> ToolOutcome {
+        if let Some(cached) = self.lookup(name, args) {
+            return cached;
+        }
+        registry.execute(name, args, &core.data_dir, &self.root, caps, cancel.clone()).await
+    }
+
+    pub(crate) fn observe(&mut self, name: &str, args: &Value, outcome: &mut ToolOutcome, is_mutating: bool) {
+        match name {
+            "read_file" => {
+                if !outcome.ok || !outcome.images.is_empty() || outcome.output.starts_with(UNCHANGED_READ_PREFIX) {
+                    return;
+                }
+                let Some((canon, offset, limit)) = read_file_key(&self.root, args) else { return };
+                let Some(stamp) = outcome.read_stamp else { return };
+                // Cache only when the file on disk still matches the exact bytes
+                // that `read_file` returned, so a concurrent write during a batch
+                // wait never stamps stale output onto a newer file version.
+                if !file_matches_stamp(&canon, stamp) {
+                    self.entries.retain(|(p, _, _), _| p != &canon);
+                    return;
+                }
+                let key = (canon.clone(), offset, limit);
+                if let Some(prev) = self.entries.get(&key) {
+                    if prev.stamp == stamp {
+                        outcome.output = self.stub(&canon, &prev.range);
+                        return;
+                    }
+                }
+                let range = read_range_desc(&outcome.output, offset);
+                self.entries.insert(key, ReadCacheEntry { stamp, range });
+            }
+            "edit_file" | "write_file" => {
+                if let Some(canon) = file_path_arg(args).and_then(|rel| resolve(&self.root, rel).ok()) {
+                    self.entries.retain(|(p, _, _), _| p != &canon);
+                } else {
+                    self.entries.clear();
+                }
+            }
+            "bash" => {
+                if !args["command"].as_str().is_some_and(|c| crate::compaction::is_inspect_cmd(c, true)) {
+                    self.entries.clear();
+                }
+            }
+            _ if is_mutating => self.entries.clear(),
+            _ => {}
+        }
+    }
 }
 
 /// Per-session background process tracking shared across tool calls: whether a
@@ -506,12 +677,23 @@ fn list_dir(root: &Path, args: &Value) -> ToolOutcome {
         return ToolOutcome::ok("(empty directory)".into());
     }
     let total = dirs.len();
-    let shown: Vec<String> = dirs.into_iter().take(MAX_DIR_ENTRIES).collect();
-    let mut output = shown.join("\n");
-    if total > MAX_DIR_ENTRIES {
+    let mut output = String::new();
+    let mut shown = 0usize;
+    for entry in dirs.into_iter().take(MAX_DIR_ENTRIES) {
+        let sep = usize::from(shown > 0);
+        if shown > 0 && output.len() + sep + entry.len() > MAX_LIST_DIR_BYTES {
+            break;
+        }
+        if sep > 0 {
+            output.push('\n');
+        }
+        output.push_str(&entry);
+        shown += 1;
+    }
+    if total > shown {
         output.push_str(&format!(
             "\n… {} more entries not shown (use glob to find specific files)",
-            total - MAX_DIR_ENTRIES
+            total - shown
         ));
     }
     ToolOutcome::ok(output)
@@ -620,7 +802,7 @@ fn downscale_image(mime: &str, bytes: &[u8], w0: u32, h0: u32, budget: u64) -> O
                 png::ColorType::Rgb => (buf, 3),
                 png::ColorType::Rgba => (buf, 4),
                 png::ColorType::Grayscale => (buf.iter().flat_map(|&g| [g, g, g]).collect(), 3),
-                png::ColorType::GrayscaleAlpha => (buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(), 4),
+                png::ColorType::GrayscaleAlpha => (buf.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(), 4),
                 _ => return None,
             };
             (buf, sw, sh, ch, 1)
@@ -814,7 +996,7 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
     // window of one streams instead, and the refusal below tells the model
     // to ask for one: refusing that too would leave it nothing to retry. It
     // names nothing else, because grep skips a file this large.
-    let total = if meta.len() <= MAX_FILE_BYTES {
+    let (total, read_stamp) = if meta.len() <= MAX_FILE_BYTES {
         let text = match read_all(file) {
             Ok(t) => t,
             Err(e) => return read_error(e),
@@ -824,10 +1006,11 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
                 break;
             }
         }
-        text.lines().count()
+        let stamp = (text.len() as u64 <= MAX_FILE_BYTES).then(|| sha256_bytes(text.as_bytes()));
+        (text.lines().count(), stamp)
     } else if asked_for_window {
         match stream_window(file, &mut window, cancel) {
-            Ok(total) => total,
+            Ok(total) => (total, None),
             Err(_) if cancel.is_cancelled() => return ToolOutcome::err("tool cancelled by user"),
             Err(e) => return read_error(e),
         }
@@ -837,7 +1020,11 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
             meta.len()
         ));
     };
-    window.finish(rel, total)
+    let mut outcome = window.finish(rel, total);
+    if outcome.ok {
+        outcome.read_stamp = read_stamp;
+    }
+    outcome
 }
 
 /// Why `open_regular` or `write_regular` found no regular file to read or
@@ -1639,6 +1826,65 @@ fn to_crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+/// Normalized lines `(trimmed_body, orig_start, body_end, orig_end, has_nl)`
+/// with `\r\n` -> `\n` and trailing horizontal whitespace stripped per line.
+fn normalized_lines(text: &str) -> Vec<(&str, usize, usize, usize, bool)> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let end = offset + chunk.len();
+        let (raw, has_nl) = match chunk.strip_suffix("\r\n") {
+            Some(l) => (l, true),
+            None => match chunk.strip_suffix('\n') {
+                Some(l) => (l, true),
+                None => (chunk, false),
+            },
+        };
+        let body_end = offset + raw.len();
+        lines.push((raw.trim_end_matches([' ', '\t']), offset, body_end, end, has_nl));
+        offset = end;
+    }
+    lines
+}
+
+/// Find the unique original byte span matching `needle` after normalizing CRLF
+/// and stripping trailing `' '`/`'\t'` per line; returns `None` on blank needle
+/// or 0 / >=2 matches.
+fn find_unique_normalized_span(content: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() || needle.trim().is_empty() {
+        return None;
+    }
+    let want = normalized_lines(needle);
+    let hay = normalized_lines(content);
+    let m = want.len();
+    if m == 0 || m > hay.len() {
+        return None;
+    }
+    let last_wants_nl = want[m - 1].4;
+    let mut found: Option<(usize, usize)> = None;
+    for start in 0..=(hay.len() - m) {
+        if (0..m).all(|k| hay[start + k].0 == want[k].0 && (!want[k].4 || hay[start + k].4)) {
+            if found.is_some() {
+                return None;
+            }
+            let end = if last_wants_nl { hay[start + m - 1].3 } else { hay[start + m - 1].2 };
+            found = Some((hay[start].1, end));
+        }
+    }
+    found
+}
+
+/// Adapt `new_string` line endings to the file's dominant ending on normalized edits.
+fn match_dominant_line_endings(new_string: &str, crlf: usize, lf: usize) -> String {
+    if crlf > 0 && crlf * 2 > lf {
+        to_crlf(new_string)
+    } else if crlf == 0 && lf > 0 && new_string.contains("\r\n") {
+        new_string.replace("\r\n", "\n")
+    } else {
+        new_string.to_string()
+    }
+}
+
 /// The replacements an `edit_file` call carries, as (old, new, replace_all),
 /// in order: the top-level pair, then each item of `edits`, which may come
 /// as a JSON string. An empty top-level pair beside `edits` is ignored.
@@ -1722,6 +1968,7 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
 
     // Every match as (start, end, replacement), in the file as read.
     let mut spans = Vec::new();
+    let mut normalized_any = false;
     for (i, (old_string, new_string, replace_all)) in list.iter_mut().enumerate() {
         if noops.contains(&(i + 1)) {
             continue;
@@ -1736,6 +1983,7 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
             ));
         }
         let mut count = old.matches(old_string.as_str()).count();
+        let mut normalized_span = None;
         // Models sometimes copy `read_file` or `grep` line-number prefixes into
         // `old_string` (and `new_string`). On an exact miss, strip a uniform
         // leading line-number prefix only when the stripped text matches
@@ -1751,6 +1999,19 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
                         *new_string = stripped_new;
                         count = stripped_count;
                     }
+                }
+            }
+        }
+        // Safe strictly-unique fallback when only trailing horizontal whitespace
+        // or CRLF/LF line endings prevented an exact match.
+        if count == 0 && !*replace_all {
+            if let Some((start, end)) = find_unique_normalized_span(&old, old_string) {
+                let replacement = match_dominant_line_endings(new_string, crlf, lf);
+                if replacement != old[start..end] {
+                    *new_string = replacement;
+                    normalized_span = Some((start, end));
+                    normalized_any = true;
+                    count = 1;
                 }
             }
         }
@@ -1792,9 +2053,11 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
             }
             return ToolOutcome::err(format!("{}{hint}", label(i)));
         }
-        // A lone replacement streams its matches below; only a list needs
-        // them all at once, to find overlaps.
-        if total > 1 {
+        // A lone exact replacement streams its matches below; a list or
+        // normalized match uses `spans`.
+        if let Some((start, end)) = normalized_span {
+            spans.push((start, end, i));
+        } else if total > 1 {
             spans.extend(old.match_indices(old_string.as_str()).map(|(at, _)| (at, at + old_string.len(), i)));
         }
     }
@@ -1807,10 +2070,11 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
 
     // Splice every replacement in one pass.
     let (first, all) = (&list[0].0, list[0].2);
-    let lone = old.match_indices(first.as_str()).take(if all { usize::MAX } else { 1 });
-    let matches: Box<dyn Iterator<Item = (usize, usize, usize)>> = match total {
-        1 => Box::new(lone.map(|(at, _)| (at, at + first.len(), 0))),
-        _ => Box::new(spans.into_iter()),
+    let matches: Box<dyn Iterator<Item = (usize, usize, usize)>> = if total == 1 && spans.is_empty() {
+        let lone = old.match_indices(first.as_str()).take(if all { usize::MAX } else { 1 });
+        Box::new(lone.map(|(at, _)| (at, at + first.len(), 0)))
+    } else {
+        Box::new(spans.into_iter())
     };
     let (mut new, mut at) = (String::with_capacity(old.len()), 0);
     for (start, end, i) in matches {
@@ -1824,6 +2088,14 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
         return ToolOutcome::err(e);
     }
     let mut outcome = changed_file("edited", root, &path, &old, &new);
+    if normalized_any {
+        const NOTE: &str = " (matched after normalizing whitespace/CRLF)";
+        if let Some(pos) = outcome.output.find(" · counts are an upper bound") {
+            outcome.output.insert_str(pos, NOTE);
+        } else {
+            outcome.output.push_str(NOTE);
+        }
+    }
     if !noops.is_empty() {
         let n: Vec<String> = noops.iter().map(usize::to_string).collect();
         let s = if n.len() == 1 { "" } else { "s" };
@@ -2091,6 +2363,52 @@ fn glob_tool(root: &Path, args: &Value) -> ToolOutcome {
     ToolOutcome::ok(out)
 }
 
+struct GrepHit {
+    before: Vec<(usize, String)>,
+    line: String,
+    after: Vec<(usize, String)>,
+}
+
+fn collect_file_hits(text: &str, re: &regex::Regex, context: usize) -> (usize, Vec<(usize, GrepHit)>) {
+    let mut file_found = 0usize;
+    let mut hits: Vec<(usize, GrepHit)> = Vec::new();
+    if context == 0 {
+        for (i, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                file_found += 1;
+                if hits.len() < MAX_GREP_RESULTS {
+                    hits.push((i + 1, GrepHit { before: Vec::new(), line: truncate(line.trim(), 300), after: Vec::new() }));
+                }
+            }
+        }
+        return (file_found, hits);
+    }
+    let mut ring: std::collections::VecDeque<(usize, &str)> = std::collections::VecDeque::with_capacity(context);
+    for (i, line) in text.lines().enumerate() {
+        let line_no = i + 1;
+        for (hit_ln, hit) in hits.iter_mut().rev() {
+            if *hit_ln + context < line_no {
+                break;
+            }
+            hit.after.push((line_no, truncate(line.trim(), 300)));
+        }
+        if re.is_match(line) {
+            file_found += 1;
+            if hits.len() < MAX_GREP_RESULTS {
+                let before = ring.iter().map(|&(ln, l)| (ln, truncate(l.trim(), 300))).collect();
+                hits.push((line_no, GrepHit { before, line: truncate(line.trim(), 300), after: Vec::new() }));
+            }
+        }
+        if hits.len() < MAX_GREP_RESULTS {
+            if ring.len() == context {
+                ring.pop_front();
+            }
+            ring.push_back((line_no, line));
+        }
+    }
+    (file_found, hits)
+}
+
 fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
     let Some(pattern) = args["pattern"].as_str() else {
         return ToolOutcome::err("missing required argument: pattern");
@@ -2128,12 +2446,16 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
         }
         None => None,
     };
+    let files_only = arg(args, "files_only", Value::as_bool).unwrap_or(false);
+    let context = arg(args, "context", Value::as_u64).unwrap_or(0).min(MAX_GREP_CONTEXT as u64) as usize;
     // Full-corpus scans (rare or no matches) dominate this tool's latency, so
     // walk and scan in parallel. Every file is searched and the first hits in
     // path and line order are kept, so a capped result is the same whatever
     // the threads' timing; a search with few hits reads every file anyway.
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let hits = std::sync::Mutex::new(std::collections::BTreeSet::<(String, usize, String)>::new());
+    let hits = std::sync::Mutex::new(BTreeMap::<(String, usize), GrepHit>::new());
+    let file_counts = std::sync::Mutex::new(BTreeMap::<String, usize>::new());
     let (found, files) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // Files passed over, by reason: a skipped file can hold the match, so a
     // search that skips any must say so rather than answer "no matches".
@@ -2177,25 +2499,33 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
                     }
                 };
                 let rel = rel_display(root, path);
-                let (mut file_found, mut file_hits) = (0usize, Vec::new());
-                for (i, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        file_found += 1;
-                        if file_hits.len() < MAX_GREP_RESULTS {
-                            file_hits.push((rel.clone(), i + 1, truncate(line.trim(), 300)));
+                if files_only {
+                    let file_found = text.lines().filter(|line| re.is_match(line)).count();
+                    if file_found > 0 {
+                        found.fetch_add(file_found, Ordering::Relaxed);
+                        files.fetch_add(1, Ordering::Relaxed);
+                        let mut kept = file_counts.lock().unwrap();
+                        if kept.len() < MAX_RESULTS {
+                            kept.insert(rel, file_found);
+                        } else if kept.last_key_value().is_some_and(|(last, _)| &rel < last) {
+                            kept.pop_last();
+                            kept.insert(rel, file_found);
                         }
                     }
+                    return WalkState::Continue;
                 }
+                let (file_found, file_hits) = collect_file_hits(&text, &re, context);
                 if file_found > 0 {
                     found.fetch_add(file_found, Ordering::Relaxed);
                     files.fetch_add(1, Ordering::Relaxed);
                     let mut kept = hits.lock().unwrap();
-                    for hit in file_hits {
+                    for (line_no, hit) in file_hits {
+                        let key = (rel.clone(), line_no);
                         if kept.len() < MAX_GREP_RESULTS {
-                            kept.insert(hit);
-                        } else if kept.last().is_some_and(|last| &hit < last) {
+                            kept.insert(key, hit);
+                        } else if kept.last_key_value().is_some_and(|(last, _)| &key < last) {
                             kept.pop_last();
-                            kept.insert(hit);
+                            kept.insert(key, hit);
                         } else {
                             break;
                         }
@@ -2206,6 +2536,36 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
         });
 
     let skipped = skipped_note(too_large.into_inner(), not_text.into_inner(), unreadable.into_inner());
+    let (found, files) = (found.into_inner(), files.into_inner());
+    if files_only {
+        let file_counts = file_counts.into_inner().unwrap();
+        if file_counts.is_empty() {
+            return ToolOutcome::ok(match skipped {
+                Some(note) => format!("no matches\n{note}"),
+                None => "no matches".into(),
+            });
+        }
+        let (mut out, mut shown_files) = (String::new(), 0usize);
+        for (rel, count) in file_counts {
+            let entry = format!("{rel} ({count})\n");
+            if shown_files > 0 && out.len() + entry.len() > MAX_GREP_BYTES {
+                break;
+            }
+            out.push_str(&entry);
+            shown_files += 1;
+        }
+        if shown_files < files {
+            out.push_str(&format!(
+                "… the first {shown_files} of {files} matching files ({found} matches), by path; narrow it with path, glob or a more specific pattern\n"
+            ));
+        }
+        if let Some(note) = skipped {
+            out.push_str(&note);
+            out.push('\n');
+        }
+        return ToolOutcome::ok(out);
+    }
+
     let hits = hits.into_inner().unwrap();
     if hits.is_empty() {
         return ToolOutcome::ok(match skipped {
@@ -2213,16 +2573,51 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
             None => "no matches".into(),
         });
     }
-    let (mut out, mut current) = (String::new(), String::new());
-    for (rel, line_no, line) in hits {
-        if rel != current {
-            out.push_str(&format!("{rel}:\n"));
-            current = rel;
-        }
-        out.push_str(&format!("{line_no}: {line}\n"));
+    let mut by_file: BTreeMap<String, Vec<(usize, GrepHit)>> = BTreeMap::new();
+    for ((rel, line_no), hit) in hits {
+        by_file.entry(rel).or_default().push((line_no, hit));
     }
-    let (found, files) = (found.into_inner(), files.into_inner());
-    if found > MAX_GREP_RESULTS {
+    let (mut out, mut shown_matches, mut byte_truncated) = (String::new(), 0usize, false);
+    'render: for (rel, file_hits) in &by_file {
+        let mut lines: BTreeMap<usize, (bool, &str)> = BTreeMap::new();
+        for (line_no, hit) in file_hits {
+            for (ln, txt) in &hit.before {
+                lines.entry(*ln).or_insert((false, txt.as_str()));
+            }
+            for (ln, txt) in &hit.after {
+                lines.entry(*ln).or_insert((false, txt.as_str()));
+            }
+            lines.insert(*line_no, (true, hit.line.as_str()));
+        }
+        let (mut header_emitted, mut prev_ln) = (false, None::<usize>);
+        for (ln, (is_match, txt)) in lines {
+            let mut piece = String::new();
+            if !header_emitted {
+                piece.push_str(&format!("{rel}:\n"));
+            }
+            if context > 0 && prev_ln.is_some_and(|p| ln > p + 1) {
+                piece.push_str("--\n");
+            }
+            let sep = if is_match { ':' } else { '-' };
+            piece.push_str(&format!("{ln}{sep} {txt}\n"));
+            if shown_matches > 0 && out.len() + piece.len() > MAX_GREP_BYTES {
+                byte_truncated = true;
+                break 'render;
+            }
+            out.push_str(&piece);
+            header_emitted = true;
+            prev_ln = Some(ln);
+            if is_match {
+                shown_matches += 1;
+            }
+        }
+    }
+    if byte_truncated {
+        out.push_str(&format!(
+            "… output limit reached after {shown_matches} of {found} matches in {files} file{}; narrow it with path, glob, files_only=true, or a more specific pattern\n",
+            if files == 1 { "" } else { "s" }
+        ));
+    } else if found > MAX_GREP_RESULTS {
         out.push_str(&format!(
             "… the first {MAX_GREP_RESULTS} of {found} matches in {files} file{}, by path; narrow it with path, glob or a more specific pattern\n",
             if files == 1 { "" } else { "s" }
@@ -3343,14 +3738,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A file mixing CRLF and LF has no single ending to assume, and
-    /// read_file shows neither, so a multi-line edit stays exact and the
-    /// failure says why instead of pointing at a line that looks identical.
+    /// A file mixing CRLF and LF explains mixed line endings when a multi-line
+    /// miss cannot be matched uniquely (ambiguous or non-matching), while exact
+    /// matches still apply untouched.
     #[test]
     fn a_mixed_ending_file_stays_exact_and_the_miss_says_why() {
         let root = temp_project();
-        let original = "one\r\ntwo\nthree\r\n";
+        let original = "one\r\ntwo\nthree\r\none\r\ntwo\n";
         std::fs::write(root.join("mixed.txt"), original).unwrap();
+        // Ambiguous after CRLF normalization (2 occurrences, 0 exact) falls through to mixed-endings hint.
         let out = edit_file(&root, &json!({"path": "mixed.txt", "old_string": "one\ntwo", "new_string": "1\n2"}));
         assert!(!out.ok, "{}", out.output);
         assert!(out.output.contains("mixes CRLF and LF line endings"), "{}", out.output);
@@ -3358,7 +3754,97 @@ mod tests {
         // The text that does match exactly still edits, untouched otherwise.
         let out = edit_file(&root, &json!({"path": "mixed.txt", "old_string": "two\nthree", "new_string": "2\n3"}));
         assert!(out.ok, "{}", out.output);
-        assert_eq!(std::fs::read_to_string(root.join("mixed.txt")).unwrap(), "one\r\n2\n3\r\n");
+        assert_eq!(std::fs::read_to_string(root.join("mixed.txt")).unwrap(), "one\r\n2\n3\r\none\r\ntwo\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn edit_file_normalized_whitespace_and_crlf_fallback() {
+        let root = temp_project();
+
+        // 1. Trailing spaces/tabs mismatch on a unique block succeeds with note.
+        std::fs::write(root.join("ws.rs"), "fn alpha() {  \n    let x = 1;\t\n}\n").unwrap();
+        let out = edit_file(&root, &json!({
+            "path": "ws.rs",
+            "old_string": "fn alpha() {\n    let x = 1;\n}",
+            "new_string": "fn alpha() {\n    let x = 2;\n}"
+        }));
+        assert!(out.ok, "{}", out.output);
+        assert!(out.output.contains("(matched after normalizing whitespace/CRLF)"), "{}", out.output);
+        assert_eq!(std::fs::read_to_string(root.join("ws.rs")).unwrap(), "fn alpha() {\n    let x = 2;\n}\n");
+
+        // 2. Mixed-ending CRLF-dominant file matches LF old_string uniquely and preserves CRLF.
+        std::fs::write(root.join("mixed_crlf.txt"), "one\r\ntwo\nthree\r\n").unwrap();
+        let out = edit_file(&root, &json!({
+            "path": "mixed_crlf.txt",
+            "old_string": "one\ntwo",
+            "new_string": "1\n2"
+        }));
+        assert!(out.ok, "{}", out.output);
+        assert!(out.output.contains("(matched after normalizing whitespace/CRLF)"), "{}", out.output);
+        assert_eq!(std::fs::read_to_string(root.join("mixed_crlf.txt")).unwrap(), "1\r\n2\nthree\r\n");
+
+        // 3. LF file with CRLF old_string/new_string normalizes and preserves LF.
+        std::fs::write(root.join("lf.txt"), "one\ntwo\nthree\n").unwrap();
+        let out = edit_file(&root, &json!({
+            "path": "lf.txt",
+            "old_string": "one\r\ntwo",
+            "new_string": "1\r\n2"
+        }));
+        assert!(out.ok, "{}", out.output);
+        assert!(out.output.contains("(matched after normalizing whitespace/CRLF)"), "{}", out.output);
+        assert_eq!(std::fs::read_to_string(root.join("lf.txt")).unwrap(), "1\n2\nthree\n");
+
+        // 4. Ambiguous (>=2) normalized matches are refused without writing.
+        let ambig = "fn dup() {  \n    1\n}\nfn dup() {\t\n    1\n}\n";
+        std::fs::write(root.join("ambig.rs"), ambig).unwrap();
+        let out = edit_file(&root, &json!({
+            "path": "ambig.rs",
+            "old_string": "fn dup() {\n    1\n}",
+            "new_string": "fn dup() {\n    2\n}"
+        }));
+        assert!(!out.ok, "{}", out.output);
+        assert_eq!(std::fs::read_to_string(root.join("ambig.rs")).unwrap(), ambig);
+
+        // 5. Exact match is preferred over normalized fallback (no normalization note).
+        std::fs::write(root.join("exact.rs"), "fn f() {}\nfn f() {}  \n").unwrap();
+        let out = edit_file(&root, &json!({
+            "path": "exact.rs",
+            "old_string": "fn f() {}\n",
+            "new_string": "fn g() {}\n"
+        }));
+        assert!(out.ok, "{}", out.output);
+        assert!(!out.output.contains("normalizing"), "exact match must take primary path: {}", out.output);
+        assert_eq!(std::fs::read_to_string(root.join("exact.rs")).unwrap(), "fn g() {}\nfn f() {}  \n");
+
+        // 6. Leading indentation mismatch is never normalized away.
+        std::fs::write(root.join("lead.rs"), "    fn indented() {}\n").unwrap();
+        let out = edit_file(&root, &json!({
+            "path": "lead.rs",
+            "old_string": "fn indented() {}  ",
+            "new_string": "fn changed() {}"
+        }));
+        assert!(!out.ok, "{}", out.output);
+
+        // 7. Whitespace-only old_string never uses normalized fallback.
+        std::fs::write(root.join("blank.txt"), "a\n   \nb\n").unwrap();
+        let out = edit_file(&root, &json!({
+            "path": "blank.txt",
+            "old_string": "  \t ",
+            "new_string": "x"
+        }));
+        assert!(!out.ok, "{}", out.output);
+
+        // 8. replace_all does not use normalized fallback.
+        std::fs::write(root.join("all.txt"), "line  \nother\n").unwrap();
+        let out = edit_file(&root, &json!({
+            "path": "all.txt",
+            "old_string": "line\nother",
+            "new_string": "new\nother",
+            "replace_all": true
+        }));
+        assert!(!out.ok, "{}", out.output);
+
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3928,6 +4414,111 @@ mod tests {
             assert_eq!(grep_tool(&root, &json!({"pattern": "beta"})).output, first);
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn grep_files_only_context_hunks_and_byte_cap() {
+        let root = temp_project();
+        std::fs::write(
+            root.join("ctx.txt"),
+            "L1\nL2\nHIT_A\nL4\nHIT_B\nL6\nL7\nL8\nL9\nL10\nHIT_C\nL12\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("other.txt"), "HIT_X\nnope\nHIT_Y\n").unwrap();
+
+        // 1. files_only returns sorted relative paths with counts.
+        let out = grep_tool(&root, &json!({"pattern": "HIT_", "files_only": true}));
+        assert!(out.ok, "{}", out.output);
+        assert_eq!(out.output, "ctx.txt (3)\nother.txt (2)\n");
+
+        // 2. context=1 deduplicates overlapping ranges (L4 between HIT_A and HIT_B) and separates disjoint hunks with `--`.
+        let out = grep_tool(&root, &json!({"pattern": "HIT_", "path": "ctx.txt", "context": 1}));
+        assert!(out.ok, "{}", out.output);
+        assert_eq!(
+            out.output,
+            "ctx.txt:\n2- L2\n3: HIT_A\n4- L4\n5: HIT_B\n6- L6\n--\n10- L10\n11: HIT_C\n12- L12\n"
+        );
+
+        // 3. context is clamped to MAX_GREP_CONTEXT (5): passing 99 does not panic or exceed 5 lines before/after.
+        let out_hi = grep_tool(&root, &json!({"pattern": "HIT_C", "path": "ctx.txt", "context": 99}));
+        assert!(out_hi.ok, "{}", out_hi.output);
+        assert!(out_hi.output.contains("6- L6\n"), "5 lines before line 11: {}", out_hi.output);
+        assert!(!out_hi.output.contains("5- HIT_B\n"), "clamped at 5 lines before: {}", out_hi.output);
+
+        // 4. MAX_GREP_BYTES bounds long match bursts cleanly with truncation trailer.
+        let wide = format!("MATCH {}\n", "w".repeat(280));
+        std::fs::write(root.join("wide.txt"), wide.repeat(60)).unwrap();
+        let out = grep_tool(&root, &json!({"pattern": "MATCH", "path": "wide.txt"}));
+        assert!(out.ok, "{}", out.output);
+        let (body, trailer) = out.output.trim_end_matches('\n').rsplit_once('\n').unwrap();
+        assert!(body.len() <= MAX_GREP_BYTES, "body {} > {MAX_GREP_BYTES}", body.len());
+        assert!(trailer.contains("output limit reached after"), "{trailer}");
+        assert!(trailer.contains("of 60 matches in 1 file"), "{trailer}");
+        assert!(trailer.contains("files_only=true"), "{trailer}");
+
+        // 5. files_only also respects MAX_GREP_BYTES.
+        let dir = root.join("many_files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "f".repeat(120);
+        for i in 0..120 {
+            std::fs::write(dir.join(format!("m_{i:03}_{pad}.txt")), "ZING\n").unwrap();
+        }
+        let out = grep_tool(&root, &json!({"pattern": "ZING", "path": "many_files", "files_only": true}));
+        assert!(out.ok, "{}", out.output);
+        let (body, trailer) = out.output.trim_end_matches('\n').rsplit_once('\n').unwrap();
+        assert!(body.len() <= MAX_GREP_BYTES, "files_only body {} > {MAX_GREP_BYTES}", body.len());
+        assert!(trailer.contains("of 120 matching files (120 matches)"), "{trailer}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn collect_file_hits_streams_without_context_and_captures_overlapping_context() {
+        let re = regex::Regex::new("MATCH").unwrap();
+
+        // context == 0 counts every match in the file while retaining only MAX_GREP_RESULTS hits with empty context.
+        let mut many = String::new();
+        for i in 1..=300 {
+            if i % 4 == 0 {
+                many.push_str(&format!("  MATCH line {i}  \n"));
+            } else {
+                many.push_str(&format!("filler {i}\n"));
+            }
+        }
+        let (found0, hits0) = collect_file_hits(&many, &re, 0);
+        assert_eq!(found0, 75);
+        assert_eq!(hits0.len(), MAX_GREP_RESULTS);
+        assert_eq!(hits0[0].0, 4);
+        assert_eq!(hits0[0].1.line, "MATCH line 4");
+        assert!(hits0[0].1.before.is_empty() && hits0[0].1.after.is_empty());
+        assert_eq!(hits0[MAX_GREP_RESULTS - 1].0, MAX_GREP_RESULTS * 4);
+
+        // context > 0 captures start/end boundaries, overlapping matches, and after-context on the 50th kept hit.
+        let sample = "MATCH first\nb\nc\nd\nMATCH mid1\nf\nMATCH mid2\nh\ni\nMATCH last\n";
+        let (found2, hits2) = collect_file_hits(sample, &re, 2);
+        assert_eq!(found2, 4);
+        assert_eq!(hits2[0].0, 1);
+        assert!(hits2[0].1.before.is_empty());
+        assert_eq!(hits2[0].1.after, vec![(2, "b".into()), (3, "c".into())]);
+        assert_eq!(hits2[1].0, 5);
+        assert_eq!(hits2[1].1.before, vec![(3, "c".into()), (4, "d".into())]);
+        assert_eq!(hits2[1].1.after, vec![(6, "f".into()), (7, "MATCH mid2".into())]);
+        assert_eq!(hits2[2].0, 7);
+        assert_eq!(hits2[2].1.before, vec![(5, "MATCH mid1".into()), (6, "f".into())]);
+        assert_eq!(hits2[2].1.after, vec![(8, "h".into()), (9, "i".into())]);
+        assert_eq!(hits2[3].0, 10);
+        assert_eq!(hits2[3].1.before, vec![(8, "h".into()), (9, "i".into())]);
+        assert!(hits2[3].1.after.is_empty());
+
+        let (found_capped, hits_capped) = collect_file_hits(&many, &re, 2);
+        assert_eq!(found_capped, 75);
+        assert_eq!(hits_capped.len(), MAX_GREP_RESULTS);
+        let (last_ln, last_hit) = &hits_capped[MAX_GREP_RESULTS - 1];
+        assert_eq!(*last_ln, MAX_GREP_RESULTS * 4);
+        assert_eq!(
+            last_hit.after,
+            vec![(last_ln + 1, format!("filler {}", last_ln + 1)), (last_ln + 2, format!("filler {}", last_ln + 2))]
+        );
     }
 
     /// The extension surface lives in dot-directories. A search that skips
@@ -5715,6 +6306,28 @@ mod tests {
     }
 
     #[test]
+    fn list_dir_caps_output_bytes_with_remaining_count() {
+        let root = temp_project();
+        let dir = root.join("wide");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "a".repeat(120);
+        for i in 0..120 {
+            std::fs::write(dir.join(format!("entry_{i:03}_{pad}.txt")), "x").unwrap();
+        }
+        let out = list_dir(&root, &json!({"path": "wide"}));
+        assert!(out.ok, "{}", out.output);
+        let (body, trailer) = out.output.rsplit_once('\n').expect("truncation trailer");
+        assert!(body.len() <= MAX_LIST_DIR_BYTES, "body {} > {MAX_LIST_DIR_BYTES}", body.len());
+        let shown = body.lines().count();
+        assert!(shown > 0 && shown < 120, "shown={shown}");
+        assert_eq!(
+            trailer,
+            format!("… {} more entries not shown (use glob to find specific files)", 120 - shown)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn an_exact_edit_preserves_surrounding_indentation() {
         let root = std::env::temp_dir().join(format!("openmax-edit-fuzzy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -5857,12 +6470,12 @@ mod tests {
         assert!(!out.ok, "{}", out.output);
         assert!(out.output.contains("Leading indentation differs."), "{}", out.output);
 
-        std::fs::write(root.join("trail.rs"), "fn trail() {  \n    let unique_trail_anchor = 3;\n").unwrap();
+        std::fs::write(root.join("trail.rs"), "fn trail() {  \n    let unique_trail_anchor = 3;\n    let extra = 1;\n").unwrap();
         let out = edit_file(
             &root,
             &json!({
                 "path": "trail.rs",
-                "old_string": "fn trail() {\n    let unique_trail_anchor = 3;",
+                "old_string": "fn trail() {\n    let unique_trail_anchor = 3;\n    let extra = 2;",
                 "new_string": "fn trail() {}"
             }),
         );
@@ -6148,7 +6761,7 @@ mod tests {
         let (floor, ceiling) = (cap_for(None, None), cap_for(None, Some(usize::MAX)));
         let formula = |tokens: usize| (tokens * 3 / 8).clamp(floor, ceiling);
         assert!(floor < ceiling, "{floor} {ceiling}");
-        for (window, regime) in [(32_768, "floor"), (65_536, "between"), (131_072, "ceiling"), (1_000_000, "ceiling")] {
+        for (window, regime) in [(32_768, "floor"), (49_152, "between"), (65_536, "ceiling"), (1_000_000, "ceiling")] {
             let cap = cap_for(None, Some(window));
             assert_eq!(cap, formula(window), "a {window}-token window");
             let expected = match regime {
@@ -6158,7 +6771,7 @@ mod tests {
             };
             assert_eq!(cap, expected, "a {window}-token window sits at the {regime}");
         }
-        assert!(floor < cap_for(None, Some(65_536)) && cap_for(None, Some(65_536)) < ceiling);
+        assert!(floor < cap_for(None, Some(49_152)) && cap_for(None, Some(49_152)) < ceiling);
         let docs = configuration_doc();
         let documented = format!("three eighths of a byte per token of `context_tokens`, between {floor} and {ceiling}");
         assert!(docs.contains(&documented), "docs/configuration.md does not say {documented}");
@@ -6209,8 +6822,12 @@ mod tests {
         assert_eq!(set(1_000).read_bytes(), MAX_READ_BYTES);
         assert_eq!(set(usize::MAX).read_bytes(), large.command_bytes);
         let line = format!("{}\n", "r".repeat(59));
-        let rows = (MAX_READ_BYTES + large.command_bytes) / 2 / (line.len() + 5);
-        assert!(rows < MAX_READ_LINES, "{rows}");
+        let (mut rows, mut bytes) = (0usize, 0usize);
+        while bytes <= MAX_READ_BYTES {
+            rows += 1;
+            bytes += format!("{rows} {line}").len();
+        }
+        assert!(bytes <= large.command_bytes && rows < MAX_READ_LINES, "{rows} {bytes}");
         std::fs::write(root.join("docs/mid.txt"), line.repeat(rows)).unwrap();
         let (args, data) = (json!({"path": "docs/mid.txt"}), root.join("data"));
         let read = |caps| execute("read_file", &args, &data, &root, caps, Arc::new(CancelToken::default()));
@@ -6355,6 +6972,123 @@ mod tests {
         let lines: Vec<&str> = out.output.lines().collect();
         assert_eq!((out.ok, lines[0], lines[9], lines[11]), (true, "1   line 1", "10   line 10", "12   line 12"));
         assert_eq!(out.output.len(), text.len() + 9 * 2 + 3 * 3, "each line adds its digits and one space");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_cache_dedups_unchanged_text_skips_images_and_respects_invalidation_and_clear() {
+        let root = temp_project();
+        let file = root.join("docs/cached.txt");
+        std::fs::write(&file, "line one\nline two\n").unwrap();
+        let args = json!({"path": "docs/cached.txt"});
+        let mut cache = ReadCache::new(&root);
+
+        // First read misses lookup and populates cache on observe.
+        assert!(cache.lookup("read_file", &args).is_none());
+        let mut first = read_file(&root, &args);
+        assert!(first.ok);
+        cache.observe("read_file", &args, &mut first, false);
+        assert_eq!(first.output, "1 line one\n2 line two\n");
+
+        // Second identical read hits with compact stub.
+        let hit = cache.lookup("read_file", &args).expect("unchanged read must hit cache");
+        assert!(hit.ok);
+        assert_eq!(
+            hit.output,
+            "[unchanged: docs/cached.txt (lines 1-2) is already in context above; edit directly or pass a different offset/limit]"
+        );
+
+        // External write changing length/mtime misses lookup automatically.
+        std::fs::write(&file, "line one\nline two\nline three\n").unwrap();
+        assert!(cache.lookup("read_file", &args).is_none(), "modified file must miss");
+        let mut refreshed = read_file(&root, &args);
+        cache.observe("read_file", &args, &mut refreshed, false);
+        assert!(cache.lookup("read_file", &args).is_some());
+
+        // Compaction cut (`clear`) resets cache so next read returns full content.
+        cache.clear();
+        assert!(cache.lookup("read_file", &args).is_none(), "clear must drop all cached reads");
+
+        // Image reads are never cached or deduplicated.
+        let mut img_out = ToolOutcome {
+            ok: true,
+            output: "docs/cached.txt: image/png, 1x1, 10 bytes, shown to you as an image".into(),
+            images: vec![crate::types::Image { mime: "image/png".into(), data: "AA==".into(), width: 1, height: 1 }],
+            ..ToolOutcome::default()
+        };
+        cache.observe("read_file", &args, &mut img_out, false);
+        assert!(cache.lookup("read_file", &args).is_none(), "image reads must never be cached");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_cache_invalidates_on_same_size_same_mtime_external_edit() {
+        let root = temp_project();
+        let file = root.join("docs/same.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+        let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let args = json!({"path": "docs/same.txt"});
+        let mut cache = ReadCache::new(&root);
+
+        let mut first = read_file(&root, &args);
+        assert!(first.ok);
+        cache.observe("read_file", &args, &mut first, false);
+        assert!(cache.lookup("read_file", &args).is_some());
+
+        // Overwrite with equal-length bytes and restore the exact prior mtime.
+        std::fs::write(&file, "omega\n").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(orig_mtime).unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(meta.len(), 6);
+        assert_eq!(meta.modified().unwrap(), orig_mtime);
+
+        assert!(
+            cache.lookup("read_file", &args).is_none(),
+            "same-size, same-mtime external edit must invalidate ReadCache"
+        );
+        let mut refreshed = read_file(&root, &args);
+        assert_eq!(refreshed.output, "1 omega\n");
+        cache.observe("read_file", &args, &mut refreshed, false);
+        assert!(cache.lookup("read_file", &args).is_some(), "refreshed read should re-cache");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_cache_does_not_poison_on_concurrent_modification_before_observe() {
+        let root = temp_project();
+        let file = root.join("docs/racy.txt");
+        let args = json!({"path": "docs/racy.txt"});
+        let mut cache = ReadCache::new(&root);
+
+        // 1. Read v1, then a background writer changes the file to v2 before observe runs.
+        std::fs::write(&file, "version 1\n").unwrap();
+        let mut stale = read_file(&root, &args);
+        assert_eq!(stale.output, "1 version 1\n");
+        std::fs::write(&file, "version 2\n").unwrap();
+        cache.observe("read_file", &args, &mut stale, false);
+        assert!(
+            cache.lookup("read_file", &args).is_none(),
+            "stale read observed after concurrent write must not cache under the new file"
+        );
+
+        // 2. Two batch reads spanning a concurrent edit: r1 read v2, writer changed to v3, r2 read v3.
+        let mut r1 = read_file(&root, &args);
+        assert_eq!(r1.output, "1 version 2\n");
+        std::fs::write(&file, "version 3\n").unwrap();
+        let mut r2 = read_file(&root, &args);
+        assert_eq!(r2.output, "1 version 3\n");
+        cache.observe("read_file", &args, &mut r1, false);
+        cache.observe("read_file", &args, &mut r2, false);
+        assert_eq!(r2.output, "1 version 3\n", "newer read must not be collapsed into a stale stub");
+        let (canon, stamp, _) = cache.lookup_stamped("read_file", &args).expect("v3 read should be cached");
+        assert!(file_matches_stamp(&canon, stamp));
+
+        // 3. Queued batch lookup re-check detects external edit before returning the cached stub.
+        std::fs::write(&file, "version 4\n").unwrap();
+        assert!(!file_matches_stamp(&canon, stamp), "pre-dispatch stamp recheck must miss after external edit");
+
         let _ = std::fs::remove_dir_all(root);
     }
 

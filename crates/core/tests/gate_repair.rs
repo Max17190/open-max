@@ -295,6 +295,7 @@ async fn two_gates_that_cannot_start_never_block_each_others_repair() {
         call("second-manifest", "write_file", manifest("second")),
         call("still-blocked", "bash", serde_json::json!({ "command": "echo hi" })),
         text("repaired"),
+        text("repaired confirmed"),
         call("after", "bash", serde_json::json!({ "command": "echo hi" })),
         text("done"),
     ])

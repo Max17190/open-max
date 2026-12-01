@@ -495,3 +495,223 @@ async fn control_plane_salient_tips_and_shallow_validation_in_turn_loop() {
     assert_eq!(count_note(&|t| t == UNVERIFIED_EDIT_NOTE), 1);
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_verify_clears_it() {
+    let dir = std::env::temp_dir().join(format!("omx-closing-m11-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "v1\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    // Turn 1 (Bug B): 3 rounds of file edits with zero bash calls -> triggers UNVERIFIED_EDIT_NOTE.
+    // Turn 2 (Bug A): bash edit (`sed -i` / `echo >`) without subsequent test -> triggers UNVERIFIED_EDIT_NOTE.
+    // Turn 3 (Compound): `echo > a.txt && true` verifies in same bash call -> stays silent.
+    let (url, bodies) = recording_endpoint(vec![
+        // Turn 1
+        call("t1_1", "read_file", json!({ "path": "a.txt" })),
+        call("t1_2", "edit_file", json!({ "path": "a.txt", "old_string": "v1", "new_string": "v2" })),
+        call("t1_3", "edit_file", json!({ "path": "a.txt", "old_string": "v2", "new_string": "v3" })),
+        text("done without testing"),
+        call("t1_4", "bash", json!({ "command": "true" })),
+        text("verified t1"),
+        // Turn 2
+        call("t2_1", "read_file", json!({ "path": "a.txt" })),
+        call("t2_2", "read_file", json!({ "path": "a.txt", "offset": 1, "limit": 5 })),
+        call("t2_3", "bash", json!({ "command": "echo v4 > a.txt" })),
+        text("done after bash edit"),
+        text("confirmed t2"),
+        // Turn 3
+        call("t3_1", "read_file", json!({ "path": "a.txt" })),
+        call("t3_2", "read_file", json!({ "path": "a.txt", "offset": 1, "limit": 5 })),
+        call("t3_3", "bash", json!({ "command": "echo v5 > a.txt && true" })),
+        text("edited and verified in one call"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let e1 = drive_turn(&core, &mut rx, &id, &project, "turn 1").await;
+    let e2 = drive_turn(&core, &mut rx, &id, &project, "turn 2").await;
+    let e3 = drive_turn(&core, &mut rx, &id, &project, "turn 3").await;
+    let reqs = bodies.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir);
+
+    let has_edit_note = |ev: &[AgentEvent]| {
+        ev.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE))
+    };
+    assert_eq!(reqs, 15, "turn 1 (6) + turn 2 (5) + turn 3 (4) = 15 requests");
+    assert!(has_edit_note(&e1), "silent edit turn with no bash must emit closing check");
+    assert!(has_edit_note(&e2), "pure bash edit without verification must emit closing check");
+    assert!(!has_edit_note(&e3), "compound bash edit && check must stay silent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
+    let dir = std::env::temp_dir().join(format!("omx-read-dedup-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    std::fs::write(project.join("b.txt"), "one\ntwo\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let batch_calls = |items: &[(&str, &str, Value)]| -> Value {
+        let calls: Vec<Value> = items
+            .iter()
+            .map(|(id, name, args)| {
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": args.to_string() }
+                })
+            })
+            .collect();
+        json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "", "tool_calls": calls },
+                "finish_reason": "tool_calls"
+            }]
+        })
+    };
+
+    let (url, bodies) = recording_endpoint(vec![
+        // 1. Initial read of a.txt -> full text.
+        call("r1", "read_file", json!({ "path": "a.txt" })),
+        // 2. Repeated unchanged read of a.txt -> compact stub.
+        call("r2", "read_file", json!({ "path": "a.txt" })),
+        // 3. Different offset/limit on a.txt -> full text for that window.
+        call("r3", "read_file", json!({ "path": "a.txt", "offset": 2, "limit": 2 })),
+        // 4. Inspect bash does NOT invalidate ReadCache.
+        call("b_ls", "bash", json!({ "command": "ls -la" })),
+        call("r4", "read_file", json!({ "path": "a.txt" })),
+        // 5. Edit a.txt invalidates a.txt -> next read returns fresh content.
+        call("e1", "edit_file", json!({ "path": "a.txt", "old_string": "beta", "new_string": "BETA" })),
+        call("r5", "read_file", json!({ "path": "a.txt" })),
+        // 6. Batch containing already-cached a.txt AND two duplicate reads of b.txt.
+        batch_calls(&[
+            ("br_a", "read_file", json!({ "path": "a.txt" })),
+            ("br_b1", "read_file", json!({ "path": "b.txt" })),
+            ("br_b2", "read_file", json!({ "path": "b.txt" })),
+        ]),
+        // 7. Non-inspect bash invalidates entire cache -> next read of b.txt returns full text.
+        call("b_chk", "bash", json!({ "command": "true" })),
+        call("r6", "read_file", json!({ "path": "b.txt" })),
+        text("all done"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let _ = drive_turn(&core, &mut rx, &id, &project, "test read dedup").await;
+    let reqs: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(dir);
+
+    let last_msgs = reqs.last().unwrap()["messages"].as_array().unwrap();
+    let reply = |call_id: &str| -> &str {
+        last_msgs
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+
+    assert_eq!(reply("r1"), "1 alpha\n2 beta\n3 gamma\n");
+    assert_eq!(
+        reply("r2"),
+        "[unchanged: a.txt (lines 1-3) is already in context above; edit directly or pass a different offset/limit]"
+    );
+    assert_eq!(reply("r3"), "2 beta\n3 gamma\n");
+    assert!(reply("r4").starts_with("[unchanged: a.txt (lines 1-3)"), "inspect bash must keep cache: {}", reply("r4"));
+    assert_eq!(reply("r5"), "1 alpha\n2 BETA\n3 gamma\n", "edit must invalidate cache");
+    assert!(reply("br_a").starts_with("[unchanged: a.txt (lines 1-3)"), "batch hit on cached a.txt: {}", reply("br_a"));
+    assert_eq!(reply("br_b1"), "1 one\n2 two\n", "first batch read of b.txt returns full text");
+    assert_eq!(
+        reply("br_b2"),
+        "[unchanged: b.txt (lines 1-2) is already in context above; edit directly or pass a different offset/limit]",
+        "duplicate read in same batch returns stub"
+    );
+    assert_eq!(reply("r6"), "1 one\n2 two\n", "non-inspect bash must clear cache");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_compaction_reread_returns_full_contents_again() {
+    let dir = std::env::temp_dir().join(format!("omx-read-compact-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    let big: String = (1..=200).map(|i| format!("line_{i:03} {}\n", "x".repeat(45))).collect();
+    std::fs::write(project.join("a.txt"), "keep me\n").unwrap();
+    for i in 1..=4 {
+        std::fs::write(project.join(format!("big{i}.txt")), &big).unwrap();
+    }
+    let project = project.canonicalize().unwrap();
+
+    // Small context window (12288) triggers one clean compaction after reading big1..big4
+    // (protected tail big3+big4 stays well under budget), clearing ReadCache so reading
+    // a.txt again after the cut returns full contents.
+    let (url, bodies) = recording_endpoint(vec![
+        call("r_a1", "read_file", json!({ "path": "a.txt" })),
+        call("r_a2", "read_file", json!({ "path": "a.txt" })),
+        call("r_b1", "read_file", json!({ "path": "big1.txt" })),
+        call("r_b2", "read_file", json!({ "path": "big2.txt" })),
+        call("r_b3", "read_file", json!({ "path": "big3.txt" })),
+        call("r_b4", "read_file", json!({ "path": "big4.txt" })),
+        // Compaction notes reply (plain text)
+        text("Changed: none. Open: re-read a.txt."),
+        call("r_a3", "read_file", json!({ "path": "a.txt" })),
+        text("done"),
+    ])
+    .await;
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("settings.json"),
+        json!({
+            "base_url": url,
+            "model": "scripted",
+            "approval_mode": "auto",
+            "context_tokens": 12288,
+            "max_tokens": 1024
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("trust.json"),
+        json!({ "version": 1, "projects": [project.to_string_lossy()] }).to_string(),
+    )
+    .unwrap();
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "read and compact").await;
+    let reqs: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })),
+        "turn must have compacted to test post-compaction cache clear"
+    );
+    let reply_in = |req_idx: usize, call_id: &str| -> Option<String> {
+        reqs[req_idx]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            .and_then(|m| m["content"].as_str())
+            .map(str::to_string)
+    };
+    assert_eq!(reply_in(1, "r_a1").as_deref(), Some("1 keep me\n"));
+    assert!(
+        reply_in(2, "r_a2").as_deref().is_some_and(|s| s.starts_with("[unchanged: a.txt (line 1)")),
+        "pre-compaction repeat must dedup: {:?}",
+        reply_in(2, "r_a2")
+    );
+    let last_idx = reqs.len() - 1;
+    assert_eq!(
+        reply_in(last_idx, "r_a3").as_deref(),
+        Some("1 keep me\n"),
+        "post-compaction read must return full contents again"
+    );
+}

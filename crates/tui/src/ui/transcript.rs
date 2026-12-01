@@ -2007,8 +2007,7 @@ impl Transcript {
             return None;
         }
         let mut parts = Vec::new();
-        for block_index in start.block..=end.block {
-            let block = &self.blocks[block_index];
+        for (block_index, block) in self.blocks.iter().enumerate().take(end.block + 1).skip(start.block) {
             let (from, to) = covered_chars(start, end, block_index, block.selectable_chars);
             // A block the selection covers whole may never have been hit or
             // painted, so it has no text built.
@@ -2409,8 +2408,8 @@ fn for_each_grapheme(text: &str, mut f: impl FnMut(usize, Grapheme<'_>)) {
 /// Length of the ASCII at the start of `bytes`, found eight bytes at a time.
 fn ascii_prefix(bytes: &[u8]) -> usize {
     let mut at = 0;
-    for word in bytes.chunks_exact(8) {
-        if u64::from_ne_bytes(word.try_into().unwrap_or_default()) & 0x8080_8080_8080_8080 != 0 {
+    for &word in bytes.as_chunks::<8>().0 {
+        if u64::from_ne_bytes(word) & 0x8080_8080_8080_8080 != 0 {
             break;
         }
         at += 8;
@@ -2436,16 +2435,16 @@ fn ascii_run_cells(bytes: &[u8]) -> usize {
     // Bytes of `word` (each under 0x80) equal to `byte`: adding 0x7f sets a
     // byte's high bit unless it was zero, and no sum carries into the next.
     let equal = |word: u64, byte: u8| 8 - (((word ^ (ONES * u64::from(byte))) + ONES * 0x7f) & HIGH).count_ones();
-    let mut words = bytes.chunks_exact(8);
+    let (words, remainder) = bytes.as_chunks::<8>();
     let mut cells = 0u32;
-    for word in &mut words {
-        let word = u64::from_ne_bytes(word.try_into().unwrap_or_default());
+    for &word in words {
+        let word = u64::from_ne_bytes(word);
         // A byte of 0x20 or more paints one cell, but DEL paints none and a
         // tab paints `TAB_WIDTH`.
         let printable = ((word + ONES * 0x60) & HIGH).count_ones();
         cells += printable - equal(word, 0x7f) + equal(word, b'\t') * TAB_WIDTH as u32;
     }
-    let rest: u32 = words.remainder().iter().map(|&byte| ascii_cells(byte) as u32).sum();
+    let rest: u32 = remainder.iter().map(|&byte| ascii_cells(byte) as u32).sum();
     (cells + rest) as usize
 }
 

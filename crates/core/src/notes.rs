@@ -327,7 +327,8 @@ pub(crate) async fn narrate_approval_policy(
 /// Tracks consecutive byte-identical iterations and appends [`repeated_result_note`] from #3.
 #[derive(Default)]
 pub(crate) struct RepeatTracker {
-    last: Option<u64>,
+    last_calls: Option<u64>,
+    last_replies: Vec<u64>,
     streak: usize,
 }
 
@@ -343,13 +344,35 @@ impl RepeatTracker {
             call.function.name.hash(&mut h);
             call.function.arguments.hash(&mut h);
         }
-        let replies = messages.iter().rev().take(calls.len()).take_while(|m| m.role == "tool");
-        for reply in replies {
-            reply.content.hash(&mut h);
+        let calls_sig = h.finish();
+        let mut replies: Vec<&ChatMessage> =
+            messages.iter().rev().take(calls.len()).take_while(|m| m.role == "tool").collect();
+        replies.reverse();
+        let hashes: Vec<u64> = replies
+            .iter()
+            .map(|r| {
+                let mut rh = std::collections::hash_map::DefaultHasher::new();
+                r.content.hash(&mut rh);
+                rh.finish()
+            })
+            .collect();
+        let unchanged_read = |call: &ToolCall, msg: &ChatMessage| {
+            call.function.name == "read_file"
+                && msg.content.as_deref().is_some_and(|c| c.starts_with(crate::tools::UNCHANGED_READ_PREFIX))
+        };
+        let same = self.last_calls == Some(calls_sig)
+            && self.last_replies.len() == hashes.len()
+            && hashes
+                .iter()
+                .enumerate()
+                .all(|(i, &rh)| rh == self.last_replies[i] || calls.get(i).is_some_and(|c| unchanged_read(c, replies[i])));
+        if same {
+            self.streak += 1;
+        } else {
+            self.streak = 1;
+            self.last_calls = Some(calls_sig);
+            self.last_replies = hashes;
         }
-        let key = h.finish();
-        self.streak = if self.last == Some(key) { self.streak + 1 } else { 1 };
-        self.last = Some(key);
         self.streak
     }
 
@@ -498,8 +521,6 @@ impl FailureStreak {
 struct ClosingState {
     executed_rounds: usize,
     round_executed: bool,
-    /// True once a non-shallow bash command ran (pure inspection turns stay silent).
-    ran_check_bash: bool,
     edited_ever: bool,
     edited_since_bash: bool,
     passed_after_edit: bool,
@@ -548,14 +569,17 @@ impl<'a> ClosingCheck<'a> {
                         st.non_failfast_noted = true;
                         st.pending_notes.push(NON_FAILFAST_NOTE.into());
                     }
-                    if !cmd.is_some_and(|c| crate::compaction::is_inspect_cmd(c, false)) {
-                        st.ran_check_bash = true;
+                    let (bash_edited, bash_checked) =
+                        cmd.map_or((false, true), crate::compaction::classify_bash_for_closing);
+                    if bash_edited {
+                        (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
+                    }
+                    if bash_checked {
                         (st.edited_since_bash, st.last_bash_failed) = (false, false);
                         st.passed_after_edit |= st.edited_ever;
                     }
                 } else {
                     let empty_exit_one = output.strip_prefix("exit code 1\n").is_some_and(|r| matches!(r.trim(), "" | "(no output)"));
-                    st.ran_check_bash = true;
                     if !(empty_exit_one && st.passed_after_edit && !st.edited_since_bash) {
                         (st.edited_since_bash, st.last_bash_failed, st.passed_after_edit) = (false, true, false);
                     }
@@ -601,7 +625,7 @@ impl<'a> ClosingCheck<'a> {
         if st.asked || ro || st.executed_rounds < 3 || iter + 1 >= max {
             return None;
         }
-        let note = if st.ran_check_bash && st.edited_since_bash {
+        let note = if st.edited_ever && st.edited_since_bash {
             "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]"
         } else if st.last_bash_failed {
             "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]"
@@ -1280,15 +1304,23 @@ mod tests {
     }
 
     #[test]
-    fn closing_check_requires_prior_bash_and_ignores_meta_paths() {
+    fn closing_check_catches_unverified_edits_without_prior_bash_and_ignores_meta_paths() {
         let root = Path::new("/repo");
-        let mut check = ClosingCheck::new(root);
+        // Pure edits with >= 3 executed rounds and NO prior bash still trigger the closing check (Bug B).
+        let mut no_bash = ClosingCheck::new(root);
         for _ in 0..3 {
-            rec(&mut check, "write_file", true, false, Some("notes.md"), false);
-            check.end_round(false);
+            rec(&mut no_bash, "write_file", true, false, Some("notes.md"), false);
+            no_bash.end_round(false);
         }
-        assert_eq!(check.note_if_due(3, 10, false), None, "edits without any bash check stay silent");
+        let note = no_bash.note_if_due(3, 10, false).expect("edits without any bash check must trigger closing check");
+        assert_eq!(
+            note,
+            "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]"
+        );
+        assert_eq!(no_bash.note_if_due(4, 10, false), None, "does not fire a second time");
 
+        // Meta writes and failed edits stay silent, even across >= 3 rounds.
+        let mut check = ClosingCheck::new(root);
         rec(&mut check, "bash", true, false, None, false);
         check.end_round(false);
         rec(&mut check, "write_file", true, false, Some(".openmax/tools/wordfreq.toml"), false);
@@ -1307,6 +1339,59 @@ mod tests {
             "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]"
         );
         assert_eq!(check.note_if_due(8, 10, false), None, "does not fire a second time");
+    }
+
+    #[test]
+    fn closing_check_handles_bash_edits_and_compound_edit_then_check() {
+        let root = Path::new("/repo");
+        // Bug A: pure bash workspace edits (`sed -i`, heredoc `cat > file`, `echo > file`) count as unverified edits.
+        for edit_cmd in [
+            "sed -i 's/old/new/' a.py",
+            "cat > a.py <<'EOF'\nx = 1\nEOF",
+            "echo x > a.txt",
+            "python3 - <<'EOF'\nopen('a.py', 'w').write('x=1')\nEOF",
+            "sed -i 's/old/new/' a.py && cat a.py",
+            "sed -i 's/old/new/' a.py || pytest",
+            "pytest && sed -i 's/old/new/' a.py",
+        ] {
+            let mut check = ClosingCheck::new(root);
+            check.record("read_file", &serde_json::json!({"path": "a.py"}), true, true, "1 old\n", 0);
+            check.end_round(false);
+            check.record("read_file", &serde_json::json!({"path": "b.py"}), true, true, "1 ok\n", 0);
+            check.end_round(false);
+            check.record("bash", &serde_json::json!({"command": edit_cmd}), true, true, "ok", 0);
+            check.end_round(false);
+            let note = check.note_if_due(3, 10, false).unwrap_or_else(|| panic!("bash edit must trigger closing check: {edit_cmd}"));
+            assert!(note.contains("files were edited after the last command check"), "{edit_cmd}: {note}");
+        }
+
+        // Compound bash command that edits AND verifies (`edit && test` / heredoc + `pytest` / saved test log) counts as verified.
+        for verified_cmd in [
+            "sed -i 's/old/new/' a.py && pytest",
+            "sed -i 's/old/new/' a.py && cargo test > test.log",
+            "cat > a.py <<'EOF'\nx = 1\nEOF\npytest",
+            "cat > a.py <<'EOF' && pytest\nx = 1\nEOF",
+            "python3 - <<'EOF'\nopen('a.py', 'w').write('x=1')\nEOF\npytest",
+        ] {
+            let mut check = ClosingCheck::new(root);
+            check.record("read_file", &serde_json::json!({"path": "a.py"}), true, true, "1 old\n", 0);
+            check.end_round(false);
+            check.record("read_file", &serde_json::json!({"path": "b.py"}), true, true, "1 ok\n", 0);
+            check.end_round(false);
+            check.record("bash", &serde_json::json!({"command": verified_cmd}), true, true, "ok", 0);
+            check.end_round(false);
+            assert_eq!(check.note_if_due(3, 10, false), None, "compound edit+check must stay silent: {verified_cmd}");
+        }
+
+        // Edit followed by a passing test command that redirects output to a log file stays verified.
+        let mut log_check = ClosingCheck::new(root);
+        log_check.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 ok\n", 0);
+        log_check.end_round(false);
+        log_check.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "ok", 0);
+        log_check.end_round(false);
+        log_check.record("bash", &serde_json::json!({"command": "cargo test > test.log"}), true, true, "ok", 0);
+        log_check.end_round(false);
+        assert_eq!(log_check.note_if_due(3, 10, false), None, "saved test log must clear unverified edit");
     }
 
     #[test]
@@ -1529,15 +1614,25 @@ mod tests {
             }
         }
 
-        // Pure inspection turns without a non-shallow bash check stay silent; once a real check ran, shallow inspects do not clear edited_since_bash.
+        // Pure read/inspect turns without edits stay silent; edits followed only by shallow inspects trigger closing check.
         let mut inspect_only = ClosingCheck::new(root);
         inspect_only.record("bash", &serde_json::json!({"command": "ls -la"}), true, true, "ok", 0);
         inspect_only.end_round(false);
-        inspect_only.record("edit_file", &serde_json::json!({"path": "README.md"}), true, true, "ok", 0);
+        inspect_only.record("read_file", &serde_json::json!({"path": "README.md"}), true, true, "1 ok\n", 0);
         inspect_only.end_round(false);
         inspect_only.record("bash", &serde_json::json!({"command": "cat README.md"}), true, true, "ok", 0);
         inspect_only.end_round(false);
-        assert!(inspect_only.note_if_due(3, 10, false).is_none(), "pure inspect+edit turn without runnable check stays silent");
+        assert!(inspect_only.note_if_due(3, 10, false).is_none(), "pure inspect turn without edits stays silent");
+
+        let mut edit_inspect = ClosingCheck::new(root);
+        edit_inspect.record("bash", &serde_json::json!({"command": "ls -la"}), true, true, "ok", 0);
+        edit_inspect.end_round(false);
+        edit_inspect.record("edit_file", &serde_json::json!({"path": "README.md"}), true, true, "ok", 0);
+        edit_inspect.end_round(false);
+        edit_inspect.record("bash", &serde_json::json!({"command": "cat README.md"}), true, true, "ok", 0);
+        edit_inspect.end_round(false);
+        let due_no_check = edit_inspect.note_if_due(3, 10, false).expect("edit + shallow inspect without check must trigger");
+        assert!(due_no_check.contains("files were edited after the last command check"), "{due_no_check}");
 
         let mut shallow = ClosingCheck::new(root);
         shallow.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);

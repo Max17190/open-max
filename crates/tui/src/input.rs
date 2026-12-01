@@ -908,8 +908,7 @@ impl Composer {
             return None;
         }
         let mut out = String::new();
-        for index in lo.0..=hi.0.min(self.lines.len() - 1) {
-            let line = &self.lines[index];
+        for (index, line) in self.lines.iter().enumerate().take(hi.0.min(self.lines.len() - 1) + 1).skip(lo.0) {
             let chars = line.chars().count();
             let from = if index == lo.0 { lo.1.min(chars) } else { 0 };
             // Inclusive of the character under the release cell: a drag that

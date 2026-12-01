@@ -412,10 +412,10 @@ and the run that writes a key already uses it.
 
 - `max_output_bytes` (default 16384 with no known window, floor 1000): per
   tool-result cap. Unset, it follows the model's window: three eighths of a
-  byte per token of `context_tokens`, between 16384 and 49152, so 16384 up
-  to a window of about 43,700 tokens and 49152 from 131,072 tokens up. A
-  value set here is the cap at any window, past 49152 too. `read_file`
-  returns up to this cap held between 24,000 and 49152 bytes, and ends a
+  byte per token of `context_tokens`, between 16384 and 24576, so 16384 up
+  to a window of about 43,700 tokens and 24576 from 65,536 tokens up. A
+  value set here is the cap at any window, past 24576 too. `read_file`
+  returns up to this cap held between 24,000 and 24576 bytes, and ends a
   read it cuts with the offset to continue from.
 
   A result that fits the

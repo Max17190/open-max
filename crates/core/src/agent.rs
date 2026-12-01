@@ -709,6 +709,9 @@ async fn run_loop(
     let (mut request_budget, mut budget_noted, mut edited, mut ran) = (settings.request_budget.filter(|&budget| budget > 0), 0, false, false);
     if let Some(budget) = request_budget { insert_startup_note(core, session_id, guard.messages(), crate::notes::request_budget_start_note(budget, 0, &mut budget_noted)); }
     let (mut repeats, mut closing) = (RepeatTracker::default(), ClosingCheck::new(project_root));
+    // Tracks unchanged text-only `read_file` calls in the active context window;
+    // cleared on compaction cuts and invalidated on writes/edits or non-inspect bash.
+    let mut read_cache = tools::ReadCache::new(project_root);
     let mut text_calls = 0;
     // Cut replies with no call since the last uncut reply, and a silent reply asked again.
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
@@ -760,7 +763,7 @@ async fn run_loop(
                 break 'turns;
             }
         };
-        if dropped > 0 { tc.on_cut(forced.is_some(), cliff); }
+        if dropped > 0 { tc.on_cut(forced.is_some(), cliff); read_cache.clear(); }
         let used = schema_tokens
             + guard.messages().iter().map(&estimate).sum::<usize>();
         // A forced cut is reported as the trigger's is: compaction leaves that to the caller, which `/compact` does on release.
@@ -1181,6 +1184,7 @@ async fn run_loop(
                     executed: &mut batch_executed,
                     failed: &mut batch_failed,
                     failures: &mut closing.failures,
+                    read_cache: &mut read_cache,
                 };
                 if execute_readonly_batch(
                     &mut batch_ctx,
@@ -1277,7 +1281,7 @@ async fn run_loop(
                     .then(|| unapproved_capability(&registry, &core.data_dir, project_root, name))
                     .flatten();
                 let (mut executed, mut bash_ms) = (false, 0u64);
-                let (outcome, turn_cancelled) = if registry.is_mutating(name) && approval_mode == ApprovalMode::Readonly {
+                let (mut outcome, turn_cancelled) = if registry.is_mutating(name) && approval_mode == ApprovalMode::Readonly {
                     (tools::ToolOutcome::err("This session is read-only; mutating tools are disabled. Explain what you would do instead."), false)
                 } else if approval_mode == ApprovalMode::Readonly
                     && (unapproved_source.is_some() || force_ask)
@@ -1350,9 +1354,7 @@ async fn run_loop(
                                 },
                             };
                             let t0 = std::time::Instant::now();
-                            let mut outcome = registry
-                                .execute(name, &args, &core.data_dir, project_root, caps, cancelled.clone())
-                                .await;
+                            let mut outcome = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
                             bash_ms = if name == "bash" { t0.elapsed().as_millis() as u64 } else { 0 };
                             // The decline path speaks; the approve path was
                             // silent, so an approved call looked identical to
@@ -1404,7 +1406,7 @@ async fn run_loop(
                 } else {
                     executed = true;
                     let t0 = std::time::Instant::now();
-                    let out = registry.execute(name, &args, &core.data_dir, project_root, caps, cancelled.clone()).await;
+                    let out = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
                     bash_ms = if name == "bash" { t0.elapsed().as_millis() as u64 } else { 0 };
                     (out, false)
                 };
@@ -1416,6 +1418,7 @@ async fn run_loop(
                 }
 
                 if executed {
+                    read_cache.observe(name, &args, &mut outcome, registry.is_mutating(name));
                     let failures = hooks.post_tool_use(session_id, name, &args, project_root, &outcome, &cancelled).await;
                     report_hook_failures(core, session_id, failures);
                 }
@@ -4839,8 +4842,11 @@ mod tests {
     fn write_sse(path: &str) -> String {
         tool_calls_sse(&[("w1", "write_file", serde_json::json!({ "path": path, "content": "x\n" }))])
     }
+    fn check_sse() -> String {
+        tool_calls_sse(&[("c1", "bash", serde_json::json!({ "command": "true" }))])
+    }
     fn write_and_run_sse() -> String {
-        tool_calls_sse(&[("w1", "write_file", serde_json::json!({ "path": "b.txt", "content": "x\n" })), ("b1", "bash", serde_json::json!({ "command": "cat b.txt" }))])
+        tool_calls_sse(&[("w1", "write_file", serde_json::json!({ "path": "b.txt", "content": "x\n" })), ("b1", "bash", serde_json::json!({ "command": "true" }))])
     }
 
     /// The budget notes one request body carries, in order.
@@ -4859,7 +4865,7 @@ mod tests {
     #[tokio::test]
     async fn a_paced_request_budget_is_set_on_the_first_command_after_a_file_change() {
         let mut streams = vec![TOOL_SSE.to_string(), POLL_SSE.to_string(), write_sse("b.txt")];
-        streams.extend(std::iter::repeat_n(POLL_SSE.to_string(), 5));
+        streams.extend(std::iter::repeat_n(check_sse(), 5));
         streams.push(STOP_SSE.to_string());
         let root = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
         let off = budget_turns(&root, &streams, |_| {}, &["fix it"]).await;
@@ -4901,7 +4907,7 @@ mod tests {
         let bodies = budget_turns(&root, &streams, |s| s.request_budget_cycles = Some(2.5), &["fix it"]).await;
         assert_eq!(budget_notes(&bodies[3]), ["[harness: request budget: this task has a soft budget of 8 model requests, set from your own pace: 3 to your first file change and command. It is guidance, not a limit: plan to finish and verify the task within it.]"], "2.5 times 3, rounded up, and no mark at 37%");
 
-        let streams = [write_sse("b.txt"), POLL_SSE.to_string(), POLL_SSE.to_string(), STOP_SSE.to_string()];
+        let streams = [write_sse("b.txt"), check_sse(), check_sse(), STOP_SSE.to_string()];
         let bodies = budget_turns(&root, &streams, |s| (s.request_budget, s.request_budget_cycles) = (Some(4), Some(2.0)), &["fix it"]).await;
         let _ = std::fs::remove_dir_all(root);
         let said = budget_notes(bodies.last().unwrap());
@@ -4988,7 +4994,7 @@ mod tests {
     /// nothing, and the budget it sets counts only its own requests.
     #[tokio::test]
     async fn each_turn_sets_its_own_paced_request_budget() {
-        let streams = [write_and_run_sse(), STOP_SSE.to_string(), POLL_SSE.to_string(), write_sse("c.txt"), POLL_SSE.to_string(), STOP_SSE.to_string()];
+        let streams = [write_and_run_sse(), STOP_SSE.to_string(), POLL_SSE.to_string(), write_sse("c.txt"), check_sse(), STOP_SSE.to_string()];
         let root = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
         let bodies = budget_turns(&root, &streams, |s| s.request_budget_cycles = Some(2.0), &["fix it", "fix the next"]).await;
         let _ = std::fs::remove_dir_all(root);
@@ -5049,7 +5055,7 @@ mod tests {
         const DONE: Call = ("c1", "write_file", r#"{"path":"done.txt","content":"whole\n"}"#, "done.txt (+1 −0)");
         const SLIP: Call = ("c1", "write_file", r#"{"path":"done.txt",}"#, "invalid JSON");
         const PEEK: Call = ("r1", "read_file", r#"{"path":"note.txt"}"#, "noted");
-        const PEEK_AGAIN: Call = ("r2", "read_file", r#"{"path":"note.txt"}"#, "noted");
+        const PEEK_AGAIN: Call = ("r2", "read_file", r#"{"path":"note.txt","limit":1}"#, "noted");
         const CUT: (&str, &str, &str) = ("c2", "write_file", r#"{"path":"big.txt","content":"Big\nlorem ips"#);
         // A case: name, the calls before the cut, finish_reason, the
         // completion count when the server sends one, and whether the
@@ -5137,7 +5143,7 @@ mod tests {
         const PEEK: Call = ("c1", "read_file", r#"{"path":"note.txt"}"#, "noted");
         const CLOSED: Call = ("c2", "write_file", r#"{"content":"Big\nlorem ips"}"#, "missing required argument: path");
         const WHOLE: Call = ("c2", "write_file", r#"{"path":"big.txt","content":"Big\n"}"#, "big.txt (+1 −0)");
-        const PEEK_AGAIN: Call = ("c2", "read_file", r#"{"path":"note.txt"}"#, "noted");
+        const PEEK_AGAIN: Call = ("c2", "read_file", r#"{"path":"note.txt","limit":1}"#, "noted");
         const OPEN: Call = ("c2", "write_file", r#"{"path":"big.txt","content":"Big\nlorem ips"#, "invalid JSON");
         const SLIP: Call = ("c2", "write_file", r#"{"path":"big.txt",}"#, "invalid JSON");
         // A case: name, the calls, finish_reason, the completion count when
@@ -5458,7 +5464,7 @@ mod tests {
         type Case<'a> = (&'static str, Vec<&'a str>, Option<usize>, Option<usize>, &'static [u64], bool, &'static [&'static str]);
         let cases: [Case; 7] = [
             ("a cut call lands whole with room", vec![&cut, &whole, STOP_SSE], None, None, &[4096, 16384, 4096], true, &[WHOLE_ASK]),
-            ("cut again at the room, then in parts", vec![&cut, &cut, &whole, STOP_SSE], None, None, &[4096, 16384, 4096, 8192], true,
+            ("cut again at the room, then in parts", vec![&cut, &cut, &whole, STOP_SSE, STOP_SSE], None, None, &[4096, 16384, 4096, 8192, 8192], true,
                 &[WHOLE_ASK, "(max_tokens = 16384) while writing this call, so its arguments were cut off. Send large content in parts"]),
             ("a refused room is not asked for again", vec![&cut, &whole, &cut, STOP_SSE], Some(2), None, &[4096, 16384, 4096, 4096], false,
                 &[WHOLE_ASK, "(max_tokens = 4096) while writing this call, so its arguments were cut off. Send large content in parts"]),
@@ -6294,8 +6300,13 @@ mod tests {
             .map(|m| m.content.as_deref().unwrap_or(""))
             .collect();
         assert_eq!(tool_replies.len(), 5);
-        for (i, reply) in tool_replies.iter().enumerate() {
-            assert!(reply.contains("hello"), "call {} executed and returned the file: {reply}", i + 1);
+        assert!(tool_replies[0].contains("hello"), "call 1 executed and returned the file: {}", tool_replies[0]);
+        for (i, reply) in tool_replies.iter().enumerate().skip(1) {
+            assert!(
+                reply.starts_with(crate::tools::UNCHANGED_READ_PREFIX),
+                "repeat read {} dedups while still tracking repeat streak: {reply}",
+                i + 1
+            );
         }
         assert!(!tool_replies[0].contains(REPEAT_NOTE_MARK), "first call: {}", tool_replies[0]);
         assert!(!tool_replies[1].contains(REPEAT_NOTE_MARK), "first repeat: {}", tool_replies[1]);
@@ -9630,12 +9641,16 @@ echo run >> {}
         let (core, mut rx) = Core::new(dir.clone()).unwrap();
         let project = dir.join("project");
         std::fs::create_dir_all(&project).unwrap();
-        // Each read adds about 2,000 estimated tokens.
-        let lines: String = (0..130).map(|i| format!("{i:05} {}\n", "x".repeat(60))).collect();
+        // Each read uses a distinct offset window so ReadCache does not deduplicate it, adding ~2,350 estimated tokens.
+        let lines: String = (0..220).map(|i| format!("{i:05} {}\n", "x".repeat(62))).collect();
         std::fs::write(project.join("a.txt"), lines).unwrap();
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
         // Every reply is a call, and every notes request is refused.
-        let (base_url, requests) = refusing_endpoint(&[TOOL_SSE], |_, body| body.contains(crate::compaction::NOTES_ASK).then_some(400)).await;
+        let reads: Vec<String> = (1..=ITERATIONS)
+            .map(|offset| tool_calls_sse(&[("c1", "read_file", serde_json::json!({ "path": "a.txt", "offset": offset, "limit": 135 }))]))
+            .collect();
+        let read_refs: Vec<&str> = reads.iter().map(String::as_str).collect();
+        let (base_url, requests) = refusing_endpoint(&read_refs, |_, body| body.contains(crate::compaction::NOTES_ASK).then_some(400)).await;
         {
             let mut s = core.settings.lock().unwrap();
             s.base_url = base_url;
