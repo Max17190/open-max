@@ -579,7 +579,7 @@ async fn failing_round_defers_priced_cliff_until_clean_round_while_tier_lookahea
 /// Built-in `default_model_prices` activates priced cliff automatically without
 /// explicit `prices`, and on `EFFORT_UPDATES`-capable Responses models (`gpt-6-luna`)
 /// cliff handoff notes run at `Effort::Low` with `max_output_tokens = 1500`
-/// without forcing `text.verbosity`, while preserving `high` effort on the resumed turn.
+/// and `text.verbosity = "low"`, while preserving `high` effort on the resumed turn.
 #[tokio::test]
 async fn builtin_default_prices_and_low_effort_responses_cliff_notes() {
     let resp = |text: &str, input: u64| -> WireReply {
@@ -643,7 +643,7 @@ async fn builtin_default_prices_and_low_effort_responses_cliff_notes() {
     assert_eq!(compacted_count(&events), 1);
     assert_eq!(bodies[1]["max_output_tokens"], 1_500, "EFFORT_UPDATES cliff notes cap at 1,500");
     assert_eq!(bodies[1]["reasoning"]["effort"], "high", "top-level effort stays high for 100% cache hit");
-    assert!(bodies[1].get("text").is_none(), "Responses must not force text.verbosity=low by default: {}", bodies[1]);
+    assert_eq!(bodies[1]["text"], json!({"verbosity": "low"}), "GPT-6 Responses sends text.verbosity=low: {}", bodies[1]);
     let notes_input = bodies[1]["input"].as_array().unwrap();
     assert!(
         notes_input.iter().any(|i| i["type"] == "configuration_update" && i["reasoning"]["effort"] == "low"),
