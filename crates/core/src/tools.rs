@@ -165,6 +165,10 @@ pub struct ToolOutcome {
     /// Exact lines and window metadata captured alongside `read_stamp` for
     /// interval-overlap and post-edit diff-aware `ReadCache` rendering.
     pub(crate) read_snapshot: Option<ReadSnapshot>,
+    /// Executed shell sub-action outcomes (inline `verify` on edit/write, or
+    /// individual `commands[]` items on `bash`) so `post_tool_use` hooks for
+    /// `bash` observe every executed command with its own `tool_ok` and output.
+    pub(crate) shell_sub_outcomes: Vec<(String, ToolOutcome)>,
 }
 
 impl ToolOutcome {
@@ -198,6 +202,7 @@ impl ToolOutcome {
             images: Vec::new(),
             read_stamp: None,
             read_snapshot: None,
+            shell_sub_outcomes: Vec::new(),
         }
     }
 }
@@ -215,12 +220,12 @@ pub const TOOL_NAMES: &[&str] =
 const MAX_BASH_COMMANDS: usize = 8;
 
 /// Optional shell verification command attached to `write_file` or `edit_file`.
-pub(crate) fn verify_command(args: &Value) -> Option<&str> {
+pub fn verify_command(args: &Value) -> Option<&str> {
     args["verify"].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Parse `command` and/or `commands` on a `bash` tool call.
-pub(crate) fn parse_bash_commands(args: &Value) -> Result<Vec<String>, String> {
+pub fn parse_bash_commands(args: &Value) -> Result<Vec<String>, String> {
     let single = args["command"].as_str();
     if args["commands"].is_null() {
         return match single {
@@ -430,6 +435,33 @@ pub(crate) async fn pre_tool_use_checked(
         }
         _ => hooks.pre_tool_use(session_id, name, args, cwd, cancel).await,
     }
+}
+
+/// Run `hooks.post_tool_use` for the outer call and each executed shell sub-action
+/// (inline `verify` on `edit_file`/`write_file`, or individual `commands[]` items
+/// on `bash`) so `tool = "bash"` hooks observe every executed command with its own
+/// `tool_ok` and output.
+pub(crate) async fn post_tool_use_checked(
+    hooks: &crate::hooks::Hooks,
+    session_id: &str,
+    name: &str,
+    args: &Value,
+    cwd: &Path,
+    outcome: &ToolOutcome,
+    cancel: &Arc<CancelToken>,
+) -> Vec<crate::hooks::HookFailure> {
+    if name == "bash" && !outcome.shell_sub_outcomes.is_empty() {
+        let mut failures = Vec::new();
+        for (cmd, sub) in &outcome.shell_sub_outcomes {
+            failures.extend(hooks.post_tool_use(session_id, "bash", &json!({"command": cmd}), cwd, sub, cancel).await);
+        }
+        return failures;
+    }
+    let mut failures = hooks.post_tool_use(session_id, name, args, cwd, outcome, cancel).await;
+    for (cmd, sub) in &outcome.shell_sub_outcomes {
+        failures.extend(hooks.post_tool_use(session_id, "bash", &json!({"command": cmd}), cwd, sub, cancel).await);
+    }
+    failures
 }
 
 /// One-line human summary of a call, shown in approval prompts and tool cards.
@@ -862,6 +894,11 @@ fn render_collapsed_window(
     Some(out)
 }
 
+fn lines_mem_bytes(lines: &[String], cap: usize) -> usize {
+    cap.saturating_mul(std::mem::size_of::<String>())
+        .saturating_add(lines.iter().map(String::capacity).sum::<usize>())
+}
+
 impl CachedFile {
     fn covered_range(&self, offset: usize, req_end: usize, limit: usize) -> Option<String> {
         self.sha256?;
@@ -886,12 +923,12 @@ impl CachedFile {
     }
 
     fn text_bytes(&self) -> usize {
-        let cur: usize = self.lines.iter().map(String::len).sum();
-        let base: usize = self
-            .post_edit_base
-            .as_ref()
-            .map_or(0, |(lines, _)| lines.iter().map(String::len).sum());
-        cur + base
+        let cur = lines_mem_bytes(&self.lines, self.lines.capacity());
+        let base = self.post_edit_base.as_ref().map_or(0, |(lines, intervals)| {
+            lines_mem_bytes(lines, lines.capacity())
+                .saturating_add(intervals.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()))
+        });
+        cur.saturating_add(base)
     }
 }
 
@@ -1002,7 +1039,7 @@ impl ReadCache {
             let old_shown = std::mem::take(&mut entry.shown_line_intervals);
             entry.post_edit_base = Some((old_lines, old_shown));
         } else {
-            entry.lines.clear();
+            entry.lines = Vec::new();
             entry.shown_line_intervals.clear();
         }
         entry.sha256 = None;
@@ -1014,19 +1051,30 @@ impl ReadCache {
     }
 
     fn enforce_memory_cap(&mut self, keep_path: &Path) {
-        let total: usize = self.entries.values().map(CachedFile::text_bytes).sum();
+        let mut total: usize = self.entries.values().map(CachedFile::text_bytes).sum();
         if total <= MAX_READ_CACHE_TEXT_BYTES {
             return;
         }
-        let mut excess = total - MAX_READ_CACHE_TEXT_BYTES;
         for (path, entry) in &mut self.entries {
-            if path == keep_path || excess == 0 {
+            if path == keep_path || total <= MAX_READ_CACHE_TEXT_BYTES {
                 continue;
             }
             let freed = entry.text_bytes();
-            entry.lines.clear();
+            entry.lines = Vec::new();
             entry.post_edit_base = None;
-            excess = excess.saturating_sub(freed);
+            total = total.saturating_sub(freed);
+        }
+        if total > MAX_READ_CACHE_TEXT_BYTES {
+            if let Some(entry) = self.entries.get_mut(keep_path) {
+                if let Some((lines, intervals)) = entry.post_edit_base.take() {
+                    let freed = lines_mem_bytes(&lines, lines.capacity())
+                        .saturating_add(intervals.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()));
+                    total = total.saturating_sub(freed);
+                }
+                if total > MAX_READ_CACHE_TEXT_BYTES {
+                    entry.lines = Vec::new();
+                }
+            }
         }
     }
 
@@ -1774,27 +1822,39 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
             Ok(t) => t,
             Err(e) => return read_error(e),
         };
-        let all_lines: Vec<String> = text.lines().map(str::to_string).collect();
-        let mut shown_end = 0usize;
-        for (i, line) in all_lines.iter().enumerate().skip(window.offset - 1).take(window.limit) {
-            if !window.push(i + 1, line, line.len()) {
-                break;
+        let end_bound = (window.offset - 1).saturating_add(window.limit);
+        let (mut shown_end, mut total, mut full) = (0usize, 0usize, false);
+        for (i, line) in text.lines().enumerate() {
+            total = i + 1;
+            if !full && i + 1 >= window.offset && i < end_bound {
+                if window.push(i + 1, line, line.len()) {
+                    shown_end = i + 1;
+                } else {
+                    full = true;
+                }
             }
-            shown_end = i + 1;
         }
-        let total = all_lines.len();
         let stamp = (text.len() as u64 <= MAX_FILE_BYTES).then(|| sha256_bytes(text.as_bytes()));
         let byte_capped = window.cut_at.is_some();
-        let end_bound = (window.offset - 1).saturating_add(window.limit);
         let hit_eof = !byte_capped && total <= end_bound;
-        let snap = stamp.map(|_| ReadSnapshot {
-            lines: all_lines,
-            start_line: if shown_end == 0 { 1 } else { window.offset },
-            end_line: shown_end,
-            total_lines: total,
-            hit_eof,
-            byte_capped,
-            is_empty: total == 0,
+        let est_mem = total.saturating_mul(std::mem::size_of::<String>()).saturating_add(text.len());
+        let snap = stamp.map(|_| {
+            let lines = if est_mem <= MAX_READ_CACHE_TEXT_BYTES {
+                let mut v = Vec::with_capacity(total);
+                v.extend(text.lines().map(str::to_string));
+                v
+            } else {
+                Vec::new()
+            };
+            ReadSnapshot {
+                lines,
+                start_line: if shown_end == 0 { 1 } else { window.offset },
+                end_line: shown_end,
+                total_lines: total,
+                hit_eof,
+                byte_capped,
+                is_empty: total == 0,
+            }
         });
         (total, stamp, snap)
     } else if asked_for_window {
@@ -2709,6 +2769,8 @@ fn replacements(args: &Value) -> Result<Vec<(String, String, bool)>, String> {
 struct PreparedEdit {
     path: PathBuf,
     rel: String,
+    #[cfg(unix)]
+    file_id: (u64, u64),
     old: String,
     new: String,
     normalized_any: bool,
@@ -2746,9 +2808,14 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
         return Err(format!("{every}old_string and new_string are identical"));
     }
     let path = resolve(root, rel)?;
-    let old = open_regular(&path)
-        .and_then(|(file, _)| read_all(file).map_err(NotRegular::Io))
-        .map_err(|e| e.message(rel))?;
+    let (file, meta) = open_regular(&path).map_err(|e| e.message(rel))?;
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    let _ = &meta;
+    let old = read_all(file).map_err(|e| NotRegular::Io(e).message(rel))?;
 
     // Uniform CRLF files match LF-copied edits as CRLF to preserve line endings;
     // mixed-ending files stay exact.
@@ -2878,7 +2945,17 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
     }
     new.push_str(&old[at..]);
 
-    Ok(PreparedEdit { path, rel: rel.to_string(), old, new, normalized_any, noops, total })
+    Ok(PreparedEdit {
+        path,
+        rel: rel.to_string(),
+        #[cfg(unix)]
+        file_id,
+        old,
+        new,
+        normalized_any,
+        noops,
+        total,
+    })
 }
 
 fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
@@ -2923,6 +3000,9 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
 
     let mut prepared = Vec::with_capacity(entries.len());
     let mut seen_paths = std::collections::HashSet::with_capacity(entries.len());
+    #[cfg(unix)]
+    let mut seen_ids: std::collections::HashMap<(u64, u64), String> =
+        std::collections::HashMap::with_capacity(entries.len());
     for (idx, entry) in entries.iter().enumerate() {
         let edit = match prepare_single_edit(root, entry, cancel) {
             Ok(edit) => edit,
@@ -2940,6 +3020,13 @@ fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
             return ToolOutcome::err(format!(
                 "duplicate path in files: {}; combine edits for the same file into one entry. Nothing was written.",
                 edit.rel
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(prev_rel) = seen_ids.insert(edit.file_id, edit.rel.clone()) {
+            return ToolOutcome::err(format!(
+                "duplicate target in files: {} and {} refer to the same file; combine edits for the same file into one entry. Nothing was written.",
+                prev_rel, edit.rel
             ));
         }
         prepared.push(edit);
@@ -4349,11 +4436,13 @@ async fn append_verify_outcome(
     .await;
     match result {
         Err(err) => {
-            outcome.output.push_str(&format!("\n[verify error]\n{}", process_error_text(err)));
+            let err_text = process_error_text(err);
+            outcome.shell_sub_outcomes.push((verify_cmd.to_string(), ToolOutcome::err(err_text.clone())));
+            outcome.output.push_str(&format!("\n[verify error]\n{err_text}"));
         }
         Ok(output) => {
             let produced = output.stdout.total_bytes.saturating_add(output.stderr.total_bytes);
-            let (_, status_label, body, truncated) = render_labeled_bash_body(
+            let (verify_ok, status_label, body, truncated) = render_labeled_bash_body(
                 &output,
                 &deadline,
                 caps.command_bytes,
@@ -4361,9 +4450,25 @@ async fn append_verify_outcome(
                 &background.noted,
                 allow_wake,
             );
+            let oom_suffix = oom_note_suffix(oom_delta);
+            let sub_output = if verify_ok {
+                format!("{body}{oom_suffix}")
+            } else {
+                format!("{status_label}\n{body}{oom_suffix}")
+            };
+            outcome.shell_sub_outcomes.push((
+                verify_cmd.to_string(),
+                ToolOutcome {
+                    ok: verify_ok,
+                    output: sub_output,
+                    process_bytes: Some(produced),
+                    process_truncated: truncated,
+                    ..ToolOutcome::default()
+                },
+            ));
             outcome.process_bytes = Some(produced);
             outcome.process_truncated = truncated;
-            outcome.output.push_str(&format!("\n[verify {status_label}]\n{body}{}", oom_note_suffix(oom_delta)));
+            outcome.output.push_str(&format!("\n[verify {status_label}]\n{body}{oom_suffix}"));
         }
     }
 }
@@ -4401,6 +4506,7 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
     let deadline_at = Instant::now() + total_timeout;
     let mut remaining_budget = caps.command_bytes;
     let mut sections = Vec::with_capacity(commands.len());
+    let mut shell_sub_outcomes = Vec::with_capacity(commands.len());
     let (mut all_ok, mut total_bytes, mut any_truncated) = (true, 0u64, false);
 
     for (idx, cmd) in commands.iter().enumerate() {
@@ -4430,9 +4536,14 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
         )
         .await
         {
-            (Err(err), _, oom_delta) => (false, format!("[{}] {label} (error)\n{}{}", idx + 1, process_error_text(err), oom_note_suffix(oom_delta))),
+            (Err(err), _, oom_delta) => {
+                let err_text = format!("{}{}", process_error_text(err), oom_note_suffix(oom_delta));
+                shell_sub_outcomes.push((cmd.clone(), ToolOutcome::err(err_text.clone())));
+                (false, format!("[{}] {label} (error)\n{err_text}", idx + 1))
+            }
             (Ok(output), allow_wake, oom_delta) => {
-                total_bytes = total_bytes.saturating_add(output.stdout.total_bytes.saturating_add(output.stderr.total_bytes));
+                let produced = output.stdout.total_bytes.saturating_add(output.stderr.total_bytes);
+                total_bytes = total_bytes.saturating_add(produced);
                 let (ok, status_label, body, truncated) = render_labeled_bash_body(
                     &output,
                     &deadline,
@@ -4442,7 +4553,23 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
                     allow_wake,
                 );
                 any_truncated |= truncated;
-                (ok, format!("[{}] {label} ({status_label})\n{body}{}", idx + 1, oom_note_suffix(oom_delta)))
+                let oom_suffix = oom_note_suffix(oom_delta);
+                let sub_output = if ok {
+                    format!("{body}{oom_suffix}")
+                } else {
+                    format!("{status_label}\n{body}{oom_suffix}")
+                };
+                shell_sub_outcomes.push((
+                    cmd.clone(),
+                    ToolOutcome {
+                        ok,
+                        output: sub_output,
+                        process_bytes: Some(produced),
+                        process_truncated: truncated,
+                        ..ToolOutcome::default()
+                    },
+                ));
+                (ok, format!("[{}] {label} ({status_label})\n{body}{oom_suffix}", idx + 1))
             }
         };
         remaining_budget = remaining_budget.saturating_sub(section.len() + 1);
@@ -4462,6 +4589,7 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
         output: sections.join("\n"),
         process_bytes: Some(total_bytes),
         process_truncated: any_truncated,
+        shell_sub_outcomes,
         ..ToolOutcome::default()
     }
 }
@@ -10044,5 +10172,173 @@ mod tests {
         let long_out = rendered_output(stream(long.len() as u64, b"", long.as_bytes()), stream(0, b"", b""), None, false);
         let (rendered_long, _) = render_process_output(&long_out, 12_000);
         assert_eq!(rendered_long, format!("{}\rnext\n", "L".repeat(9_000)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_file_multi_file_rejects_hard_links_to_same_inode() {
+        let root = temp_project();
+        let a = root.join("src/link_a.txt");
+        let b = root.join("src/link_b.txt");
+        std::fs::write(&a, "alpha = 1\nbeta = 2\n").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+
+        let out = edit_file(
+            &root,
+            &json!({
+                "files": [
+                    {"path": "src/link_a.txt", "edits": [{"old_string": "alpha = 1", "new_string": "alpha = 10"}]},
+                    {"path": "src/link_b.txt", "edits": [{"old_string": "beta = 2", "new_string": "beta = 20"}]}
+                ]
+            }),
+        );
+        assert!(!out.ok, "hard-linked duplicate targets must fail: {}", out.output);
+        assert!(
+            out.output.contains("refer to the same file") && out.output.contains("Nothing was written"),
+            "{}",
+            out.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "alpha = 1\nbeta = 2\n",
+            "neither hard link may be modified when duplicate inode is rejected"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_tool_use_checked_fires_bash_hooks_for_verify_and_commands() {
+        let root = temp_project();
+        let data = root.join(".data");
+        std::fs::create_dir_all(root.join(".openmax/hooks")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(root.join("src/v.txt"), "v1\n").unwrap();
+
+        let log = root.join(".data/bash_post.jsonl");
+        let script = root.join(".openmax/hooks/log_bash.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat >> '{}'\nprintf '\\n' >> '{}'\n", log.display(), log.display()),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            root.join(".openmax/hooks/log_bash.toml"),
+            "event = \"post_tool_use\"\ntool = \"bash\"\ncommand = \".openmax/hooks/log_bash.sh\"\n",
+        )
+        .unwrap();
+
+        let hooks = crate::hooks::Hooks::discover_for_mode(&root, &data, crate::config::ApprovalMode::Auto);
+        let cancel = Arc::new(CancelToken::default());
+        let bg = SessionBackground::default();
+
+        // 1. edit_file with passing inline verify fires bash post_tool_use with tool_ok=true.
+        let args_ok = json!({
+            "path": "src/v.txt",
+            "edits": [{"old_string": "v1", "new_string": "v2"}],
+            "verify": "echo ok_verify"
+        });
+        let out_ok = execute_in_session("edit_file", &args_ok, &data, &root, OutputCaps::default(), cancel.clone(), &bg).await;
+        assert!(out_ok.ok, "{}", out_ok.output);
+        let failures = post_tool_use_checked(&hooks, "s1", "edit_file", &args_ok, &root, &out_ok, &cancel).await;
+        assert!(failures.is_empty(), "{failures:?}");
+
+        // 2. edit_file succeeding with failing inline verify fires bash post_tool_use with tool_ok=false.
+        let args_fail = json!({
+            "path": "src/v.txt",
+            "edits": [{"old_string": "v2", "new_string": "v3"}],
+            "verify": "echo fail_verify; exit 2"
+        });
+        let out_fail = execute_in_session("edit_file", &args_fail, &data, &root, OutputCaps::default(), cancel.clone(), &bg).await;
+        assert!(out_fail.ok, "edit itself succeeded: {}", out_fail.output);
+        let failures = post_tool_use_checked(&hooks, "s1", "edit_file", &args_fail, &root, &out_fail, &cancel).await;
+        assert!(failures.is_empty(), "{failures:?}");
+
+        // 3. Failed edit_file skips verify and must NOT fire bash post_tool_use.
+        let args_noedit = json!({
+            "path": "src/v.txt",
+            "edits": [{"old_string": "MISSING", "new_string": "v4"}],
+            "verify": "echo skipped_verify"
+        });
+        let out_noedit = execute_in_session("edit_file", &args_noedit, &data, &root, OutputCaps::default(), cancel.clone(), &bg).await;
+        assert!(!out_noedit.ok);
+        let _ = post_tool_use_checked(&hooks, "s1", "edit_file", &args_noedit, &root, &out_noedit, &cancel).await;
+
+        // 4. bash commands[] fail-fast fires one post_tool_use per executed command with its own tool_ok.
+        let args_cmds = json!({"commands": ["echo one", "echo two; exit 3", "echo skipped_cmd"]});
+        let out_cmds = execute_in_session("bash", &args_cmds, &data, &root, OutputCaps::default(), cancel.clone(), &bg).await;
+        assert!(!out_cmds.ok);
+        let failures = post_tool_use_checked(&hooks, "s1", "bash", &args_cmds, &root, &out_cmds, &cancel).await;
+        assert!(failures.is_empty(), "{failures:?}");
+
+        let payloads: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(payloads.len(), 4, "expected 4 bash post events, got: {payloads:?}");
+        assert_eq!(payloads[0]["tool"], "bash");
+        assert_eq!(payloads[0]["args"]["command"], "echo ok_verify");
+        assert_eq!(payloads[0]["tool_ok"], true);
+        assert!(payloads[0]["output"].as_str().unwrap().contains("ok_verify"));
+
+        assert_eq!(payloads[1]["tool"], "bash");
+        assert_eq!(payloads[1]["args"]["command"], "echo fail_verify; exit 2");
+        assert_eq!(payloads[1]["tool_ok"], false);
+        assert!(payloads[1]["output"].as_str().unwrap().contains("exit 2"));
+
+        assert_eq!(payloads[2]["args"]["command"], "echo one");
+        assert_eq!(payloads[2]["tool_ok"], true);
+        assert_eq!(payloads[3]["args"]["command"], "echo two; exit 3");
+        assert_eq!(payloads[3]["tool_ok"], false);
+        assert!(payloads[3]["output"].as_str().unwrap().contains("exit 3"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_cache_counts_line_vector_storage_and_bounds_blank_line_files() {
+        let root = temp_project();
+        let mut cache = ReadCache::new(&root);
+
+        // 1. Five 100k blank-line files (~100 KB on disk, ~2.4 MB of Vec<String> each = ~12 MB > 8 MiB).
+        let blank_100k = "\n".repeat(100_000);
+        for i in 0..5 {
+            let rel = format!("docs/blanks_{i}.txt");
+            std::fs::write(root.join(&rel), &blank_100k).unwrap();
+            let args = json!({"path": rel, "offset": 1, "limit": 100});
+            let mut out = read_file(&root, &args);
+            assert!(out.ok);
+            cache.observe("read_file", &args, &mut out, false);
+            let total: usize = cache.entries.values().map(CachedFile::text_bytes).sum();
+            assert!(
+                total <= MAX_READ_CACHE_TEXT_BYTES,
+                "retained memory {total} exceeded cap {MAX_READ_CACHE_TEXT_BYTES} after file {i}"
+            );
+        }
+
+        // 2. Single 500k blank-line file (~500 KB on disk, ~12 MB of Vec<String> alone > 8 MiB).
+        let blank_500k = "\n".repeat(500_000);
+        std::fs::write(root.join("docs/huge_blanks.txt"), &blank_500k).unwrap();
+        let huge_args = json!({"path": "docs/huge_blanks.txt", "offset": 1, "limit": 50});
+        let mut out_huge = read_file(&root, &huge_args);
+        assert!(out_huge.ok);
+        cache.observe("read_file", &huge_args, &mut out_huge, false);
+        let total_after: usize = cache.entries.values().map(CachedFile::text_bytes).sum();
+        assert!(
+            total_after <= MAX_READ_CACHE_TEXT_BYTES,
+            "retained memory {total_after} exceeded cap {MAX_READ_CACHE_TEXT_BYTES} after huge blank file"
+        );
+        // Full-coverage unchanged repeat still hits cache even when lines were omitted for memory cap.
+        assert!(
+            cache.lookup("read_file", &huge_args).is_some(),
+            "full-coverage repeat must still deduplicate when line storage is omitted"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

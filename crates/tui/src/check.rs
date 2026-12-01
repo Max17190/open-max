@@ -92,7 +92,6 @@ const REVERIFY_MAX_REQUESTS: usize = 8;
 /// pinned and prevents 24k+ per-request runaway hand-back output).
 const HANDBACK_MAX_OUTPUT_TOKENS: u64 = 16_384;
 const HANDBACK_MAX_TOKENS: usize = HANDBACK_MAX_OUTPUT_TOKENS as usize;
-const HANDBACK_MIN_MAX_TOKENS: usize = 2_048;
 /// Character caps for the last author verification summary shown to the checker.
 const LAST_CHECK_CMD_CHARS: usize = 200;
 const LAST_CHECK_OUTPUT_CHARS: usize = 600;
@@ -3234,6 +3233,65 @@ fn bash_output_looks_failed(output: &str) -> bool {
 }
 
 #[cold]
+fn bash_commands_output_looks_failed(output: &str, count: usize) -> bool {
+    if bash_output_looks_failed(output)
+        || output.lines().any(|l| l.starts_with("[stopped after command "))
+    {
+        return true;
+    }
+    let has_sections = output.lines().any(|l| l.starts_with("[1] ") && l.ends_with(')'));
+    if !has_sections {
+        return false;
+    }
+    for idx in 1..=count {
+        let prefix = format!("[{idx}] ");
+        let mut saw_ok = false;
+        for line in output.lines().filter(|l| l.starts_with(&prefix)) {
+            if line.ends_with(" (exit 0)") {
+                saw_ok = true;
+            } else if line.ends_with(')')
+                && (line.contains(" (exit ")
+                    || line.ends_with(" (error)")
+                    || line.ends_with(" (cancelled)")
+                    || line.contains(" (timed out after ")
+                    || line.contains(" (stopped after ")
+                    || line.contains(" (killed by "))
+            {
+                return true;
+            }
+        }
+        if !saw_ok {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+fn apply_author_bash_cmd(
+    cmd: &str,
+    passed: bool,
+    output: &str,
+    verified_after_last_edit: &mut bool,
+    last_check: &mut Option<(String, bool, String)>,
+) {
+    let (edited, checked, masked) = classify_author_bash(cmd);
+    if edited {
+        *verified_after_last_edit = false;
+    }
+    if checked {
+        *last_check = Some((cmd.to_string(), passed, output.to_string()));
+        if passed {
+            if !masked {
+                *verified_after_last_edit = true;
+            }
+        } else {
+            *verified_after_last_edit = false;
+        }
+    }
+}
+
+#[cold]
 fn truncate_head_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -3328,24 +3386,61 @@ fn inspect_author_verification_detail(
         match name.as_str() {
             "edit_file" | "write_file" => {
                 verified_after_last_edit = false;
+                if let Some(verify_cmd) = open_max_core::tools::verify_command(&args) {
+                    if ok {
+                        if let Some((_, rest)) = output.split_once("\n[verify ") {
+                            let header = rest.lines().next().unwrap_or("");
+                            if !header.starts_with("skipped:") && !header.starts_with("cancelled]") {
+                                let body = rest.split_once('\n').map_or("", |(_, b)| b);
+                                let passed = header == "exit 0]";
+                                last_bash_failed = !passed;
+                                apply_author_bash_cmd(
+                                    verify_cmd,
+                                    passed,
+                                    body,
+                                    &mut verified_after_last_edit,
+                                    &mut last_check,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             "bash" => {
-                let cmd = args["command"].as_str().unwrap_or("");
-                let passed = ok && !bash_output_looks_failed(&output);
-                last_bash_failed = !passed;
-                let (edited, checked, masked) = classify_author_bash(cmd);
-                if edited {
-                    verified_after_last_edit = false;
-                }
-                if checked {
-                    last_check = Some((cmd.to_string(), passed, output));
-                    if passed {
-                        if !masked {
-                            verified_after_last_edit = true;
+                if !args["commands"].is_null() {
+                    match open_max_core::tools::parse_bash_commands(&args) {
+                        Ok(cmds) => {
+                            let passed = ok && !bash_commands_output_looks_failed(&output, cmds.len());
+                            last_bash_failed = !passed;
+                            if !passed {
+                                verified_after_last_edit = false;
+                            }
+                            for cmd in &cmds {
+                                apply_author_bash_cmd(
+                                    cmd,
+                                    passed,
+                                    &output,
+                                    &mut verified_after_last_edit,
+                                    &mut last_check,
+                                );
+                            }
                         }
-                    } else {
-                        verified_after_last_edit = false;
+                        Err(_) => {
+                            last_bash_failed = true;
+                            verified_after_last_edit = false;
+                        }
                     }
+                } else {
+                    let cmd = args["command"].as_str().unwrap_or("");
+                    let passed = ok && !bash_output_looks_failed(&output);
+                    last_bash_failed = !passed;
+                    apply_author_bash_cmd(
+                        cmd,
+                        passed,
+                        &output,
+                        &mut verified_after_last_edit,
+                        &mut last_check,
+                    );
                 }
             }
             _ => {}
@@ -3560,28 +3655,31 @@ impl Drop for CheckerSettingsGuard<'_> {
     }
 }
 
-/// Temporarily caps `max_agent_iterations` to `min(prev, cap)` and pins
+/// Temporarily caps `max_agent_iterations` to `min(prev, cap)`, pins
 /// `max_tokens` to at most `max_tokens_cap` (distinct from
 /// `Settings::default().max_tokens == 4_096` so `providers::reply_asks` stays
-/// pinned) for an author hand-back turn without modifying `reasoning_effort`,
-/// restoring both original settings on drop.
+/// pinned), and enforces a cumulative `max_agent_output_tokens` ceiling before
+/// every request in an author hand-back turn without modifying
+/// `reasoning_effort`, restoring all original settings on drop.
 struct HandbackIterationsGuard<'a> {
     core: &'a Core,
     was_iterations: usize,
     was_max_tokens: usize,
+    was_output_tokens: Option<usize>,
 }
 
 impl<'a> HandbackIterationsGuard<'a> {
     #[cold]
     fn enter(core: &'a Core, cap: usize) -> Self {
-        Self::enter_with_max_tokens(core, cap, HANDBACK_MAX_TOKENS)
+        Self::enter_with_budget(core, cap, HANDBACK_MAX_TOKENS, HANDBACK_MAX_OUTPUT_TOKENS as usize)
     }
 
     #[cold]
-    fn enter_with_max_tokens(core: &'a Core, cap: usize, max_tokens_cap: usize) -> Self {
+    fn enter_with_budget(core: &'a Core, cap: usize, max_tokens_cap: usize, output_budget: usize) -> Self {
         let mut settings = core.settings.lock().unwrap();
         let was_iterations = settings.max_agent_iterations;
         let was_max_tokens = settings.max_tokens;
+        let was_output_tokens = settings.max_agent_output_tokens;
         settings.max_agent_iterations = was_iterations.clamp(1, cap);
         let default_max_tokens = open_max_core::config::Settings::default().max_tokens;
         settings.max_tokens = if was_max_tokens == default_max_tokens {
@@ -3589,7 +3687,9 @@ impl<'a> HandbackIterationsGuard<'a> {
         } else {
             was_max_tokens.min(max_tokens_cap)
         };
-        Self { core, was_iterations, was_max_tokens }
+        settings.max_agent_output_tokens =
+            Some(was_output_tokens.map_or(output_budget, |prev| prev.min(output_budget)));
+        Self { core, was_iterations, was_max_tokens, was_output_tokens }
     }
 }
 
@@ -3599,6 +3699,7 @@ impl Drop for HandbackIterationsGuard<'_> {
         let mut settings = self.core.settings.lock().unwrap();
         settings.max_agent_iterations = self.was_iterations;
         settings.max_tokens = self.was_max_tokens;
+        settings.max_agent_output_tokens = self.was_output_tokens;
     }
 }
 
@@ -3615,14 +3716,15 @@ fn handback_output_tokens_since(core: &Core, session: &str, start_len: usize) ->
 }
 
 /// Pinned per-request `max_tokens` ceiling for a follow-up hand-back turn given
-/// `spent` output tokens already consumed in hand-back #1. Always stays within
-/// `[HANDBACK_MIN_MAX_TOKENS, HANDBACK_MAX_TOKENS]` and distinct from
+/// `spent` output tokens already consumed in hand-back #1. Never exceeds the
+/// remaining cumulative budget (`HANDBACK_MAX_OUTPUT_TOKENS - spent`), staying
+/// within `[1, HANDBACK_MAX_TOKENS]` and distinct from
 /// `Settings::default().max_tokens == 4_096` so `providers::reply_asks` stays
 /// pinned.
 #[cold]
 fn handback_remaining_max_tokens(spent: u64) -> usize {
     let remaining = HANDBACK_MAX_OUTPUT_TOKENS.saturating_sub(spent) as usize;
-    let clamped = remaining.clamp(HANDBACK_MIN_MAX_TOKENS, HANDBACK_MAX_TOKENS);
+    let clamped = remaining.clamp(1, HANDBACK_MAX_TOKENS);
     let default_max_tokens = open_max_core::config::Settings::default().max_tokens;
     if clamped == default_max_tokens {
         clamped.saturating_sub(1)
@@ -5284,6 +5386,9 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     if hb1_output_tokens > 0 {
         record["handback_output_tokens"] = json!(hb1_output_tokens);
     }
+    if hb1_output_tokens >= HANDBACK_MAX_OUTPUT_TOKENS {
+        record["handback_output_capped"] = json!(true);
+    }
     if !crate::signalled() && !failures.is_empty() {
         let (_passed_hb1, still_failing) = last_look(
             &core,
@@ -5301,13 +5406,13 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
             "second",
         )
         .await;
-        if final_code == 0 && !crate::signalled() && !still_failing.is_empty() {
+        if !crate::signalled() && !still_failing.is_empty() {
             if hb1_output_tokens >= HANDBACK_MAX_OUTPUT_TOKENS {
                 record["handback_output_capped"] = json!(true);
                 eprintln!(
                     "openmax: check: skipping second hand-back (hand-back output cap reached: {hb1_output_tokens} >= {HANDBACK_MAX_OUTPUT_TOKENS} tokens)"
                 );
-            } else {
+            } else if final_code == 0 {
                 while core.is_running(&author) && !crate::signalled() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -5319,13 +5424,16 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                         if still_failing.len() == 1 { "" } else { "s" }
                     );
                     record["second_handed_back"] = json!(reverify);
+                    let hb2_remaining_output =
+                        HANDBACK_MAX_OUTPUT_TOKENS.saturating_sub(hb1_output_tokens) as usize;
                     let hb2_max_tokens = handback_remaining_max_tokens(hb1_output_tokens);
                     let held = authors.hold();
                     final_code = {
-                        let _iterations_guard = HandbackIterationsGuard::enter_with_max_tokens(
+                        let _iterations_guard = HandbackIterationsGuard::enter_with_budget(
                             &core,
                             REVERIFY_MAX_REQUESTS,
                             hb2_max_tokens,
+                            hb2_remaining_output,
                         );
                         run_session(&core, &mut rx, &turn(&args, reverify, Some(author.clone()), false), None).await
                     };
@@ -7857,6 +7965,7 @@ mod tests {
             assert_eq!(s.max_agent_iterations, HANDBACK_MAX_REQUESTS);
             assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
             assert_eq!(s.max_tokens, HANDBACK_MAX_TOKENS);
+            assert_eq!(s.max_agent_output_tokens, Some(HANDBACK_MAX_OUTPUT_TOKENS as usize));
             let ep = open_max_core::providers::resolve(&s, &core.data_dir).unwrap();
             assert_eq!(ep.max_tokens, HANDBACK_MAX_TOKENS);
             assert_eq!(ep.reply_ceiling, HANDBACK_MAX_TOKENS);
@@ -7866,6 +7975,7 @@ mod tests {
             assert_eq!(s.max_agent_iterations, 300);
             assert_eq!(s.reasoning_effort, Some(ReasoningEffort::High));
             assert_eq!(s.max_tokens, default_mt);
+            assert_eq!(s.max_agent_output_tokens, None);
         }
 
         // Smaller user-pinned max_tokens (12,000 < 16,384) is preserved and restored on drop.
@@ -7885,26 +7995,29 @@ mod tests {
         assert_eq!(core.settings.lock().unwrap().max_tokens, 24_576);
         core.settings.lock().unwrap().max_tokens = default_mt;
 
-        // Hand-back #2 (reverify) caps max_agent_iterations at REVERIFY_MAX_REQUESTS (8) and restores on drop.
+        // Hand-back #2 (reverify) caps max_agent_iterations and remaining cumulative output budget, restoring on drop.
         {
-            let _g = HandbackIterationsGuard::enter_with_max_tokens(
+            let _g = HandbackIterationsGuard::enter_with_budget(
                 &core,
                 REVERIFY_MAX_REQUESTS,
                 handback_remaining_max_tokens(10_000),
+                (HANDBACK_MAX_OUTPUT_TOKENS - 10_000) as usize,
             );
             let s = core.settings.lock().unwrap();
             assert_eq!(s.max_agent_iterations, REVERIFY_MAX_REQUESTS);
             assert_eq!(s.max_tokens, 6_384);
+            assert_eq!(s.max_agent_output_tokens, Some(6_384));
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 300);
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
+        assert_eq!(core.settings.lock().unwrap().max_agent_output_tokens, None);
 
-        // Remaining hand-back max_tokens never collides with default 4,096.
+        // Remaining hand-back max_tokens never exceeds remaining budget and never collides with default 4,096.
         assert_eq!(handback_remaining_max_tokens(0), 16_384);
         assert_eq!(handback_remaining_max_tokens(10_000), 6_384);
         assert_eq!(handback_remaining_max_tokens(12_288), 4_095);
         assert_ne!(handback_remaining_max_tokens(12_288), default_mt);
-        assert_eq!(handback_remaining_max_tokens(15_000), HANDBACK_MIN_MAX_TOKENS);
+        assert_eq!(handback_remaining_max_tokens(15_000), 1_384);
 
         // Larger user iteration cap (12 > 8) is capped down to HANDBACK_MAX_REQUESTS (8) and restored on drop.
         core.settings.lock().unwrap().max_agent_iterations = 12;
@@ -8453,5 +8566,117 @@ mod tests {
         ] {
             assert!(!is_transient_process_cmd(cmd), "expected daemon/non-transient: {cmd:?}");
         }
+    }
+
+    #[test]
+    fn inspect_author_verification_tracks_bash_commands_array_and_inline_verify() {
+        let ev_pair = |id: &str, name: &str, args: Value, ok: bool, out: &str| {
+            format!(
+                "{}\n{}\n",
+                json!({"type": "tool_start", "call_id": id, "name": name, "args": args}),
+                json!({"type": "tool_end", "call_id": id, "ok": ok, "output": out}),
+            )
+        };
+
+        // 1. Passing check followed by a mutating bash `commands` call invalidates verification.
+        let log_mut_after = format!(
+            "{}{}{}",
+            ev_pair("c1", "edit_file", json!({"path": "out.txt"}), true, "edited out.txt (+1 −1)"),
+            ev_pair("c2", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+            ev_pair("c3", "bash", json!({"commands": ["printf 'broken\\n' > out.txt"]}), true, "[1] printf 'broken\\n' > out.txt (exit 0)\n"),
+        );
+        let (verified, _) = inspect_author_verification(&log_mut_after, &[]);
+        assert!(!verified, "mutating commands[] after passing check must invalidate verification");
+
+        // 2. Single bash `commands` batch with check then mutation invalidates verification.
+        let log_check_then_mut = ev_pair(
+            "c1",
+            "bash",
+            json!({"commands": ["cargo test", "printf 'broken\\n' > out.txt"]}),
+            true,
+            "[1] cargo test (exit 0)\nok\n[2] printf 'broken\\n' > out.txt (exit 0)\n",
+        );
+        assert!(!inspect_author_verification(&log_check_then_mut, &[]).0);
+
+        // 3. Single bash `commands` batch with mutation then passing unmasked check verifies.
+        let log_mut_then_check = ev_pair(
+            "c1",
+            "bash",
+            json!({"commands": ["printf 'ok\\n' > out.txt", "cargo test"]}),
+            true,
+            "[1] printf 'ok\\n' > out.txt (exit 0)\n\n[2] cargo test (exit 0)\n5 passed\n",
+        );
+        let (v, summary) = inspect_author_verification(&log_mut_then_check, &[]);
+        assert!(v, "mutation followed by passing check inside commands[] must verify");
+        assert!(summary.as_deref().is_some_and(|s| s.contains("cargo test") && s.contains("passed")));
+
+        // 4. Failing command inside `commands[]` blocks verification in both events and messages fallback.
+        let log_batch_fail = ev_pair(
+            "c1",
+            "bash",
+            json!({"commands": ["cargo test", "false"]}),
+            false,
+            "[1] cargo test (exit 0)\nok\n[2] false (exit 1)\n",
+        );
+        assert!(!inspect_author_verification(&log_batch_fail, &[]).0);
+
+        let msgs_batch_fail = vec![
+            open_max_core::types::ChatMessage::assistant(
+                None,
+                Some(vec![open_max_core::types::ToolCall {
+                    id: "m1".into(),
+                    kind: "function".into(),
+                    function: open_max_core::types::ToolCallFunction {
+                        name: "bash".into(),
+                        arguments: json!({"commands": ["cargo test", "false"]}).to_string(),
+                    },
+                    extra_content: None,
+                }]),
+            ),
+            open_max_core::types::ChatMessage::tool(
+                "m1",
+                "[1] cargo test (exit 0)\nok\n[2] false (exit 1)\n",
+            ),
+        ];
+        assert!(!inspect_author_verification("", &msgs_batch_fail).0);
+
+        // 5. Inline verify on edit_file verifies on exit 0, fails on non-zero/mutating/skipped.
+        let log_verify_ok = ev_pair(
+            "e1",
+            "edit_file",
+            json!({"path": "a.rs", "verify": "cargo test"}),
+            true,
+            "edited a.rs (+1 −1)\n[verify exit 0]\n3 passed\n",
+        );
+        let (v_ok, sum_ok) = inspect_author_verification(&log_verify_ok, &[]);
+        assert!(v_ok, "inline verify exit 0 on edit_file should verify");
+        assert!(sum_ok.as_deref().is_some_and(|s| s.contains("cargo test") && s.contains("passed")));
+
+        let log_verify_fail = ev_pair(
+            "e1",
+            "edit_file",
+            json!({"path": "a.rs", "verify": "cargo test"}),
+            true,
+            "edited a.rs (+1 −1)\n[verify exit 1]\nFAILED\n",
+        );
+        assert!(!inspect_author_verification(&log_verify_fail, &[]).0);
+
+        let log_verify_mut = ev_pair(
+            "e1",
+            "edit_file",
+            json!({"path": "a.rs", "verify": "printf 'broken\\n' > a.rs"}),
+            true,
+            "edited a.rs (+1 −1)\n[verify exit 0]\n",
+        );
+        assert!(!inspect_author_verification(&log_verify_mut, &[]).0);
+
+        let log_verify_skip = ev_pair(
+            "e1",
+            "edit_file",
+            json!({"path": ".openmax/permissions.toml", "verify": "cargo test"}),
+            true,
+            "edited .openmax/permissions.toml (+1 −1)\n[verify skipped: editing .openmax/permissions.toml requires a separate bash call so updated rules apply]",
+        );
+        assert!(!inspect_author_verification(&log_verify_skip, &[]).0);
     }
 }

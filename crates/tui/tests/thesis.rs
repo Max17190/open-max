@@ -753,19 +753,21 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // bash spill caps with 32 kB / 800-line large-window `read_file` headroom
     // add 1,243 lines over 38,020, raising the baseline and ceiling to 39,263.
     // Compound schema actions (`verify` on edit_file/write_file, atomic
-    // multi-file `files[]` on edit_file, sequential `commands[]` on bash with
-    // full permission/hook gating), interval + post-edit diff-aware ReadCache,
-    // scoped read-only `<temp_dir>/openmax-{check,scratch}` access, 60 s bash
-    // timeout + `\r` progress stripping + post-edit clean-pass convergence
-    // note, and Tier-1 non-destructive observation pruning before destructive
-    // cliff compaction add 1,634 lines over 39,263, raising the baseline and
-    // ceiling to 40,897.
-    const BASELINE: usize = 40_897;
+    // multi-file `files[]` on edit_file with hard-link identity checks,
+    // sequential `commands[]` on bash with full permission and pre/post hook
+    // gating), interval + post-edit diff-aware ReadCache with vector-storage
+    // memory accounting, scoped read-only `<temp_dir>/openmax-{check,scratch}`
+    // access, 60 s bash timeout + `\r` progress stripping + post-edit
+    // clean-pass convergence note, cumulative per-turn completion-token cap
+    // enforcement for hand-backs, and Tier-1 non-destructive observation
+    // pruning before destructive cliff compaction add 1,821 lines over 39,263,
+    // raising the baseline and ceiling to 41,084.
+    const BASELINE: usize = 41_084;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 40_897;
+    const CEILING: usize = 41_084;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

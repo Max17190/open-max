@@ -688,7 +688,7 @@ async fn run_loop(
     // What every request of this turn has cost so far, and which gates' turn_end
     // refusals the turn has already honored. Both are turn-scoped: a
     // continuation is more of the same turn, so it spends the same budgets.
-    let mut spend = RequestSpend::new(settings.max_agent_tokens);
+    let mut spend = RequestSpend::for_settings(&settings);
     let mut honored: Vec<String> = Vec::new();
     // Set when the model-stopped break already ran the turn_end hooks, so the
     // late call site does not run them a second time for one end.
@@ -788,6 +788,7 @@ async fn run_loop(
 
         let roomy = room.take();
         let mut limit = if at_reserve || reserve_only { endpoint.reply_reserve } else { roomy.map_or(endpoint.raised_limit(used_real, cs.raise), |room| room.min(endpoint.reply_room(used_real)).max(endpoint.raised_limit(used_real, cs.raise))) };
+        limit = spend.cap_reply(limit);
         let batcher = Arc::new(StdMutex::new(TokenBatcher::new(core.clone(), session_id.to_string())));
         let messages = guard.messages().as_slice();
         let stream = |limit| {
@@ -804,7 +805,7 @@ async fn run_loop(
         charge_resends(&mut spend);
         let admitted = retry.is_none_or(|(input, _)| spend.admits(input));
         if let Some((_, smaller)) = retry.filter(|_| admitted) {
-            limit = smaller;
+            limit = spend.cap_reply(smaller);
             result = stream(limit).await;
             charge_resends(&mut spend);
         }
@@ -1002,6 +1003,7 @@ async fn run_loop(
             let thought = kind == crate::notes::CutKind::Thought;
             let up = cs.advance(&endpoint, next, capped, thought, no_room, cut_thought);
             let max_stalls = if thought_loop && endpoint.keeps_base_ask() { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
+            if (capped || silent) && !spend.admits_output() { stop_reason = "budget_exhausted".into(); break 'turns; }
             if (capped && cs.stalled < max_stalls || silent && !capped && !asked) && iteration + 1 < max_iterations {
                 room = grant.filter(|_| kind != crate::notes::CutKind::Thought);
                 let ask = room.into_iter().chain(up.map(|_| endpoint.raised_limit(next, cs.raise))).max();
@@ -1032,6 +1034,7 @@ async fn run_loop(
             }
             if !capped
                 && !silent
+                && spend.admits_output()
                 && written_call.is_none()
                 && maybe_closing_check(
                     &mut closing,
@@ -1437,7 +1440,7 @@ async fn run_loop(
 
                 if executed {
                     read_cache.observe(name, &args, &mut outcome, registry.is_mutating(name));
-                    let failures = hooks.post_tool_use(session_id, name, &args, project_root, &outcome, &cancelled).await;
+                    let failures = tools::post_tool_use_checked(&hooks, session_id, name, &args, project_root, &outcome, &cancelled).await;
                     report_hook_failures(core, session_id, failures);
                 }
 
@@ -10745,6 +10748,80 @@ echo run >> {}
         assert!(saw_card, "edit_file with unallowed verify must raise an approval card in Ask mode");
         assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "hello\n", "declined call must not edit");
         assert!(!project.join("ran_verify").exists(), "declined call must not run verify");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn max_agent_output_tokens_enforces_cumulative_cap_before_each_request() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = std::env::temp_dir().join(format!("openmax-out-cap-{}", uuid::Uuid::new_v4()));
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a.txt"), "hi\n").unwrap();
+        crate::trust::trust_project(&core.data_dir, &project).unwrap();
+
+        let r1 = raw_calls_sse(&[("c1", "list_dir", r#"{"path":"."}"#)], "tool_calls", Some(9_000));
+        let r2 = raw_calls_sse(&[("c2", "list_dir", r#"{"path":"."}"#)], "tool_calls", Some(7_384));
+        let streams = [r1, r2, STOP_SSE.to_string()];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_max_tokens = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let recorded = sent_max_tokens.clone();
+        tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") {
+                    if sock.read(&mut byte).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    buf.push(byte[0]);
+                }
+                let headers = String::from_utf8_lossy(&buf);
+                let len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = sock.read_exact(&mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if let Some(mt) = req["max_tokens"].as_u64() {
+                    recorded.lock().unwrap().push(mt);
+                }
+                let payload = streams.get(idx).unwrap_or(streams.last().unwrap());
+                idx += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.base_url = format!("http://{addr}/v1");
+            s.model = "stub".into();
+            s.context_tokens = Some(128_000);
+            s.max_tokens = 16_384;
+            s.max_agent_iterations = 8;
+            s.max_agent_output_tokens = Some(16_384);
+            s.approval_mode = ApprovalMode::Auto;
+        }
+
+        start_turn(core.clone(), "sess-out-cap".into(), project.clone(), "fix".into()).unwrap();
+        let (stop, _) = drive_turn_events(&mut rx).await;
+        assert_eq!(stop, "budget_exhausted", "turn must stop before 3rd request once 16,384 output tokens are spent");
+        let caps = sent_max_tokens.lock().unwrap().clone();
+        assert_eq!(caps, vec![16_384, 7_384], "request 2 must be clamped to remaining 7,384 output tokens and request 3 never sent");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

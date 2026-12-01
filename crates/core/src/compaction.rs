@@ -321,7 +321,7 @@ async fn summarize_compaction(
     } else {
         notes_client.reply_reserve
     };
-    let (mut limit, mut again) = (base_limit, true);
+    let (mut limit, mut again) = (spend.cap_reply(base_limit), true);
     let result = loop {
         let mut resent = Vec::new();
         let outcome = notes_client.stream_chat(&messages, limit, schemas, cancelled.clone(), |delta| {
@@ -333,9 +333,9 @@ async fn summarize_compaction(
             Err(error) => { spend.tokens = spend.tokens.saturating_add(estimated.saturating_add(limit)); return Err(format!("the notes request failed: {}", crate::text::one_line(&error))); }
         };
         spend.record(core, session_id, estimated, &result);
-        if !result.tool_calls.is_empty() && again && *first && !cancelled.is_cancelled() && spend.admits(estimated) { (again, *first) = (false, false); if let Some(ask) = messages.last_mut() { ask.content = Some(format!("{ask_text}\n\n{NOTES_ONLY}")); } continue; }
+        if !result.tool_calls.is_empty() && again && *first && !cancelled.is_cancelled() && spend.admits(estimated) { (limit, again, *first) = (spend.cap_reply(limit), false, false); if let Some(ask) = messages.last_mut() { ask.content = Some(format!("{ask_text}\n\n{NOTES_ONLY}")); } continue; }
         let unwritten = result.finish_reason == "length" && crate::client::strip_leading_think(&result.content).unwrap_or_else(|| result.content.clone()).trim().is_empty();
-        let room = (limit * 2).min(notes_client.reply_bounds.0).min(notes_client.reply_bounds.1.saturating_sub(1024 + estimated));
+        let room = spend.cap_reply((limit * 2).min(notes_client.reply_bounds.0).min(notes_client.reply_bounds.1.saturating_sub(1024 + estimated)));
         if !(unwritten && again && room > limit && spend.admits(estimated)) { break result; }
         (limit, again) = (room, false);
     };
@@ -397,21 +397,46 @@ fn is_truncation_only_note(msg: &ChatMessage) -> bool {
 /// One admission counter for every model request made during a turn.
 pub(crate) struct RequestSpend {
     tokens: usize,
+    output_tokens: usize,
     limit: Option<usize>,
+    output_limit: Option<usize>,
 }
 
 impl RequestSpend {
-    pub(crate) fn new(limit: Option<usize>) -> Self { Self { tokens: 0, limit } }
+    pub(crate) fn new(limit: Option<usize>) -> Self {
+        Self { tokens: 0, output_tokens: 0, limit, output_limit: None }
+    }
+
+    pub(crate) fn for_settings(settings: &crate::config::Settings) -> Self {
+        Self { tokens: 0, output_tokens: 0, limit: settings.max_agent_tokens, output_limit: settings.max_agent_output_tokens }
+    }
+
+    pub(crate) fn admits_output(&self) -> bool {
+        self.output_limit.is_none_or(|cap| self.output_tokens < cap)
+    }
+
+    pub(crate) fn cap_reply(&self, limit: usize) -> usize {
+        match self.output_limit {
+            Some(cap) => limit.min(cap.saturating_sub(self.output_tokens).max(1)),
+            None => limit,
+        }
+    }
 
     pub(crate) fn admits(&self, estimated: usize) -> bool {
-        self.limit.is_none_or(|cap| self.tokens.saturating_add(estimated) <= cap)
+        self.limit.is_none_or(|cap| self.tokens.saturating_add(estimated) <= cap) && self.admits_output()
     }
 
     pub(crate) fn record(&mut self, core: &Core, session_id: &str, estimated: usize, result: &CompletionResult) {
         match result.usage {
             Some(u) => self.charge(core, session_id, u),
-            None => self.tokens = self.tokens.saturating_add(estimated.saturating_add(estimate_tokens(result.content.len()
-                + result.tool_calls.iter().map(|c| c.function.arguments.len()).sum::<usize>()))),
+            None => {
+                let out = estimate_tokens(
+                    result.content.len()
+                        + result.tool_calls.iter().map(|c| c.function.arguments.len()).sum::<usize>(),
+                );
+                self.tokens = self.tokens.saturating_add(estimated.saturating_add(out));
+                self.output_tokens = self.output_tokens.saturating_add(out);
+            }
         }
     }
 
@@ -430,6 +455,7 @@ impl RequestSpend {
             cached_tokens: u.cached_tokens,
         });
         self.tokens = self.tokens.saturating_add(u.prompt_tokens.saturating_add(u.output_tokens) as usize);
+        self.output_tokens = self.output_tokens.saturating_add(u.output_tokens as usize);
     }
 }
 
