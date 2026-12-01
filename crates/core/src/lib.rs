@@ -33,4 +33,4 @@ mod transcript;
 pub mod trust;
 pub mod types;
 
-pub use compaction::refused_for_length;
+pub use compaction::{is_compaction_digest, is_obs_prune_stub, refused_for_length};

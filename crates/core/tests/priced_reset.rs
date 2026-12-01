@@ -405,13 +405,15 @@ async fn cliff_strips_tail_reasoning_except_on_deepseek() {
     assert!(after < 20_000, "non-DeepSeek cliff must strip kept-tail reasoning: tokens_after={after}");
     assert!(!requests[4].to_string().contains("reasoning_content"), "wire tail must omit stripped reasoning");
 
-    let (ds_requests, ds_events) = run_seeded("deepseek-ai/DeepSeek-V4.1-Flash", Some(prices), None, seed(42), make_replies()).await;
-    assert_eq!(asks(&ds_requests), vec![3]);
-    assert_eq!(ds_requests.len(), 5);
-    assert_eq!(compacted_count(&ds_events), 1);
-    let ds_after = ds_events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
-    assert!(ds_after > after + 5_000, "DeepSeek cliff must keep tail reasoning: ds_after={ds_after}, after={after}");
-    assert!(ds_requests[4].to_string().contains("reasoning_content"), "DeepSeek wire tail must preserve reasoning_content");
+    for preserved in ["deepseek-ai/DeepSeek-V4.1-Flash", "glm-5.3-flash", "Ripple-65B-Preview", "flint-preview", "Inkling-8B"] {
+        let (p_requests, p_events) = run_seeded(preserved, Some(prices.clone()), None, seed(42), make_replies()).await;
+        assert_eq!(asks(&p_requests), vec![3], "{preserved}");
+        assert_eq!(p_requests.len(), 5, "{preserved}");
+        assert_eq!(compacted_count(&p_events), 1, "{preserved}");
+        let p_after = p_events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
+        assert!(p_after > after + 5_000, "{preserved} cliff must keep tail reasoning: p_after={p_after}, after={after}");
+        assert!(p_requests[4].to_string().contains("reasoning_content"), "{preserved} wire tail must preserve reasoning_content");
+    }
 }
 
 /// Concurrent read-only batches (2x read_file / 2x grep in one response) settle
@@ -577,7 +579,7 @@ async fn failing_round_defers_priced_cliff_until_clean_round_while_tier_lookahea
 /// Built-in `default_model_prices` activates priced cliff automatically without
 /// explicit `prices`, and on `EFFORT_UPDATES`-capable Responses models (`gpt-6-luna`)
 /// cliff handoff notes run at `Effort::Low` with `max_output_tokens = 1500`
-/// without forcing `text.verbosity`, while preserving `high` effort on the resumed turn.
+/// and `text.verbosity = "low"`, while preserving `high` effort on the resumed turn.
 #[tokio::test]
 async fn builtin_default_prices_and_low_effort_responses_cliff_notes() {
     let resp = |text: &str, input: u64| -> WireReply {
@@ -641,7 +643,7 @@ async fn builtin_default_prices_and_low_effort_responses_cliff_notes() {
     assert_eq!(compacted_count(&events), 1);
     assert_eq!(bodies[1]["max_output_tokens"], 1_500, "EFFORT_UPDATES cliff notes cap at 1,500");
     assert_eq!(bodies[1]["reasoning"]["effort"], "high", "top-level effort stays high for 100% cache hit");
-    assert!(bodies[1].get("text").is_none(), "Responses must not force text.verbosity=low by default: {}", bodies[1]);
+    assert_eq!(bodies[1]["text"], json!({"verbosity": "low"}), "GPT-6 Responses sends text.verbosity=low: {}", bodies[1]);
     let notes_input = bodies[1]["input"].as_array().unwrap();
     assert!(
         notes_input.iter().any(|i| i["type"] == "configuration_update" && i["reasoning"]["effort"] == "low"),

@@ -628,7 +628,7 @@ impl ChatClient {
     }
 
     pub(crate) fn allows_cliff_reasoning_strip(&self) -> bool {
-        !format!("{} {}", self.model, self.base_url).to_ascii_lowercase().contains("deepseek")
+        allows_cliff_reasoning_strip(&self.model, &self.base_url)
     }
 
     /// Key calibration by the replay format as well as the route. Changing
@@ -905,9 +905,12 @@ impl ChatClient {
             if !status.is_success() {
                 let code = status.as_u16();
                 let request_id = resp.headers().get("x-request-id").and_then(|v| v.to_str().ok()).map(str::to_string);
-                let body = read_body(resp, &cancelled, self.idle_timeout).await
-                    .map_err(|e| format!("backend returned {status}: {e}"))?;
-                let Some(body) = body else { return Ok(cancelled_response()); };
+                let body = match read_body(resp, &cancelled, self.idle_timeout).await {
+                    Ok(Some(body)) => body,
+                    Ok(None) => return Ok(cancelled_response()),
+                    Err(_) if (is_gateway_status(code) || matches!(code, 408 | 429)) && !cancelled.is_cancelled() => Vec::new(),
+                    Err(e) => return Err(format!("backend returned {status}: {e}")),
+                };
                 let text = String::from_utf8_lossy(&body);
                 let message = if self.wire_api == crate::providers::WireApi::Responses {
                     responses::http_failure(&text, request_id.as_deref())
@@ -962,7 +965,7 @@ impl ChatClient {
                 let error = [&v["error"], &choice["error"]].into_iter().find(|e| !e.is_null());
                 if error.is_some() || choice["finish_reason"] == "error" {
                     let failure = server_failure(error.unwrap_or(&Value::Null), &String::from_utf8_lossy(&body));
-                    if failure.limited { budget = RATE_LIMIT_ATTEMPTS; }
+                    budget = failure.budget(budget);
                     if failure.retryable && attempt < budget && beyond_cap.is_none() {
                         if !resend_after(attempt, budget, &failure.message, backoff(attempt, asked), &cancelled, &mut on_delta).await {
                             return Ok(cancelled_response());
@@ -987,7 +990,7 @@ impl ChatClient {
             };
             // Empty replies use the full retry budget; streams that already emitted
             // content, tool calls, or non-empty reasoning are capped at CUT_RETRIES.
-            if let Some(Unfinished::Failed(ServerFailure { limited: true, .. })) = unfinished { budget = RATE_LIMIT_ATTEMPTS; }
+            if let Some(Unfinished::Failed(f)) = &unfinished { budget = f.budget(budget); }
             let partial = streamed_partial
                 || !reply.content.is_empty()
                 || !reply.tool_calls.is_empty()
@@ -1032,17 +1035,30 @@ enum Unfinished {
     Failed(ServerFailure),
 }
 
-/// A failure a server reported inside a 200 response rather than as its
-/// status, which is how a gateway fails once the stream has begun.
+/// Preserved-thinking plaintext-reasoning families keep tail `reasoning_content` across compaction.
+pub(crate) fn allows_cliff_reasoning_strip(model: &str, base_url: &str) -> bool {
+    let r = format!("{model} {base_url}").to_ascii_lowercase();
+    !["deepseek", "glm", "ripple", "flint", "inkling", "kimi", "qwen"].iter().any(|k| r.contains(k))
+}
+
+/// Failure reported inside a 200 response rather than as an HTTP status.
+#[derive(Default)]
 struct ServerFailure {
-    /// The error to return, or the reason to give for a retry.
     message: String,
-    /// A rate limit, an overloaded server, or a server fault: what a fresh attempt can
-    /// outlast, as [`is_retryable_status`] resends a refused status. A refused request,
-    /// an exhausted quota, or a filtered reply would fail the same way again.
+    /// Rate limit, overload, or transient server fault worth retrying.
     retryable: bool,
-    /// A rate limit (429, or a code or type naming one) and not a quota: given [`RATE_LIMIT_ATTEMPTS`].
+    /// Non-quota rate limit (429 / rate_limit): given [`RATE_LIMIT_ATTEMPTS`].
     limited: bool,
+    /// Transient gateway error (502/503/504/522/524): given [`GATEWAY_ATTEMPTS`].
+    gateway: bool,
+}
+
+impl ServerFailure {
+    pub(super) fn fatal(message: String) -> Self { Self { message, ..Self::default() } }
+    fn budget(&self, b: u32) -> u32 {
+        let b = b.max(u32::from(self.limited) * RATE_LIMIT_ATTEMPTS);
+        b.max(u32::from(self.gateway) * GATEWAY_ATTEMPTS)
+    }
 }
 
 /// Read an `error` value (an object, or a bare message string) so the
@@ -1064,6 +1080,7 @@ fn server_failure(error: &Value, raw: &str) -> ServerFailure {
             None => kinds().any(|kind| ["rate_limit", "overloaded", "server_error"].iter().any(|k| kind.contains(k))),
         };
     let limited = retryable && (status == Some(429) || kinds().any(|kind| kind.contains("rate_limit")));
+    let gateway = retryable && status.is_some_and(|s| u16::try_from(s).is_ok_and(is_gateway_status));
     let code = match code {
         Value::Null => String::new(),
         // Without the quotes a JSON string would print with.
@@ -1071,7 +1088,7 @@ fn server_failure(error: &Value, raw: &str) -> ServerFailure {
         code => format!(" ({code})"),
     };
     let message = error["message"].as_str().or(error.as_str()).map_or_else(|| describe_backend(raw), |m| truncate(m, 600));
-    ServerFailure { message: format!("backend reported an error{code}: {message}"), retryable, limited }
+    ServerFailure { message: format!("backend reported an error{code}: {message}"), retryable, limited, gateway }
 }
 
 /// Parse one SSE stream to its end. The second value says why the stream
@@ -1236,7 +1253,7 @@ async fn read_sse(
                     // Refused as the labeled body is, and not resent: the same
                     // body would come back.
                     Err(message) => {
-                        unfinished = Some(Unfinished::Failed(ServerFailure { message, retryable: false, limited: false }));
+                        unfinished = Some(Unfinished::Failed(ServerFailure::fatal(message)));
                         break 'outer;
                     }
                 }
@@ -1331,10 +1348,9 @@ async fn read_sse(
     // came, that reply ended the turn as if the model had answered: nothing
     // ran, nothing was said, and nothing reported it.
     if tool_calls.is_empty() && content.is_empty() && finish_reason == "tool_calls" && unfinished.is_none() {
-        unfinished = Some(Unfinished::Failed(ServerFailure {
-            message: "backend ended the reply with finish_reason tool_calls but sent no tool call".into(),
-            retryable: false, limited: false,
-        }));
+        unfinished = Some(Unfinished::Failed(ServerFailure::fatal(
+            "backend ended the reply with finish_reason tool_calls but sent no tool call".into(),
+        )));
     }
     let (reasoning_content, reasoning) = reasoning_fields(reasoning_content, reasoning);
     let reasoning_details = Some(reasoning_details).filter(|d| !d.is_empty()).and_then(|d| serde_json::value::to_raw_value(&d).ok());
@@ -1775,15 +1791,15 @@ const BACKOFF_CAP: u32 = 16;
 /// Longest Retry-After wait honored (seconds); longer waits fail immediately.
 const RETRY_AFTER_CAP_SECS: u64 = 60;
 
-/// Transient statuses worth retrying: rate limits (excluding exhausted quotas)
+/// Transient statuses worth retrying: request timeouts, rate limits (excluding exhausted quotas),
 /// and upstream 5xx/gateway/overload errors.
 fn is_retryable_status(code: u16) -> bool {
-    matches!(code, 429 | 500 | 502 | 503 | 504 | 520 | 529)
+    matches!(code, 408 | 429 | 500 | 502..=504 | 520 | 522 | 524 | 529)
 }
 
 /// Transient gateway/upstream-restart statuses given [`GATEWAY_ATTEMPTS`].
 fn is_gateway_status(code: u16) -> bool {
-    matches!(code, 502..=504)
+    matches!(code, 502..=504 | 522 | 524)
 }
 
 /// Whether an error body reports an exhausted quota (`insufficient_quota` as
@@ -3192,12 +3208,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn gateway_restart_statuses_use_extended_retry_budget() {
         assert_eq!(GATEWAY_ATTEMPTS, 14);
-        assert!(is_gateway_status(502) && is_gateway_status(503) && is_gateway_status(504));
-        for other in [429, 500, 520, 529] {
+        for code in [502, 503, 504, 522, 524] {
+            assert!(is_gateway_status(code), "{code}");
+        }
+        for other in [408, 429, 500, 520, 529] {
             assert!(!is_gateway_status(other), "{other} must not be classified as gateway restart");
         }
-        // 502/503/504 survive 10 consecutive gateway failures (past MAX_ATTEMPTS = 8).
-        for status in ["502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout"] {
+        // 502/503/504/522/524 survive 10 consecutive gateway failures (past MAX_ATTEMPTS = 8).
+        for status in [
+            "502 Bad Gateway",
+            "503 Service Unavailable",
+            "504 Gateway Timeout",
+            "522 Connection Timed Out",
+            "524 A Timeout Occurred",
+        ] {
             let refusal = status_response(status, "", r#"{"error":{"message":"replica restarting"}}"#);
             let mut replies = vec![refusal; 10];
             replies.push(FINISHED.into());
@@ -3206,6 +3230,39 @@ pub(crate) mod tests {
             assert_eq!(served, 11, "{status}");
             assert!(deltas[9].starts_with(&format!("retry:11/{GATEWAY_ATTEMPTS}:backend returned {}", &status[..3])), "{status}: {}", deltas[9]);
         }
+        // In-stream SSE and HTTP-200 JSON body 502/503/504/522/524 also get GATEWAY_ATTEMPTS (14).
+        for code in [502u16, 503, 504, 522, 524] {
+            let mut sse_replies = vec![gateway_error_chunk(json!(code), "upstream restarting"); 10];
+            sse_replies.push(FINISHED.into());
+            let (res, deltas, served) = try_stream_sequence(sse_replies).await;
+            assert_eq!(res.expect("in-stream gateway error recovers within GATEWAY_ATTEMPTS").content, "all of it", "{code}");
+            assert_eq!(served, 11, "{code}");
+            assert!(deltas[9].starts_with(&format!("retry:11/{GATEWAY_ATTEMPTS}:backend reported an error ({code})")), "{code}: {}", deltas[9]);
+        }
+        let json_524 = format!("JSON:{}", json!({"error": {"code": 524, "message": "origin timeout"}}));
+        let mut json_replies = vec![json_524; 10];
+        json_replies.push(FINISHED.into());
+        let (res, deltas, served) = try_stream_sequence(json_replies).await;
+        assert_eq!(res.expect("HTTP-200 JSON 524 recovers within GATEWAY_ATTEMPTS").content, "all of it");
+        assert_eq!(served, 11);
+        assert!(deltas[9].starts_with(&format!("retry:11/{GATEWAY_ATTEMPTS}:backend reported an error (524)")), "{}", deltas[9]);
+        // Retryable gateway/408/429 statuses whose error body fails to read (broken TCP EOF mid-body) still retry.
+        let broken_502 = "RAW:HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"error\":".to_string();
+        let (res, deltas, served) = try_stream_sequence(vec![broken_502, FINISHED.into()]).await;
+        assert_eq!(res.expect("broken 502 error body still retries").content, "all of it");
+        assert_eq!(served, 2);
+        assert!(deltas[0].starts_with(&format!("retry:2/{GATEWAY_ATTEMPTS}:backend returned 502")), "{}", deltas[0]);
+        let broken_408 = "RAW:HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"error\":".to_string();
+        let (res, deltas, served) = try_stream_sequence(vec![broken_408, FINISHED.into()]).await;
+        assert_eq!(res.expect("broken 408 error body still retries").content, "all of it");
+        assert_eq!(served, 2);
+        assert!(deltas[0].starts_with(&format!("retry:2/{MAX_ATTEMPTS}:backend returned 408")), "{}", deltas[0]);
+        // Non-retryable status with broken error body still aborts immediately without retrying.
+        let broken_400 = "RAW:HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"error\":".to_string();
+        let (res, deltas, served) = try_stream_sequence(vec![broken_400, FINISHED.into()]).await;
+        assert!(res.is_err(), "broken 400 must fail immediately");
+        assert_eq!(served, 1);
+        assert!(deltas.is_empty());
         // Persistent 502 exhausts GATEWAY_ATTEMPTS (14), while persistent 500 stays at MAX_ATTEMPTS (8).
         for (status, want_attempts) in [("502 Bad Gateway", GATEWAY_ATTEMPTS), ("500 Internal Server Error", MAX_ATTEMPTS)] {
             let refusal = status_response(status, "", r#"{"error":{"message":"still down"}}"#);
@@ -3371,13 +3428,13 @@ pub(crate) mod tests {
     /// 200 is resent exactly when that status would be.
     #[tokio::test]
     async fn a_status_inside_a_200_is_resent_on_the_terms_of_that_status() {
-        for code in [429, 500, 502, 503, 504, 520, 529, 501, 505] {
+        for code in [408, 429, 500, 502, 503, 504, 520, 522, 524, 529, 501, 505] {
             let failure = gateway_error_chunk(json!(code), "upstream failed");
             let (result, deltas, served) = try_stream_sequence(vec![failure, FINISHED.into()]).await;
             if is_retryable_status(code) {
                 assert_eq!(result.expect("the second attempt finished").content, "all of it", "{code}");
                 assert_eq!(served, 2, "{code} is resent as its status is");
-                let budget = if code == 429 { RATE_LIMIT_ATTEMPTS } else { MAX_ATTEMPTS };
+                let budget = if code == 429 { RATE_LIMIT_ATTEMPTS } else if is_gateway_status(code) { GATEWAY_ATTEMPTS } else { MAX_ATTEMPTS };
                 assert_eq!(deltas[0], format!("retry:2/{budget}:backend reported an error ({code}): upstream failed"));
             } else {
                 assert_eq!(result.err(), Some(format!("backend reported an error ({code}): upstream failed")));
@@ -3680,7 +3737,8 @@ pub(crate) mod tests {
             let (result, deltas, served) = try_stream_sequence(vec![format!("JSON:{error}"), FINISHED.into()]).await;
             assert_eq!(result.expect("the second attempt finished").content, "all of it", "{code}");
             assert_eq!(served, 2, "{code}");
-            assert_eq!(deltas[0], format!("retry:2/{MAX_ATTEMPTS}:backend reported an error ({code}): upstream failed"));
+            let budget = if is_gateway_status(code) { GATEWAY_ATTEMPTS } else { MAX_ATTEMPTS };
+            assert_eq!(deltas[0], format!("retry:2/{budget}:backend reported an error ({code}): upstream failed"));
         }
 
         let (result, _, served) = try_stream_sequence(vec![
@@ -3707,7 +3765,7 @@ pub(crate) mod tests {
         assert_eq!(
             deltas,
             vec![
-                format!("retry:2/{MAX_ATTEMPTS}:backend reported an error (502): Provider disconnected mid-stream"),
+                format!("retry:2/{GATEWAY_ATTEMPTS}:backend reported an error (502): Provider disconnected mid-stream"),
                 "content:all of it".to_string(),
             ]
         );
@@ -3755,8 +3813,14 @@ pub(crate) mod tests {
     fn server_failures_a_retry_can_outlast() {
         let retryable = |error: Value| server_failure(&error, "").retryable;
         // A status code is retried exactly when that status would be.
-        for code in [json!(429), json!(500), json!(502), json!(503), json!(504), json!(529), json!("429"), json!("503")] {
+        for code in [json!(408), json!(429), json!(500), json!(502), json!(503), json!(504), json!(522), json!(524), json!(529), json!("429"), json!("503")] {
             assert!(retryable(json!({"code": code, "message": "m"})), "{code}");
+        }
+        for code in [502, 503, 504, 522, 524] {
+            assert!(server_failure(&json!({"code": code, "message": "m"}), "").gateway, "{code}");
+        }
+        for code in [408, 429, 500, 520, 529] {
+            assert!(!server_failure(&json!({"code": code, "message": "m"}), "").gateway, "{code}");
         }
         for kind in ["rate_limit_exceeded", "rate_limit_error", "server_error", "overloaded_error"] {
             assert!(retryable(json!({"code": kind})), "{kind}");
@@ -4178,8 +4242,8 @@ pub(crate) mod tests {
 
     #[test]
     fn retryable_status_codes() {
-        // A rate limit, or an upstream that cannot serve the request right now.
-        for code in [429, 500, 502, 503, 504, 520, 529] {
+        // Request timeout, rate limit, or an upstream that cannot serve the request right now.
+        for code in [408, 429, 500, 502, 503, 504, 520, 522, 524, 529] {
             assert!(is_retryable_status(code), "{code}");
         }
         // A refusal of the request itself: every attempt gets the same answer.

@@ -775,7 +775,7 @@ async fn m18_control_plane_micro_caps_spin_breaker_bash_thrash_api_diag_and_slee
     //    - 5 single-call edits -> MICRO_EDIT_NOTE once at me5 (not me1..me4)
     //    - 2 TypeError bash calls -> API_DIAG_REPEAT_NOTE at api2
     //    - 2 long-sleep bash calls -> LONG_SLEEP_NOTE one-shot on slp1
-    //    - 8 bash edits -> MICRO_BASH_NOTE once at b2 (6th consecutive bash, max 1 fire), bash edit-thrash at b8
+    //    - 8 bash edits -> MICRO_BASH_NOTE once at b6 (10th consecutive bash, max 1 fire), bash edit-thrash at b8
     let mut script = Vec::new();
     for i in 1..=10 {
         script.push(call(&format!("sp{i}"), "read_file", json!({ "path": "spin.txt", "offset": i, "limit": 1 })));
@@ -825,9 +825,9 @@ async fn m18_control_plane_micro_caps_spin_breaker_bash_thrash_api_diag_and_slee
     assert!(tool_msg("api2").contains(API_NOTE), "2nd TypeError emits API source-inspect note");
     assert!(tool_msg("slp1").contains(SLEEP_NOTE), "first sleep >= 30 emits long-sleep guard");
     assert!(!tool_msg("slp2").contains(SLEEP_NOTE), "long-sleep guard is one-shot");
-    assert!(!tool_msg("b1").contains(MICRO_BASH));
-    assert!(tool_msg("b2").contains(MICRO_BASH), "6th consecutive single-call bash emits micro-bash note once");
-    assert!(!tool_msg("b6").contains(MICRO_BASH), "micro-bash note capped at 1 fire per turn");
+    assert!(!tool_msg("b5").contains(MICRO_BASH));
+    assert!(tool_msg("b6").contains(MICRO_BASH), "10th consecutive single-call bash emits micro-bash note once");
+    assert!(!tool_msg("b8").contains(MICRO_BASH), "micro-bash note capped at 1 fire per turn");
     assert!(tool_msg("b8").contains("8 workspace edits have been made via bash") && tool_msg("b8").contains("prefer edit_file"));
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
 }

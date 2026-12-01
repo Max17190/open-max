@@ -885,7 +885,7 @@ Fields (all optional in JSON; an empty `base_url`/`model` or a missing
   /effort or Shift+Tab for live changes; these never change permissions.
   Explicit selections persist unless the endpoint is a launch override.
 - `max_output_bytes`: tool-output byte cap before truncation with spill.
-  Unset, it follows the model's window, from 16 KiB to 48 KiB.
+  Unset, it follows the model's window, from 12 KiB to 14 KiB.
 - `image_input` (unset: on for a model whose providers.json entry declares
   `"image_input": true`, else off; true or false overrides): read_file on a PNG, JPEG, GIF or WebP file
   returns it to the model as an image part beside a short text line, and an

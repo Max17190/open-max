@@ -316,12 +316,13 @@ and the run that writes a key already uses it.
   warns while such a connection runs at the default. To let cut replies be
   raised up to the model's longest reply, set `max_tokens` on the model's
   providers.json entry to it; when `max_tokens` is at its default in
-  settings.json and `reasoning_effort` is `high`, `xhigh`, or `max`, the first
-  ask starts up to 16,384 within that ceiling while keeping the 4096 reserve as
-  the refusal fallback floor (pure thinking cuts stay at 16,384 when cut
-  thinking is kept in context or double at most once to 32,768 when unkept,
-  returning to 16,384 once a reply completes, while cut tool calls and cut text
-  still receive four-times room up to the ceiling). To raise every request's first ask regardless of
+  settings.json, the first ask starts up to 8,192 at `low` effort and up to
+  12,288 at `medium`, `high`, `xhigh`, or `max` effort within that ceiling
+  while keeping the 4096 reserve as the refusal fallback floor (consecutive
+  pure-thought cuts stay capped at 12,288 and evict circular reasoning once
+  cumulative pure-thought spend reaches 24,576 tokens across two or more cuts,
+  returning to the effort's base ask once a reply completes, while cut tool
+  calls and cut text still receive four-times room up to the ceiling). To raise every request's first ask regardless of
   effort, set it in settings.json: the input budget holds back at most the
   larger of 4096 and an eighth of the window for it, and a request asks for
   more only when its prompt leaves the room. A 4096 counts as chosen only on
@@ -350,13 +351,16 @@ and the run that writes a key already uses it.
   A smaller value makes the requests after a cut cheaper and leaves the model
   less of its recent work to continue from.
 
-- `compaction_max_resets` (default unset, meaning 3) caps how many priced cliff
-  compactions run in a single turn when the active model entry declares
-  `prices`. When unset, long-horizon turns that stay above twice the cliff floor
-  for at least three cooldown windows without rapid post-cut refills can receive
-  up to twice the default resets; an explicit value is a strict cap, and `0`
-  disables priced cliff compaction without removing `prices` from
-  `providers.json`.
+- `compaction_max_resets` (default unset, meaning 3) caps how many destructive
+  priced cliff compactions run in a single turn when the active model has
+  explicit `prices` or a built-in `default_model_prices` profile. Before
+  destructive cliff compaction, Tier-1 non-destructive observation pruning can
+  elide stale large tool outputs in place to one-line stubs (up to 2 prunes per
+  turn) without consuming `compaction_max_resets`. When unset, long-horizon
+  turns that stay above twice the cliff floor without rapid post-cut refills can
+  receive up to twice the default resets; an explicit value is a strict cap, and
+  `0` disables both Tier-1 observation pruning and priced cliff compaction
+  without removing `prices` from `providers.json`.
 
 - `temperature` (default unset): sent only when set, so otherwise the
   server's own default applies. Leave it unset for OpenAI reasoning models,
@@ -767,16 +771,25 @@ Add `"prices": {"input": 0.15, "cached_input": 0.03, "output": 0.5}` to a
 model object, in any one currency per million tokens, with optional
 `"cache_write"` (unset bills cache writes at `"input"`), `"long_above"` (context
 size in tokens where long-context pricing starts), and `"long_multiplier"`
-(multiplier above `"long_above"`, default `2.0`). Once the turn has edited the
-workspace, context is large enough to justify a cut, and accumulated
-cached-input rent on droppable history reaches the estimated cost of a
-cached-prefix handoff summary, rebuilding the prefix, and any follow-up reads,
+(multiplier above `"long_above"`, default `2.0`). Frontier models (with a
+context window of at least 64,000 tokens) and other large-window models (at
+least 128,000 tokens) automatically receive built-in `default_model_prices`
+ratios when `"prices"` is omitted; an explicit `"prices"` object always
+overrides the built-in profile. Before running a destructive cut, Open Max first
+tries Tier-1 non-destructive observation pruning, eliding stale large tool
+outputs in place to one-line stubs when doing so pays back its prefix rewrite
+without calling a summary request. Once the turn has edited the workspace (or
+reached 35 executed tool rounds), context is large enough to justify a cut, and
+accumulated cached-input rent on droppable history reaches the estimated cost of
+a cached-prefix handoff summary, rebuilding the prefix, and any follow-up reads,
 Open Max runs a priced cliff compaction (falling back to a deterministic action
 skeleton if the summary request fails) and waits a cooldown before cutting
-again. Up to `compaction_max_resets` (default `3`, `0` to disable) priced cliff
-cuts run per turn; when unset, long-horizon turns can receive relief resets up
-to twice the default unless a rapid-refill circuit breaker opens after
-consecutive quick refills. A model without `"prices"` cuts only at `compaction_tokens`.
+again. Up to `compaction_max_resets` (default `3`, `0` to disable both Tier-1
+observation pruning and priced cliff compaction) priced cliff cuts run per turn;
+when unset, long-horizon turns can receive relief resets up to twice the default
+unless a rapid-refill circuit breaker opens after consecutive quick refills.
+Models without explicit `"prices"` or a built-in `default_model_prices` profile
+cut only at `compaction_tokens`.
 
 Add `"compaction_tokens": 220000` to a model object to set that model's
 compaction cap. Without one, the cap is four fifths of that model's

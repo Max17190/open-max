@@ -79,6 +79,9 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
     if let Some(effort) = effort {
         body["reasoning"] = json!({"effort": effort});
     }
+    if crate::providers::route_supports_text_verbosity(&client.model) {
+        body["text"] = json!({"verbosity": "low"});
+    }
     // Both OpenAI routes take it: the subscription one refuses
     // `prompt_cache_retention` and `user`, not this.
     if let Some(key) = &client.cache_key {
@@ -388,7 +391,7 @@ pub(super) async fn read(
                             }
                             (done, None)
                         }
-                        Err(message) => (result, Some(Unfinished::Failed(ServerFailure { message, retryable: false, limited: false }))),
+                        Err(message) => (result, Some(Unfinished::Failed(ServerFailure::fatal(message)))),
                     }
                 }
                 Some("response.failed") => return (result, failed(&event["response"]["error"])),
@@ -1037,16 +1040,20 @@ mod tests {
     }
 
     #[test]
-    fn responses_omits_text_verbosity_by_default() {
+    fn text_verbosity_low_is_sent_only_for_gpt5_and_gpt6_models() {
         let serialize_model = |model: &str| -> Value {
             let mut client = ChatClient::new("https://api.openai.com/v1".into(), None, model.into(), None, 64);
             client.wire_api = crate::providers::WireApi::Responses;
             let messages = [ChatMessage::system("rules"), ChatMessage::user("task")];
             serde_json::from_slice(&serialize(&client, &messages, client.reply_reserve, "[]").unwrap()).unwrap()
         };
-        for model in ["gpt-6-luna", "openai/GPT-6-luna", "gpt-5.6", "openai/gpt-5-mini", "grok-4", "x-ai/grok-4.7", "scripted", "gpt-4o"] {
+        for model in ["gpt-6-luna", "openai/GPT-6-luna", "gpt-5.6", "openai/gpt-5-mini"] {
             let body = serialize_model(model);
-            assert!(body.get("text").is_none(), "{model} must not force text.verbosity by default: {body}");
+            assert_eq!(body["text"], json!({"verbosity": "low"}), "{model} must send text.verbosity=low");
+        }
+        for model in ["grok-4", "x-ai/grok-4.7", "scripted", "gpt-4o"] {
+            let body = serialize_model(model);
+            assert!(body.get("text").is_none(), "{model} must omit text.verbosity: {body}");
         }
     }
 }
