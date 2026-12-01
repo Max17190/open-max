@@ -363,9 +363,14 @@ async fn run_turn_events(
                             let _ = writeln!(stderr, "openmax: stopped (max_iterations): {}", iteration_cap_note(cap, how));
                         }
                     } else if stop_reason == "budget_exhausted" {
-                        let by = if core.run_only("max_agent_tokens") { "--max-agent-tokens for this run" } else { "max_agent_tokens in settings.json" };
-                        let _ = writeln!(stderr, "openmax: stopped (budget_exhausted): the next request would not fit in the turn's ceiling of {} tokens, set by {by}. Run openmax --continue -p \"<follow-up>\" to continue, with a higher ceiling if it needs more",
-                            core.settings.lock().unwrap().max_agent_tokens.unwrap_or_default());
+                        let settings = core.settings.lock().unwrap();
+                        if let Some((cap, _)) = settings.max_agent_output_tokens.as_ref().filter(|_| settings.max_agent_tokens.is_none()) {
+                            let _ = writeln!(stderr, "openmax: stopped (budget_exhausted): the turn reached its output ceiling of {cap} completion tokens");
+                        } else {
+                            let by = if core.run_only("max_agent_tokens") { "--max-agent-tokens for this run" } else { "max_agent_tokens in settings.json" };
+                            let _ = writeln!(stderr, "openmax: stopped (budget_exhausted): the next request would not fit in the turn's ceiling of {} tokens, set by {by}. Run openmax --continue -p \"<follow-up>\" to continue, with a higher ceiling if it needs more",
+                                settings.max_agent_tokens.unwrap_or_default());
+                        }
                     } else if stop_reason == "length" {
                         let _ = writeln!(stderr, "openmax: stopped (length): {}", reply_limit_note(core, "Run openmax --continue -p \"<follow-up>\" to continue, after raising it if replies need more room"));
                     } else if stop_reason != "stop" && stop_reason != "tool_calls" && !reported {

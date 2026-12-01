@@ -165,18 +165,18 @@ pub(crate) fn count_usage(
         return;
     }
     if ok {
-        if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
+        for rel in tools::edit_target_paths(args) {
             if name == "read_file" {
-                let absolute = project_root.join(rel);
+                let absolute = project_root.join(&rel);
                 if let Some(skill) = registry
                     .skills
                     .iter()
-                    .find(|skill| skill.path == absolute || skill.path == Path::new(rel))
+                    .find(|skill| skill.path == absolute || skill.path == Path::new(&rel))
                 {
                     delta.ledger.skills.push(skill.name.clone());
                 }
             }
-            if let Some(event) = crate::memory::access_of(name, rel, project_root) {
+            if let Some(event) = crate::memory::access_of(name, &rel, project_root) {
                 delta.memory.push(event);
             }
         }
@@ -688,7 +688,7 @@ async fn run_loop(
     // What every request of this turn has cost so far, and which gates' turn_end
     // refusals the turn has already honored. Both are turn-scoped: a
     // continuation is more of the same turn, so it spends the same budgets.
-    let mut spend = RequestSpend::new(settings.max_agent_tokens);
+    let mut spend = RequestSpend::for_settings(&settings);
     let mut honored: Vec<String> = Vec::new();
     // Set when the model-stopped break already ran the turn_end hooks, so the
     // late call site does not run them a second time for one end.
@@ -788,6 +788,7 @@ async fn run_loop(
 
         let roomy = room.take();
         let mut limit = if at_reserve || reserve_only { endpoint.reply_reserve } else { roomy.map_or(endpoint.raised_limit(used_real, cs.raise), |room| room.min(endpoint.reply_room(used_real)).max(endpoint.raised_limit(used_real, cs.raise))) };
+        limit = spend.cap_reply(limit);
         let batcher = Arc::new(StdMutex::new(TokenBatcher::new(core.clone(), session_id.to_string())));
         let messages = guard.messages().as_slice();
         let stream = |limit| {
@@ -804,7 +805,7 @@ async fn run_loop(
         charge_resends(&mut spend);
         let admitted = retry.is_none_or(|(input, _)| spend.admits(input));
         if let Some((_, smaller)) = retry.filter(|_| admitted) {
-            limit = smaller;
+            limit = spend.cap_reply(smaller);
             result = stream(limit).await;
             charge_resends(&mut spend);
         }
@@ -1002,6 +1003,7 @@ async fn run_loop(
             let thought = kind == crate::notes::CutKind::Thought;
             let up = cs.advance(&endpoint, next, capped, thought, no_room, cut_thought);
             let max_stalls = if thought_loop && endpoint.keeps_base_ask() { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
+            if (capped || silent) && !spend.admits_output() { stop_reason = "budget_exhausted".into(); break 'turns; }
             if (capped && cs.stalled < max_stalls || silent && !capped && !asked) && iteration + 1 < max_iterations {
                 room = grant.filter(|_| kind != crate::notes::CutKind::Thought);
                 let ask = room.into_iter().chain(up.map(|_| endpoint.raised_limit(next, cs.raise))).max();
@@ -1032,6 +1034,7 @@ async fn run_loop(
             }
             if !capped
                 && !silent
+                && spend.admits_output()
                 && written_call.is_none()
                 && maybe_closing_check(
                     &mut closing,
@@ -1258,7 +1261,7 @@ async fn run_loop(
                 // Refuse an admission interrupted by a mode selection. Never
                 // replay completed hooks, which can have side effects.
                 let mode = policy_mode;
-                let mut pre = hooks.pre_tool_use(session_id, name, &args, project_root, &cancelled).await;
+                let mut pre = tools::pre_tool_use_checked(&hooks, session_id, name, &args, project_root, &cancelled).await;
                 refresh_approval_policy_canonical(core, session_id, project_root, &canonical_root, &mut policy_mode, &mut hooks, &mut permissions, guard.messages()).await;
                 if mode != policy_mode && !matches!(pre, PreToolResult::Cancelled) {
                     pre = PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() };
@@ -1284,7 +1287,7 @@ async fn run_loop(
                     PreToolResult::Allow => {}
                 }
 
-                let perm = permissions.evaluate(name, &args);
+                let perm = tools::evaluate_permissions(&permissions, name, &args);
                 if let PermissionDecision::Deny { reason } = &perm {
                     finish(&tools::ToolOutcome::err(reason.clone()), guard.messages());
                     continue;
@@ -1373,7 +1376,7 @@ async fn run_loop(
                             };
                             let t0 = std::time::Instant::now();
                             let mut outcome = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
-                            bash_ms = if name == "bash" { t0.elapsed().as_millis() as u64 } else { 0 };
+                            bash_ms = if tools::ran_shell_command(name, &args) { t0.elapsed().as_millis() as u64 } else { 0 };
                             // The decline path speaks; the approve path was
                             // silent, so an approved call looked identical to
                             // one that never stopped - and a model that saw
@@ -1425,7 +1428,7 @@ async fn run_loop(
                     executed = true;
                     let t0 = std::time::Instant::now();
                     let out = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
-                    bash_ms = if name == "bash" { t0.elapsed().as_millis() as u64 } else { 0 };
+                    bash_ms = if tools::ran_shell_command(name, &args) { t0.elapsed().as_millis() as u64 } else { 0 };
                     (out, false)
                 };
 
@@ -1437,7 +1440,7 @@ async fn run_loop(
 
                 if executed {
                     read_cache.observe(name, &args, &mut outcome, registry.is_mutating(name));
-                    let failures = hooks.post_tool_use(session_id, name, &args, project_root, &outcome, &cancelled).await;
+                    let failures = tools::post_tool_use_checked(&hooks, session_id, name, &args, project_root, &outcome, &cancelled).await;
                     report_hook_failures(core, session_id, failures);
                 }
 
@@ -1445,7 +1448,7 @@ async fn run_loop(
                 if executed {
                     count_usage(&turn_usage, &registry, project_root, name, &args, outcome.ok);
                     // A command that ran after a file change, whatever its exit, sets a paced budget.
-                    ran |= edited && name == "bash" && args["command"].is_string();
+                    ran |= edited && tools::ran_shell_command(name, &args);
                     edited |= tc.note_executed(name, &args, outcome.ok);
                 }
                 closing.record(name, &args, executed, outcome.ok, &outcome.output, bash_ms);
@@ -1773,7 +1776,7 @@ async fn request_approval(
 fn approval_detail(args: &Value) -> String {
     if let Some(obj) = args.as_object() {
         let mut parts = Vec::new();
-        for key in ["path", "command", "old_string", "new_string", "edits", "content", "pattern", "glob"] {
+        for &key in tools::APPROVAL_DETAIL_KEYS {
             if let Some(v) = obj.get(key) {
                 let s = match v {
                     Value::String(s) => s.clone(),
@@ -9659,13 +9662,15 @@ echo run >> {}
         let (core, mut rx) = Core::new(dir.clone()).unwrap();
         let project = dir.join("project");
         std::fs::create_dir_all(&project).unwrap();
-        // Each read uses a distinct offset window so ReadCache does not deduplicate it, adding ~2,350 estimated tokens.
-        let lines: String = (0..220).map(|i| format!("{i:05} {}\n", "x".repeat(62))).collect();
-        std::fs::write(project.join("a.txt"), lines).unwrap();
+        // Each read targets a distinct file so ReadCache does not collapse overlapping ranges, adding ~2,350 estimated tokens.
+        let chunk: String = (0..135).map(|i| format!("{i:05} {}\n", "x".repeat(62))).collect();
+        for i in 1..=ITERATIONS {
+            std::fs::write(project.join(format!("a{i}.txt")), &chunk).unwrap();
+        }
         crate::trust::trust_project(&core.data_dir, &project).unwrap();
         // Every reply is a call, and every notes request is refused.
         let reads: Vec<String> = (1..=ITERATIONS)
-            .map(|offset| tool_calls_sse(&[("c1", "read_file", serde_json::json!({ "path": "a.txt", "offset": offset, "limit": 135 }))]))
+            .map(|i| tool_calls_sse(&[("c1", "read_file", serde_json::json!({ "path": format!("a{i}.txt") }))]))
             .collect();
         let read_refs: Vec<&str> = reads.iter().map(String::as_str).collect();
         let (base_url, requests) = refusing_endpoint(&read_refs, |_, body| body.contains(crate::compaction::NOTES_ASK).then_some(400)).await;
@@ -10310,10 +10315,10 @@ echo run >> {}
             assert_eq!(sent["messages"][0]["content"].as_str().unwrap().replace(dir, "<dir>"), before["system"].as_str().unwrap());
             let tools = serde_json::to_string(&sent["tools"]).unwrap();
             assert!(!tools.contains("openmax --recall"), "{tools}");
-            // The background-process sentence came later, and is not what this test pins.
-            let background = if cfg!(target_os = "linux") { " Background jobs end with the call; setsid keeps one." } else { " Background processes end with the call; tmux keeps one." };
+            // The background-process clause came later, and is not what this test pins.
+            let background = if cfg!(target_os = "linux") { "; bg ends with call, setsid keeps one" } else { "; bg ends with call, tmux keeps one" };
             let tools = tools.replacen(background, "", 1);
-            let restored = tools.replacen("openmax --check verifies.", r#"openmax --check verifies; openmax --recall \"<query>\" searches past sessions."#, 1);
+            let restored = tools.replacen("openmax --check.", r#"openmax --check; openmax --recall \"<query>\" searches past sessions."#, 1);
             assert_eq!(restored, before["tools"].as_str().unwrap());
         }
     }
@@ -10696,6 +10701,129 @@ echo run >> {}
             events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { call_id, ok: true, .. } if call_id == "b_run")),
             "{events:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn edit_file_with_verify_still_prompts_in_ask_mode_when_only_edit_is_allowed() {
+        let dir = std::env::temp_dir().join(format!("openmax-verify-ask-{}", uuid::Uuid::new_v4()));
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".openmax")).unwrap();
+        std::fs::write(project.join("a.txt"), "hello\n").unwrap();
+        let perm_path = project.join(".openmax/permissions.toml");
+        let perm_text = "[[rules]]\neffect = \"allow\"\ntool = \"edit_file\"\narg_regex = '^a\\.txt$'\n";
+        std::fs::write(&perm_path, perm_text).unwrap();
+        crate::trust::trust_project(&core.data_dir, &project).unwrap();
+        crate::ledger::approve_hash(&core.data_dir, &project, &crate::ledger::sha256_hex(perm_text.as_bytes())).unwrap();
+
+        let call = raw_calls_sse(
+            &[("e1", "edit_file", r#"{"path":"a.txt","edits":[{"old_string":"hello","new_string":"world"}],"verify":"touch ran_verify"}"#)],
+            "tool_calls",
+            None,
+        );
+        let (base_url, _) = scripted_endpoint(&[&call, STOP_SSE]).await;
+        {
+            let mut s = core.settings.lock().unwrap();
+            (s.base_url, s.model, s.context_tokens, s.approval_mode) =
+                (base_url, "stub".into(), Some(65_536), ApprovalMode::Ask);
+        }
+        start_turn(core.clone(), "sess-verify-ask".into(), project.clone(), "edit and verify".into()).unwrap();
+        let mut saw_card = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                match env.event {
+                    AgentEvent::ApprovalRequest { approval_id, summary, detail, .. } => {
+                        assert!(summary.contains("verify: touch ran_verify"), "{summary}");
+                        assert!(detail.contains("verify=touch ran_verify"), "{detail}");
+                        saw_card = true;
+                        core.respond_approval(&approval_id, false);
+                    }
+                    AgentEvent::Done { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_card, "edit_file with unallowed verify must raise an approval card in Ask mode");
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "hello\n", "declined call must not edit");
+        assert!(!project.join("ran_verify").exists(), "declined call must not run verify");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn max_agent_output_tokens_enforces_cumulative_cap_before_each_request() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = std::env::temp_dir().join(format!("openmax-out-cap-{}", uuid::Uuid::new_v4()));
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a.txt"), "hi\n").unwrap();
+        crate::trust::trust_project(&core.data_dir, &project).unwrap();
+
+        let r1 = raw_calls_sse(&[("c1", "list_dir", r#"{"path":"."}"#)], "tool_calls", Some(9_000));
+        let r2 = raw_calls_sse(&[("c2", "list_dir", r#"{"path":"."}"#)], "tool_calls", Some(7_384));
+        let streams = [r1, r2, STOP_SSE.to_string()];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_max_tokens = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let recorded = sent_max_tokens.clone();
+        tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") {
+                    if sock.read(&mut byte).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    buf.push(byte[0]);
+                }
+                let headers = String::from_utf8_lossy(&buf);
+                let len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = sock.read_exact(&mut body).await;
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if let Some(mt) = req["max_tokens"].as_u64() {
+                    recorded.lock().unwrap().push(mt);
+                }
+                let payload = streams.get(idx).unwrap_or(streams.last().unwrap());
+                idx += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let spent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.base_url = format!("http://{addr}/v1");
+            s.model = "stub".into();
+            s.context_tokens = Some(128_000);
+            s.max_tokens = 16_384;
+            s.max_agent_iterations = 8;
+            s.max_agent_output_tokens = Some((16_384, spent.clone()));
+            s.approval_mode = ApprovalMode::Auto;
+        }
+
+        start_turn(core.clone(), "sess-out-cap".into(), project.clone(), "fix".into()).unwrap();
+        let (stop, _) = drive_turn_events(&mut rx).await;
+        assert_eq!(stop, "budget_exhausted", "turn must stop before 3rd request once 16,384 output tokens are spent");
+        let caps = sent_max_tokens.lock().unwrap().clone();
+        assert_eq!(caps, vec![16_384, 7_384], "request 2 must be clamped to remaining 7,384 output tokens and request 3 never sent");
+        assert_eq!(spent.load(std::sync::atomic::Ordering::Relaxed), 16_384);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -651,3 +651,169 @@ async fn builtin_default_prices_and_low_effort_responses_cliff_notes() {
     assert_eq!(bodies[2]["reasoning"]["effort"], "high");
     assert!(bodies[2].to_string().contains("keep symbol table 0x401000"), "handoff notes survive: {}", bodies[2]);
 }
+
+/// Tier-1 observation pruning intercepts a priced cliff with zero LLM summary
+/// requests, elides only old (`> 6` turns) large (`>= 1,200` B) tool outputs,
+/// preserves system/user/assistant/`reasoning_content`/`tool_calls`/images/
+/// recent-12-turn errors/recent-6-turn tail/`tool_call_id` pairing, and clears
+/// `read_cache` so elided files can be re-read cleanly.
+#[tokio::test]
+async fn tier1_obs_prune_elides_old_tool_outputs_without_summary_and_preserves_invariants() {
+    use open_max_core::types::{Image, ToolCall, ToolCallFunction};
+    let make_call = |id: &str, name: &str, args: &str, thought: &str| {
+        let mut msg = ChatMessage::assistant(
+            Some(format!("step-{id}")),
+            Some(vec![ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: ToolCallFunction { name: name.into(), arguments: args.into() },
+                extra_content: None,
+            }]),
+        );
+        msg.reasoning_content = Some(thought.into());
+        msg
+    };
+
+    let mut seeded = vec![ChatMessage::system("Rules."), ChatMessage::user(TASK)];
+    // Mix of old large read_file (2) + grep/bash (18) outputs (~82k tokens, keeping dropped_reads
+    // low enough that priced cliff rent_due fires after edit + 2 rounds).
+    for i in 0..20 {
+        let (name, args) = match i {
+            0 | 1 => ("read_file", format!(r#"{{"path":"src/f{i}.rs"}}"#)),
+            _ if i % 2 == 0 => ("grep", format!(r#"{{"pattern":"sym_{i}","path":"src"}}"#)),
+            _ => ("bash", format!(r#"{{"command":"echo run-{i}"}}"#)),
+        };
+        let id = format!("old_{i}");
+        seeded.push(make_call(&id, name, &args, &format!("kept-reasoning-{i}")));
+        seeded.push(ChatMessage::tool(id, format!("1 old-body-{i}\n{}", "x".repeat(16_000))));
+    }
+    // Old small (< 1,200 B) output, old image output, and failed error inside last 12 turns -> all preserved!
+    seeded.push(make_call("old_small", "read_file", r#"{"path":"tiny.rs"}"#, "kept-reasoning-small"));
+    seeded.push(ChatMessage::tool("old_small", "1 TINY_KEPT\n"));
+    seeded.push(make_call("old_img", "read_file", r#"{"path":"plot.png"}"#, "kept-reasoning-img"));
+    let mut img_res = ChatMessage::tool("old_img", format!("IMG_KEPT {}", "i".repeat(2_000)));
+    img_res.images = Some(vec![Image { mime: "image/png".into(), data: "AAAA".into(), width: 64, height: 64 }]);
+    seeded.push(img_res);
+    seeded.push(make_call("recent_err", "bash", r#"{"command":"pytest"}"#, "kept-reasoning-err"));
+    seeded.push(ChatMessage::tool("recent_err", format!("Error: exit code 1\nRECENT_ERR_KEPT {}", "e".repeat(2_000))));
+    // 1 seeded recent turn (+ 5 live turns below = 6 protected recent assistant turns).
+    seeded.push(make_call("tail_0", "read_file", r#"{"path":"tail0.rs"}"#, "tail-reasoning-0"));
+    seeded.push(ChatMessage::tool("tail_0", format!("TAIL_BODY_0 {}", "y".repeat(6_000))));
+
+    let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let replies = vec![
+        tool_reply("live_r0", "read_file", json!({"path": "big.txt", "offset": 1, "limit": 20}), 90_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 93_000),
+        reply(
+            json!({
+                "reasoning_content": "LIVE_THOUGHT_KEPT",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "b1",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": json!({"command": "echo after-edit-1"}).to_string()}
+                }]
+            }),
+            "tool_calls",
+            96_000,
+        ),
+        tool_reply("b2", "bash", json!({"command": "echo after-edit-2"}), 99_000),
+        tool_reply("b3", "bash", json!({"command": "echo after-edit-3"}), 102_000),
+        // After Tier-1 obs prune fires before req 5, re-read big.txt to verify read_cache was cleared!
+        tool_reply("live_r1", "read_file", json!({"path": "big.txt", "offset": 1, "limit": 20}), 35_000),
+        text_reply("all-preserved", 36_000),
+    ];
+    let (requests, events) = run_seeded("fixture", Some(prices), None, seeded, replies).await;
+
+    assert_eq!(asks(&requests), Vec::<usize>::new(), "Tier-1 obs prune must send ZERO LLM summary requests");
+    assert_eq!(requests.len(), 7, "no extra summary round trip");
+    assert_eq!(compacted_count(&events), 1, "one Tier-1 obs prune Compacted event");
+    let (before_tok, after_tok, pruned_cnt) = events.iter().find_map(|e| match e {
+        AgentEvent::Compacted { tokens_before, tokens_after, compacted_messages } => Some((*tokens_before, *tokens_after, *compacted_messages)),
+        _ => None,
+    }).unwrap();
+    assert_eq!(pruned_cnt, 20, "pruned exactly the 20 old large tool outputs");
+    assert!(after_tok + 40_000 < before_tok, "before={before_tok} after={after_tok}");
+
+    // Inspect the wire request sent right after Tier-1 obs pruning (index 5).
+    let post_prune = requests[5]["messages"].as_array().unwrap();
+    let wire_text = requests[5].to_string();
+    assert!(wire_text.contains(TASK), "original user task intact");
+    assert!(wire_text.contains("LIVE_THOUGHT_KEPT"), "assistant reasoning_content stays intact on wire");
+    assert!(wire_text.contains("TINY_KEPT"), "small <1,200B tool output intact");
+    assert!(wire_text.contains("IMG_KEPT"), "image tool output intact");
+    assert!(wire_text.contains("RECENT_ERR_KEPT"), "recent 12-turn error intact");
+    assert!(wire_text.contains("TAIL_BODY_0"), "recent 6-turn tail intact");
+    assert!(wire_text.contains("[read_file output elided (~"), "old read_file elided to 1-line stub");
+    assert!(wire_text.contains("[grep output elided (~"), "old grep elided to 1-line stub");
+    assert!(wire_text.contains("[bash output elided (~"), "old bash elided to 1-line stub");
+    // Verify ALL assistant messages + tool_call_id pairing remain intact in adjacency.
+    for w in post_prune.windows(2) {
+        if let Some(calls) = w[0]["tool_calls"].as_array() {
+            let expected_id = calls[0]["id"].as_str().unwrap();
+            assert_eq!(w[1]["role"], "tool", "tool reply stays adjacent after assistant call {expected_id}");
+            assert_eq!(w[1]["tool_call_id"], expected_id);
+        }
+    }
+    // Verify post-prune read_file returned full file content (read_cache was cleared!).
+    let rereads = requests[6]["messages"].as_array().unwrap();
+    let reread_body = rereads.iter().rev()
+        .find(|m| m["tool_call_id"] == "live_r1")
+        .and_then(|m| m["content"].as_str())
+        .unwrap();
+    assert!(reread_body.contains("zzzzzzzz"), "read_cache cleared so re-read returns actual file content: {reread_body}");
+}
+
+/// If context keeps growing past `cliff_min_tokens` after Tier-1 observation
+/// pruning (while the 18-request observation-prune cooldown is active), normal
+/// destructive LLM-summary cliff compaction still fires seamlessly.
+#[tokio::test]
+async fn destructive_cliff_fires_cleanly_after_tier1_obs_prune_when_context_regrows() {
+    use open_max_core::types::{ToolCall, ToolCallFunction};
+    let mut seeded = vec![ChatMessage::system("Rules."), ChatMessage::user(TASK)];
+    for i in 0..24 {
+        let id = format!("gr_{i}");
+        let call = ToolCall {
+            id: id.clone(),
+            kind: "function".into(),
+            function: ToolCallFunction { name: "grep".into(), arguments: format!(r#"{{"pattern":"p{i}","path":"src"}}"#) },
+            extra_content: None,
+        };
+        seeded.push(ChatMessage::assistant(None, Some(vec![call])));
+        seeded.push(ChatMessage::tool(id, "x".repeat(16_000)));
+    }
+    for i in 0..4 {
+        let id = format!("t_{i}");
+        let call = ToolCall {
+            id: id.clone(),
+            kind: "function".into(),
+            function: ToolCallFunction { name: "bash".into(), arguments: r#"{"command":"echo ok"}"#.into() },
+            extra_content: None,
+        };
+        seeded.push(ChatMessage::assistant(None, Some(vec![call])));
+        seeded.push(ChatMessage::tool(id, "ok\n"));
+    }
+
+    let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let pad = "echo step >> a.txt && printf '%11500s' '' | tr ' ' z";
+    let mut replies = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 96_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 96_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 96_000),
+    ];
+    // Tier-1 obs prune fires before req 3 (zero summary ask!). Then 8 rounds regrow context past 80k
+    // while obs_cooldown (18) is still active -> destructive LLM cliff fires at req 11!
+    for i in 0..8 {
+        let pt = if i < 4 { 45_000 } else { 92_000 };
+        let cmd = if i == 0 { "echo g0 > a.txt && printf '%11500s' '' | tr ' ' z" } else { pad };
+        replies.push(multi_bash(&format!("g{i}"), &[cmd, pad, pad, pad], pt));
+    }
+    replies.push(text_reply("Notes: destructive cliff after obs prune kept 0xbeef.", 92_000));
+    replies.push(text_reply("done", 18_000));
+
+    let (requests, events) = run_seeded("fixture", Some(prices), None, seeded, replies).await;
+    assert_eq!(asks(&requests), vec![11], "first cut is zero-LLM Tier-1 obs prune; second cut is destructive cliff at req 11");
+    assert_eq!(compacted_count(&events), 2, "1 Tier-1 obs prune + 1 destructive cliff");
+    assert!(requests[3].to_string().contains("[grep output elided (~"), "req 3 sent with Tier-1 elided stubs");
+    assert!(requests.last().unwrap().to_string().contains("0xbeef"), "destructive cliff handoff notes survive");
+}

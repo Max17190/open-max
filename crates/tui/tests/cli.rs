@@ -4372,10 +4372,12 @@ fn a_check_re_verifies_still_failing_objections_at_most_once() {
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 
-/// `--second-look` bounds author hand-back #1 at `10` requests (or a smaller
+/// `--second-look` bounds author hand-back #1 at `8` requests (or a smaller
 /// user `--max-agent-iterations` cap) and deterministic re-verify hand-back #2
-/// at `8` requests, restoring `max_agent_iterations` cleanly on drop so a
-/// subsequent clean-slate recovery turn runs with the user's restored cap.
+/// at `8` requests, pins hand-back `max_tokens` at `<= 16,384`, enforces the
+/// `16,384` cumulative hand-back output-token cap across hand-back turns, and
+/// restores `max_agent_iterations` and `max_tokens` cleanly on drop so a
+/// subsequent clean-slate recovery turn runs with the user's restored caps.
 #[test]
 fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     let single = [serde_json::json!({
@@ -4387,17 +4389,22 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     })];
     let spin_call = || sse_tool_call("list_dir", serde_json::json!({ "path": "." }));
 
-    // 1. Default cap (300): hand-back #1 stops at HANDBACK_MAX_REQUESTS (10).
+    // 1. Default cap (300): hand-back #1 stops at HANDBACK_MAX_REQUESTS (8).
     let mut hb1_spin = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
     hb1_spin.extend(checker_objects(&single));
     hb1_spin.extend(std::iter::repeat_with(spin_call).take(20));
     let run = checked_run_with("check-hb1-cap", &["--second-look"], CHECKED_TASK, "auto", |_| {}, hb1_spin);
-    assert_eq!((run.code, run.sent.len()), (Some(4), 14), "{}", run.stderr);
+    assert_eq!((run.code, run.sent.len()), (Some(4), 12), "{}", run.stderr);
+    assert!(
+        run.sent[4]["max_tokens"].as_u64().is_some_and(|n| n <= 16_384),
+        "hand-back max_tokens must stay <= 16,384: {}",
+        run.sent[4]
+    );
     assert!(run.stdout.contains("\"stop_reason\":\"max_iterations\""), "{}", run.stdout);
     assert!(run.record().get("second_handed_back").is_none(), "{}", run.record());
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 
-    // 2. Smaller user cap (--max-agent-iterations 4): hand-back #1 respects min(4, 10) = 4.
+    // 2. Smaller user cap (--max-agent-iterations 4): hand-back #1 respects min(4, 8) = 4.
     let mut user_cap = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
     user_cap.extend(checker_objects(&single));
     user_cap.extend(std::iter::repeat_with(spin_call).take(8));
@@ -4431,6 +4438,82 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     );
     assert_eq!(std::fs::read_to_string(run.project.join("out.txt")).unwrap(), "two\n");
     assert_eq!(run.record()["recovery"]["kept"], "attempt2", "{}", run.record());
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // 4. Hand-back #1 enforces remaining cumulative 16,384 output-token cap before each request,
+    // stops mid-turn once exhausted, and skips hand-back #2 cleanly.
+    let bash_with_output = |command: &str, completion_tokens: u64| {
+        sse(&[
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"hb1","type":"function","function":{"name":"bash","arguments":serde_json::json!({"command":command}).to_string()}}]},"finish_reason":null}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            serde_json::json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":completion_tokens}}),
+        ])
+    };
+    let text_with_output = |text: &str, completion_tokens: u64| {
+        sse(&[
+            serde_json::json!({"choices":[{"delta":{"content":text},"finish_reason":null}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            serde_json::json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":completion_tokens}}),
+        ])
+    };
+    let mut hb1_heavy = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
+    hb1_heavy.extend(checker_objects(&single));
+    hb1_heavy.extend([
+        bash_with_output("printf 'still_one\\n' > out.txt", 9_000),
+        bash_with_output("printf 'still_one_b\\n' > out.txt", 7_384),
+        text_with_output("3rd hb1 request must not run after 16,384 output cap", 100),
+        sse_text("hand-back #2 must not run after output cap"),
+    ]);
+    let run = checked_run_with(
+        "check-hb1-output-cap",
+        &["--second-look", "--no-recovery", "--context-tokens", "128000"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        hb1_heavy,
+    );
+    assert_eq!((run.code, run.sent.len()), (Some(4), 6), "{}", run.stderr);
+    assert_eq!(run.sent[4]["max_tokens"], 16_384, "hand-back #1 req 1 pins max_tokens at 16,384: {}", run.sent[4]);
+    assert_eq!(run.sent[5]["max_tokens"], 7_384, "hand-back #1 req 2 clamps max_tokens to remaining 7,384: {}", run.sent[5]);
+    assert!(run.stdout.contains("\"stop_reason\":\"budget_exhausted\""), "{}", run.stdout);
+    assert!(
+        run.stderr.contains("openmax: check: skipping second hand-back (hand-back output cap reached: 16384 >= 16384 tokens)"),
+        "{}",
+        run.stderr
+    );
+    let rec = run.record();
+    assert_eq!(rec["handback_output_tokens"], 16_384, "{rec}");
+    assert_eq!(rec["handback_output_capped"], true, "{rec}");
+    assert!(rec.get("second_handed_back").is_none(), "{rec}");
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+
+    // 5. Hand-back #2 enforces the remaining allowance cumulatively across its own requests too.
+    let mut hb2_budget = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
+    hb2_budget.extend(checker_objects(&single));
+    hb2_budget.extend([
+        // HB1 uses 9,000 + 1,000 = 10,000 (6,384 remaining for HB2).
+        bash_with_output("printf 'still_one\\n' > out.txt", 9_000),
+        text_with_output("tried in hb1", 1_000),
+        // HB2 req 1 gets max_tokens=6,384 (uses 4,000); req 2 gets max_tokens=2,384 (uses 2,384); req 3 blocked.
+        bash_with_output("printf 'still_one_2\\n' > out.txt", 4_000),
+        bash_with_output("printf 'still_one_3\\n' > out.txt", 2_384),
+        text_with_output("3rd hb2 request must not run once remaining 6,384 is exhausted", 100),
+    ]);
+    let run = checked_run_with(
+        "check-hb2-output-cap",
+        &["--second-look", "--no-recovery", "--context-tokens", "128000"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        hb2_budget,
+    );
+    assert_eq!((run.code, run.sent.len()), (Some(4), 8), "{}", run.stderr);
+    assert_eq!(run.sent[4]["max_tokens"], 16_384, "hb1 req 1: {}", run.sent[4]);
+    assert_eq!(run.sent[5]["max_tokens"], 7_384, "hb1 req 2: {}", run.sent[5]);
+    assert_eq!(run.sent[6]["max_tokens"], 6_384, "hb2 req 1: {}", run.sent[6]);
+    assert_eq!(run.sent[7]["max_tokens"], 2_384, "hb2 req 2 must clamp to remaining 2,384: {}", run.sent[7]);
+    assert_eq!(run.record()["handback_output_tokens"], 16_384, "{}", run.record());
+    assert_eq!(run.record()["handback_output_capped"], true, "{}", run.record());
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 
@@ -4650,10 +4733,12 @@ fn a_check_defaults_high_effort_to_medium_and_keeps_clean_stop_reason() {
     let _ = std::fs::remove_dir_all(long.project.parent().unwrap());
 }
 
-/// Clean verified short author runs (3..=16 requests, zero cuts/compactions,
-/// no outside-project files, passing post-edit non-inspect check) skip
-/// `--second-look` with zero checker calls unless `--check-effort` is set,
-/// while unverified runs still run `--second-look` normally.
+/// Clean verified author runs (>= 3 requests, zero cuts/compactions, no
+/// outside-project files, zero images past 16 requests or <= 4 on short runs,
+/// passing unmasked post-edit verification check, and no caveats in the final
+/// message or last check output) skip `--second-look` with zero checker calls
+/// unless `--check-effort` is set, while unverified, risky, or caveat runs
+/// still run `--second-look` normally.
 #[test]
 fn a_check_skips_clean_verified_short_runs_unless_effort_forced_or_unverified() {
     let tool_with_usage = |id: &str, name: &str, args: serde_json::Value| {
@@ -4684,7 +4769,7 @@ fn a_check_skips_clean_verified_short_runs_unless_effort_forced_or_unverified() 
     let skipped = checked_run_with("check-skip-clean-verified", &["--second-look"], CHECKED_TASK, "auto", |_| {}, skip_script);
     assert_eq!((skipped.code, skipped.sent.len()), (Some(0), 3), "{}", skipped.stderr);
     assert!(
-        skipped.stderr.contains("openmax: check: skipping clean verified short run (3 reqs)"),
+        skipped.stderr.contains("openmax: check: skipping clean verified run (3 reqs)"),
         "{}",
         skipped.stderr
     );
@@ -4746,6 +4831,92 @@ fn a_check_skips_clean_verified_short_runs_unless_effort_forced_or_unverified() 
     assert_eq!(unv_rec["checker_requests"], 5, "{unv_rec}");
     assert!(!unverified.last(3).contains("Last author check"), "{}", unverified.last(3));
     let _ = std::fs::remove_dir_all(unverified.project.parent().unwrap());
+
+    // 4. Clean 45-request verified run (0 cuts, 0 compactions, 0 images, unmasked
+    // passing post-edit verification, and clean summary) skips `--second-look`.
+    let build_long_verified = |final_summary: &str| {
+        let mut s: Vec<String> = (0..42)
+            .map(|i| tool_with_usage(&format!("l{i}"), "list_dir", serde_json::json!({"path": "."})))
+            .collect();
+        s.push(tool_with_usage("w43", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})));
+        s.push(tool_with_usage(
+            "b44",
+            "bash",
+            serde_json::json!({"command": "grep -q one out.txt && echo '12 passed, 0 failed'"}),
+        ));
+        s.push(text_with_usage(final_summary));
+        s
+    };
+    let mut long_clean_script = build_long_verified("Updated out.txt and verified all checks (0 failed, 0 errors).");
+    long_clean_script.push(sse_text("checker must not be called on clean 45-req run"));
+    let long_clean = checked_run_with(
+        "check-skip-long-45-clean",
+        &["--second-look", "--context-tokens", "128000"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        long_clean_script,
+    );
+    assert_eq!((long_clean.code, long_clean.sent.len()), (Some(0), 45), "{}", long_clean.stderr);
+    assert!(
+        long_clean.stderr.contains("openmax: check: skipping clean verified run (45 reqs)"),
+        "{}",
+        long_clean.stderr
+    );
+    let long_rec = long_clean.record();
+    assert_eq!(long_rec["skipped"], "clean_verified", "{long_rec}");
+    assert_eq!(long_rec["author_requests"], 45, "{long_rec}");
+    let _ = std::fs::remove_dir_all(long_clean.project.parent().unwrap());
+
+    // 5. A 45-request verified run whose author summary reports a caveat ("2 tests failed")
+    // MUST still run `--second-look`.
+    let mut long_caveat_script = build_long_verified("Updated out.txt, though 2 tests failed.");
+    long_caveat_script.extend(checker_objects(&[]));
+    let long_caveat = checked_run_with(
+        "check-noskip-long-45-caveat",
+        &["--second-look", "--context-tokens", "128000"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        long_caveat_script,
+    );
+    assert_eq!((long_caveat.code, long_caveat.sent.len()), (Some(0), 47), "{}", long_caveat.stderr);
+    let caveat_rec = long_caveat.record();
+    assert!(caveat_rec.get("skipped").is_none(), "caveat run must not skip: {caveat_rec}");
+    assert_eq!(caveat_rec["checker_requests"], 8, "{caveat_rec}");
+    let _ = std::fs::remove_dir_all(long_caveat.project.parent().unwrap());
+
+    // 6. A 45-request verified run with a reply cut (cuts > 0) MUST still run `--second-look`.
+    let cut_reply = sse(&[
+        serde_json::json!({"choices":[{"delta":{"content":"partial thought"},"finish_reason":null}]}),
+        serde_json::json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+        serde_json::json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50}}),
+    ]);
+    let mut long_cut_script = vec![cut_reply];
+    long_cut_script.extend(
+        (0..41).map(|i| tool_with_usage(&format!("c{i}"), "list_dir", serde_json::json!({"path": "."}))),
+    );
+    long_cut_script.push(tool_with_usage("w43", "write_file", serde_json::json!({"path": "out.txt", "content": "one\n"})));
+    long_cut_script.push(tool_with_usage(
+        "b44",
+        "bash",
+        serde_json::json!({"command": "grep -q one out.txt && echo '12 passed, 0 failed'"}),
+    ));
+    long_cut_script.push(text_with_usage("Updated out.txt cleanly."));
+    long_cut_script.extend(checker_objects(&[]));
+    let long_cut = checked_run_with(
+        "check-noskip-long-45-cut",
+        &["--second-look", "--context-tokens", "128000"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        long_cut_script,
+    );
+    assert_eq!((long_cut.code, long_cut.sent.len()), (Some(0), 47), "{}", long_cut.stderr);
+    let cut_rec = long_cut.record();
+    assert!(cut_rec.get("skipped").is_none(), "cut run must not skip: {cut_rec}");
+    assert_eq!(cut_rec["checker_requests"], 8, "{cut_rec}");
+    let _ = std::fs::remove_dir_all(long_cut.project.parent().unwrap());
 }
 
 /// Monotonic clean-slate recovery: when deterministic failing checks still

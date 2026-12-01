@@ -153,6 +153,12 @@ pub struct Settings {
     /// compaction keeps its deterministic digest and makes no summary request.
     /// None means no ceiling.
     pub max_agent_tokens: Option<usize>,
+    /// Runtime-only cumulative completion-token cap and shared atomic counter
+    /// across one or more turns (used by `--second-look` hand-backs). Enforced
+    /// before every request (`spent < limit`) and by clamping each request's
+    /// `max_tokens` to the remaining allowance (`limit - spent`).
+    #[serde(skip)]
+    pub max_agent_output_tokens: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
     /// Cap on agent tool/model iterations per turn (main loop).
     #[serde(default = "default_max_agent_iterations")]
     pub max_agent_iterations: usize,
@@ -207,6 +213,7 @@ impl Default for Settings {
             compaction_keep_tokens: None,
             compaction_max_resets: None,
             max_agent_tokens: None,
+            max_agent_output_tokens: None,
             max_agent_iterations: default_max_agent_iterations(),
             max_parallel_tools: default_max_parallel_tools(),
             request_budget: None,

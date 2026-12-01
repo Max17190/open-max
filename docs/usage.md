@@ -272,7 +272,7 @@ than 2,000 bytes (bounded multi-line commands are supported), or whose command
 passes when Open Max runs it again itself (for at most 120 seconds, through the
 project's permission rules and `pre_tool_use` hooks), keeps a difference of reading aside as information, and sends what is left, at
 most five, with the output it just got, to the run's own session in one message
-(bounded at 10 requests, or a smaller `--max-agent-iterations` cap). After that
+(bounded at 8 requests and 16,384 completion tokens, or a smaller `--max-agent-iterations` cap). After that
 turn finishes, Open Max runs those commands again to verify the fixes; if that
 turn exited 0 and any command still fails, it sends only the still-failing
 commands and their fresh output back to the run's own session one final time
@@ -315,7 +315,7 @@ and the fresh reply prints from the start of a new line. An address with
 nothing listening fails within seconds.
 
 A tool that runs past its own timeout is stopped and the turn goes on. A
-`bash` call is stopped after 120 seconds unless it sets `timeout_secs` (1 to
+`bash` call is stopped after 60 seconds unless it sets `timeout_secs` (1 to
 600; a wait named `timeout` is read the same way, and a call that names both gets the
 longer). A larger request is held to 600, and if that command times out, its
 result names the ceiling and the number requested. A caller that needs a
