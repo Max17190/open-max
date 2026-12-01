@@ -2933,25 +2933,84 @@ fn is_python_prog(prog: &str) -> bool {
 }
 
 #[cold]
-fn is_python_write_mode(mode: &str) -> bool {
-    if mode.starts_with("w:") || mode.starts_with("a:") || mode.starts_with("x:") {
+fn is_python_read_mode(mode: &[u8]) -> bool {
+    if mode.starts_with(b"r:") {
         return true;
     }
-    (1..=4).contains(&mode.len())
-        && mode.bytes().all(|b| matches!(b, b'r' | b'w' | b'a' | b'x' | b'b' | b't' | b'+' | b'U'))
-        && mode.bytes().any(|b| matches!(b, b'w' | b'a' | b'x' | b'+'))
+    (1..=3).contains(&mode.len())
+        && mode.iter().all(|&b| matches!(b, b'r' | b'b' | b't' | b'U'))
+        && mode.contains(&b'r')
 }
 
 #[cold]
-fn is_python_read_mode(mode: &str) -> bool {
-    (1..=3).contains(&mode.len())
-        && mode.bytes().all(|b| matches!(b, b'r' | b'b' | b't' | b'U'))
-        && mode.bytes().any(|b| b == b'r')
+fn skip_py_ws_and_comments(bytes: &[u8], i: &mut usize, end: usize) {
+    while *i < end {
+        if bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        } else if bytes[*i] == b'#' {
+            while *i < end && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else {
+            break;
+        }
+    }
 }
 
-/// Detect Python `open(...)` / `Path.open(...)` calls that pass a writing mode
-/// (`w`, `a`, `x`, `+`, tarfile `w:*`, or non-readonly `mode=...`) without
-/// false-positiving on unrelated string literals in read-only scripts.
+/// Parse a plain (non-f-string, non-triple-quoted) Python string literal starting
+/// at `pos` using pure byte scanning (never slicing `&str` on byte indices).
+#[cold]
+fn read_py_plain_quoted(bytes: &[u8], mut pos: usize, end: usize) -> Option<(&[u8], usize)> {
+    if pos >= end {
+        return None;
+    }
+    if matches!(bytes[pos], b'r' | b'R' | b'u' | b'U' | b'b' | b'B')
+        && pos + 1 < end
+        && matches!(bytes[pos + 1], b'\'' | b'"')
+    {
+        pos += 1;
+    }
+    let q = *bytes.get(pos)?;
+    if !matches!(q, b'\'' | b'"') {
+        return None;
+    }
+    if pos + 2 < end && bytes[pos + 1] == q && bytes[pos + 2] == q {
+        return None;
+    }
+    let start = pos + 1;
+    let mut i = start;
+    while i < end {
+        if bytes[i] == b'\\' && i + 1 < end {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == q {
+            return Some((&bytes[start..i], i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when the expression at `pos` is a plain read-only mode string literal
+/// immediately followed by `,` or `)` (so `'r' + '+'` or a variable `mode` returns false).
+#[cold]
+fn py_mode_expr_is_readonly(bytes: &[u8], pos: usize, end: usize) -> Option<usize> {
+    let (lit, mut next) = read_py_plain_quoted(bytes, pos, end)?;
+    if !is_python_read_mode(lit) {
+        return None;
+    }
+    skip_py_ws_and_comments(bytes, &mut next, end);
+    if next < end && matches!(bytes[next], b',' | b')') {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+/// Detect Python `open(...)` / `Path.open(...)` calls that pass a writing or
+/// dynamically computed mode (positional or `mode=...`), using byte-safe scanning
+/// so valid multibyte UTF-8 text never panics.
 #[cold]
 fn has_python_write_open(code: &str) -> bool {
     let bytes = code.as_bytes();
@@ -2959,25 +3018,76 @@ fn has_python_write_open(code: &str) -> bool {
         if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_') {
             continue;
         }
-        let line_start = code[..idx].rfind('\n').map_or(0, |p| p + 1);
-        if code[line_start..idx].trim_start().starts_with('#') {
+        let line_start = bytes[..idx].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+        if bytes[line_start..idx].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'#') {
             continue;
         }
-        let is_path_method = idx > 0 && bytes[idx - 1] == b'.' && {
+        let (is_path_method, is_os_open) = if idx > 0 && bytes[idx - 1] == b'.' {
             let mod_end = idx - 1;
             let mod_start = bytes[..mod_end]
                 .iter()
                 .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
                 .map_or(0, |p| p + 1);
-            !matches!(
-                &code[mod_start..mod_end],
-                "io" | "codecs" | "gzip" | "bz2" | "lzma" | "tarfile" | "os"
-            )
+            let owner = &bytes[mod_start..mod_end];
+            let os = owner == b"os";
+            let is_mod = matches!(
+                owner,
+                b"io" | b"codecs" | b"gzip" | b"bz2" | b"lzma" | b"tarfile" | b"os" | b"File"
+            );
+            (!is_mod, os)
+        } else {
+            (false, false)
         };
+        if is_os_open {
+            continue;
+        }
+        let mode_pos = usize::from(!is_path_method);
         let mut i = idx + "open(".len();
-        let end = (i + 512).min(bytes.len());
-        let (mut depth, mut saw_comma, mut saw_mode_kw) = (1usize, false, false);
+        let end = bytes.len();
+        let (mut depth, mut arg_idx, mut at_arg_start) = (1usize, 0usize, true);
         while i < end {
+            if depth == 1 && at_arg_start {
+                skip_py_ws_and_comments(bytes, &mut i, end);
+                if i >= end || bytes[i] == b')' {
+                    break;
+                }
+                if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                    let kw_start = i;
+                    let mut kw_end = i + 1;
+                    while kw_end < end
+                        && (bytes[kw_end].is_ascii_alphanumeric() || bytes[kw_end] == b'_')
+                    {
+                        kw_end += 1;
+                    }
+                    let mut eq = kw_end;
+                    while eq < end && bytes[eq].is_ascii_whitespace() {
+                        eq += 1;
+                    }
+                    if eq < end && bytes[eq] == b'=' && bytes.get(eq + 1) != Some(&b'=') {
+                        let is_mode_kw = &bytes[kw_start..kw_end] == b"mode";
+                        i = eq + 1;
+                        if is_mode_kw {
+                            skip_py_ws_and_comments(bytes, &mut i, end);
+                            if let Some(next) = py_mode_expr_is_readonly(bytes, i, end) {
+                                i = next;
+                            } else {
+                                return true;
+                            }
+                        }
+                        at_arg_start = false;
+                        continue;
+                    }
+                }
+                if arg_idx == mode_pos {
+                    if let Some(next) = py_mode_expr_is_readonly(bytes, i, end) {
+                        i = next;
+                    } else {
+                        return true;
+                    }
+                }
+                at_arg_start = false;
+                continue;
+            }
             match bytes[i] {
                 b'#' => {
                     while i < end && bytes[i] != b'\n' {
@@ -2996,56 +3106,23 @@ fn has_python_write_open(code: &str) -> bool {
                     i += 1;
                 }
                 b',' if depth == 1 => {
-                    saw_comma = true;
-                    saw_mode_kw = false;
-                    i += 1;
-                }
-                b'm' if depth == 1 && bytes[i..].starts_with(b"mode") => {
-                    let prev_ok = i == idx + "open(".len()
-                        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                    let mut j = i + 4;
-                    while j < end && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if prev_ok && j < end && bytes[j] == b'=' && bytes.get(j + 1) != Some(&b'=') {
-                        j += 1;
-                        while j < end && bytes[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
-                        if j < end && !matches!(bytes[j], b'\'' | b'"') {
-                            return true;
-                        }
-                        saw_mode_kw = true;
-                        i = j;
-                        continue;
-                    }
+                    arg_idx += 1;
+                    at_arg_start = true;
                     i += 1;
                 }
                 q @ (b'\'' | b'"') => {
-                    let start = i + 1;
-                    i = start;
+                    i += 1;
                     while i < end {
                         if bytes[i] == b'\\' && i + 1 < end {
                             i += 2;
                             continue;
                         }
                         if bytes[i] == q {
+                            i += 1;
                             break;
                         }
                         i += 1;
                     }
-                    let lit = &code[start..i.min(bytes.len())];
-                    if depth == 1 {
-                        if saw_mode_kw {
-                            if !is_python_read_mode(lit) {
-                                return true;
-                            }
-                            saw_mode_kw = false;
-                        } else if (saw_comma || is_path_method) && is_python_write_mode(lit) {
-                            return true;
-                        }
-                    }
-                    i = i.saturating_add(1);
                 }
                 _ => i += 1,
             }
@@ -3067,7 +3144,8 @@ fn script_writes_files(prog: &str, code: &str) -> bool {
             "os.remove", "os.unlink", "os.rename", "os.replace", "os.makedirs", ".unlink(", ".rename(",
             "json.dump(", ".to_csv(", ".to_json(", ".to_parquet(", ".to_excel(", ".to_pickle(",
             ".savefig(", "np.save(", "np.savez(", "np.savetxt(", "imwrite(", "torch.save(",
-            "pickle.dump(", "yaml.dump(", "yaml.safe_dump(", "O_WRONLY", "O_CREAT",
+            "pickle.dump(", "yaml.dump(", "yaml.safe_dump(", "O_WRONLY", "O_RDWR", "O_CREAT",
+            "O_TRUNC", "O_APPEND",
         ];
         return has_python_write_open(code) || any_non_comment("#", PY_MUT);
     }
@@ -3625,21 +3703,6 @@ fn classify_author_bash_depth(
                 }
                 continue;
             }
-            if prog == "cd" && !in_or_fallback {
-                let target = args.iter().find(|a| !matches!(a.as_str(), "-L" | "-P" | "--"));
-                match target.map(String::as_str) {
-                    Some(t) if !t.is_empty() && t != "-" && !t.starts_with('$') && !t.starts_with('~') => {
-                        let p = Path::new(t);
-                        current_dir = if p.is_absolute() {
-                            Some(p.to_path_buf())
-                        } else {
-                            current_dir.as_ref().map(|d| d.join(p))
-                        };
-                    }
-                    _ => current_dir = None,
-                }
-                continue;
-            }
 
             let has_heredoc = unq.contains("<<") && (!body.is_empty() || unq.contains("<<<"));
             let (inner_raw, inner_prog, inner_args) = unwrap_runner_prog(raw_prog, prog, args);
@@ -3651,7 +3714,7 @@ fn classify_author_bash_depth(
                 current_dir.as_deref(),
                 project_root,
             );
-            let script_edits = script_outcome == ScriptOutcome::Writes
+            let script_edits = matches!(script_outcome, ScriptOutcome::Writes | ScriptOutcome::Unverifiable)
                 || script_writes_files(prog, &raw)
                 || script_writes_files(inner_prog, &raw)
                 || (!body.is_empty()
@@ -3698,6 +3761,21 @@ fn classify_author_bash_depth(
             if op == BashOp::Pipe && pipe_checked && !has_pipefail {
                 masked = true;
             }
+            if !ws_redirect && prog == "cd" {
+                let target = args.iter().find(|a| !matches!(a.as_str(), "-L" | "-P" | "--"));
+                match target.map(String::as_str) {
+                    Some(t) if !t.is_empty() && t != "-" && !t.starts_with('$') && !t.starts_with('~') => {
+                        let p = Path::new(t);
+                        current_dir = if p.is_absolute() {
+                            Some(p.to_path_buf())
+                        } else {
+                            current_dir.as_ref().map(|d| d.join(p))
+                        };
+                    }
+                    _ => current_dir = None,
+                }
+                continue;
+            }
 
             // Unwrap one level of `sh -c '...'` / `bash -c '...'` when there is no outer redirect.
             if depth == 0 && !ws_redirect && matches!(prog, "sh" | "bash" | "dash" | "zsh") {
@@ -3743,9 +3821,7 @@ fn classify_author_bash_depth(
                     unguarded_check = !sub_m;
                     pipe_checked = true;
                 }
-            } else if script_outcome != ScriptOutcome::Unverifiable
-                && is_verification_cmd(raw_prog, prog, args, has_heredoc, &body)
-            {
+            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc, &body) {
                 checked = true;
                 unguarded_check = true;
                 pipe_checked = true;
@@ -9539,9 +9615,37 @@ mod tests {
         let run_check = format!("python {}", check_py.display());
         assert_eq!(classify_author_bash(&run_check), (false, true, false));
 
-        // 4. Missing scratch script cannot be proven read-only -> NOT verified!
+        // 4. Missing or oversized (>64 KiB) scratch scripts cannot be proven read-only -> invalidate prior verification!
         let run_missing = format!("python {}", missing_py.display());
-        assert_eq!(classify_author_bash(&run_missing), (false, false, false));
+        assert_eq!(classify_author_bash(&run_missing), (true, false, false));
+        let big_py = scratch_dir.join("big.py");
+        let big_body = format!("{}open('/app/result.txt', 'w').write('x')\n", "# pad\n".repeat(12_000));
+        std::fs::write(&big_py, big_body).unwrap();
+        assert_eq!(
+            classify_author_bash(&format!("cargo test && python {}", big_py.display())),
+            (true, false, false),
+            "oversized script invalidates earlier verification in compound command"
+        );
+
+        // 4b. Multibyte UTF-8 in long open() args never panics, dynamic positional mode counts as write, and `pytest; cd .` masks failure!
+        let unicode_py = scratch_dir.join("unicode.py");
+        let long_utf8 = "é".repeat(320);
+        std::fs::write(&unicode_py, format!("open('{long_utf8}', 'r').read()\n")).unwrap();
+        assert_eq!(classify_author_bash(&format!("python {}", unicode_py.display())), (false, true, false));
+        std::fs::write(&unicode_py, format!("open('{long_utf8}', 'w').write('x')\n")).unwrap();
+        assert_eq!(classify_author_bash(&format!("python {}", unicode_py.display())), (true, false, false));
+        assert_eq!(
+            classify_author_bash("python -c \"mode = 'w'; f = open('out.txt', mode); f.write('x')\""),
+            (true, false, false),
+            "dynamic positional mode variable must be treated as potentially writing"
+        );
+        assert_eq!(
+            classify_author_bash("pytest; cd ."),
+            (false, true, true),
+            "unguarded `; cd .` masks failed pytest exit code"
+        );
+        assert_eq!(classify_author_bash("pytest && cd ."), (false, true, false));
+        assert_eq!(classify_author_bash("set -e; pytest; cd ."), (false, true, false));
 
         // 5. Shell scripts on disk are recursively classified; syntax-only `bash -n` is not mutating.
         assert_eq!(classify_author_bash(&format!("bash {}", gen_sh.display())), (true, false, false));
@@ -9602,6 +9706,17 @@ mod tests {
         let stats_check = collect_author_audit_in(&core, Some(&proj_dir), &sid_check, &done_msgs).0.unwrap();
         assert!(stats_check.verified_after_last_edit, "read-only scratch assert script verifies cleanly");
         assert!(stats_check.can_skip_clean_verified(None, &[]));
+
+        let after_big_events = format!(
+            "{}{}{}",
+            ev_pair("e1", "write_file", json!({"path": "out.txt", "content": "world\n"}), true, "ok"),
+            ev_pair("b1", "bash", json!({"command": "cargo test"}), true, "ok\n"),
+            ev_pair("b2", "bash", json!({"command": format!("python {}", big_py.display())}), true, "ok\n"),
+        );
+        let sid_after_big = seed_session(&after_big_events);
+        let stats_after_big = collect_author_audit_in(&core, Some(&proj_dir), &sid_after_big, &done_msgs).0.unwrap();
+        assert!(!stats_after_big.verified_after_last_edit, "oversized script after passing test must invalidate verification");
+        assert!(!stats_after_big.can_skip_clean_verified(None, &[]));
 
         let _ = std::fs::remove_dir_all(&scratch_dir);
         let _ = std::fs::remove_dir_all(&proj_dir);

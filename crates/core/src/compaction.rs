@@ -2076,8 +2076,8 @@ impl TurnCompaction {
         let before = schema_tokens + messages.iter().map(estimate).sum::<usize>();
         let live_turn = !self.in_cut_retry && self.soft_spent.is_none() && before > 1;
         let cap = settings.compaction_max_resets;
-        let cuts = self.priced_resets + self.resets + u32::from(self.collapse_compactions);
-        let cap_ok = self.collapse_compactions < 2 && cap.is_none_or(|c| cuts < c);
+        let used = self.priced_resets + u32::from(self.collapse_compactions);
+        let cap_ok = self.collapse_compactions < 2 && cap.is_none_or(|c| used + self.resets < c);
         if live_turn && self.consec_zero_reason >= 15 && cap_ok && can_prune(messages) {
             self.collapse_cut_pending = true;
             return (trigger.min(before - 1), 0, true);
@@ -2129,11 +2129,11 @@ impl TurnCompaction {
                     && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
             });
             let can_act = self.rapid_refills < 2 && !self.last_round_clean_check && self.cooldown == 0;
-            let emergency = settings.compaction_max_resets.is_none()
-                && self.priced_resets >= max_resets
-                && self.priced_resets < max_resets.saturating_add(3)
+            let emergency = cap.is_none()
+                && used >= max_resets
+                && used < max_resets.saturating_add(3)
                 && c >= (min_tokens * 2).max(160_000);
-            let under_cap = self.priced_resets < max_resets && c >= min_tokens;
+            let under_cap = used < max_resets && c >= min_tokens;
             let rent_due = can_act
                 && (under_cap || emergency)
                 && (self.has_edit || self.executed_rounds >= ZERO_EDIT_SAFETY_ROUNDS)
@@ -2142,7 +2142,7 @@ impl TurnCompaction {
             let spin_due = can_act
                 && !self.has_edit
                 && self.zero_edit_spin_cuts < 2
-                && self.priced_resets < max_resets
+                && used < max_resets
                 && self.executed_rounds > ZERO_EDIT_SAFETY_ROUNDS
                 && self.slice_spin_streak >= ZERO_EDIT_SAFETY_ROUNDS as u16
                 && c >= CLIFF_KEEP_TOKENS * 2;
@@ -6551,5 +6551,32 @@ pub(crate) mod tests {
         // Once context reaches >= 150k on non-prunable history, destructive cliff fires normally.
         let (_, destr_k, destr_c) = glm_tc.plan(&ep, &settings, 900_000, 500, 1.0, None, true, false, &plain_155k, est);
         assert!(destr_c && !is_obs_prune_keep(destr_k), "flat-priced 1M GLM allows destructive cliff at >= 150k");
+
+        // (f) Explicit compaction_max_resets=1 is respected across collapse + rent cuts in BOTH orders.
+        let cap_one = crate::config::Settings { compaction_max_resets: Some(1), ..settings.clone() };
+        let mut cap_tc = TurnCompaction { has_edit: true, rent: 500_000.0, ..Default::default() };
+        cap_tc.on_response(&ep, &reasoned(40), true);
+        for _ in 0..15 {
+            cap_tc.on_response(&ep, &collapsed(0, ""), true);
+        }
+        assert!(cap_tc.plan(&ep, &cap_one, 900_000, 500, 1.0, None, true, false, &plain_155k, est).2);
+        cap_tc.on_cut(false, true);
+        cap_tc.cooldown = 0;
+        cap_tc.rent = 500_000.0;
+        assert!(
+            !cap_tc.plan(&ep, &cap_one, 900_000, 500, 1.0, None, true, false, &plain_155k, est).2,
+            "compaction_max_resets=1 blocks rent cut after a collapse cut"
+        );
+        let mut cap_tc2 = TurnCompaction { has_edit: true, rent: 500_000.0, ..Default::default() };
+        assert!(cap_tc2.plan(&ep, &cap_one, 900_000, 500, 1.0, None, true, false, &plain_155k, est).2);
+        cap_tc2.on_cut(false, true);
+        cap_tc2.on_response(&ep, &reasoned(40), true);
+        for _ in 0..15 {
+            cap_tc2.on_response(&ep, &collapsed(0, ""), true);
+        }
+        assert!(
+            !cap_tc2.plan(&ep, &cap_one, 900_000, 500, 1.0, None, true, false, &plain_155k, est).2,
+            "compaction_max_resets=1 blocks collapse cut after a rent cut"
+        );
     }
 }
