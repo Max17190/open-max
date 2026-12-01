@@ -2437,9 +2437,93 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cold]
+fn same_bytes_nofollow_with_buf(a: &Path, b: &Path, x: &mut [u8], y: &mut [u8]) -> bool {
+    let (Ok(mut a), Ok(mut b)) = (open_regular_nofollow(a), open_regular_nofollow(b)) else {
+        return false;
+    };
+    loop {
+        let (Ok(n), Ok(m)) = (read_full(&mut a, x), read_full(&mut b, y)) else {
+            return false;
+        };
+        if n != m || x[..n] != y[..m] {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+    }
+}
+
+/// Resolve an outside-project path under its canonical `OUTSIDE_PREFIXES` root
+/// (so OS root symlinks like macOS `/tmp -> /private/tmp` work) while walking
+/// EVERY intermediate parent component via `symlink_metadata` so a symlinked
+/// parent directory is never traversed.
+///
+/// Returns `Ok(None)` when `create_missing_parents` is false and an intermediate
+/// parent does not exist yet; `Err` if any intermediate parent is a symlink or
+/// non-directory or cannot be created/inspected.
+#[cold]
+#[inline(never)]
+fn verified_outside_target(path: &Path, create_missing_parents: bool) -> Result<Option<PathBuf>, String> {
+    let raw = path.to_str().ok_or_else(|| format!("non-UTF-8 outside path {}", path.display()))?;
+    let prefix = OUTSIDE_PREFIXES
+        .iter()
+        .copied()
+        .find(|p| raw.starts_with(p) && raw.len() > p.len())
+        .ok_or_else(|| format!("outside path {} is not under a tracked prefix", path.display()))?;
+    let prefix_root = Path::new(prefix.trim_end_matches('/'));
+    let rel = Path::new(&raw[prefix.len()..]);
+    let file_name = match rel.components().next_back() {
+        Some(std::path::Component::Normal(name)) => name,
+        _ => return Err(format!("invalid outside path {}", path.display())),
+    };
+    let trusted_root = std::fs::canonicalize(prefix_root)
+        .map_err(|e| format!("could not resolve {}: {e}", prefix_root.display()))?;
+    let root_meta = std::fs::symlink_metadata(&trusted_root)
+        .map_err(|e| format!("could not inspect {}: {e}", trusted_root.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!("outside root {} is not a directory", trusted_root.display()));
+    }
+    let mut cur = trusted_root;
+    if let Some(parent_rel) = rel.parent() {
+        for comp in parent_rel.components() {
+            let std::path::Component::Normal(seg) = comp else {
+                return Err(format!("invalid parent component in {}", path.display()));
+            };
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!("parent directory {} is a symlink", cur.display()));
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(format!("parent path {} is not a directory", cur.display()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !create_missing_parents {
+                        return Ok(None);
+                    }
+                    std::fs::create_dir(&cur)
+                        .map_err(|err| format!("could not create parent {}: {err}", cur.display()))?;
+                    let created_meta = std::fs::symlink_metadata(&cur)
+                        .map_err(|err| format!("could not verify parent {}: {err}", cur.display()))?;
+                    if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+                        return Err(format!("parent {} is not a real directory", cur.display()));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!("could not inspect parent {}: {e}", cur.display()));
+                }
+            }
+        }
+    }
+    Ok(Some(cur.join(file_name)))
+}
+
+#[cold]
 fn copy_regular_nofollow_mode(from: &Path, to: &Path, file_mode: u32) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
@@ -2453,10 +2537,55 @@ fn copy_regular_nofollow_mode(from: &Path, to: &Path, file_mode: u32) -> std::io
     Ok(())
 }
 
+/// Replace `verified_target` with a brand-new inode written into a private
+/// sibling temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`) and atomically renamed
+/// into place, so rollback never truncates or overwrites a hard-link target
+/// or follows a symlinked parent directory.
+#[cold]
+#[inline(never)]
+fn atomic_replace_outside_file(
+    original_path: &Path,
+    backup: &Path,
+    verified_target: &Path,
+    file_mode: u32,
+    seq: usize,
+) -> std::io::Result<()> {
+    let parent = verified_target
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"))?;
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = parent.join(format!(".openmax-restore-{}-{nanos}-{seq}.tmp", std::process::id()));
+    if let Err(e) = copy_regular_nofollow_mode(backup, &tmp, file_mode) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if verified_outside_target(original_path, false).ok().flatten().as_deref() != Some(verified_target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "parent directory changed"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(verified_target) {
+        if meta.is_dir() && !remove(verified_target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "could not remove directory"));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, verified_target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 enum OutsideState {
     Absent,
-    File { backup: PathBuf, len: u64, mode: u32 },
+    File {
+        backup: PathBuf,
+        len: u64,
+        mode: u32,
+        #[cfg(unix)]
+        id: (u64, u64),
+    },
 }
 
 /// Snapshot of tracked outside-project deliverables (under `OUTSIDE_PREFIXES`)
@@ -2482,7 +2611,20 @@ fn snapshot_outside_paths(
     let mut total_bytes = 0u64;
     let mut made_dir = false;
     for (idx, (path, &strict)) in paths.iter().enumerate() {
-        match std::fs::symlink_metadata(path) {
+        let verified = match verified_outside_target(path, false) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                entries.insert(path.clone(), OutsideState::Absent);
+                continue;
+            }
+            Err(why) => {
+                if strict || is_tmp_outside_path(path) {
+                    return Err(why);
+                }
+                continue;
+            }
+        };
+        match std::fs::symlink_metadata(&verified) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 entries.insert(path.clone(), OutsideState::Absent);
             }
@@ -2511,12 +2653,18 @@ fn snapshot_outside_paths(
                     made_dir = true;
                 }
                 let backup = backup_dir.join(format!("file-{idx}"));
-                match copy_regular_nofollow_mode(path, &backup, 0o600) {
+                match copy_regular_nofollow_mode(&verified, &backup, 0o600) {
                     Ok(()) => {
                         total_bytes += len;
                         entries.insert(
                             path.clone(),
-                            OutsideState::File { backup, len, mode: mode(&meta) },
+                            OutsideState::File {
+                                backup,
+                                len,
+                                mode: mode(&meta),
+                                #[cfg(unix)]
+                                id: file_id(&meta),
+                            },
                         );
                     }
                     Err(e) => {
@@ -2612,54 +2760,57 @@ fn collect_recovery_outside_paths(
 
 impl OutsideSnapshot {
     /// Restore every tracked outside-project path that differs from this
-    /// snapshot (unchanged files are never written, so read-only system files
-    /// never trigger permission errors). Returns paths that could not be restored.
+    /// snapshot (unchanged files with matching file identity are never written,
+    /// so read-only system files never trigger permission errors). Verifies
+    /// every intermediate parent component is a real non-symlink directory and
+    /// replaces changed files via sibling temp file + atomic rename so rollback
+    /// never overwrites hard-link or symlink targets. Returns paths that could
+    /// not be restored.
     #[cold]
     #[inline(never)]
     fn restore(&self) -> Vec<String> {
         let mut failed = Vec::new();
         let (mut buf_a, mut buf_b) = (vec![0u8; 64 << 10], vec![0u8; 64 << 10]);
-        for (path, state) in &self.entries {
+        for (seq, (path, state)) in self.entries.iter().enumerate() {
             match state {
-                OutsideState::Absent => {
-                    if std::fs::symlink_metadata(path).is_ok() && !remove(path) {
-                        failed.push(path.display().to_string());
+                OutsideState::Absent => match verified_outside_target(path, false) {
+                    Ok(None) => {}
+                    Ok(Some(verified_target)) => {
+                        if std::fs::symlink_metadata(&verified_target).is_ok() && !remove(&verified_target) {
+                            failed.push(path.display().to_string());
+                        }
                     }
-                }
-                OutsideState::File { backup, len, mode: want_mode } => {
-                    let unchanged = std::fs::symlink_metadata(path).ok().is_some_and(|meta| {
+                    Err(_) => failed.push(path.display().to_string()),
+                },
+                OutsideState::File {
+                    backup,
+                    len,
+                    mode: want_mode,
+                    #[cfg(unix)]
+                    id,
+                } => {
+                    let verified_target = match verified_outside_target(path, true) {
+                        Ok(Some(v)) => v,
+                        Ok(None) | Err(_) => {
+                            failed.push(path.display().to_string());
+                            continue;
+                        }
+                    };
+                    let unchanged = std::fs::symlink_metadata(&verified_target).ok().is_some_and(|meta| {
+                        #[cfg(unix)]
+                        let same_id = file_id(&meta) == *id;
+                        #[cfg(not(unix))]
+                        let same_id = true;
                         meta.file_type().is_file()
+                            && same_id
                             && meta.len() == *len
                             && mode(&meta) == *want_mode
-                            && same_bytes_with_buf(path, backup, &mut buf_a, &mut buf_b)
+                            && same_bytes_nofollow_with_buf(&verified_target, backup, &mut buf_a, &mut buf_b)
                     });
                     if unchanged {
                         continue;
                     }
-                    if let Ok(meta) = std::fs::symlink_metadata(path) {
-                        if !meta.file_type().is_file() && !remove(path) {
-                            failed.push(path.display().to_string());
-                            continue;
-                        }
-                    }
-                    if let Some(parent) = path.parent() {
-                        if !parent.as_os_str().is_empty()
-                            && !parent.is_dir()
-                            && std::fs::create_dir_all(parent).is_err()
-                        {
-                            failed.push(path.display().to_string());
-                            continue;
-                        }
-                    }
-                    let wrote = copy_regular_nofollow_mode(backup, path, *want_mode).or_else(|e| {
-                        if e.kind() == std::io::ErrorKind::PermissionDenied {
-                            let _ = std::fs::remove_file(path);
-                            copy_regular_nofollow_mode(backup, path, *want_mode)
-                        } else {
-                            Err(e)
-                        }
-                    });
-                    if wrote.is_err() {
+                    if atomic_replace_outside_file(path, backup, &verified_target, *want_mode, seq).is_err() {
                         failed.push(path.display().to_string());
                     }
                 }
@@ -5006,5 +5157,117 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(base);
         let _ = std::fs::remove_dir_all(outside_dir);
+    }
+
+    /// Greptile P1: `OutsideSnapshot::restore` must NEVER overwrite unrelated
+    /// files when Attempt 2 replaces a tracked outside file with a hard link
+    /// (to a different-content or same-content victim) or replaces an
+    /// intermediate parent directory with a symlink (for both `File` and
+    /// `Absent` entries).
+    #[cfg(unix)]
+    #[test]
+    fn outside_snapshot_restore_never_overwrites_hardlink_or_symlink_parent_targets() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("openmax-outside-link-safety-{}-{nanos}", std::process::id()));
+        let backup_dir = root.join("backups");
+        let work_dir = root.join("output");
+        let victim_dir = root.join("victim");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&victim_dir).unwrap();
+
+        // 1. Hard-link replacement (different content AND same content):
+        // rollback replaces the tracked path with a fresh inode without
+        // mutating the hard-link victim inode.
+        let report = work_dir.join("report.json");
+        let same_report = work_dir.join("same.json");
+        std::fs::write(&report, "{\"v\":1}\n").unwrap();
+        std::fs::write(&same_report, "{\"v\":1}\n").unwrap();
+        let snap = snapshot_outside_paths(
+            &[(report.clone(), true), (same_report.clone(), true)].into_iter().collect(),
+            &backup_dir.join("hardlink"),
+        )
+        .unwrap();
+
+        let victim_diff = victim_dir.join("victim-diff.txt");
+        let victim_same = victim_dir.join("victim-same.txt");
+        std::fs::write(&victim_diff, "PRECIOUS_VICTIM_CONTENT\n").unwrap();
+        std::fs::write(&victim_same, "{\"v\":1}\n").unwrap();
+        std::fs::remove_file(&report).unwrap();
+        std::fs::remove_file(&same_report).unwrap();
+        std::fs::hard_link(&victim_diff, &report).unwrap();
+        std::fs::hard_link(&victim_same, &same_report).unwrap();
+
+        let failed = snap.restore();
+        assert!(failed.is_empty(), "hard-link rollback should succeed cleanly: {failed:?}");
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "{\"v\":1}\n");
+        assert_eq!(
+            std::fs::read_to_string(&victim_diff).unwrap(),
+            "PRECIOUS_VICTIM_CONTENT\n",
+            "rollback must NEVER truncate or overwrite hard-link victim"
+        );
+        assert_ne!(
+            file_id(&std::fs::symlink_metadata(&same_report).unwrap()),
+            file_id(&std::fs::symlink_metadata(&victim_same).unwrap()),
+            "same-content hard-link swap must be decoupled to a fresh inode"
+        );
+
+        // 2. Parent directory replaced by a symlink (File entry):
+        // rollback refuses to traverse the symlink, leaves victim_dir/report.json
+        // untouched, and reports the tracked path as failed.
+        let symlink_sub = root.join("sub_file");
+        std::fs::create_dir_all(&symlink_sub).unwrap();
+        let tracked_in_sub = symlink_sub.join("report.json");
+        std::fs::write(&tracked_in_sub, "{\"saved\":true}\n").unwrap();
+        let snap_parent = snapshot_outside_paths(
+            &[(tracked_in_sub.clone(), true)].into_iter().collect(),
+            &backup_dir.join("symlink-parent"),
+        )
+        .unwrap();
+        let victim_in_dir = victim_dir.join("report.json");
+        std::fs::write(&victim_in_dir, "UNRELATED_VICTIM_IN_DIR\n").unwrap();
+        std::fs::remove_dir_all(&symlink_sub).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &symlink_sub).unwrap();
+
+        let failed_parent = snap_parent.restore();
+        assert_eq!(
+            failed_parent,
+            vec![tracked_in_sub.display().to_string()],
+            "symlinked parent directory must fail restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_in_dir).unwrap(),
+            "UNRELATED_VICTIM_IN_DIR\n",
+            "rollback must NEVER write through a symlinked parent directory"
+        );
+
+        // 3. Parent directory replaced by a symlink (Absent entry):
+        // rollback refuses to delete victim_dir/keep.txt through the symlink
+        // and reports the tracked path as failed.
+        let absent_sub = root.join("sub_absent");
+        std::fs::create_dir_all(&absent_sub).unwrap();
+        let tracked_absent = absent_sub.join("keep.txt");
+        let snap_absent = snapshot_outside_paths(
+            &[(tracked_absent.clone(), true)].into_iter().collect(),
+            &backup_dir.join("symlink-absent"),
+        )
+        .unwrap();
+        let victim_keep = victim_dir.join("keep.txt");
+        std::fs::write(&victim_keep, "DO_NOT_DELETE\n").unwrap();
+        std::fs::remove_dir_all(&absent_sub).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &absent_sub).unwrap();
+
+        let failed_absent = snap_absent.restore();
+        assert_eq!(
+            failed_absent,
+            vec![tracked_absent.display().to_string()],
+            "symlinked parent directory on Absent entry must fail restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_keep).unwrap(),
+            "DO_NOT_DELETE\n",
+            "Absent rollback must NEVER delete through a symlinked parent directory"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
