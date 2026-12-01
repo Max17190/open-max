@@ -1480,11 +1480,11 @@ fn a_server_error_status_is_resent_once_with_identical_bytes() {
     };
     let in_stream = Step::Finished(format!("data: {OVERLOADED}\n\n{DONE}"));
     let cases = [
-        ("status-500", five_hundred, "backend returned 500 Internal Server Error: upstream exploded"),
-        ("chunk-503", in_stream, "backend reported an error (503): overloaded mid-reply"),
+        ("status-500", five_hundred, "backend returned 500 Internal Server Error: upstream exploded", 8),
+        ("chunk-503", in_stream, "backend reported an error (503): overloaded mid-reply", 14),
     ];
     std::thread::scope(|scope| {
-        for (tag, fault, reason) in cases {
+        for (tag, fault, reason, max_attempts) in cases {
             scope.spawn(move || {
                 let env = Env::new(tag, tag, vec![fault, Step::Finished(sse_text("recovered")), Step::Finished(sse_text("resumed"))]);
                 let run = env.first("go");
@@ -1492,7 +1492,7 @@ fn a_server_error_status_is_resent_once_with_identical_bytes() {
                 assert_eq!(run.code, Some(0), "{log}");
                 assert_eq!(run.stop_reason(), "stop", "{log}");
                 assert_eq!(run.retry_reasons(), [reason], "{log}");
-                assert_eq!(run.of("retry").next().unwrap()["max_attempts"], 8, "{log}");
+                assert_eq!(run.of("retry").next().unwrap()["max_attempts"], max_attempts, "{log}");
                 assert_eq!(run.requests.len(), 2, "{log}");
                 assert!(env.server.gap_after(0) >= Duration::from_millis(950), "the resend waits out the backoff: {log}");
                 assert_eq!(run.messages().iter().filter(|m| m.role == "assistant").count(), 1, "{log}");

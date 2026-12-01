@@ -908,7 +908,7 @@ impl ChatClient {
                 let body = match read_body(resp, &cancelled, self.idle_timeout).await {
                     Ok(Some(body)) => body,
                     Ok(None) => return Ok(cancelled_response()),
-                    Err(_) if is_retryable_status(code) && !cancelled.is_cancelled() => Vec::new(),
+                    Err(_) if (is_gateway_status(code) || code == 429) && !cancelled.is_cancelled() => Vec::new(),
                     Err(e) => return Err(format!("backend returned {status}: {e}")),
                 };
                 let text = String::from_utf8_lossy(&body);
