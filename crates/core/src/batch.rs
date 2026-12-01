@@ -228,11 +228,13 @@ pub(crate) async fn execute_readonly_batch(
         blocked.push(block);
     }
 
-    let cached: Vec<Option<tools::ToolOutcome>> = calls
+    let cached: Vec<Option<(std::path::PathBuf, [u8; 32], tools::ToolOutcome)>> = calls
         .iter()
         .zip(parsed.iter())
         .zip(blocked.iter())
-        .map(|((call, args), block)| block.is_none().then(|| ctx.read_cache.lookup(call.function.name.as_str(), args)).flatten())
+        .map(|((call, args), block)| {
+            block.is_none().then(|| ctx.read_cache.lookup_stamped(call.function.name.as_str(), args)).flatten()
+        })
         .collect();
     let core = ctx.core;
     let data_dir = &ctx.core.data_dir;
@@ -270,8 +272,10 @@ pub(crate) async fn execute_readonly_batch(
                         return (tools::ToolOutcome::err(MODE_LEFT_AUTO_BEFORE_START), false);
                     }
                 }
-                if let Some(outcome) = hit {
-                    return (outcome, true);
+                if let Some((canon, stamp, outcome)) = hit {
+                    if tools::file_matches_stamp(&canon, stamp) {
+                        return (outcome, true);
+                    }
                 }
                 (registry.execute(&name, &args, data_dir, &root, caps, cancel).await, true)
             }

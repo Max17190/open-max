@@ -806,11 +806,22 @@ fn bash_command(args: &str) -> Option<String> {
     serde_json::from_str::<Value>(args).ok()?.get("command")?.as_str().map(str::to_string)
 }
 
-/// Split a shell command into `(raw, unquoted)` segments on unquoted separators
-/// (`;`, `|`, `||`, `&&`, newline). Quoted regions become a single `_` token in
-/// `unquoted` so operators inside strings are ignored while quoted destinations
-/// (such as `> "out file.txt"`) remain visible as non-empty arguments.
-fn split_shell_segments(cmd: &str) -> Vec<(String, String)> {
+/// Shell operator separating two segments in a command line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellOp {
+    Start,
+    Seq,
+    And,
+    Or,
+    Pipe,
+}
+
+/// Split a shell command into `(preceding_op, raw, unquoted)` segments on
+/// unquoted separators (`;`, `|`, `||`, `&&`, newline) and return any trailing
+/// pending separator. Quoted regions become a single `_` token in `unquoted` so
+/// operators inside strings are ignored while quoted destinations (such as
+/// `> "out file.txt"`) remain visible as non-empty arguments.
+fn split_shell_ops(cmd: &str, mut op: ShellOp) -> (Vec<(ShellOp, String, String)>, ShellOp) {
     let mut out = Vec::new();
     let (mut raw, mut unq) = (String::new(), String::new());
     let chars: Vec<char> = cmd.chars().collect();
@@ -843,17 +854,21 @@ fn split_shell_segments(cmd: &str) -> Vec<(String, String)> {
             continue;
         }
         let sep = match (c, chars.get(i + 1)) {
-            ('\n' | ';', _) => 1,
-            ('|', Some('|')) | ('&', Some('&')) => 2,
-            ('|', _) => 1,
-            _ => 0,
+            ('\n' | ';', _) => Some((1, ShellOp::Seq)),
+            ('|', Some('|')) => Some((2, ShellOp::Or)),
+            ('&', Some('&')) => Some((2, ShellOp::And)),
+            ('|', _) => Some((1, ShellOp::Pipe)),
+            _ => None,
         };
-        if sep > 0 {
+        if let Some((len, next_op)) = sep {
             let seg = (std::mem::take(&mut raw), std::mem::take(&mut unq));
             if !seg.0.trim().is_empty() {
-                out.push(seg);
+                out.push((op, seg.0, seg.1));
+                op = next_op;
+            } else if next_op != ShellOp::Seq || c == ';' {
+                op = next_op;
             }
-            i += sep;
+            i += len;
             continue;
         }
         raw.push(c);
@@ -861,9 +876,14 @@ fn split_shell_segments(cmd: &str) -> Vec<(String, String)> {
         i += 1;
     }
     if !raw.trim().is_empty() {
-        out.push((raw, unq));
+        out.push((op, raw, unq));
+        op = ShellOp::Seq;
     }
-    out
+    (out, op)
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<(String, String)> {
+    split_shell_ops(cmd, ShellOp::Start).0.into_iter().map(|(_, raw, unq)| (raw, unq)).collect()
 }
 
 fn is_non_ws_target(target: &str) -> bool {
@@ -962,10 +982,10 @@ fn in_word_list(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
 }
 
-/// True when a shell command mutates files; when `include_cleanup` is false
-/// (used for `has_edit` cliff gating), scratch cleanup (`rm`, `mkdir`, `touch`,
-/// `chmod`, `cp`/`mv`/`tee` targeting `/tmp` or `/dev`) does not count as authoring code.
-fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
+/// True when one parsed shell segment mutates files; `count_redirect` controls
+/// whether a workspace output redirect alone counts as an edit (disabled for
+/// build/test log captures such as `cargo test > test.log`).
+fn segment_writes_workspace(raw: &str, unq: &str, include_cleanup: bool, count_redirect: bool) -> bool {
     const CLEANUP_PROGS: &str = "rm rmdir mkdir touch chmod chown ln truncate";
     const TARGET_PROGS: &str = "tee mv cp install dd";
     const EDIT_GIT: &str = "apply revert cherry-pick merge rebase am commit";
@@ -988,33 +1008,39 @@ fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
         let paths: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
         if prog == "tee" { paths.iter().any(|t| !is_non_ws_target(t)) } else { paths.last().is_some_and(|dst| !is_non_ws_target(dst)) }
     };
-    for (raw, unq) in split_shell_segments(cmd) {
-        let (words, ws_redirect) = parse_shell_segment(&raw);
-        if ws_redirect { return true; }
-        let Some((prog, args)) = prog_and_args(&words) else { continue };
-        let short_i = |a: &String| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i');
-        let git_match = |sub: &str| in_word_list(EDIT_GIT, sub) || (include_cleanup && in_word_list(CLEANUP_GIT, sub));
-        if prog == "patch"
-            || (include_cleanup && in_word_list(CLEANUP_PROGS, prog))
-            || (in_word_list(TARGET_PROGS, prog) && (include_cleanup || targets_ws(prog, args)))
-            || (include_cleanup && prog == "cat" && unq.contains("<<"))
-            || (prog == "sed" && args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || short_i(a)))
-            || (prog == "perl" && args.iter().any(short_i))
-            || (prog == "git" && git_subcommand(args).is_some_and(git_match))
-        {
-            return true;
-        }
-        if matches!(prog, "python" | "python3") {
-            let writes_open = raw.contains("open(") && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| raw.contains(m));
-            if writes_open || PY_EDIT.split_whitespace().any(|m| raw.contains(m)) || (include_cleanup && PY_CLEANUP.split_whitespace().any(|m| raw.contains(m))) {
-                return true;
-            }
-        }
-        if prog == "node" && (NODE_EDIT.split_whitespace().any(|m| raw.contains(m)) || (include_cleanup && NODE_CLEANUP.split_whitespace().any(|m| raw.contains(m)))) {
+    let (words, ws_redirect) = parse_shell_segment(raw);
+    if count_redirect && ws_redirect {
+        return true;
+    }
+    let Some((prog, args)) = prog_and_args(&words) else { return false };
+    let short_i = |a: &String| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i');
+    let git_match = |sub: &str| in_word_list(EDIT_GIT, sub) || (include_cleanup && in_word_list(CLEANUP_GIT, sub));
+    if prog == "patch"
+        || (include_cleanup && in_word_list(CLEANUP_PROGS, prog))
+        || (in_word_list(TARGET_PROGS, prog) && (include_cleanup || targets_ws(prog, args)))
+        || (include_cleanup && prog == "cat" && unq.contains("<<"))
+        || (prog == "sed" && args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || short_i(a)))
+        || (prog == "perl" && args.iter().any(short_i))
+        || (prog == "git" && git_subcommand(args).is_some_and(git_match))
+    {
+        return true;
+    }
+    if matches!(prog, "python" | "python3") {
+        let writes_open = raw.contains("open(") && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| raw.contains(m));
+        if writes_open || PY_EDIT.split_whitespace().any(|m| raw.contains(m)) || (include_cleanup && PY_CLEANUP.split_whitespace().any(|m| raw.contains(m))) {
             return true;
         }
     }
-    false
+    prog == "node" && (NODE_EDIT.split_whitespace().any(|m| raw.contains(m)) || (include_cleanup && NODE_CLEANUP.split_whitespace().any(|m| raw.contains(m))))
+}
+
+/// True when a shell command mutates files; when `include_cleanup` is false
+/// (used for `has_edit` cliff gating), scratch cleanup (`rm`, `mkdir`, `touch`,
+/// `chmod`, `cp`/`mv`/`tee` targeting `/tmp` or `/dev`) does not count as authoring code.
+fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
+    split_shell_segments(cmd)
+        .into_iter()
+        .any(|(raw, unq)| segment_writes_workspace(&raw, &unq, include_cleanup, true))
 }
 
 pub(crate) fn is_workspace_write_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, true) }
@@ -1093,23 +1119,61 @@ pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool) {
         return (false, false);
     }
     let (mut edited, mut checked) = (false, false);
+    let (mut pending_op, mut in_or_fallback, mut pipe_is_build_test) = (ShellOp::Start, false, false);
     for (line, body) in split_heredoc_lines(cmd) {
-        for (raw, unq) in split_shell_segments(&line) {
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
+            continue;
+        }
+        let (segs, next_op) = split_shell_ops(&line, pending_op);
+        pending_op = next_op;
+        for (op, raw, unq) in segs {
+            match op {
+                ShellOp::Start | ShellOp::Seq => {
+                    in_or_fallback = false;
+                    pipe_is_build_test = false;
+                }
+                ShellOp::Or => {
+                    in_or_fallback = true;
+                    pipe_is_build_test = false;
+                }
+                ShellOp::And => {
+                    pipe_is_build_test = false;
+                }
+                ShellOp::Pipe => {}
+            }
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let heredoc_script_edit = !body.is_empty() && unq.contains("<<") && {
-                let (words, _) = parse_shell_segment(&raw);
-                prog_and_args(&words).is_some_and(|(p, _)| {
+            let (words, _) = parse_shell_segment(&raw);
+            let prog = prog_and_args(&words).map(|(p, _)| p);
+            let build_test = is_build_or_test_cmd(&raw);
+            let piped_log_tee = op == ShellOp::Pipe && pipe_is_build_test && prog == Some("tee");
+            pipe_is_build_test |= build_test;
+            let heredoc_script_edit = !body.is_empty()
+                && unq.contains("<<")
+                && prog.is_some_and(|p| {
                     matches!(p, "python" | "python3" | "node")
                         && is_workspace_edit_cmd(&format!("{p} {}", body.replace(['\n', ';', '|', '&'], " ")))
-                })
-            };
-            if is_workspace_edit_cmd(&raw) || heredoc_script_edit {
+                });
+            let seg_edits = heredoc_script_edit
+                || if build_test {
+                    // Build/test commands redirecting output (`cargo test > test.log`,
+                    // `pytest 2>&1 > out.log`) capture logs rather than editing source.
+                    segment_writes_workspace(&raw, &unq, false, false)
+                } else if piped_log_tee {
+                    // `cargo test 2>&1 | tee test.log` captures test output rather than editing source.
+                    false
+                } else {
+                    segment_writes_workspace(&raw, &unq, false, true)
+                };
+            if seg_edits {
                 edited = true;
                 checked = false;
-            } else if !is_inspect_cmd(&raw, false) {
+            } else if !in_or_fallback && !is_inspect_cmd(&raw, false) {
+                // Segments in a `||` fallback branch may have been skipped when the
+                // preceding command exited 0, so they cannot mark edits as verified.
                 checked = true;
             }
         }
@@ -3619,6 +3683,52 @@ pub(crate) mod tests {
         assert!(!tc.has_edit, "failed bash edit must not arm has_edit");
         assert!(!tc.note_executed("bash", &serde_json::json!({"command": "echo hi > out.txt"}), true));
         assert!(tc.has_edit, "successful workspace bash edit must arm has_edit");
+    }
+
+    #[test]
+    fn classify_bash_for_closing_handles_test_logs_and_or_short_circuit() {
+        // Saved build/test logs count as checks rather than unverified workspace edits.
+        for log_check in [
+            "cargo test > test.log",
+            "pytest 2>&1 > out.log",
+            "python3 -m pytest > pytest.log 2>&1",
+            "cargo test 2>&1 | tee test.log",
+            "cargo test > test.log && cat test.log",
+        ] {
+            assert_eq!(classify_bash_for_closing(log_check), (false, true), "saved test log should be a check: {log_check}");
+        }
+        assert_eq!(classify_bash_for_closing("sed -i 's/old/new/' a.py && cargo test > test.log"), (true, true));
+        assert_eq!(classify_bash_for_closing("cargo test > test.log && sed -i 's/old/new/' a.py"), (true, false));
+
+        // Non-build/test redirects still count as workspace edits.
+        for edit_redirect in [
+            "echo foo > app.py",
+            "cat <<'EOF' > a.py\nx = 1\nEOF",
+            "echo foo | tee app.py",
+        ] {
+            assert_eq!(classify_bash_for_closing(edit_redirect), (true, false), "redirect write must stay edit: {edit_redirect}");
+        }
+
+        // Segments after `||` may be skipped when the preceding command succeeds, so they do not verify edits.
+        for skipped_check in [
+            "sed -i 's/old/new/' a.py || pytest",
+            "sed -i 's/old/new/' a.py || cargo test > test.log",
+            "sed -i 's/old/new/' a.py || (echo fail && pytest)",
+            "sed -i 's/old/new/' a.py ||\npytest",
+            "pytest || sed -i 's/old/new/' a.py",
+        ] {
+            assert_eq!(classify_bash_for_closing(skipped_check), (true, false), "|| branch must not mark verified: {skipped_check}");
+        }
+        assert_eq!(classify_bash_for_closing("cat a.py || pytest"), (false, false));
+
+        // Sequential or `&&` checks after an edit still mark verified.
+        for verified in [
+            "sed -i 's/old/new/' a.py && pytest",
+            "sed -i 's/old/new/' a.py || true; pytest",
+            "sed -i 's/old/new/' a.py || true\npytest",
+        ] {
+            assert_eq!(classify_bash_for_closing(verified), (true, true), "unconditional check must verify: {verified}");
+        }
     }
 
     #[test]

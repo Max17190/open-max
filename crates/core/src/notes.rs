@@ -1351,6 +1351,7 @@ mod tests {
             "echo x > a.txt",
             "python3 - <<'EOF'\nopen('a.py', 'w').write('x=1')\nEOF",
             "sed -i 's/old/new/' a.py && cat a.py",
+            "sed -i 's/old/new/' a.py || pytest",
             "pytest && sed -i 's/old/new/' a.py",
         ] {
             let mut check = ClosingCheck::new(root);
@@ -1364,9 +1365,10 @@ mod tests {
             assert!(note.contains("files were edited after the last command check"), "{edit_cmd}: {note}");
         }
 
-        // Compound bash command that edits AND verifies (`edit && test` / heredoc + `pytest`) counts as verified.
+        // Compound bash command that edits AND verifies (`edit && test` / heredoc + `pytest` / saved test log) counts as verified.
         for verified_cmd in [
             "sed -i 's/old/new/' a.py && pytest",
+            "sed -i 's/old/new/' a.py && cargo test > test.log",
             "cat > a.py <<'EOF'\nx = 1\nEOF\npytest",
             "cat > a.py <<'EOF' && pytest\nx = 1\nEOF",
             "python3 - <<'EOF'\nopen('a.py', 'w').write('x=1')\nEOF\npytest",
@@ -1380,6 +1382,16 @@ mod tests {
             check.end_round(false);
             assert_eq!(check.note_if_due(3, 10, false), None, "compound edit+check must stay silent: {verified_cmd}");
         }
+
+        // Edit followed by a passing test command that redirects output to a log file stays verified.
+        let mut log_check = ClosingCheck::new(root);
+        log_check.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 ok\n", 0);
+        log_check.end_round(false);
+        log_check.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "ok", 0);
+        log_check.end_round(false);
+        log_check.record("bash", &serde_json::json!({"command": "cargo test > test.log"}), true, true, "ok", 0);
+        log_check.end_round(false);
+        assert_eq!(log_check.note_if_due(3, 10, false), None, "saved test log must clear unverified edit");
     }
 
     #[test]

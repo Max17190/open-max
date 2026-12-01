@@ -118,6 +118,9 @@ pub struct ToolOutcome {
     /// Images the result shows the model beside `output` (read_file on an
     /// image with `image_input` on).
     pub images: Vec<crate::types::Image>,
+    /// Content SHA-256 captured directly from the bytes `read_file` read, so
+    /// `ReadCache::observe` never stamps stale output onto a concurrently modified file.
+    pub(crate) read_stamp: Option<[u8; 32]>,
 }
 
 impl ToolOutcome {
@@ -149,6 +152,7 @@ impl ToolOutcome {
             ),
             process_truncated: truncated,
             images: Vec::new(),
+            read_stamp: None,
         }
     }
 }
@@ -406,8 +410,7 @@ fn file_path_arg(args: &Value) -> Option<&str> {
 pub(crate) const UNCHANGED_READ_PREFIX: &str = "[unchanged: ";
 
 struct ReadCacheEntry {
-    mtime_nanos: i128,
-    file_len: u64,
+    stamp: [u8; 32],
     range: String,
 }
 
@@ -427,17 +430,29 @@ fn read_file_key(root: &Path, args: &Value) -> Option<(PathBuf, usize, usize)> {
     Some((canon, offset, limit))
 }
 
-fn file_stamp(path: &Path) -> Option<(i128, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.file_type().is_file() {
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Content SHA-256 of regular files within `MAX_FILE_BYTES`, opened non-blocking
+/// so same-size, same-mtime edits still invalidate cached reads without blocking
+/// on special files or reading unbounded data.
+fn file_fingerprint(path: &Path) -> Option<[u8; 32]> {
+    let (file, meta) = open_regular(path).ok()?;
+    if meta.len() > MAX_FILE_BYTES {
         return None;
     }
-    let mtime = meta.modified().ok()?;
-    let nanos = match mtime.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => d.as_nanos() as i128,
-        Err(e) => -(e.duration().as_nanos() as i128),
-    };
-    Some((nanos, meta.len()))
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut limited = std::io::Read::take(file, MAX_FILE_BYTES + 1);
+    std::io::Read::read_to_end(&mut limited, &mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_FILE_BYTES).then(|| sha256_bytes(&bytes))
+}
+
+pub(crate) fn file_matches_stamp(path: &Path, stamp: [u8; 32]) -> bool {
+    file_fingerprint(path) == Some(stamp)
 }
 
 fn read_range_desc(output: &str, offset: usize) -> String {
@@ -475,16 +490,21 @@ impl ReadCache {
         self.entries.clear();
     }
 
-    pub(crate) fn lookup(&self, name: &str, args: &Value) -> Option<ToolOutcome> {
+    pub(crate) fn lookup_stamped(&self, name: &str, args: &Value) -> Option<(PathBuf, [u8; 32], ToolOutcome)> {
         if name != "read_file" {
             return None;
         }
         let (canon, offset, limit) = read_file_key(&self.root, args)?;
         let entry = self.entries.get(&(canon.clone(), offset, limit))?;
-        if file_stamp(&canon) != Some((entry.mtime_nanos, entry.file_len)) {
+        if !file_matches_stamp(&canon, entry.stamp) {
             return None;
         }
-        Some(ToolOutcome::ok(self.stub(&canon, &entry.range)))
+        let outcome = ToolOutcome::ok(self.stub(&canon, &entry.range));
+        Some((canon, entry.stamp, outcome))
+    }
+
+    pub(crate) fn lookup(&self, name: &str, args: &Value) -> Option<ToolOutcome> {
+        self.lookup_stamped(name, args).map(|(_, _, out)| out)
     }
 
     pub(crate) async fn run(
@@ -509,16 +529,23 @@ impl ReadCache {
                     return;
                 }
                 let Some((canon, offset, limit)) = read_file_key(&self.root, args) else { return };
-                let Some((mtime_nanos, file_len)) = file_stamp(&canon) else { return };
+                let Some(stamp) = outcome.read_stamp else { return };
+                // Cache only when the file on disk still matches the exact bytes
+                // that `read_file` returned, so a concurrent write during a batch
+                // wait never stamps stale output onto a newer file version.
+                if !file_matches_stamp(&canon, stamp) {
+                    self.entries.retain(|(p, _, _), _| p != &canon);
+                    return;
+                }
                 let key = (canon.clone(), offset, limit);
                 if let Some(prev) = self.entries.get(&key) {
-                    if (prev.mtime_nanos, prev.file_len) == (mtime_nanos, file_len) {
+                    if prev.stamp == stamp {
                         outcome.output = self.stub(&canon, &prev.range);
                         return;
                     }
                 }
                 let range = read_range_desc(&outcome.output, offset);
-                self.entries.insert(key, ReadCacheEntry { mtime_nanos, file_len, range });
+                self.entries.insert(key, ReadCacheEntry { stamp, range });
             }
             "edit_file" | "write_file" => {
                 if let Some(canon) = file_path_arg(args).and_then(|rel| resolve(&self.root, rel).ok()) {
@@ -969,7 +996,7 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
     // window of one streams instead, and the refusal below tells the model
     // to ask for one: refusing that too would leave it nothing to retry. It
     // names nothing else, because grep skips a file this large.
-    let total = if meta.len() <= MAX_FILE_BYTES {
+    let (total, read_stamp) = if meta.len() <= MAX_FILE_BYTES {
         let text = match read_all(file) {
             Ok(t) => t,
             Err(e) => return read_error(e),
@@ -979,10 +1006,11 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
                 break;
             }
         }
-        text.lines().count()
+        let stamp = (text.len() as u64 <= MAX_FILE_BYTES).then(|| sha256_bytes(text.as_bytes()));
+        (text.lines().count(), stamp)
     } else if asked_for_window {
         match stream_window(file, &mut window, cancel) {
-            Ok(total) => total,
+            Ok(total) => (total, None),
             Err(_) if cancel.is_cancelled() => return ToolOutcome::err("tool cancelled by user"),
             Err(e) => return read_error(e),
         }
@@ -992,7 +1020,11 @@ fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) 
             meta.len()
         ));
     };
-    window.finish(rel, total)
+    let mut outcome = window.finish(rel, total);
+    if outcome.ok {
+        outcome.read_stamp = read_stamp;
+    }
+    outcome
 }
 
 /// Why `open_regular` or `write_regular` found no regular file to read or
@@ -2339,29 +2371,41 @@ struct GrepHit {
 
 fn collect_file_hits(text: &str, re: &regex::Regex, context: usize) -> (usize, Vec<(usize, GrepHit)>) {
     let mut file_found = 0usize;
-    let mut idxs = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if re.is_match(line) {
-            file_found += 1;
-            if idxs.len() < MAX_GREP_RESULTS {
-                idxs.push(i);
+    let mut hits: Vec<(usize, GrepHit)> = Vec::new();
+    if context == 0 {
+        for (i, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                file_found += 1;
+                if hits.len() < MAX_GREP_RESULTS {
+                    hits.push((i + 1, GrepHit { before: Vec::new(), line: truncate(line.trim(), 300), after: Vec::new() }));
+                }
             }
         }
+        return (file_found, hits);
     }
-    if idxs.is_empty() {
-        return (0, Vec::new());
+    let mut ring: std::collections::VecDeque<(usize, &str)> = std::collections::VecDeque::with_capacity(context);
+    for (i, line) in text.lines().enumerate() {
+        let line_no = i + 1;
+        for (hit_ln, hit) in hits.iter_mut().rev() {
+            if *hit_ln + context < line_no {
+                break;
+            }
+            hit.after.push((line_no, truncate(line.trim(), 300)));
+        }
+        if re.is_match(line) {
+            file_found += 1;
+            if hits.len() < MAX_GREP_RESULTS {
+                let before = ring.iter().map(|&(ln, l)| (ln, truncate(l.trim(), 300))).collect();
+                hits.push((line_no, GrepHit { before, line: truncate(line.trim(), 300), after: Vec::new() }));
+            }
+        }
+        if hits.len() < MAX_GREP_RESULTS {
+            if ring.len() == context {
+                ring.pop_front();
+            }
+            ring.push_back((line_no, line));
+        }
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let hits = idxs
-        .into_iter()
-        .map(|i| {
-            let lo = i.saturating_sub(context);
-            let hi = (i + context + 1).min(lines.len());
-            let before = (lo..i).map(|k| (k + 1, truncate(lines[k].trim(), 300))).collect();
-            let after = ((i + 1)..hi).map(|k| (k + 1, truncate(lines[k].trim(), 300))).collect();
-            (i + 1, GrepHit { before, line: truncate(lines[i].trim(), 300), after })
-        })
-        .collect();
     (file_found, hits)
 }
 
@@ -4426,6 +4470,55 @@ mod tests {
         assert!(trailer.contains("of 120 matching files (120 matches)"), "{trailer}");
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn collect_file_hits_streams_without_context_and_captures_overlapping_context() {
+        let re = regex::Regex::new("MATCH").unwrap();
+
+        // context == 0 counts every match in the file while retaining only MAX_GREP_RESULTS hits with empty context.
+        let mut many = String::new();
+        for i in 1..=300 {
+            if i % 4 == 0 {
+                many.push_str(&format!("  MATCH line {i}  \n"));
+            } else {
+                many.push_str(&format!("filler {i}\n"));
+            }
+        }
+        let (found0, hits0) = collect_file_hits(&many, &re, 0);
+        assert_eq!(found0, 75);
+        assert_eq!(hits0.len(), MAX_GREP_RESULTS);
+        assert_eq!(hits0[0].0, 4);
+        assert_eq!(hits0[0].1.line, "MATCH line 4");
+        assert!(hits0[0].1.before.is_empty() && hits0[0].1.after.is_empty());
+        assert_eq!(hits0[MAX_GREP_RESULTS - 1].0, MAX_GREP_RESULTS * 4);
+
+        // context > 0 captures start/end boundaries, overlapping matches, and after-context on the 50th kept hit.
+        let sample = "MATCH first\nb\nc\nd\nMATCH mid1\nf\nMATCH mid2\nh\ni\nMATCH last\n";
+        let (found2, hits2) = collect_file_hits(sample, &re, 2);
+        assert_eq!(found2, 4);
+        assert_eq!(hits2[0].0, 1);
+        assert!(hits2[0].1.before.is_empty());
+        assert_eq!(hits2[0].1.after, vec![(2, "b".into()), (3, "c".into())]);
+        assert_eq!(hits2[1].0, 5);
+        assert_eq!(hits2[1].1.before, vec![(3, "c".into()), (4, "d".into())]);
+        assert_eq!(hits2[1].1.after, vec![(6, "f".into()), (7, "MATCH mid2".into())]);
+        assert_eq!(hits2[2].0, 7);
+        assert_eq!(hits2[2].1.before, vec![(5, "MATCH mid1".into()), (6, "f".into())]);
+        assert_eq!(hits2[2].1.after, vec![(8, "h".into()), (9, "i".into())]);
+        assert_eq!(hits2[3].0, 10);
+        assert_eq!(hits2[3].1.before, vec![(8, "h".into()), (9, "i".into())]);
+        assert!(hits2[3].1.after.is_empty());
+
+        let (found_capped, hits_capped) = collect_file_hits(&many, &re, 2);
+        assert_eq!(found_capped, 75);
+        assert_eq!(hits_capped.len(), MAX_GREP_RESULTS);
+        let (last_ln, last_hit) = &hits_capped[MAX_GREP_RESULTS - 1];
+        assert_eq!(*last_ln, MAX_GREP_RESULTS * 4);
+        assert_eq!(
+            last_hit.after,
+            vec![(last_ln + 1, format!("filler {}", last_ln + 1)), (last_ln + 2, format!("filler {}", last_ln + 2))]
+        );
     }
 
     /// The extension surface lives in dot-directories. A search that skips
@@ -6925,6 +7018,76 @@ mod tests {
         };
         cache.observe("read_file", &args, &mut img_out, false);
         assert!(cache.lookup("read_file", &args).is_none(), "image reads must never be cached");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_cache_invalidates_on_same_size_same_mtime_external_edit() {
+        let root = temp_project();
+        let file = root.join("docs/same.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+        let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let args = json!({"path": "docs/same.txt"});
+        let mut cache = ReadCache::new(&root);
+
+        let mut first = read_file(&root, &args);
+        assert!(first.ok);
+        cache.observe("read_file", &args, &mut first, false);
+        assert!(cache.lookup("read_file", &args).is_some());
+
+        // Overwrite with equal-length bytes and restore the exact prior mtime.
+        std::fs::write(&file, "omega\n").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(orig_mtime).unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(meta.len(), 6);
+        assert_eq!(meta.modified().unwrap(), orig_mtime);
+
+        assert!(
+            cache.lookup("read_file", &args).is_none(),
+            "same-size, same-mtime external edit must invalidate ReadCache"
+        );
+        let mut refreshed = read_file(&root, &args);
+        assert_eq!(refreshed.output, "1 omega\n");
+        cache.observe("read_file", &args, &mut refreshed, false);
+        assert!(cache.lookup("read_file", &args).is_some(), "refreshed read should re-cache");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_cache_does_not_poison_on_concurrent_modification_before_observe() {
+        let root = temp_project();
+        let file = root.join("docs/racy.txt");
+        let args = json!({"path": "docs/racy.txt"});
+        let mut cache = ReadCache::new(&root);
+
+        // 1. Read v1, then a background writer changes the file to v2 before observe runs.
+        std::fs::write(&file, "version 1\n").unwrap();
+        let mut stale = read_file(&root, &args);
+        assert_eq!(stale.output, "1 version 1\n");
+        std::fs::write(&file, "version 2\n").unwrap();
+        cache.observe("read_file", &args, &mut stale, false);
+        assert!(
+            cache.lookup("read_file", &args).is_none(),
+            "stale read observed after concurrent write must not cache under the new file"
+        );
+
+        // 2. Two batch reads spanning a concurrent edit: r1 read v2, writer changed to v3, r2 read v3.
+        let mut r1 = read_file(&root, &args);
+        assert_eq!(r1.output, "1 version 2\n");
+        std::fs::write(&file, "version 3\n").unwrap();
+        let mut r2 = read_file(&root, &args);
+        assert_eq!(r2.output, "1 version 3\n");
+        cache.observe("read_file", &args, &mut r1, false);
+        cache.observe("read_file", &args, &mut r2, false);
+        assert_eq!(r2.output, "1 version 3\n", "newer read must not be collapsed into a stale stub");
+        let (canon, stamp, _) = cache.lookup_stamped("read_file", &args).expect("v3 read should be cached");
+        assert!(file_matches_stamp(&canon, stamp));
+
+        // 3. Queued batch lookup re-check detects external edit before returning the cached stub.
+        std::fs::write(&file, "version 4\n").unwrap();
+        assert!(!file_matches_stamp(&canon, stamp), "pre-dispatch stamp recheck must miss after external edit");
 
         let _ = std::fs::remove_dir_all(root);
     }
