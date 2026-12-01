@@ -642,6 +642,7 @@ struct Start {
     head: Option<String>,
     dirty: Option<HashSet<PathBuf>>,
     outside_dirs: Vec<TaskOutsideDirBaseline>,
+    outside_dirs_truncated: bool,
     started_at: SystemTime,
 }
 
@@ -701,7 +702,16 @@ fn start(root: &Path, skip: &[PathBuf]) -> Option<Start> {
     let head = git_head(root);
     let dirty = head.as_deref().and_then(|_| git_dirty_paths(root));
     let started_at = SystemTime::now();
-    Some(Start { tree, hashes, text, head, dirty, outside_dirs: Vec::new(), started_at })
+    Some(Start {
+        tree,
+        hashes,
+        text,
+        head,
+        dirty,
+        outside_dirs: Vec::new(),
+        outside_dirs_truncated: false,
+        started_at,
+    })
 }
 
 /// The project's files copied when the author ended, the restore's source.
@@ -3361,12 +3371,22 @@ struct End {
     paths: Vec<String>,
     commits: Option<String>,
     outside_files: Vec<String>,
+    outside_dirs_truncated: bool,
     diff: String,
     task: String,
     message: String,
     running: Vec<(i32, String)>,
     author_stats: Option<AuthorStats>,
     last_check_summary: Option<String>,
+}
+
+impl End {
+    fn clean_verified_skip_stats(&self) -> Option<AuthorStats> {
+        if !self.outside_files.is_empty() || self.outside_dirs_truncated {
+            return None;
+        }
+        self.author_stats.filter(|s| s.can_skip_clean_verified())
+    }
 }
 
 #[cold]
@@ -4114,7 +4134,12 @@ fn scan_outside_dir(
 
 #[cold]
 #[inline(never)]
-fn snapshot_task_outside_dirs(task: &str, root: &Path, skip: &[PathBuf]) -> Vec<TaskOutsideDirBaseline> {
+fn snapshot_task_outside_dirs_with_budget(
+    task: &str,
+    root: &Path,
+    skip: &[PathBuf],
+    max_entries: usize,
+) -> (Vec<TaskOutsideDirBaseline>, bool) {
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let canon_skip: Vec<PathBuf> = skip
         .iter()
@@ -4127,7 +4152,8 @@ fn snapshot_task_outside_dirs(task: &str, root: &Path, skip: &[PathBuf]) -> Vec<
     let canon_tmp = std::fs::canonicalize("/tmp").ok();
     let canon_temp_dir = std::fs::canonicalize(&temp_dir).ok();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut budget = MAX_OUTSIDE_DIR_ENTRIES;
+    let mut budget = max_entries;
+    let mut any_truncated = false;
     let mut out = Vec::new();
     for raw_cand in cands {
         let trimmed = raw_cand.to_str().map(|s| s.trim_end_matches('/')).unwrap_or("");
@@ -4146,6 +4172,7 @@ fn snapshot_task_outside_dirs(task: &str, root: &Path, skip: &[PathBuf]) -> Vec<
                 let (entries, truncated) =
                     scan_outside_dir(&dir, root, &canon_root, skip, &canon_skip, &mut budget);
                 if truncated {
+                    any_truncated = true;
                     continue;
                 }
                 entries
@@ -4156,7 +4183,17 @@ fn snapshot_task_outside_dirs(task: &str, root: &Path, skip: &[PathBuf]) -> Vec<
         };
         out.push(TaskOutsideDirBaseline { dir, before });
     }
-    out
+    (out, any_truncated)
+}
+
+#[cold]
+#[inline(never)]
+fn snapshot_task_outside_dirs(
+    task: &str,
+    root: &Path,
+    skip: &[PathBuf],
+) -> (Vec<TaskOutsideDirBaseline>, bool) {
+    snapshot_task_outside_dirs_with_budget(task, root, skip, MAX_OUTSIDE_DIR_ENTRIES)
 }
 
 #[cold]
@@ -4304,7 +4341,7 @@ fn collect_successful_author_outside_writes(
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-fn collect_outside_files(
+fn collect_outside_files_with_budget(
     core: &Core,
     root: &Path,
     skip: &[PathBuf],
@@ -4313,7 +4350,8 @@ fn collect_outside_files(
     messages: &[open_max_core::types::ChatMessage],
     started_at: SystemTime,
     outside_dirs: &[TaskOutsideDirBaseline],
-) -> Vec<String> {
+    max_entries: usize,
+) -> (Vec<String>, bool) {
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let canon_skip: Vec<PathBuf> = skip
         .iter()
@@ -4367,14 +4405,16 @@ fn collect_outside_files(
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .collect();
     let mut baseline_stamps: HashMap<PathBuf, OutsideFileStamp> = HashMap::new();
-    let mut dir_budget = MAX_OUTSIDE_DIR_ENTRIES;
+    let mut dir_budget = max_entries;
+    let mut post_truncated = false;
     for baseline in outside_dirs {
         for (p, stamp) in &baseline.before {
             let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
             baseline_stamps.entry(key).or_insert_with(|| stamp.clone());
         }
-        let (after, _) =
+        let (after, truncated) =
             scan_outside_dir(&baseline.dir, root, &canon_root, skip, &canon_skip, &mut dir_budget);
+        post_truncated |= truncated;
         for (path, stamp) in after {
             if baseline.before.get(&path) != Some(&stamp) {
                 let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -4419,7 +4459,33 @@ fn collect_outside_files(
     if total > MAX_OUTSIDE_FILES {
         out.push(format!("and {} more", total - MAX_OUTSIDE_FILES));
     }
-    out
+    (out, post_truncated)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn collect_outside_files(
+    core: &Core,
+    root: &Path,
+    skip: &[PathBuf],
+    author: &str,
+    task: &str,
+    messages: &[open_max_core::types::ChatMessage],
+    started_at: SystemTime,
+    outside_dirs: &[TaskOutsideDirBaseline],
+) -> Vec<String> {
+    collect_outside_files_with_budget(
+        core,
+        root,
+        skip,
+        author,
+        task,
+        messages,
+        started_at,
+        outside_dirs,
+        MAX_OUTSIDE_DIR_ENTRIES,
+    )
+    .0
 }
 
 #[cold]
@@ -4459,7 +4525,7 @@ fn end(core: &Core, root: &Path, skip: &[PathBuf], start: &Start, mark: &Mark, a
     let snap = Arc::new(snapshot(root, tree, copy)?);
     let (paths, commits, diff) = summarize_changes(root, start, &snap.tree);
     let messages = open_max_core::sessions::load_messages(core, author).ok().flatten().unwrap_or_default();
-    let outside_files = collect_outside_files(
+    let (outside_files, post_truncated) = collect_outside_files_with_budget(
         core,
         root,
         skip,
@@ -4468,11 +4534,25 @@ fn end(core: &Core, root: &Path, skip: &[PathBuf], start: &Start, mark: &Mark, a
         &messages,
         start.started_at,
         &start.outside_dirs,
+        MAX_OUTSIDE_DIR_ENTRIES,
     );
+    let outside_dirs_truncated = start.outside_dirs_truncated || post_truncated;
     let (author_stats, last_check_summary) = collect_author_audit(core, author, &messages);
     let last = messages.iter().rev().find(|m| m.role == "assistant" && m.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
     let message = cut(last.and_then(|m| m.content.as_deref()).unwrap_or(""), MESSAGE_BYTES);
-    Ok(End { snap, paths, commits, outside_files, diff, task, message, running: mark.running(), author_stats, last_check_summary })
+    Ok(End {
+        snap,
+        paths,
+        commits,
+        outside_files,
+        outside_dirs_truncated,
+        diff,
+        task,
+        message,
+        running: mark.running(),
+        author_stats,
+        last_check_summary,
+    })
 }
 
 /// The URLs named in the commands of session `id`, from its event log.
@@ -4572,7 +4652,10 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                     return None;
                 }
                 let expanded = open_max_core::templates::expand_user_input(&data_dir, &root, &raw_prompt);
-                begun.outside_dirs = snapshot_task_outside_dirs(&expanded, &root, &skip);
+                let (outside_dirs, outside_dirs_truncated) =
+                    snapshot_task_outside_dirs(&expanded, &root, &skip);
+                begun.outside_dirs = outside_dirs;
+                begun.outside_dirs_truncated = outside_dirs_truncated;
                 let initial = if recovery_enabled {
                     snapshot(&root, begun.tree.clone(), recovery_dir.join("tree"))
                         .ok()
@@ -4696,8 +4779,8 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     if !left.outside_files.is_empty() {
         record["outside_files"] = json!(left.outside_files);
     }
-    if args.check_options.effort.is_none() && left.outside_files.is_empty() {
-        if let Some(stats) = left.author_stats.filter(|s| s.can_skip_clean_verified()) {
+    if args.check_options.effort.is_none() {
+        if let Some(stats) = left.clean_verified_skip_stats() {
             record["skipped"] = json!("clean_verified");
             record["author_requests"] = json!(stats.requests);
             eprintln!("openmax: check: skipping clean verified short run ({} reqs)", stats.requests);
@@ -6147,6 +6230,7 @@ mod tests {
             paths,
             commits,
             outside_files: Vec::new(),
+            outside_dirs_truncated: false,
             diff,
             task: "update version".into(),
             message: "done".into(),
@@ -6229,6 +6313,7 @@ mod tests {
             paths,
             commits,
             outside_files: Vec::new(),
+            outside_dirs_truncated: false,
             diff,
             task: "return 42".into(),
             message: "committed".into(),
@@ -7329,7 +7414,9 @@ mod tests {
         let sid_stale = make_session(&events_stale, 4);
         let msgs_stale = bash_msg("c2", &cat_old_cmd, "old log\n");
         let task_mentions_tmp_dir = format!("Inspect logs under {} and fix app.py", scratch_dir.display());
-        begun_stale.outside_dirs = snapshot_task_outside_dirs(&task_mentions_tmp_dir, &proj, &skip);
+        let (stale_dirs, stale_trunc) = snapshot_task_outside_dirs(&task_mentions_tmp_dir, &proj, &skip);
+        begun_stale.outside_dirs = stale_dirs;
+        begun_stale.outside_dirs_truncated = stale_trunc;
         let outside_stale = collect_outside_files(
             &core,
             &proj,
@@ -7535,7 +7622,9 @@ mod tests {
 
         let task_deliver_dir = format!("Deliver built artifacts into {}/", out_dir.display());
         let mut begun_deliver = start(&proj, &skip).unwrap();
-        begun_deliver.outside_dirs = snapshot_task_outside_dirs(&task_deliver_dir, &proj, &skip);
+        let (deliver_dirs, deliver_trunc) = snapshot_task_outside_dirs(&task_deliver_dir, &proj, &skip);
+        begun_deliver.outside_dirs = deliver_dirs;
+        begun_deliver.outside_dirs_truncated = deliver_trunc;
 
         // 5a. Directory-level copy (`rsync -a dist/ <out_dir>/`) preserves old mtime and never
         // names the destination filename in the command.
@@ -7628,7 +7717,8 @@ mod tests {
         assert!(!text_mentions_dir("Inspect /tmpfs/mount", "/tmp"));
 
         // 6. scan_outside_dir counts visited directories (including empty/excluded dirs)
-        // against the shared scan budget and stops cleanly with truncated=true.
+        // against the shared scan budget, and an incomplete pre-run or post-run scan sets
+        // `outside_dirs_truncated` so `clean_verified` skip never bypasses --second-look.
         let wide_dir = base.join("wide-empty");
         std::fs::create_dir_all(&wide_dir).unwrap();
         for i in 0..20 {
@@ -7646,6 +7736,63 @@ mod tests {
         assert!(truncated, "empty directory tree past budget must truncate");
         assert_eq!(small_budget, 0, "visited directories must consume scan budget");
         assert!(scanned.is_empty());
+
+        let task_wide = format!("Deliver outputs into {}/", wide_dir.display());
+        let (wide_baselines, wide_pre_truncated) =
+            snapshot_task_outside_dirs_with_budget(&task_wide, &proj, &skip, 8);
+        assert!(wide_pre_truncated, "oversized task-named output dir must report pre-run truncation");
+        assert!(wide_baselines.is_empty(), "incomplete pre-run baseline is not stored");
+        let mut begun_wide = start(&proj, &skip).unwrap();
+        begun_wide.outside_dirs = wide_baselines;
+        begun_wide.outside_dirs_truncated = wide_pre_truncated;
+        let rsync_wide_cmd = format!("rsync -a dist/ {}/", wide_dir.display());
+        let events_wide = format!(
+            "{}{}{}",
+            ev_pair("w1", "write_file", json!({"path": "app.py", "content": "x = 7\n"}), true, "ok"),
+            ev_pair("w2", "bash", json!({"command": rsync_wide_cmd}), true, ""),
+            ev_pair("w3", "bash", json!({"command": "pytest -q"}), true, "2 passed\n"),
+        );
+        let sid_wide = make_session(&events_wide, 5);
+        let left_wide = end(
+            &core,
+            &proj,
+            &skip,
+            &begun_wide,
+            &mark,
+            &sid_wide,
+            task_wide,
+            kept.join("snap-wide"),
+        )
+        .unwrap();
+        assert!(left_wide.outside_files.is_empty());
+        assert!(left_wide.outside_dirs_truncated, "pre-run truncation propagates to End");
+        assert!(left_wide.author_stats.is_some_and(|s| s.can_skip_clean_verified()));
+        assert!(
+            left_wide.clean_verified_skip_stats().is_none(),
+            "incomplete pre-run directory scan must block clean_verified skip"
+        );
+
+        let post_wide = base.join("post-wide");
+        std::fs::create_dir_all(&post_wide).unwrap();
+        let task_post_wide = format!("Deliver outputs into {}/", post_wide.display());
+        let (post_baselines, post_pre_truncated) =
+            snapshot_task_outside_dirs_with_budget(&task_post_wide, &proj, &skip, 8);
+        assert!(!post_pre_truncated && post_baselines.len() == 1);
+        for i in 0..12 {
+            std::fs::create_dir_all(post_wide.join(format!("sub-{i:02}"))).unwrap();
+        }
+        let (_, post_truncated) = collect_outside_files_with_budget(
+            &core,
+            &proj,
+            &skip,
+            &sid_wide,
+            &task_post_wide,
+            &[],
+            begun_wide.started_at,
+            &post_baselines,
+            8,
+        );
+        assert!(post_truncated, "post-run directory scan exceeding budget must report truncation");
 
         let _ = std::fs::remove_dir_all(base);
     }
