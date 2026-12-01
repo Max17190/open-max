@@ -2560,11 +2560,20 @@ fn first_subcommand<'a>(args: &'a [String], valued_flags: &[&str]) -> Option<(&'
 }
 
 #[cold]
+fn cargo_args_without_toolchain(args: &[String]) -> &[String] {
+    if args.first().is_some_and(|a| a.starts_with('+')) {
+        &args[1..]
+    } else {
+        args
+    }
+}
+
+#[cold]
 fn is_pkg_mutating_cmd(prog: &str, args: &[String]) -> bool {
     match prog {
         "npm" | "yarn" | "pnpm" | "bun" => first_subcommand(args, &["-C", "--prefix", "--cwd", "--dir"])
             .is_some_and(|(s, _)| matches!(s, "install" | "i" | "ci" | "add" | "remove" | "rm" | "uninstall" | "update" | "upgrade" | "init" | "create")),
-        "cargo" => first_subcommand(args, &["-C", "--manifest-path", "--target-dir", "--color"])
+        "cargo" => first_subcommand(cargo_args_without_toolchain(args), &["-C", "--manifest-path", "--target-dir", "--color"])
             .is_some_and(|(s, _)| matches!(s, "add" | "remove" | "rm" | "install" | "uninstall" | "update" | "init" | "new")),
         "uv" => first_subcommand(args, &["--directory", "--project", "--python"]).is_some_and(|(s, rest)| {
             matches!(s, "sync" | "add" | "remove" | "lock" | "init" | "venv")
@@ -2617,7 +2626,7 @@ fn is_verification_cmd_depth(raw_prog: &str, prog: &str, args: &[String], depth:
         "rustfmt" | "prettier" | "black" | "isort" => {
             args.iter().any(|a| matches!(a.as_str(), "--check" | "-c" | "--check-only" | "--diff"))
         }
-        "cargo" => first_subcommand(args, &["-C", "--manifest-path", "--target-dir", "--color"]).is_some_and(|(s, rest)| {
+        "cargo" => first_subcommand(cargo_args_without_toolchain(args), &["-C", "--manifest-path", "--target-dir", "--color"]).is_some_and(|(s, rest)| {
             matches!(s, "test" | "t" | "check" | "c" | "clippy" | "build" | "b" | "run" | "r" | "bench" | "doc" | "nextest" | "miri" | "audit")
                 || (s == "fmt" && rest.iter().any(|a| a == "--check"))
         }),
@@ -6147,6 +6156,8 @@ mod tests {
             "npm run build",
             "uv run pytest -q",
             "cargo clippy",
+            "cargo +nightly test",
+            "cargo +1.97.0 clippy --workspace --all-targets -- -D warnings",
             "go test ./...",
             "cat out.txt | grep -q ok",
         ] {
@@ -6176,6 +6187,7 @@ mod tests {
             "poetry install",
             "cargo fetch",
             "cargo add serde",
+            "cargo +nightly add serde",
             "make install",
             "make clean",
             "curl -s https://example.com",
