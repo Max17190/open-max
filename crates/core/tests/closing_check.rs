@@ -745,7 +745,7 @@ async fn m18_control_plane_micro_caps_spin_breaker_bash_thrash_api_diag_and_slee
     let dir = std::env::temp_dir().join(format!("omx-m18-ctrl-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
-    for i in 1..=5 {
+    for i in 1..=7 {
         std::fs::write(project.join(format!("f{i}.txt")), format!("line {i}\n")).unwrap();
     }
     let big: String = (1..=30).map(|i| format!("row {i}\n")).collect();
@@ -770,12 +770,12 @@ async fn m18_control_plane_micro_caps_spin_breaker_bash_thrash_api_diag_and_slee
         "short clean turn must emit zero risk notes: {short_events:?}"
     );
 
-    // 2. End-to-end M18 control-plane check:
-    //    - 10 single-call slice reads of spin.txt -> MICRO_STEP_NOTE at sp3 & sp8 (2 fires max), SPIN_NOTE at sp10
-    //    - 3 single-call edits -> MICRO_EDIT_NOTE at me3 (not me1/me2)
+    // 2. End-to-end M18/M21 control-plane check:
+    //    - 10 single-call slice reads of spin.txt -> MICRO_STEP_NOTE once at sp5 (max 1 fire), SPIN_NOTE at sp10
+    //    - 5 single-call edits -> MICRO_EDIT_NOTE once at me5 (not me1..me4)
     //    - 2 TypeError bash calls -> API_DIAG_REPEAT_NOTE at api2
-    //    - 2 long-sleep bash calls (4th consecutive single-call bash triggers MICRO_BASH_NOTE on slp2) -> LONG_SLEEP_NOTE one-shot on slp1
-    //    - 8 bash edits -> MICRO_BASH_NOTE at b6 (10th bash), bash edit-thrash at b8
+    //    - 2 long-sleep bash calls -> LONG_SLEEP_NOTE one-shot on slp1
+    //    - 8 bash edits -> MICRO_BASH_NOTE once at b2 (6th consecutive bash, max 1 fire), bash edit-thrash at b8
     let mut script = Vec::new();
     for i in 1..=10 {
         script.push(call(&format!("sp{i}"), "read_file", json!({ "path": "spin.txt", "offset": i, "limit": 1 })));
@@ -784,6 +784,8 @@ async fn m18_control_plane_micro_caps_spin_breaker_bash_thrash_api_diag_and_slee
         call("me1", "edit_file", json!({ "path": "f2.txt", "old_string": "line 2", "new_string": "line 2a" })),
         call("me2", "edit_file", json!({ "path": "f3.txt", "old_string": "line 3", "new_string": "line 3a" })),
         call("me3", "edit_file", json!({ "path": "f4.txt", "old_string": "line 4", "new_string": "line 4a" })),
+        call("me4", "edit_file", json!({ "path": "f6.txt", "old_string": "line 6", "new_string": "line 6a" })),
+        call("me5", "edit_file", json!({ "path": "f7.txt", "old_string": "line 7", "new_string": "line 7a" })),
         call("api1", "bash", json!({ "command": "sh -c \"echo 'TypeError: bad kwarg foo' >&2; exit 1\"" })),
         call("api2", "bash", json!({ "command": "sh -c \"echo 'TypeError: bad kwarg foo' >&2; exit 1\"" })),
         call("slp1", "bash", json!({ "command": "true || sleep 30" })),
@@ -814,17 +816,18 @@ async fn m18_control_plane_micro_caps_spin_breaker_bash_thrash_api_diag_and_slee
             .unwrap()
             .to_string()
     };
-    assert!(!tool_msg("sp2").contains(MICRO_NOTE));
-    assert!(tool_msg("sp3").contains(MICRO_NOTE), "3rd single-call inspect emits micro-step note");
-    assert!(tool_msg("sp8").contains(MICRO_NOTE), "8th single-call inspect emits 2nd micro-step note");
+    assert!(!tool_msg("sp4").contains(MICRO_NOTE));
+    assert!(tool_msg("sp5").contains(MICRO_NOTE), "5th single-call inspect emits micro-step note once");
+    assert!(!tool_msg("sp8").contains(MICRO_NOTE), "micro-step note capped at 1 fire per turn");
     assert!(tool_msg("sp10").contains(SPIN_NOTE), "10th single-call slice on same file emits spin breaker");
-    assert!(!tool_msg("me2").contains(MICRO_EDIT));
-    assert!(tool_msg("me3").contains(MICRO_EDIT), "3rd single-call edit emits micro-edit note");
+    assert!(!tool_msg("me4").contains(MICRO_EDIT));
+    assert!(tool_msg("me5").contains(MICRO_EDIT), "5th single-call edit emits micro-edit note");
     assert!(tool_msg("api2").contains(API_NOTE), "2nd TypeError emits API source-inspect note");
     assert!(tool_msg("slp1").contains(SLEEP_NOTE), "first sleep >= 30 emits long-sleep guard");
     assert!(!tool_msg("slp2").contains(SLEEP_NOTE), "long-sleep guard is one-shot");
-    assert!(tool_msg("slp2").contains(MICRO_BASH), "4th consecutive single-call bash emits micro-bash note");
-    assert!(tool_msg("b6").contains(MICRO_BASH), "10th consecutive single-call bash emits 2nd micro-bash note");
+    assert!(!tool_msg("b1").contains(MICRO_BASH));
+    assert!(tool_msg("b2").contains(MICRO_BASH), "6th consecutive single-call bash emits micro-bash note once");
+    assert!(!tool_msg("b6").contains(MICRO_BASH), "micro-bash note capped at 1 fire per turn");
     assert!(tool_msg("b8").contains("8 workspace edits have been made via bash") && tool_msg("b8").contains("prefer edit_file"));
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
 }
