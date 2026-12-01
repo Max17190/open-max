@@ -3669,7 +3669,7 @@ struct HandbackIterationsGuard<'a> {
 }
 
 impl<'a> HandbackIterationsGuard<'a> {
-    #[cold]
+    #[cfg(test)]
     fn enter(core: &'a Core, cap: usize) -> Self {
         Self::enter_with_budget(core, cap, HANDBACK_MAX_TOKENS, HANDBACK_MAX_OUTPUT_TOKENS as usize)
     }
@@ -3704,14 +3704,35 @@ impl Drop for HandbackIterationsGuard<'_> {
 }
 
 /// Completion tokens recorded for `session` starting from usage entry index
-/// `start_len` (captured right before hand-back #1).
+/// `start_len` (captured right before hand-back #1), falling back to estimated
+/// assistant output tokens from messages appended since `start_messages` when
+/// the provider omits `usage`.
 #[cold]
-fn handback_output_tokens_since(core: &Core, session: &str, start_len: usize) -> u64 {
-    open_max_core::sessions::load_usage(core, session)
-        .get(start_len..)
+fn handback_output_tokens_since(
+    core: &Core,
+    session: &str,
+    start_len: usize,
+    start_messages: usize,
+) -> u64 {
+    let usage = open_max_core::sessions::load_usage(core, session);
+    let recent = usage.get(start_len..).unwrap_or(&[]);
+    if !recent.is_empty() {
+        return recent.iter().map(|u| u.completion_tokens).sum();
+    }
+    let msgs = open_max_core::sessions::load_messages(core, session).ok().flatten().unwrap_or_default();
+    msgs.get(start_messages..)
         .unwrap_or(&[])
         .iter()
-        .map(|u| u.completion_tokens)
+        .filter(|m| m.role == "assistant")
+        .map(|m| {
+            let bytes = m.content.as_ref().map_or(0, String::len)
+                + m.reasoning_content.as_ref().map_or(0, String::len)
+                + m.reasoning.as_ref().map_or(0, String::len)
+                + m.tool_calls
+                    .as_ref()
+                    .map_or(0, |calls| calls.iter().map(|c| c.function.arguments.len()).sum::<usize>());
+            open_max_core::types::estimate_tokens(bytes) as u64
+        })
         .sum()
 }
 
@@ -5376,13 +5397,23 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     eprintln!("openmax: check: handing {} objection{} back to the author", failures.len(), if failures.len() == 1 { "" } else { "s" });
     record["handed_back"] = json!(message);
     let hb_usage_start = open_max_core::sessions::load_usage(&core, &author).len();
+    let hb_msg_start = open_max_core::sessions::load_messages(&core, &author)
+        .ok()
+        .flatten()
+        .map_or(0, |m| m.len());
     let held = authors.hold();
     let mut final_code = {
-        let _iterations_guard = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
+        let _iterations_guard = HandbackIterationsGuard::enter_with_budget(
+            &core,
+            HANDBACK_MAX_REQUESTS,
+            HANDBACK_MAX_TOKENS,
+            HANDBACK_MAX_OUTPUT_TOKENS as usize,
+        );
         run_session(&core, &mut rx, &turn(&args, message, Some(author.clone()), false), None).await
     };
     Mark::release(held);
-    let hb1_output_tokens = handback_output_tokens_since(&core, &author, hb_usage_start);
+    let hb1_output_tokens =
+        handback_output_tokens_since(&core, &author, hb_usage_start, hb_msg_start);
     if hb1_output_tokens > 0 {
         record["handback_output_tokens"] = json!(hb1_output_tokens);
     }
@@ -5439,7 +5470,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
                     };
                     Mark::release(held);
                     let hb_total_output_tokens =
-                        handback_output_tokens_since(&core, &author, hb_usage_start);
+                        handback_output_tokens_since(&core, &author, hb_usage_start, hb_msg_start);
                     if hb_total_output_tokens > 0 {
                         record["handback_output_tokens"] = json!(hb_total_output_tokens);
                     }
@@ -8046,6 +8077,21 @@ mod tests {
             assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 5);
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 5);
+
+        // When provider omits `usage`, handback_output_tokens_since falls back to
+        // estimating completion tokens from appended assistant messages so HB2
+        // still sees HB1 spend.
+        let sid = open_max_core::sessions::create(&core, data.display().to_string()).unwrap().id;
+        let mut persisted = 0usize;
+        let prior = vec![open_max_core::types::ChatMessage::user("initial")];
+        assert!(open_max_core::sessions::save_messages(&core, &sid, &prior, &mut persisted, true));
+        let mut after = prior;
+        let mut reply = open_max_core::types::ChatMessage::assistant(Some("x".repeat(4_000)), None);
+        reply.reasoning_content = Some("r".repeat(4_000));
+        after.push(reply);
+        assert!(open_max_core::sessions::save_messages(&core, &sid, &after, &mut persisted, false));
+        let est = handback_output_tokens_since(&core, &sid, 0, 1);
+        assert!(est >= 1_500, "expected fallback estimate from appended assistant reply, got {est}");
 
         let _ = std::fs::remove_dir_all(data);
     }

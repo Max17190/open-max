@@ -432,6 +432,8 @@ impl RequestSpend {
             None => {
                 let out = estimate_tokens(
                     result.content.len()
+                        + result.reasoning_content.as_ref().map_or(0, String::len)
+                        + result.reasoning.as_ref().map_or(0, String::len)
                         + result.tool_calls.iter().map(|c| c.function.arguments.len()).sum::<usize>(),
                 );
                 self.tokens = self.tokens.saturating_add(estimated.saturating_add(out));
