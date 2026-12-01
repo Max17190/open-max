@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 const WINDOW: usize = 262_144;
 const TASK: &str = "Report the receipt code.";
-const ASK: &str = "[context note: everything above";
+const ASK: &str = "[context note: earlier exchanges";
 
 type WireReply = (u16, &'static str, String);
 
@@ -42,6 +42,22 @@ fn parallel_readonly(prefix: &str, name: &str, args: Value, prompt_tokens: usize
     reply(call, "tool_calls", prompt_tokens)
 }
 
+fn multi_bash(prefix: &str, commands: &[&str], prompt_tokens: usize) -> WireReply {
+    let calls: Vec<Value> = commands
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            json!({
+                "index": i,
+                "id": format!("{prefix}_{i}"),
+                "type": "function",
+                "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}
+            })
+        })
+        .collect();
+    reply(json!({"tool_calls": calls}), "tool_calls", prompt_tokens)
+}
+
 fn text_reply(content: &str, prompt_tokens: usize) -> WireReply {
     reply(json!({"content":content}), "stop", prompt_tokens)
 }
@@ -50,7 +66,7 @@ fn bad_request() -> WireReply {
     (400, "application/json", json!({"error":{"message":"notes request refused"}}).to_string())
 }
 
-/// ~52,000 estimated tokens of earlier work (above the 48k cliff floor), none of it file reads.
+/// ~2,000 estimated tokens per pair (`seed(42)` ~= 84k tokens, above the 80k cliff floor), none of it file reads.
 fn seed(pairs: usize) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system("Rules."), ChatMessage::user(TASK)];
     for _ in 0..pairs {
@@ -65,7 +81,7 @@ async fn run(
     max_resets: Option<u32>,
     replies: Vec<WireReply>,
 ) -> (Vec<Value>, Vec<AgentEvent>) {
-    run_seeded("fixture", prices, max_resets, seed(26), replies).await
+    run_seeded("fixture", prices, max_resets, seed(42), replies).await
 }
 
 async fn run_seeded(
@@ -109,7 +125,7 @@ async fn run_seeded_window(
     sessions::write_atomic(&data.join("providers.json"), providers.to_string()).unwrap();
     open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
     sessions::write_atomic(&project.join("a.txt"), "old-value\n").unwrap();
-    sessions::write_atomic(&project.join("big.txt"), format!("{}\n", "z".repeat(160)).repeat(180)).unwrap();
+    sessions::write_atomic(&project.join("big.txt"), format!("{}\n", "z".repeat(200)).repeat(260)).unwrap();
     let (core, mut rx) = Core::new(data).unwrap();
     let id = sessions::create(&core, project.display().to_string()).unwrap().id;
     assert!(sessions::save_messages(&core, &id, &messages, &mut 0, true));
@@ -131,25 +147,28 @@ fn compacted_count(events: &[AgentEvent]) -> usize {
 
 /// After an edit, once cached-input rent exceeds the summary + rebuild cost,
 /// priced cliff sends one cached-prefix handoff notes request (keeping the same
-/// tool definitions) and embeds the returned summary in the context note.
+/// tool definitions) and embeds the working-set header + returned summary in the context note.
 #[tokio::test]
 async fn declared_prices_trigger_cached_prefix_summary_cliff_after_edit() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let filler = "printf '%20000s' '' | tr ' ' z";
     let replies = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
-        tool_reply("b1", "bash", json!({"command": "echo check-ok-77"}), 55_000),
-        tool_reply("b2", "bash", json!({"command": "true"}), 55_000),
-        text_reply("Changed: a.txt updated. Decisions: derived key 0xdeadbeef. Open: report cedar-86.", 55_000),
-        text_reply("cedar-86", 10_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 85_000),
+        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%20000s' '' | tr ' ' k"}), 85_000),
+        multi_bash("b2", &[filler, filler, filler, filler], 92_000),
+        text_reply("Changed: a.txt updated. Decisions: derived key 0xdeadbeef. Open: report cedar-86.", 92_000),
+        text_reply("cedar-86", 16_000),
     ];
     let (requests, events) = run(Some(prices), None, replies).await;
     assert_eq!(asks(&requests), vec![3], "priced cliff sends one cached-prefix notes ask");
     assert_eq!(requests[3]["tools"], requests[2]["tools"], "notes ask preserves tools for prompt cache hit");
+    assert_eq!(requests[3]["max_tokens"], 4096, "Chat Completions cliff notes use CLIFF_SUMMARY_MAX_TOKENS");
     assert_eq!(requests.len(), 5);
     assert_eq!(compacted_count(&events), 1, "one cliff compaction event");
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::CompactionSkipped { .. })));
     let last = requests.last().unwrap().to_string();
     assert!(last.contains(TASK), "original task survives");
+    assert!(last.contains("Modified files: a.txt"), "working-set header paired with LLM notes: {last}");
     assert!(last.contains("derived key 0xdeadbeef"), "handoff notes survive: {last}");
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }
@@ -159,12 +178,13 @@ async fn declared_prices_trigger_cached_prefix_summary_cliff_after_edit() {
 #[tokio::test]
 async fn priced_cliff_falls_back_to_action_skeleton_on_summary_error() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
+    let filler = "printf '%20000s' '' | tr ' ' z";
     let replies = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
-        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%14000s' '' | tr ' ' k"}), 55_000),
-        tool_reply("b2", "bash", json!({"command": "printf '%20000s' '' | tr ' ' z"}), 62_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 85_000),
+        tool_reply("b1", "bash", json!({"command": "echo check-ok-77; printf '%20000s' '' | tr ' ' k"}), 85_000),
+        multi_bash("b2", &[filler, filler, filler, filler], 92_000),
         bad_request(),
-        text_reply("cedar-86", 10_000),
+        text_reply("cedar-86", 16_000),
     ];
     let (requests, events) = run(Some(prices), None, replies).await;
     assert_eq!(asks(&requests), vec![3], "notes ask attempted once before skeleton fallback");
@@ -175,44 +195,45 @@ async fn priced_cliff_falls_back_to_action_skeleton_on_summary_error() {
     assert!(last.contains("check-ok-77"), "fallback skeleton records bash output: {last}");
 }
 
-/// Before any workspace edit (including /tmp and /dev/tcp redirects), or below
-/// the 36k token floor, priced cliff never triggers even when rent exceeds cost.
+/// Before any workspace edit (including /tmp redirects and pure inspect-command
+/// redirects like `grep ... > out.txt`), or below the 80k token floor, priced
+/// cliff never triggers even when rent exceeds cost.
 #[tokio::test]
 async fn priced_cliff_respects_edit_gate_and_min_token_floor() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
     let pre_edit = vec![
-        tool_reply("p1", "bash", json!({"command": "echo probe > /tmp/openmax-probe.txt"}), 60_000),
-        tool_reply("p2", "list_dir", json!({"path": "."}), 60_000),
-        tool_reply("p3", "list_dir", json!({"path": "."}), 60_000),
-        text_reply("done", 60_000),
+        tool_reply("p1", "bash", json!({"command": "echo probe > /tmp/openmax-probe.txt"}), 86_000),
+        tool_reply("p2", "bash", json!({"command": "grep old a.txt > inspect-dump.txt"}), 86_000),
+        tool_reply("p3", "list_dir", json!({"path": "."}), 86_000),
+        text_reply("done", 86_000),
     ];
     let (requests, events) = run(Some(prices.clone()), None, pre_edit).await;
     assert_eq!(asks(&requests), Vec::<usize>::new());
-    assert_eq!(compacted_count(&events), 0, "non-workspace redirects must not unlock cliff");
+    assert_eq!(compacted_count(&events), 0, "non-workspace and inspect-dump redirects must not unlock cliff");
 
-    // Below the 36k real-token floor (~24k seeded), even after a real edit + rent, cliff stays off.
+    // Below the 80k real-token floor (~60k seeded), even after a real edit + rent, cliff stays off.
     let small_turn = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 28_000),
-        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 28_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 28_000),
-        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 28_000),
-        text_reply("done", 28_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 60_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 60_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 60_000),
+        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 60_000),
+        text_reply("done", 60_000),
     ];
-    let (small_reqs, small_events) = run_seeded("fixture", Some(prices.clone()), None, seed(12), small_turn).await;
+    let (small_reqs, small_events) = run_seeded("fixture", Some(prices.clone()), None, seed(30), small_turn).await;
     assert_eq!(asks(&small_reqs), Vec::<usize>::new());
-    assert_eq!(compacted_count(&small_events), 0, "below 36k floor must not cliff");
+    assert_eq!(compacted_count(&small_events), 0, "below 80k floor must not cliff");
 
-    // Above the 36k real-token floor (~40k seeded), post-edit rent triggers cliff once break-even is reached.
-    let medium_turn = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 40_000),
-        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 40_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 40_000),
-        text_reply("Notes: a.txt updated in medium context.", 40_000),
-        text_reply("done", 12_000),
+    // Above the 80k real-token floor (~84k seeded), post-edit rent triggers cliff once break-even is reached.
+    let large_turn = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 84_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 84_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 84_000),
+        text_reply("Notes: a.txt updated in 84k context.", 84_000),
+        text_reply("done", 16_000),
     ];
-    let (med_reqs, med_events) = run_seeded("fixture", Some(prices), None, seed(20), medium_turn).await;
-    assert_eq!(asks(&med_reqs), vec![3], "medium ~40k context above 36k floor should cliff once rent pays for it");
-    assert_eq!(compacted_count(&med_events), 1);
+    let (lg_reqs, lg_events) = run_seeded("fixture", Some(prices), None, seed(42), large_turn).await;
+    assert_eq!(asks(&lg_reqs), vec![3], "84k context above 80k floor should cliff once rent pays for it");
+    assert_eq!(compacted_count(&lg_events), 1);
 }
 
 /// `compaction_max_resets` disables priced cliff at 0 and caps it at 1, and a
@@ -221,81 +242,104 @@ async fn priced_cliff_respects_edit_gate_and_min_token_floor() {
 async fn compaction_max_resets_and_cooldown_bound_priced_cliff() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
     let replies_zero = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 60_000),
-        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 60_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 60_000),
-        text_reply("done", 60_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 86_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 86_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 86_000),
+        text_reply("done", 86_000),
     ];
     let (requests, events) = run(Some(prices.clone()), Some(0), replies_zero).await;
     assert_eq!(asks(&requests), Vec::<usize>::new());
     assert_eq!(compacted_count(&events), 0, "max_resets=0 disables priced cliff");
 
-    // Trigger cut #1 after edit + 2 rounds, then grow context past 48k across 8 cooldown rounds to reach cut #2.
+    // Trigger cut #1 after edit + 2 rounds, then grow context past 80k across 8 cooldown rounds to reach cut #2.
     let mut long_turn = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 60_000),
-        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 60_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 60_000),
-        text_reply("Notes 1: a.txt updated.", 60_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 86_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 86_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 86_000),
+        text_reply("Notes 1: a.txt updated.", 86_000),
     ];
+    let pad = "echo step >> a.txt && printf '%20000s' '' | tr ' ' x";
     for i in 0..8 {
-        let pt = if i < 4 { 25_000 } else { 65_000 };
-        long_turn.push(tool_reply(&format!("c{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), pt));
+        let pt = if i < 4 { 40_000 } else { 90_000 };
+        let cmd = if i == 0 { "echo c0 > a.txt && printf '%20000s' '' | tr ' ' x" } else { pad };
+        long_turn.push(multi_bash(&format!("c{i}"), &[cmd, pad], pt));
     }
     let mut for_one = long_turn.clone();
-    for_one.push(text_reply("done", 65_000));
+    for_one.push(text_reply("done", 90_000));
     let (reqs_one, events_one) = run(Some(prices.clone()), Some(1), for_one).await;
     assert_eq!(asks(&reqs_one).len(), 1);
     assert_eq!(compacted_count(&events_one), 1, "max_resets=1 caps priced cliff at 1");
 
     let mut for_three = long_turn;
-    for_three.push(text_reply("Notes 2: post-cooldown.", 65_000));
+    for_three.push(text_reply("Notes 2: post-cooldown.", 90_000));
     for i in 0..8 {
-        let pt = if i < 4 { 25_000 } else { 65_000 };
-        for_three.push(tool_reply(&format!("d{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), pt));
+        let pt = if i < 4 { 40_000 } else { 90_000 };
+        let cmd = if i == 0 { "echo d0 > a.txt && printf '%20000s' '' | tr ' ' x" } else { pad };
+        for_three.push(multi_bash(&format!("d{i}"), &[cmd, pad], pt));
     }
-    for_three.push(text_reply("Notes 3: third cliff.", 65_000));
+    for_three.push(text_reply("Notes 3: third cliff.", 90_000));
     for i in 0..8 {
-        let pt = if i < 4 { 25_000 } else { 65_000 };
-        for_three.push(tool_reply(&format!("e{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), pt));
+        let pt = if i < 4 { 40_000 } else { 90_000 };
+        let cmd = if i == 0 { "echo e0 > a.txt && printf '%20000s' '' | tr ' ' x" } else { pad };
+        for_three.push(multi_bash(&format!("e{i}"), &[cmd, pad], pt));
     }
-    for_three.push(text_reply("done", 65_000));
-    let (reqs_three, events_three) = run(Some(prices), None, for_three).await;
+    for_three.push(text_reply("done", 90_000));
+    let (reqs_three, events_three) = run(Some(prices.clone()), None, for_three).await;
     assert_eq!(asks(&reqs_three), vec![3, 12, 21], "second and third cliffs wait for 8 cooldown rounds and default caps at 3");
     assert_eq!(compacted_count(&events_three), 3, "unset compaction_max_resets defaults to 3");
+
+    // Post-cut round 1 edit followed by heavy readonly re-reads (+50k across rounds 2-8)
+    // must NOT terminate aftermath at round 1 with (0, 0); honest learning blocks cut #2.
+    let mut reread_turn = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 86_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 86_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 86_000),
+        text_reply("Notes 1: a.txt updated.", 86_000),
+    ];
+    let ro_pad = "printf '%20000s' '' | tr ' ' x";
+    for i in 0..8 {
+        let pt = if i < 4 { 40_000 } else { 90_000 };
+        let cmd = if i == 0 { "echo c0 > a.txt && printf '%20000s' '' | tr ' ' x" } else { ro_pad };
+        reread_turn.push(multi_bash(&format!("r{i}"), &[cmd, ro_pad], pt));
+    }
+    reread_turn.push(text_reply("done", 90_000));
+    let (reqs_reread, events_reread) = run(Some(prices), None, reread_turn).await;
+    assert_eq!(asks(&reqs_reread), vec![3], "honest 8-round aftermath learning blocks wasteful cut #2 after post-edit readonly re-reads");
+    assert_eq!(compacted_count(&events_reread), 1);
 }
 
-/// Two consecutive cuts that refill past 36k within 3 rounds open the rapid-refill
+/// Two consecutive cuts that refill past 80k within 3 rounds open the rapid-refill
 /// circuit breaker and stop a third priced cliff cut.
 #[tokio::test]
 async fn rapid_refill_circuit_breaker_blocks_third_priced_cut() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
     let mut turns = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 60_000),
-        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 60_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 60_000),
-        text_reply("Notes 1: first cut.", 60_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 86_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 86_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 86_000),
+        text_reply("Notes 1: first cut.", 86_000),
     ];
     for i in 0..8 {
-        turns.push(tool_reply(&format!("c{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+        turns.push(tool_reply(&format!("c{i}"), "bash", json!({"command": "printf '%44000s' '' | tr ' ' x"}), 90_000));
     }
-    turns.push(text_reply("Notes 2: second cut after rapid refill #1.", 65_000));
+    turns.push(text_reply("Notes 2: second cut after rapid refill #1.", 90_000));
     for i in 0..8 {
-        turns.push(tool_reply(&format!("d{i}"), "bash", json!({"command": "printf '%26000s' '' | tr ' ' x"}), 65_000));
+        turns.push(tool_reply(&format!("d{i}"), "bash", json!({"command": "printf '%44000s' '' | tr ' ' x"}), 90_000));
     }
-    turns.push(text_reply("done", 65_000));
+    turns.push(text_reply("done", 90_000));
     let (reqs, events) = run(Some(prices), None, turns).await;
     assert_eq!(asks(&reqs), vec![3, 12], "two consecutive rapid refills open breaker and block cut #3");
     assert_eq!(compacted_count(&events), 2);
 }
 
-/// Without declared `prices`, the same turn runs unchanged with no compaction.
+/// Without declared `prices` on a synthetic model, the same turn runs unchanged with no compaction.
 #[tokio::test]
 async fn without_declared_prices_the_turn_makes_the_requests_it_made() {
     let replies = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
-        tool_reply("b1", "bash", json!({"command": "echo check-ok-77"}), 55_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 55_000),
-        text_reply("cedar-86", 55_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 86_000),
+        tool_reply("b1", "bash", json!({"command": "echo check-ok-77"}), 86_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 86_000),
+        text_reply("cedar-86", 86_000),
     ];
     let (requests, events) = run(None, None, replies).await;
     assert_eq!(asks(&requests), Vec::<usize>::new());
@@ -309,13 +353,13 @@ async fn without_declared_prices_the_turn_makes_the_requests_it_made() {
 async fn pre_edit_cut_replies_accrue_zero_rent_and_do_not_cliff_on_first_edit() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
     let replies = vec![
-        reply(json!({"reasoning_content": "thinking-1"}), "length", 60_000),
-        reply(json!({"reasoning_content": "thinking-2"}), "length", 62_000),
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 64_000),
-        tool_reply("b1", "bash", json!({"command": "echo after-edit-1"}), 64_000),
-        tool_reply("b2", "bash", json!({"command": "echo after-edit-2"}), 64_000),
-        text_reply("Notes: edit complete.", 64_000),
-        text_reply("done", 10_000),
+        reply(json!({"reasoning_content": "thinking-1"}), "length", 86_000),
+        reply(json!({"reasoning_content": "thinking-2"}), "length", 88_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 90_000),
+        tool_reply("b1", "bash", json!({"command": "echo after-edit-1"}), 90_000),
+        tool_reply("b2", "bash", json!({"command": "echo after-edit-2"}), 90_000),
+        text_reply("Notes: edit complete.", 90_000),
+        text_reply("done", 16_000),
     ];
     let (requests, events) = run(Some(prices), None, replies).await;
     assert_eq!(asks(&requests), vec![5]);
@@ -330,11 +374,11 @@ async fn pre_edit_cut_replies_accrue_zero_rent_and_do_not_cliff_on_first_edit() 
 #[tokio::test]
 async fn cliff_strips_tail_reasoning_except_on_deepseek() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
-    let big_thought = "r".repeat(64_000);
+    let big_thought = "r".repeat(80_000);
     let make_replies = || {
         vec![
-            tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 60_000),
-            tool_reply("b0", "bash", json!({"command": "echo step-1"}), 60_000),
+            tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 86_000),
+            tool_reply("b0", "bash", json!({"command": "echo step-1"}), 86_000),
             reply(
                 json!({
                     "reasoning_content": big_thought,
@@ -346,27 +390,27 @@ async fn cliff_strips_tail_reasoning_except_on_deepseek() {
                     }]
                 }),
                 "tool_calls",
-                60_000,
+                86_000,
             ),
-            text_reply("Notes: kept derivation.", 60_000),
-            text_reply("done", 10_000),
+            text_reply("Notes: kept derivation.", 86_000),
+            text_reply("done", 16_000),
         ]
     };
 
-    let (requests, events) = run_seeded("fixture", Some(prices.clone()), None, seed(26), make_replies()).await;
+    let (requests, events) = run_seeded("fixture", Some(prices.clone()), None, seed(42), make_replies()).await;
     assert_eq!(asks(&requests), vec![3]);
     assert_eq!(requests.len(), 5);
     assert_eq!(compacted_count(&events), 1);
     let after = events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
-    assert!(after < 12_000, "non-DeepSeek cliff must strip kept-tail reasoning: tokens_after={after}");
+    assert!(after < 20_000, "non-DeepSeek cliff must strip kept-tail reasoning: tokens_after={after}");
     assert!(!requests[4].to_string().contains("reasoning_content"), "wire tail must omit stripped reasoning");
 
-    let (ds_requests, ds_events) = run_seeded("deepseek-ai/DeepSeek-V4.1-Flash", Some(prices), None, seed(26), make_replies()).await;
+    let (ds_requests, ds_events) = run_seeded("deepseek-ai/DeepSeek-V4.1-Flash", Some(prices), None, seed(42), make_replies()).await;
     assert_eq!(asks(&ds_requests), vec![3]);
     assert_eq!(ds_requests.len(), 5);
     assert_eq!(compacted_count(&ds_events), 1);
     let ds_after = ds_events.iter().find_map(|e| match e { AgentEvent::Compacted { tokens_after, .. } => Some(*tokens_after), _ => None }).unwrap();
-    assert!(ds_after > 15_000, "DeepSeek cliff must keep tail reasoning: tokens_after={ds_after}");
+    assert!(ds_after > after + 5_000, "DeepSeek cliff must keep tail reasoning: ds_after={ds_after}, after={after}");
     assert!(ds_requests[4].to_string().contains("reasoning_content"), "DeepSeek wire tail must preserve reasoning_content");
 }
 
@@ -376,75 +420,95 @@ async fn cliff_strips_tail_reasoning_except_on_deepseek() {
 async fn parallel_readonly_batches_settle_rent_and_advance_cooldown_once_per_round() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
     let mut turns = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 60_000),
-        parallel_readonly("r1_", "read_file", json!({"path": "a.txt"}), 60_000),
-        parallel_readonly("r2_", "read_file", json!({"path": "a.txt"}), 60_000),
-        text_reply("Notes 1: after parallel reads.", 60_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 86_000),
+        parallel_readonly("r1_", "read_file", json!({"path": "a.txt"}), 86_000),
+        parallel_readonly("r2_", "read_file", json!({"path": "a.txt"}), 86_000),
+        text_reply("Notes 1: after parallel reads.", 86_000),
     ];
     // 8 pure parallel read-only rounds (each running 2x grep on big.txt so context grows past
-    // the 48k floor without inflating dropped_reads) must advance cooldown once per round
+    // the 80k floor without inflating dropped_reads) must advance cooldown once per round
     // (not 0 and not 2), firing cut #2 right after round 8.
     for i in 0..8 {
-        turns.push(parallel_readonly(&format!("c{i}_"), "grep", json!({"pattern": "zzzz", "path": "big.txt"}), 65_000));
+        turns.push(parallel_readonly(&format!("c{i}_"), "grep", json!({"pattern": "zzzz", "path": "big.txt"}), 90_000));
     }
-    turns.push(text_reply("Notes 2: after 8 parallel readonly rounds.", 65_000));
-    turns.push(text_reply("done", 12_000));
+    turns.push(text_reply("Notes 2: after 8 parallel readonly rounds.", 90_000));
+    turns.push(text_reply("done", 16_000));
     let (requests, events) = run(Some(prices), None, turns).await;
     assert_eq!(asks(&requests), vec![3, 12], "parallel batches accrue rent for cut #1 and tick cooldown once per round for cut #2");
     assert_eq!(compacted_count(&events), 2);
 }
 
-/// A read-heavy transcript (>50% dropped file reads) still triggers cut #1
-/// under the 10% re-read prior once post-edit rent covers handoff + rebuild.
+/// With the 40% re-read prior, a read-dominated transcript (>50% dropped file
+/// reads) resists premature cliffing on short bursts, while a transcript where
+/// dropped reads are a smaller fraction still cliffs once post-edit rent covers
+/// the 40% re-read prior + handoff + rebuild.
 #[tokio::test]
-async fn read_heavy_dropped_reads_trigger_cliff_with_ten_percent_prior() {
+async fn read_heavy_dropped_reads_respect_forty_percent_prior() {
     use open_max_core::types::{ToolCall, ToolCallFunction};
-    let mut messages = vec![ChatMessage::system("Rules."), ChatMessage::user(TASK)];
-    for i in 0..16 {
-        let id = format!("rf_{i}");
-        let call = ToolCall {
-            id: id.clone(),
-            kind: "function".into(),
-            function: ToolCallFunction { name: "read_file".into(), arguments: format!(r#"{{"path":"src/f{i}.rs"}}"#) },
-            extra_content: None,
-        };
-        messages.push(ChatMessage::assistant(None, Some(vec![call])));
-        messages.push(ChatMessage::tool(id, "x".repeat(10_000)));
-    }
-    for _ in 0..6 {
-        messages.push(ChatMessage::user("q ".repeat(2_000)));
-        messages.push(ChatMessage::assistant(Some("a ".repeat(2_000)), None));
-    }
+    let build = |read_count: usize, qa_pairs: usize| {
+        let mut messages = vec![ChatMessage::system("Rules."), ChatMessage::user(TASK)];
+        for i in 0..read_count {
+            let id = format!("rf_{i}");
+            let call = ToolCall {
+                id: id.clone(),
+                kind: "function".into(),
+                function: ToolCallFunction { name: "read_file".into(), arguments: format!(r#"{{"path":"src/f{i}.rs"}}"#) },
+                extra_content: None,
+            };
+            messages.push(ChatMessage::assistant(None, Some(vec![call])));
+            messages.push(ChatMessage::tool(id, "x".repeat(10_000)));
+        }
+        for _ in 0..qa_pairs {
+            messages.push(ChatMessage::user("q ".repeat(2_000)));
+            messages.push(ChatMessage::assistant(Some("a ".repeat(2_000)), None));
+        }
+        messages
+    };
     let prices = json!({"input": 0.10, "cached_input": 0.03, "output": 0.0, "cache_write": 0.10});
-    let replies = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
-        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 57_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 59_000),
-        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 61_000),
-        text_reply("Notes: read-heavy handoff summary.", 61_000),
-        text_reply("done", 12_000),
+    // 24 dropped reads (~60k tokens) out of ~88k: 40% prior (~24k re-reads) blocks premature cliff.
+    let blocked_replies = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 85_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 87_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 89_000),
+        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 91_000),
+        tool_reply("b4", "bash", json!({"command": "echo step-4"}), 93_000),
+        text_reply("done", 93_000),
     ];
-    let (requests, events) = run_seeded("fixture", Some(prices), None, messages, replies).await;
-    assert_eq!(asks(&requests), vec![4], "read-heavy session cliffs once 10% prior cost is paid");
-    assert_eq!(compacted_count(&events), 1);
+    let (blocked_reqs, blocked_events) = run_seeded("fixture", Some(prices.clone()), None, build(24, 14), blocked_replies).await;
+    assert_eq!(asks(&blocked_reqs), Vec::<usize>::new(), "40% re-read prior blocks premature cliff on read-dominated history");
+    assert_eq!(compacted_count(&blocked_events), 0);
+
+    // 6 dropped reads (~15k tokens, 40% prior = ~6k re-reads) out of ~95k: cliffs once post-edit rent pays for it.
+    let replies = vec![
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 92_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 96_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 100_000),
+        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 104_000),
+        tool_reply("b4", "bash", json!({"command": "echo step-4"}), 108_000),
+        tool_reply("b5", "bash", json!({"command": "echo step-5"}), 112_000),
+        text_reply("Notes: read-heavy handoff summary.", 112_000),
+        text_reply("done", 16_000),
+    ];
+    let (requests, events) = run_seeded("fixture", Some(prices), None, build(6, 40), replies).await;
+    assert_eq!(compacted_count(&events), 1, "cliffs once 40% prior cost is paid: {:?}", asks(&requests));
     assert!(requests.last().unwrap().to_string().contains("read-heavy handoff summary"));
 }
 
 /// When observed server prompt_tokens are well below the char/4 estimate
 /// (`prompt_ratio < 1.0`), `plan()` aligns real tokens with server units so
-/// sub-36k real context does not cliff prematurely.
+/// sub-80k real context does not cliff prematurely.
 #[tokio::test]
 async fn low_prompt_ratio_aligns_cliff_floor_with_server_tokens() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
     let replies = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 26_000),
-        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 26_000),
-        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 26_000),
-        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 26_000),
-        text_reply("done", 26_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 50_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 50_000),
+        tool_reply("b2", "bash", json!({"command": "echo step-2"}), 50_000),
+        tool_reply("b3", "bash", json!({"command": "echo step-3"}), 50_000),
+        text_reply("done", 50_000),
     ];
-    let (requests, events) = run_seeded("fixture", Some(prices), None, seed(26), replies).await;
-    assert_eq!(asks(&requests), Vec::<usize>::new(), "26k real prompt must not cliff despite 52k char estimate");
+    let (requests, events) = run_seeded("fixture", Some(prices), None, seed(42), replies).await;
+    assert_eq!(asks(&requests), Vec::<usize>::new(), "50k real prompt must not cliff despite 84k char estimate");
     assert_eq!(compacted_count(&events), 0);
 }
 
@@ -463,7 +527,7 @@ async fn pre_tier_lookahead_triggers_cliff_before_long_above_threshold() {
     });
     let replies = vec![
         text_reply("Notes: pre-tier handoff before 272k.", 269_000),
-        text_reply("done", 10_000),
+        text_reply("done", 16_000),
     ];
     let (requests, events) = run_seeded_window("fixture", 400_000, Some(prices.clone()), None, seed(134), replies).await;
     assert_eq!(asks(&requests), vec![0], "pre-tier lookahead cliffs before crossing 272k");
@@ -475,18 +539,18 @@ async fn pre_tier_lookahead_triggers_cliff_before_long_above_threshold() {
     assert_eq!(compacted_count(&off_events), 0);
 }
 
-/// A failing tool round defers priced cliff (`rent_due`) below 72k until a
+/// A failing tool round defers priced cliff (`rent_due`) below 160k until a
 /// clean round finishes, while pre-`long_above` tier lookahead stays unblocked.
 #[tokio::test]
 async fn failing_round_defers_priced_cliff_until_clean_round_while_tier_lookahead_runs() {
     let prices = json!({"input": 0.05, "cached_input": 0.03, "output": 0.0, "cache_write": 0.05});
     let replies = vec![
-        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 55_000),
-        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 55_000),
-        tool_reply("f1", "bash", json!({"command": "echo fail >&2; exit 1"}), 55_000),
-        tool_reply("b2", "bash", json!({"command": "true"}), 55_000),
-        text_reply("Notes: compacted after recovery.", 55_000),
-        text_reply("done", 10_000),
+        tool_reply("e1", "edit_file", json!({"path": "a.txt", "edits": [{"old_string": "old-value", "new_string": "new-value"}]}), 85_000),
+        tool_reply("b1", "bash", json!({"command": "echo step-1"}), 85_000),
+        tool_reply("f1", "bash", json!({"command": "echo fail >&2; exit 1"}), 85_000),
+        tool_reply("b2", "bash", json!({"command": "true"}), 85_000),
+        text_reply("Notes: compacted after recovery.", 85_000),
+        text_reply("done", 16_000),
     ];
     let (requests, events) = run(Some(prices), None, replies).await;
     assert_eq!(asks(&requests), vec![4], "failing round at req 2 defers cliff from req 3 until clean round at req 3");
@@ -503,9 +567,87 @@ async fn failing_round_defers_priced_cliff_until_clean_round_while_tier_lookahea
     let tier_replies = vec![
         tool_reply("f1", "bash", json!({"command": "printf '%20000s' '' | tr ' ' e; exit 1"}), 264_000),
         text_reply("Notes: pre-tier handoff despite failure.", 270_000),
-        text_reply("done", 10_000),
+        text_reply("done", 16_000),
     ];
     let (tier_reqs, tier_events) = run_seeded_window("fixture", 400_000, Some(tiered), None, seed(132), tier_replies).await;
     assert_eq!(asks(&tier_reqs), vec![1], "tier lookahead fires immediately after a failing round");
     assert_eq!(compacted_count(&tier_events), 1);
+}
+
+/// Built-in `default_model_prices` activates priced cliff automatically without
+/// explicit `prices`, and on `EFFORT_UPDATES`-capable Responses models (`gpt-6-luna`)
+/// cliff handoff notes run at `Effort::Low` with `max_output_tokens = 1500` and
+/// `text.verbosity = "low"` while preserving `high` effort on the resumed turn.
+#[tokio::test]
+async fn builtin_default_prices_and_low_effort_responses_cliff_notes() {
+    let resp = |text: &str, input: u64| -> WireReply {
+        let ev = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": text}]}],
+                "usage": {"input_tokens": input, "output_tokens": 40}
+            }
+        });
+        (200, "text/event-stream", format!("data: {ev}\n\n"))
+    };
+    let resp_call = |call_id: &str, name: &str, args: Value, input: u64| -> WireReply {
+        let ev = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{"type": "function_call", "status": "completed", "call_id": call_id, "name": name, "arguments": args.to_string()}],
+                "usage": {"input_tokens": input, "output_tokens": 30}
+            }
+        });
+        (200, "text/event-stream", format!("data: {ev}\n\n"))
+    };
+    let (url, requests) = common::recording_http_script(vec![
+        resp_call("b1", "bash", json!({"command": "printf '%20000s' '' | tr ' ' x"}), 264_000),
+        resp("Low-effort handoff: keep symbol table 0x401000.", 270_000),
+        resp("all done", 18_000),
+    ])
+    .await;
+    let dir = std::env::temp_dir().join(format!("openmax-luna-cliff-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    sessions::write_atomic(
+        &data.join("settings.json"),
+        json!({"provider": "openai", "model": "gpt-6-luna", "reasoning_effort": "high", "max_tokens": 4096}).to_string(),
+    )
+    .unwrap();
+    sessions::write_atomic(
+        &data.join("providers.json"),
+        json!({"providers": {"openai": {
+            "base_url": url,
+            "api_key": "fixture-key",
+            "wire_api": "responses",
+            "models": [{"id": "gpt-6-luna", "context_tokens": 400_000}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    assert!(sessions::save_messages(&core, &id, &seed(132), &mut 0, true));
+    let events = common::drive_turn(&core, &mut rx, &id, &project, "Go on.").await;
+    common::close(&core, &id).await;
+    let bodies: Vec<Value> = requests.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(bodies.len(), 3, "initial tool round + pre-tier cliff notes + resumed turn");
+    assert_eq!(compacted_count(&events), 1);
+    assert_eq!(bodies[1]["max_output_tokens"], 1_500, "EFFORT_UPDATES cliff notes cap at 1,500");
+    assert_eq!(bodies[1]["reasoning"]["effort"], "high", "top-level effort stays high for 100% cache hit");
+    assert_eq!(bodies[1]["text"]["verbosity"], "low");
+    let notes_input = bodies[1]["input"].as_array().unwrap();
+    assert!(
+        notes_input.iter().any(|i| i["type"] == "configuration_update" && i["reasoning"]["effort"] == "low"),
+        "EFFORT_UPDATES cliff notes inject low effort configuration_update: {}",
+        bodies[1]
+    );
+    assert_eq!(bodies[2]["reasoning"]["effort"], "high");
+    assert!(bodies[2].to_string().contains("keep symbol table 0x401000"), "handoff notes survive: {}", bodies[2]);
 }

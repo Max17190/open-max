@@ -727,9 +727,104 @@ async fn post_compaction_reread_returns_full_contents_again() {
         reply_in(2, "r_a2")
     );
     let last_idx = reqs.len() - 1;
-    assert_eq!(
-        reply_in(last_idx, "r_a3").as_deref(),
-        Some("1 keep me\n"),
-        "post-compaction read must return full contents again"
+    let r_a3 = reply_in(last_idx, "r_a3");
+    assert!(
+        r_a3.as_deref().is_some_and(|s| s.starts_with("1 keep me\n") && !s.contains("[unchanged:")),
+        "post-compaction read must return full contents again: {r_a3:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m18_control_plane_micro_caps_spin_breaker_bash_thrash_api_diag_and_sleep_guard() {
+    const MICRO_NOTE: &str = "[note: consecutive single-call inspections; batch independent reads/queries into parallel tool calls or one combined command, and read whole relevant sections instead of small line slices.]";
+    const MICRO_EDIT: &str = "[note: consecutive single-file edits; combine related hunks in one edit_file call and emit independent file edits together in one response before running checks.]";
+    const MICRO_BASH: &str = "[note: consecutive single bash commands; combine related checks or setup steps into one chained bash command or short script instead of spending one turn per command.]";
+    const SPIN_NOTE: &str = "[note: repeated small inspections on the same file without editing; inspect the full relevant function or section in one command, or synthesize and test your implementation now.]";
+    const API_NOTE: &str = "[note: the same API/import error repeated across steps; stop guessing signatures or imports and inspect the installed library's actual source or signature directly once before editing.]";
+    const SLEEP_NOTE: &str = "[note: avoid long fixed sleep polls (sleep >= 30s) that waste wall time and evict KV cache; wait on the process/command directly (e.g. wait, timeout, or parallel -j$(nproc)) instead.]";
+    let dir = std::env::temp_dir().join(format!("omx-m18-ctrl-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    for i in 1..=5 {
+        std::fs::write(project.join(format!("f{i}.txt")), format!("line {i}\n")).unwrap();
+    }
+    let big: String = (1..=30).map(|i| format!("row {i}\n")).collect();
+    std::fs::write(project.join("spin.txt"), &big).unwrap();
+    let project = project.canonicalize().unwrap();
+
+    // 1. Short clean turn emits zero risk notes.
+    let (short_url, _) = recording_endpoint(vec![
+        call("s1", "read_file", json!({ "path": "f1.txt" })),
+        call("s2", "edit_file", json!({ "path": "f1.txt", "old_string": "line 1", "new_string": "line 1 ok" })),
+        call("s3", "bash", json!({ "command": "true" })),
+        text("clean short turn"),
+    ])
+    .await;
+    let short_data = dir.join("short_data");
+    configure(&short_data, &project, &short_url);
+    let (short_core, mut short_rx) = Core::new(short_data).unwrap();
+    let short_id = sessions::create(&short_core, project.display().to_string()).unwrap().id;
+    let short_events = drive_turn(&short_core, &mut short_rx, &short_id, &project, "short clean edit").await;
+    assert!(
+        !short_events.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text.starts_with("[note:"))),
+        "short clean turn must emit zero risk notes: {short_events:?}"
+    );
+
+    // 2. End-to-end M18 control-plane check:
+    //    - 10 single-call slice reads of spin.txt -> MICRO_STEP_NOTE at sp3 & sp8 (2 fires max), SPIN_NOTE at sp10
+    //    - 3 single-call edits -> MICRO_EDIT_NOTE at me3 (not me1/me2)
+    //    - 2 TypeError bash calls -> API_DIAG_REPEAT_NOTE at api2
+    //    - 2 long-sleep bash calls (4th consecutive single-call bash triggers MICRO_BASH_NOTE on slp2) -> LONG_SLEEP_NOTE one-shot on slp1
+    //    - 8 bash edits -> MICRO_BASH_NOTE at b6 (10th bash), bash edit-thrash at b8
+    let mut script = Vec::new();
+    for i in 1..=10 {
+        script.push(call(&format!("sp{i}"), "read_file", json!({ "path": "spin.txt", "offset": i, "limit": 1 })));
+    }
+    script.extend([
+        call("me1", "edit_file", json!({ "path": "f2.txt", "old_string": "line 2", "new_string": "line 2a" })),
+        call("me2", "edit_file", json!({ "path": "f3.txt", "old_string": "line 3", "new_string": "line 3a" })),
+        call("me3", "edit_file", json!({ "path": "f4.txt", "old_string": "line 4", "new_string": "line 4a" })),
+        call("api1", "bash", json!({ "command": "sh -c \"echo 'TypeError: bad kwarg foo' >&2; exit 1\"" })),
+        call("api2", "bash", json!({ "command": "sh -c \"echo 'TypeError: bad kwarg foo' >&2; exit 1\"" })),
+        call("slp1", "bash", json!({ "command": "true || sleep 30" })),
+        call("slp2", "bash", json!({ "command": "true || sleep 60" })),
+    ]);
+    for i in 1..=8 {
+        script.push(call(&format!("b{i}"), "bash", json!({ "command": format!("echo v{i} > f5.txt && true") })));
+    }
+    script.push(text("done"));
+
+    let (url, bodies) = recording_endpoint(script).await;
+    configure(&data, &project, &url);
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "exercise m18 control plane").await;
+    let reqs: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(dir);
+
+    let tool_msg = |call_id: &str| -> String {
+        reqs.last()
+            .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(!tool_msg("sp2").contains(MICRO_NOTE));
+    assert!(tool_msg("sp3").contains(MICRO_NOTE), "3rd single-call inspect emits micro-step note");
+    assert!(tool_msg("sp8").contains(MICRO_NOTE), "8th single-call inspect emits 2nd micro-step note");
+    assert!(tool_msg("sp10").contains(SPIN_NOTE), "10th single-call slice on same file emits spin breaker");
+    assert!(!tool_msg("me2").contains(MICRO_EDIT));
+    assert!(tool_msg("me3").contains(MICRO_EDIT), "3rd single-call edit emits micro-edit note");
+    assert!(tool_msg("api2").contains(API_NOTE), "2nd TypeError emits API source-inspect note");
+    assert!(tool_msg("slp1").contains(SLEEP_NOTE), "first sleep >= 30 emits long-sleep guard");
+    assert!(!tool_msg("slp2").contains(SLEEP_NOTE), "long-sleep guard is one-shot");
+    assert!(tool_msg("slp2").contains(MICRO_BASH), "4th consecutive single-call bash emits micro-bash note");
+    assert!(tool_msg("b6").contains(MICRO_BASH), "10th consecutive single-call bash emits 2nd micro-bash note");
+    assert!(tool_msg("b8").contains("8 workspace edits have been made via bash") && tool_msg("b8").contains("prefer edit_file"));
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
 }

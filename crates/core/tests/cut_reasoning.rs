@@ -8,7 +8,7 @@ use open_max_core::{config::ApprovalMode, state::Core, types::AgentEvent};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-const NOTE: &str = "[reply cut: it reached max_tokens (1024) before any tool call; continue from where it stopped: think briefly, then act.]";
+const NOTE: &str = "[reply cut: it reached max_tokens (1024), the per-turn output cap, while thinking before any tool call; stop re-deriving in prose and immediately emit a concrete tool call or concise answer now.]";
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -335,4 +335,108 @@ async fn xml_tool_call_leak_recovers_and_malformed_json_slices_error_column() {
     }).expect("malformed tool call produces an error ToolEnd");
     assert!(tool_err.contains("invalid JSON") && tool_err.contains("Arguments sent: ...") && tool_err.contains(r"\q") && !tool_err.contains("big.txt"), "{tool_err}");
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
+}
+
+/// Permanently capped pure-thought cut ladder at High effort:
+/// - Cut #1 stays at 8,192 and keeps the reasoning block.
+/// - Cut #2 evicts circular cut thoughts and escalates to 16,384.
+/// - Cut #3+ evicts/withholds circular cut thoughts and stays hard-capped at 16,384 (never 32k/64k),
+///   stopping cleanly on repeated 16k pure-thought stalls.
+#[tokio::test]
+async fn high_effort_thought_cuts_evict_from_cut_two_and_stay_capped_at_16k() {
+    let thought = |text: &str, used: u64| {
+        json!({
+            "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": text}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": used - 1}}
+        })
+    };
+    let done = json!({
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "final answer"}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 12}
+    });
+    let (url, bodies) = common::recording_endpoint(vec![
+        thought("first-thought-anchor", 8_192),
+        thought("circular-thought-two", 8_192),
+        thought("circular-thought-three", 16_384),
+        done,
+    ])
+    .await;
+    let scratch = Scratch::new(&url, "chat_completions");
+    std::fs::write(
+        scratch.0.join("data/settings.json"),
+        json!({"provider": "test", "model": "thinker", "max_tokens": 4096, "reasoning_effort": "high"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.0.join("data/providers.json"),
+        json!({"providers": {"test": {
+            "base_url": url,
+            "api_key": "fixture-key",
+            "wire_api": "chat_completions",
+            "models": [{"id": "thinker", "context_tokens": 262_144, "max_tokens": 131_072}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let (core, mut rx) = Core::new(scratch.0.join("data")).unwrap();
+    let events = common::drive_turn(&core, &mut rx, "capped-ladder", &scratch.0.join("project"), "solve").await;
+    let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    assert_eq!(bodies.len(), 4);
+    let limits: Vec<u64> = bodies.iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect();
+    assert_eq!(limits, vec![8_192, 8_192, 16_384, 16_384]);
+
+    // After cut #1: kept reasoning, stayed at 8,192, crisp action note.
+    let req2 = bodies[1].to_string();
+    assert!(req2.contains("first-thought-anchor"), "cut #1 must keep reasoning: {req2}");
+    assert!(req2.contains("stop re-deriving in prose"), "cut #1 emits crisp action note: {req2}");
+
+    // After cut #2: evicted circular cut thoughts, stepped up to 16,384.
+    let req3 = bodies[2].to_string();
+    assert!(!req3.contains("first-thought-anchor") && !req3.contains("circular-thought-two"), "cut #2 must evict circular thoughts: {req3}");
+    assert!(req3.contains("circular thought was not retained"), "cut #2 emits eviction note: {req3}");
+    assert!(req3.contains("up to 16384 tokens"), "cut #2 advertises 16,384 cap: {req3}");
+
+    // After cut #3: withholds circular thought and stays hard-capped at 16,384 (never 32k/64k).
+    let req4 = bodies[3].to_string();
+    assert!(!req4.contains("circular-thought-three"), "cut #3 must withhold circular thought: {req4}");
+    assert!(!req4.contains("32768") && !req4.contains("65536"), "cut #3 must never advertise >16k: {req4}");
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
+
+    // Repeated 16k pure-thought cuts never uncap and stop cleanly with stop_reason = "length".
+    let (stall_url, stall_bodies) = common::recording_endpoint(vec![
+        thought("t1", 8_192),
+        thought("t2", 8_192),
+        thought("t3", 16_384),
+        thought("t4", 16_384),
+        thought("t5", 16_384),
+        thought("t6", 16_384),
+    ])
+    .await;
+    let stall_scratch = Scratch::new(&stall_url, "chat_completions");
+    std::fs::write(
+        stall_scratch.0.join("data/settings.json"),
+        json!({"provider": "test", "model": "thinker", "max_tokens": 4096, "reasoning_effort": "high"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        stall_scratch.0.join("data/providers.json"),
+        json!({"providers": {"test": {
+            "base_url": stall_url,
+            "api_key": "fixture-key",
+            "wire_api": "chat_completions",
+            "models": [{"id": "thinker", "context_tokens": 262_144, "max_tokens": 131_072}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let (stall_core, mut stall_rx) = Core::new(stall_scratch.0.join("data")).unwrap();
+    let stall_events = common::drive_turn(&stall_core, &mut stall_rx, "stalled-ladder", &stall_scratch.0.join("project"), "solve").await;
+    let stall_limits: Vec<u64> = stall_bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(stall_limits, vec![8_192, 8_192, 16_384, 16_384, 16_384, 16_384]);
+    assert!(matches!(stall_events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "length"), "{stall_events:?}");
 }

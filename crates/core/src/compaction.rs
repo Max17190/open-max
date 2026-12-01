@@ -24,6 +24,8 @@ const MAX_DIGEST_PATH_BYTES: usize = 256;
 const MAX_DIGEST_TOOL_BYTES: usize = 64;
 pub(crate) const MAX_DIGEST_SNIPPET_BYTES: usize = 120;
 const MAX_DIGEST_PROMPT_BYTES: usize = 1_000;
+const MAX_SCRATCH_PATHS: usize = 8;
+const MAX_WORKING_SET_BYTES: usize = 600;
 const PROMPTS_LABEL: &str = "Later requests from the user, word for word, oldest first: ";
 
 fn omitted_clause(omitted: usize) -> String {
@@ -35,6 +37,69 @@ pub(crate) fn take_note_bytes(s: &str, max_bytes: usize) -> &str {
 }
 
 #[derive(Default)]
+struct WorkingSet {
+    pending_bash: HashMap<String, String>,
+    scratch_paths: Vec<String>,
+    recent_failures: Vec<(String, String)>,
+    last_check_cmd: Option<String>,
+}
+
+impl WorkingSet {
+    fn record_message(&mut self, msg: &ChatMessage) {
+        if is_digest_message(msg) {
+            return;
+        }
+        if msg.role == "assistant" {
+            for call in msg.tool_calls.iter().flatten() {
+                if call.function.name == "bash" {
+                    if let Some(cmd) = bash_command(&call.function.arguments) {
+                        for p in extract_scratch_writes(&cmd) {
+                            if self.scratch_paths.len() < MAX_SCRATCH_PATHS && !self.scratch_paths.contains(&p) {
+                                self.scratch_paths.push(p);
+                            }
+                        }
+                        self.pending_bash.insert(call.id.clone(), cmd);
+                    }
+                }
+            }
+        } else if msg.role == "tool" {
+            let Some(cmd) = msg.tool_call_id.as_deref().and_then(|id| self.pending_bash.remove(id)) else {
+                return;
+            };
+            let content = msg.content.as_deref().unwrap_or("");
+            if let Some(err) = bash_failure_tail(content) {
+                let cmd_short = clip_one_line(&cmd, 70);
+                self.recent_failures.retain(|(c, _)| c != &cmd_short);
+                self.recent_failures.push((cmd_short, err));
+                if self.recent_failures.len() > 2 {
+                    self.recent_failures.remove(0);
+                }
+            } else if !is_unrun_tool_reply(content) && is_non_inspect_check_cmd(&cmd) {
+                self.last_check_cmd = Some(clip_one_line(&cmd, 100));
+            }
+        }
+    }
+
+    fn format(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.scratch_paths.is_empty() {
+            parts.push(format!("scratch=[{}]", self.scratch_paths.join(", ")));
+        }
+        if let Some(cmd) = &self.last_check_cmd {
+            parts.push(format!("last_check=`{cmd}`"));
+        }
+        if !self.recent_failures.is_empty() {
+            let fails: Vec<String> = self.recent_failures.iter().map(|(c, e)| format!("`{c}` -> {e}")).collect();
+            parts.push(format!("recent_failures=[{}]", fails.join("; ")));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(take_note_bytes(&format!("Working set: {}.", parts.join("; ")), MAX_WORKING_SET_BYTES).to_string())
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct CompactionDigest {
     message_count: usize,
     tools: BTreeSet<String>,
@@ -42,6 +107,7 @@ pub(crate) struct CompactionDigest {
     user_snippets: Vec<String>,
     prompts: Vec<String>,
     prompts_omitted: usize,
+    working_set: WorkingSet,
     dropped: Vec<ChatMessage>,
 }
 
@@ -49,6 +115,7 @@ impl CompactionDigest {
     fn record_message(&mut self, msg: &ChatMessage) {
         self.message_count += 1;
         self.dropped.push(msg.clone());
+        self.working_set.record_message(msg);
         if msg.role == "user" {
             // Only a turn's prompt carries an effort stamp: the user's own
             // words, unlike a steer's gate refusal or a harness note.
@@ -144,6 +211,10 @@ impl CompactionDigest {
         if shown.is_empty() { 0 } else { PROMPTS_LABEL.len() + omitted_clause(omitted).len() + shown.iter().map(|p| p.len() + 3).sum::<usize>() }
     }
 
+    fn working_set_room(&self) -> usize {
+        self.working_set.format().map_or(0, |s| s.len() + 1)
+    }
+
     /// Format the compaction note (model summary replaces tools/goals; exact paths stay).
     fn format(&self, summary: Option<&str>, archive: Option<&str>) -> String {
         let mut parts = vec![format!(
@@ -161,6 +232,11 @@ impl CompactionDigest {
         if !self.paths.is_empty() {
             parts.push(format!("Files touched: {}.", self.paths.join(", ")));
         }
+        if !summary.is_some_and(|s| s.contains("Working set:")) {
+            if let Some(ws) = self.working_set.format() {
+                parts.push(ws);
+            }
+        }
         let (prompts, omitted) = self.shown_prompts();
         if !prompts.is_empty() {
             parts.push(format!("{PROMPTS_LABEL}{}{}.", omitted_clause(omitted), prompts.join(" | ")));
@@ -172,7 +248,7 @@ impl CompactionDigest {
             ));
         }
         if let Some(path) = archive {
-            parts.push(format!("Full dropped messages: {path} (bash: grep or tail it)."));
+            parts.push(format!("Full dropped messages: {path} (use openmax --recall or targeted bash to inspect)."));
         }
         parts.push("The messages after this note are unchanged and continue from it. The removed messages are out of the conversation, but every edit you made is on disk as you left it: the files are the truth. Before you edit a file, look at its current state (in a project under version control, its status and its diff against where the work began show every change so far; otherwise open the file again), and do not redo work already there.".into());
         parts.join(" ")
@@ -194,17 +270,28 @@ impl CompactionDigest {
 }
 
 const MAX_SUMMARY_BYTES: usize = 4_000;
+const CLIFF_SUMMARY_MAX_TOKENS_LOW: usize = 1_500;
+const CLIFF_SUMMARY_MAX_TOKENS: usize = 4_096;
 
 /// The ask that ends the notes request, after the transcript.
-pub(crate) const NOTES_ASK: &str = "[context note: everything above this message except the original request and the newest exchanges is about to be removed from the conversation to keep requests small. The newest exchanges stay as they are and every edit you made stays on disk, so write the notes you will continue from with only what neither of them shows. Reply with the notes alone: plain text, no tool call (a call in this reply does not run), under 4,000 bytes in all: anything past 4,000 bytes is cut off and lost, so keep every part short. Use five labeled parts. Changed: each file you changed, with one line on what is already done in it. Decisions: what you decided and why. Failed: what you tried that did not work, and why. Check: the exact command that checks the work, and its last result. Open: what the task still requires that is not done yet, with any instruction the user gave after the original request. Copy paths, commands and error text exactly. If a context note appears above, carry forward what still holds.]";
+pub(crate) const NOTES_ASK: &str = "[context note: everything above this message except the original request and the newest exchanges is about to be removed from the conversation to keep requests small. The newest exchanges stay as they are and every edit you made stays on disk, so write the notes you will continue from with only what neither of them shows. Reply with the notes alone: plain text, no tool call (a call in this reply does not run), under 4,000 bytes in all: anything past 4,000 bytes is cut off and lost, so keep every part short. Use five labeled parts. Changed: each file you changed, with one line on what is already done in it. Decisions: what you decided and why. Failed: what you tried that did not work, and why. Check: the exact command that checks the work, and its last result. Open: what the task still requires that is not done yet, with any instruction the user gave after the original request. Copy paths, file/line anchors, exact numbers, memory addresses, byte offsets, coordinates, formulas, verification commands, and error text verbatim. If a context note appears above, carry forward what still holds.]";
+
+/// Tight fact-preserving ask for priced cliff handoff summaries (`<= 2,500` bytes).
+pub(crate) const CLIFF_NOTES_ASK: &str = "[context note: earlier exchanges are being compacted while the original task, newest exchanges, and all on-disk edits remain. Reply with concise plain-text handoff notes only (no tool calls, under 2,500 bytes). Include: Modified files (exact paths and what is done); Key facts (exact constants, addresses, offsets, symbols, formulas, schemas, and failed attempts); Checks (exact verification command and last pass/fail result); Next action (exact concrete step to take next). Carry forward still-valid facts from any earlier context note. Do not deliberate; output concise factual notes directly.]";
 
 /// What ends the ask the second time, after a reply that made a call.
 const NOTES_ONLY: &str = "[Your reply made a tool call, which did not run: no tool runs for this reply. Reply with the notes alone, in plain text.]";
 
 /// Append `NOTES_ASK` stamped with current effort so earlier prompt prefix stays cached.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn notes_messages(client: &ChatClient, sent: &[ChatMessage]) -> Vec<ChatMessage> {
+    notes_messages_with_ask(client, sent, NOTES_ASK)
+}
+
+/// Append a specific compaction ask stamped with current effort so earlier prompt prefix stays cached.
+pub(crate) fn notes_messages_with_ask(client: &ChatClient, sent: &[ChatMessage], ask: &str) -> Vec<ChatMessage> {
     let mut messages = sent.to_vec();
-    messages.push(ChatMessage { effort: Some(client.effort_stamp()), ..ChatMessage::user(NOTES_ASK) });
+    messages.push(ChatMessage { effort: Some(client.effort_stamp()), ..ChatMessage::user(ask) });
     messages
 }
 
@@ -215,14 +302,29 @@ async fn summarize_compaction(
     first: &mut bool,
     spend: &mut RequestSpend,
 ) -> Result<(String, bool), String> {
-    let CompactionCtx { core, session_id, client, cancelled, schemas, factor, .. } = *ctx;
-    let mut messages = notes_messages(client, sent);
+    let CompactionCtx { core, session_id, client, cancelled, schemas, factor, cliff, .. } = *ctx;
+    let ask_text = if cliff { CLIFF_NOTES_ASK } else { NOTES_ASK };
+    let (low_client, mut messages) = match if cliff {
+        client.low_effort_notes_with_ask(sent, CLIFF_NOTES_ASK)
+    } else {
+        client.low_effort_notes(sent)
+    } {
+        Some((low, msgs)) => (Some(low), msgs),
+        None => (None, notes_messages_with_ask(client, sent, ask_text)),
+    };
+    let notes_client = low_client.as_ref().unwrap_or(client);
     let estimated = to_real(messages.iter().map(ctx.estimate).sum::<usize>() + request_overhead(schemas), factor);
     if !spend.admits(estimated) { return Err("the notes request would pass the turn's token ceiling".into()); }
-    let (mut limit, mut again) = (client.reply_reserve, true);
+    let base_limit = if cliff {
+        let cap = if low_client.is_some() { CLIFF_SUMMARY_MAX_TOKENS_LOW } else { CLIFF_SUMMARY_MAX_TOKENS };
+        cap.min(notes_client.reply_reserve)
+    } else {
+        notes_client.reply_reserve
+    };
+    let (mut limit, mut again) = (base_limit, true);
     let result = loop {
         let mut resent = Vec::new();
-        let outcome = client.stream_chat(&messages, limit, schemas, cancelled.clone(), |delta| {
+        let outcome = notes_client.stream_chat(&messages, limit, schemas, cancelled.clone(), |delta| {
             if let crate::client::StreamDelta::Usage(usage) = delta { resent.push(usage); }
         }).await;
         for usage in resent { spend.charge(core, session_id, usage); }
@@ -231,9 +333,9 @@ async fn summarize_compaction(
             Err(error) => { spend.tokens = spend.tokens.saturating_add(estimated.saturating_add(limit)); return Err(format!("the notes request failed: {}", crate::text::one_line(&error))); }
         };
         spend.record(core, session_id, estimated, &result);
-        if !result.tool_calls.is_empty() && again && *first && !cancelled.is_cancelled() && spend.admits(estimated) { (again, *first) = (false, false); if let Some(ask) = messages.last_mut() { ask.content = Some(format!("{NOTES_ASK}\n\n{NOTES_ONLY}")); } continue; }
+        if !result.tool_calls.is_empty() && again && *first && !cancelled.is_cancelled() && spend.admits(estimated) { (again, *first) = (false, false); if let Some(ask) = messages.last_mut() { ask.content = Some(format!("{ask_text}\n\n{NOTES_ONLY}")); } continue; }
         let unwritten = result.finish_reason == "length" && crate::client::strip_leading_think(&result.content).unwrap_or_else(|| result.content.clone()).trim().is_empty();
-        let room = (limit * 2).min(client.reply_bounds.0).min(client.reply_bounds.1.saturating_sub(1024 + estimated));
+        let room = (limit * 2).min(notes_client.reply_bounds.0).min(notes_client.reply_bounds.1.saturating_sub(1024 + estimated));
         if !(unwritten && again && room > limit && spend.admits(estimated)) { break result; }
         (limit, again) = (room, false);
     };
@@ -254,7 +356,7 @@ const NOTES_CUT_MARK: &str = "\n[the notes end here: the reply limit cut them of
 
 /// Cap notes to `cap` bytes on a line boundary, preserving a short `Open`/`Unresolved` tail and cut mark.
 fn cap_notes(summary: &str, cut: bool, cap: usize) -> String {
-    let room = if cut { cap - NOTES_CUT_MARK.len() } else { cap };
+    let room = if cut { cap.saturating_sub(NOTES_CUT_MARK.len()) } else { cap };
     let mut notes = if summary.len() > room {
         let open = summary.match_indices('\n').map(|(i, _)| i + 1).rfind(|&i| opens_open_part(&summary[i..]));
         let tail = open.map(|i| &summary[i..]).filter(|tail| tail.len() <= room / 4).unwrap_or("");
@@ -431,9 +533,17 @@ pub(crate) async fn compact_messages(
         digest.absorb_prior(&prior);
     }
     let cap = MAX_SUMMARY_BYTES.saturating_sub(digest.prompts_room());
-    let summary = summary.map(|(notes, cut)| cap_notes(&notes, cut, cap)).or_else(|| {
-        ctx.cliff.then(|| build_cliff_skeleton(&digest.dropped, cap)).filter(|s| !s.is_empty())
-    });
+    let summary = match summary {
+        Some((notes, cut)) if ctx.cliff => {
+            let hdr_cap = (cap / 3).min(cap.saturating_sub(NOTES_CUT_MARK.len() + 64));
+            let header = build_cliff_header(&digest.dropped, hdr_cap);
+            let body_cap = cap.saturating_sub(if header.is_empty() { 0 } else { header.len() + 1 });
+            let body = cap_notes(&notes, cut, body_cap);
+            Some(if header.is_empty() { body } else { format!("{header}\n{body}") })
+        }
+        Some((notes, cut)) => Some(cap_notes(&notes, cut, cap.saturating_sub(digest.working_set_room()))),
+        None => ctx.cliff.then(|| build_cliff_skeleton(&digest.dropped, cap)).filter(|s| !s.is_empty()),
+    };
     let text = digest.format(summary.as_deref(), Some(&sessions::archive_display(ctx.core, ctx.session_id)));
     if candidate.get(slot).is_some_and(is_digest_message) {
         candidate[slot] = ChatMessage::note(text.clone());
@@ -560,7 +670,7 @@ fn images_as_lines(m: &mut ChatMessage, why: &str) {
 }
 
 /// Default cap on base64 image bytes per request before older images become placeholder lines.
-pub const IMAGE_BYTES: usize = 8 << 20;
+pub const IMAGE_BYTES: usize = 16 << 20;
 
 pub(crate) fn image_bytes(messages: &[ChatMessage]) -> usize {
     messages.iter().flat_map(|m| m.images.iter().flatten()).map(|image| image.data.len()).sum()
@@ -638,15 +748,27 @@ const DEFAULT_MAX_PRICED_RESETS: u32 = 3;
 /// Hard cap on pre-tier-cliff compactions per turn when `long_above` is configured.
 const MAX_TIER_RESETS: u32 = 4;
 /// Default tail keep target (real tokens) for a priced cliff cut when `compaction_keep_tokens` is unset.
-const CLIFF_KEEP_TOKENS: usize = 8_000;
-/// Minimum real-token context before a priced cliff cut may fire.
-const CLIFF_MIN_TOKENS: usize = 36_000;
+const CLIFF_KEEP_TOKENS: usize = 16_000;
+/// Minimum real-token context floor before a priced cliff cut may fire.
+const CLIFF_MIN_TOKENS: usize = 80_000;
 /// Executed tool rounds required after any cut before another priced cliff may fire.
 const CLIFF_COOLDOWN_REQS: u32 = 8;
 /// Expected output tokens of the cached-prefix handoff notes request.
-const CLIFF_SUMMARY_OUTPUT: f64 = 1_300.0;
+const CLIFF_SUMMARY_OUTPUT: f64 = 900.0;
 /// Expected re-read fraction of dropped file reads after handoff-noted cliff cut #1.
-const CLIFF_REREAD_PRIOR: f64 = 0.10;
+const CLIFF_REREAD_PRIOR: f64 = 0.40;
+/// Maximum number of post-cut turns allowed to pay back a priced cliff reset.
+const CLIFF_MAX_BREAKEVEN_TURNS: f64 = 10.0;
+
+fn cliff_min_tokens(prices: &crate::providers::Prices) -> usize {
+    if prices.cached_input <= 0.0 {
+        return CLIFF_MIN_TOKENS;
+    }
+    let r_cw = prices.new_input() / prices.cached_input;
+    let r_out = prices.output / prices.cached_input;
+    let scaled = 55_000.0 + 2_500.0 * r_cw + 1_200.0 * r_out;
+    (scaled.round() as usize).clamp(CLIFF_MIN_TOKENS, 160_000)
+}
 
 pub(crate) fn strip_cliff_reasoning(m: &mut ChatMessage) {
     let has_body = m.content.as_deref().is_some_and(|s| !s.is_empty())
@@ -704,8 +826,45 @@ fn looks_like_read_error(res: &str) -> bool {
             .any(|s| first.contains(s))
 }
 
+/// Build the compact working-set header (`Modified files` + `Working set` with
+/// scratch paths, last check, and recent failures) paired with cliff LLM notes
+/// or the deterministic fallback skeleton.
+fn build_cliff_header(dropped: &[ChatMessage], max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let (mut modified, mut ws) = (Vec::<String>::new(), WorkingSet::default());
+    for msg in dropped {
+        ws.record_message(msg);
+        if is_digest_message(msg) || msg.role != "assistant" {
+            continue;
+        }
+        for call in msg.tool_calls.iter().flatten() {
+            if matches!(call.function.name.as_str(), "edit_file" | "write_file") {
+                if let Ok(v) = serde_json::from_str::<Value>(&call.function.arguments) {
+                    if let Some(p) = v.get("path").and_then(Value::as_str) {
+                        let path = clip_one_line(p, MAX_DIGEST_PATH_BYTES);
+                        if !path.is_empty() && !modified.contains(&path) {
+                            modified.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut hdr_lines = Vec::new();
+    if !modified.is_empty() {
+        hdr_lines.push(format!("Modified files: {}", modified.join(", ")));
+    }
+    if let Some(ws_line) = ws.format() {
+        hdr_lines.push(ws_line);
+    }
+    let raw_hdr = hdr_lines.join("\n");
+    if raw_hdr.is_empty() { String::new() } else { take_note_bytes(&raw_hdr, max_bytes).to_string() }
+}
+
 /// Build a compact deterministic action skeleton from dropped exchanges for
-/// zero-LLM cliff compaction. Skips prior context notes (never nests), never
+/// cliff fallback compaction. Skips prior context notes (never nests), never
 /// reads reasoning fields, and always fits within `max_bytes` UTF-8 bytes.
 pub(crate) fn build_cliff_skeleton(dropped: &[ChatMessage], max_bytes: usize) -> String {
     if max_bytes == 0 {
@@ -716,7 +875,7 @@ pub(crate) fn build_cliff_skeleton(dropped: &[ChatMessage], max_bytes: usize) ->
         .filter(|m| m.role == "tool" && !is_digest_message(m))
         .filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m.content.as_deref().unwrap_or(""))))
         .collect();
-    let (mut modified, mut lines) = (Vec::<String>::new(), Vec::<String>::new());
+    let mut lines = Vec::<String>::new();
     for msg in dropped {
         if is_digest_message(msg) || msg.role != "assistant" {
             continue;
@@ -739,9 +898,6 @@ pub(crate) fn build_cliff_skeleton(dropped: &[ChatMessage], max_bytes: usize) ->
                     }
                     "edit_file" | "write_file" => {
                         let path = clip_one_line(arg("path"), MAX_DIGEST_PATH_BYTES);
-                        if !path.is_empty() && !modified.contains(&path) {
-                            modified.push(path.clone());
-                        }
                         format!("{name}({path}) -> {}", clip_one_line(res, 140))
                     }
                     "grep" | "glob" => {
@@ -769,8 +925,8 @@ pub(crate) fn build_cliff_skeleton(dropped: &[ChatMessage], max_bytes: usize) ->
             }
         }
     }
-    let raw_hdr = format!("Modified files: {}", modified.join(", "));
-    let header = if modified.is_empty() { "" } else { take_note_bytes(&raw_hdr, max_bytes / 2) };
+    let header_owned = build_cliff_header(dropped, max_bytes / 2);
+    let header = header_owned.as_str();
     let join = |mark: Option<&str>, body: &[String]| -> String {
         let head = (!header.is_empty()).then_some(header).into_iter().chain(mark);
         head.chain(body.iter().map(String::as_str)).collect::<Vec<_>>().join("\n")
@@ -886,16 +1042,25 @@ fn split_shell_segments(cmd: &str) -> Vec<(String, String)> {
     split_shell_ops(cmd, ShellOp::Start).0.into_iter().map(|(_, raw, unq)| (raw, unq)).collect()
 }
 
+fn scratch_path(target: &str) -> Option<&str> {
+    let t = target.trim_matches(|c| matches!(c, '\'' | '"')).trim_end_matches([';', ',', ')']);
+    let ok = !t.is_empty()
+        && t.len() <= MAX_DIGEST_PATH_BYTES
+        && !t.split('/').any(|s| s == "..")
+        && (t.starts_with("/tmp/")
+            || t.starts_with("/var/tmp/")
+            || t.starts_with("$TMPDIR/")
+            || t.starts_with("${TMPDIR}/"));
+    ok.then_some(t)
+}
+
 fn is_non_ws_target(target: &str) -> bool {
     let t = target.trim_matches(|c| matches!(c, '\'' | '"'));
     !t.is_empty()
         && !t.split('/').any(|seg| seg == "..")
         && (matches!(t, "/tmp" | "/var/tmp" | "$TMPDIR" | "${TMPDIR}")
             || t.starts_with("/dev/")
-            || t.starts_with("/tmp/")
-            || t.starts_with("/var/tmp/")
-            || t.starts_with("$TMPDIR/")
-            || t.starts_with("${TMPDIR}/"))
+            || scratch_path(t).is_some())
 }
 
 fn read_shell_word(chars: &[char], i: &mut usize) -> Option<String> {
@@ -920,11 +1085,11 @@ fn read_shell_word(chars: &[char], i: &mut usize) -> Option<String> {
     Some(word)
 }
 
-/// Parse one shell segment into unquoted argv words (excluding redirections)
-/// and whether any unquoted output redirection targets the workspace.
-fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+/// Parse one shell segment into unquoted argv words (excluding redirections),
+/// whether any output redirection targets the workspace, and scratch `/tmp`/`$TMPDIR` output targets.
+fn parse_shell_segment_targets(raw: &str) -> (Vec<String>, bool, Vec<String>) {
     let chars: Vec<char> = raw.chars().collect();
-    let (mut i, mut words, mut ws_redirect) = (0, Vec::new(), false);
+    let (mut i, mut words, mut ws_redirect, mut scratch) = (0, Vec::new(), false, Vec::new());
     while i < chars.len() {
         while i < chars.len() && chars[i].is_whitespace() { i += 1; }
         if i >= chars.len() { break; }
@@ -945,13 +1110,93 @@ fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
                 while matches!(chars.get(i), Some('<' | '&')) { i += 1; }
             }
             if let Some(target) = read_shell_word(&chars, &mut i) {
-                if is_out && !target.is_empty() && !is_non_ws_target(&target) { ws_redirect = true; }
+                if is_out && !target.is_empty() {
+                    if let Some(s) = scratch_path(&target) { scratch.push(s.to_string()); }
+                    else if !is_non_ws_target(&target) { ws_redirect = true; }
+                }
             }
             continue;
         }
         if let Some(word) = read_shell_word(&chars, &mut i) { words.push(word); }
     }
+    (words, ws_redirect, scratch)
+}
+
+fn parse_shell_segment(raw: &str) -> (Vec<String>, bool) {
+    let (words, ws_redirect, _) = parse_shell_segment_targets(raw);
     (words, ws_redirect)
+}
+
+fn extract_scratch_writes(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |cand: &str| {
+        if let Some(p) = scratch_path(cand) {
+            if !out.iter().any(|x| x == p) {
+                out.push(p.to_string());
+            }
+        }
+    };
+    for (line, _) in split_heredoc_lines(cmd) {
+        for (raw, _) in split_shell_segments(&line) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+            let (words, _, redirs) = parse_shell_segment_targets(&raw);
+            for r in redirs { push(&r); }
+            let Some((prog, args)) = prog_and_args(&words) else { continue };
+            match prog {
+                "tee" => args.iter().filter(|a| !a.starts_with('-')).for_each(|a| push(a)),
+                "dd" => args.iter().filter_map(|a| a.strip_prefix("of=")).for_each(&mut push),
+                "cp" | "mv" | "install" => {
+                    if let Some(dst) = args.iter().rfind(|a| !a.starts_with('-')) { push(dst); }
+                }
+                _ => {
+                    for (idx, a) in args.iter().enumerate() {
+                        if let Some(p) = a.strip_prefix("--output=") { push(p); }
+                        else if matches!(a.as_str(), "-o" | "--output") {
+                            if let Some(p) = args.get(idx + 1) { push(p); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_tool_wrapper_line(l: &str) -> bool {
+    const P: &str = "exit code |killed by signal |[middle of output truncated|[start of output truncated|[output truncated|[… |[openmax:|[note:|[harness:";
+    matches!(l, "[stderr]" | "(no output)") || P.split('|').any(|p| l.starts_with(p))
+}
+
+fn bash_failure_tail(res: &str) -> Option<String> {
+    let stripped = res.strip_prefix("Error: ").unwrap_or(res);
+    let is_err = res.starts_with("Error: ")
+        || (stripped.starts_with("exit code ") && !stripped.starts_with("exit code 0"))
+        || stripped.starts_with("killed by signal ")
+        || stripped.starts_with("command timed out");
+    if !is_err { return None; }
+    let tail = stripped
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !is_tool_wrapper_line(l))
+        .or_else(|| stripped.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("failed");
+    Some(clip_one_line(tail, 90))
+}
+
+fn is_unrun_tool_reply(res: &str) -> bool {
+    const P: &str = "Not run:|The user cancelled|This session is read-only|blocked|denied";
+    let t = res.trim_start();
+    P.split('|').any(|p| t.starts_with(p))
+}
+
+fn is_non_inspect_check_cmd(cmd: &str) -> bool {
+    let t = cmd.trim();
+    !t.is_empty()
+        && !matches!(t, "true" | ":")
+        && !is_inspect_cmd(t, true)
+        && !(is_shell_file_read(t) && !is_build_or_test_cmd(t) && !is_workspace_edit_cmd(t))
+        && classify_bash_for_closing(t).1
 }
 
 fn prog_and_args(words: &[String]) -> Option<(&str, &[String])> {
@@ -982,18 +1227,42 @@ fn in_word_list(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
 }
 
-/// True when one parsed shell segment mutates files; `count_redirect` controls
-/// whether a workspace output redirect alone counts as an edit (disabled for
-/// build/test log captures such as `cargo test > test.log`).
-fn segment_writes_workspace(raw: &str, unq: &str, include_cleanup: bool, count_redirect: bool) -> bool {
-    const CLEANUP_PROGS: &str = "rm rmdir mkdir touch chmod chown ln truncate";
-    const TARGET_PROGS: &str = "tee mv cp install dd";
-    const EDIT_GIT: &str = "apply revert cherry-pick merge rebase am commit";
-    const CLEANUP_GIT: &str = "checkout switch restore reset stash clean rm mv add";
+fn is_script_write(prog: &str, text: &str, include_cleanup: bool) -> bool {
     const PY_EDIT: &str = ".write_text( .write_bytes( shutil.copy shutil.move";
     const PY_CLEANUP: &str = "shutil. os.remove os.unlink os.rename os.replace os.makedirs .unlink( .mkdir( .rename(";
     const NODE_EDIT: &str = "writeFile appendFile createWriteStream cpSync copyFile";
     const NODE_CLEANUP: &str = "unlink renameSync mkdirSync rmSync";
+    if matches!(prog, "python" | "python3") {
+        let writes_open = text.contains("open(") && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| text.contains(m));
+        writes_open || PY_EDIT.split_whitespace().any(|m| text.contains(m)) || (include_cleanup && PY_CLEANUP.split_whitespace().any(|m| text.contains(m)))
+    } else if prog == "node" {
+        NODE_EDIT.split_whitespace().any(|m| text.contains(m)) || (include_cleanup && NODE_CLEANUP.split_whitespace().any(|m| text.contains(m)))
+    } else {
+        false
+    }
+}
+
+/// True when a shell segment's binary is a pure inspection/disassembly/search
+/// command whose output redirect (`>`) captures inspection output rather than
+/// authoring workspace code (used when `include_cleanup == false`).
+fn is_inspect_redirect_prog(prog: &str, args: &[String], unq: &str) -> bool {
+    const INSPECT_PROGS: &str = "objdump readelf nm strings hexdump xxd od file ls find rg grep head tail awk diff strace ltrace gdb";
+    const READONLY_GIT: &str = "log diff status show branch tag rev-parse describe shortlog blame ls-files grep cat-file";
+    let short_i = |a: &String| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i');
+    in_word_list(INSPECT_PROGS, prog)
+        || (prog == "cat" && !unq.contains("<<"))
+        || (prog == "sed" && !args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || short_i(a)))
+        || (prog == "git" && git_subcommand(args).is_some_and(|sub| in_word_list(READONLY_GIT, sub)))
+}
+
+/// True when one parsed shell segment mutates files; `count_redirect` controls
+/// whether a workspace output redirect alone counts as an edit (disabled for
+/// build/test log captures such as `cargo test > test.log`).
+fn segment_writes_workspace(raw: &str, unq: &str, body: &str, include_cleanup: bool, count_redirect: bool) -> bool {
+    const CLEANUP_PROGS: &str = "rm rmdir mkdir touch chmod chown ln truncate";
+    const TARGET_PROGS: &str = "tee mv cp install dd";
+    const EDIT_GIT: &str = "apply revert cherry-pick merge rebase am";
+    const CLEANUP_GIT: &str = "checkout switch restore reset stash clean rm mv add commit";
     let targets_ws = |prog: &str, args: &[String]| -> bool {
         if prog == "dd" {
             return args.iter().filter_map(|a| a.strip_prefix("of=")).any(|t| !is_non_ws_target(t));
@@ -1009,38 +1278,44 @@ fn segment_writes_workspace(raw: &str, unq: &str, include_cleanup: bool, count_r
         if prog == "tee" { paths.iter().any(|t| !is_non_ws_target(t)) } else { paths.last().is_some_and(|dst| !is_non_ws_target(dst)) }
     };
     let (words, ws_redirect) = parse_shell_segment(raw);
-    if count_redirect && ws_redirect {
+    let prog_args = prog_and_args(&words);
+    if count_redirect
+        && ws_redirect
+        && (include_cleanup || !prog_args.is_some_and(|(p, a)| is_inspect_redirect_prog(p, a, unq)))
+    {
         return true;
     }
-    let Some((prog, args)) = prog_and_args(&words) else { return false };
+    let Some((prog, args)) = prog_args else { return false };
     let short_i = |a: &String| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i');
     let git_match = |sub: &str| in_word_list(EDIT_GIT, sub) || (include_cleanup && in_word_list(CLEANUP_GIT, sub));
-    if prog == "patch"
+    prog == "patch"
         || (include_cleanup && in_word_list(CLEANUP_PROGS, prog))
         || (in_word_list(TARGET_PROGS, prog) && (include_cleanup || targets_ws(prog, args)))
         || (include_cleanup && prog == "cat" && unq.contains("<<"))
         || (prog == "sed" && args.iter().any(|a| a == "--in-place" || a.starts_with("--in-place=") || short_i(a)))
         || (prog == "perl" && args.iter().any(short_i))
         || (prog == "git" && git_subcommand(args).is_some_and(git_match))
-    {
-        return true;
-    }
-    if matches!(prog, "python" | "python3") {
-        let writes_open = raw.contains("open(") && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "'r+", "\"r+", "mode="].iter().any(|m| raw.contains(m));
-        if writes_open || PY_EDIT.split_whitespace().any(|m| raw.contains(m)) || (include_cleanup && PY_CLEANUP.split_whitespace().any(|m| raw.contains(m))) {
-            return true;
-        }
-    }
-    prog == "node" && (NODE_EDIT.split_whitespace().any(|m| raw.contains(m)) || (include_cleanup && NODE_CLEANUP.split_whitespace().any(|m| raw.contains(m))))
+        || is_script_write(prog, raw, include_cleanup)
+        || (unq.contains("<<") && !body.is_empty() && is_script_write(prog, body, include_cleanup))
 }
 
 /// True when a shell command mutates files; when `include_cleanup` is false
 /// (used for `has_edit` cliff gating), scratch cleanup (`rm`, `mkdir`, `touch`,
-/// `chmod`, `cp`/`mv`/`tee` targeting `/tmp` or `/dev`) does not count as authoring code.
+/// `chmod`, `cp`/`mv`/`tee` targeting `/tmp` or `/dev`) and pure inspection
+/// redirects (`objdump ... > out.asm`, `strings ... > s.txt`) do not count as authoring code.
 fn classify_write_cmd(cmd: &str, include_cleanup: bool) -> bool {
-    split_shell_segments(cmd)
-        .into_iter()
-        .any(|(raw, unq)| segment_writes_workspace(&raw, &unq, include_cleanup, true))
+    for (line, body) in split_heredoc_lines(cmd) {
+        for (raw, unq) in split_shell_segments(&line) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if segment_writes_workspace(&raw, &unq, &body, include_cleanup, true) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn is_workspace_write_cmd(cmd: &str) -> bool { classify_write_cmd(cmd, true) }
@@ -1051,19 +1326,23 @@ pub(crate) fn is_workspace_edit_cmd(cmd: &str) -> bool { classify_write_cmd(cmd,
 fn split_heredoc_lines(cmd: &str) -> Vec<(String, String)> {
     let mut pending: std::collections::VecDeque<(String, bool)> = std::collections::VecDeque::new();
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut quote: Option<char> = None;
     for line in cmd.lines() {
-        if let Some((delim, strip_tabs)) = pending.front() {
-            let trimmed = if *strip_tabs { line.trim_start_matches('\t') } else { line };
-            if trimmed == delim {
-                pending.pop_front();
-            } else if let Some((_, body)) = out.last_mut() {
-                body.push_str(line);
-                body.push('\n');
+        if quote.is_none() {
+            if let Some((delim, strip_tabs)) = pending.front() {
+                let trimmed = if *strip_tabs { line.trim_start_matches('\t') } else { line };
+                if trimmed == delim {
+                    pending.pop_front();
+                } else if let Some((_, body)) = out.last_mut() {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                continue;
             }
-            continue;
         }
+        let continuing = quote.is_some();
         let chars: Vec<char> = line.chars().collect();
-        let (mut i, mut quote) = (0usize, None::<char>);
+        let mut i = 0usize;
         while i < chars.len() {
             let c = chars[i];
             if let Some(q) = quote {
@@ -1107,7 +1386,14 @@ fn split_heredoc_lines(cmd: &str) -> Vec<(String, String)> {
             }
             i += 1;
         }
-        out.push((line.to_string(), String::new()));
+        if continuing {
+            if let Some((prev, _)) = out.last_mut() {
+                prev.push('\n');
+                prev.push_str(line);
+            }
+        } else {
+            out.push((line.to_string(), String::new()));
+        }
     }
     out
 }
@@ -1151,23 +1437,16 @@ pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool) {
             let build_test = is_build_or_test_cmd(&raw);
             let piped_log_tee = op == ShellOp::Pipe && pipe_is_build_test && prog == Some("tee");
             pipe_is_build_test |= build_test;
-            let heredoc_script_edit = !body.is_empty()
-                && unq.contains("<<")
-                && prog.is_some_and(|p| {
-                    matches!(p, "python" | "python3" | "node")
-                        && is_workspace_edit_cmd(&format!("{p} {}", body.replace(['\n', ';', '|', '&'], " ")))
-                });
-            let seg_edits = heredoc_script_edit
-                || if build_test {
-                    // Build/test commands redirecting output (`cargo test > test.log`,
-                    // `pytest 2>&1 > out.log`) capture logs rather than editing source.
-                    segment_writes_workspace(&raw, &unq, false, false)
-                } else if piped_log_tee {
-                    // `cargo test 2>&1 | tee test.log` captures test output rather than editing source.
-                    false
-                } else {
-                    segment_writes_workspace(&raw, &unq, false, true)
-                };
+            let seg_edits = if build_test {
+                // Build/test commands redirecting output (`cargo test > test.log`,
+                // `pytest 2>&1 > out.log`) capture logs rather than editing source.
+                segment_writes_workspace(&raw, &unq, &body, false, false)
+            } else if piped_log_tee {
+                // `cargo test 2>&1 | tee test.log` captures test output rather than editing source.
+                false
+            } else {
+                segment_writes_workspace(&raw, &unq, &body, false, true)
+            };
             if seg_edits {
                 edited = true;
                 checked = false;
@@ -1246,7 +1525,39 @@ pub(crate) fn is_non_failfast_check(cmd: &str) -> bool {
     false
 }
 
-fn is_build_or_test_cmd(cmd: &str) -> bool {
+/// True when a shell command contains a foreground `sleep` of 30 seconds or longer.
+pub(crate) fn has_long_sleep_cmd(cmd: &str) -> bool {
+    let parse_secs = |arg: &str| -> Option<f64> {
+        let (num, mult) = match arg.as_bytes().last() {
+            Some(b's') => (&arg[..arg.len() - 1], 1.0),
+            Some(b'm') => (&arg[..arg.len() - 1], 60.0),
+            Some(b'h') => (&arg[..arg.len() - 1], 3600.0),
+            Some(b'd') => (&arg[..arg.len() - 1], 86400.0),
+            _ => (arg, 1.0),
+        };
+        num.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v * mult)
+    };
+    for (line, _) in split_heredoc_lines(cmd) {
+        for (raw, _) in split_shell_segments(&line) {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') { continue; }
+            let (words, _) = parse_shell_segment(&raw);
+            let skip = words.iter().take_while(|w| matches!(w.as_str(), "do" | "then" | "else" | "if" | "while" | "until" | "!" | "{")).count();
+            let Some((prog, args)) = prog_and_args(&words[skip..]) else { continue };
+            if prog == "sleep" && !args.is_empty() && args.last().map(String::as_str) != Some("&") {
+                let mut total = 0.0;
+                let mut ok = true;
+                for a in args {
+                    match parse_secs(a) { Some(s) => total += s, None => { ok = false; break; } }
+                }
+                if ok && total >= 30.0 { return true; }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_build_or_test_cmd(cmd: &str) -> bool {
     const BUILD_PROGS: &str = "cargo rustc make cmake ninja npm yarn pnpm bun pytest go mvn gradle pip pip3 uv poetry docker gcc g++ clang cc ctest tox";
     const PY_MODS: &str = "pytest unittest pip build venv";
     for (raw, _) in split_shell_segments(cmd) {
@@ -1260,6 +1571,96 @@ fn is_build_or_test_cmd(cmd: &str) -> bool {
         }
     }
     false
+}
+
+fn is_clean_check_cmd(cmd: &str) -> bool {
+    is_build_or_test_cmd(cmd)
+        || split_heredoc_lines(cmd).into_iter().any(|(line, _)| {
+            split_shell_segments(&line).into_iter().any(|(raw, _)| {
+                let (words, ws_redirect) = parse_shell_segment(&raw);
+                !ws_redirect
+                    && prog_and_args(&words).is_some_and(|(prog, args)| {
+                        prog == "git" && matches!(git_subcommand(args), Some("diff" | "status"))
+                    })
+            })
+        })
+}
+
+/// Extract the target file basename of a read-only file-inspection bash command
+/// (used by the micro-slice spin breaker to detect repeated small inspections of
+/// the same file without editing or running tests).
+pub(crate) fn inspect_bash_target(cmd: &str) -> Option<String> {
+    if is_workspace_write_cmd(cmd) || is_build_or_test_cmd(cmd) {
+        return None;
+    }
+    if !(is_inspect_cmd(cmd, true) || is_shell_file_read(cmd)) {
+        return None;
+    }
+    let norm_base = |raw: &str| -> Option<String> {
+        let cleaned = raw.trim().trim_matches(|c| matches!(c, '\'' | '"')).trim_end_matches('/');
+        if cleaned.is_empty() || matches!(cleaned, "-" | "." | "..") {
+            return None;
+        }
+        Path::new(cleaned)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
+            .map(str::to_string)
+    };
+    for (raw, _) in split_shell_segments(cmd) {
+        let (words, _) = parse_shell_segment(&raw);
+        let Some((prog, args)) = prog_and_args(&words) else { continue };
+        let takes_pattern = matches!(prog, "sed" | "awk" | "grep" | "rg");
+        let is_file_prog = takes_pattern
+            || matches!(
+                prog,
+                "cat" | "head" | "tail" | "nl" | "less" | "more" | "objdump" | "readelf" | "nm" | "strings" | "hexdump" | "xxd" | "od"
+            );
+        if !is_file_prog {
+            continue;
+        }
+        let mut has_expr = false;
+        let mut seen_positional = 0usize;
+        let mut i = 0;
+        let mut after_dd = false;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if !after_dd && a == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if !after_dd && a.starts_with('-') && a.len() > 1 {
+                if takes_pattern && matches!(a, "-e" | "-f" | "--regexp" | "--file") {
+                    has_expr = true;
+                    i += 2;
+                    continue;
+                }
+                let takes_val = match a {
+                    "-n" | "--lines" | "-c" | "--bytes" => matches!(prog, "head" | "tail"),
+                    "-b" | "-s" | "-w" | "-j" | "-N" | "-t" | "-A" | "-B" | "-C" | "-m" | "-g"
+                    | "--max-count" | "--glob" | "--start-address" | "--stop-address" => true,
+                    _ => false,
+                };
+                if takes_val {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            seen_positional += 1;
+            if takes_pattern && !has_expr && seen_positional == 1 {
+                i += 1;
+                continue;
+            }
+            if let Some(base) = norm_base(a) {
+                return Some(base);
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 /// True for read-only exploration tool calls (used for dropped-read counting
@@ -1279,8 +1680,11 @@ fn is_shell_file_read(cmd: &str) -> bool {
     split_shell_segments(cmd).into_iter().any(|(raw, _)| {
         let (words, _) = parse_shell_segment(&raw);
         let Some((prog, args)) = prog_and_args(&words) else { return false };
-        matches!(prog, "cat" | "head" | "tail" | "nl" | "less" | "more")
-            || (prog == "sed" && args.iter().any(|a| a == "-n" || a == "--quiet" || a == "--silent"))
+        matches!(
+            prog,
+            "cat" | "head" | "tail" | "nl" | "less" | "more"
+                | "objdump" | "readelf" | "nm" | "strings" | "grep" | "rg" | "awk"
+        ) || (prog == "sed" && args.iter().any(|a| a == "-n" || a == "--quiet" || a == "--silent"))
     })
 }
 
@@ -1325,6 +1729,7 @@ pub(crate) fn reset_due(
     re_read: usize,
     extra_reqs: f64,
     mean_output: f64,
+    summary_output: f64,
 ) -> bool {
     if !prices.is_valid() {
         return false;
@@ -1336,9 +1741,13 @@ pub(crate) fn reset_due(
         return false;
     }
     let cached_pinned = if pinned >= 1_024 { pinned } else { 0 };
-    let summary = context as f64 * prices.cached_input * m
-        + 250.0 * prices.new_input() * m
-        + CLIFF_SUMMARY_OUTPUT * prices.output;
+    let summary = if summary_output > 0.0 {
+        context as f64 * prices.cached_input * m
+            + 250.0 * prices.new_input() * m
+            + summary_output * prices.output
+    } else {
+        0.0
+    };
     let rebuild_cost = rebuilt.saturating_sub(cached_pinned) as f64
         * (prices.new_input() - prices.cached_input).max(0.0)
         * m_after
@@ -1346,15 +1755,20 @@ pub(crate) fn reset_due(
     let extra = extra_reqs
         * ((rebuilt as f64 + re_read as f64 * 0.5) * prices.cached_input * m_after
             + mean_output * prices.output);
-    rent >= summary + rebuild_cost + extra
+    let total_cost = summary + rebuild_cost + extra;
+    let r_cw = if prices.cached_input > 0.0 { prices.new_input() / prices.cached_input } else { 1.0 };
+    let max_be = CLIFF_MAX_BREAKEVEN_TURNS.max((r_cw * 0.55).min(25.0));
+    total_cost / gain <= max_be && rent >= total_cost
 }
 
 #[derive(Default)]
 struct CliffAftermath {
     pre_mean_growth: usize,
+    rounds: u32,
     reqs: u32,
     growth: usize,
     awaiting_first_prompt: bool,
+    prev_readonly: bool,
 }
 
 /// Turn-scoped compaction state: soft-cut waits, reset counts, pre-edit room,
@@ -1374,9 +1788,13 @@ pub(crate) struct TurnCompaction {
     pending_round: bool,
     round_executed: bool,
     round_failed: bool,
+    round_edited: bool,
+    round_clean_check: bool,
+    last_round_clean_check: bool,
     consec_fail_rounds: u8,
     cooldown: u32,
     since_cut: u32,
+    edited_since_cut: bool,
     rapid_refills: u8,
     cut_refill_counted: bool,
     last_rebuilt: usize,
@@ -1457,18 +1875,16 @@ impl TurnCompaction {
                 .sum();
             let irreducible = pinned_est + DIGEST_NOTE_ALLOWANCE_TOKENS + tail_est;
             let q = to_real(cut_target(before, cliff_keep, schema_tokens, messages, estimate).max(irreducible), real_factor);
-            let (a, e) = match self.learned {
-                Some(pair) => pair,
-                None => {
-                    let d = to_real(dropped_reads(messages, estimate), real_factor);
-                    let a = (d as f64 * CLIFF_REREAD_PRIOR).round() as usize;
-                    (a, a as f64 / self.mean_growth().max(500.0))
-                }
-            };
+            let d = to_real(dropped_reads(messages, estimate), real_factor);
+            let a_prior = (d as f64 * CLIFF_REREAD_PRIOR).round() as usize;
+            let e_prior = a_prior as f64 / self.mean_growth().max(500.0);
+            let live = self.aftermath.as_ref().map(|af| (af.growth, af.reqs as f64));
+            let (a, e) = [self.learned, live].into_iter().flatten().fold((a_prior, e_prior), |(a, e), (la, le)| (a.max(la), e.max(le)));
             (self.last_rebuilt, self.last_a) = (q, a);
+            let min_tokens = cliff_min_tokens(&prices);
             let tier_due = prices.long_above.is_some_and(|tier| {
                 let headroom = (self.mean_growth().round() as usize).clamp(4_000, 16_000) + 1_024;
-                tier > CLIFF_MIN_TOKENS
+                tier > min_tokens
                     && prices.tier_mult(tier.saturating_add(1)) > 1.0
                     && self.tier_resets < MAX_TIER_RESETS
                     && c.saturating_add(headroom) >= tier
@@ -1477,16 +1893,17 @@ impl TurnCompaction {
                     && self.cooldown <= CLIFF_COOLDOWN_REQS - 2
             });
             let breaker_open = self.rapid_refills >= 2;
-            let relief = settings.compaction_max_resets.is_none()
-                && self.priced_resets < DEFAULT_MAX_PRICED_RESETS * 2
-                && self.since_cut >= CLIFF_COOLDOWN_REQS * 3
-                && c >= CLIFF_MIN_TOKENS * 2;
+            let emergency = self.priced_resets >= max_resets
+                && self.priced_resets < max_resets.saturating_add(3)
+                && c >= (min_tokens * 2).max(160_000);
+            let under_cap = self.priced_resets < max_resets && c >= min_tokens;
             let rent_due = !breaker_open
-                && ((self.priced_resets < max_resets && c >= CLIFF_MIN_TOKENS) || relief)
+                && !self.last_round_clean_check
+                && (under_cap || emergency)
                 && self.has_edit
                 && self.cooldown == 0
-                && (self.consec_fail_rounds == 0 || self.consec_fail_rounds >= 3 || c >= CLIFF_MIN_TOKENS * 2)
-                && reset_due(&prices, self.rent, c, q, pinned, a, e, self.mean_output());
+                && (self.consec_fail_rounds == 0 || self.consec_fail_rounds >= 3 || c >= min_tokens * 2)
+                && reset_due(&prices, self.rent, c, q, pinned, a, e, self.mean_output(), CLIFF_SUMMARY_OUTPUT);
             if (tier_due || rent_due) && !self.in_cut_retry && self.soft_spent.is_none() && before > 1 && can_prune(messages) {
                 self.tier_cut_pending = tier_due;
                 return (trigger.min(before - 1), cliff_keep, true);
@@ -1504,7 +1921,8 @@ impl TurnCompaction {
     ) {
         self.has_edit |= edited;
         let active = !self.in_cut_retry && !tool_calls.is_empty();
-        (self.pending_rent, self.pending_round, self.round_executed, self.round_failed) = (0.0, active, false, false);
+        (self.pending_rent, self.pending_round, self.round_executed, self.round_failed, self.round_edited, self.round_clean_check) =
+            (0.0, active, false, false, false, false);
         let mut step_growth = 0usize;
         if let Some(u) = usage {
             let pt = u.prompt_tokens as usize;
@@ -1516,10 +1934,16 @@ impl TurnCompaction {
             self.prev_prompt = Some(pt);
             self.reqs = self.reqs.saturating_add(1);
             self.total_output = self.total_output.saturating_add(u.output_tokens as usize);
+            let min_tokens = prices.map_or(CLIFF_MIN_TOKENS, |p| cliff_min_tokens(&p));
             if self.priced_resets > 0 && pt > 0 {
-                if pt >= CLIFF_MIN_TOKENS && self.since_cut <= 3 && !self.cut_refill_counted {
+                if pt >= min_tokens
+                    && !self.cut_refill_counted
+                    && (self.since_cut <= 3 || (self.since_cut <= 12 && !self.edited_since_cut))
+                {
                     (self.cut_refill_counted, self.rapid_refills) = (true, self.rapid_refills.saturating_add(1));
-                } else if self.since_cut >= 4 && (pt < CLIFF_MIN_TOKENS || !self.cut_refill_counted) {
+                } else if (self.since_cut >= 13 || (self.since_cut >= 4 && self.edited_since_cut))
+                    && (pt < min_tokens || !self.cut_refill_counted)
+                {
                     self.rapid_refills = 0;
                 }
             }
@@ -1533,14 +1957,20 @@ impl TurnCompaction {
         if let Some(mut af) = active.then(|| self.aftermath.take()).flatten() {
             if af.awaiting_first_prompt {
                 af.awaiting_first_prompt = false;
-            } else {
+            } else if af.prev_readonly {
                 af.growth = af.growth.saturating_add(step_growth.saturating_sub(af.pre_mean_growth));
             }
-            if tool_calls.iter().all(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments)) {
+            let any_readonly = tool_calls.iter().any(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments));
+            let all_readonly = tool_calls.iter().all(|c| is_readonly_tool_call(&c.function.name, &c.function.arguments));
+            af.prev_readonly = any_readonly;
+            af.rounds = af.rounds.saturating_add(1);
+            if all_readonly {
                 af.reqs = af.reqs.saturating_add(1);
-                self.aftermath = Some(af);
-            } else {
+            }
+            if af.rounds >= CLIFF_COOLDOWN_REQS {
                 self.learned = Some((af.growth, af.reqs as f64));
+            } else {
+                self.aftermath = Some(af);
             }
         }
     }
@@ -1558,8 +1988,12 @@ impl TurnCompaction {
         self.round_failed |= !ok;
         self.settle_pending();
         let file_edit = ok && matches!(name, "edit_file" | "write_file");
-        self.has_edit |= file_edit
-            || (ok && name == "bash" && args.get("command").and_then(Value::as_str).is_some_and(is_workspace_edit_cmd));
+        let cmd = (name == "bash").then(|| args.get("command").and_then(Value::as_str)).flatten();
+        let ws_edit = file_edit || (ok && cmd.is_some_and(is_workspace_edit_cmd));
+        self.has_edit |= ws_edit;
+        self.edited_since_cut |= ws_edit;
+        self.round_edited |= ws_edit;
+        self.round_clean_check |= ok && cmd.is_some_and(is_clean_check_cmd);
         file_edit
     }
 
@@ -1567,18 +2001,21 @@ impl TurnCompaction {
     pub fn end_round(&mut self, batch_executed: bool, batch_failed: bool) {
         let executed = std::mem::take(&mut self.round_executed) || batch_executed;
         let failed = std::mem::take(&mut self.round_failed) || batch_failed;
+        let round_edited = std::mem::take(&mut self.round_edited);
+        let round_clean_check = std::mem::take(&mut self.round_clean_check);
         if !executed {
             return;
         }
         self.settle_pending();
         self.since_cut = self.since_cut.saturating_add(1);
         self.consec_fail_rounds = if failed { self.consec_fail_rounds.saturating_add(1) } else { 0 };
+        self.last_round_clean_check = self.has_edit && !failed && !round_edited && round_clean_check;
     }
 
     pub fn on_cut(&mut self, forced: bool, cliff: bool) {
         (self.soft_spent, self.prev_prompt) = (None, None);
         (self.rent, self.pending_rent, self.pending_round, self.cooldown) = (0.0, 0.0, false, CLIFF_COOLDOWN_REQS);
-        (self.since_cut, self.cut_refill_counted) = (0, false);
+        (self.since_cut, self.cut_refill_counted, self.edited_since_cut, self.last_round_clean_check) = (0, false, false, false);
         let tier_cut = std::mem::take(&mut self.tier_cut_pending);
         if cliff {
             if tier_cut {
@@ -1587,7 +2024,14 @@ impl TurnCompaction {
                 self.priced_resets = self.priced_resets.saturating_add(1);
             }
             let pre_mean_growth = self.mean_growth().round() as usize;
-            self.aftermath = Some(CliffAftermath { pre_mean_growth, reqs: 0, growth: 0, awaiting_first_prompt: true });
+            self.aftermath = Some(CliffAftermath {
+                pre_mean_growth,
+                rounds: 0,
+                reqs: 0,
+                growth: 0,
+                awaiting_first_prompt: true,
+                prev_readonly: false,
+            });
         } else if !forced {
             self.resets = self.resets.saturating_add(1);
         }
@@ -1804,7 +2248,124 @@ fn prune_transcript(
             messages[head] = ChatMessage::note(digest.format(None, None));
         }
     }
+    elide_superseded_tail_outputs(&mut messages[head + 1..]);
     Some(digest)
+}
+
+const SUPERSEDED_ELIDE_MIN_BYTES: usize = 256;
+
+fn norm_tail_path(path: &str) -> String {
+    let mut s = path.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let s = s.trim_end_matches('/');
+    if s.is_empty() { ".".to_string() } else { s.to_string() }
+}
+
+fn looks_like_edit_error(res: &str) -> bool {
+    let first = res.lines().next().unwrap_or("").trim();
+    first.is_empty()
+        || "Not run:|invalid JSON|cannot |missing |path |error|Error|permission |tool |old_string|This session is read-only|blocked|denied"
+            .split('|')
+            .any(|p| first.starts_with(p))
+}
+
+/// Replace earlier superseded read/list/grep tool results in the kept post-cut tail
+/// with a 1-line stub. Runs only right after a cut (where KV cache past `pinned_head`
+/// is already invalidated), shrinking the rebuilt tail with zero extra cache breaks.
+/// Only strictly later assistant turns supersede earlier ones (parallel calls in one batch do not).
+fn elide_superseded_tail_outputs(tail: &mut [ChatMessage]) {
+    use std::collections::HashSet;
+    let mut calls: HashMap<String, (usize, String, Value)> = HashMap::new();
+    let mut tool_entries: Vec<(usize, usize, String, Value)> = Vec::new();
+    for (idx, msg) in tail.iter().enumerate() {
+        if msg.role == "assistant" {
+            for call in msg.tool_calls.iter().flatten() {
+                if let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) {
+                    calls.insert(call.id.clone(), (idx, call.function.name.clone(), args));
+                }
+            }
+        } else if msg.role == "tool" {
+            if let Some((turn_idx, name, args)) = msg.tool_call_id.as_deref().and_then(|id| calls.get(id)) {
+                tool_entries.push((idx, *turn_idx, name.clone(), args.clone()));
+            }
+        }
+    }
+    let mut edited_paths: HashSet<String> = HashSet::new();
+    let mut read_slices: HashSet<(String, Option<u64>, Option<u64>)> = HashSet::new();
+    let mut listed_paths: HashSet<String> = HashSet::new();
+    let mut greps: HashSet<(String, String, String)> = HashSet::new();
+    let mut end = tool_entries.len();
+    while end > 0 {
+        let turn_idx = tool_entries[end - 1].1;
+        let mut start = end - 1;
+        while start > 0 && tool_entries[start - 1].1 == turn_idx {
+            start -= 1;
+        }
+        let mut add_edits = Vec::new();
+        let mut add_reads = Vec::new();
+        let mut add_lists = Vec::new();
+        let mut add_greps = Vec::new();
+        for (idx, _, name, args) in &tool_entries[start..end] {
+            let msg = &mut tail[*idx];
+            let (eligible, edit_err, read_err) = {
+                let content = msg.content.as_deref().unwrap_or("");
+                (
+                    msg.images.is_none() && content.len() > SUPERSEDED_ELIDE_MIN_BYTES,
+                    looks_like_edit_error(content),
+                    looks_like_read_error(content),
+                )
+            };
+            let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            match name.as_str() {
+                "edit_file" | "write_file" => {
+                    if !raw_path.is_empty() && !edit_err {
+                        add_edits.push(norm_tail_path(raw_path));
+                    }
+                }
+                "read_file" if !raw_path.is_empty() => {
+                    let norm = norm_tail_path(raw_path);
+                    let key = (norm.clone(), args.get("offset").and_then(Value::as_u64), args.get("limit").and_then(Value::as_u64));
+                    if eligible && (edited_paths.contains(&norm) || read_slices.contains(&key)) {
+                        msg.content = Some(format!("[superseded in kept tail by later read/edit of {raw_path}]"));
+                    }
+                    if !read_err {
+                        add_reads.push(key);
+                    }
+                }
+                "list_dir" => {
+                    let label = if raw_path.is_empty() { "." } else { raw_path };
+                    let norm = norm_tail_path(label);
+                    if eligible && (edited_paths.contains(&norm) || listed_paths.contains(&norm)) {
+                        msg.content = Some(format!("[superseded in kept tail by later read/edit of {label}]"));
+                    }
+                    if !read_err {
+                        add_lists.push(norm);
+                    }
+                }
+                "grep" => {
+                    let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+                    let glob = args.get("glob").and_then(Value::as_str).unwrap_or("");
+                    let norm = if raw_path.is_empty() { String::new() } else { norm_tail_path(raw_path) };
+                    let key = (pat.to_string(), norm.clone(), glob.to_string());
+                    let label = if raw_path.is_empty() { "." } else { raw_path };
+                    if eligible && ((!norm.is_empty() && edited_paths.contains(&norm)) || greps.contains(&key)) {
+                        msg.content = Some(format!("[superseded in kept tail by later read/edit of {label}]"));
+                    }
+                    if !read_err {
+                        add_greps.push(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        edited_paths.extend(add_edits);
+        read_slices.extend(add_reads);
+        listed_paths.extend(add_lists);
+        greps.extend(add_greps);
+        end = start;
+    }
 }
 
 #[cfg(test)]
@@ -2664,7 +3225,7 @@ pub(crate) mod tests {
 
     /// Exchange `i`: one call and its result, `len` bytes unique to `i`.
     fn exchange(i: usize, len: usize) -> [ChatMessage; 2] {
-        let mut call = assistant_with_tools("read_file", r#"{"path":"src/lib.rs"}"#);
+        let mut call = assistant_with_tools("read_file", &format!(r#"{{"path":"src/lib.rs","offset":{}}}"#, i + 1));
         call.tool_calls.as_mut().unwrap()[0].id = format!("call_{i}");
         [call, ChatMessage::tool(format!("call_{i}"), format!("{i:06}{}", "r".repeat(len.saturating_sub(6))))]
     }
@@ -3532,32 +4093,56 @@ pub(crate) mod tests {
     #[test]
     fn reset_due_handles_pricing_tiers_and_invalid_prices() {
         use crate::providers::Prices;
-        // 0.15 / 0.03 / 0.50: context 50,000, rebuilt 8,000, pinned 2,000 (cached), re_read 2,000, e = 1.0, o = 400.
-        // summary = 50,000 * 0.03 + 250 * 0.15 + 1,300 * 0.50 = 2,187.5;
-        // rebuild = (8,000 - 2,000) * 0.12 + 2,000 * 0.15 = 1,020.0;
-        // extra = 1.0 * ((8,000 + 1,000) * 0.03 + 400 * 0.50) = 470.0; total = 3,677.5.
+        // 0.15 / 0.03 / 0.50 with summary_output = 900.0:
+        // context 80,000, rebuilt 16,000, pinned 2,000 (cached), re_read 2,000, e = 1.0, o = 400.
+        // summary = 80,000 * 0.03 + 250 * 0.15 + 900 * 0.50 = 2,400 + 37.5 + 450 = 2,887.5;
+        // rebuild = (16,000 - 2,000) * 0.12 + 2,000 * 0.15 = 1,980.0;
+        // extra = 1.0 * ((16,000 + 1,000) * 0.03 + 400 * 0.50) = 710.0; total = 5,577.5.
         let low = Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None };
-        assert!(!reset_due(&low, 3_677.0, 50_000, 8_000, 2_000, 2_000, 1.0, 400.0));
-        assert!(reset_due(&low, 3_678.0, 50_000, 8_000, 2_000, 2_000, 1.0, 400.0));
-        // Below 1,024 cache threshold, pinned prefix is not discounted (+240 rebuild -> total 3,917.5).
-        assert!(!reset_due(&low, 3_917.0, 50_000, 8_000, 900, 2_000, 1.0, 400.0));
-        assert!(reset_due(&low, 3_918.0, 50_000, 8_000, 900, 2_000, 1.0, 400.0));
-        // High input/cached ratio (0.28 / 0.028 / 0.42): context 50,000, rebuilt 8,000, pinned 0 ->
-        // summary = 1,400 + 70 + 546 = 2,016; rebuild = 8,000 * 0.252 = 2,016; total = 4,032.
+        assert!(!reset_due(&low, 5_577.0, 80_000, 16_000, 2_000, 2_000, 1.0, 400.0, CLIFF_SUMMARY_OUTPUT));
+        assert!(reset_due(&low, 5_578.0, 80_000, 16_000, 2_000, 2_000, 1.0, 400.0, CLIFF_SUMMARY_OUTPUT));
+        // Zero summary_output omits summary cost: total = 1,980 + 710 = 2,690.
+        assert!(!reset_due(&low, 2_689.0, 80_000, 16_000, 2_000, 2_000, 1.0, 400.0, 0.0));
+        assert!(reset_due(&low, 2_690.0, 80_000, 16_000, 2_000, 2_000, 1.0, 400.0, 0.0));
+        // Below 1,024 cache threshold, pinned prefix is not discounted (+240 rebuild -> total 5,817.5).
+        assert!(!reset_due(&low, 5_817.0, 80_000, 16_000, 900, 2_000, 1.0, 400.0, CLIFF_SUMMARY_OUTPUT));
+        assert!(reset_due(&low, 5_818.0, 80_000, 16_000, 900, 2_000, 1.0, 400.0, CLIFF_SUMMARY_OUTPUT));
+        // High input/cached ratio (0.28 / 0.028 / 0.42): context 80,000, rebuilt 16,000, pinned 0 ->
+        // summary = 2,240 + 70 + 378 = 2,688; rebuild = 16,000 * 0.252 = 4,032; total = 6,720.
         let high_ratio = Prices { input: 0.28, cached_input: 0.028, output: 0.42, cache_write: None, long_above: None, long_multiplier: None };
-        assert!(!reset_due(&high_ratio, 4_031.0, 50_000, 8_000, 0, 0, 0.0, 0.0));
-        assert!(reset_due(&high_ratio, 4_033.0, 50_000, 8_000, 0, 0, 0.0, 0.0));
+        assert!(!reset_due(&high_ratio, 6_719.0, 80_000, 16_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
+        assert!(reset_due(&high_ratio, 6_721.0, 80_000, 16_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
+        // Scale-invariant cliff floor: clamp(round(55_000 + 2_500 * r_cw + 1_200 * r_out), 80_000, 160_000).
+        let floor_only = Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: None, long_above: None, long_multiplier: None };
+        assert_eq!(cliff_min_tokens(&floor_only), 80_000);
+        assert_eq!(cliff_min_tokens(&low), 87_500); // GLM ($0.15/$0.03/$0.50): r_cw=5, r_out=50/3
+        let deepseek_modal = Prices { input: 0.30, cached_input: 0.03, output: 1.20, cache_write: None, long_above: None, long_multiplier: None };
+        assert_eq!(cliff_min_tokens(&deepseek_modal), 128_000); // DeepSeek Modal: r_cw=10, r_out=40
+        let deepseek = Prices { input: 0.30, cached_input: 0.007, output: 1.20, cache_write: None, long_above: None, long_multiplier: None };
+        assert_eq!(cliff_min_tokens(&deepseek), 160_000); // DeepSeek Board: clamped to 160,000
+        let luna = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
+        assert_eq!(cliff_min_tokens(&luna), 146_250); // Luna ($0.10/$0.01/$0.125/$0.50): r_cw=12.5, r_out=50
+        let scaled_luna = Prices { input: luna.input * 100.0, cached_input: luna.cached_input * 100.0, output: luna.output * 100.0, cache_write: luna.cache_write.map(|c| c * 100.0), ..luna };
+        assert_eq!(cliff_min_tokens(&scaled_luna), cliff_min_tokens(&luna));
+        // Break-even horizon cap: 10.0 on GLM/Luna/Claude, scaling up to min(25.0, r_cw * 0.55) on DeepSeek.
+        assert!(!reset_due(&low, 1_000_000.0, 50_000, 40_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
+        let edge = Prices { input: 0.11, cached_input: 0.01, output: 0.0, cache_write: None, long_above: None, long_multiplier: None };
+        assert!(reset_due(&edge, 3_000.0, 60_000, 30_000, 0, 0, 0.0, 0.0, 0.0));
+        assert!(!reset_due(&edge, 999_999.0, 59_999, 30_000, 0, 0, 0.0, 0.0, 0.0));
+        assert!(reset_due(&deepseek, 12_000.0, 125_000, 20_000, 3_000, 5_000, 2.0, 1_000.0, CLIFF_SUMMARY_OUTPUT));
+        assert!(!reset_due(&deepseek, 999_999.0, 80_000, 30_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
         // Long-context tier multiplier above `long_above` (2.0 / 0.5 / 12.0, cache_write 2.5, long_above 200k, 2x).
         let tiered = Prices { input: 2.0, cached_input: 0.5, output: 12.0, cache_write: Some(2.5), long_above: Some(200_000), long_multiplier: Some(2.0) };
-        // At 150k (m=1, m_after=1): summary = 75k + 625 + 15,600 = 91,225; rebuild = (10k - 2k) * 2.0 = 16k; total = 107,225.
-        // At 250k (m=2, m_after=1): summary = 250k + 1,250 + 15,600 = 266,850; rebuild uses m_after=1 -> 16k; total = 282,850.
-        assert!(reset_due(&tiered, 107_226.0, 150_000, 10_000, 2_000, 0, 0.0, 0.0));
-        assert!(!reset_due(&tiered, 282_849.0, 250_000, 10_000, 2_000, 0, 0.0, 0.0));
-        assert!(reset_due(&tiered, 282_851.0, 250_000, 10_000, 2_000, 0, 0.0, 0.0));
+        // At 150k (m=1, m_after=1): summary = 75k + 625 + 10,800 = 86,425; rebuild = (10k - 2k) * 2.0 = 16k; total = 102,425.
+        // At 250k (m=2, m_after=1): summary = 250k + 1,250 + 10,800 = 262,050; rebuild = 16k; total = 278,050.
+        assert!(reset_due(&tiered, 102_426.0, 150_000, 10_000, 2_000, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
+        assert!(!reset_due(&tiered, 278_049.0, 250_000, 10_000, 2_000, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
+        assert!(reset_due(&tiered, 278_051.0, 250_000, 10_000, 2_000, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
         // No gain when rebuilt + re_read covers context, and invalid prices never fire.
-        assert!(!reset_due(&low, 999_999.0, 10_000, 8_000, 0, 2_000, 0.0, 0.0));
+        assert!(!reset_due(&low, 999_999.0, 10_000, 8_000, 0, 2_000, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
         let free_cache = Prices { cached_input: 0.0, ..low };
-        assert!(!reset_due(&free_cache, 999_999.0, 50_000, 8_000, 0, 0, 0.0, 0.0));
+        assert!(!reset_due(&free_cache, 999_999.0, 80_000, 16_000, 0, 0, 0.0, 0.0, CLIFF_SUMMARY_OUTPUT));
+        assert_eq!(cliff_min_tokens(&free_cache), 80_000);
     }
 
     #[test]
@@ -3651,14 +4236,55 @@ pub(crate) mod tests {
             "dd if=in.bin \"of=/tmp/out.bin\" bs=1 count=4",
             "cat <<EOF\nhello\nEOF",
             "cat > /tmp/probe.py <<'EOF'\nprint(1)\nEOF",
+            "cat > /tmp/sim.c <<'EOF'\nint x = a > b;\nEOF",
+            "cat > /var/tmp/sim.c <<'EOF'\nif (a > b) { x = 1; }\nEOF",
+            "python3 - <<'EOF'\nprint(a > b)\nEOF",
             "exec 3<>/tmp/state.txt",
             "git checkout -- a.txt",
+            "git commit -m 'save work'",
+            "git add -A && git commit -m 'save work'",
+            // Pure inspection/disassembly/search redirects must NOT falsely arm has_edit.
+            "objdump -d bin > main.asm",
+            "strings bin > s.txt",
+            "readelf -s bin > syms.txt",
+            "nm bin > nm.txt",
+            "hexdump -C bin > hex.txt",
+            "xxd bin > hex.txt",
+            "od -tx1 bin > od.txt",
+            "file bin > f.txt",
+            "ls -la > files.txt",
+            "find . -name '*.c' > list.txt",
+            "rg foo src/ > hits.txt",
+            "grep bar src/a.c > hits.txt",
+            "cat a.txt > copy.txt",
+            "head -n 50 a.txt > h.txt",
+            "tail -n 50 a.txt > t.txt",
+            "awk '{print $1}' a.txt > cols.txt",
+            "diff a.txt b.txt > d.diff",
+            "strace ./bin > trace.txt",
+            "ltrace ./bin > ltrace.txt",
+            "gdb -batch -ex disas ./bin > disas.txt",
+            "sed -n '1,50p' a.c > slice.c",
+            "git log -n 10 > log.txt",
+            "git diff > patch.diff",
+            "git status > st.txt",
+            "git show HEAD > show.txt",
         ] {
-            assert!(!is_workspace_edit_cmd(non_edit_cleanup), "cleanup must not set has_edit: {non_edit_cleanup}");
+            assert!(!is_workspace_edit_cmd(non_edit_cleanup), "cleanup/inspect redirect must not set has_edit: {non_edit_cleanup}");
         }
+        assert!(is_workspace_write_cmd("git commit -m 'save work'"));
+        assert!(!is_readonly_tool_call("bash", r#"{"command":"git commit -m 'save work'"}"#));
+        assert!(!classify_bash_for_closing("git commit -m 'save work'").0);
+        assert!(!classify_bash_for_closing("git add -A && git commit -m 'save work'").0);
+        assert_eq!(classify_bash_for_closing("cargo test && git commit -m 'save work'"), (false, true));
+        assert_eq!(classify_bash_for_closing("git apply fix.patch"), (true, false));
         for real_edit in [
             "echo hi > out.txt",
+            "echo 'x=1' > app.py",
             "echo hi > \"out file.txt\"",
+            "printf 'fn main() {}' > foo.rs",
+            "python3 gen.py > out.json",
+            "cat <<'EOF' > app.py\nx = 1\nEOF",
             "exec 3<>state.txt",
             "cp /tmp/ref.ppm out.ppm",
             "cp /tmp/ref.ppm \"out file.ppm\"",
@@ -3673,7 +4299,10 @@ pub(crate) mod tests {
             "patch -p1 < fix.patch",
             "git apply fix.patch",
             "python3 -c \"open('a.txt', 'w').write('x')\"",
+            "python3 -c \"\nopen('a.txt', 'w').write('x')\n\"",
+            "python3 - <<'EOF'\nopen('a.txt', 'w').write('x')\nEOF",
             "node -e \"require('fs').cpSync('/tmp/new.rs', 'src/lib.rs')\"",
+            "node - <<'EOF'\nrequire('fs').writeFileSync('a.txt', 'x')\nEOF",
         ] {
             assert!(is_workspace_edit_cmd(real_edit), "real edit must set has_edit: {real_edit}");
         }
@@ -3742,6 +4371,9 @@ pub(crate) mod tests {
         let mut messages = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
         messages.extend(make("read_file", r#"{"path":"a.rs"}"#, "c1", 400));
         messages.extend(make("bash", r#"{"command":"sed -n '1,30p' b.rs"}"#, "c2", 800));
+        messages.extend(make("bash", r#"{"command":"objdump -d app > /tmp/dis.txt"}"#, "c_obj", 600));
+        messages.extend(make("bash", r#"{"command":"rg needle src/"}"#, "c_rg", 500));
+        messages.extend(make("bash", r#"{"command":"readelf -s app && nm app && strings app && grep x a && awk '{print $1}' a"}"#, "c_bin", 700));
         messages.extend(make("bash", r#"{"command":"cat c.rs > out.rs"}"#, "c3", 1_200));
         messages.extend(make("grep", r#"{"pattern":"foo"}"#, "c4", 1_600));
         messages.extend(make("bash", r#"{"command":"cargo test | tail -n 10"}"#, "c5", 2_000));
@@ -3749,7 +4381,7 @@ pub(crate) mod tests {
         messages.extend(make("read_file", r#"{"path":"tail.rs"}"#, "c6", 4_000));
         messages.push(ChatMessage::assistant(Some("done".into()), None));
         let est = &ChatMessage::estimated_tokens;
-        let expected = est(&messages[3]) + est(&messages[5]);
+        let expected = est(&messages[3]) + est(&messages[5]) + est(&messages[7]) + est(&messages[9]) + est(&messages[11]);
         assert_eq!(dropped_reads(&messages, est), expected);
     }
 
@@ -3845,7 +4477,7 @@ pub(crate) mod tests {
             small.push(msg("assistant", 4_000));
         }
         let mut messages = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
-        for _ in 0..26 {
+        for _ in 0..44 {
             messages.push(msg("user", 4_000));
             messages.push(msg("assistant", 4_000));
         }
@@ -3858,7 +4490,7 @@ pub(crate) mod tests {
         // Pre-edit: even after large rent (or a /dev/tcp probe), cliff does not fire.
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff);
-        tc.on_response(ep.prices, usage(54_000, 100), &ro_call, false);
+        tc.on_response(ep.prices, usage(84_000, 100), &ro_call, false);
         tc.note_executed("bash", &serde_json::json!({"command": "cat < /dev/null > /dev/tcp/example.com/80"}), true);
         assert!(!tc.has_edit, "/dev/tcp redirect must not flip has_edit");
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
@@ -3866,19 +4498,19 @@ pub(crate) mod tests {
 
         // An executed workspace-writing bash call unlocks cliff, but edit #1
         // itself does not trigger immediately because pre-edit turns accrued 0 rent.
-        tc.on_response(ep.prices, usage(56_000, 100), &bash_write, false);
+        tc.on_response(ep.prices, usage(86_000, 100), &bash_write, false);
         tc.note_executed("bash", &serde_json::json!({"command": "echo x > a.rs"}), true);
         assert!(tc.has_edit);
         let (_, _, cliff_immediate) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_immediate, "pre-edit turns must not pre-load rent for edit #1");
 
         // Blocked post-edit calls (no note_executed) do not accrue rent.
-        tc.on_response(ep.prices, usage(58_000, 100), &ro_call, true);
+        tc.on_response(ep.prices, usage(88_000, 100), &ro_call, true);
         let (_, _, cliff_blocked) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_blocked, "fully blocked batch must not add rent");
 
         // Post-edit executed rounds accrue rent, but below CLIFF_MIN_TOKENS never cuts.
-        for pt in [60_000, 62_000] {
+        for pt in [90_000, 92_000] {
             tc.on_response(ep.prices, usage(pt, 100), &ro_call, true);
             tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         }
@@ -3894,29 +4526,34 @@ pub(crate) mod tests {
         tc.on_cut(false, true);
         assert_eq!((tc.priced_resets, tc.resets, tc.cooldown), (1, 0, CLIFF_COOLDOWN_REQS));
 
-        // Aftermath: two read-only calls after cliff adding +5,000 then +3,000 above pre-cliff mean growth (2,000),
-        // finalized when an edit call lands; cooldown requires CLIFF_COOLDOWN_REQS distinct executed rounds.
-        tc.on_response(ep.prices, usage(8_000, 50), &ro_call, true);
-        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
-        tc.note_executed("read_file", &serde_json::json!({"path": "b.rs"}), true); // Same batch: cooldown ticks once.
-        assert_eq!(tc.cooldown, CLIFF_COOLDOWN_REQS - 1);
-        tc.on_response(ep.prices, usage(13_000, 50), &ro_call, true);
-        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
-        tc.on_response(ep.prices, usage(16_000, 50), &bash_write, true);
+        // Aftermath: tracks across all CLIFF_COOLDOWN_REQS (8) tool rounds without terminating
+        // on the first non-readonly call (edit/bash). Here round 1 is a write, rounds 2-3 are
+        // readonly reads adding +5,000 then +3,000 above pre-cliff mean growth (2,000), and
+        // rounds 4-8 are non-readonly work; learned finalizes at round 8 with (4_000, 2.0).
+        tc.on_response(ep.prices, usage(8_000, 50), &bash_write, true);
         tc.note_executed("bash", &serde_json::json!({"command": "echo x > a.rs"}), true);
-        assert_eq!(tc.learned, Some((4_000, 2.0)));
+        tc.note_executed("bash", &serde_json::json!({"command": "echo y > b.rs"}), true); // Same batch: cooldown ticks once.
+        assert_eq!(tc.cooldown, CLIFF_COOLDOWN_REQS - 1);
+        assert!(tc.learned.is_none() && tc.aftermath.is_some(), "non-readonly round 1 must not terminate aftermath with (0, 0)");
+        tc.on_response(ep.prices, usage(10_000, 50), &ro_call, true);
+        tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        tc.on_response(ep.prices, usage(15_000, 50), &ro_call, true);
+        tc.note_executed("read_file", &serde_json::json!({"path": "b.rs"}), true);
+        tc.on_response(ep.prices, usage(18_000, 50), &bash_write, true);
+        tc.note_executed("bash", &serde_json::json!({"command": "echo z > a.rs"}), true);
+        assert!(tc.learned.is_none() && tc.aftermath.is_some(), "aftermath keeps measuring until round {CLIFF_COOLDOWN_REQS}");
 
-        // Huge rent before cooldown expires must not trigger cut #2; once cooldown hits 0 it does.
-        for i in 0..CLIFF_COOLDOWN_REQS - 3 {
-            tc.on_response(ep.prices, usage(120_000, 50), &ro_call, true);
-            if i + 1 < CLIFF_COOLDOWN_REQS - 3 {
-                tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        // Huge rent before cooldown expires must not trigger cut #2; once round 8 finishes, learned commits and cut #2 fires.
+        for i in 0..CLIFF_COOLDOWN_REQS - 4 {
+            tc.on_response(ep.prices, usage(120_000, 50), &bash_write, true);
+            tc.note_executed("bash", &serde_json::json!({"command": "echo z > a.rs"}), true);
+            if i + 1 < CLIFF_COOLDOWN_REQS - 4 {
                 let (_, _, early) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
                 assert!(!early, "cooldown must block second cliff before {CLIFF_COOLDOWN_REQS} executed rounds");
-            } else {
-                tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
             }
         }
+        assert_eq!(tc.learned, Some((4_000, 2.0)));
+        assert!(tc.aftermath.is_none());
         assert_eq!(tc.cooldown, 0);
         let (_, _, second) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(second, "second cliff fires once cooldown expires");
@@ -3931,7 +4568,7 @@ pub(crate) mod tests {
         ep.prices = Some(prices);
 
         let mut messages = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
-        for _ in 0..26 {
+        for _ in 0..44 {
             messages.push(msg("user", 4_000));
             messages.push(msg("assistant", 4_000));
         }
@@ -3943,11 +4580,11 @@ pub(crate) mod tests {
 
         // Pre-edit cut-reply retries accrue zero rent and do not trigger on edit #1.
         let _ = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
-        tc.on_response(ep.prices, usage(60_000, 200), &[], false);
+        tc.on_response(ep.prices, usage(88_000, 200), &[], false);
         messages.push(ChatMessage::note("[reply cut: reached output cap]"));
         let (_, _, cliff) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff && tc.in_cut_retry);
-        tc.on_response(ep.prices, usage(60_000, 200), &write_call, false);
+        tc.on_response(ep.prices, usage(88_000, 200), &write_call, false);
         tc.note_executed("write_file", &serde_json::json!({"path": "a.rs"}), true);
         messages.pop();
         assert_eq!(tc.rent, 0.0, "pre-edit turns and cut retries must accrue zero rent");
@@ -3955,7 +4592,7 @@ pub(crate) mod tests {
         assert!(!cliff_after_edit1, "edit #1 must not immediately fire a cliff");
 
         // Post-edit executed response accrues rent, but a cut-reply continuation blocks cliff and rent.
-        tc.on_response(ep.prices, usage(90_000, 100), &ro_call, true);
+        tc.on_response(ep.prices, usage(120_000, 100), &ro_call, true);
         assert_eq!(tc.rent, 0.0, "rent stays pending until a tool actually executes");
         tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         assert!(tc.rent > 0.0);
@@ -3963,7 +4600,7 @@ pub(crate) mod tests {
         messages.push(ChatMessage::note("[empty reply: try again]"));
         let (_, _, cliff_during_retry) = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         assert!(!cliff_during_retry, "cliff must not fire during a cut or empty reply retry");
-        tc.on_response(ep.prices, usage(90_000, 100), &ro_call, true);
+        tc.on_response(ep.prices, usage(120_000, 100), &ro_call, true);
         tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         assert_eq!(tc.rent, rent_before_retry, "cut retry response accrues no rent");
         messages.pop();
@@ -3971,7 +4608,8 @@ pub(crate) mod tests {
         assert!(cliff_ready);
         tc.on_cut(false, true);
 
-        // During aftermath, an empty-tool cut reply and its retry keep aftermath intact.
+        // During aftermath, an empty-tool cut reply and its retry keep aftermath intact,
+        // and non-readonly calls stay inside the 8-round window until round 8 commits learned.
         tc.on_response(ep.prices, usage(8_000, 50), &ro_call, true);
         tc.on_response(ep.prices, usage(12_000, 50), &[], true);
         assert!(tc.learned.is_none() && tc.aftermath.is_some(), "cut reply must not terminate aftermath");
@@ -3982,7 +4620,11 @@ pub(crate) mod tests {
         messages.pop();
         let _ = tc.plan(&ep, &settings, 200_000, 500, 1.0, None, false, false, &messages, est);
         tc.on_response(ep.prices, usage(15_000, 50), &write_call, true);
-        assert!(tc.learned.is_some(), "real non-readonly call after retry finalizes aftermath");
+        assert!(tc.learned.is_none() && tc.aftermath.is_some(), "early write call keeps aftermath measuring");
+        for i in 0..CLIFF_COOLDOWN_REQS - 2 {
+            tc.on_response(ep.prices, usage(16_000 + u64::from(i) * 500, 50), &write_call, true);
+        }
+        assert!(tc.learned.is_some() && tc.aftermath.is_none(), "aftermath commits once {CLIFF_COOLDOWN_REQS} active rounds finish");
     }
 
     #[test]
@@ -4124,7 +4766,7 @@ pub(crate) mod tests {
         let usage = |pt: u64, out: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: out, output_tokens: out, ..Default::default() });
         let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() }, extra_content: None }];
 
-        // 1. Read-heavy dropped_reads (>70% of context) uses 10% re-read prior and triggers cut #1.
+        // 1. Read-heavy dropped_reads uses 40% re-read prior and triggers cut #1 above 80k floor once rent pays for it.
         let prices = Prices { input: 0.10, cached_input: 0.03, output: 0.0, cache_write: Some(0.10), long_above: None, long_multiplier: None };
         let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
@@ -4136,30 +4778,42 @@ pub(crate) mod tests {
             read_heavy.push(call);
             read_heavy.push(ChatMessage::tool(format!("rf_{i}"), "x".repeat(10_000)));
         }
-        for _ in 0..6 {
+        for _ in 0..24 {
             read_heavy.push(msg("user", 4_000));
             read_heavy.push(msg("assistant", 4_000));
         }
         let mut tc = TurnCompaction { has_edit: true, ..Default::default() };
         let _ = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
-        assert!(tc.last_a > 3_500 && tc.last_a < 4_500, "10% prior on ~40k dropped reads: last_a={}", tc.last_a);
-        for pt in [55_000, 57_000, 59_000, 61_000] {
+        assert!(tc.last_a > 15_000 && tc.last_a < 17_000, "40% prior on ~40k dropped reads: last_a={}", tc.last_a);
+        for pt in [88_000, 90_000, 92_000, 94_000] {
+            tc.on_response(ep.prices, usage(pt, 20), &ro_call, true);
+            tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
+        }
+        let (_, _, early_cliff) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
+        assert!(!early_cliff, "4 rounds of rent must not trigger cliff under 40% re-read prior");
+        for pt in [96_000, 98_000, 100_000, 102_000] {
             tc.on_response(ep.prices, usage(pt, 20), &ro_call, true);
             tc.note_executed("read_file", &serde_json::json!({"path": "a.rs"}), true);
         }
         let (_, _, cliff) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
-        assert!(cliff, "read-heavy transcript must cliff under 10% prior");
+        assert!(cliff, "read-heavy transcript above 80k floor must cliff once 40% prior cost is paid");
 
-        // 2. prompt_ratio < 1.0 aligns real token units with server prompt_tokens.
-        let (_, _, cliff_low_ratio) = tc.plan(&ep, &settings, 380_000, 500, 1.0, Some(0.5), true, false, &read_heavy, est);
-        assert!(!cliff_low_ratio, "real c ~26k under prompt_ratio=0.5 is below 36k floor");
-        let (_, _, cliff_mid_ratio) = tc.plan(&ep, &settings, 380_000, 500, 1.0, Some(0.8), true, false, &read_heavy, est);
-        assert!(cliff_mid_ratio, "real c ~42k under prompt_ratio=0.8 clears 36k floor");
+        // 1b. Non-readonly post-cut turn (`learned = Some((0, 0.0))`) must never poison/zero out prior.
+        let mut poisoned = TurnCompaction { has_edit: true, rent: 2_000.0, learned: Some((0, 0.0)), ..Default::default() };
+        let (_, _, poisoned_cliff) = poisoned.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &read_heavy, est);
+        assert!(poisoned.last_a > 15_000, "learned=(0, 0.0) must not zero out a_prior: last_a={}", poisoned.last_a);
+        assert!(!poisoned_cliff, "2,000 rent cannot bypass summary + rebuild cost");
+
+        // 2. prompt_ratio < 1.0 aligns real token units with server prompt_tokens against 80k floor.
+        let (_, _, cliff_low_ratio) = tc.plan(&ep, &settings, 380_000, 500, 1.0, Some(0.8), true, false, &read_heavy, est);
+        assert!(!cliff_low_ratio, "real c ~72k under prompt_ratio=0.8 is below 80k floor");
+        let (_, _, cliff_high_ratio) = tc.plan(&ep, &settings, 380_000, 500, 1.0, Some(0.95), true, false, &read_heavy, est);
+        assert!(cliff_high_ratio, "real c ~85k under prompt_ratio=0.95 clears 80k floor");
 
         // 3. Irreducible protected tail floor accounts for unstripped DeepSeek reasoning vs stripped non-DeepSeek.
         let mut with_tail_thought = read_heavy.clone();
         let mut big_tail = assistant_with_tools("bash", r#"{"command":"echo ok"}"#);
-        big_tail.reasoning_content = Some("r".repeat(80_000));
+        big_tail.reasoning_content = Some("r".repeat(120_000));
         with_tail_thought.push(big_tail);
         with_tail_thought.push(ChatMessage::tool("call_1", "ok"));
         let mut ds_ep = ep.clone();
@@ -4168,8 +4822,8 @@ pub(crate) mod tests {
         let _ = tc_non_ds.plan(&ep, &settings, 380_000, 500, 1.0, None, false, false, &with_tail_thought, est);
         let mut tc_ds = TurnCompaction::default();
         let _ = tc_ds.plan(&ds_ep, &settings, 380_000, 500, 1.0, None, false, false, &with_tail_thought, est);
-        assert!(tc_ds.last_rebuilt >= 20_000, "DeepSeek irreducible tail floor must include unstripped reasoning: {}", tc_ds.last_rebuilt);
-        assert!(tc_non_ds.last_rebuilt < 12_000, "non-DeepSeek strips dead tail reasoning: {}", tc_non_ds.last_rebuilt);
+        assert!(tc_ds.last_rebuilt >= 30_000, "DeepSeek irreducible tail floor must include unstripped reasoning: {}", tc_ds.last_rebuilt);
+        assert!(tc_non_ds.last_rebuilt < 20_000, "non-DeepSeek strips dead tail reasoning: {}", tc_non_ds.last_rebuilt);
 
         // 4. Pre-long_above tier lookahead fires before 272k without edit or rent, respects MAX_TIER_RESETS & max_resets=0.
         let tiered = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
@@ -4221,17 +4875,17 @@ pub(crate) mod tests {
         let usage = |pt: u64, out: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: out, output_tokens: out, ..Default::default() });
         let ro_call = vec![ToolCall { id: "r1".into(), kind: "function".into(), function: ToolCallFunction { name: "bash".into(), arguments: r#"{"command":"test"}"#.into() }, extra_content: None }];
         let mut mid = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
-        for _ in 0..26 {
+        for _ in 0..44 {
             mid.push(msg("user", 4_000));
             mid.push(msg("assistant", 4_000));
         }
         let mut big = mid.clone();
-        for _ in 0..14 {
+        for _ in 0..40 {
             big.push(msg("user", 4_000));
             big.push(msg("assistant", 4_000));
         }
 
-        // Default max priced resets is 3.
+        // Default max priced resets is 3 at ~88k.
         assert_eq!(DEFAULT_MAX_PRICED_RESETS, 3);
         let mut tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
         for expected in 1..=3 {
@@ -4242,23 +4896,23 @@ pub(crate) mod tests {
             tc.rent = 50_000.0;
         }
         let (_, _, fourth) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
-        assert!(!fourth, "default cap stops after 3 priced resets");
+        assert!(!fourth, "default cap stops after 3 priced resets below 160k");
 
-        // Failing rounds 1 and 2 defer rent_due below 2 * CLIFF_MIN_TOKENS (72k), while >= 72k still allows it.
+        // Failing rounds 1 and 2 defer rent_due below 2 * CLIFF_MIN_TOKENS (160k), while >= 160k still allows it.
         let mut guard_tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
         for fail_round in 1..=2 {
-            guard_tc.on_response(ep.prices, usage(55_000, 50), &ro_call, true);
+            guard_tc.on_response(ep.prices, usage(88_000, 50), &ro_call, true);
             guard_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
             guard_tc.end_round(false, false);
             assert_eq!(guard_tc.consec_fail_rounds, fail_round);
             let (_, _, deferred) = guard_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
-            assert!(!deferred, "failing round #{fail_round} defers rent_due at ~52k");
+            assert!(!deferred, "failing round #{fail_round} defers rent_due at ~88k");
             let (_, _, large_ok) = guard_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est);
-            assert!(large_ok, "context >= 72k still allows rent_due during failing round #{fail_round}");
+            assert!(large_ok, "context >= 160k still allows rent_due during failing round #{fail_round}");
         }
 
         // Third consecutive failing round unlocks rent_due to recover stuck turns.
-        guard_tc.on_response(ep.prices, usage(55_000, 50), &ro_call, true);
+        guard_tc.on_response(ep.prices, usage(88_000, 50), &ro_call, true);
         guard_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
         guard_tc.end_round(false, false);
         assert_eq!(guard_tc.consec_fail_rounds, 3);
@@ -4267,12 +4921,12 @@ pub(crate) mod tests {
 
         // A clean round resets consec_fail_rounds to 0 and unlocks rent_due.
         let mut clean_tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
-        clean_tc.on_response(ep.prices, usage(55_000, 50), &ro_call, true);
+        clean_tc.on_response(ep.prices, usage(88_000, 50), &ro_call, true);
         clean_tc.note_executed("bash", &serde_json::json!({"command": "test"}), false);
         clean_tc.end_round(false, false);
         let (_, _, deferred) = clean_tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
         assert!(!deferred);
-        clean_tc.on_response(ep.prices, usage(55_000, 50), &ro_call, true);
+        clean_tc.on_response(ep.prices, usage(88_000, 50), &ro_call, true);
         clean_tc.note_executed("bash", &serde_json::json!({"command": "test"}), true);
         clean_tc.end_round(false, false);
         assert_eq!(clean_tc.consec_fail_rounds, 0);
@@ -4324,7 +4978,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn turn_compaction_rapid_refill_breaker_and_long_horizon_relief() {
+    fn turn_compaction_rapid_refill_breaker_and_emergency_safety_ceiling() {
         use crate::providers::Prices;
         let prices = Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None };
         let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), context_tokens: Some(400_000), ..Default::default() };
@@ -4334,34 +4988,34 @@ pub(crate) mod tests {
         let usage = |pt: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: 20, output_tokens: 20, ..Default::default() });
         let call = vec![ToolCall { id: "c1".into(), kind: "function".into(), function: ToolCallFunction { name: "bash".into(), arguments: r#"{"command":"true"}"#.into() }, extra_content: None }];
         let mut mid = vec![ChatMessage::system("rules"), ChatMessage::user("task")];
-        for _ in 0..26 {
+        for _ in 0..44 {
             mid.push(msg("user", 4_000));
             mid.push(msg("assistant", 4_000));
         }
         let mut big = mid.clone();
-        for _ in 0..14 {
+        for _ in 0..40 {
             big.push(msg("user", 4_000));
             big.push(msg("assistant", 4_000));
         }
 
-        // Two consecutive rapid refills (pt >= 36k within 3 rounds of a cut) open the breaker.
+        // Two consecutive rapid refills (pt >= 80k within 3 rounds of a cut) open the breaker.
         let mut tc = TurnCompaction { has_edit: true, ..Default::default() };
         tc.on_cut(false, true);
         assert_eq!(tc.priced_resets, 1);
-        tc.on_response(ep.prices, usage(40_000), &call, true);
-        tc.on_response(ep.prices, usage(42_000), &call, true);
+        tc.on_response(ep.prices, usage(82_000), &call, true);
+        tc.on_response(ep.prices, usage(84_000), &call, true);
         assert_eq!(tc.rapid_refills, 1, "at most one rapid-refill strike per cut");
         tc.cooldown = 0;
         tc.rent = 50_000.0;
         let (_, _, cut2) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
         assert!(cut2, "single rapid refill keeps breaker closed");
         tc.on_cut(false, true);
-        tc.on_response(ep.prices, usage(40_000), &call, true);
+        tc.on_response(ep.prices, usage(82_000), &call, true);
         assert_eq!(tc.rapid_refills, 2);
         tc.cooldown = 0;
         tc.rent = 50_000.0;
         let (_, _, blocked) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est);
-        assert!(!blocked, "rapid-refill breaker blocks rent_due even above 72k");
+        assert!(!blocked, "rapid-refill breaker blocks rent_due even above 160k");
 
         // Pre-long_above tier lookahead stays active even while the rapid-refill breaker is open.
         let mut tier_ep = ep.clone();
@@ -4375,12 +5029,13 @@ pub(crate) mod tests {
         assert!(tier_ok && tc.tier_cut_pending, "tier lookahead is never blocked by rapid-refill breaker");
         tc.tier_cut_pending = false;
 
-        // Staying below CLIFF_MIN_TOKENS at since_cut >= 4 resets rapid_refills and closes the breaker.
+        // Staying below CLIFF_MIN_TOKENS at since_cut >= 4 after an edit resets rapid_refills and closes the breaker.
+        tc.note_executed("edit_file", &serde_json::json!({"path": "a.rs"}), true);
         for _ in 0..4 {
             tc.end_round(true, false);
         }
-        tc.on_response(ep.prices, usage(24_000), &call, true);
-        assert_eq!(tc.rapid_refills, 0, "stable low context closes rapid-refill breaker");
+        tc.on_response(ep.prices, usage(30_000), &call, true);
+        assert_eq!(tc.rapid_refills, 0, "stable low context after edit closes rapid-refill breaker");
         tc.cooldown = 0;
         tc.rent = 50_000.0;
         let (_, _, cut3) = tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est);
@@ -4388,39 +5043,42 @@ pub(crate) mod tests {
         tc.on_cut(false, true);
         assert_eq!(tc.priced_resets, DEFAULT_MAX_PRICED_RESETS);
 
-        // A non-consecutive slow refill (crossing CLIFF_MIN_TOKENS only at since_cut >= 4) clears the prior strike.
-        let mut slow = TurnCompaction::default();
-        slow.on_cut(false, true);
-        slow.on_response(ep.prices, usage(40_000), &call, true);
-        assert_eq!(slow.rapid_refills, 1);
-        slow.on_cut(false, true);
-        for _ in 0..4 {
-            slow.end_round(true, false);
+        // Zero-edit amnesia refills taking 7-11 rounds still trip rapid_refills and open the breaker.
+        let mut amnesia = TurnCompaction { has_edit: true, ..Default::default() };
+        amnesia.on_cut(false, true);
+        for _ in 0..8 {
+            amnesia.end_round(true, false);
         }
-        slow.on_response(ep.prices, usage(45_000), &call, true);
-        assert_eq!(slow.rapid_refills, 0, "slow refill at since_cut >= 4 clears prior strike");
-        slow.on_cut(false, true);
-        slow.on_response(ep.prices, usage(40_000), &call, true);
-        assert_eq!(slow.rapid_refills, 1, "subsequent quick refill is strike 1, not breaker open");
+        amnesia.on_response(ep.prices, usage(84_000), &call, true);
+        assert_eq!(amnesia.rapid_refills, 1, "8-round zero-edit refill counts as amnesia strike #1");
+        amnesia.on_cut(false, true);
+        for _ in 0..10 {
+            amnesia.end_round(true, false);
+        }
+        amnesia.on_response(ep.prices, usage(84_000), &call, true);
+        assert_eq!(amnesia.rapid_refills, 2, "10-round zero-edit refill opens rapid_refills breaker");
+        amnesia.cooldown = 0;
+        amnesia.rent = 50_000.0;
+        assert!(!amnesia.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "amnesia breaker blocks cut #3");
 
-        // Long-horizon relief unlocks resets 4..=6 when unset, since_cut >= 24, and c >= 72k.
+        // Emergency safety ceiling past DEFAULT_MAX_PRICED_RESETS (3):
+        // blocked below 160k, allowed for resets 4..=6 at >= 160k (respecting cooldown & breaker), capped at max_resets + 3.
         tc.cooldown = 0;
         tc.rent = 50_000.0;
-        tc.since_cut = CLIFF_COOLDOWN_REQS * 3 - 1;
-        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "needs 3 cooldown windows");
-        tc.since_cut = CLIFF_COOLDOWN_REQS * 3;
-        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2, "needs >= 72k");
-        let explicit = crate::config::Settings { compaction_max_resets: Some(3), ..settings.clone() };
-        assert!(!tc.plan(&ep, &explicit, 380_000, 500, 1.0, None, true, false, &big, est).2, "explicit cap strictly blocks relief");
-        for expected in (DEFAULT_MAX_PRICED_RESETS + 1)..=(DEFAULT_MAX_PRICED_RESETS * 2) {
-            assert!(tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "relief reset #{expected}");
+        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2, "below 160k stays blocked past 3 resets");
+        tc.cooldown = 1;
+        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "emergency ceiling respects cooldown");
+        tc.cooldown = 0;
+        for expected in (DEFAULT_MAX_PRICED_RESETS + 1)..=(DEFAULT_MAX_PRICED_RESETS + 3) {
+            assert!(tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "emergency reset #{expected} fires at >= 160k");
             tc.on_cut(false, true);
             assert_eq!(tc.priced_resets, expected);
             tc.cooldown = 0;
-            tc.since_cut = CLIFF_COOLDOWN_REQS * 3;
             tc.rent = 50_000.0;
         }
-        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "hard ceiling at 2x default resets");
+        assert!(!tc.plan(&ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2, "hard safety ceiling stops at max_resets + 3");
+        let off = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };
+        assert!(!tc.plan(&ep, &off, 380_000, 500, 1.0, None, true, false, &big, est).2, "max_resets=0 disables emergency ceiling too");
     }
 
     #[test]
@@ -4482,5 +5140,320 @@ pub(crate) mod tests {
         ] {
             assert!(!is_non_failfast_check(safe), "expected safe: {safe}");
         }
+    }
+
+    #[test]
+    fn cut_time_elision_replaces_superseded_tail_outputs_and_preserves_images_and_short_results() {
+        let call = |id: &str, name: &str, args: &str| {
+            ChatMessage::assistant(
+                None,
+                Some(vec![ToolCall {
+                    id: id.into(),
+                    kind: "function".into(),
+                    function: ToolCallFunction { name: name.into(), arguments: args.into() },
+                    extra_content: None,
+                }]),
+            )
+        };
+        let big = "line content\n".repeat(40);
+        let short = "1 short\n";
+        let mut img_tool = ChatMessage::tool("img1", big.clone());
+        img_tool.images = Some(vec![crate::types::Image { mime: "image/png".into(), data: "AAAA".into(), width: 1, height: 1 }]);
+
+        let mut tail = vec![
+            call("r1", "read_file", r#"{"path":"src/a.rs"}"#),
+            ChatMessage::tool("r1", big.clone()),
+            call("r_short", "read_file", r#"{"path":"src/a.rs","offset":1,"limit":5}"#),
+            ChatMessage::tool("r_short", short),
+            call("img1", "read_file", r#"{"path":"src/a.rs"}"#),
+            img_tool,
+            call("b1", "read_file", r#"{"path":"./b.rs","offset":1,"limit":50}"#),
+            ChatMessage::tool("b1", big.clone()),
+            call("b2", "read_file", r#"{"path":"b.rs","offset":51,"limit":50}"#),
+            ChatMessage::tool("b2", big.clone()),
+            call("b3", "read_file", r#"{"path":"b.rs","offset":1,"limit":50}"#),
+            ChatMessage::tool("b3", big.clone()),
+            call("ld1", "list_dir", r#"{"path":"src"}"#),
+            ChatMessage::tool("ld1", big.clone()),
+            call("ld2", "list_dir", r#"{"path":"./src/"}"#),
+            ChatMessage::tool("ld2", big.clone()),
+            call("g1", "grep", r#"{"pattern":"foo","path":"src/a.rs"}"#),
+            ChatMessage::tool("g1", big.clone()),
+            call("c1", "read_file", r#"{"path":"c.rs"}"#),
+            ChatMessage::tool("c1", big.clone()),
+            call("ce", "edit_file", r#"{"path":"c.rs","edits":[]}"#),
+            ChatMessage::tool("ce", "old_string not found"),
+            call("ae", "edit_file", r#"{"path":"./src/a.rs","edits":[]}"#),
+            ChatMessage::tool("ae", "edited src/a.rs (+2 −1)"),
+        ];
+        elide_superseded_tail_outputs(&mut tail);
+        let content_of = |id: &str| {
+            tail.iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id))
+                .and_then(|m| m.content.as_deref())
+                .unwrap()
+        };
+        assert_eq!(content_of("r1"), "[superseded in kept tail by later read/edit of src/a.rs]");
+        assert_eq!(content_of("r_short"), short, "short outputs <= 256 bytes stay untouched");
+        assert_eq!(content_of("img1"), big.as_str(), "image tool results stay untouched");
+        assert_eq!(content_of("b1"), "[superseded in kept tail by later read/edit of ./b.rs]");
+        assert_eq!(content_of("b2"), big.as_str(), "different read slice stays untouched");
+        assert_eq!(content_of("b3"), big.as_str(), "latest read slice stays untouched");
+        assert_eq!(content_of("ld1"), "[superseded in kept tail by later read/edit of src]");
+        assert_eq!(content_of("ld2"), big.as_str(), "latest list_dir stays untouched");
+        assert_eq!(content_of("g1"), "[superseded in kept tail by later read/edit of src/a.rs]");
+        assert_eq!(content_of("c1"), big.as_str(), "failed edit must not supersede earlier read");
+
+        let mut msgs = session(30, 2_000);
+        msgs.push(call("tail_r1", "read_file", r#"{"path":"src/main.rs"}"#));
+        msgs.push(ChatMessage::tool("tail_r1", big.clone()));
+        msgs.push(call("tail_e1", "edit_file", r#"{"path":"src/main.rs","edits":[]}"#));
+        msgs.push(ChatMessage::tool("tail_e1", "edited src/main.rs (+1 −1)"));
+        let digest = enforce_budget(&mut msgs, 12_000, KEEP_RECENT_TOKENS, 0, 0, &ChatMessage::estimated_tokens).expect("cut");
+        assert!(digest.message_count > 0);
+        let elided = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("tail_r1")).and_then(|m| m.content.as_deref());
+        assert_eq!(elided, Some("[superseded in kept tail by later read/edit of src/main.rs]"));
+    }
+
+    #[test]
+    fn archive_pointer_and_notes_ask_preserve_exact_facts_and_recall() {
+        let digest = CompactionDigest { message_count: 4, ..Default::default() };
+        let formatted = digest.format(Some("Done."), Some("sessions/s.archive.jsonl"));
+        assert!(formatted.contains("openmax --recall"), "{formatted}");
+        assert!(!formatted.contains("grep or tail it"), "{formatted}");
+        for kw in ["exact numbers", "memory addresses", "byte offsets", "coordinates", "formulas", "file/line anchors", "verification commands"] {
+            assert!(NOTES_ASK.contains(kw), "NOTES_ASK missing {kw}: {NOTES_ASK}");
+        }
+        for kw in ["Modified files", "Key facts", "Checks", "Next action", "2,500 bytes", "Do not deliberate; output concise factual notes directly."] {
+            assert!(CLIFF_NOTES_ASK.contains(kw), "CLIFF_NOTES_ASK missing {kw}: {CLIFF_NOTES_ASK}");
+        }
+        assert_eq!(CLIFF_REREAD_PRIOR, 0.40);
+        assert_eq!(CLIFF_SUMMARY_MAX_TOKENS_LOW, 1_500);
+        assert_eq!(CLIFF_SUMMARY_MAX_TOKENS, 4_096);
+    }
+
+    #[test]
+    fn low_effort_notes_downgrades_only_effort_updates_routes_without_prefix_change() {
+        use crate::config::ReasoningEffort::{High, Low};
+        use crate::providers::WireApi;
+        for (wire, model, expect_downgrade) in [
+            (WireApi::Responses, "gpt-6.1-sol", true),
+            (WireApi::Anthropic, "claude-opus-5-5", true),
+            (WireApi::Responses, "gpt-5.6", false),
+            (WireApi::Anthropic, "claude-sonnet-4-5", false),
+            (WireApi::ChatCompletions, "gpt-6.1-sol", false),
+        ] {
+            let mut ep = crate::providers::resolve(
+                &crate::config::Settings { base_url: "https://api.example/v1".into(), model: model.into(), context_tokens: Some(128_000), reasoning_effort: Some(High), ..Default::default() },
+                Path::new("/nonexistent"),
+            ).unwrap();
+            ep.wire_api = wire;
+            let client = ChatClient::from_endpoint(&ep);
+            let sent = vec![
+                ChatMessage::system("rules"),
+                ChatMessage { effort: Some(client.effort_stamp()), ..ChatMessage::user("task 1") },
+                ChatMessage::assistant(Some("working".into()), None),
+            ];
+            let res = client.low_effort_notes(&sent);
+            assert_eq!(res.is_some(), expect_downgrade, "{wire:?} {model}");
+            if let Some((low, msgs)) = res {
+                assert_eq!(low.reasoning_effort, Some(Low));
+                let orig_plan = client.effort_plan(&sent);
+                let low_plan = low.effort_plan(&msgs);
+                assert_eq!(low_plan.0, orig_plan.0, "top-level effort stays identical for prefix cache");
+                assert_eq!(low_plan.1, vec![(sent.len(), Low)], "only trailing ask switches to Low");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_cliff_compaction_pairs_working_set_header_with_cached_prefix_llm_notes() {
+        use crate::config::ReasoningEffort::High;
+        use crate::providers::WireApi;
+        // 1. Chat Completions route (DeepSeek/GLM): sends CLIFF_NOTES_ASK with max_tokens=4096
+        //    and pairs build_cliff_header (Modified files + Working set) with LLM handoff notes.
+        let (chat_url, chat_reqs) = crate::client::tests::spawn_recording_once(
+            reply("Key facts: magic=0xdeadbeef. Next action: run pytest.", false),
+        );
+        let mut chat_fixture = Fixture::new(&chat_url);
+        chat_fixture.client = ChatClient::new(chat_url.clone(), None, "glm-5.3-flash".into(), None, 4_096);
+        let mut msgs = session(30, 2_000);
+        let mut edit = assistant_with_tools("edit_file", r#"{"path":"src/main.rs"}"#);
+        edit.tool_calls.as_mut().unwrap()[0].id = "e1".into();
+        msgs.insert(4, edit.clone());
+        msgs.insert(5, ChatMessage::tool("e1", "edited src/main.rs (+1 −1)"));
+        let mut dis = assistant_with_tools("bash", r#"{"command":"objdump -d app > /tmp/dis.txt"}"#);
+        dis.tool_calls.as_mut().unwrap()[0].id = "d1".into();
+        msgs.insert(6, dis);
+        msgs.insert(7, ChatMessage::tool("d1", "(no output)"));
+        assert!(sessions::save_messages(&chat_fixture.core, &chat_fixture.id, &msgs, &mut 0, true));
+        let ctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..chat_fixture.ctx() };
+        let mut spend = RequestSpend::new(None);
+        let dropped = compact_messages(&ctx, &mut msgs, 10_000, 100_000, 0, false, &mut spend).await.unwrap();
+        assert!(dropped > 0);
+        let req = chat_reqs.recv().unwrap();
+        let sent_body: Value = serde_json::from_str(req.split_once("\r\n\r\n").map_or(req.as_str(), |(_, b)| b)).unwrap();
+        assert_eq!(sent_body["max_tokens"], CLIFF_SUMMARY_MAX_TOKENS);
+        assert!(sent_body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("2,500 bytes"));
+        let note = msgs[pinned_head(&msgs)].content.clone().unwrap();
+        assert!(note.contains("Modified files: src/main.rs"), "{note}");
+        assert!(note.contains("Working set: scratch=[/tmp/dis.txt]."), "{note}");
+        assert_eq!(note.matches("Working set:").count(), 1, "no duplicate Working set: {note}");
+        assert!(note.contains("magic=0xdeadbeef"), "LLM handoff notes preserved: {note}");
+
+        // 2. EFFORT_UPDATES route (Responses gpt-6-luna at High effort): downgrades trailing ask to Low
+        //    with max_output_tokens=1500 while keeping top-level reasoning effort High (100% cache hit).
+        let resp_body = format!(
+            "event: response.completed\ndata: {}\n\n",
+            serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Key facts: offset=0x401080. Next action: verify."}]}],
+                    "usage": {"input_tokens": 200, "output_tokens": 40}
+                }
+            })
+        );
+        let resp_sse = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let (resp_url, resp_reqs) = crate::client::tests::spawn_recording_once(resp_sse);
+        let mut resp_fixture = Fixture::new(&resp_url);
+        let mut ep = crate::providers::resolve(
+            &crate::config::Settings { base_url: resp_url.clone(), model: "gpt-6-luna".into(), context_tokens: Some(400_000), reasoning_effort: Some(High), ..Default::default() },
+            Path::new("/nonexistent"),
+        ).unwrap();
+        ep.wire_api = WireApi::Responses;
+        resp_fixture.client = ChatClient::from_endpoint(&ep);
+        let mut rmsgs = session(30, 2_000);
+        rmsgs[1].effort = Some(resp_fixture.client.effort_stamp());
+        rmsgs.insert(4, edit);
+        rmsgs.insert(5, ChatMessage::tool("e1", "edited src/main.rs (+1 −1)"));
+        assert!(sessions::save_messages(&resp_fixture.core, &resp_fixture.id, &rmsgs, &mut 0, true));
+        let rctx = CompactionCtx { keep: CLIFF_KEEP_TOKENS, cliff: true, ..resp_fixture.ctx() };
+        let mut rspend = RequestSpend::new(None);
+        let rdropped = compact_messages(&rctx, &mut rmsgs, 10_000, 100_000, 0, false, &mut rspend).await.unwrap();
+        assert!(rdropped > 0);
+        let rreq = resp_reqs.recv().unwrap();
+        let rbody: Value = serde_json::from_str(rreq.split_once("\r\n\r\n").map_or(rreq.as_str(), |(_, b)| b)).unwrap();
+        assert_eq!(rbody["max_output_tokens"], CLIFF_SUMMARY_MAX_TOKENS_LOW);
+        assert_eq!(rbody["reasoning"]["effort"], "high", "top-level effort stays High for cache hit");
+        assert!(rbody["input"].as_array().unwrap().iter().any(|item| item["type"] == "configuration_update" && item["reasoning"]["effort"] == "low"));
+        let rnote = rmsgs[pinned_head(&rmsgs)].content.clone().unwrap();
+        assert!(rnote.contains("Modified files: src/main.rs") && rnote.contains("offset=0x401080"), "{rnote}");
+    }
+
+    #[test]
+    fn working_set_manifest_long_sleep_inspect_target_and_end_of_task_deferral() {
+        assert_eq!(IMAGE_BYTES, 16 << 20, "default IMAGE_BYTES is 16 MiB for KV-cache safety");
+        let bash = |id: &str, cmd: &str, out: &str| {
+            let mut c = assistant_with_tools("bash", &serde_json::json!({"command": cmd}).to_string());
+            c.tool_calls.as_mut().unwrap()[0].id = id.into();
+            [c, ChatMessage::tool(id, out)]
+        };
+        let mut msgs = Vec::new();
+        msgs.extend(bash("s1", "objdump -d app > /tmp/dis.txt && echo ok > /dev/null && echo bad > /tmp/../nope", "(no output)"));
+        msgs.extend(bash("s2", "python3 run.py | tee /tmp/out.log", "Error: exit code 1\n[stderr]\nValueError: bad param"));
+        msgs.extend(bash("s3", "cat > $TMPDIR/probe.py <<'EOF'\nprint(1)\nEOF", "(no output)"));
+        msgs.extend(bash("s4", "cargo test --test a", "Error: exit code 101\n[stderr]\nFAILED test_one"));
+        msgs.extend(bash("s5", "cargo test --test b", "Error: exit code 101\n[stderr]\nFAILED test_two"));
+        msgs.extend(bash("s6", "pytest -q tests/smoke.py", "5 passed in 0.2s"));
+        msgs.extend(bash("s7", "ls -la && rg foo src/", "src/lib.rs"));
+
+        let mut digest = CompactionDigest::default();
+        for m in &msgs {
+            digest.record_message(m);
+        }
+        let formatted = digest.format(None, None);
+        assert!(formatted.contains("Working set: "), "{formatted}");
+        assert!(formatted.contains("scratch=[/tmp/dis.txt, /tmp/out.log, $TMPDIR/probe.py]"), "{formatted}");
+        assert!(!formatted.contains("/dev/null") && !formatted.contains("nope"), "{formatted}");
+        assert!(formatted.contains("last_check=`pytest -q tests/smoke.py`"), "{formatted}");
+        assert!(formatted.contains("FAILED test_one") && formatted.contains("FAILED test_two"), "{formatted}");
+        assert!(!formatted.contains("ValueError: bad param"), "{formatted}");
+
+        let skel = build_cliff_skeleton(&msgs, 4_000);
+        assert!(skel.contains("Working set: scratch=[/tmp/dis.txt, /tmp/out.log, $TMPDIR/probe.py]"), "{skel}");
+        assert_eq!(digest.format(Some(&skel), None).matches("Working set:").count(), 1);
+        assert_eq!(digest.format(Some("Changed: a.rs."), None).matches("Working set:").count(), 1);
+
+        // inspect_bash_target extracts file basename for inspect commands and skips non-inspect/writes.
+        assert_eq!(inspect_bash_target("sed -n '10,40p' src/main.c").as_deref(), Some("main.c"));
+        assert_eq!(inspect_bash_target("sed -n -e '10,40p' ./src/main.c").as_deref(), Some("main.c"));
+        assert_eq!(inspect_bash_target("head -n 50 /tmp/dis.asm").as_deref(), Some("dis.asm"));
+        assert_eq!(inspect_bash_target("tail -n +100 main.c | head -n 40").as_deref(), Some("main.c"));
+        assert_eq!(inspect_bash_target("rg -n needle src/app.rs").as_deref(), Some("app.rs"));
+        assert_eq!(inspect_bash_target("objdump -d --start-address=0x401000 ./bin/target | head -n 30").as_deref(), Some("target"));
+        assert_eq!(inspect_bash_target("ls -la"), None);
+        assert_eq!(inspect_bash_target("cargo test"), None);
+        assert_eq!(inspect_bash_target("echo x > app.rs"), None);
+
+        // Long sleep poll detector: flags foreground sleep >= 30s, ignores short/background/quoted/heredoc sleeps.
+        for long_cmd in ["sleep 30", "sleep 60 && ps aux", "sleep 1m", "sleep 0.5h", "sleep 15 20", "while true; do sleep 30; ps; done", "if true; then sleep 45; fi"] {
+            assert!(has_long_sleep_cmd(long_cmd), "expected long sleep: {long_cmd}");
+        }
+        for short_or_safe in ["sleep 1", "sleep 5 && echo ok", "sleep 29", "sleep 29.9", "sleep 60 &", "echo 'sleep 60'", "grep 'sleep 60' script.sh", "# sleep 60", "cat > /tmp/s.sh <<'EOF'\nsleep 60\nEOF"] {
+            assert!(!has_long_sleep_cmd(short_or_safe), "unexpected long sleep: {short_or_safe}");
+        }
+
+        // End-of-task deferral skips rent_due right after passing test or git diff/status,
+        // unlocks again on a new edit or failed test, and never blocks tier_due.
+        use crate::providers::Prices;
+        let est = &ChatMessage::estimated_tokens;
+        let usage = |pt: u64, out: u64| Some(crate::client::Usage { prompt_tokens: pt, completion_tokens: out, output_tokens: out, ..Default::default() });
+        let settings = crate::config::Settings { base_url: "http://127.0.0.1:9/v1".into(), model: "gpt-6-luna".into(), context_tokens: Some(400_000), ..Default::default() };
+        let mut easy_ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
+        easy_ep.prices = Some(Prices { input: 0.05, cached_input: 0.03, output: 0.0, cache_write: Some(0.05), long_above: None, long_multiplier: None });
+        let call_of = |name: &str, args: &str| vec![ToolCall { id: "c1".into(), kind: "function".into(), function: ToolCallFunction { name: name.into(), arguments: args.into() }, extra_content: None }];
+        let build_tx = |pairs: usize| {
+            let mut m = vec![ChatMessage::system("s".repeat(12_000)), ChatMessage::user("task")];
+            for _ in 0..pairs {
+                m.push(msg("user", 4_000));
+                m.push(msg("assistant", 4_000));
+            }
+            m
+        };
+        let mid = build_tx(44);
+        let big = build_tx(84);
+        let mut defer_tc = TurnCompaction { has_edit: true, rent: 50_000.0, ..Default::default() };
+        for check_cmd in ["cargo test", "pytest -q", "git diff --stat", "git status"] {
+            let args = serde_json::json!({"command": check_cmd});
+            defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("bash", &args.to_string()), true);
+            defer_tc.note_executed("bash", &args, true);
+            defer_tc.end_round(false, false);
+            assert!(defer_tc.last_round_clean_check);
+            assert!(!defer_tc.plan(&easy_ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2, "deferred after `{check_cmd}`");
+        }
+        let fail_args = serde_json::json!({"command": "cargo test"});
+        defer_tc.on_response(easy_ep.prices, usage(168_000, 50), &call_of("bash", &fail_args.to_string()), true);
+        defer_tc.note_executed("bash", &fail_args, false);
+        defer_tc.end_round(false, false);
+        assert!(!defer_tc.last_round_clean_check);
+        assert!(defer_tc.plan(&easy_ep, &settings, 380_000, 500, 1.0, None, true, false, &big, est).2);
+        let ok_args = serde_json::json!({"command": "pytest"});
+        defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("bash", &ok_args.to_string()), true);
+        defer_tc.note_executed("bash", &ok_args, true);
+        defer_tc.end_round(false, false);
+        assert!(!defer_tc.plan(&easy_ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2);
+        let edit_args = serde_json::json!({"path": "a.rs"});
+        defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("edit_file", &edit_args.to_string()), true);
+        defer_tc.note_executed("edit_file", &edit_args, true);
+        defer_tc.end_round(false, false);
+        assert!(!defer_tc.last_round_clean_check);
+        assert!(defer_tc.plan(&easy_ep, &settings, 380_000, 500, 1.0, None, true, false, &mid, est).2);
+        let compound = serde_json::json!({"command": "sed -i 's/a/b/' a.py && pytest"});
+        defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("bash", &compound.to_string()), true);
+        defer_tc.note_executed("bash", &compound, true);
+        defer_tc.end_round(false, false);
+        assert!(!defer_tc.last_round_clean_check);
+        // Pre-long_above tier_due is never blocked by end-of-task deferral.
+        defer_tc.on_response(easy_ep.prices, usage(88_000, 50), &call_of("bash", &ok_args.to_string()), true);
+        defer_tc.note_executed("bash", &ok_args, true);
+        defer_tc.end_round(false, false);
+        let mut luna_ep = easy_ep.clone();
+        luna_ep.prices = Some(Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) });
+        let near_tier = build_tx(134);
+        assert!(defer_tc.plan(&luna_ep, &settings, 380_000, 500, 1.0, None, true, false, &near_tier, est).2 && defer_tc.tier_cut_pending);
     }
 }

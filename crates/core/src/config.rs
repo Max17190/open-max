@@ -137,7 +137,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_keep_tokens: Option<usize>,
     /// Maximum number of priced cliff compactions per turn when the active
-    /// model entry declares `prices`. Unset defaults to 2; 0 disables them.
+    /// model has declared or built-in default `prices`. Unset defaults to 3; 0 disables them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_max_resets: Option<u32>,
     /// Ceiling on the tokens one turn may spend across the agent requests it

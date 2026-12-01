@@ -1020,6 +1020,26 @@ mod tests {
     }
 
     #[test]
+    fn low_effort_notes_preserves_serialized_prefix_bytes_on_gpt6() {
+        use crate::config::ReasoningEffort::High;
+        let mut client = ChatClient::new("https://api.openai.com/v1".into(), None, "gpt-6.1-sol".into(), None, 64);
+        client.wire_api = crate::providers::WireApi::Responses;
+        client.reasoning_effort = Some(High);
+        let history = vec![
+            ChatMessage::system("rules"),
+            ChatMessage { effort: Some(client.effort_stamp()), ..ChatMessage::user("task 1") },
+            ChatMessage::assistant(Some("working".into()), None),
+        ];
+        let before: Value = serde_json::from_slice(&serialize(&client, &history, client.reply_reserve, "[]").unwrap()).unwrap();
+        let (low_client, low_msgs) = client.low_effort_notes(&history).expect("gpt-6 Responses downgrades notes");
+        let after: Value = serde_json::from_slice(&serialize(&low_client, &low_msgs, low_client.reply_reserve, "[]").unwrap()).unwrap();
+        assert_eq!(after["reasoning"], before["reasoning"], "top-level effort stays High for cache hit");
+        let (b_in, a_in) = (before["input"].as_array().unwrap(), after["input"].as_array().unwrap());
+        assert_eq!(&a_in[..b_in.len()], &b_in[..], "every prefix item before configuration_update is byte-identical");
+        assert_eq!(a_in[b_in.len()], json!({"type":"configuration_update","reasoning":{"effort":"low"}}));
+    }
+
+    #[test]
     fn text_verbosity_low_is_sent_only_for_gpt5_and_gpt6_models() {
         let serialize_model = |model: &str| -> Value {
             let mut client = ChatClient::new("https://api.openai.com/v1".into(), None, model.into(), None, 64);
