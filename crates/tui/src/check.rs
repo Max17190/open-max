@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,
@@ -20,7 +21,7 @@ use std::time::{Duration, SystemTime};
 use open_max_core::config::{ApprovalMode, ReasoningEffort, Settings};
 use open_max_core::permissions::{PermissionDecision, Permissions};
 use open_max_core::state::{CancelToken, Core};
-use open_max_core::types::{AgentEventEnvelope, ChatMessage};
+use open_max_core::types::{AgentEvent, AgentEventEnvelope, ChatMessage};
 use open_max_core::{hooks, providers, sessions, templates, tools};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
@@ -304,6 +305,28 @@ struct HeredocSpec {
     quoted: bool,
 }
 
+fn has_shell_expansion(p: &str) -> bool {
+    p.bytes().any(|b| {
+        matches!(
+            b,
+            b'\0'
+                | b'$'
+                | b'{'
+                | b'}'
+                | b'`'
+                | b'~'
+                | b'\\'
+                | b'('
+                | b')'
+                | b'!'
+                | b'*'
+                | b'?'
+                | b'['
+                | b']'
+        )
+    })
+}
+
 fn is_safe_temp_path(p: &str) -> bool {
     let Some(rest) = p
         .strip_prefix("/tmp/")
@@ -311,41 +334,49 @@ fn is_safe_temp_path(p: &str) -> bool {
     else {
         return false;
     };
-    !rest.is_empty() && !p.contains('\0') && !p.split('/').any(|c| c == "..")
+    if rest.trim_matches('/').is_empty() || has_shell_expansion(p) {
+        return false;
+    }
+    let mut has_real_component = false;
+    for comp in rest.split('/') {
+        if comp == ".." {
+            return false;
+        }
+        if !comp.is_empty() && comp != "." {
+            has_real_component = true;
+        }
+    }
+    has_real_component
 }
 
 fn is_safe_cache_path(p: &str) -> bool {
     let trimmed = p.trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.split('/').any(|c| c == "..") {
+    if trimmed.is_empty() || has_shell_expansion(trimmed) {
         return false;
     }
-    let last = trimmed.rsplit('/').next().unwrap_or("");
-    if matches!(last, "__pycache__" | ".pytest_cache" | ".mypy_cache") {
-        return true;
-    }
-    let mut saw_glob = false;
+    let mut saw_cache_dir = false;
     for comp in trimmed.split('/') {
-        if matches!(comp, "__pycache__" | ".pytest_cache" | ".mypy_cache") && !saw_glob {
-            return true;
+        if comp == ".." {
+            return false;
         }
-        if comp.contains(['*', '?', '[']) {
-            saw_glob = true;
+        if matches!(comp, "__pycache__" | ".pytest_cache" | ".mypy_cache") {
+            saw_cache_dir = true;
         }
     }
-    false
+    saw_cache_dir
 }
 
-fn emit_quoted_literal(out: &mut String, inner: &str) {
+fn emit_quoted_literal(out: &mut String, inner: &str, at_word_start: bool) {
     if !inner.is_empty()
         && inner
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-' | b'+'))
     {
         out.push_str(inner);
-    } else if is_safe_temp_path(inner) {
+    } else if at_word_start && is_safe_temp_path(inner) {
         out.push_str("/tmp/_");
     } else {
-        out.push('_');
+        out.push_str("$q");
     }
 }
 
@@ -461,7 +492,7 @@ fn strip_shell_literals(cmd: &str) -> Option<String> {
                 if !closed {
                     return None;
                 }
-                out.push('_');
+                out.push_str("$q");
                 at_word_start = false;
             }
             b'\'' => {
@@ -473,7 +504,7 @@ fn strip_shell_literals(cmd: &str) -> Option<String> {
                 if i >= bytes.len() {
                     return None;
                 }
-                emit_quoted_literal(&mut out, &cmd[start..i]);
+                emit_quoted_literal(&mut out, &cmd[start..i], at_word_start);
                 i += 1;
                 at_word_start = false;
             }
@@ -481,6 +512,7 @@ fn strip_shell_literals(cmd: &str) -> Option<String> {
                 i += 1;
                 let mut unescaped = String::new();
                 let mut has_subst = false;
+                let mut has_param_exp = false;
                 let mut closed = false;
                 while i < bytes.len() {
                     match bytes[i] {
@@ -506,6 +538,10 @@ fn strip_shell_literals(cmd: &str) -> Option<String> {
                             has_subst = true;
                             i += 2;
                         }
+                        b'$' => {
+                            has_param_exp = true;
+                            i += 1;
+                        }
                         b'"' => {
                             closed = true;
                             i += 1;
@@ -523,8 +559,10 @@ fn strip_shell_literals(cmd: &str) -> Option<String> {
                 }
                 if has_subst {
                     out.push_str("$(subst)");
+                } else if has_param_exp {
+                    out.push_str("$var");
                 } else {
-                    emit_quoted_literal(&mut out, &unescaped);
+                    emit_quoted_literal(&mut out, &unescaped, at_word_start);
                 }
                 at_word_start = false;
             }
@@ -1888,8 +1926,11 @@ impl WorkspaceSnapshot {
 
 // ── Prefix-forked critic session, budget ceiling, and settings guard ────────
 
+const CHECKER_MIN_TOKENS: usize = 2_048;
+const CHECKER_MAX_TOKENS: usize = 16_384;
+
 fn checker_token_budget(author_out: u64) -> usize {
-    (author_out / 6).clamp(2_048, 8_192) as usize
+    (author_out / 6).clamp(CHECKER_MIN_TOKENS as u64, CHECKER_MAX_TOKENS as u64) as usize
 }
 fn pin_max_tokens(budget: usize) -> usize {
     budget - usize::from(budget == Settings::default().max_tokens)
@@ -2302,6 +2343,58 @@ fn read_events(core: &Core, sid: &str) -> String {
     .unwrap_or_default()
 }
 
+fn last_session_stop_reason(events_log: &str) -> Option<String> {
+    events_log
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|ev| ev["type"].as_str() == Some("done"))
+        .and_then(|ev| ev["stop_reason"].as_str().map(str::to_string))
+}
+
+fn promote_last_done_event(events_log: &str, session_id: &str) -> Option<String> {
+    let trimmed_end = events_log.trim_end_matches(['\r', '\n']);
+    let last_nl = trimmed_end.rfind('\n').map_or(0, |idx| idx + 1);
+    let last_line = &trimmed_end[last_nl..];
+    let ev = serde_json::from_str::<Value>(last_line).ok()?;
+    if ev["type"].as_str() != Some("done") || ev["session_id"].as_str() != Some(session_id) {
+        return None;
+    }
+    if !matches!(
+        ev["stop_reason"].as_str(),
+        Some("max_iterations" | "budget_exhausted" | "length" | "unverified")
+    ) {
+        return None;
+    }
+    let promoted = AgentEventEnvelope {
+        session_id: session_id.to_string(),
+        event: AgentEvent::Done {
+            stop_reason: "stop".into(),
+        },
+    }
+    .to_json_line()
+    .ok()?;
+    let mut out = String::with_capacity(last_nl + promoted.len() + 1);
+    out.push_str(&trimmed_end[..last_nl]);
+    out.push_str(&promoted);
+    out.push('\n');
+    Some(out)
+}
+
+fn emit_json_done(session_id: &str, stop_reason: &str) {
+    let env = AgentEventEnvelope {
+        session_id: session_id.to_string(),
+        event: AgentEvent::Done {
+            stop_reason: stop_reason.to_string(),
+        },
+    };
+    if let Ok(line) = env.to_json_line() {
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
 async fn stop_restore(
     mark: &ProcMark,
     r: &Path,
@@ -2566,11 +2659,17 @@ async fn run_inner(
     rec["second_look_handback"] = json!(true);
     rec["handed_back"] = json!(hb_prompt);
 
-    let mut spool = OutputSpool::create(kept.join("handback-stdout.spool")).ok();
+    let mut spool = OutputSpool::create(kept.join("handback-stdout.spool"))
+        .or_else(|_| {
+            OutputSpool::create(std::env::temp_dir().join(format!("openmax-hb-{id}.spool")))
+        })
+        .ok();
     let hb_held = amark.hold();
     let (hb_code, spent) = {
         let g = SettingsGuard::enter(&core, 8, 16_384, None);
-        let hb = turn(&args, hb_prompt, Some(author.clone()), false);
+        // Suppress raw hand-back `Done` events until recheck decides whether a
+        // capped hand-back passed all checks and promotes to exit 0 / `"stop"`.
+        let hb = turn(&args, hb_prompt, Some(author.clone()), true);
         let c = match spool.as_mut() {
             Some(sp) => run_session_captured(&core, &mut rx, &hb, None, sp).await,
             None => run_session(&core, &mut rx, &hb, None).await,
@@ -2603,10 +2702,43 @@ async fn run_inner(
     rec["handback_recheck"] = json!(rows);
 
     let dead = is_dead_tree(&project, &live_pre, passed);
-    let rollback = dead || (hb_code != 0 && !(hb_code == 4 && passed == n));
+    let promoted_cap_pass = !dead && hb_code == 4 && passed == n;
+    let rollback = dead || (hb_code != 0 && !promoted_cap_pass);
+    let out_code = if (rollback && dead && hb_code == 0) || promoted_cap_pass {
+        0
+    } else {
+        hb_code
+    };
+    if promoted_cap_pass {
+        rec["handback_promoted_cap_exit"] = json!(true);
+        let ev_path = core
+            .data_dir
+            .join("sessions")
+            .join(format!("{author}.events.jsonl"));
+        if let Ok(raw) = fs::read_to_string(&ev_path) {
+            if let Some(updated) = promote_last_done_event(&raw, &author) {
+                let _ = sessions::write_atomic(&ev_path, updated.into_bytes());
+            }
+        }
+    }
     if !rollback || hb_code == 4 {
         if let Some(sp) = spool.as_mut() {
             let _ = sp.write_to_stdout();
+        }
+        if !crate::signalled() {
+            if args.json {
+                let stop_reason = if out_code == 0 {
+                    "stop".to_string()
+                } else {
+                    last_session_stop_reason(&read_events(&core, &author))
+                        .unwrap_or_else(|| "max_iterations".to_string())
+                };
+                emit_json_done(&author, &stop_reason);
+            } else {
+                let mut out = std::io::stdout();
+                let _ = writeln!(out);
+                let _ = out.flush();
+            }
         }
     }
     if rollback {
@@ -2622,12 +2754,6 @@ async fn run_inner(
     } else {
         eprintln!("openmax: check: after the author's second end, {passed} of {n} command{s} pass");
     }
-    let out_code =
-        if (rollback && dead && hb_code == 0) || (!rollback && hb_code == 4 && passed == n) {
-            0
-        } else {
-            hb_code
-        };
     finish(out_code, Some(&rec))
 }
 
@@ -2856,14 +2982,15 @@ mod tests {
     }
 
     #[test]
-    fn checker_token_budget_clamps_author_output_sixth_between_2048_and_8192() {
+    fn checker_token_budget_clamps_author_output_sixth_between_2048_and_16384() {
         assert_eq!(checker_token_budget(0), 2_048);
         assert_eq!(checker_token_budget(6_000), 2_048);
         assert_eq!(checker_token_budget(18_000), 3_000);
         assert_eq!(checker_token_budget(24_576), 4_096);
         assert_eq!(checker_token_budget(36_000), 6_000);
         assert_eq!(checker_token_budget(49_152), 8_192);
-        assert_eq!(checker_token_budget(500_000), 8_192);
+        assert_eq!(checker_token_budget(98_304), 16_384);
+        assert_eq!(checker_token_budget(500_000), 16_384);
     }
 
     #[test]
@@ -2872,6 +2999,7 @@ mod tests {
         assert_eq!(pin_max_tokens(def), def - 1);
         assert_eq!(pin_max_tokens(2_048), 2_048);
         assert_eq!(pin_max_tokens(8_192), 8_192);
+        assert_eq!(pin_max_tokens(16_384), 16_384);
     }
 
     #[test]
@@ -2899,6 +3027,23 @@ mod tests {
             assert_eq!(
                 s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap),
                 Some(4_096)
+            );
+        }
+        {
+            let _g = SettingsGuard::enter(
+                &core,
+                CHECK_MAX_ROUNDS,
+                16_384,
+                Some(Some(ReasoningEffort::Medium)),
+            );
+            let s = core.settings.lock().unwrap();
+            assert_eq!(
+                (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
+                (3, 16_384, Some(ReasoningEffort::Medium))
+            );
+            assert_eq!(
+                s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap),
+                Some(16_384)
             );
         }
         let s = core.settings.lock().unwrap();
@@ -3805,5 +3950,134 @@ mod tests {
 
         let _ = fs::remove_dir_all(&snap_dir);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_temp_and_cache_paths_fail_closed_on_shell_expansions() {
+        for unsafe_tmp in [
+            "/tmp/$VAR",
+            "/tmp/${VAR}",
+            "/var/tmp/$OUT",
+            "/tmp/{a,../src}",
+            "/tmp/{a,b}",
+            "/tmp/`id`",
+            "/tmp/$(id)",
+            "/tmp/*",
+            "/tmp/.?/src",
+            "/tmp/[.][.]/src",
+            "/tmp/.",
+            "/tmp/./",
+            "/tmp///",
+            "/tmp/a\\b",
+            "/tmp/~root",
+        ] {
+            assert!(
+                !is_safe_temp_path(unsafe_tmp),
+                "is_safe_temp_path must fail closed: {unsafe_tmp}"
+            );
+        }
+        assert!(is_safe_temp_path("/tmp/check.py"));
+        assert!(is_safe_temp_path("/tmp/my dir/tests.log"));
+        assert!(is_safe_temp_path("/var/tmp/openmax-scratch/run.log"));
+
+        for unsafe_cache in [
+            "__pycache__/$VAR",
+            "__pycache__/${VAR}",
+            "src/__pycache__/$VAR",
+            "$DIR/__pycache__",
+            "__pycache__/{a,../src}",
+            "{a,b}/__pycache__",
+            "__pycache__/`id`",
+            "__pycache__/*",
+            "__pycache__/.?/src",
+            "__pycache__/[.][.]/src",
+            "~/.pytest_cache",
+        ] {
+            assert!(
+                !is_safe_cache_path(unsafe_cache),
+                "is_safe_cache_path must fail closed: {unsafe_cache}"
+            );
+        }
+        assert!(is_safe_cache_path("__pycache__"));
+        assert!(is_safe_cache_path("src/__pycache__/mod.pyc"));
+        assert!(is_safe_cache_path(".pytest_cache/"));
+        assert!(is_safe_cache_path(".mypy_cache"));
+
+        for mutating in [
+            "rm -rf /tmp/$VAR",
+            "rm -rf \"/tmp/$VAR\"",
+            "rm -rf /tmp/\"$VAR\"",
+            "rm -rf \"/tmp/\"\"$VAR\"",
+            "rm -rf '/tmp/$VAR'",
+            "rm -rf \"/tmp/\\$VAR\"",
+            "rm -rf /tmp/{a,../src}",
+            "rm -rf __pycache__/$VAR",
+            "rm -rf \"__pycache__/$VAR\"",
+            "rm -rf __pycache__/\"$VAR\"",
+            "rm -rf __pycache__/{a,../src}",
+            "make test > /tmp/$OUT",
+            "make test > \"/tmp/$OUT\"",
+            "make test > /tmp/\"$OUT\"",
+            "make test > /tmp/{a,../src}",
+            "set -o pipefail && pytest 2>&1 | tee /tmp/$LOG",
+            "rm -rf /tmp/$'\\x2e\\x2e/src'",
+            "rm -rf /tmp/'/../foo bar'",
+            "rm -rf /tmp/..\"\"/src",
+            "rm -rf \"/tmp/foo bar\"/../src",
+            "rm -rf \"/tmp/foo bar\"\"$VAR\"",
+            "rm -rf /tmp/.",
+            "rm -rf /tmp/*",
+            "rm -rf __pycache__/*",
+        ] {
+            assert!(
+                is_mutating_bash(mutating),
+                "must fail closed as mutating: {mutating}"
+            );
+            assert!(
+                !is_unmasked_verification_bash(mutating),
+                "must fail closed as non-verifying: {mutating}"
+            );
+        }
+
+        // Literal quoted temp path without expansions remains safe.
+        assert!(!is_mutating_bash("make test > \"/tmp/my dir/tests.log\" 2>&1"));
+        assert!(is_unmasked_verification_bash("make test > \"/tmp/my dir/tests.log\" 2>&1"));
+        // Quoted `$VAR` inside a non-mutating verification script still verifies cleanly.
+        assert!(!is_mutating_bash("python3 -c \"print('$HOME')\""));
+        assert!(is_unmasked_verification_bash("python3 -c \"print('$HOME')\""));
+    }
+
+    #[test]
+    fn promote_last_done_event_normalizes_capped_stop_reason_to_stop() {
+        let header = "{\"openmax_events\":1}\n";
+        for reason in ["max_iterations", "budget_exhausted", "length", "unverified"] {
+            let log = format!(
+                "{header}{}\n{}\n",
+                json!({"session_id": "s1", "type": "done", "stop_reason": "stop"}),
+                json!({"session_id": "s1", "type": "done", "stop_reason": reason}),
+            );
+            let updated = promote_last_done_event(&log, "s1").expect("must promote capped done");
+            assert_eq!(last_session_stop_reason(&updated).as_deref(), Some("stop"));
+            assert!(!updated.contains(reason), "{updated}");
+            assert!(updated.starts_with(header), "{updated}");
+        }
+
+        let already_stop = format!(
+            "{header}{}\n",
+            json!({"session_id": "s1", "type": "done", "stop_reason": "stop"}),
+        );
+        assert!(promote_last_done_event(&already_stop, "s1").is_none());
+
+        let error_stop = format!(
+            "{header}{}\n",
+            json!({"session_id": "s1", "type": "done", "stop_reason": "error"}),
+        );
+        assert!(promote_last_done_event(&error_stop, "s1").is_none());
+
+        let wrong_sid = format!(
+            "{header}{}\n",
+            json!({"session_id": "other", "type": "done", "stop_reason": "max_iterations"}),
+        );
+        assert!(promote_last_done_event(&wrong_sid, "s1").is_none());
     }
 }

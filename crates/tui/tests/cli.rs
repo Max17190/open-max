@@ -4324,7 +4324,7 @@ fn a_check_skips_clean_verified_runs_unless_effort_forced_or_unverified() {
 }
 
 /// Hard budget ceiling & effort discipline: checker rounds are strictly capped
-/// at `<= 3`, `max_tokens` is clamped to `clamp(author_output / 6, 2048, 8192)`
+/// at `<= 3`, `max_tokens` is clamped to `clamp(author_output / 6, 2048, 16384)`
 /// (pinning away from the 4096 default sentinel), `--effort high` auto-downshifts
 /// to `medium` (and restores `high` on hand-back) unless `--check-effort` is set,
 /// and checker `max_iterations` never overwrites the author's `"stop"` event.
@@ -4395,6 +4395,27 @@ fn a_check_caps_rounds_and_tokens_downshifts_high_effort_and_keeps_clean_stop() 
     assert_eq!(pin.record()["checker_effort"], "high");
     assert_eq!(pin.record()["checker_max_tokens"], 4096);
     let _ = std::fs::remove_dir_all(pin.project.parent().unwrap());
+
+    // 2b. High-output author (`120_000 / 6 == 20_000`) clamps checker to `16_384`
+    //     on the wire (unchoked above `4096` and `8192`).
+    let hi_script = vec![
+        bash_with_out("h0", "printf 'one\n' > out.txt", 119_950),
+        text_with_out("wrote one", 50),
+        bash_call("true"),
+        sse_text("LGTM"),
+    ];
+    let hi = checked_run_with(
+        "check-budget-ceil16k",
+        &["--context-tokens", "65536", "--effort", "high", "--second-look"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        hi_script,
+    );
+    assert_eq!((hi.code, hi.sent.len()), (Some(0), 4), "{}", hi.stderr);
+    assert_eq!(hi.sent[2]["max_tokens"], 16_384, "{}", hi.sent[2]);
+    assert_eq!(hi.record()["checker_max_tokens"], 16_384);
+    let _ = std::fs::remove_dir_all(hi.project.parent().unwrap());
 
     // 3. Checker looping on tools hits hard 3-round ceiling without touching exit 0
     //    or author's `"stop"` `done` event.
@@ -4562,7 +4583,34 @@ fn a_check_handback_caps_rounds_and_promotes_passing_cap_exit() {
     let ok = checked_run("check-hb-cap-pass", true, "auto", |_| {}, pass_cap);
     assert_eq!((ok.code, ok.sent.len()), (Some(0), 12), "{}", ok.stderr);
     assert_eq!(std::fs::read_to_string(ok.project.join("out.txt")).unwrap(), "two\n");
-    assert!(ok.record().get("handback_rolled_back").is_none());
+    let ok_rec = ok.record();
+    assert!(ok_rec.get("handback_rolled_back").is_none());
+    assert_eq!(ok_rec["handback_promoted_cap_exit"], true, "{ok_rec}");
+    // Passing capped hand-back must normalize its `done` stop_reason to `"stop"`
+    // on both `--json` stdout and the session's event log (never `"max_iterations"`).
+    let ok_dones: Vec<serde_json::Value> = ok
+        .stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|e| e["type"] == "done")
+        .collect();
+    assert_eq!(ok_dones.len(), 2, "{ok_dones:?}");
+    assert!(
+        ok_dones.iter().all(|e| e["stop_reason"] == "stop"),
+        "passing promoted hand-back must not emit max_iterations: {ok_dones:?}"
+    );
+    let author_sid = ok_rec["author_session"].as_str().unwrap();
+    let ev_log = std::fs::read_to_string(
+        ok.home.join(".openmax/sessions").join(format!("{author_sid}.events.jsonl")),
+    )
+    .unwrap();
+    let last_log_done = ev_log
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|e| e["type"] == "done")
+        .unwrap();
+    assert_eq!(last_log_done["stop_reason"], "stop", "{ev_log}");
     let _ = std::fs::remove_dir_all(ok.project.parent().unwrap());
 
     // 2. Corrupts on round 1 and spins until the 8-round cap -> rolled back, exit 4.
@@ -4580,6 +4628,17 @@ fn a_check_handback_caps_rounds_and_promotes_passing_cap_exit() {
     assert_eq!((bad.code, bad.sent.len()), (Some(4), 12), "{}", bad.stderr);
     assert_eq!(std::fs::read_to_string(bad.project.join("out.txt")).unwrap(), "one\n");
     assert_eq!(bad.record()["handback_rolled_back"], true);
+    let bad_dones: Vec<serde_json::Value> = bad
+        .stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|e| e["type"] == "done")
+        .collect();
+    assert_eq!(
+        bad_dones.last().and_then(|e| e["stop_reason"].as_str()),
+        Some("max_iterations"),
+        "{bad_dones:?}"
+    );
     let _ = std::fs::remove_dir_all(bad.project.parent().unwrap());
 }
 
