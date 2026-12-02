@@ -868,3 +868,111 @@ fn release_notes_say_whether_the_built_in_prompt_changed() {
     assert_eq!(code, Some(2), "a ref that names no commit is not refused: {out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A tagged release publishes both workspace crates (`open-max-core` and
+/// `openmax`) to crates.io via Trusted Publishing (OIDC) after `host` creates
+/// the GitHub Release, bound to the `crates-io` environment with
+/// `id-token: write` scoped strictly to that job, every action in it pinned
+/// to a full commit SHA, pre-auth tag and locked packaging verification, TLS
+/// 1.2+ curl calls, and no static registry secret. CI's Clippy job packages
+/// the workspace on every pull request so packaging regressions fail before a
+/// tag is cut.
+#[test]
+fn the_release_publishes_workspace_crates_with_trusted_publishing() {
+    let release = read(".github/workflows/release.yml");
+    let header: Vec<&str> = release.lines().take_while(|line| *line != "jobs:").collect();
+    assert!(
+        !header.iter().any(|line| line.contains("id-token")),
+        "workflow-level permissions in release.yml must not grant id-token"
+    );
+
+    let job = workflow_job(".github/workflows/release.yml", "publish-crates");
+    for required in [
+        "- plan",
+        "- host",
+        "environment: crates-io",
+        "contents: read",
+        "id-token: write",
+        "persist-credentials: false",
+        "cargo package --workspace --locked",
+        "CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}",
+        "cargo publish --workspace --locked",
+        "cargo publish -p openmax --locked --no-verify",
+    ] {
+        assert!(
+            job.iter().any(|line| line.trim() == required),
+            "release.yml's publish-crates job is missing `{required}`"
+        );
+    }
+    assert!(
+        job.iter().any(|line| line.contains("github.repository == 'Max17190/open-max'") && line.contains("github.ref_type == 'tag'")),
+        "publish-crates must guard repository and tag ref_type"
+    );
+    assert!(
+        !job.iter().any(|line| line.contains("secrets.CARGO_REGISTRY_TOKEN")),
+        "publish-crates must use Trusted Publishing, not a static CARGO_REGISTRY_TOKEN secret"
+    );
+
+    let at = |what: &str, wanted: &dyn Fn(&str) -> bool| {
+        job.iter()
+            .position(|line| wanted(line.trim()))
+            .unwrap_or_else(|| panic!("release.yml's publish-crates job has no {what}"))
+    };
+    let check = at("pre-auth verify step", &|line| line == "- name: Verify tag and package crates");
+    let auth = at("crates.io OIDC auth step", &|line| line == "- name: Authenticate with crates.io");
+    let publish = at("publish step", &|line| line == "- name: Publish workspace crates");
+    assert!(
+        check < auth && auth < publish,
+        "publish-crates must verify tag and packaging ({check}) before minting an OIDC token ({auth}) and publishing ({publish})"
+    );
+
+    let weak_curl: Vec<&String> = job
+        .iter()
+        .filter(|line| line.contains("curl ") && !line.contains("--proto '=https' --tlsv1.2"))
+        .collect();
+    assert!(weak_curl.is_empty(), "curl calls in publish-crates must enforce HTTPS TLS 1.2+: {weak_curl:?}");
+
+    let actions: Vec<&str> = job
+        .iter()
+        .filter_map(|line| line.trim().trim_start_matches("- ").strip_prefix("uses: "))
+        .collect();
+    assert!(
+        actions.iter().any(|action| action.starts_with("rust-lang/crates-io-auth-action@")),
+        "publish-crates does not authenticate with rust-lang/crates-io-auth-action: {actions:?}"
+    );
+    let unpinned: Vec<&str> = actions
+        .iter()
+        .copied()
+        .filter(|action| {
+            let Some((_, pin)) = action.split_once('@') else { return true };
+            let (sha, version) = pin.split_once(" # ").unwrap_or((pin, ""));
+            let full_sha = sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            !full_sha || version.trim().is_empty()
+        })
+        .collect();
+    assert!(
+        unpinned.is_empty(),
+        "publish-crates actions must be pinned to a full commit SHA with version comment: {unpinned:?}"
+    );
+
+    let announce = workflow_job(".github/workflows/release.yml", "announce");
+    assert!(
+        announce.iter().any(|line| line.trim() == "- publish-crates"),
+        "announce does not wait on publish-crates"
+    );
+    assert!(
+        announce.iter().any(|line| line.contains("needs.publish-crates.result == 'success'")),
+        "announce does not check publish-crates's result"
+    );
+
+    let clippy = workflow_job(".github/workflows/ci.yml", "clippy");
+    let toolchain = clippy
+        .iter()
+        .find_map(|line| line.trim().strip_prefix("toolchain: "))
+        .expect("ci.yml's clippy job installs no toolchain");
+    let package = format!("run: cargo +{toolchain} package --workspace --locked");
+    assert!(
+        clippy.iter().any(|line| line.trim() == package),
+        "ci.yml's clippy job does not package the workspace (`{package}`)"
+    );
+}

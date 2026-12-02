@@ -471,16 +471,160 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
+  publish-crates:
+    # LOCAL EDIT, not generated; see the note on the "Install dist" step in
+    # `plan`, and re-apply this job (and `announce`'s dependency on it) after
+    # regenerating.
+    #
+    # Publishes `open-max-core` and `openmax` to crates.io via Trusted
+    # Publishing (OIDC), bound to the `crates-io` GitHub Environment with
+    # `id-token: write` scoped to this job alone and no long-lived registry
+    # secret. Tag, manifest and locked workspace packaging checks run before
+    # any OIDC token is minted; if both crates are already live on a rerun,
+    # no token is requested.
+    needs:
+      - plan
+      - host
+    runs-on: "ubuntu-22.04"
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    if: ${{ github.repository == 'Max17190/open-max' && github.ref_type == 'tag' && (!fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master, 2026-10-01
+        with:
+          toolchain: stable
+      - name: Verify tag and package crates
+        id: check
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          REF_FULL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]$/ { in_pkg=1; next }
+            /^\[/ { in_pkg=0 }
+            in_pkg && /^version = "/ { sub(/^version = "/, ""); sub(/".*$/, ""); print; exit }
+          ' Cargo.toml)
+          core_pin=$(awk '
+            /^\[workspace\.dependencies\]$/ { in_deps=1; next }
+            /^\[/ { in_deps=0 }
+            in_deps && /^open-max-core = / {
+              if (match($0, /version = "[^"]+"/)) {
+                v = substr($0, RSTART + 11, RLENGTH - 12)
+                print v
+                exit
+              }
+            }
+          ' Cargo.toml)
+
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: workspace version '${version}' is not strict X.Y.Z SemVer" >&2
+            exit 1
+          fi
+          if [ "$core_pin" != "$version" ]; then
+            echo "error: open-max-core pin (${core_pin}) differs from workspace version (${version})" >&2
+            exit 1
+          fi
+          if [ "v${version}" != "${RELEASE_TAG}" ] || [ "refs/tags/v${version}" != "${REF_FULL}" ]; then
+            echo "error: tag (${RELEASE_TAG} / ${REF_FULL}) does not match Cargo.toml (${version})" >&2
+            exit 1
+          fi
+
+          is_published() {
+            local crate=$1
+            local status
+            status=$(curl --proto '=https' --tlsv1.2 -sS --retry 3 -o /dev/null -w '%{http_code}' \
+              -A "openmax-release/${version}" \
+              "https://crates.io/api/v1/crates/${crate}/${version}")
+            case "$status" in
+              200) return 0 ;;
+              404) return 1 ;;
+              *)
+                echo "error: crates.io returned HTTP ${status} for ${crate} ${version}" >&2
+                exit 1
+                ;;
+            esac
+          }
+
+          core_live=false
+          tui_live=false
+          if is_published open-max-core; then core_live=true; fi
+          if is_published openmax; then tui_live=true; fi
+
+          if ! $core_live && ! $tui_live; then
+            mode=workspace
+          elif $core_live && ! $tui_live; then
+            mode=openmax
+          elif ! $core_live && $tui_live; then
+            echo "error: openmax ${version} is published without open-max-core ${version}" >&2
+            exit 1
+          else
+            mode=skip
+          fi
+
+          if [ "$mode" != "skip" ]; then
+            cargo package --workspace --locked
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+      - name: Authenticate with crates.io
+        id: auth
+        if: ${{ steps.check.outputs.mode != 'skip' }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish workspace crates
+        if: ${{ steps.check.outputs.mode != 'skip' }}
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CRATE_VERSION: ${{ steps.check.outputs.version }}
+          PUBLISH_MODE: ${{ steps.check.outputs.mode }}
+        run: |
+          set -euo pipefail
+          wait_for_core_index() {
+            local attempt
+            for attempt in $(seq 1 20); do
+              if curl --proto '=https' --tlsv1.2 -fsSL -A "openmax-release/${CRATE_VERSION}" \
+                https://index.crates.io/op/en/open-max-core \
+                | grep -Fq "\"vers\":\"${CRATE_VERSION}\""; then
+                return 0
+              fi
+              sleep 3
+            done
+            echo "error: open-max-core ${CRATE_VERSION} did not appear in the sparse index within 60s" >&2
+            exit 1
+          }
+
+          if [ "$PUBLISH_MODE" = "workspace" ]; then
+            cargo publish --workspace --locked
+          elif [ "$PUBLISH_MODE" = "openmax" ]; then
+            echo "open-max-core ${CRATE_VERSION} is already on crates.io; waiting for index and publishing openmax"
+            wait_for_core_index
+            cargo publish -p openmax --locked --no-verify
+          else
+            echo "error: unexpected publish mode '${PUBLISH_MODE}'" >&2
+            exit 1
+          fi
+
   announce:
     needs:
       - plan
       - host
       - publish-homebrew-formula
       - publish-npm
+      - publish-crates
     # use "always() && ..." to allow us to wait for all publish jobs while
     # still allowing individual publish jobs to skip themselves (for prereleases).
     # "host" however must run to completion, no skipping allowed!
-    if: ${{ always() && needs.host.result == 'success' && (needs.publish-homebrew-formula.result == 'skipped' || needs.publish-homebrew-formula.result == 'success') && (needs.publish-npm.result == 'skipped' || needs.publish-npm.result == 'success') }}
+    if: ${{ always() && needs.host.result == 'success' && (needs.publish-homebrew-formula.result == 'skipped' || needs.publish-homebrew-formula.result == 'success') && (needs.publish-npm.result == 'skipped' || needs.publish-npm.result == 'success') && (needs.publish-crates.result == 'skipped' || needs.publish-crates.result == 'success') }}
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
