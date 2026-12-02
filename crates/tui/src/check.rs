@@ -360,14 +360,37 @@ fn has_unprotected_pipe(cmd: &str) -> bool {
     })
 }
 
+fn enables_pipefail(seg: &str) -> bool {
+    if has_unprotected_pipe(seg) {
+        return false;
+    }
+    let mut toks = seg.split_whitespace();
+    if toks.next() != Some("set") {
+        return false;
+    }
+    let rest: Vec<&str> = toks.collect();
+    if rest.iter().any(|t| t.starts_with('+')) {
+        return false;
+    }
+    rest.windows(2)
+        .any(|w| w[0].starts_with('-') && w[0].ends_with('o') && w[1] == "pipefail")
+}
+
 fn is_unmasked_verification_bash(cmd: &str) -> bool {
     let norm = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     if norm.is_empty() || is_mutating_bash(cmd) {
         return false;
     }
-    // Reject fallbacks (`||`), unguarded command separators (`;`, newline), and backgrounding (`&`)
-    // that can mask an earlier failing verification command's exit status.
-    if norm.contains("||") || norm.contains(';') || cmd.contains('\n') {
+    // Reject fallbacks (`||`), unguarded separators (`;`, newline), subshells/substitutions,
+    // and backgrounding (`&`) that can mask an earlier failing verification command's exit status.
+    if norm.contains("||")
+        || norm.contains(';')
+        || cmd.contains('\n')
+        || norm.contains("$(")
+        || norm.contains('`')
+        || norm.contains('(')
+        || norm.contains(')')
+    {
         return false;
     }
     let b = norm.as_bytes();
@@ -378,11 +401,29 @@ fn is_unmasked_verification_bash(cmd: &str) -> bool {
     }) {
         return false;
     }
-    if has_unprotected_pipe(&norm) && !norm.contains("pipefail") {
-        return false;
+    let mut pipefail = false;
+    let mut has_active_check = false;
+    for raw_seg in norm.split("&&") {
+        let seg = raw_seg.trim();
+        if seg.is_empty() || seg.starts_with('!') {
+            return false;
+        }
+        if seg.starts_with("set ") && seg.contains("+o") {
+            pipefail = false;
+            continue;
+        }
+        if enables_pipefail(seg) {
+            pipefail = true;
+            continue;
+        }
+        if has_unprotected_pipe(seg) && !pipefail {
+            return false;
+        }
+        if !is_passive_segment(seg) {
+            has_active_check = true;
+        }
     }
-    let segs = bash_segments(cmd);
-    !segs.is_empty() && !segs.into_iter().all(is_passive_segment)
+    has_active_check
 }
 
 fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAudit {
@@ -2701,7 +2742,14 @@ mod tests {
         assert!(!is_unmasked_verification_bash("cargo test; echo done"));
         assert!(!is_unmasked_verification_bash("cargo test | grep ok"));
         assert!(!is_unmasked_verification_bash("cargo test | sort"));
+        assert!(!is_unmasked_verification_bash("cargo test | grep pipefail"));
+        assert!(!is_unmasked_verification_bash("! cargo test"));
+        assert!(!is_unmasked_verification_bash("set -o pipefail"));
+        assert!(!is_unmasked_verification_bash("set -o pipefail && git status"));
+        assert!(!is_unmasked_verification_bash("set +o pipefail && cargo test | grep ok"));
+        assert!(!is_unmasked_verification_bash("echo $(cargo test)"));
         assert!(is_unmasked_verification_bash("set -o pipefail && cargo test | grep ok"));
+        assert!(is_unmasked_verification_bash("set -euo pipefail && cargo test | grep ok"));
         assert!(is_mutating_bash("cd sub && rm -f foo.rs"));
         assert!(is_mutating_bash("cd sub && sed -i 's/a/b/' x.rs"));
         assert!(!is_unmasked_verification_bash("cd sub && rm -f foo.rs"));

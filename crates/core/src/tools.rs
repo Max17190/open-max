@@ -3181,17 +3181,14 @@ enum IndentMatch {
     Ambiguous(Vec<usize>),
 }
 
-/// Stage 4/5: Unique match normalizing CRLF, trailing ws, base indent, and optionally internal ws.
-fn find_unique_rel_span(content: &str, needle: &str, collapse_ws: bool) -> IndentMatch {
+/// Stage 4: Unique match normalizing CRLF, trailing ws, and base indent while keeping every internal character exact.
+fn find_unique_rel_span(content: &str, needle: &str) -> IndentMatch {
     if needle.trim().is_empty() { return IndentMatch::None; }
     let (want, hay) = (normalized_lines(needle), normalized_lines(content));
     let m = want.len();
     if m == 0 || m > hay.len() { return IndentMatch::None; }
     let want_base = common_indent(want.iter().map(|l| l.0));
-    let norm = |s: &str, base: &str| {
-        let rel = if s.is_empty() { "" } else { s.strip_prefix(base).unwrap_or(s) };
-        if collapse_ws { collapse_internal_ws(rel) } else { rel.to_string() }
-    };
+    let norm = |s: &str, base: &str| if s.is_empty() { String::new() } else { s.strip_prefix(base).unwrap_or(s).to_string() };
     let rel_want: Vec<String> = want.iter().map(|l| norm(l.0, want_base)).collect();
     let (last_wants_nl, mut any_indent_diff) = (want[m - 1].4, false);
     let mut matches: Vec<(usize, usize, usize, String)> = Vec::new();
@@ -3204,7 +3201,7 @@ fn find_unique_rel_span(content: &str, needle: &str, collapse_ws: bool) -> Inden
             matches.push((start + 1, hay[start].1, end, hay_base.to_string()));
         }
     }
-    if !collapse_ws && !any_indent_diff { return IndentMatch::None; }
+    if !any_indent_diff { return IndentMatch::None; }
     match matches.len() {
         0 => IndentMatch::None,
         1 => {
@@ -3242,63 +3239,6 @@ fn match_dominant_line_endings(new_string: &str, crlf: usize, lf: usize) -> Stri
     } else {
         new_string.to_string()
     }
-}
-
-/// Normalize whitespace strictly OUTSIDE quoted literals (`"..."`, `'...'`, `` `...` ``) so
-/// string/char literal values are never altered by lenient whitespace matching.
-fn normalize_ws_outside_quotes(text: &str, strip_all: bool) -> String {
-    let (mut out, mut in_ws, mut quote, mut esc) = (String::with_capacity(text.len()), false, None::<char>, false);
-    for ch in text.chars() {
-        if let Some(q) = quote {
-            out.push(ch);
-            if esc {
-                esc = false;
-            } else if ch == '\\' && q != '`' {
-                esc = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(ch, '"' | '\'' | '`') {
-            quote = Some(ch);
-            in_ws = false;
-            out.push(ch);
-        } else if ch.is_whitespace() {
-            if !strip_all && !in_ws {
-                out.push(' ');
-                in_ws = true;
-            }
-        } else {
-            out.push(ch);
-            in_ws = false;
-        }
-    }
-    out
-}
-
-fn collapse_internal_ws(line: &str) -> String {
-    let lead = leading_indent(line);
-    let rest = line[lead.len()..].trim();
-    if rest.is_empty() { return String::new(); }
-    format!("{lead}{}", normalize_ws_outside_quotes(rest, false))
-}
-
-/// Stage 6: Block-anchor match (unique first+last anchor, >= 3 lines, interior lines match after
-/// stripping whitespace strictly outside quoted literals so distinct code/operators/strings are never clobbered).
-fn find_unique_block_anchor_span(content: &str, needle: &str) -> Option<(usize, usize, String, String)> {
-    let (want, hay) = (normalized_lines(needle), normalized_lines(content));
-    let m = want.len();
-    if m < 3 || m > hay.len() { return None; }
-    let (first_t, last_t) = (want[0].0.trim(), want[m - 1].0.trim());
-    if first_t.is_empty() || last_t.is_empty() { return None; }
-    let mut starts = hay.iter().enumerate().filter(|(_, l)| l.0.trim() == first_t).map(|(idx, _)| idx);
-    let start = starts.next()?;
-    if starts.next().is_some() || start + m > hay.len() || hay[start + m - 1].0.trim() != last_t { return None; }
-    if !(0..m).all(|k| !want[k].4 || hay[start + k].4) || (0..m).all(|k| hay[start + k].0.trim() == want[k].0.trim()) { return None; }
-    if !(1..m - 1).all(|k| normalize_ws_outside_quotes(hay[start + k].0, true) == normalize_ws_outside_quotes(want[k].0, true)) { return None; }
-    let end = if want[m - 1].4 { hay[start + m - 1].3 } else { hay[start + m - 1].2 };
-    Some((hay[start].1, end, common_indent(hay[start..start + m].iter().map(|l| l.0)).into(), common_indent(want.iter().map(|l| l.0)).into()))
 }
 
 fn unescape_common(s: &str) -> Option<String> {
@@ -3464,7 +3404,7 @@ fn find_exact_or_norm(hay: &str, old_s: &str) -> Option<(usize, usize)> {
     find_unique_normalized_span(hay, old_s)
 }
 
-/// Stages 3–8 lenient unique matcher (never called for `replace_all`).
+/// Lenient unique matcher (never called for `replace_all`, never alters internal whitespace).
 fn try_lenient_match(
     hay: &str,
     old_s: &str,
@@ -3477,19 +3417,14 @@ fn try_lenient_match(
     if let Some((s, e)) = find_unique_normalized_span(hay, old_s) {
         return Ok(Some((s, e, match_dominant_line_endings(new_s, crlf, lf))));
     }
-    for (collapse_ws, kind) in [(false, "indentation normalization"), (true, "whitespace collapsing")] {
-        match find_unique_rel_span(hay, old_s, collapse_ws) {
-            IndentMatch::Unique { start, end, hay_base, want_base } => {
-                return Ok(Some((start, end, match_dominant_line_endings(&reindent_replacement(new_s, &want_base, &hay_base), crlf, lf))));
-            }
-            IndentMatch::Ambiguous(lines) if !mixed_endings => {
-                return Err(format!("{label}old_string matches {} times after {kind} (at lines {}); provide a longer unique string with exact indentation", lines.len(), format_ambig_lines(&lines, base_line)));
-            }
-            _ => {}
+    match find_unique_rel_span(hay, old_s) {
+        IndentMatch::Unique { start, end, hay_base, want_base } => {
+            return Ok(Some((start, end, match_dominant_line_endings(&reindent_replacement(new_s, &want_base, &hay_base), crlf, lf))));
         }
-    }
-    if let Some((s, e, hb, wb)) = find_unique_block_anchor_span(hay, old_s) {
-        return Ok(Some((s, e, match_dominant_line_endings(&reindent_replacement(new_s, &wb, &hb), crlf, lf))));
+        IndentMatch::Ambiguous(lines) if !mixed_endings => {
+            return Err(format!("{label}old_string matches {} times after indentation normalization (at lines {}); provide a longer unique string with exact indentation", lines.len(), format_ambig_lines(&lines, base_line)));
+        }
+        _ => {}
     }
     if let Some(u_old) = unescape_common(old_s) {
         let u_new = if !new_s.contains('\n') {
@@ -11305,51 +11240,30 @@ tests/test_e.py::test_e PASSED [100%]\n";
         assert!(s2.ok, "{}", s2.output);
         assert_eq!(std::fs::read_to_string(root.join("src/s2.txt")).unwrap(), "zero\r\nALPHA\r\nBETA\r\n");
 
-        // Stage 5: internal whitespace-collapsed match uniquely while preserving relative indent, refusing ambiguity.
-        std::fs::write(root.join("src/s5.rs"), "fn f() {\n    let   val  =   42;\n    return val;\n}\n").unwrap();
-        let s5 = edit_file(&root, &json!({
-            "path": "src/s5.rs",
-            "old_string": "    let val = 42;\n    return val;",
-            "new_string": "    let val = 99;\n    return val;"
-        }));
-        assert!(s5.ok, "{}", s5.output);
-        assert_eq!(std::fs::read_to_string(root.join("src/s5.rs")).unwrap(), "fn f() {\n    let val = 99;\n    return val;\n}\n");
-
-        // Stage 6: block-anchor match (>= 3 lines, unique first+last, non-ws tokens match) succeeds;
-        // semantically different operators/literals MUST fail so we never silently clobber code!
-        std::fs::write(
-            root.join("src/s6.rs"),
-            "fn process(input: i32) -> i32 {\n    let computed = input * 2 + 1;\n    let adjusted = computed + 5;\n    adjusted\n}\n",
-        ).unwrap();
-        let s6_sem_diff = edit_file(&root, &json!({
-            "path": "src/s6.rs",
-            "old_string": "fn process(input: i32) -> i32 {\n    let computed = input * 2 + 2;\n    let adjusted = computed + 5;\n    adjusted\n}",
-            "new_string": "fn process(input: i32) -> i32 {\n    input\n}"
-        }));
-        assert!(!s6_sem_diff.ok, "semantically different literal/operator must fail: {}", s6_sem_diff.output);
+        // Internal whitespace differences (including inside single-line & multiline string literals) MUST fail
+        // so lenient matching never silently changes string values or semantic spacing.
         std::fs::write(
             root.join("src/s56_str.rs"),
-            "fn greet() {\n    let s = \"a  b\";\n    println!(\"{s}\");\n}\n",
+            "fn greet() {\n    let s = \"a  b\";\n    let m = \"\"\"\n    c  d\n    \"\"\";\n    println!(\"{s}{m}\");\n}\n",
         ).unwrap();
-        let s5_str = edit_file(&root, &json!({
+        let str_ws = edit_file(&root, &json!({
             "path": "src/s56_str.rs",
             "old_string": "    let s = \"a b\";",
             "new_string": "    let s = \"x\";"
         }));
-        assert!(!s5_str.ok, "Stage 5 must preserve whitespace inside string literals: {}", s5_str.output);
-        let s6_str = edit_file(&root, &json!({
+        assert!(!str_ws.ok, "internal string whitespace mismatch must fail: {}", str_ws.output);
+        let ml_str_ws = edit_file(&root, &json!({
             "path": "src/s56_str.rs",
-            "old_string": "fn greet() {\n    let s = \"a b\";\n    println!(\"{s}\");\n}",
-            "new_string": "fn greet() {\n    let s = \"x\";\n}"
+            "old_string": "    let m = \"\"\"\n    c d\n    \"\"\";",
+            "new_string": "    let m = \"x\";"
         }));
-        assert!(!s6_str.ok, "Stage 6 must preserve whitespace inside string literals: {}", s6_str.output);
-        let s6 = edit_file(&root, &json!({
-            "path": "src/s6.rs",
-            "old_string": "fn process(input: i32) -> i32 {\n    let computed=input*2+1;\n    let adjusted=computed+5;\n    adjusted\n}",
-            "new_string": "fn process(input: i32) -> i32 {\n    input * 3\n}"
+        assert!(!ml_str_ws.ok, "multiline string whitespace mismatch must fail: {}", ml_str_ws.output);
+        let code_ws = edit_file(&root, &json!({
+            "path": "src/s56_str.rs",
+            "old_string": "fn greet() {\n    let s=\"a  b\";\n    println!(\"{s}{m}\");\n}",
+            "new_string": "fn greet() {}"
         }));
-        assert!(s6.ok, "{}", s6.output);
-        assert_eq!(std::fs::read_to_string(root.join("src/s6.rs")).unwrap(), "fn process(input: i32) -> i32 {\n    input * 3\n}\n");
+        assert!(!code_ws.ok, "internal whitespace mismatch must fail: {}", code_ws.output);
 
         // Stage 7: escape-normalized match (literal \n / \t / \") preserves real string escapes inside multiline new_string.
         std::fs::write(root.join("src/s7.rs"), "fn hi() {\n\tlet msg = \"ok\";\n}\n").unwrap();
