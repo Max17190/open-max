@@ -2384,14 +2384,82 @@ fn is_passing_test_summary_skip(lower: &str, at: usize) -> bool {
 }
 
 /// True when `pos` in an author's final message is immediately preceded by a
-/// resolved past-tense qualifier (e.g. `previously failed in coldstart`),
-/// indicating a historical failure that was fixed rather than an active caveat.
+/// historical qualifier (e.g. `previously failed in coldstart`) AND the same
+/// sentence carries explicit resolution evidence (`fixed`, `resolved`, `passes`,
+/// etc.) with no unresolved-work caveat (`still`, `needs`, `remains`, `unfixed`,
+/// `but`, etc.).
 #[cold]
 fn has_resolved_past_prefix(s: &str, pos: usize) -> bool {
     let (prev1, _, _) = prev_clause_tokens(s, pos);
-    prev1.is_some_and(|w| {
+    if !prev1.is_some_and(|w| {
         matches!(w, "previously" | "formerly" | "originally" | "initially" | "earlier")
-    })
+    }) {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let is_sent_end = |idx: usize| -> bool {
+        match bytes[idx] {
+            b'\n' | b';' | b'!' | b'?' => true,
+            b'.' => idx + 1 >= bytes.len() || bytes[idx + 1].is_ascii_whitespace(),
+            _ => false,
+        }
+    };
+    let mut start = pos;
+    while start > 0 && !is_sent_end(start - 1) {
+        start -= 1;
+    }
+    let mut end = pos;
+    while end < bytes.len() && !is_sent_end(end) {
+        end += 1;
+    }
+    let sentence = &s[start..end];
+    let mut saw_resolved = false;
+    for tok in sentence.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if matches!(
+            tok,
+            "still"
+                | "remains"
+                | "remaining"
+                | "needs"
+                | "need"
+                | "requires"
+                | "require"
+                | "todo"
+                | "pending"
+                | "unfixed"
+                | "unresolved"
+                | "but"
+                | "however"
+                | "although"
+                | "though"
+                | "yet"
+        ) {
+            return false;
+        }
+        if matches!(
+            tok,
+            "fixed"
+                | "resolved"
+                | "repaired"
+                | "corrected"
+                | "enabled"
+                | "restored"
+                | "cleared"
+                | "eliminated"
+                | "addressed"
+                | "passed"
+                | "passes"
+                | "passing"
+                | "succeeded"
+                | "succeeds"
+                | "working"
+                | "works"
+                | "green"
+        ) {
+            saw_resolved = true;
+        }
+    }
+    saw_resolved
 }
 
 /// True when a section-1 failure/skip word at `at..end` sits inside `(...)` on
@@ -3180,7 +3248,44 @@ fn read_script_plain_quoted(
 }
 
 #[cold]
-fn is_safe_tmp_literal(lit: &[u8], quote: u8, lang: ScriptLang) -> bool {
+fn tmp_literal_inside_project(s: &str, project_root: &Path) -> bool {
+    let p = Path::new(s);
+    if p.starts_with(project_root) {
+        return true;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(project_root) else {
+        return false;
+    };
+    if p.starts_with(&canon_root) {
+        return true;
+    }
+    for prefix in ["/tmp/", "/var/tmp/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let root_prefix = Path::new(prefix.trim_end_matches('/'));
+            if let Ok(canon_prefix) = std::fs::canonicalize(root_prefix) {
+                if canon_prefix.join(rest).starts_with(&canon_root) {
+                    return true;
+                }
+            }
+        }
+    }
+    let mut cur = Some(p);
+    while let Some(cand) = cur {
+        if let Ok(canon) = std::fs::canonicalize(cand) {
+            return canon.starts_with(&canon_root);
+        }
+        cur = cand.parent();
+    }
+    false
+}
+
+#[cold]
+fn is_safe_tmp_literal(
+    lit: &[u8],
+    quote: u8,
+    lang: ScriptLang,
+    project_root: Option<&Path>,
+) -> bool {
     let Ok(s) = std::str::from_utf8(lit) else {
         return false;
     };
@@ -3200,12 +3305,15 @@ fn is_safe_tmp_literal(lit: &[u8], quote: u8, lang: ScriptLang) -> bool {
     } else {
         return false;
     };
-    !rest.is_empty() && !s.split('/').any(|seg| seg == "..")
+    if rest.is_empty() || s.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    !project_root.is_some_and(|root| tmp_literal_inside_project(s, root))
 }
 
 /// True when the expression at `pos` is an explicit, uninterpolated `/tmp/` or
-/// `/var/tmp/` string literal (with no `..` traversal and no trailing `+`/`%`/etc.
-/// expression) immediately followed by `,` or `)`.
+/// `/var/tmp/` string literal (outside `project_root`, with no `..` traversal
+/// and no trailing `+`/`%`/etc. expression) immediately followed by `,` or `)`.
 #[cold]
 fn expr_is_safe_tmp_path(
     bytes: &[u8],
@@ -3213,9 +3321,10 @@ fn expr_is_safe_tmp_path(
     end: usize,
     lang: ScriptLang,
     allow_py_path_ctor: bool,
+    project_root: Option<&Path>,
 ) -> Option<usize> {
     if let Some((lit, mut next, quote)) = read_script_plain_quoted(bytes, pos, end, lang) {
-        if !is_safe_tmp_literal(lit, quote, lang) {
+        if !is_safe_tmp_literal(lit, quote, lang, project_root) {
             return None;
         }
         skip_script_ws_and_comments(bytes, &mut next, end, lang);
@@ -3232,7 +3341,7 @@ fn expr_is_safe_tmp_path(
         p += b"Path(".len();
         skip_script_ws_and_comments(bytes, &mut p, end, lang);
         let (lit, mut next, quote) = read_script_plain_quoted(bytes, p, end, lang)?;
-        if !is_safe_tmp_literal(lit, quote, lang) {
+        if !is_safe_tmp_literal(lit, quote, lang, project_root) {
             return None;
         }
         skip_script_ws_and_comments(bytes, &mut next, end, lang);
@@ -3247,9 +3356,10 @@ fn expr_is_safe_tmp_path(
 }
 
 /// True when the receiver immediately preceding `dot_pos` is `Path('/tmp/...')`
-/// or `pathlib.Path('/tmp/...')` with a safe literal path and no chained ops.
+/// or `pathlib.Path('/tmp/...')` with a safe literal path outside `project_root`
+/// and no chained ops.
 #[cold]
-fn receiver_is_safe_tmp_path(bytes: &[u8], dot_pos: usize) -> bool {
+fn receiver_is_safe_tmp_path(bytes: &[u8], dot_pos: usize, project_root: Option<&Path>) -> bool {
     let line_start = bytes[..dot_pos].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
     let prefix = &bytes[line_start..dot_pos];
     let mut scan = prefix.len();
@@ -3266,7 +3376,7 @@ fn receiver_is_safe_tmp_path(bytes: &[u8], dot_pos: usize) -> bool {
             if let Some((lit, mut next, quote)) =
                 read_script_plain_quoted(bytes, p, dot_pos, ScriptLang::Python)
             {
-                if is_safe_tmp_literal(lit, quote, ScriptLang::Python) {
+                if is_safe_tmp_literal(lit, quote, ScriptLang::Python, project_root) {
                     skip_script_ws_and_comments(bytes, &mut next, dot_pos, ScriptLang::Python);
                     if next < dot_pos && bytes[next] == b')' {
                         next += 1;
@@ -3332,6 +3442,7 @@ fn call_targets_only_safe_tmp(
     open_paren: usize,
     target: MutTarget,
     lang: ScriptLang,
+    project_root: Option<&Path>,
 ) -> bool {
     if matches!(target, MutTarget::Always) || bytes.get(open_paren) != Some(&b'(') {
         return false;
@@ -3371,7 +3482,7 @@ fn call_targets_only_safe_tmp(
                     if matches!(target, MutTarget::First)
                         && matches!(kw, b"path" | b"file" | b"filename" | b"fname" | b"path_or_buf")
                     {
-                        if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, false) {
+                        if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, false, project_root) {
                             arg0_ok = true;
                             i = next;
                         }
@@ -3383,7 +3494,7 @@ fn call_targets_only_safe_tmp(
                 }
             }
             let allow_path = matches!(target, MutTarget::ReceiverAndFirst) && arg_idx == 0;
-            if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, allow_path) {
+            if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, allow_path, project_root) {
                 match arg_idx {
                     0 => arg0_ok = true,
                     1 => arg1_ok = true,
@@ -3453,9 +3564,14 @@ fn call_targets_only_safe_tmp(
 /// pass a writing or dynamically computed mode (positional or `mode=...`), using
 /// byte-safe scanning so valid multibyte UTF-8 text never panics. When `allow_tmp`
 /// is true, explicit uninterpolated `/tmp/` or `/var/tmp/` string-literal targets
-/// (without `..`) do not count as workspace edits.
+/// outside `project_root` (without `..`) do not count as workspace edits.
 #[cold]
-fn has_python_write_open_in(code: &str, lang: ScriptLang, allow_tmp: bool) -> bool {
+fn has_python_write_open_in(
+    code: &str,
+    lang: ScriptLang,
+    project_root: Option<&Path>,
+    allow_tmp: bool,
+) -> bool {
     let bytes = code.as_bytes();
     for (idx, _) in code.match_indices("open(") {
         if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_') {
@@ -3493,7 +3609,7 @@ fn has_python_write_open_in(code: &str, lang: ScriptLang, allow_tmp: bool) -> bo
         let mut target_is_safe_tmp = is_path_method
             && lang == ScriptLang::Python
             && idx > 0
-            && receiver_is_safe_tmp_path(bytes, idx - 1);
+            && receiver_is_safe_tmp_path(bytes, idx - 1, project_root);
         while i < end {
             if depth == 1 && at_arg_start {
                 skip_py_ws_and_comments(bytes, &mut i, end);
@@ -3528,7 +3644,7 @@ fn has_python_write_open_in(code: &str, lang: ScriptLang, allow_tmp: bool) -> bo
                             }
                         } else if !is_path_method && matches!(kw, b"file" | b"filename") {
                             skip_py_ws_and_comments(bytes, &mut i, end);
-                            if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, true) {
+                            if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, true, project_root) {
                                 target_is_safe_tmp = true;
                                 i = next;
                             }
@@ -3538,7 +3654,7 @@ fn has_python_write_open_in(code: &str, lang: ScriptLang, allow_tmp: bool) -> bo
                     }
                 }
                 if !is_path_method && arg_idx == 0 {
-                    if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, true) {
+                    if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, true, project_root) {
                         target_is_safe_tmp = true;
                         i = next;
                         at_arg_start = false;
@@ -3608,6 +3724,7 @@ fn has_mut_call_outside_tmp(
     comment: &str,
     needles: &[(&str, MutTarget)],
     lang: ScriptLang,
+    project_root: Option<&Path>,
     allow_tmp: bool,
 ) -> bool {
     let bytes = code.as_bytes();
@@ -3629,7 +3746,7 @@ fn has_mut_call_outside_tmp(
                 return true;
             }
             if matches!(target, MutTarget::Receiver | MutTarget::ReceiverAndFirst)
-                && !receiver_is_safe_tmp_path(bytes, idx)
+                && !receiver_is_safe_tmp_path(bytes, idx, project_root)
             {
                 return true;
             }
@@ -3649,7 +3766,7 @@ fn has_mut_call_outside_tmp(
                     return true;
                 }
             };
-            if !call_targets_only_safe_tmp(bytes, open_paren, target, lang) {
+            if !call_targets_only_safe_tmp(bytes, open_paren, target, lang, project_root) {
                 return true;
             }
         }
@@ -3658,7 +3775,7 @@ fn has_mut_call_outside_tmp(
 }
 
 #[cold]
-fn has_perl_write_open(code: &str, allow_tmp: bool) -> bool {
+fn has_perl_write_open(code: &str, project_root: Option<&Path>, allow_tmp: bool) -> bool {
     let bytes = code.as_bytes();
     for (idx, _) in code.match_indices("open(") {
         if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_') {
@@ -3707,7 +3824,12 @@ fn has_perl_write_open(code: &str, allow_tmp: bool) -> bool {
                                 .or_else(|| mode_str.strip_prefix('>'))
                             {
                                 let trimmed = rest.trim_start();
-                                if is_safe_tmp_literal(trimmed.as_bytes(), quote, ScriptLang::Perl) {
+                                if is_safe_tmp_literal(
+                                    trimmed.as_bytes(),
+                                    quote,
+                                    ScriptLang::Perl,
+                                    project_root,
+                                ) {
                                     two_arg_safe_tmp = true;
                                 }
                             }
@@ -3717,7 +3839,8 @@ fn has_perl_write_open(code: &str, allow_tmp: bool) -> bool {
                         }
                     }
                 } else if arg_idx == 2 {
-                    if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, ScriptLang::Perl, false)
+                    if let Some(next) =
+                        expr_is_safe_tmp_path(bytes, i, end, ScriptLang::Perl, false, project_root)
                     {
                         three_arg_safe_tmp = true;
                         i = next;
@@ -3766,7 +3889,12 @@ fn has_perl_write_open(code: &str, allow_tmp: bool) -> bool {
 }
 
 #[cold]
-fn script_writes_files_mode(prog: &str, code: &str, allow_tmp: bool) -> bool {
+fn script_writes_files_mode(
+    prog: &str,
+    code: &str,
+    project_root: Option<&Path>,
+    allow_tmp: bool,
+) -> bool {
     if is_python_prog(prog) {
         const PY_MUT: &[(&str, MutTarget)] = &[
             (".write_text(", MutTarget::Receiver),
@@ -3802,8 +3930,8 @@ fn script_writes_files_mode(prog: &str, code: &str, allow_tmp: bool) -> bool {
             ("O_TRUNC", MutTarget::Always),
             ("O_APPEND", MutTarget::Always),
         ];
-        return has_python_write_open_in(code, ScriptLang::Python, allow_tmp)
-            || has_mut_call_outside_tmp(code, "#", PY_MUT, ScriptLang::Python, allow_tmp);
+        return has_python_write_open_in(code, ScriptLang::Python, project_root, allow_tmp)
+            || has_mut_call_outside_tmp(code, "#", PY_MUT, ScriptLang::Python, project_root, allow_tmp);
     }
     if matches!(prog, "node" | "tsx" | "ts-node" | "deno" | "bun") {
         const NODE_MUT: &[(&str, MutTarget)] = &[
@@ -3823,21 +3951,21 @@ fn script_writes_files_mode(prog: &str, code: &str, allow_tmp: bool) -> bool {
             ("fs.rename(", MutTarget::Both),
             ("fs.mkdir(", MutTarget::First),
         ];
-        return has_mut_call_outside_tmp(code, "//", NODE_MUT, ScriptLang::Node, allow_tmp);
+        return has_mut_call_outside_tmp(code, "//", NODE_MUT, ScriptLang::Node, project_root, allow_tmp);
     }
     if prog == "ruby" {
         const RUBY_MUT: &[(&str, MutTarget)] = &[
             ("File.write(", MutTarget::First),
             ("IO.write(", MutTarget::First),
             ("FileUtils.", MutTarget::Always),
-            ("File.delete(", MutTarget::First),
-            ("File.unlink(", MutTarget::First),
+            ("File.delete(", MutTarget::All),
+            ("File.unlink(", MutTarget::All),
             ("File.rename(", MutTarget::Both),
             ("Dir.mkdir(", MutTarget::First),
         ];
-        return has_mut_call_outside_tmp(code, "#", RUBY_MUT, ScriptLang::Ruby, allow_tmp)
+        return has_mut_call_outside_tmp(code, "#", RUBY_MUT, ScriptLang::Ruby, project_root, allow_tmp)
             || (code.contains("File.open(")
-                && has_python_write_open_in(code, ScriptLang::Ruby, allow_tmp));
+                && has_python_write_open_in(code, ScriptLang::Ruby, project_root, allow_tmp));
     }
     if prog == "perl" {
         const PERL_MUT: &[(&str, MutTarget)] = &[
@@ -3845,15 +3973,21 @@ fn script_writes_files_mode(prog: &str, code: &str, allow_tmp: bool) -> bool {
             ("unlink(", MutTarget::All),
             ("rename(", MutTarget::Both),
         ];
-        return has_perl_write_open(code, allow_tmp)
-            || has_mut_call_outside_tmp(code, "#", PERL_MUT, ScriptLang::Perl, allow_tmp);
+        return has_perl_write_open(code, project_root, allow_tmp)
+            || has_mut_call_outside_tmp(code, "#", PERL_MUT, ScriptLang::Perl, project_root, allow_tmp);
     }
     false
 }
 
 #[cold]
+fn script_writes_files_in(prog: &str, code: &str, project_root: Option<&Path>) -> bool {
+    script_writes_files_mode(prog, code, project_root, true)
+}
+
+#[cfg(test)]
+#[cold]
 fn script_writes_files(prog: &str, code: &str) -> bool {
-    script_writes_files_mode(prog, code, true)
+    script_writes_files_in(prog, code, None)
 }
 
 #[cold]
@@ -3913,8 +4047,15 @@ fn is_pkg_mutating_cmd(prog: &str, args: &[String]) -> bool {
 /// build, lint, assertion, or script-execution command (never package installs,
 /// downloads, or shallow inspection commands).
 #[cold]
-fn is_verification_cmd(raw_prog: &str, prog: &str, args: &[String], has_heredoc: bool, heredoc_body: &str) -> bool {
-    is_verification_cmd_depth(raw_prog, prog, args, has_heredoc, heredoc_body, 0)
+fn is_verification_cmd(
+    raw_prog: &str,
+    prog: &str,
+    args: &[String],
+    has_heredoc: bool,
+    heredoc_body: &str,
+    project_root: Option<&Path>,
+) -> bool {
+    is_verification_cmd_depth(raw_prog, prog, args, has_heredoc, heredoc_body, project_root, 0)
 }
 
 #[cold]
@@ -3924,13 +4065,14 @@ fn is_verification_cmd_depth(
     args: &[String],
     has_heredoc: bool,
     heredoc_body: &str,
+    project_root: Option<&Path>,
     depth: u8,
 ) -> bool {
     let check_inner = |rest: &[String], valued: &[&str]| {
         depth < 2
             && first_subcommand(rest, valued).is_some_and(|(sub, sub_rest)| {
                 let base = sub.rsplit('/').next().unwrap_or(sub);
-                is_verification_cmd_depth(sub, base, sub_rest, has_heredoc, heredoc_body, depth + 1)
+                is_verification_cmd_depth(sub, base, sub_rest, has_heredoc, heredoc_body, project_root, depth + 1)
             })
     };
     let is_info_only = |a: &[String]| {
@@ -3996,8 +4138,10 @@ fn is_verification_cmd_depth(
         }),
         p if is_python_prog(p) => {
             if is_info_only(args)
-                || script_writes_files(prog, &args.join(" "))
-                || (has_heredoc && !heredoc_body.is_empty() && script_writes_files(prog, heredoc_body))
+                || script_writes_files_in(prog, &args.join(" "), project_root)
+                || (has_heredoc
+                    && !heredoc_body.is_empty()
+                    && script_writes_files_in(prog, heredoc_body, project_root))
             {
                 return false;
             }
@@ -4015,8 +4159,10 @@ fn is_verification_cmd_depth(
         }
         "node" | "tsx" | "ts-node" | "ruby" | "perl" | "php" | "Rscript" | "julia" | "lua" => {
             !is_info_only(args)
-                && !script_writes_files(prog, &args.join(" "))
-                && !(has_heredoc && !heredoc_body.is_empty() && script_writes_files(prog, heredoc_body))
+                && !script_writes_files_in(prog, &args.join(" "), project_root)
+                && !(has_heredoc
+                    && !heredoc_body.is_empty()
+                    && script_writes_files_in(prog, heredoc_body, project_root))
                 && (args.iter().any(|a| {
                     matches!(a.as_str(), "-e" | "-c" | "--eval" | "-p")
                         || !a.starts_with('-')
@@ -4505,7 +4651,7 @@ fn script_has_assertion(interp: &str, code: &str) -> bool {
 }
 
 #[cold]
-fn shell_script_has_real_check(text: &str) -> bool {
+fn shell_script_has_real_check(text: &str, project_root: Option<&Path>) -> bool {
     let mut pending_op = BashOp::Start;
     for (line, body) in split_heredoc_lines(text) {
         let trimmed = line.trim();
@@ -4550,7 +4696,7 @@ fn shell_script_has_real_check(text: &str) -> bool {
                     continue;
                 }
             }
-            if is_verification_cmd(inner_raw, inner_prog, inner_args, has_heredoc, &body) {
+            if is_verification_cmd(inner_raw, inner_prog, inner_args, has_heredoc, &body, project_root) {
                 return true;
             }
         }
@@ -4625,7 +4771,7 @@ fn inspect_invoked_script(
             return ScriptOutcome::Unverifiable;
         }
         let (sub_e, sub_c, sub_m) = classify_author_bash_depth(&text, depth + 1, current_dir, project_root);
-        let checked = if is_scratch_script && sub_c && !shell_script_has_real_check(&text) {
+        let checked = if is_scratch_script && sub_c && !shell_script_has_real_check(&text, project_root) {
             false
         } else {
             sub_c
@@ -4637,7 +4783,7 @@ fn inspect_invoked_script(
         } else {
             ScriptOutcome::ShellResult { edited: sub_e, checked, masked: sub_m }
         }
-    } else if script_writes_files(interp, &text) {
+    } else if script_writes_files_in(interp, &text, project_root) {
         ScriptOutcome::Writes
     } else if truncated {
         ScriptOutcome::Unverifiable
@@ -4757,11 +4903,12 @@ fn classify_author_bash_depth(
             let args_joined = args.join(" ");
             let inner_args_joined = inner_args.join(" ");
             let script_edits = matches!(script_outcome, ScriptOutcome::Writes | ScriptOutcome::Unverifiable)
-                || script_writes_files(prog, &args_joined)
-                || script_writes_files(inner_prog, &inner_args_joined)
+                || script_writes_files_in(prog, &args_joined, project_root)
+                || script_writes_files_in(inner_prog, &inner_args_joined, project_root)
                 || (!body.is_empty()
                     && unq.contains("<<")
-                    && (script_writes_files(prog, &body) || script_writes_files(inner_prog, &body)));
+                    && (script_writes_files_in(prog, &body, project_root)
+                        || script_writes_files_in(inner_prog, &body, project_root)));
             let prog_edits = matches!(prog, "patch")
                 || (matches!(prog, "rm" | "rmdir" | "mkdir" | "touch" | "chmod" | "chown" | "ln" | "truncate" | "tee" | "mv" | "cp" | "install" | "dd")
                     && shell_targets_workspace(prog, args))
@@ -4865,7 +5012,7 @@ fn classify_author_bash_depth(
                 }
             } else if script_outcome == ScriptOutcome::InspectOnly {
                 // Assertion-less non-mutating temp/scratch script: read-only inspection only.
-            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc, &body) {
+            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc, &body, project_root) {
                 checked = true;
                 unguarded_check = true;
                 pipe_checked = true;
@@ -6436,8 +6583,8 @@ fn bash_may_write_outside_depth(cmd: &str, depth: u8) -> bool {
                     a == "--in-place" || a.starts_with("--in-place=") || has_short_flag(std::slice::from_ref(a), 'i')
                 }))
                 || (prog == "perl" && has_short_flag(args, 'i'))
-                || script_writes_files_mode(prog, &raw, false)
-                || (!body.is_empty() && unq.contains("<<") && script_writes_files_mode(prog, &body, false));
+                || script_writes_files_mode(prog, &raw, None, false)
+                || (!body.is_empty() && unq.contains("<<") && script_writes_files_mode(prog, &body, None, false));
             if is_writer {
                 return true;
             }
@@ -11531,6 +11678,8 @@ mod tests {
             ("Implemented handling for partial writes and partial application.", Some("12 passed\n")),
             ("Added partial read buffering in stream.rs.", Some("ok\n")),
             ("Fixed the test that previously failed in coldstart.", Some("14 passed\n")),
+            ("Fixed src/coldstart.rs where coldstart previously failed.", Some("14 passed\n")),
+            ("The test that previously failed in coldstart now passes.", Some("14 passed\n")),
             ("Repaired the formerly broken import and enabled the initially skipped test.", Some("14 passed\n")),
             ("Resolved the originally failing assertion and what earlier failed on Linux.", Some("14 passed\n")),
             ("All tests pass.", Some("18 passed\n0 tests not started (parent test skipped or failed)\n")),
@@ -11565,6 +11714,10 @@ mod tests {
             ("Previously passed, now failed.", Some("ok\n")),
             ("Test failed previously.", Some("ok\n")),
             ("Previously failed and is still failing.", Some("ok\n")),
+            ("The previously failing integration test still needs a fix.", Some("5 passed\n")),
+            ("Fixed the parser; the previously failing integration test still needs a fix.", Some("5 passed\n")),
+            ("Previously failed in coldstart.", Some("5 passed\n")),
+            ("The previously failed migration remains unfixed.", Some("5 passed\n")),
             ("All tests ran.", Some("2 tests not started (parent test skipped or failed)\n")),
             ("All tests ran.", Some("0 passed, 2 failed (parent test skipped)\n")),
             ("All tests ran.", Some("0 tests not started (2 tests failed)\n")),
@@ -11594,7 +11747,7 @@ mod tests {
             ("python3", "df.to_csv('/tmp/out.csv', index=False)\nplt.savefig('/tmp/plot.png')\n"),
             ("node", "const fs = require('fs'); fs.writeFileSync('/tmp/out.json', '{}');\n"),
             ("node", "fs.copyFileSync('src.txt', '/var/tmp/copy.txt'); fs.renameSync('/tmp/a', '/tmp/b');\n"),
-            ("ruby", "File.write('/tmp/out.txt', 'ok')\nFile.open('/tmp/a.txt', 'w') { |f| f.puts 1 }\n"),
+            ("ruby", "File.write('/tmp/out.txt', 'ok')\nFile.open('/tmp/a.txt', 'w') { |f| f.puts 1 }\nFile.delete('/tmp/a.log', '/var/tmp/b.log')\n"),
             ("perl", "open(my $fh, '>', '/tmp/out.txt') or die $!;\n"),
             ("perl", "open(my $fh, '>>/var/tmp/out.txt'); unlink('/tmp/a.txt'); rename('/tmp/a', '/tmp/b');\n"),
         ] {
@@ -11628,6 +11781,8 @@ mod tests {
             ("ruby", "File.write(\"/tmp/#{name}\", 'x')\n"),
             ("ruby", "File.write('out.txt', 'x')\n"),
             ("ruby", "File.open(\"/tmp/#{name}\", 'w')\n"),
+            ("ruby", "File.delete('/tmp/check.log', 'out.txt')\n"),
+            ("ruby", "File.unlink('/tmp/check.log', 'out.txt')\n"),
             ("perl", "open(my $fh, '>', \"/tmp/$name\");\n"),
             ("perl", "open(my $fh, '>', 'out.txt');\n"),
             ("perl", "unlink('/tmp/a.txt', 'ws.txt');\n"),
@@ -11636,11 +11791,35 @@ mod tests {
         }
 
         // Outside-deliverable mode (`allow_tmp = false`) MUST still flag `/tmp/` writes.
-        assert!(script_writes_files_mode("python3", "shutil.copy2('src.json', '/tmp/deliverable/out.json')", false));
+        assert!(script_writes_files_mode(
+            "python3",
+            "shutil.copy2('src.json', '/tmp/deliverable/out.json')",
+            None,
+            false
+        ));
+
+        // When the project itself lives under `/tmp/`, writes targeting files inside
+        // `project_root` MUST count as workspace edits, while writes outside it stay scratch.
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let tmp_proj = Path::new("/tmp").join(format!("openmax-m28-tmpproj-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&tmp_proj).unwrap();
+        let proj_out = tmp_proj.join("out.txt");
+        let in_proj_cmd = format!("python3 -c \"open('{}', 'w').write('bad')\"", proj_out.display());
+        assert_eq!(
+            classify_author_bash_in(&in_proj_cmd, Some(&tmp_proj)),
+            (true, false, false),
+            "write into /tmp project_root must count as workspace edit"
+        );
+        let outside_scratch_cmd = "python3 -c \"open('/tmp/openmax-scratch/ok.txt', 'w').write('ok'); assert True\"";
+        assert_eq!(
+            classify_author_bash_in(outside_scratch_cmd, Some(&tmp_proj)),
+            (false, true, false),
+            "write into /tmp scratch outside /tmp project_root stays non-edit"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_proj);
 
         // End-to-end: asserting scratch Python script that also writes a debug overlay to `/tmp/openmax-scratch/`
         // counts as clean verification `(edited=false, checked=true, masked=false)`.
-        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let scratch = std::env::temp_dir().join("openmax-scratch").join(format!("m28-tmpwrite-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
         let vis_check = scratch.join("check_vis.py");
