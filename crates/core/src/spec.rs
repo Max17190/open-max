@@ -1120,7 +1120,7 @@ name, not key order). Only `protocol_error` and `approval_mode` omit
 - `diff` (call_id, path, diff, added, removed).
 - `approval_request` (approval_id, name, summary, detail, reason, source_path,
   source_sha, optional `env`), `approval_settled` (approval_id, outcome).
-- `refrozen` (tools, skills, changes, runs: refreeze receipt per added/changed/removed file).
+- `refrozen` (tools, skills, changes: refreeze receipt per added/changed/removed file).
 - `schemas_over_budget` (schema_tokens, budget_tokens: advisory, <=1/session).
 - `compacted` (tokens_before, tokens_after, compacted_messages; 0 means already under target),
   `compaction_skipped` (reason: notes missing; deferrable cut skipped, urgent cut uses digest).
@@ -1906,6 +1906,11 @@ mod tests {
                 assert!(text.contains(field.as_str()), "stdio spec omits `{ty}.{field}`");
             }
         }
+        let refrozen_line = text
+            .lines()
+            .find(|l| l.starts_with("- `refrozen`"))
+            .expect("stdio spec documents `refrozen`");
+        assert!(!refrozen_line.contains("runs"), "stdio spec must not list non-wire `runs` on `refrozen`: {refrozen_line}");
     }
 
 
