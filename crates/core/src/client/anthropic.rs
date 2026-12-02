@@ -1,15 +1,23 @@
 //! Native Messages translation; tool execution and trust stay in the agent loop.
 use super::*;
-use serde_json::json;
 use ring::digest::{Context, SHA256};
+use serde_json::json;
 
-pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: usize, tools: &str) -> Result<Vec<u8>, String> {
+pub(super) fn serialize(
+    client: &ChatClient,
+    messages: &[ChatMessage],
+    limit: usize,
+    tools: &str,
+) -> Result<Vec<u8>, String> {
     let (origin, (effort, changes)) = (client.origin(), client.effort_plan(messages));
     let schemas: Vec<Value> = serde_json::from_str(tools).map_err(|_| "invalid frozen tools")?;
     let mut functions = Vec::new();
     for schema in schemas {
         let function = &schema["function"];
-        let name = function["name"].as_str().filter(|name| valid_name(name)).ok_or("invalid Messages tool name")?;
+        let name = function["name"]
+            .as_str()
+            .filter(|name| valid_name(name))
+            .ok_or("invalid Messages tool name")?;
         if !function["parameters"].is_object() {
             return Err("invalid Messages tool schema".into());
         }
@@ -19,32 +27,49 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         }
         functions.push(tool);
     }
-    let system: Vec<Value> = messages.iter().filter(|m| m.role == "system")
+    let system: Vec<Value> = messages
+        .iter()
+        .filter(|m| m.role == "system")
         .filter_map(|m| m.content.as_deref().filter(|text| !text.is_empty()))
-        .map(|text| json!({"type":"text","text":text})).collect();
+        .map(|text| json!({"type":"text","text":text}))
+        .collect();
     let mut prefix = prefix_seed(&json!(system), &json!(functions));
     let mut input: Vec<Value> = Vec::new();
     for (i, message) in messages.iter().enumerate() {
         let text = message.content.clone().unwrap_or_default();
-        if message.role == "system" { continue; }
+        if message.role == "system" {
+            continue;
+        }
         if let Some((_, level)) = changes.iter().find(|(at, _)| *at == i) {
-            if let Some(last) = input.last() { hash_message(&mut prefix, last); }
+            if let Some(last) = input.last() {
+                hash_message(&mut prefix, last);
+            }
             input.push(json!({"role":"system","content":[],"output_config":{"effort":level}}));
         }
-        let role = if message.role == "tool" { "user" } else { &message.role };
+        let role = if message.role == "tool" {
+            "user"
+        } else {
+            &message.role
+        };
         if !matches!(role, "user" | "assistant") {
             return Err("unsupported Messages role".into());
         }
         let mut blocks = Vec::new();
         if role == "assistant" && message.reasoning_origin.as_deref() == Some(&origin) {
             if let Some(raw) = &message.reasoning_details {
-                let stored: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid stored Messages content")?;
+                let stored: Value = serde_json::from_str(raw.get())
+                    .map_err(|_| "invalid stored Messages content")?;
                 // The running hash excludes the last message, which user/tool
                 // grouping can still extend. Hash that one only in the snapshot.
                 let mut at = prefix.clone();
-                if let Some(last) = input.last() { hash_message(&mut at, last); }
+                if let Some(last) = input.last() {
+                    hash_message(&mut at, last);
+                }
                 if stored["prefix"] == crate::ledger::hex(at.finish().as_ref()) {
-                    if let Some(content) = stored["content"].as_array().filter(|content| visible_matches(content, message)) {
+                    if let Some(content) = stored["content"]
+                        .as_array()
+                        .filter(|content| visible_matches(content, message))
+                    {
                         validate_blocks(content)?;
                         blocks = content.clone();
                     }
@@ -53,9 +78,21 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         }
         if blocks.is_empty() {
             if message.role == "tool" {
-                let id = message.tool_call_id.as_deref().filter(|id| !id.is_empty()).ok_or("Messages tool result lacks call ID")?;
+                let id = message
+                    .tool_call_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .ok_or("Messages tool result lacks call ID")?;
                 let images = message.images.iter().flatten().filter(|_| client.images).map(|image| json!({"type":"image","source":{"type":"base64","media_type":image.mime,"data":image.data}}));
-                let content = if client.images && message.images.is_some() { Value::Array(std::iter::once(json!({"type":"text","text":text})).chain(images).collect()) } else { json!(text) };
+                let content = if client.images && message.images.is_some() {
+                    Value::Array(
+                        std::iter::once(json!({"type":"text","text":text}))
+                            .chain(images)
+                            .collect(),
+                    )
+                } else {
+                    json!(text)
+                };
                 blocks.push(json!({"type":"tool_result","tool_use_id":id,"content":content}));
             } else {
                 if !text.is_empty() {
@@ -75,23 +112,50 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
         }
         if !blocks.is_empty() {
             if role == "user" && input.last().is_some_and(|m| m["role"] == role) {
-                input.last_mut().unwrap()["content"].as_array_mut().unwrap().extend(blocks);
+                input.last_mut().unwrap()["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend(blocks);
             } else {
-                if let Some(last) = input.last() { hash_message(&mut prefix, last); }
+                if let Some(last) = input.last() {
+                    hash_message(&mut prefix, last);
+                }
                 input.push(json!({"role":role,"content":blocks}));
             }
         }
     }
-    // The cache is asked for at two markers: the end of the system prompt
-    // (tools and system, the prefix every request and session shares) and
-    // the newest block, so each request reads what the one before it wrote.
+    // The cache is asked for at up to three markers: the end of the system
+    // prompt (tools and system), the newest Tier-1 Milestone block when one
+    // exists (keeping Tier 0 + Milestones 1..k KV-cached across future epochs),
+    // and the newest block, so each request reads what the one before it wrote.
     // Thinking blocks take no marker.
-    let tail = input.last_mut().and_then(|m| m["content"].as_array_mut()?.last_mut());
-    if let Some(block) = tail.filter(|b| matches!(b["type"].as_str(), Some("text" | "tool_use" | "tool_result"))) {
+    let milestone = input
+        .iter_mut()
+        .rev()
+        .filter(|m| m["role"] == "user")
+        .find_map(|m| {
+            m["content"].as_array_mut()?.iter_mut().rev().find(|b| {
+                b["type"] == "text"
+                    && b["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with(crate::compaction::MILESTONE_PREFIX))
+            })
+        });
+    if let Some(block) = milestone {
         block["cache_control"] = json!({"type":"ephemeral"});
     }
-    let mut body =
-        json!({"model":client.model,"max_tokens":limit,"stream":true,"messages":input});
+    let tail = input
+        .last_mut()
+        .and_then(|m| m["content"].as_array_mut()?.last_mut());
+    if let Some(block) = tail.filter(|b| {
+        matches!(
+            b["type"].as_str(),
+            Some("text" | "tool_use" | "tool_result")
+        )
+    }) {
+        block["cache_control"] = json!({"type":"ephemeral"});
+    }
+    let mut body = json!({"model":client.model,"max_tokens":limit,"stream":true,"messages":input});
     if !system.is_empty() {
         body["system"] = json!(system);
         body["system"][system.len() - 1]["cache_control"] = json!({"type":"ephemeral"});
@@ -109,7 +173,6 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
     serde_json::to_vec(&body).map_err(|_| "cannot serialize Messages request".into())
 }
 
-
 // Compact JSON contains no literal newlines, so each framed value is unambiguous.
 fn hash_message(hash: &mut Context, value: &Value) {
     hash.update(value.to_string().as_bytes());
@@ -125,38 +188,77 @@ fn prefix_seed(system: &Value, tools: &Value) -> Context {
 }
 
 pub(super) fn stamp(reply: &mut CompletionResult, request: &[u8]) -> Result<(), String> {
-    let Some(content) = reply.reasoning_details.take() else { return Ok(()); };
-    let mut body: Value = serde_json::from_slice(request).map_err(|_| "invalid Messages request")?;
+    let Some(content) = reply.reasoning_details.take() else {
+        return Ok(());
+    };
+    let mut body: Value =
+        serde_json::from_slice(request).map_err(|_| "invalid Messages request")?;
     // Cache markers are request metadata, not content, and the next request
     // moves the tail one: the hash that binds signed thinking leaves them out.
     unmark(body.get_mut("system"));
-    for message in body["messages"].as_array_mut().ok_or("invalid Messages request history")? { unmark(message.get_mut("content")); }
+    for message in body["messages"]
+        .as_array_mut()
+        .ok_or("invalid Messages request history")?
+    {
+        unmark(message.get_mut("content"));
+    }
     let empty = json!([]);
-    let mut hash = prefix_seed(body.get("system").unwrap_or(&empty), body.get("tools").unwrap_or(&empty));
-    for message in body["messages"].as_array().ok_or("invalid Messages request history")? { hash_message(&mut hash, message); }
-    let content: Value = serde_json::from_str(content.get()).map_err(|_| "invalid Messages content")?;
-    reply.reasoning_details = Some(serde_json::value::to_raw_value(&json!({"prefix":crate::ledger::hex(hash.finish().as_ref()),"content":content}))
-        .map_err(|_| "cannot preserve Messages content")?);
+    let mut hash = prefix_seed(
+        body.get("system").unwrap_or(&empty),
+        body.get("tools").unwrap_or(&empty),
+    );
+    for message in body["messages"]
+        .as_array()
+        .ok_or("invalid Messages request history")?
+    {
+        hash_message(&mut hash, message);
+    }
+    let content: Value =
+        serde_json::from_str(content.get()).map_err(|_| "invalid Messages content")?;
+    reply.reasoning_details = Some(
+        serde_json::value::to_raw_value(
+            &json!({"prefix":crate::ledger::hex(hash.finish().as_ref()),"content":content}),
+        )
+        .map_err(|_| "cannot preserve Messages content")?,
+    );
     Ok(())
 }
 
 fn unmark(blocks: Option<&mut Value>) {
-    for block in blocks.and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+    for block in blocks
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
         block.remove("cache_control");
     }
 }
 
 fn visible_matches(blocks: &[Value], message: &ChatMessage) -> bool {
-    let text: String = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    let text: String = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect();
     let calls: Vec<_> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
     let expected = message.tool_calls.as_deref().unwrap_or(&[]);
-    text == message.content.as_deref().unwrap_or("") && calls.len() == expected.len()
-        && calls.iter().zip(expected).all(|(block, call)| block["id"] == call.id && block["name"] == call.function.name
-            && serde_json::from_str::<Value>(&call.function.arguments).is_ok_and(|arguments| arguments == block["input"]))
+    text == message.content.as_deref().unwrap_or("")
+        && calls.len() == expected.len()
+        && calls.iter().zip(expected).all(|(block, call)| {
+            block["id"] == call.id
+                && block["name"] == call.function.name
+                && serde_json::from_str::<Value>(&call.function.arguments)
+                    .is_ok_and(|arguments| arguments == block["input"])
+        })
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn validate_blocks(blocks: &[Value]) -> Result<(), String> {
@@ -168,11 +270,15 @@ fn validate_blocks(blocks: &[Value]) -> Result<(), String> {
             // that does not omits it, and its thinking returns only to it.
             Some("thinking") => {
                 block["thinking"].is_string()
-                    && block.get("signature").is_none_or(|s| s.as_str().is_some_and(|s| !s.is_empty()))
+                    && block
+                        .get("signature")
+                        .is_none_or(|s| s.as_str().is_some_and(|s| !s.is_empty()))
             }
             Some("redacted_thinking") => block["data"].as_str().is_some_and(|s| !s.is_empty()),
             Some("tool_use") => {
-                block["id"].as_str().is_some_and(|id| !id.is_empty() && ids.insert(id))
+                block["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty() && ids.insert(id))
                     && block["name"].as_str().is_some_and(valid_name)
                     && block["input"].is_object()
             }
@@ -224,8 +330,13 @@ fn complete(blocks: Vec<Value>, reason: &str, usage: Value) -> Result<Completion
     if is_cut && !reply.tool_calls.is_empty() {
         reply.calls_complete = true;
     }
-    if blocks.iter().any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
-        reply.reasoning_details = Some(serde_json::value::to_raw_value(&blocks).map_err(|_| "invalid Messages reasoning")?);
+    if blocks
+        .iter()
+        .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+    {
+        reply.reasoning_details = Some(
+            serde_json::value::to_raw_value(&blocks).map_err(|_| "invalid Messages reasoning")?,
+        );
     }
     reply.usage = parse_usage(&usage);
     Ok(reply)
@@ -246,18 +357,29 @@ pub(super) async fn read(
 ) -> (CompletionResult, Option<Unfinished>) {
     let mut reply = cancelled_response();
     reply.finish_reason = TRUNCATED.into();
-    let request_id = resp.headers().get("request-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let request_id = resp
+        .headers()
+        .get("request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let failed = |message: String| Some(Unfinished::Failed(ServerFailure::fatal(message)));
     let failure = |error: &Value| {
         let api_error = error["type"] == "api_error";
         let mut error = server_failure(error, &error.to_string());
         error.retryable |= api_error;
         if let Some(id) = &request_id {
-            error.message.push_str(&format!(" (request ID: {})", truncate(id, 120)));
+            error
+                .message
+                .push_str(&format!(" (request ID: {})", truncate(id, 120)));
         }
         Some(Unfinished::Failed(error))
     };
-    if resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("application/json")) {
+    if resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"))
+    {
         return match read_body(resp, cancelled, idle).await {
             Ok(None) => (cancelled_response(), None),
             Err(error) => (reply, failed(error)),
@@ -272,8 +394,16 @@ pub(super) async fn read(
                 if value["type"] != "message" || value["role"] != "assistant" {
                     return (reply, failed("invalid Messages response envelope".into()));
                 }
-                let result = value["content"].as_array().ok_or_else(|| "Messages response lacks content".into())
-                    .and_then(|blocks| complete(blocks.clone(), value["stop_reason"].as_str().unwrap_or(""), value["usage"].clone()));
+                let result = value["content"]
+                    .as_array()
+                    .ok_or_else(|| "Messages response lacks content".into())
+                    .and_then(|blocks| {
+                        complete(
+                            blocks.clone(),
+                            value["stop_reason"].as_str().unwrap_or(""),
+                            value["usage"].clone(),
+                        )
+                    });
                 match result {
                     Ok(done) => {
                         if !done.content.is_empty() {
@@ -306,7 +436,11 @@ pub(super) async fn read(
         let Ok(Some(Ok(chunk))) = next else {
             // What the server already counted was paid for, whether or not this reply is sent again.
             reply.usage = parse_usage(&usage).filter(|_| started);
-            let ended = if next.is_err() { Unfinished::Silent(silence(idle)) } else { Unfinished::Interrupted("Messages stream ended before message_stop".into()) };
+            let ended = if next.is_err() {
+                Unfinished::Silent(silence(idle))
+            } else {
+                Unfinished::Interrupted("Messages stream ended before message_stop".into())
+            };
             return (reply, Some(ended));
         };
         if chunk.len() > MAX_RESPONSE_BYTES - received {
@@ -341,7 +475,11 @@ pub(super) async fn read(
                         if !started
                             || reason.is_some()
                             || event["index"].as_u64() != Some(blocks.len() as u64)
-                            || (blocks.iter().any(|b| !b.closed) && matches!(event["content_block"]["type"].as_str(), Some("text" | "thinking")))
+                            || (blocks.iter().any(|b| !b.closed)
+                                && matches!(
+                                    event["content_block"]["type"].as_str(),
+                                    Some("text" | "thinking")
+                                ))
                             || blocks.len() >= MAX_TOOL_CALLS * 4
                         {
                             return Err("invalid Messages block index or order".into());
@@ -356,7 +494,9 @@ pub(super) async fn read(
                                 }
                             }
                             Some("thinking") => {
-                                let text = block["thinking"].as_str().ok_or("invalid Messages thinking")?;
+                                let text = block["thinking"]
+                                    .as_str()
+                                    .ok_or("invalid Messages thinking")?;
                                 *partial |= !text.is_empty();
                             }
                             Some("redacted_thinking" | "tool_use") => *partial = true,
@@ -368,10 +508,20 @@ pub(super) async fn read(
                             closed: false,
                         });
                     }
-                    Some("content_block_delta" | "content_block_stop") if matches!(reason.as_deref(), Some("max_tokens" | "model_context_window_exceeded")) => {}
+                    Some("content_block_delta" | "content_block_stop")
+                        if matches!(
+                            reason.as_deref(),
+                            Some("max_tokens" | "model_context_window_exceeded")
+                        ) => {}
                     Some("content_block_delta" | "content_block_stop") => {
-                        let index = event["index"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("invalid Messages block index")?;
-                        let block = blocks.get_mut(index).filter(|b| !b.closed).ok_or("Messages delta for absent or closed block")?;
+                        let index = event["index"]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or("invalid Messages block index")?;
+                        let block = blocks
+                            .get_mut(index)
+                            .filter(|b| !b.closed)
+                            .ok_or("Messages delta for absent or closed block")?;
                         if event["type"] == "content_block_stop" {
                             if block.value["type"] == "tool_use" && !block.arguments.is_empty() {
                                 block.value["input"] = serde_json::from_str(&block.arguments)
@@ -401,8 +551,12 @@ pub(super) async fn read(
                             if key == "input" {
                                 block.arguments.push_str(value);
                             } else {
-                                if block.value[key].is_null() { block.value[key] = json!(""); }
-                                let Value::String(text) = &mut block.value[key] else { return Err("invalid Messages block field".into()); };
+                                if block.value[key].is_null() {
+                                    block.value[key] = json!("");
+                                }
+                                let Value::String(text) = &mut block.value[key] else {
+                                    return Err("invalid Messages block field".into());
+                                };
                                 text.push_str(value);
                                 if key == "text" {
                                     reply.content.push_str(value);
@@ -419,15 +573,24 @@ pub(super) async fn read(
                         let stop = event["delta"]["stop_reason"].as_str();
                         // A cut can end inside a block with no content_block_stop: keep its text and any already-closed
                         // tool_use blocks (validated at content_block_stop), dropping only unclosed trailing blocks.
-                        if started && matches!(stop, Some("max_tokens" | "model_context_window_exceeded")) {
-                            blocks.retain_mut(|b| { b.closed |= b.value["type"] == "text"; b.closed });
+                        if started
+                            && matches!(stop, Some("max_tokens" | "model_context_window_exceeded"))
+                        {
+                            blocks.retain_mut(|b| {
+                                b.closed |= b.value["type"] == "text";
+                                b.closed
+                            });
                         }
                         if !started || blocks.iter().any(|b| !b.closed) {
                             return Err("Messages ended with an open block".into());
                         }
-                        if let Some(stop) = stop { reason = Some(stop.to_owned()); }
+                        if let Some(stop) = stop {
+                            reason = Some(stop.to_owned());
+                        }
                         if let Some(counts) = event["usage"].as_object() {
-                            if !usage.is_object() { usage = json!({}); }
+                            if !usage.is_object() {
+                                usage = json!({});
+                            }
                             usage.as_object_mut().unwrap().extend(counts.clone());
                         }
                     }
@@ -447,7 +610,10 @@ pub(super) async fn read(
             }
             if event["type"] == "message_stop" {
                 if !started || blocks.iter().any(|b| !b.closed) {
-                    return (reply, failed("Messages stopped before blocks completed".into()));
+                    return (
+                        reply,
+                        failed("Messages stopped before blocks completed".into()),
+                    );
                 }
                 drain(stream);
                 return match complete(
