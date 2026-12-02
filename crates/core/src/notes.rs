@@ -1181,8 +1181,8 @@ pub(crate) fn reply_cut_note(max_tokens: usize, kind: CutKind, room: Option<usiz
         },
         CutKind::Text => format!("[reply cut: it reached max_tokens ({max_tokens}) while writing text. {}]", next("continue the text from exactly where it stopped, without repeating any of it.").unwrap_or_else(|| "Continue the text from exactly where it stopped, without repeating any of it.".into())),
         CutKind::Thought => match (kept, room) {
-            (true, Some(room)) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; the next reply may be up to {room} tokens: continue from where it stopped, then act.]"),
-            (true, None) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; continue from where it stopped, then act.]"),
+            (true, Some(room)) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; the next reply may be up to {room} tokens: continue from where it stopped: think briefly, then act.]"),
+            (true, None) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call; continue from where it stopped: think briefly, then act.]"),
             (false, Some(room)) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call and was not retained; the next reply may be up to {room} tokens: skip long deliberation and act now.]"),
             (false, None) => format!("[reply cut: it reached max_tokens ({max_tokens}) before any tool call and was not retained; skip long deliberation and act now.]"),
         },
@@ -1332,7 +1332,7 @@ mod tests {
     #[test]
     fn a_cut_note_says_when_the_output_did_not_arrive() {
         use crate::client::{CompletionResult, Usage};
-        let before = "[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped, then act.]";
+        let before = "[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped: think briefly, then act.]";
         let usage = |output: u64, reasoning: Option<u64>| Some(Usage { output_tokens: output, reasoning_tokens: reasoning, ..Default::default() });
         let encrypted = || Some(serde_json::value::RawValue::from_string(format!(r#"[{{"type":"reasoning.encrypted","data":"{}"}}]"#, "e".repeat(40_000))).unwrap());
         let reply = |content: &str, thought: Option<&str>, usage| CompletionResult {
@@ -1389,7 +1389,7 @@ mod tests {
             // else is asked for whole, not in parts.
             let roomy = reply_cut_note(4_096, kind, Some(16_384), true);
             match kind {
-                CutKind::Thought => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped, then act.]", "{case}"),
+                CutKind::Thought => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped: think briefly, then act.]", "{case}"),
                 CutKind::Text => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) while writing text. The next reply alone may be up to 16384 tokens: continue the text from exactly where it stopped, without repeating any of it.]", "{case}"),
                 CutKind::Lost | CutKind::Unseen => assert!(roomy.contains("The next reply alone may be up to 16384 tokens") && roomy.ends_with("again now, whole.]") && !roomy.contains("in parts"), "{case}: {roomy}"),
             }

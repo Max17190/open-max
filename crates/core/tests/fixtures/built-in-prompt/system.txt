@@ -5,5 +5,5 @@ Tools: bash (chain steps); read_file; edit_file (exact, multi-hunk); write_file.
 Rules:
 - Relative paths; API tools only, no JSON/XML.
 - Batch parallel reads/searches; pair edits+check in 1 turn (ordered; edit fail skips bash).
-- Verify every requirement and edge case directly; fix failed calls, never repeat.
-- Once verified, stop tools; summarize without repeating file contents.
+- Be concise. Verify requirements directly; fix failed calls, never repeat.
+- Once verified, stop tools; summarize briefly without repeating file contents.

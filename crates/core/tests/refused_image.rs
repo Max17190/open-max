@@ -457,11 +457,11 @@ async fn a_refusal_for_size_lowers_the_image_bytes_for_the_session() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Regression test for Bug #1: on a high-effort session (`max_tokens = 24_576`,
-/// `reply_reserve = 4_096`), an HTTP 400 refusal caused by a tool-returned
-/// image must drop the image directly without falling back to `reply_reserve`
-/// or latching `reserve_only = true`, keeping `max_tokens = 24_576` on the retry
-/// and all subsequent turns.
+/// Regression test for Bug #1: on a session where `max_tokens > reply_reserve`
+/// (`24_576 > 4_096` in a 32,768-token window), an HTTP 400 refusal caused by a
+/// tool-returned image must drop the image directly without falling back to
+/// `reply_reserve` or latching `reserve_only = true`, keeping `max_tokens = 24_576`
+/// on the retry and all subsequent turns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn high_effort_refused_image_keeps_base_ask_and_never_latches_reserve_only() {
     let read_img = json!({"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.png\"}"}});
@@ -482,7 +482,7 @@ async fn high_effort_refused_image_keeps_base_ask_and_never_latches_reserve_only
     let settings = json!({
         "provider": "test",
         "model": "seer",
-        "max_tokens": 4096,
+        "max_tokens": 24_576,
         "reasoning_effort": "high",
         "image_input": true
     });
@@ -492,7 +492,7 @@ async fn high_effort_refused_image_keeps_base_ask_and_never_latches_reserve_only
         json!({"providers":{"test":{
             "base_url": url,
             "api_key": "fixture-key",
-            "models": [{"id": "seer", "context_tokens": 262_144, "max_tokens": 131_072}]
+            "models": [{"id": "seer", "context_tokens": 32_768, "max_tokens": 131_072}]
         }}})
         .to_string(),
     )
