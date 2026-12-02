@@ -1,62 +1,27 @@
 //! Native child-process supervision shared by agent-dispatched commands.
-//!
-//! By default this module deliberately preserves the host environment: it
-//! owns lifecycle and bounded capture, and the session's tools, hooks, and
-//! bash all run with `sandbox: None`. The one exception is an explicit
-//! [`SandboxPolicy`] on a request - probe runs of unapproved tool code -
-//! which is argv surgery plus an env scrub, still the same lifecycle.
 
 use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
     process::ExitStatus,
-    sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering}, Arc, Mutex},
     time::Duration,
 };
-
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
-};
-
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::{Child, Command}};
 use crate::state::CancelToken;
 use crate::types::{AgentEvent, AgentEventEnvelope};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const TERMINATION_GRACE: Duration = Duration::from_millis(250);
-/// How long a tool group a harness killed outright left running has between
-/// SIGTERM and SIGKILL, from its watcher or a later launch: half the 100 ms in
-/// which each of its processes is to be gone after the kill, so that the
-/// escalation fits beside the watcher's wake and the kernel's teardown.
 pub const LEFT_BEHIND_GRACE: Duration = Duration::from_millis(50);
-/// How often a group given a grace is checked for members still running.
 const GROUP_EXIT_POLL: Duration = Duration::from_millis(2);
-/// How long members of a group whose shell exited get to exit on their own
-/// before they count as left running and are stopped. A program's helpers,
-/// such as a test runner's worker pool, exit a few milliseconds after it.
 const LEFT_RUNNING_AFTER: Duration = Duration::from_millis(50);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(1);
-/// The longest a cancelled command takes to settle: a SIGTERM grace for its
-/// shell and one for the rest of its group, one for a stdin writer the
-/// command never drained, then both output drain windows for a descendant
-/// that left the group still holding a pipe.
-pub const CANCEL_SETTLE: Duration = TERMINATION_GRACE
-    .saturating_mul(4)
-    .saturating_add(OUTPUT_DRAIN_GRACE);
-/// How long a spilled command log stays on disk. Long enough that a resumed
-/// session can still tail a log its transcript points at; short enough that
-/// the directory stays bounded (unpruned, one machine reached 95 MB in a
-/// month).
+const DETACHED_DRAIN_GRACE: Duration = Duration::from_millis(150);
+pub const CANCEL_SETTLE: Duration = TERMINATION_GRACE.saturating_mul(4).saturating_add(OUTPUT_DRAIN_GRACE);
 const SPILL_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// The timeout a bash call or an external tool asks for in whole seconds,
-/// which is what the bash schema and tool manifests count in. In tests a
-/// second lasts what `short_seconds` set for the thread: a real second,
-/// unless a test that waits a timeout out asked for less.
 pub(crate) fn timeout_secs(secs: u64) -> Duration {
     #[cfg(not(test))]
     let second = Duration::from_secs(1);
@@ -70,23 +35,15 @@ thread_local! {
     static TEST_SECOND: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(1)) };
 }
 
-/// The lengths a test that waits a timeout out tries for one second of it,
-/// shortest first. A command the timeout stopped before it got as far as the
-/// test needs (a loaded runner can take longer than the short ones to start
-/// a shell) is run again with the next, up to a real second.
 #[cfg(test)]
 pub(crate) const TRIAL_SECONDS: [Duration; 4] =
     [Duration::from_millis(10), Duration::from_millis(50), Duration::from_millis(250), Duration::from_secs(1)];
 
-/// Makes [`timeout_secs`] count `second` per second on this thread until
-/// the guard drops. A `#[tokio::test]` runs on its own thread, so only that
-/// test's timeouts change.
 #[cfg(test)]
 pub(crate) fn short_seconds(second: Duration) -> ShortSeconds {
     ShortSeconds(TEST_SECOND.with(|cell| cell.replace(second)))
 }
 
-/// Restores the second [`short_seconds`] replaced.
 #[cfg(test)]
 pub(crate) struct ShortSeconds(Duration);
 
@@ -97,8 +54,6 @@ impl Drop for ShortSeconds {
     }
 }
 
-/// A single native process invocation. The caller supplies exact argv and cwd;
-/// no shell interpretation is introduced by the supervisor.
 pub(crate) struct ProcessRequest {
     pub program: OsString,
     pub args: Vec<OsString>,
@@ -107,54 +62,18 @@ pub(crate) struct ProcessRequest {
     pub timeout: Duration,
     pub idle_watch: IdleWatch,
     pub capture: CaptureSpec,
-    /// OS-level containment for this one spawn. `None` is the default and
-    /// preserves the module's stated posture exactly (host environment,
-    /// no sandbox policy). `Some` exists for probe runs of code no human
-    /// has approved yet: see [`SandboxPolicy`].
+    /// Optional OS containment for unapproved probe runs (`None` preserves host environment).
     pub sandbox: Option<SandboxPolicy>,
-    /// Env var NAMES forwarded from the parent environment. `None` = the
-    /// full host environment (bash, hooks: the user's shell) with git's
-    /// terminal prompt turned off. `Some(names)`
-    /// = scrub, then a baseline (PATH, HOME, LANG, TERM from the parent)
-    /// plus exactly the named variables - external tools, whose manifest
-    /// declares the list, making the credential grant part of the bytes a
-    /// human approves. Ignored under `sandbox`: a probe stays fully
-    /// scrubbed whatever its manifest asks for.
+    /// `None` = full host env with `GIT_TERMINAL_PROMPT=0`; `Some(names)` = baseline + named vars.
     pub env_allowlist: Option<Vec<String>>,
-    /// Put the self link, a bare `openmax` naming the running harness, first
-    /// on the child's PATH. Only the agent's shell sets it. The agent's
-    /// account can write that directory, so on a hook's or tool's PATH a
-    /// name planted there while it runs would replace the system binary the
-    /// human approved, and the approval binding hashes no code outside the
-    /// project. Ignored under `sandbox`.
+    /// Prepend self-link dir to `PATH` (agent shell only; never hooks/tools/probes).
     pub self_link: bool,
-    /// Variables set for this child on top of the environment the fields
-    /// above give it, in every mode. The agent's shell takes its command text
-    /// this way, so the text never sits in the shell's argument list.
     pub env: Vec<(OsString, OsString)>,
 }
 
-/// Containment for a probe run: no network, filesystem reads allowed, writes
-/// confined to `rw_scratch`, environment scrubbed to a minimal set with
-/// `HOME` pointed at the scratch dir. This is not a general sandbox and
-/// deliberately not applied to bash, hooks, or approved tools - it exists so
-/// an agent can iterate on a tool it just wrote (and a human can see "the
-/// example passed in a sandbox") before anyone grants the tool real host
-/// authority. Reads are not cut because the agent already holds unconfined
-/// bash: the marginal authority a probe must not have is the network (the
-/// probe exfiltrating on its own) and mutation outside its scratch.
-///
-/// Backends: macOS `sandbox-exec` (deny network* + deny file-write* outside
-/// scratch, on an allow-default base - the shape Bazel and Nix ride), Linux
-/// bubblewrap (`--unshare-all`, read-only root bind, scratch bound
-/// read-write). No backend, or a backend that cannot be probed alive, is
-/// [`ProcessError::SandboxUnavailable`]: callers fail closed to their
-/// pre-sandbox refusal, never silently unsandboxed.
+/// Probe containment: no network, read-only host FS, writes confined to `rw_scratch` (also `HOME`).
 #[derive(Clone, Debug)]
 pub(crate) struct SandboxPolicy {
-    /// The one directory the probe may write; also its HOME. Reads are
-    /// broadly allowed (see above); the cwd and inputs live in the project
-    /// root the caller already passes to the spawn.
     pub rw_scratch: PathBuf,
 }
 
@@ -164,11 +83,6 @@ pub(crate) enum StdinMode {
 }
 
 impl StdinMode {
-    /// A JSON payload delivered as one newline-terminated line. JSON parsers
-    /// ignore the trailing newline; line-oriented consumers require it - a
-    /// script reading with `read -r` under `set -e` hits EOF on an
-    /// unterminated stream, exits nonzero, and (as a gate hook) blocks every
-    /// call it guards even though the payload was fully delivered.
     pub(crate) fn json_line(value: &serde_json::Value) -> Self {
         let mut bytes = value.to_string().into_bytes();
         bytes.push(b'\n');
@@ -176,17 +90,12 @@ impl StdinMode {
     }
 }
 
-/// Bounded in-memory capture plus an optional, bounded raw-output log.
 #[derive(Clone)]
 pub(crate) struct CaptureSpec {
     pub head_bytes: usize,
     pub tail_bytes: usize,
     pub spill_dir: Option<PathBuf>,
     pub spill_bytes_per_stream: usize,
-    /// Keep only the final text of a line redrawn with carriage returns
-    /// (see [`Redraws`]). Applied as bytes arrive, before the head,
-    /// the tail, the spill log and `total_bytes` see them, so a progress bar
-    /// costs the cap one line instead of every frame it drew.
     pub redraws: bool,
 }
 
@@ -194,11 +103,7 @@ pub(crate) struct CaptureSpec {
 pub enum IdleWatch {
     Off,
     AfterIdle(Duration),
-    /// Watch only after a new kernel memory kill in the launch cgroup.
     AfterMemoryKill,
-    /// Fast watch after a new kernel memory kill in the launch cgroup, plus a
-    /// conservative fallback after `Duration` of total silence/inactivity
-    /// without timed or socket waits.
     AfterMemoryKillOrIdle(Duration),
 }
 
@@ -216,29 +121,18 @@ pub(crate) struct CapturedStream {
 }
 
 impl CapturedStream {
-    /// Reconstruct small output exactly. Larger output has an explicit gap
-    /// between its bounded prefix and suffix.
     pub(crate) fn rendered_bytes(&self) -> Vec<u8> {
         let total = usize::try_from(self.total_bytes).unwrap_or(usize::MAX);
         let retained = self.head.len().saturating_add(self.tail.len());
         if total <= retained {
-            if total <= self.head.len() {
-                return self.head[..total].to_vec();
-            }
-            if total <= self.tail.len() {
-                return self.tail[self.tail.len() - total..].to_vec();
-            }
-            let overlap = retained - total;
+            if total <= self.head.len() { return self.head[..total].to_vec(); }
+            if total <= self.tail.len() { return self.tail[self.tail.len() - total..].to_vec(); }
             let mut rendered = self.head.clone();
-            rendered.extend_from_slice(&self.tail[overlap..]);
+            rendered.extend_from_slice(&self.tail[retained - total..]);
             return rendered;
         }
-        if self.head.is_empty() {
-            return self.tail.clone();
-        }
-        if self.tail.is_empty() {
-            return self.head.clone();
-        }
+        if self.head.is_empty() { return self.tail.clone(); }
+        if self.tail.is_empty() { return self.head.clone(); }
         let mut rendered = self.head.clone();
         rendered.extend_from_slice(b"\n[openmax: output truncated]\n");
         rendered.extend_from_slice(&self.tail);
@@ -250,23 +144,16 @@ pub(crate) struct ProcessOutput {
     pub termination: Termination,
     pub stdout: CapturedStream,
     pub stderr: CapturedStream,
-    /// Combined raw log, stdout followed by a labeled stderr section.
     pub log_path: Option<PathBuf>,
-    /// True when either stream exceeded its configured spill cap.
     pub log_truncated: bool,
-    /// Set when the command exited normally but left process-group members
-    /// behind that this call then terminated. Only a NORMAL exit sets it: a
-    /// cancel or a timeout kills the group by design and already says so.
-    /// Callers must surface it, because the caller who backgrounded a server
-    /// otherwise sees a clean exit and no server.
     pub left_running: Option<LeftRunning>,
-    /// Signal sent to end a `sleep` early once all tracked detached processes exited.
     pub woke_sleep: Option<i32>,
-    /// Detached `(pid, start_time)` processes left running outside the call's group.
     pub detached_pids: Vec<(u32, u64)>,
+    pub oom_killed: bool,
+    pub silent_before_timeout: Option<Duration>,
+    pub had_output: bool,
 }
 
-/// The group members a stop ended, and what they started outside it that still runs (Linux), as `name (pid)`.
 #[derive(Debug, Default)]
 pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<String> }
 
@@ -274,20 +161,15 @@ pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<Stri
 pub(crate) enum ProcessError {
     Spawn(io::Error),
     Wait(io::Error),
-    /// A sandboxed run was requested and no working backend exists on this
-    /// host. Distinct so callers can fall back to their pre-sandbox refusal:
-    /// the one wrong answer is running the probe unsandboxed anyway.
     SandboxUnavailable(String),
 }
 
 impl std::fmt::Display for ProcessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Spawn(error) => write!(f, "failed to spawn process: {error}"),
-            Self::Wait(error) => write!(f, "failed while supervising process: {error}"),
-            Self::SandboxUnavailable(reason) => {
-                write!(f, "no sandbox backend available on this host: {reason}")
-            }
+            Self::Spawn(e) => write!(f, "failed to spawn process: {e}"),
+            Self::Wait(e) => write!(f, "failed while supervising process: {e}"),
+            Self::SandboxUnavailable(r) => write!(f, "no sandbox backend available on this host: {r}"),
         }
     }
 }
@@ -296,8 +178,6 @@ impl std::error::Error for ProcessError {}
 
 struct StreamCapture {
     stream: CapturedStream,
-    /// Set when the capture keeps only the final text of a redrawn line,
-    /// with the buffer each chunk's kept bytes pass through.
     redraws: Option<(Redraws, Vec<u8>)>,
     prefix: Vec<u8>,
     spill_path: Option<PathBuf>,
@@ -312,33 +192,20 @@ struct StreamCapture {
 impl StreamCapture {
     fn new(capture: CaptureSpec, stream_name: &'static str) -> Self {
         Self {
-            stream: CapturedStream {
-                total_bytes: 0,
-                head: Vec::with_capacity(capture.head_bytes),
-                tail: Vec::with_capacity(capture.tail_bytes),
-            },
+            stream: CapturedStream { total_bytes: 0, head: Vec::with_capacity(capture.head_bytes), tail: Vec::with_capacity(capture.tail_bytes) },
             redraws: capture.redraws.then(Default::default),
             prefix: Vec::with_capacity(capture.head_bytes.max(capture.tail_bytes)),
-            spill_path: None,
-            spill_file: None,
-            written_to_spill: 0,
-            omitted_from_spill: 0,
-            spill_disabled: false,
-            capture,
-            stream_name,
+            spill_path: None, spill_file: None, written_to_spill: 0, omitted_from_spill: 0, spill_disabled: false,
+            capture, stream_name,
         }
     }
 
     fn threshold(&self) -> usize {
-        self.capture
-            .head_bytes
-            .saturating_add(self.capture.tail_bytes)
+        self.capture.head_bytes.saturating_add(self.capture.tail_bytes)
     }
 
     async fn push(&mut self, chunk: &[u8]) {
-        let Some((mut redraws, mut shown)) = self.redraws.take() else {
-            return self.keep(chunk).await;
-        };
+        let Some((mut redraws, mut shown)) = self.redraws.take() else { return self.keep(chunk).await };
         shown.clear();
         redraws.push(chunk, &mut shown);
         self.keep(&shown).await;
@@ -347,66 +214,32 @@ impl StreamCapture {
 
     async fn keep(&mut self, chunk: &[u8]) {
         self.stream.total_bytes = self.stream.total_bytes.saturating_add(chunk.len() as u64);
-
-        let head_remaining = self
-            .capture
-            .head_bytes
-            .saturating_sub(self.stream.head.len());
-        self.stream
-            .head
-            .extend_from_slice(&chunk[..chunk.len().min(head_remaining)]);
+        let head_rem = self.capture.head_bytes.saturating_sub(self.stream.head.len());
+        self.stream.head.extend_from_slice(&chunk[..chunk.len().min(head_rem)]);
         push_tail(&mut self.stream.tail, self.capture.tail_bytes, chunk);
-
         if self.spill_file.is_none() {
-            let available = self.threshold().saturating_sub(self.prefix.len());
-            self.prefix
-                .extend_from_slice(&chunk[..chunk.len().min(available)]);
-            if self.stream.total_bytes <= self.threshold() as u64 {
-                return;
-            }
+            let avail = self.threshold().saturating_sub(self.prefix.len());
+            self.prefix.extend_from_slice(&chunk[..chunk.len().min(avail)]);
+            if self.stream.total_bytes <= self.threshold() as u64 { return; }
             self.start_spill().await;
         }
-
-        // `prefix` was written when spilling started. Only append the portion
-        // of this chunk that was not already retained in it.
-        let already_buffered = self
-            .prefix
-            .len()
-            .saturating_sub(self.stream.total_bytes.saturating_sub(chunk.len() as u64) as usize);
-        if already_buffered < chunk.len() {
-            self.write_spill(&chunk[already_buffered..]).await;
-        }
+        let already = self.prefix.len().saturating_sub(self.stream.total_bytes.saturating_sub(chunk.len() as u64) as usize);
+        if already < chunk.len() { self.write_spill(&chunk[already..]).await; }
     }
 
     async fn start_spill(&mut self) {
-        if self.spill_disabled {
-            return;
-        }
-        let Some(dir) = self.capture.spill_dir.as_ref() else {
-            self.spill_disabled = true;
-            return;
-        };
-        if tokio::fs::create_dir_all(dir).await.is_err() {
-            self.spill_disabled = true;
-            return;
-        }
-        let path = dir.join(format!(
-            ".openmax-{}-{}.tmp",
-            self.stream_name,
-            uuid::Uuid::new_v4()
-        ));
-        let Ok(mut file) = tokio::fs::File::create(&path).await else {
-            self.spill_disabled = true;
-            return;
-        };
+        if self.spill_disabled { return; }
+        let Some(dir) = self.capture.spill_dir.as_ref() else { self.spill_disabled = true; return; };
+        if tokio::fs::create_dir_all(dir).await.is_err() { self.spill_disabled = true; return; }
+        let path = dir.join(format!(".openmax-{}-{}.tmp", self.stream_name, uuid::Uuid::new_v4()));
+        let Ok(mut file) = tokio::fs::File::create(&path).await else { self.spill_disabled = true; return; };
         let prefix = self.prefix.clone();
         if self.write_spill_to(&mut file, &prefix).await.is_err() {
             let _ = tokio::fs::remove_file(&path).await;
             self.spill_disabled = true;
             return;
         }
-        self.spill_path = Some(path);
-        self.spill_file = Some(file);
+        (self.spill_path, self.spill_file) = (Some(path), Some(file));
     }
 
     async fn write_spill(&mut self, bytes: &[u8]) {
@@ -414,53 +247,31 @@ impl StreamCapture {
             if self.write_spill_to(&mut file, bytes).await.is_ok() {
                 self.spill_file = Some(file);
             } else {
-                if let Some(path) = self.spill_path.take() {
-                    let _ = tokio::fs::remove_file(path).await;
-                }
+                if let Some(path) = self.spill_path.take() { let _ = tokio::fs::remove_file(path).await; }
                 self.spill_disabled = true;
             }
         }
     }
 
     async fn write_spill_to(&mut self, file: &mut tokio::fs::File, bytes: &[u8]) -> io::Result<()> {
-        let available = self
-            .capture
-            .spill_bytes_per_stream
-            .saturating_sub(self.written_to_spill);
-        let kept = bytes.len().min(available);
+        let kept = bytes.len().min(self.capture.spill_bytes_per_stream.saturating_sub(self.written_to_spill));
         if kept > 0 {
             file.write_all(&bytes[..kept]).await?;
             self.written_to_spill += kept;
         }
-        self.omitted_from_spill = self
-            .omitted_from_spill
-            .saturating_add((bytes.len().saturating_sub(kept)) as u64);
+        self.omitted_from_spill = self.omitted_from_spill.saturating_add(bytes.len().saturating_sub(kept) as u64);
         Ok(())
     }
 
     async fn finish(mut self) -> io::Result<FinishedStream> {
-        if let Some((redraws, _)) = self.redraws.take() {
-            self.keep(&redraws.finish()).await;
-        }
+        if let Some((redraws, _)) = self.redraws.take() { self.keep(&redraws.finish()).await; }
         if let Some(mut file) = self.spill_file.take() {
             if self.omitted_from_spill > 0 {
-                let _ = file
-                    .write_all(
-                        format!(
-                            "\n[openmax: {} bytes omitted from {} output log]\n",
-                            self.omitted_from_spill, self.stream_name
-                        )
-                        .as_bytes(),
-                    )
-                    .await;
+                let _ = file.write_all(format!("\n[openmax: {} bytes omitted from {} output log]\n", self.omitted_from_spill, self.stream_name).as_bytes()).await;
             }
             let _ = file.flush().await;
         }
-        Ok(FinishedStream {
-            stream: self.stream,
-            spill_path: self.spill_path,
-            omitted: self.omitted_from_spill > 0,
-        })
+        Ok(FinishedStream { stream: self.stream, spill_path: self.spill_path, omitted: self.omitted_from_spill > 0 })
     }
 }
 
@@ -470,45 +281,18 @@ struct FinishedStream {
     omitted: bool,
 }
 
-/// Longest stretch of one line [`Redraws`] holds back in case a later `\r`
-/// replaces it. A real terminal wraps a line this long over many rows and a
-/// `\r` returns only to the start of the last one, so once a line's text
-/// since its last redraw passes it, that text and the rest of the line up to
-/// its next `\r` or `\n` are passed on as they arrive: memory stays bounded,
-/// a later redraw never replaces what was passed on, and where the pipe's
-/// reads end changes nothing. The `\r` that ends such text is passed on
-/// with it, so the frame drawn next does not run on from it.
 const REDRAW_LINE_BYTES: usize = 8 * 1024;
 
-/// The final text of a line that output redraws: a `\r` not followed by
-/// `\n` starts the line over, and the text after it replaces the whole line
-/// so far. Package managers, build tools and downloaders draw progress this
-/// way, and every frame they drew reached the model although a person at a
-/// terminal sees only the last. A terminal overwrites in place, so a shorter
-/// frame leaves the end of a longer one on screen; that leftover is dropped
-/// too. A line is held until its `\n` (or the end of the stream) so a later
-/// `\r` can still replace it; `\r\n` stays a line ending, byte for byte, a
-/// run of `\r` before a `\n` becomes one `\r\n`, and a `\r` with nothing
-/// after it on its line replaces nothing, so one at the end of the stream is
-/// dropped (`last\r` ends as `last`).
+/// Collapse `\r`-redrawn progress frames to their final text while preserving `\r\n` and bounding held lines.
 #[derive(Default)]
 struct Redraws {
-    /// The current line's text since its last redraw.
     line: Vec<u8>,
-    /// A `\r` came after the line's last text, and nothing yet after it.
     returned: bool,
-    /// The line's text since its last redraw passed [`REDRAW_LINE_BYTES`]
-    /// and was passed on. The rest of it passes straight on until its next
-    /// `\r` or `\n`, so no later `\r` replaces part of a line already
-    /// passed on, whatever the reads. It stays set across that `\r`, so the
-    /// `\r` is passed on ahead of the next frame's text.
     passing: bool,
 }
 
 impl Redraws {
     fn push(&mut self, mut rest: &[u8], out: &mut Vec<u8>) {
-        // Most output redraws nothing: its whole lines pass on in one copy
-        // instead of a walk over every line ending.
         if !self.returned && !rest.contains(&b'\r') {
             if let Some(end) = rest.iter().rposition(|&b| b == b'\n') {
                 out.append(&mut self.line);
@@ -520,15 +304,11 @@ impl Redraws {
         }
         let mut start = 0;
         for (at, &byte) in rest.iter().enumerate() {
-            if byte != b'\r' && byte != b'\n' {
-                continue;
-            }
+            if byte != b'\r' && byte != b'\n' { continue; }
             self.text(&rest[start..at], out);
             if byte == b'\n' {
                 out.append(&mut self.line);
-                if std::mem::take(&mut self.returned) {
-                    out.push(b'\r');
-                }
+                if std::mem::take(&mut self.returned) { out.push(b'\r'); }
                 out.push(b'\n');
                 self.passing = false;
             } else {
@@ -540,14 +320,10 @@ impl Redraws {
     }
 
     fn text(&mut self, text: &[u8], out: &mut Vec<u8>) {
-        if text.is_empty() {
-            return;
-        }
+        if text.is_empty() { return; }
         if std::mem::take(&mut self.returned) {
             self.line.clear();
-            if std::mem::take(&mut self.passing) {
-                out.push(b'\r');
-            }
+            if std::mem::take(&mut self.passing) { out.push(b'\r'); }
         }
         if self.passing || self.line.len() + text.len() > REDRAW_LINE_BYTES {
             out.append(&mut self.line);
@@ -558,30 +334,21 @@ impl Redraws {
         }
     }
 
-    /// The end of the stream ends the line it was drawing: what is left to
-    /// pass on.
-    fn finish(self) -> Vec<u8> {
-        self.line
-    }
+    fn finish(self) -> Vec<u8> { self.line }
 }
 
 fn push_tail(tail: &mut Vec<u8>, limit: usize, bytes: &[u8]) {
-    if limit == 0 {
-        return;
-    }
+    if limit == 0 { return; }
     if bytes.len() >= limit {
         tail.clear();
         tail.extend_from_slice(&bytes[bytes.len() - limit..]);
         return;
     }
     let excess = tail.len().saturating_add(bytes.len()).saturating_sub(limit);
-    if excess > 0 {
-        tail.drain(..excess);
-    }
+    if excess > 0 { tail.drain(..excess); }
     tail.extend_from_slice(bytes);
 }
 
-/// A bash call's `ToolProgress`: when it was last sent, its lines, the last one not blank, whether one ended since.
 pub(crate) struct Progress {
     pub(crate) events: tokio::sync::mpsc::UnboundedSender<AgentEventEnvelope>,
     pub(crate) ids: (String, String),
@@ -590,118 +357,75 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    /// Count `chunk` (empty when due, or when the stream `closed`), redacted whole so a value that spans lines goes
-    /// whole, not showing a line the last read ended in (`mid`) or one that starts or ends with a line of a value
-    /// that spans lines, which a read can cut from the rest of it; send, or say when.
     fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<tokio::time::Instant> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let (sent, lines, last, grew) = &mut *seen;
-        let text = String::from_utf8_lossy(chunk);
-        let text = crate::providers::redact(&text, &self.found);
+        let raw = String::from_utf8_lossy(chunk);
+        let text = crate::providers::redact(&raw, &self.found);
         let end = |c: char| matches!(c, '\n' | '\r');
         let ends = text.matches(end).count();
-        let whole = text.split(end).take(ends).skip(usize::from(*mid));
         let mut parts = vec![];
-        for (_, value) in self.found.iter().filter(|(_, v)| v.trim().len() >= 12) {
-            parts.extend(value.split(end).map(str::trim).filter(|p| !p.is_empty()));
+        for (_, v) in self.found.iter().filter(|(_, v)| v.trim().len() >= 12) {
+            parts.extend(v.split(end).map(str::trim).filter(|p| !p.is_empty()));
         }
         let cut = |t: &str| parts.iter().any(|p| t.starts_with(p) || t.ends_with(p));
-        let shown = whole.filter(|t| !t.trim().is_empty() && !cut(t.trim())).last();
+        let shown = text.split(end).take(ends).skip(usize::from(*mid)).filter(|t| !t.trim().is_empty() && !cut(t.trim())).last();
         *last = shown.map_or(std::mem::take(last), |t| t.trim().into());
         *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
         *mid = text.chars().last().map_or(*mid, |c| !end(c));
         *grew |= ends > 0;
         let next = sent.map(|at| at + Duration::from_millis(250));
-        if !*grew || next.is_some_and(|next| !closed && tokio::time::Instant::now() < next) {
+        if !*grew || next.is_some_and(|n| !closed && tokio::time::Instant::now() < n) {
             return next.filter(|_| *grew);
         }
         let (session_id, call_id) = self.ids.clone();
-        let event = AgentEvent::ToolProgress {
-            call_id,
-            line: last.clone(),
-            lines: *lines,
-        };
-        let _ = self.events.send(AgentEventEnvelope { session_id, event });
+        let _ = self.events.send(AgentEventEnvelope { session_id, event: AgentEvent::ToolProgress { call_id, line: last.clone(), lines: *lines } });
         (*sent, *grew) = (Some(tokio::time::Instant::now()), false);
         None
     }
 }
 
-async fn drain_stream<R>(
-    reader: R,
+async fn drain_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
     capture: CaptureSpec,
     name: &'static str,
     stop: Arc<CancelToken>,
     progress: Option<Arc<Progress>>,
     output_bytes: Option<Arc<AtomicU64>>,
-) -> io::Result<FinishedStream>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut reader = reader;
-    let mut buffered = StreamCapture::new(capture, name);
-    let mut chunk = [0_u8; READ_CHUNK_BYTES];
-    let (mut mid, mut due) = (false, None);
+    activity: Option<(tokio::time::Instant, Arc<AtomicU64>)>,
+) -> io::Result<FinishedStream> {
+    let (mut buffered, mut chunk, mut mid, mut due) = (StreamCapture::new(capture, name), [0_u8; READ_CHUNK_BYTES], false, None);
     loop {
         tokio::select! {
+            biased;
+            _ = stop.cancelled() => return buffered.finish().await,
             count = reader.read(&mut chunk) => {
                 let count = count?;
                 if count == 0 {
-                    if let (Some(p), Some(_)) = (&progress, due) {
-                        p.saw(&[], &mut mid, true);
-                    }
+                    if let (Some(p), Some(_)) = (&progress, due) { p.saw(&[], &mut mid, true); }
                     return buffered.finish().await;
                 }
-                if let Some(counter) = &output_bytes {
-                    counter.fetch_add(count as u64, Ordering::Relaxed);
-                }
+                if let Some(c) = &output_bytes { c.fetch_add(count as u64, Ordering::Relaxed); }
+                if let Some((started, last_ms)) = &activity { last_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed); }
                 buffered.push(&chunk[..count]).await;
                 due = progress.as_ref().and_then(|p| p.saw(&chunk[..count], &mut mid, false));
             }
             _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
                 due = progress.as_ref().and_then(|p| p.saw(&[], &mut mid, false));
             }
-            _ = stop.cancelled() => {
-                return buffered.finish().await;
-            }
         }
     }
 }
 
-/// Rewrite the request's argv to run under this host's sandbox backend, or
-/// say why no containment is possible. Pure argv surgery: lifecycle, capture
-/// and process groups see one program like any other (the wrapper leads the
-/// group, so cancel and timeout kill the whole tree unchanged).
-fn apply_sandbox(
-    request: &ProcessRequest,
-    policy: &SandboxPolicy,
-) -> Result<(OsString, Vec<OsString>), ProcessError> {
+fn apply_sandbox(request: &ProcessRequest, policy: &SandboxPolicy) -> Result<(OsString, Vec<OsString>), ProcessError> {
     let (program, args) = (&request.program, &request.args);
     #[cfg(target_os = "macos")]
     {
         let exec = Path::new("/usr/bin/sandbox-exec");
-        if !exec.exists() {
-            return Err(ProcessError::SandboxUnavailable(
-                "/usr/bin/sandbox-exec is missing".into(),
-            ));
-        }
-        // Allow-default with explicit cuts: network entirely, writes outside
-        // the scratch (plus the null device). The kernel evaluates canonical
-        // paths, and /var and /tmp are symlinks into /private on macOS, so
-        // the subpath rule must name the canonical spelling or a scratch
-        // under the temp dir denies its own writes. Seatbelt profile strings
-        // quote paths; a quote inside a path cannot be expressed safely, so
-        // refuse.
-        let canonical = policy
-            .rw_scratch
-            .canonicalize()
-            .unwrap_or_else(|_| policy.rw_scratch.clone());
+        if !exec.exists() { return Err(ProcessError::SandboxUnavailable("/usr/bin/sandbox-exec is missing".into())); }
+        let canonical = policy.rw_scratch.canonicalize().unwrap_or_else(|_| policy.rw_scratch.clone());
         let scratch = canonical.to_string_lossy();
-        if scratch.contains('"') {
-            return Err(ProcessError::SandboxUnavailable(
-                "scratch path contains a quote, unrepresentable in a sandbox profile".into(),
-            ));
-        }
+        if scratch.contains('"') { return Err(ProcessError::SandboxUnavailable("scratch path contains a quote, unrepresentable in a sandbox profile".into())); }
         let profile = format!(
             "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n\
              (allow file-write* (subpath \"{scratch}\"))\n\
@@ -714,40 +438,15 @@ fn apply_sandbox(
     }
     #[cfg(target_os = "linux")]
     {
-        let Some(bwrap) = ["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap"]
-            .iter()
-            .map(Path::new)
-            .find(|p| p.exists())
-        else {
-            return Err(ProcessError::SandboxUnavailable(
-                "bubblewrap (bwrap) is not installed".into(),
-            ));
+        let Some(bwrap) = ["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap"].iter().map(Path::new).find(|p| p.exists()) else {
+            return Err(ProcessError::SandboxUnavailable("bubblewrap (bwrap) is not installed".into()));
         };
-        // Read-only root, private /tmp, then the working directory bound back
-        // read-only (a project under /tmp would vanish) and the scratch writable
-        // last. All namespaces unshared (no network); without them bwrap fails loudly.
+        let (cwd, scr) = (request.cwd.as_os_str().to_os_string(), policy.rw_scratch.as_os_str().to_os_string());
         let mut wrapped: Vec<OsString> = vec![
-            "--die-with-parent".into(),
-            "--unshare-all".into(),
-            "--ro-bind".into(),
-            "/".into(),
-            "/".into(),
-            "--dev".into(),
-            "/dev".into(),
-            "--proc".into(),
-            "/proc".into(),
-            "--tmpfs".into(),
-            "/tmp".into(),
-            "--ro-bind".into(),
-            request.cwd.as_os_str().to_os_string(),
-            request.cwd.as_os_str().to_os_string(),
-            "--bind".into(),
-            policy.rw_scratch.as_os_str().to_os_string(),
-            policy.rw_scratch.as_os_str().to_os_string(),
-            "--chdir".into(),
-            request.cwd.as_os_str().to_os_string(),
-            "--".into(),
-            program.clone(),
+            "--die-with-parent".into(), "--unshare-all".into(), "--ro-bind".into(), "/".into(), "/".into(),
+            "--dev".into(), "/dev".into(), "--proc".into(), "/proc".into(), "--tmpfs".into(), "/tmp".into(),
+            "--ro-bind".into(), cwd.clone(), cwd.clone(), "--bind".into(), scr.clone(), scr,
+            "--chdir".into(), cwd, "--".into(), program.clone(),
         ];
         wrapped.extend(args.iter().cloned());
         Ok((bwrap.as_os_str().to_os_string(), wrapped))
@@ -755,164 +454,85 @@ fn apply_sandbox(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (program, args, policy);
-        Err(ProcessError::SandboxUnavailable(
-            "no sandbox backend for this platform".into(),
-        ))
+        Err(ProcessError::SandboxUnavailable("no sandbox backend for this platform".into()))
     }
 }
 
-/// The directory whose one entry, `openmax`, links to the executable running
-/// this harness; the agent's shell gets it first on PATH. None leaves PATH as
-/// inherited, which is never a wrong link.
-///
-/// Lifecycle: the name derives from the account and the canonical executable
-/// path, so whichever process writes the directory writes the same link.
-/// Concurrent harnesses on one build share it, different builds never touch
-/// each other's, and nothing needs removing on exit: a crash leaves nothing
-/// a later run could misread, and the OS temp cleaner reaps the directories
-/// of builds no longer run. The directory is checked on every spawn: the
-/// link is renamed back into place when something removed or replaced it,
-/// any other entry is removed, and a link whose binary has since been
-/// deleted keeps the directory off PATH. A build installed over this one at
-/// the same path is what the link then runs, as `$OPENMAX_BIN` names it: the
-/// replaced bytes have no path left to link to, and dropping the link would
-/// hand a bare `openmax` back to whichever install comes first on the
-/// inherited PATH, possibly an older one.
+/// Private per-account/per-build dir holding only `openmax -> current_exe()` for shell PATH.
 #[cfg(unix)]
 fn self_link_dir() -> Option<PathBuf> {
     static TARGET: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
-    let (exe, dir) = TARGET
-        .get_or_init(|| {
-            // Canonical, so a harness started through the link lands on the
-            // same directory instead of linking to a link.
-            let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-            let digest = crate::ledger::sha256_hex(exe.as_os_str().as_encoded_bytes());
-            let uid = unsafe { libc::geteuid() };
-            // A per-account runtime directory, where one exists, so another
-            // account cannot take the name first the way it can in /tmp.
-            let base = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .filter(|dir| dir.is_absolute() && dir.is_dir())
-                .unwrap_or_else(std::env::temp_dir);
-            let dir = base.join(format!("openmax-{uid}-{}", &digest[..16]));
-            Some((exe, dir))
-        })
-        .as_ref()?;
+    let (exe, dir) = TARGET.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+        let digest = crate::ledger::sha256_hex(exe.as_os_str().as_encoded_bytes());
+        let uid = unsafe { libc::geteuid() };
+        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
+        Some((exe, base.join(format!("openmax-{uid}-{}", &digest[..16]))))
+    }).as_ref()?;
     ensure_self_link(dir, exe).ok()?;
     Some(dir.clone())
 }
 
 #[cfg(not(unix))]
-fn self_link_dir() -> Option<PathBuf> {
-    None
-}
+fn self_link_dir() -> Option<PathBuf> { None }
 
 #[cfg(unix)]
 fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        if e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
     }
-    // The temp dir can be shared between accounts (/tmp on Linux), and an
-    // entry first on PATH runs under every bare `openmax`: only a directory
-    // this account owns and nobody else can write may hold it, or another
-    // account could create the name first and swap the link mid-session.
     let meta = std::fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
         return Err(io::Error::other("self link directory is not private to this account"));
     }
-    // The agent's own account can write here too, and this directory comes
-    // first on the PATH of every bash command: a `python3` planted beside the
-    // link by one command would replace the system binary in every later
-    // one, including a command a human read and approved. Only the link, and
-    // another harness's staged link mid-rename, may stay; anything that
-    // cannot be removed keeps the directory off PATH.
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "openmax" || is_staged_link(&name) {
-            continue;
-        }
-        let removed = match entry.file_type() {
-            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+        if name == "openmax" || is_staged_link(&name) { continue; }
+        let res = match entry.file_type() {
+            Ok(k) if k.is_dir() => std::fs::remove_dir_all(entry.path()),
             _ => std::fs::remove_file(entry.path()),
         };
-        match removed {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
+        if let Err(e) = res { if e.kind() != io::ErrorKind::NotFound { return Err(e); } }
     }
     let link = dir.join("openmax");
     if std::fs::read_link(&link).ok().as_deref() != Some(exe) {
-        // Staged, then renamed over: a concurrent harness on the same build
-        // never sees the name missing.
         let staged = dir.join(format!(".openmax-{}", uuid::Uuid::new_v4()));
         std::os::unix::fs::symlink(exe, &staged)?;
-        if let Err(error) = std::fs::rename(&staged, &link) {
+        if let Err(e) = std::fs::rename(&staged, &link) {
             let _ = std::fs::remove_file(&staged);
-            return Err(error);
+            return Err(e);
         }
     }
-    // Follows the link: a binary deleted since (an uninstall, a cleaned
-    // target dir) must not leave a dangling entry first on PATH.
     std::fs::metadata(&link).map(|_| ())
 }
 
-/// The name `ensure_self_link` stages a link under before renaming it into
-/// place; no command is ever run by such a name.
 #[cfg(unix)]
 fn is_staged_link(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix(".openmax-"))
-        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    name.to_str().and_then(|n| n.strip_prefix(".openmax-")).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
-/// The PATH the agent's shell gets: the self link directory first, then the
-/// harness's own entries. None when the harness has no PATH: a PATH holding
-/// only the link would hide every system binary from the shell, which falls
-/// back to its own default search path only while PATH is unset.
 fn child_path() -> Option<OsString> {
     let inherited = std::env::var_os("PATH")?;
-    self_link_dir()
-        .and_then(|dir| path_with_self_link(&dir, &inherited))
-        .or(Some(inherited))
+    self_link_dir().and_then(|dir| path_with_self_link(&dir, &inherited)).or(Some(inherited))
 }
 
-/// The child's PATH: the self link directory first, then the inherited
-/// entries without it, so a harness started from a harness's child does not
-/// stack another copy per level.
 fn path_with_self_link(dir: &Path, inherited: &std::ffi::OsStr) -> Option<OsString> {
-    let rest = std::env::split_paths(inherited).filter(|entry| entry != dir);
-    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)).ok()
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(inherited).filter(|e| e != dir))).ok()
 }
 
 #[inline(never)]
 fn command_defaults(command: &mut Command) {
-    for (name, fallback) in [
-        ("EMAIL", "openmax@localhost"),
-        ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never"),
-        ("PYTHONUNBUFFERED", "1"),
-        ("DEBIAN_FRONTEND", "noninteractive"),
-    ] {
-        if std::env::var_os(name).is_none() {
-            command.env(name, fallback);
-        }
+    for (name, fallback) in [("EMAIL", "openmax@localhost"), ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never"), ("PYTHONUNBUFFERED", "1"), ("DEBIAN_FRONTEND", "noninteractive")] {
+        if std::env::var_os(name).is_none() { command.env(name, fallback); }
     }
 }
 
-/// Execute one native process with concurrent bounded output capture.
-pub(crate) async fn run_process(
-    request: ProcessRequest,
-    cancel: Arc<CancelToken>,
-) -> Result<ProcessOutput, ProcessError> {
+pub(crate) async fn run_process(request: ProcessRequest, cancel: Arc<CancelToken>) -> Result<ProcessOutput, ProcessError> {
     run_process_watching(request, cancel, Vec::new(), None).await
 }
 
-/// Execute one native process, waking a `sleep` stage early if every process in
-/// `wake_on_exit` exits before it finishes, and reporting its output as it
-/// runs to `progress`, the agent's shell's.
 pub(crate) async fn run_process_watching(
     request: ProcessRequest,
     cancel: Arc<CancelToken>,
@@ -924,84 +544,25 @@ pub(crate) async fn run_process_watching(
         Some(policy) => apply_sandbox(&request, policy)?,
     };
     let mut command = Command::new(&program);
-    command
-        .args(&args)
-        .current_dir(&request.cwd)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    command.args(&args).current_dir(&request.cwd).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     if let Some(policy) = &request.sandbox {
-        // A probe holds no ambient secrets: scrubbed environment, HOME at
-        // the scratch. PATH keeps the system directories so interpreters
-        // resolve; project-local scripts are reachable via cwd as usual.
-        // Deliberately ignores env_allowlist: unapproved code gets nothing.
         command.env_clear();
-        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-        command.env("HOME", &policy.rw_scratch);
-        // Temp files land in the scratch too: without TMPDIR a shell writes
-        // heredocs and process substitutions under /tmp, which the sandbox
-        // denies - a false negative on correct code, which costs a working
-        // script a rewrite to appease a sandbox production never has.
-        command.env("TMPDIR", &policy.rw_scratch);
-        command.env("TERM", "dumb");
-        command.env("LANG", "C.UTF-8");
+        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("HOME", &policy.rw_scratch).env("TMPDIR", &policy.rw_scratch).env("TERM", "dumb").env("LANG", "C.UTF-8");
     } else if let Some(names) = &request.env_allowlist {
-        // The manifest-declared grant: baseline from the parent so
-        // interpreters and tools behave, plus exactly the named variables.
-        // Everything else - API keys included - stays with the harness.
         command.env_clear();
-        for baseline in ["PATH", "HOME", "LANG", "TERM"] {
-            if let Some(value) = std::env::var_os(baseline) {
-                command.env(baseline, value);
-            }
-        }
-        for name in names {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
+        for name in ["PATH", "HOME", "LANG", "TERM"].into_iter().chain(names.iter().map(String::as_str)) {
+            if let Some(v) = std::env::var_os(name) { command.env(name, v); }
         }
     } else {
-        // Bash and hooks keep the user's whole environment, but git must not
-        // prompt for credentials: the child has no terminal to answer on
-        // (see `configure_process_group`). Turned off, git fails at once and
-        // names the cause. A credential helper or askpass program still
-        // answers first.
         command.env("GIT_TERMINAL_PROMPT", "0");
     }
-    for (name, value) in &request.env {
-        command.env(name, value);
-    }
-    // Mark every native child as agent-spawned. Trust grants are human
-    // actions: the CLI refuses --trust-project (and the interactive trust
-    // prompt) when this marker is present, so an agent cannot launder a
-    // trust grant through a child process it starts. Applied after any
-    // env_clear so the marker survives the scrub.
-    command.env("OPENMAX_SESSION", "1");
-    // The human attestation must never reach an agent-spawned child: a
-    // session launched under an attested shell (CI, test automation) would
-    // otherwise hand every bash call a ready-made bypass - unset the marker,
-    // inherit the attestation, grant authority. Stripped unconditionally;
-    // no child of the harness is the human.
-    command.env_remove("OPENMAX_HUMAN_ATTEST");
-    // Point the child at the binary that is running this session. The
-    // prompt, receipts, and every spec tell the agent to shell out to a bare
-    // `openmax`, and the first one on the inherited PATH can be an older
-    // build than the harness hosting the session, teaching claims that build
-    // has since retracted - both print the same version string. So in the
-    // agent's shell a bare `openmax` resolves through the self link first;
-    // hooks and tools keep the inherited PATH (see `self_link`), and
-    // `$OPENMAX_BIN` names the same build in every one of them. Not applied
-    // under a sandbox: a probe gets no handle to the harness.
+    for (name, value) in &request.env { command.env(name, value); }
+    // Mark every child as agent-spawned and strip human attestation unconditionally.
+    command.env("OPENMAX_SESSION", "1").env_remove("OPENMAX_HUMAN_ATTEST");
     if request.sandbox.is_none() {
         command_defaults(&mut command);
-        if request.self_link {
-            if let Some(path) = child_path() {
-                command.env("PATH", path);
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            command.env("OPENMAX_BIN", exe);
-        }
+        if request.self_link { if let Some(path) = child_path() { command.env("PATH", path); } }
+        if let Ok(exe) = std::env::current_exe() { command.env("OPENMAX_BIN", exe); }
     }
     #[cfg(target_os = "linux")]
     let call_tag = (request.self_link && request.sandbox.is_none() && request.env_allowlist.is_none()).then(|| {
@@ -1012,76 +573,64 @@ pub(crate) async fn run_process_watching(
     });
     #[cfg(not(target_os = "linux"))]
     let call_tag: Option<String> = None;
-    match request.stdin {
-        StdinMode::Null => {
-            command.stdin(std::process::Stdio::null());
-        }
-        StdinMode::Bytes(_) => {
-            command.stdin(std::process::Stdio::piped());
-        }
-    }
-    // A sandboxed probe keeps the group it has always had: it starts only
-    // from `openmax --check --run-examples`, never from a session the TUI
-    // draws.
+    command.stdin(match request.stdin { StdinMode::Null => std::process::Stdio::null(), StdinMode::Bytes(_) => std::process::Stdio::piped() });
     configure_process_group(command.as_std_mut(), request.sandbox.is_none());
     #[cfg(all(test, unix))]
     hold_before_exec(&mut command);
 
-    let memory = match request.idle_watch {
-        IdleWatch::AfterMemoryKill | IdleWatch::AfterMemoryKillOrIdle(_) if cfg!(target_os = "linux") => memory_kill_counter(),
-        _ => None,
-    };
+    let oom_before = if cfg!(target_os = "linux") { memory_kill_counter() } else { None };
+    let memory = match request.idle_watch { IdleWatch::AfterMemoryKill | IdleWatch::AfterMemoryKillOrIdle(_) => oom_before.clone(), _ => None };
     let (mut child, group) = GroupGuard::spawn(&mut command)?;
-    let pid = child.id();
+    let (started, pid) = (tokio::time::Instant::now(), child.id());
     let leader_start = pid.and_then(start_time);
     let stdout = child.stdout.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stdout pipe unavailable")))?;
     let stderr = child.stderr.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stderr pipe unavailable")))?;
-
-    let drain_stop = Arc::new(CancelToken::default());
-    let output_bytes = Arc::new(AtomicU64::new(0));
-    let progress = progress.map(Arc::new);
-    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone(), Some(output_bytes.clone())));
-    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress, Some(output_bytes.clone())));
+    let (drain_stop, output_bytes, last_output_ms, progress) = (Arc::new(CancelToken::default()), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), progress.map(Arc::new));
+    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone(), Some(output_bytes.clone()), Some((started, last_output_ms.clone()))));
+    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress, Some(output_bytes.clone()), Some((started, last_output_ms.clone()))));
     let stdin_task = match request.stdin {
         StdinMode::Null => None,
-        StdinMode::Bytes(bytes) => child.stdin.take().map(|mut stdin| {
-            tokio::spawn(async move {
-                // Closing stdin is automatic when this task ends. A process may
-                // legitimately exit before consuming its input.
-                match stdin.write_all(&bytes).await {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-                    Err(error) => Err(error),
-                }
-            })
-        }),
+        StdinMode::Bytes(bytes) => child.stdin.take().map(|mut stdin| tokio::spawn(async move {
+            match stdin.write_all(&bytes).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                Err(e) => Err(e),
+            }
+        })),
     };
-
     let (termination, left_running, mut detached_pids, woke_sleep) =
         supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit, &output_bytes).await?;
     group.settled();
-    if let Some(tag) = call_tag.as_deref() {
-        detached_pids.extend(detached_with_tag(tag, leader_start));
-    }
-
-    if let Some(task) = stdin_task {
-        finish_stdin_task(task).await;
-    }
-    let (stdout, stderr) = join_streams(stdout_task, stderr_task, drain_stop).await?;
+    let elapsed_at_end = started.elapsed();
+    if let Some(tag) = call_tag.as_deref() { detached_pids.extend(detached_with_tag(tag, leader_start)); }
+    if let Some(task) = stdin_task { finish_stdin_task(task).await; }
+    let drain_grace = if detached_pids.is_empty() { OUTPUT_DRAIN_GRACE } else { DETACHED_DRAIN_GRACE };
+    let (stdout, stderr) = join_streams(stdout_task, stderr_task, drain_stop, drain_grace).await?;
+    let cgroup_oom = oom_before.as_ref().is_some_and(|(p, b)| read_memory_kills(p).is_some_and(|n| n > *b));
+    let oom_killed = cgroup_oom
+        || matches!(&termination, Termination::Stuck { after_memory_kill: true, .. })
+        || matches!(&termination, Termination::Exited(s) if status_is_oom_or_sigkill(s));
+    let had_output = stdout.stream.total_bytes.saturating_add(stderr.stream.total_bytes) > 0;
+    let silent_before_timeout = matches!(termination, Termination::TimedOut).then(|| elapsed_at_end.saturating_sub(Duration::from_millis(last_output_ms.load(Ordering::Relaxed))));
     let log_truncated = stdout.omitted || stderr.omitted;
     let retained_limit = request.capture.head_bytes.saturating_add(request.capture.tail_bytes) as u64;
-    let combined_total = stdout.stream.total_bytes.saturating_add(stderr.stream.total_bytes);
-    let force_combined_log = stdout.spill_path.is_none() && stderr.spill_path.is_none()
-        && stdout.stream.total_bytes <= retained_limit && stderr.stream.total_bytes <= retained_limit && combined_total > retained_limit;
-    let log_path = combine_logs(&request.capture.spill_dir, stdout.spill_path, stderr.spill_path, &stdout.stream, &stderr.stream, force_combined_log).await?;
+    let force_combined = stdout.spill_path.is_none() && stderr.spill_path.is_none()
+        && stdout.stream.total_bytes <= retained_limit && stderr.stream.total_bytes <= retained_limit
+        && stdout.stream.total_bytes.saturating_add(stderr.stream.total_bytes) > retained_limit;
+    let log_path = combine_logs(&request.capture.spill_dir, stdout.spill_path, stderr.spill_path, &stdout.stream, &stderr.stream, force_combined).await?;
+    Ok(ProcessOutput {
+        termination, stdout: stdout.stream, stderr: stderr.stream, log_path, log_truncated,
+        left_running, woke_sleep, detached_pids, oom_killed, silent_before_timeout, had_output,
+    })
+}
 
-    Ok(ProcessOutput { termination, stdout: stdout.stream, stderr: stderr.stream, log_path, log_truncated, left_running, woke_sleep, detached_pids })
+fn status_is_oom_or_sigkill(status: &ExitStatus) -> bool {
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGKILL) { return true; }
+    status.code() == Some(137)
 }
 
 async fn finish_stdin_task(mut task: tokio::task::JoinHandle<io::Result<()>>) {
-    // A detached descendant can inherit the read end without consuming it.
-    // Once the supervised process is gone, stdin is best effort and must not
-    // strand the invocation.
     if tokio::time::timeout(TERMINATION_GRACE, &mut task).await.is_err() {
         task.abort();
         let _ = task.await;
@@ -1089,69 +638,41 @@ async fn finish_stdin_task(mut task: tokio::task::JoinHandle<io::Result<()>>) {
 }
 
 type Drain = tokio::task::JoinHandle<io::Result<FinishedStream>>;
-async fn join_streams(mut stdout: Drain, mut stderr: Drain, stop: Arc<CancelToken>) -> Result<(FinishedStream, FinishedStream), ProcessError> {
-    // One join future carries both drains through both grace windows. A
-    // `JoinHandle` yields its output once and panics when polled again, so a
-    // drain that finished inside the first window must not be joined afresh
-    // in the second: the pinned join remembers which side is already done.
+async fn join_streams(mut stdout: Drain, mut stderr: Drain, stop: Arc<CancelToken>, drain_grace: Duration) -> Result<(FinishedStream, FinishedStream), ProcessError> {
     let joined = {
         let mut both = std::pin::pin!(async { tokio::join!(&mut stdout, &mut stderr) });
-        match tokio::time::timeout(OUTPUT_DRAIN_GRACE, &mut both).await {
+        match tokio::time::timeout(drain_grace, &mut both).await {
             Ok(joined) => Some(joined),
-            Err(_) => {
-                // A descendant can escape the invocation's process group while
-                // retaining an inherited pipe. Stop reading so that it cannot
-                // strand the agent after the supervised process has terminated.
-                stop.cancel();
-                tokio::time::timeout(TERMINATION_GRACE, &mut both).await.ok()
-            }
+            Err(_) => { stop.cancel(); tokio::time::timeout(TERMINATION_GRACE, &mut both).await.ok() }
         }
     };
-    let Some((stdout_result, stderr_result)) = joined else {
+    let Some((so, se)) = joined else {
         stdout.abort();
         stderr.abort();
         return Err(ProcessError::Wait(io::Error::other("output drains did not stop after process termination")));
     };
-    let finished = |result: Result<io::Result<FinishedStream>, tokio::task::JoinError>| {
-        result.map_err(|error| ProcessError::Wait(io::Error::other(error)))?.map_err(ProcessError::Wait)
-    };
-    Ok((finished(stdout_result)?, finished(stderr_result)?))
+    let fin = |r: Result<io::Result<FinishedStream>, tokio::task::JoinError>| r.map_err(|e| ProcessError::Wait(io::Error::other(e)))?.map_err(ProcessError::Wait);
+    Ok((fin(so)?, fin(se)?))
 }
 
 async fn combine_logs(spill_dir: &Option<PathBuf>, stdout: Option<PathBuf>, stderr: Option<PathBuf>, stdout_stream: &CapturedStream, stderr_stream: &CapturedStream, force: bool) -> Result<Option<PathBuf>, ProcessError> {
-    if stdout.is_none() && stderr.is_none() && !force {
-        return Ok(None);
-    }
+    if stdout.is_none() && stderr.is_none() && !force { return Ok(None); }
     let Some(dir) = spill_dir else { return Ok(None) };
-    if tokio::fs::create_dir_all(dir).await.is_err() {
-        discard_spills(stdout, stderr).await;
-        return Ok(None);
-    }
-    // The one moment the directory grows is the right moment to shrink it:
-    // quiet commands never pay for a scan, and the files this invocation just
-    // wrote are fresh, so age-based pruning cannot touch them.
+    if tokio::fs::create_dir_all(dir).await.is_err() { discard_spills(stdout, stderr).await; return Ok(None); }
     prune_spill_dir(dir).await;
     let path = dir.join(format!("cmd-{}.log", uuid::Uuid::new_v4()));
-    let Ok(mut target) = tokio::fs::File::create(&path).await else {
-        discard_spills(stdout, stderr).await;
-        return Ok(None);
-    };
+    let Ok(mut target) = tokio::fs::File::create(&path).await else { discard_spills(stdout, stderr).await; return Ok(None); };
     let copied = async {
-        if let Some(stdout_path) = stdout.as_ref() {
-            append_file(&mut target, stdout_path).await?;
-        } else {
-            target.write_all(&stdout_stream.rendered_bytes()).await?;
-        }
-        if let Some(stderr_path) = stderr.as_ref() {
+        match stdout.as_ref() { Some(p) => append_file(&mut target, p).await?, None => target.write_all(&stdout_stream.rendered_bytes()).await? }
+        if let Some(p) = stderr.as_ref() {
             target.write_all(b"\n[stderr]\n").await?;
-            append_file(&mut target, stderr_path).await?;
+            append_file(&mut target, p).await?;
         } else if stderr_stream.total_bytes > 0 {
             target.write_all(b"\n[stderr]\n").await?;
             target.write_all(&stderr_stream.rendered_bytes()).await?;
         }
         target.flush().await
-    }
-    .await;
+    }.await;
     if copied.is_err() {
         drop(target);
         let _ = tokio::fs::remove_file(&path).await;
@@ -1162,34 +683,15 @@ async fn combine_logs(spill_dir: &Option<PathBuf>, stdout: Option<PathBuf>, stde
     Ok(Some(path))
 }
 
-/// Best-effort age-based cleanup of the spill directory. Only the two names
-/// this module writes are candidates (`cmd-*.log` and orphaned
-/// `.openmax-*.tmp` from a crashed spill); anything else is left alone, and
-/// every error is ignored because pruning must never fail the command.
-///
-/// A live spill can never age past the threshold: every caller that sets a
-/// spill dir clamps its timeout to at most 300 s, so an in-flight
-/// invocation's tmpfiles are always orders of magnitude fresher than the
-/// seven-day cutoff. An unbounded-timeout caller would break that invariant.
 async fn prune_spill_dir(dir: &Path) {
-    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-        return;
-    };
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else { return };
     let now = std::time::SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let ours = (name.starts_with("cmd-") && name.ends_with(".log"))
-            || (name.starts_with(".openmax-") && name.ends_with(".tmp"));
-        if !ours {
-            continue;
-        }
-        let Ok(meta) = entry.metadata().await else {
-            continue;
-        };
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
+        let ours = (name.starts_with("cmd-") && name.ends_with(".log")) || (name.starts_with(".openmax-") && name.ends_with(".tmp"));
+        if !ours { continue; }
+        let Ok(modified) = entry.metadata().await.and_then(|m| m.modified()) else { continue };
         if now.duration_since(modified).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
             let _ = tokio::fs::remove_file(entry.path()).await;
         }
@@ -1197,17 +699,11 @@ async fn prune_spill_dir(dir: &Path) {
 }
 
 async fn discard_spills(stdout: Option<PathBuf>, stderr: Option<PathBuf>) {
-    if let Some(stdout_path) = stdout {
-        let _ = tokio::fs::remove_file(stdout_path).await;
-    }
-    if let Some(stderr_path) = stderr {
-        let _ = tokio::fs::remove_file(stderr_path).await;
-    }
+    for p in [stdout, stderr].into_iter().flatten() { let _ = tokio::fs::remove_file(p).await; }
 }
 
 async fn append_file(target: &mut tokio::fs::File, path: &Path) -> io::Result<()> {
-    let mut source = tokio::fs::File::open(path).await?;
-    tokio::io::copy(&mut source, target).await?;
+    tokio::io::copy(&mut tokio::fs::File::open(path).await?, target).await?;
     Ok(())
 }
 
@@ -1285,7 +781,10 @@ async fn wait_for_memory_kill(path: &Path, before: u64) {
 
 #[inline(never)]
 pub(crate) fn memory_kill_counter() -> Option<(PathBuf, u64)> {
-    memory_kill_counter_at(Path::new("/proc/self/cgroup"), Path::new("/proc/self/mountinfo"))
+    memory_kill_counter_at(Path::new("/proc/self/cgroup"), Path::new("/proc/self/mountinfo")).or_else(|| {
+        let fallback = PathBuf::from("/sys/fs/cgroup/memory.events");
+        read_memory_kills(&fallback).map(|count| (fallback, count))
+    })
 }
 
 fn memory_kill_counter_at(cgroup: &Path, mountinfo: &Path) -> Option<(PathBuf, u64)> {
@@ -1549,23 +1048,15 @@ async fn terminate_process_group(child: &mut Child, pid: Option<u32>) -> Result<
     Ok(())
 }
 
-/// Stops what a command whose shell exited left running in its group, and
-/// says what when there was any. Members that exit within
-/// `LEFT_RUNNING_AFTER` were on their way out, not left running: reporting
-/// them told the caller of nearly every test run with a worker pool that its
-/// background processes were cut short, when it had started none. Members
-/// that exited and wait for a parent to collect them run nothing either
-/// ([`group_has_running_member`]).
+/// Stop group members left running past `LEFT_RUNNING_AFTER` after a normal shell exit.
 async fn stop_what_was_left_running(pid: Option<u32>) -> (Option<LeftRunning>, Vec<(u32, u64)>) {
     let deadline = tokio::time::Instant::now() + LEFT_RUNNING_AFTER;
     while group_has_running_member(pid) {
         if tokio::time::Instant::now() >= deadline {
             let (stopped, mut detached) = pid.map(members_and_their_children_outside).unwrap_or_default();
-            if !terminate_remaining_group(pid).await {
-                return (None, Vec::new());
-            }
-            detached.retain(|(pid, start, _)| started(*pid) == Some((*start, false)));
-            let detached_pids = detached.iter().map(|(pid, start, _)| (*pid, *start)).collect();
+            if !terminate_remaining_group(pid).await { return (None, Vec::new()); }
+            detached.retain(|(p, s, _)| started(*p) == Some((*s, false)));
+            let detached_pids = detached.iter().map(|(p, s, _)| (*p, *s)).collect();
             return (Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.2).collect() }), detached_pids);
         }
         tokio::time::sleep(GROUP_EXIT_POLL).await;
@@ -1573,9 +1064,6 @@ async fn stop_what_was_left_running(pid: Option<u32>) -> (Option<LeftRunning>, V
     (None, Vec::new())
 }
 
-/// Live processes carrying `OPENMAX_CALL_ID=<tag>` (started no earlier than
-/// `min_start`), catching direct `setsid ... &` launches whose shell exited
-/// cleanly without leaving a group member behind.
 #[cfg(target_os = "linux")]
 fn detached_with_tag(tag: &str, min_start: Option<u64>) -> Vec<(u32, u64)> {
     let (needle, me) = (format!("OPENMAX_CALL_ID={tag}"), std::process::id());
@@ -1583,82 +1071,46 @@ fn detached_with_tag(tag: &str, min_start: Option<u64>) -> Vec<(u32, u64)> {
         let pid: u32 = e.file_name().to_str()?.parse().ok()?;
         let (start, zombie) = (pid != me).then(|| started(pid))??;
         if zombie || min_start.is_some_and(|min| start < min) { return None; }
-        let env = std::fs::read(e.path().join("environ")).ok()?;
-        env.split(|b| *b == 0).any(|v| v == needle.as_bytes()).then_some((pid, start))
+        std::fs::read(e.path().join("environ")).ok()?.split(|b| *b == 0).any(|v| v == needle.as_bytes()).then_some((pid, start))
     }).collect()
 }
 
 #[cfg(not(target_os = "linux"))]
 fn detached_with_tag(_: &str, _: Option<u64>) -> Vec<(u32, u64)> { Vec::new() }
 
-/// The running members of `group`, and the running children they have outside
-/// it, read from `/proc`: none where there is no `/proc`. Members include the session's other groups.
 fn members_and_their_children_outside(group: u32) -> (Vec<String>, Vec<(u32, u64, String)>) {
-    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    let running: Vec<_> = entries.filter_map(|entry| proc_stat(&entry.path())).filter(|p| !p.2).collect();
+    let running: Vec<_> = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| proc_stat(&e.path())).filter(|p| !p.2).collect();
     let named = |p: &(u32, String, bool, u32, u32, u32)| format!("{} ({})", p.1, p.0);
     let member = |p: &&(u32, String, bool, u32, u32, u32)| p.4 == group || p.5 == group;
     let members: Vec<_> = running.iter().filter(member).collect();
-    let outside = running
-        .iter()
-        .filter(|p| !member(p) && members.iter().any(|m| m.0 == p.3))
-        .filter_map(|p| Some((p.0, start_time(p.0)?, named(p))));
+    let outside = running.iter().filter(|p| !member(p) && members.iter().any(|m| m.0 == p.3)).filter_map(|p| Some((p.0, start_time(p.0)?, named(p))));
     (members.iter().copied().map(named).collect(), outside.collect())
 }
 
-/// Pid, name, whether it exited (Z with no thread left), parent, group and session.
 fn proc_stat(dir: &Path) -> Option<(u32, String, bool, u32, u32, u32)> {
     let stat = String::from_utf8_lossy(&std::fs::read(dir.join("stat")).ok()?).into_owned();
     let (head, fields) = stat.rsplit_once(')')?;
     let ((pid, name), f) = (head.split_once(" (")?, fields.split_whitespace().take(4).collect::<Vec<_>>());
-    let exited = *f.first()? == "Z" && std::fs::read_dir(dir.join("task")).is_ok_and(|threads| threads.count() <= 1);
+    let exited = *f.first()? == "Z" && std::fs::read_dir(dir.join("task")).is_ok_and(|t| t.count() <= 1);
     let n = |i: usize| f.get(i)?.parse().ok();
     Some((pid.parse().ok()?, name.into(), exited, n(1)?, n(2)?, n(3)?))
 }
 
-/// Returns true when group members outlived the leader and were terminated
-/// here, which is the caller's only signal that a backgrounded child is gone.
 async fn terminate_remaining_group(pid: Option<u32>) -> bool {
-    // The leader may already have exited. Give remaining group members the
-    // same grace period, then kill the group if any of them is still there.
-    // The wait ends when the last one exits: a fixed sleep held every call
-    // that left a background process for the whole grace, though one that
-    // exits on SIGTERM is gone within milliseconds.
-    if !group_has_running_member(pid) {
-        return false;
-    }
+    if !group_has_running_member(pid) { return false; }
     stop_group(None, pid, false);
     let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
     while group_has_running_member(pid) {
-        if tokio::time::Instant::now() >= deadline {
-            stop_group(None, pid, true);
-            break;
-        }
+        if tokio::time::Instant::now() >= deadline { stop_group(None, pid, true); break; }
         tokio::time::sleep(GROUP_EXIT_POLL).await;
     }
     true
 }
 
-/// Make the child lead its own process group, the unit every termination
-/// path signals: a cancel or a timeout stops the whole tree, and members left
-/// behind after a normal exit are found and stopped.
-///
-/// With `new_session` the child also leads a new session, which has no
-/// controlling terminal. A child in the harness's session can open the
-/// terminal the TUI draws on: a git credential prompt, an ssh host-key
-/// question, or sudo then writes over the screen, and its read stops the
-/// child (a background group may not read its terminal) until the call times
-/// out. In a session of its own, opening /dev/tty fails at once and the
-/// command reports why. A session leader's group id is its own pid, so the
-/// group signals and the check for members left behind are unchanged.
+/// Put child in its own process group (and session when `new_session`), resetting SIGINT/SIGQUIT.
 #[cfg(unix)]
 fn configure_process_group(command: &mut std::process::Command, new_session: bool) {
     use std::os::unix::process::CommandExt;
-    // Runs between fork and exec, where only async-signal-safe calls are
-    // allowed. Reset SIGINT and SIGQUIT to SIG_DFL because POSIX preserves
-    // SIG_IGN across execve, so a harness started by a non-interactive
-    // background shell or CI runner would otherwise leave every tool child
-    // ignoring Ctrl-C and SIGINT.
     unsafe {
         command.pre_exec(move || {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
@@ -1672,107 +1124,51 @@ fn configure_process_group(command: &mut std::process::Command, new_session: boo
 #[cfg(not(unix))]
 fn configure_process_group(_: &mut std::process::Command, _: bool) {}
 
-/// Leaders of the process groups commands started and have not settled yet.
-/// Nothing else stops such a group once the harness is going away:
-/// `kill_on_drop` reaches only the leader, and `std::process::exit` runs no
-/// destructor at all.
 static LIVE_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-
-/// Held by a command from just before its spawn until its group is
-/// registered, so the exit's kill can wait for a spawn in flight, for at
-/// most `EXIT_SPAWN_WAIT`, instead of missing the group it is about to start.
 static SPAWNING: Mutex<()> = Mutex::new(());
-
-/// Set by [`kill_process_groups`]: the process is about to exit, so a
-/// command whose spawn has not begun is refused. One already spawning is not
-/// stopped by it (see `EXIT_SPAWN_WAIT`).
 static EXITING: AtomicBool = AtomicBool::new(false);
-
-/// How long the exit's kill waits for a command caught between fork and exec.
-/// A child can stall there (exec on a hung mount, a slow exec check), and a
-/// second signal must still end the process. A spawn still in flight when
-/// the wait ends is not stopped: every caller exits as soon as the kill
-/// returns, so the spawning thread dies before it registers the group, and
-/// the command runs on after the exit.
 const EXIT_SPAWN_WAIT: Duration = TERMINATION_GRACE;
 
 fn live_groups() -> std::sync::MutexGuard<'static, Vec<u32>> {
     LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Kill every process group a running command started, and refuse to start
-/// another, right before the process exits. This is for an exit that cannot
-/// wait out the cancel path's grace, a second signal or a turn that never
-/// settled; once the harness has exited, nothing would stop them. A spawn in
-/// flight is waited for at most `EXIT_SPAWN_WAIT`, and one still in flight
-/// then is not stopped: its command runs after the exit.
+/// Kill every live command group and block new spawns before exit.
 pub fn kill_process_groups() {
     EXITING.store(true, Ordering::SeqCst);
     let deadline = std::time::Instant::now() + EXIT_SPAWN_WAIT;
-    while !matches!(SPAWNING.try_lock(), Ok(_) | Err(std::sync::TryLockError::Poisoned(_)))
-        && std::time::Instant::now() < deadline
-    {
+    while !matches!(SPAWNING.try_lock(), Ok(_) | Err(std::sync::TryLockError::Poisoned(_))) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    for pid in live_groups().iter() {
-        stop_group(None, Some(*pid), true);
-    }
-    // Every group listed was just killed, so the record lists none a later
-    // launch must stop, and the exit removes it.
+    for pid in live_groups().iter() { stop_group(None, Some(*pid), true); }
     change_record(RecordChange::Clear);
 }
 
-/// Keeps a command's group in `LIVE_GROUPS` while it runs, and kills the
-/// group when the command is dropped before it settles: the runtime shutting
-/// down under a TUI that quit, or an aborted task. A destructor cannot wait
-/// out a SIGTERM grace, so this is SIGKILL, as `kill_on_drop` is for the
-/// leader.
 struct GroupGuard(Option<u32>);
 
 impl GroupGuard {
-    /// Start `command` and register its group while holding `SPAWNING`, so
-    /// the exit's kill waits for this spawn and finds the group, or comes
-    /// first and the command never starts. A thread paused between the two
-    /// steps would otherwise leave a group the kill never saw. The kill
-    /// waits at most `EXIT_SPAWN_WAIT`, so a spawn that outlasts it is not
-    /// stopped: the process exits while this thread is still spawning, and
-    /// the command runs on after the exit.
     fn spawn(command: &mut Command) -> Result<(Child, Self), ProcessError> {
         let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-        if EXITING.load(Ordering::SeqCst) {
-            return Err(ProcessError::Spawn(io::Error::other("openmax is exiting")));
-        }
+        if EXITING.load(Ordering::SeqCst) { return Err(ProcessError::Spawn(io::Error::other("openmax is exiting"))); }
         let child = command.spawn().map_err(ProcessError::Spawn)?;
         let pid = child.id();
         live_groups().extend(pid);
-        if let Some(pid) = pid {
-            record(pid);
-        }
+        if let Some(pid) = pid { record(pid); }
         Ok((child, Self(pid)))
     }
 
-    /// Supervision stopped the group or found it empty. It is not signalled
-    /// again: once its last member is gone, the id can name another group.
     fn settled(mut self) {
-        if let Some(pid) = self.0.take() {
-            forget(&mut live_groups(), pid);
-            unrecord(pid);
-        }
+        if let Some(pid) = self.0.take() { forget(&mut live_groups(), pid); unrecord(pid); }
     }
 }
 
 fn forget(live: &mut Vec<u32>, pid: u32) {
-    if let Some(at) = live.iter().position(|leader| *leader == pid) {
-        live.swap_remove(at);
-    }
+    if let Some(at) = live.iter().position(|leader| *leader == pid) { live.swap_remove(at); }
 }
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.0.take() {
-            // Forgotten and killed under one hold: an exit's kill between
-            // the two would find the group gone from the list and still
-            // running.
             let mut live = live_groups();
             forget(&mut live, pid);
             stop_group(None, Some(pid), true);
@@ -1781,111 +1177,54 @@ impl Drop for GroupGuard {
     }
 }
 
-/// The run directory this process records its tool groups in, absolute, set
-/// by [`reap_left_behind_groups`]; unset, nothing is recorded.
 static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// Where the changes to this process's record of the tool groups it started
-/// and has not settled go: the record's thread, started by the first tool
-/// or hook the process runs ([`record`]), so a launch that runs none spends
-/// nothing on it, and `None` if it could not start. That thread owns the
-/// record and makes every write to it ([`keep_record`]), so no tool's spawn
-/// or settle, and no exit, waits on the home directory: a home whose file
-/// server stopped answering stalls that thread alone. A harness that dies
-/// without its exit path (SIGKILL, a crash that runs no handler) leaves the
-/// file and its groups to its watcher ([`start_lifeline`]) or the next launch.
 static RECORDER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<RecordChange>>> = std::sync::OnceLock::new();
 
-/// A change to the record, made by its thread in the order sent.
-enum RecordChange {
-    Add(u32, u64),
-    Strike(u32),
-    /// Every group listed was just killed.
-    Clear,
-    /// The process is exiting: remove the record once it lists no group,
-    /// then answer.
-    Close(std::sync::mpsc::Sender<()>),
-}
+enum RecordChange { Add(u32, u64), Strike(u32), Clear, Close(std::sync::mpsc::Sender<()>) }
 
 fn change_record(change: RecordChange) {
-    if let Some(Some(recorder)) = RECORDER.get() {
-        let _ = recorder.send(change);
-    }
+    if let Some(Some(recorder)) = RECORDER.get() { let _ = recorder.send(change); }
 }
 
-/// The record's thread: each change in the order sent, until the exit
-/// closes the record. Once the file is written, it starts the watcher
-/// ([`start_lifeline`]): after the first group is on record, as the spawn
-/// takes a millisecond or more, and never for a record no watch could read.
 fn keep_record(mut record: GroupRecord, changes: std::sync::mpsc::Receiver<RecordChange>) {
     for change in changes {
         match change {
             RecordChange::Add(pid, start) => record.add(pid, start),
             RecordChange::Strike(pid) => record.strike(pid),
             RecordChange::Clear => record.live.clear(),
-            RecordChange::Close(closed) => {
-                close(record);
-                let _ = closed.send(());
-                return;
-            }
+            RecordChange::Close(closed) => { close(record); let _ = closed.send(()); return; }
         }
         #[cfg(unix)]
-        if record.file.is_some() {
-            start_lifeline(&record.path, record.own_start);
-        }
+        if record.file.is_some() { start_lifeline(&record.path, record.own_start); }
     }
 }
 
-/// Once the record has grown past this many bytes, the next strike that
-/// leaves no group listed cuts it back to its first line. Every group ends
-/// with its tool call, so that happens once a turn's calls have ended, and
-/// the file stays near this size.
 const RECORD_CUT_BYTES: u64 = 4096;
 
-/// `{data_dir}/run/{pid}.groups`, created by the first tool a launch starts and
-/// then held open by the record's thread, so a tool round costs it two appends,
-/// not a rewrite of the file. The first line is the owner's start time, then on
-/// Linux this boot's id; each `<leader> <start>` line adds a group, and each
-/// `-<leader> <start>` line strikes one. Every line is one write, which a
-/// SIGKILL can still cut short, as Linux ends a write at a page boundary of the
-/// file once one is pending. Only the last line can be cut, and the reader then
-/// skips it or finds in it nothing to signal: a start time cut short is
-/// earlier than that of any process that has had the pid since, and a strike
-/// cut short leaves listed a group that was stopped, or found empty, before
-/// the strike was sent. A write that fails, as on a full disk, can leave part
-/// of a line too, which the next line would run into, so the next change
-/// rewrites the file whole.
+/// Append-only `{data_dir}/run/{pid}.groups` ledger of live process groups for crash/SIGKILL reaping.
 struct GroupRecord {
     path: PathBuf,
     own_start: u64,
     file: Option<std::fs::File>,
-    /// The file's length, where the next line goes.
     len: u64,
-    /// The first line's length, its newline included, once it is written.
     first_len: u64,
     live: Vec<(u32, u64)>,
 }
 
 impl GroupRecord {
-    fn new(path: PathBuf, own_start: u64) -> Self {
-        Self { path, own_start, file: None, len: 0, first_len: 0, live: Vec::new() }
-    }
+    fn new(path: PathBuf, own_start: u64) -> Self { Self { path, own_start, file: None, len: 0, first_len: 0, live: Vec::new() } }
 
-    fn add(&mut self, pid: u32, start: u64) {
-        self.live.push((pid, start));
-        self.write(&format!("{pid} {start}\n"));
-    }
+    fn add(&mut self, pid: u32, start: u64) { self.live.push((pid, start)); self.write(&format!("{pid} {start}\n")); }
 
     fn strike(&mut self, pid: u32) {
-        let Some(at) = self.live.iter().position(|(leader, _)| *leader == pid) else { return };
+        let Some(at) = self.live.iter().position(|(l, _)| *l == pid) else { return };
         let (pid, start) = self.live.swap_remove(at);
         if self.live.is_empty() && self.len > RECORD_CUT_BYTES {
             use std::io::Seek;
-            let first_line = self.first_len;
             if let Some(mut file) = self.file.as_ref() {
                 #[expect(clippy::disallowed_methods, reason = "cuts back to the first line only while no group is listed")]
-                if file.set_len(first_line).and_then(|()| file.seek(io::SeekFrom::Start(first_line))).is_ok() {
-                    self.len = first_line;
+                if file.set_len(self.first_len).and_then(|()| file.seek(io::SeekFrom::Start(self.first_len))).is_ok() {
+                    self.len = self.first_len;
                     return;
                 }
             }
@@ -1896,41 +1235,23 @@ impl GroupRecord {
     fn write(&mut self, line: &str) {
         use std::io::Write;
         if let Some(mut file) = self.file.as_ref() {
-            if file.write_all(line.as_bytes()).is_ok() {
-                self.len += line.len() as u64;
-                return;
-            }
-            // A write cut short can leave part of a line, which the next
-            // one would run into and hide: rewrite the file whole instead.
+            if file.write_all(line.as_bytes()).is_ok() { self.len += line.len() as u64; return; }
             self.file = None;
         }
-        // Not open yet, or a write failed: the file starts with the first
-        // line and every group listed, in one write. The run directory is
-        // created by the first tool any launch starts.
         let first = first_line(self.own_start, boot_id().as_deref());
         let mut text = format!("{first}\n");
-        for (pid, start) in &self.live {
-            text.push_str(&format!("{pid} {start}\n"));
-        }
+        for (pid, start) in &self.live { text.push_str(&format!("{pid} {start}\n")); }
         #[expect(clippy::disallowed_methods, reason = "rewrites the record whole after a failed append and keeps this handle to append to")]
         let create = || std::fs::File::create(&self.path);
-        let created = create().or_else(|_| {
-            std::fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?;
-            create()
-        });
+        let created = create().or_else(|_| { std::fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?; create() });
         if let Ok(mut file) = created {
             if file.write_all(text.as_bytes()).is_ok() {
-                self.len = text.len() as u64;
-                self.first_len = first.len() as u64 + 1;
-                self.file = Some(file);
+                (self.len, self.first_len, self.file) = (text.len() as u64, first.len() as u64 + 1, Some(file));
             }
         }
     }
 }
 
-/// Read the leader's start time here, while its pid surely names it (one
-/// that has exited keeps its pid until it is waited for), and leave the
-/// line to the record's thread, which the first tool or hook starts.
 fn record(pid: u32) {
     let Some(run) = RUN_DIR.get() else { return };
     if let (Some(recorder), Some(start)) = (RECORDER.get_or_init(|| start_recording(run)), start_time(pid)) {
@@ -1938,74 +1259,42 @@ fn record(pid: u32) {
     }
 }
 
-/// Start the record's thread on `{run}/{pid}.groups`, and have the exit
-/// close the record.
 fn start_recording(run: &Path) -> Option<std::sync::mpsc::Sender<RecordChange>> {
     let pid = std::process::id();
     let record = GroupRecord::new(run.join(format!("{pid}.groups")), start_time(pid)?);
     let (recorder, changes) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("record".into()).spawn(move || keep_record(record, changes)).ok()?;
-    // Run by `exit`, which a return from `main` reaches too, after the
-    // runtime's shutdown has killed each group a dropped command owned.
     #[cfg(unix)]
     unsafe { libc::atexit(close_groups_record) };
     Some(recorder)
 }
 
-/// The first argument of the command line that makes openmax a watcher.
 pub const LIFELINE_FLAG: &str = "--lifeline";
-
-/// Set by [`reap_left_behind_groups`]: this process's binary serves
-/// [`LIFELINE_FLAG`], so it can be its own watcher. A test binary starts none.
 #[cfg(unix)]
 static SERVES_LIFELINE: AtomicBool = AtomicBool::new(false);
 
-/// Start the watcher that stops the groups this process's record lists once
-/// the process is gone by any cause, SIGKILL included: this binary again, as
-/// `openmax --lifeline <record> <own start>`, reading the lifeline on stdin.
-/// It leads a session of its own, out of reach of a signal to this process's
-/// group or terminal; its output is null, so no reader of this process's
-/// output waits on it; it has no environment and runs in `/`, given the
-/// record's absolute path ([`RUN_DIR`]). Tried once, unless the process is
-/// exiting: a failed spawn leaves the record to the next launch.
+/// Spawn detached `--lifeline` watcher holding a pipe read end so SIGKILL triggers group reaping.
 #[cfg(unix)]
 fn start_lifeline(record: &Path, own_start: u64) {
-    /// The lifeline's write end once tried, or None: never written, so the
-    /// watcher reads end of file once this process exits, by any cause.
     static LIFELINE: std::sync::OnceLock<Option<std::io::PipeWriter>> = std::sync::OnceLock::new();
     LIFELINE.get_or_init(|| {
-        if !SERVES_LIFELINE.load(Ordering::SeqCst) {
-            return None;
-        }
-        // On Linux the binary this process runs, which the child's exec finds
-        // there even once an upgrade has replaced the file and its path reads
-        // `<path> (deleted)`, as `current_exe` then gives it; named `openmax`
-        // in its command line, as `ps` lists it.
+        if !SERVES_LIFELINE.load(Ordering::SeqCst) { return None; }
         #[cfg(target_os = "linux")]
         let exe = PathBuf::from("/proc/self/exe");
         #[cfg(not(target_os = "linux"))]
         let exe = std::env::current_exe().ok()?;
-        // Under SPAWNING, as every tool and hook spawns: macOS has no pipe2,
-        // so std sets close-on-exec just after making a pipe, and a fork in
-        // between hands it on: to a tool, the lifeline's write end, which then
-        // never reads end of file; to the watcher, the pipe a tool's spawn
-        // reads for its exec, which then holds that spawn until the run exits.
         let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-        if EXITING.load(Ordering::SeqCst) {
-            return None;
-        }
+        if EXITING.load(Ordering::SeqCst) { return None; }
         let (reader, writer) = std::io::pipe().ok()?;
         let mut watcher = std::process::Command::new(exe);
         std::os::unix::process::CommandExt::arg0(&mut watcher, "openmax");
-        watcher.arg(LIFELINE_FLAG).arg(record).arg(own_start.to_string()).stdin(reader);
-        watcher.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).current_dir("/").env_clear();
+        watcher.arg(LIFELINE_FLAG).arg(record).arg(own_start.to_string()).stdin(reader)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).current_dir("/").env_clear();
         configure_process_group(&mut watcher, true);
         watcher.spawn().ok().map(|_| writer)
     });
 }
 
-/// A run's watcher, for `--lifeline <record> <start>` after the program: wait
-/// for end of file on stdin, then the watch, and return true; otherwise false.
 #[cfg(unix)]
 pub fn lifeline(args: &[OsString]) -> bool {
     let Some((run, owner, start)) = watched(args) else { return false };
@@ -2015,12 +1304,8 @@ pub fn lifeline(args: &[OsString]) -> bool {
 }
 
 #[cfg(not(unix))]
-pub fn lifeline(_: &[OsString]) -> bool {
-    false
-}
+pub fn lifeline(_: &[OsString]) -> bool { false }
 
-/// The run directory, the owner's pid and the owner's start time that a
-/// watcher's command line names, or None for any other command line.
 #[cfg(unix)]
 fn watched(args: &[OsString]) -> Option<(&Path, u32, u64)> {
     let [flag, record, start] = args else { return None };
@@ -2029,49 +1314,19 @@ fn watched(args: &[OsString]) -> Option<(&Path, u32, u64)> {
     (flag == LIFELINE_FLAG).then_some((record.parent()?, owner, start.to_str()?.parse().ok()?))
 }
 
-/// The watch, once the lifeline has read end of file: the owner, the only
-/// process that held its write end, is gone. Its files close as it exits, a
-/// moment before it reads as exited, so this waits up to `TERMINATION_GRACE`
-/// for that, and an end of file while the owner still runs stops nothing.
-/// Then it reaps the run directory as a launch does ([`reap`]): the owner's
-/// record, validated by start time, and any other a dead openmax left there.
 #[cfg(unix)]
 fn watch(run: &Path, owner: u32, owner_start: u64) {
-    let start = owner_start.to_string();
-    let deadline = std::time::Instant::now() + TERMINATION_GRACE;
+    let (start, deadline) = (owner_start.to_string(), std::time::Instant::now() + TERMINATION_GRACE);
     while owner_is_running(owner, Some(&start)) {
-        if std::time::Instant::now() >= deadline {
-            return;
-        }
+        if std::time::Instant::now() >= deadline { return; }
         sleep_on_time(GROUP_EXIT_POLL);
     }
     reap(run);
 }
 
-fn unrecord(pid: u32) {
-    change_record(RecordChange::Strike(pid));
-}
+fn unrecord(pid: u32) { change_record(RecordChange::Strike(pid)); }
 
-/// Stop the tool groups a harness that died without its exit path left
-/// running, then have this process record its own, from the first tool or
-/// hook it runs. Every launch that can start a turn or a tool calls it
-/// first. A record whose owner is gone (no process of this user has its
-/// pid, or the process that has it has exited or started at another time
-/// than the record says) names groups nothing else will stop: each whose
-/// leader still has the start time recorded for it gets SIGTERM, then
-/// SIGKILL after `LEFT_BEHIND_GRACE`, and the record is removed, with the
-/// run directory once no record is left there. A record from another boot
-/// is removed with nothing signalled, and one a running openmax owns is
-/// left alone. A process that left its tool's group, and a group whose
-/// leader has exited and been waited for, are not covered. The group this
-/// launch runs in is not signalled, and while its leader runs, its record
-/// is kept for a launch outside it. The run directory is made absolute
-/// first, for the watcher, which runs in `/`: the data directory is relative
-/// when HOME is relative, and a launch that then cannot read
-/// its working directory, as when it was removed, reaps and records nothing.
-/// With `serves_lifeline`, which only a binary whose `main` hands
-/// [`LIFELINE_FLAG`] to [`lifeline`] passes, the record's first write starts
-/// a watcher of that binary ([`start_lifeline`]).
+/// Reap tool groups left behind by crashed harnesses and initialize recording for this launch.
 #[cfg(unix)]
 pub fn reap_left_behind_groups(data_dir: &Path, serves_lifeline: bool) {
     let Ok(run) = std::path::absolute(data_dir.join("run")) else { return };
@@ -2083,8 +1338,6 @@ pub fn reap_left_behind_groups(data_dir: &Path, serves_lifeline: bool) {
 #[cfg(not(unix))]
 pub fn reap_left_behind_groups(_: &Path, _: bool) {}
 
-/// Have the record's thread close the record, and wait for it at most
-/// `RECORD_CLOSE_WAIT`.
 #[cfg(unix)]
 extern "C" fn close_groups_record() {
     let (closed, done) = std::sync::mpsc::channel();
@@ -2092,233 +1345,121 @@ extern "C" fn close_groups_record() {
     let _ = done.recv_timeout(RECORD_CLOSE_WAIT);
 }
 
-/// How long an exit waits for the record's thread to remove the record. A
-/// home whose file server stopped answering stalls the thread, and an exit
-/// stalled with it would never end, a second signal's included. Past the
-/// wait the process exits, and the record is left for its watcher, or
-/// failing that the next launch, to remove.
 const RECORD_CLOSE_WAIT: Duration = Duration::from_millis(100);
 
-/// At exit, remove the record once it lists no group, and the run directory
-/// once no other openmax keeps a record there, so the next launch reads
-/// nothing. A group still listed is one no exit path stopped: its record
-/// stays for the watcher, or failing that the next launch.
 #[cfg(unix)]
 fn close(record: GroupRecord) {
     if record.file.is_some() && record.live.is_empty() {
         let _ = std::fs::remove_file(&record.path);
-        if let Some(run) = record.path.parent() {
-            let _ = std::fs::remove_dir(run);
-        }
+        if let Some(run) = record.path.parent() { let _ = std::fs::remove_dir(run); }
     }
 }
 
 #[cfg(unix)]
 fn reap(run: &Path) {
-    // Most launches find no run directory, and read no boot id.
-    if run.exists() {
-        reap_in_boot(run, boot_id().as_deref());
-    }
+    if run.exists() { reap_in_boot(run, boot_id().as_deref()); }
 }
 
-/// [`reap`], in the boot whose id is `boot`.
 #[cfg(unix)]
 fn reap_in_boot(run: &Path, boot: Option<&str>) {
-    let own_group = unsafe { libc::getpgrp() } as u32;
-    let mut groups = Vec::new();
-    let mut stale = Vec::new();
+    let (own_group, mut groups, mut stale) = (unsafe { libc::getpgrp() } as u32, Vec::new(), Vec::new());
     for entry in std::fs::read_dir(run).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(owner) = name.to_str().and_then(|n| n.strip_suffix(".groups")).and_then(positive_pid) else {
-            continue;
-        };
+        let (path, name) = (entry.path(), entry.file_name());
+        let Some(owner) = name.to_str().and_then(|n| n.strip_suffix(".groups")).and_then(positive_pid) else { continue };
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let mut lines = text.lines();
         let first = lines.next();
         if written_in(boot, first) {
-            if owner_is_running(owner, first) {
-                continue;
-            }
+            if owner_is_running(owner, first) { continue; }
             let listed = recorded_groups(lines).into_iter().filter(|&(pid, start)| start_time(pid) == Some(start));
             let (own, others): (Vec<_>, Vec<_>) = listed.partition(|&(pid, _)| pid == own_group);
             groups.extend(others);
-            // The group this launch runs in, as an openmax that a left-behind
-            // tool's script starts does: a signal to it would end this launch
-            // as it starts. It is left running, with its record, for the next
-            // launch outside it to stop.
-            if !own.is_empty() {
-                continue;
-            }
+            if !own.is_empty() { continue; }
         }
         stale.push(path);
     }
     stop_groups(&groups, LEFT_BEHIND_GRACE, is_recorded_group);
-    if stale.is_empty() {
-        return;
-    }
-    for path in stale {
-        let _ = std::fs::remove_file(path);
-    }
-    // And the run directory, once no record is left in it.
+    if stale.is_empty() { return; }
+    for path in stale { let _ = std::fs::remove_file(path); }
     let _ = std::fs::remove_dir(run);
 }
 
-/// The groups a record's lines leave listed: each one added and not struck
-/// by a later line.
 #[cfg(unix)]
 fn recorded_groups<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<(u32, u64)> {
     let mut groups = Vec::new();
     for line in lines {
-        let (struck, line) = match line.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, line),
-        };
+        let (struck, line) = line.strip_prefix('-').map_or((false, line), |r| (true, r));
         let Some((pid, start)) = line.split_once(' ') else { continue };
         let (Some(pid), Ok(start)) = (leader_pid(pid), start.parse::<u64>()) else { continue };
-        if !struck {
-            groups.push((pid, start));
-        } else if let Some(at) = groups.iter().position(|group| *group == (pid, start)) {
-            groups.swap_remove(at);
-        }
+        if !struck { groups.push((pid, start)); }
+        else if let Some(at) = groups.iter().position(|g| *g == (pid, start)) { groups.swap_remove(at); }
     }
     groups
 }
 
-/// A pid that names one process: kill takes 0 and negative values as
-/// groups.
 #[cfg(unix)]
 fn positive_pid(text: &str) -> Option<u32> {
-    text.parse::<libc::pid_t>().ok().filter(|pid| *pid > 0).map(|pid| pid as u32)
+    text.parse::<libc::pid_t>().ok().filter(|&pid| pid > 0).map(|pid| pid as u32)
 }
 
-/// A recorded group leader: never 1, whose group signal, kill(-1), reaches
-/// every process this user may signal. The group this launch runs in is
-/// left to [`reap_in_boot`].
 #[cfg(unix)]
-fn leader_pid(text: &str) -> Option<u32> {
-    positive_pid(text).filter(|pid| *pid > 1)
-}
+fn leader_pid(text: &str) -> Option<u32> { positive_pid(text).filter(|&pid| pid > 1) }
 
-/// Whether the openmax that wrote a record still runs: its pid is held by a
-/// process this user may signal, which has not exited and started when the
-/// first field of the record's first line says. An openmax runs as the user
-/// that reads its record, so a pid no such process holds (ESRCH, or EPERM
-/// for another user's process) is a harness that is gone, as is one that
-/// has exited, which holds its pid until its parent waits for it, as a
-/// killed harness does. A start time that cannot be read, or a first line
-/// not yet written, is taken as still running.
 #[cfg(unix)]
 fn owner_is_running(pid: u32, recorded_start: Option<&str>) -> bool {
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
-        return false;
-    }
-    match (started(pid), recorded_start.and_then(|line| line.split(' ').next()?.parse::<u64>().ok())) {
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 { return false; }
+    match (started(pid), recorded_start.and_then(|l| l.split(' ').next()?.parse::<u64>().ok())) {
         (Some((_, true)), _) => false,
         (Some((start, false)), Some(recorded)) => start == recorded,
         _ => true,
     }
 }
 
-/// SIGTERM each recorded group, then SIGKILL each still there once `grace`
-/// ends. `recorded` ([`is_recorded_group`]) tells whether a group is still
-/// the one recorded, and each is dropped the first time it is not, never to
-/// be signalled again: once a group has ended, its id can name a new group,
-/// which reads as recorded when its own leader has exited. A group whose
-/// session still holds other groups is kept: their session id holds its pid.
 #[cfg(unix)]
 fn stop_groups(groups: &[(u32, u64)], grace: Duration, mut recorded: impl FnMut(u32, u64) -> bool) {
-    let mut stopping: Vec<(u32, u64)> = groups.iter().copied().filter(|&(pid, start)| recorded(pid, start)).collect();
-    for (pid, _) in &stopping {
-        stop_group(None, Some(*pid), false);
-    }
+    let mut stopping: Vec<_> = groups.iter().copied().filter(|&(pid, start)| recorded(pid, start)).collect();
+    for (pid, _) in &stopping { stop_group(None, Some(*pid), false); }
     let deadline = std::time::Instant::now() + grace;
     loop {
         stopping.retain(|&(pid, start)| recorded(pid, start) || !session_groups(Path::new("/proc"), pid).is_empty());
-        if stopping.is_empty() || std::time::Instant::now() >= deadline {
-            break;
-        }
+        if stopping.is_empty() || std::time::Instant::now() >= deadline { break; }
         sleep_on_time(GROUP_EXIT_POLL);
     }
-    for (pid, _) in stopping {
-        stop_group(None, Some(pid), true);
-    }
+    for (pid, _) in stopping { stop_group(None, Some(pid), true); }
 }
 
-/// Sleep `time` on a timer no QoS clamp stretches, as the polls of a watch
-/// and a stop do. A run started under a utility or background clamp
-/// (`taskpolicy -c`, a background launchd job) hands it to its watcher, and
-/// there a plain 2 ms sleep took a mean 11 ms under utility and 98 ms under
-/// background on the reference machine, past the whole grace, while a kevent
-/// timer marked NOTE_CRITICAL, which keeps the real-time timers' leeway
-/// whatever the QoS, took 2.1 ms under both. A timer the kernel refuses
-/// falls back to a plain sleep; a wait that finds no queue, or that a signal
-/// interrupts, returns at once, as each caller polls to a deadline of its own.
+/// High-precision timer sleep on macOS (NOTE_CRITICAL kevent avoids QoS clamping).
 #[cfg(target_os = "macos")]
 pub fn sleep_on_time(time: Duration) {
     let mut timer: libc::kevent = unsafe { std::mem::zeroed() };
     (timer.filter, timer.flags) = (libc::EVFILT_TIMER, libc::EV_ADD | libc::EV_ONESHOT);
     (timer.fflags, timer.data) = (libc::NOTE_USECONDS | libc::NOTE_CRITICAL, time.as_micros() as libc::intptr_t);
     let mut fired = timer;
-    // SAFETY: one change in, room for one event out, on a queue made and
-    // closed here (kevent on a failed kqueue's -1 fails with EBADF).
     unsafe {
         let queue = libc::kqueue();
         libc::kevent(queue, &timer, 1, &mut fired, 1, std::ptr::null());
         libc::close(queue);
     }
-    // The kernel reports a change it refused as an event marked EV_ERROR.
-    if fired.flags & libc::EV_ERROR != 0 {
-        std::thread::sleep(time);
-    }
+    if fired.flags & libc::EV_ERROR != 0 { std::thread::sleep(time); }
 }
 
-/// Elsewhere a plain sleep: a Linux thread's timer slack stays 50 us unless
-/// it is set.
 #[cfg(not(target_os = "macos"))]
-pub fn sleep_on_time(time: Duration) {
-    std::thread::sleep(time);
-}
+pub fn sleep_on_time(time: Duration) { std::thread::sleep(time); }
 
-/// Whether the group led by `pid` is still the one a record names, given
-/// that it has not read as gone since the record was read: it exists, and
-/// its leader runs with the recorded start time or has exited. No process
-/// gets a pid that is a live group's ID (POSIX fork: "The child process ID
-/// also shall not match any active process group ID"), so a group that has
-/// existed throughout and whose leader is gone is still the recorded one,
-/// while a leader pid that reads another start time is a process that took
-/// the pid after the recorded group ended, and may lead a group of its own.
 #[cfg(unix)]
 fn is_recorded_group(pid: u32, start: u64) -> bool {
     process_group_exists(Some(pid)) && start_time(pid).is_none_or(|now| now == start)
 }
 
-/// A record's first line: the owner's start time, then the boot's id where
-/// the system gives one.
 fn first_line(own_start: u64, boot: Option<&str>) -> String {
-    match boot {
-        Some(boot) => format!("{own_start} {boot}"),
-        None => own_start.to_string(),
-    }
+    boot.map_or_else(|| own_start.to_string(), |b| format!("{own_start} {b}"))
 }
 
-/// Whether a record's first line was written in the boot whose id is
-/// `boot`. Linux start times count clock ticks from boot, so after a restart
-/// a pid and start a record names can belong to a new process: a record
-/// from another boot names processes that are all gone, and none of its
-/// groups may be signalled. A first line or a system with no boot id is
-/// taken as this boot's.
 #[cfg(unix)]
 fn written_in(boot: Option<&str>, first_line: Option<&str>) -> bool {
-    match (boot, first_line.and_then(|line| line.split_once(' '))) {
-        (Some(boot), Some((_, recorded))) => recorded == boot,
-        _ => true,
-    }
+    match (boot, first_line.and_then(|l| l.split_once(' '))) { (Some(b), Some((_, r))) => r == b, _ => true }
 }
 
-/// This boot's id: "a UUID generated the first time this is retrieved, and
-/// unvarying after that" (the kernel's sysctl documentation for
-/// `/proc/sys/kernel/random/boot_id`), and a new one each boot.
 #[cfg(target_os = "linux")]
 fn boot_id() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -2326,86 +1467,54 @@ fn boot_id() -> Option<String> {
     (!id.is_empty() && !id.contains(' ')).then(|| id.to_owned())
 }
 
-/// Elsewhere none is needed: macOS start times count from the epoch, so a
-/// pid and start a record names never meet a process of a later boot.
 #[cfg(not(target_os = "linux"))]
-fn boot_id() -> Option<String> {
-    None
-}
+fn boot_id() -> Option<String> { None }
 
-/// When the process `pid` started, in microseconds since the epoch, and
-/// whether it has exited: the `pbi_start_tvsec`, `pbi_start_tvusec` and
-/// `pbi_status` of `proc_pidinfo`'s PROC_PIDTBSDINFO. The start time is fixed
-/// for the life of a process, so a pid that now names another process reads
-/// another value. A process that has exited holds its pid until its parent
-/// waits for it, and reads only with a nonzero argument, as XNU's
-/// `proc_pidinfo` then looks among those too; its status is then `SZOMB`.
 #[cfg(target_os = "macos")]
 fn started(pid: u32) -> Option<(u64, bool)> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let read = unsafe {
-        libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size)
-    };
+    let read = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
     (read == size).then(|| (info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, info.pbi_status == libc::SZOMB))
 }
 
-/// When the process `pid` started, in clock ticks after boot, and whether it
-/// has exited, from `/proc/<pid>/stat`, which a process that has exited has
-/// until its parent waits for it.
 #[cfg(target_os = "linux")]
 fn started(pid: u32) -> Option<(u64, bool)> {
     stat_started(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn started(_: u32) -> Option<(u64, bool)> {
-    None
-}
+fn started(_: u32) -> Option<(u64, bool)> { None }
 
-/// When the process `pid` started, whether or not it has exited.
-pub(crate) fn start_time(pid: u32) -> Option<u64> {
-    started(pid).map(|(start, _)| start)
-}
+pub(crate) fn start_time(pid: u32) -> Option<u64> { started(pid).map(|(start, _)| start) }
 
-/// Field 22, starttime, of a `/proc/<pid>/stat` line, and whether field 3,
-/// the state, is Z, a process that has exited. Fields are counted after the
-/// command name's closing parenthesis, since the name itself can hold spaces
-/// and parentheses: the first field after it is field 3.
 #[cfg(any(target_os = "linux", test))]
 fn stat_started(stat: &str) -> Option<(u64, bool)> {
-    let (_, fields) = stat.rsplit_once(')')?;
-    let mut fields = fields.split_whitespace();
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     let exited = fields.next()? == "Z";
     Some((fields.nth(22 - 4)?.parse().ok()?, exited))
 }
 
-/// Fields 5 and 6, the process group and session, of a `/proc/<pid>/stat` line, and whether
-/// field 3, the state, is Z, counted as [`stat_started`] counts them.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn stat_group(stat: &str) -> Option<(u32, u32, bool)> {
-    let (_, fields) = stat.rsplit_once(')')?;
-    let mut fields = fields.split_whitespace();
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     let exited = fields.next()? == "Z";
     Some((fields.nth(1)?.parse().ok()?, fields.next()?.parse().ok()?, exited))
 }
 
-/// The other groups of the session `session` leads, from `/proc`: GNU `timeout` moves its command to one,
-/// out of reach of a group signal. One that left with `setsid`, the documented way to keep it running, is not listed.
 #[cfg(target_os = "linux")]
 fn session_groups(proc: &Path, session: u32) -> Vec<u32> {
-    let stats = std::fs::read_dir(proc).into_iter().flatten().flatten().filter_map(|e| std::fs::read(e.path().join("stat")).ok());
-    let groups = stats.filter_map(|stat| stat_group(&String::from_utf8_lossy(&stat)));
-    let mut groups: Vec<u32> = groups.filter(|&(group, of, _)| of == session && group != session).map(|g| g.0).collect();
+    let mut groups: Vec<u32> = std::fs::read_dir(proc).into_iter().flatten().flatten()
+        .filter_map(|e| std::fs::read(e.path().join("stat")).ok())
+        .filter_map(|s| stat_group(&String::from_utf8_lossy(&s)))
+        .filter(|&(g, of, _)| of == session && g != session).map(|g| g.0).collect();
     groups.sort_unstable();
     groups.dedup();
     groups
 }
 
 #[cfg(not(target_os = "linux"))]
-fn session_groups(_: &Path, _: u32) -> Vec<u32> {
-    Vec::new()
-}
+fn session_groups(_: &Path, _: u32) -> Vec<u32> { Vec::new() }
 
 #[cfg(all(test, unix))]
 thread_local! {
@@ -2496,8 +1605,6 @@ impl Drop for PausedSpawn {
     }
 }
 
-/// Signals the command's group, SIGKILL with `kill` and SIGTERM without.
-/// Where there are no groups, `child` is killed, if there is one.
 fn stop_group(child: Option<&mut Child>, pid: Option<u32>, kill: bool) {
     #[cfg(unix)]
     {
@@ -2505,76 +1612,41 @@ fn stop_group(child: Option<&mut Child>, pid: Option<u32>, kill: bool) {
         signal_group(pid, if kill { libc::SIGKILL } else { libc::SIGTERM });
     }
     #[cfg(not(unix))]
-    let _ = (pid, kill, child.map(|child| child.start_kill()));
+    let _ = (pid, kill, child.map(|c| c.start_kill()));
 }
 
 #[cfg(unix)]
 fn process_group_exists(pid: Option<u32>) -> bool {
-    let Some(pid) = pid else {
-        return false;
-    };
-    // kill(..., 0) never changes process state. This harness owns the group,
-    // so a failure is treated as absent and keeps the normal path fast.
-    unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
+    pid.is_some_and(|p| unsafe { libc::kill(-(p as libc::pid_t), 0) == 0 })
 }
 
 #[cfg(not(unix))]
-fn process_group_exists(_: Option<u32>) -> bool {
-    false
-}
+fn process_group_exists(_: Option<u32>) -> bool { false }
 
-/// Whether the group led by `pid` holds a member that can still run. A member
-/// that has exited stays in its group, and answers the probe of
-/// [`process_group_exists`], until its parent waits for it, and in a container
-/// whose init never waits for orphans that is forever: the workers a test
-/// runner leaves when it exits would read as left running on every call. On
-/// Linux the members are read from `/proc`, and a group whose members found
-/// there have all exited runs nothing. Read twice, so a member forked while
-/// the first read was past its pid is seen. Elsewhere, or with no member
-/// found, the probe answers.
 #[cfg(target_os = "linux")]
 fn group_has_running_member(pid: Option<u32>) -> bool {
     let proc = Path::new("/proc");
-    let Some(group) = pid.filter(|&group| process_group_exists(pid) || !session_groups(proc, group).is_empty()) else {
-        return false;
-    };
+    let Some(group) = pid.filter(|&g| process_group_exists(pid) || !session_groups(proc, g).is_empty()) else { return false };
     !(only_exited_members(proc, group) && only_exited_members(proc, group))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn group_has_running_member(pid: Option<u32>) -> bool {
-    process_group_exists(pid)
-}
+fn group_has_running_member(pid: Option<u32>) -> bool { process_group_exists(pid) }
 
-/// True when `proc` lists members of `group` and every one has exited.
-/// A member's own stat names its main thread only, which reads Z once that
-/// thread has ended even while others run, so a member has exited only
-/// when every thread under its `task` directory reads Z.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn only_exited_members(proc: &Path, group: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir(proc) else {
-        return false;
-    };
-    let exited = |stat: &Path| {
-        let stat = std::fs::read_to_string(stat).unwrap_or_default();
-        stat_group(&stat).map(|(member_of, session, exited)| (member_of == group || session == group, exited))
-    };
+    let Ok(entries) = std::fs::read_dir(proc) else { return false };
+    let exited = |stat: &Path| stat_group(&std::fs::read_to_string(stat).unwrap_or_default()).map(|(m, s, z)| (m == group || s == group, z));
     let mut found = false;
     for entry in entries.flatten() {
-        if entry.file_name().to_str().and_then(positive_pid).is_none() {
-            continue;
-        }
+        if entry.file_name().to_str().and_then(positive_pid).is_none() { continue; }
         match exited(&entry.path().join("stat")) {
             Some((true, false)) => return false,
             Some((true, true)) => found = true,
             _ => continue,
         }
-        let Ok(tasks) = std::fs::read_dir(entry.path().join("task")) else {
-            return false;
-        };
-        if !tasks.flatten().all(|task| exited(&task.path().join("stat")).is_some_and(|(_, exited)| exited)) {
-            return false;
-        }
+        let Ok(tasks) = std::fs::read_dir(entry.path().join("task")) else { return false };
+        if !tasks.flatten().all(|t| exited(&t.path().join("stat")).is_some_and(|(_, z)| z)) { return false; }
     }
     found
 }
@@ -2582,7 +1654,6 @@ fn only_exited_members(proc: &Path, group: u32) -> bool {
 #[cfg(unix)]
 fn signal_group(pid: Option<u32>, signal: libc::c_int) {
     if let Some(pid) = pid {
-        // A missing group simply means every process has already exited.
         unsafe { libc::kill(-(pid as libc::pid_t), signal) };
         session_groups(Path::new("/proc"), pid).into_iter().for_each(|g| unsafe { libc::kill(-(g as libc::pid_t), signal); });
     }
@@ -2766,7 +1837,7 @@ mod tests {
             stop_for_stderr.cancelled().await;
             Ok(finished(b"err"))
         });
-        let (out, err) = join_streams(stdout, stderr, stop).await.expect("both drains settle");
+        let (out, err) = join_streams(stdout, stderr, stop, OUTPUT_DRAIN_GRACE).await.expect("both drains settle");
         assert_eq!(out.stream.head, b"out");
         assert_eq!(err.stream.head, b"err");
     }
@@ -4188,6 +3259,7 @@ mod tests {
             stop.clone(),
             None,
             None,
+            None,
         ));
         writer.write_all(b"partial").await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -5189,5 +4261,60 @@ mod tests {
         let _ = zombie.wait();
         assert_eq!(snapshot, vec![(live_pid, live_start)]);
         assert!(track_detached(&tracked, &[]).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shell_metadata_tracks_oom_silent_timeout_and_fast_detached_drain() {
+        let dir = std::env::temp_dir().join(format!("openmax-meta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancel = Arc::new(CancelToken::default());
+        let sh = |cmd: &str, timeout: Duration| {
+            let mut req = request("sh", &["-c", cmd]);
+            req.cwd = dir.clone();
+            req.timeout = timeout;
+            req
+        };
+
+        // 1. SIGKILL / exit 137 sets oom_killed on ProcessOutput.
+        let killed = run_process(sh("kill -9 $$", Duration::from_secs(10)), cancel.clone()).await.unwrap();
+        assert!(killed.oom_killed, "SIGKILL must set oom_killed");
+
+        // 2. Silent timeout records silent_before_timeout > 0 and had_output == false;
+        //    active output before timeout records had_output == true and short silent duration.
+        let silent = run_process(sh("sleep 5", Duration::from_millis(350)), cancel.clone()).await.unwrap();
+        assert!(matches!(silent.termination, Termination::TimedOut));
+        assert!(!silent.had_output);
+        assert!(silent.silent_before_timeout.is_some_and(|d| d >= Duration::from_millis(250)));
+
+        let active = run_process(
+            sh("i=0; while [ $i -lt 20 ]; do echo tick; sleep 0.05; i=$((i+1)); done", Duration::from_millis(400)),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(active.termination, Termination::TimedOut));
+        assert!(active.had_output);
+        assert!(active.silent_before_timeout.is_some_and(|d| d < Duration::from_millis(250)));
+
+        // 3. Detached setsid daemon holding stdout/stderr open does NOT hang run_process past child exit.
+        let pidfile = dir.join("bg.pid");
+        let start = std::time::Instant::now();
+        let bg = run_process(
+            sh(&format!("setsid sh -c 'echo $$ > \"{}\"; echo started; sleep 30' </dev/null &", pidfile.display()), Duration::from_secs(10)),
+            cancel,
+        )
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+        if let Ok(pid_str) = std::fs::read_to_string(&pidfile) {
+            if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                unsafe { libc::kill(-pid, libc::SIGKILL); }
+            }
+        }
+        assert!(matches!(bg.termination, Termination::Exited(_)), "detached daemon must exit cleanly");
+        assert!(elapsed < Duration::from_secs(3), "detached daemon holding pipes must not hang bash: {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
