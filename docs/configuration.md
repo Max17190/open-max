@@ -323,9 +323,11 @@ and the run that writes a key already uses it.
   escalate progressively from 4,096 to 8,192 to 16,384, and circular reasoning
   is evicted once cumulative pure-thought spend reaches 28,672 tokens across
   two or more cuts with two evicted recovery retries up to 32,768 within the
-  ceiling; every uncut reply snaps straight back to 4,096, while cut tool calls
-  and cut text still receive immediate four-times room — 16,384 — doubling up
-  to the ceiling). To raise every request's first ask regardless of
+  ceiling; every uncut reply snaps straight back to 4,096, while a cut streamed
+  tool call gets one four-times room retry — 16,384 — before falling back to
+  split advice if cut again, and cut text or dropped/unseen replies get 16,384
+  and double up to the ceiling before snapping back). To raise every request's
+  first ask regardless of
   effort, set it in settings.json: the input budget holds back at most the
   larger of 4096 and an eighth of the window for it, and a request asks for
   more only when its prompt leaves the room. A 4096 counts as chosen only on
