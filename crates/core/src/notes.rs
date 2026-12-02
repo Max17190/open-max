@@ -436,17 +436,19 @@ const DIAG_MARKERS: &str = "AssertionError|command not found|ModuleNotFoundError
 fn output_has_failure_indicator(output: &str) -> bool {
     const SUB: &str = "Traceback (most recent call last)|test result: FAILED|--- FAIL:| FAILED ";
     const PRE: &str = "FAILED|FAIL |FAIL\t|ERROR:|ERROR |ERROR\t|error:|error[|fatal:";
-    output.lines().map(str::trim).filter(|l| !l.is_empty()).any(|l| {
-        if l.strip_prefix("exit code ").is_some_and(|r| r.split_whitespace().next() != Some("0")) { return true; }
-        if is_output_wrapper(l) { return false; }
+    output.lines().map(str::trim).any(|l| {
+        if l.is_empty() || is_output_wrapper(l) {
+            return l.strip_prefix("exit code ").is_some_and(|r| r.split_whitespace().next() != Some("0"));
+        }
+        if PRE.split('|').any(|p| l.starts_with(p)) || l == "FAIL" || l.ends_with(" FAILED") { return true; }
+        let pass = (" ... ok| PASSED".split('|').any(|s| l.ends_with(s)) || "--- PASS:|✓ |✔ ".split('|').any(|p| l.starts_with(p)) || (l.contains(" PASSED ") && l.ends_with(']'))) && !l.starts_with("AssertionError");
         let (lo, mut prev) = (l.to_ascii_lowercase(), "");
-        let nz = lo.split_whitespace().any(|w| {
+        !pass && (DIAG_MARKERS.split('|').any(|m| l.contains(m)) || SUB.split('|').any(|m| l.contains(m)) || lo.split_whitespace().any(|w| {
             let c = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
             let hit = matches!(c, "failed" | "error" | "errors") && prev.bytes().all(|b| b.is_ascii_digit()) && prev.bytes().any(|b| b != b'0');
             prev = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
             hit
-        });
-        nz || l == "FAIL" || l.ends_with(" FAILED") || DIAG_MARKERS.split('|').any(|m| l.contains(m)) || SUB.split('|').any(|m| l.contains(m)) || PRE.split('|').any(|p| l.starts_with(p))
+        }))
     })
 }
 
@@ -664,22 +666,14 @@ impl<'a> ClosingCheck<'a> {
             st.round.ok_edit |= ok;
         }
         st.round.non_inspect_bash |= name == "bash" && !is_inspect;
-        let slice_target = if name == "read_file" {
-            args["path"].as_str().and_then(crate::compaction::target_basename)
-        } else if name == "bash" && bash_cmds.len() == 1 {
-            crate::compaction::inspect_bash_target(&bash_cmds[0])
-        } else {
-            None
+        let slice_target = match name {
+            "read_file" => args["path"].as_str().and_then(crate::compaction::target_basename),
+            "bash" if bash_cmds.len() == 1 => crate::compaction::inspect_bash_target(&bash_cmds[0]),
+            _ => None,
         };
         if let Some(target) = slice_target {
             st.round.slice_target = (st.round.calls == 1).then_some(target);
-        } else if name == "bash"
-            && bash_cmds.iter().any(|c| {
-                crate::compaction::is_workspace_edit_cmd(c)
-                    || crate::compaction::is_build_or_test_cmd(c)
-                    || !crate::compaction::is_inspect_cmd(c, true)
-            })
-        {
+        } else if name == "bash" && bash_cmds.iter().any(|c| crate::compaction::is_workspace_edit_cmd(c) || crate::compaction::is_build_or_test_cmd(c) || !crate::compaction::is_inspect_cmd(c, true)) {
             st.round.resets_slice_spin = true;
         }
         let add_bash_ms = |st: &mut ClosingState| {
@@ -807,13 +801,9 @@ impl<'a> ClosingCheck<'a> {
                 };
                 let s = st.slice_spin_streak;
                 if s >= 10 && s.is_multiple_of(10) && st.slice_spin_fires < 4 {
-                    let note = if st.edits_this_turn == 0 && st.slice_spin_fires >= 2 {
-                        MICRO_SLICE_SPIN_ESCALATE_NOTE
-                    } else {
-                        MICRO_SLICE_SPIN_NOTE
-                    };
+                    let escalate = st.edits_this_turn == 0 && st.slice_spin_fires >= 2;
                     st.slice_spin_fires += 1;
-                    st.pending_notes.push(note.into());
+                    st.pending_notes.push(if escalate { MICRO_SLICE_SPIN_ESCALATE_NOTE } else { MICRO_SLICE_SPIN_NOTE }.into());
                 }
             } else {
                 (st.slice_spin_target, st.slice_spin_streak) = (None, 0);
@@ -2336,14 +2326,15 @@ mod tests {
         }
 
         // 3. Edit + 2 passing pytest runs does NOT fire yet; 3rd consecutive clean verification fires once; 4th stays silent.
-        //    Normal passing cargo test output ("0 failed") and test names like `test_error_case` must NOT false-positive.
-        check.record("bash", &serde_json::json!({"command": "pytest -q"}), true, true, "test_error_case PASSED\n5 passed in 0.1s", 0);
+        //    Normal passing cargo test output ("0 failed") and passing error-handling tests (`test_handles_TypeError PASSED`,
+        //    `test test_AssertionError ... ok`, `--- PASS: TestTypeError`, `✓ handles TypeError`) must NOT false-positive.
+        check.record("bash", &serde_json::json!({"command": "pytest -q"}), true, true, "tests/test_errors.py::test_handles_TypeError PASSED [ 50%]\ntests/test_errors.py::test_handles_SyntaxError PASSED\n5 passed in 0.1s", 0);
         check.end_round(false, false);
         assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "round 1 of 3");
-        check.record("bash", &serde_json::json!({"command": "pytest -v"}), true, true, "test_failed_login PASSED\n5 passed", 0);
+        check.record("bash", &serde_json::json!({"command": "pytest -v"}), true, true, "test_failed_login PASSED\n--- PASS: TestTypeError (0.00s)\n✓ handles ImportError\n5 passed", 0);
         check.end_round(false, false);
         assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "round 2 of 3 must not fire yet");
-        check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "test result: ok. 12 passed; 0 failed; 0 ignored", 0);
+        check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "test test_handles_TypeError ... ok\ntest result: ok. 12 passed; 0 failed; 0 ignored", 0);
         check.end_round(false, false);
         assert!(check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string()), "fires on 3rd consecutive clean verification");
         check.record("bash", &serde_json::json!({"command": "pytest -q"}), true, true, "5 passed", 0);

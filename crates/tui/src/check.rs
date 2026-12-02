@@ -3591,8 +3591,10 @@ fn strip_script_comments_and_strings(interp: &str, code: &str) -> String {
         {
             let q = b;
             i += 3;
+            let mut had_chars = false;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    had_chars = true;
                     i += 2;
                     continue;
                 }
@@ -3603,9 +3605,10 @@ fn strip_script_comments_and_strings(interp: &str, code: &str) -> String {
                 if bytes[i] == b'\n' {
                     out.push('\n');
                 }
+                had_chars = true;
                 i += 1;
             }
-            out.push(' ');
+            out.push_str(if had_chars { "\"_\"" } else { "\"\"" });
             continue;
         }
         if b == b'\'' || b == b'"' || (is_js && b == b'`') {
@@ -3613,8 +3616,10 @@ fn strip_script_comments_and_strings(interp: &str, code: &str) -> String {
             let esc_allowed = !(is_sh && q == b'\'');
             let multiline = q == b'`' || is_sh;
             i += 1;
+            let mut had_chars = false;
             while i < bytes.len() {
                 if esc_allowed && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    had_chars = true;
                     i += 2;
                     continue;
                 }
@@ -3629,9 +3634,10 @@ fn strip_script_comments_and_strings(interp: &str, code: &str) -> String {
                         break;
                     }
                 }
+                had_chars = true;
                 i += 1;
             }
-            out.push(' ');
+            out.push_str(if had_chars { "\"_\"" } else { "\"\"" });
             continue;
         }
         if b.is_ascii() {
@@ -3645,6 +3651,82 @@ fn strip_script_comments_and_strings(interp: &str, code: &str) -> String {
         }
     }
     out
+}
+
+#[cold]
+fn has_nonzero_exit_call(stripped: &str, call: &str) -> bool {
+    let bytes = stripped.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    stripped.match_indices(call).any(|(pos, _)| {
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            return false;
+        }
+        let mut i = pos + call.len();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'(') {
+            return false;
+        }
+        let arg_start = i + 1;
+        let mut depth = 1usize;
+        i = arg_start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            if depth > 0 {
+                i += 1;
+            }
+        }
+        let arg = stripped[arg_start..i].trim();
+        !arg.is_empty() && !matches!(arg, "0" | "None" | "False" | "false" | "undefined" | "null")
+    })
+}
+
+#[cold]
+fn has_nonzero_bare_exit(stripped: &str) -> bool {
+    let bytes = stripped.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    stripped.match_indices("exit").any(|(pos, _)| {
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            return false;
+        }
+        let rest = &stripped[pos + 4..];
+        if !rest.starts_with([' ', '\t']) {
+            return false;
+        }
+        let stmt = rest
+            .split([';', '\n', '\r', '|', '&', ')'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        !stmt.is_empty() && stmt != "0"
+    })
+}
+
+#[cold]
+fn has_call_with_prefix(stripped: &str, prefix: &str, require_upper_after: bool) -> bool {
+    let bytes = stripped.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    stripped.match_indices(prefix).any(|(pos, _)| {
+        if !prefix.starts_with('.') && pos > 0 && is_ident(bytes[pos - 1]) {
+            return false;
+        }
+        let mut i = pos + prefix.len();
+        if require_upper_after && !bytes.get(i).is_some_and(u8::is_ascii_uppercase) {
+            return false;
+        }
+        while i < bytes.len() && is_ident(bytes[i]) {
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        bytes.get(i) == Some(&b'(')
+    })
 }
 
 #[cold]
@@ -3670,16 +3752,21 @@ fn script_has_assertion(interp: &str, code: &str) -> bool {
         "python" => {
             has_kw_delim("assert", true)
                 || has_kw_delim("raise", true)
-                || has_word("sys.exit")
-                || has_word("pytest")
-                || has_word("unittest")
-                || has_word("np.testing.assert")
-                || has_word("numpy.testing.assert")
-                || has_word("torch.testing.assert")
+                || has_nonzero_exit_call(&stripped, "sys.exit")
+                || has_word("pytest.main(")
+                || has_word("pytest.fail(")
+                || has_word("pytest.raises(")
+                || has_word("unittest.main(")
+                || has_call_with_prefix(&stripped, ".assert", true)
+                || has_call_with_prefix(&stripped, "assert_", false)
+                || has_call_with_prefix(&stripped, "np.testing.assert", false)
+                || has_call_with_prefix(&stripped, "numpy.testing.assert", false)
+                || has_call_with_prefix(&stripped, "torch.testing.assert", false)
         }
         "node" => {
-            has_word("assert")
-                || has_word("process.exit")
+            has_word("assert(")
+                || has_call_with_prefix(&stripped, "assert.", false)
+                || has_nonzero_exit_call(&stripped, "process.exit")
                 || has_kw_delim("throw", true)
                 || has_word("expect(")
         }
@@ -3698,7 +3785,7 @@ fn script_has_assertion(interp: &str, code: &str) -> bool {
                 })
             };
             has_set_e
-                || has_kw_delim("exit", false)
+                || has_nonzero_bare_exit(&stripped)
                 || has_kw_delim("test", false)
                 || has_bracket("[ ")
                 || has_bracket("[[ ")
@@ -3709,12 +3796,78 @@ fn script_has_assertion(interp: &str, code: &str) -> bool {
         "ruby" | "perl" => {
             has_kw_delim("raise", true)
                 || has_kw_delim("die", true)
-                || has_kw_delim("exit", true)
-                || has_word("assert")
+                || has_nonzero_exit_call(&stripped, "exit")
+                || has_nonzero_bare_exit(&stripped)
+                || has_kw_delim("assert", true)
+                || has_call_with_prefix(&stripped, "assert_", false)
                 || has_kw_delim("fail", true)
+                || stripped.match_indices("assert_").any(|(pos, _)| {
+                    if pos > 0 && is_ident(bytes[pos - 1]) {
+                        return false;
+                    }
+                    let mut i = pos + 7;
+                    while i < bytes.len() && is_ident(bytes[i]) {
+                        i += 1;
+                    }
+                    bytes.get(i).is_some_and(|&c| matches!(c, b' ' | b'\t' | b'('))
+                })
         }
         _ => true,
     }
+}
+
+#[cold]
+fn shell_script_has_real_check(text: &str) -> bool {
+    let mut pending_op = BashOp::Start;
+    for (line, body) in split_heredoc_lines(text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (segs, next_op) = split_shell_ops(&line, pending_op);
+        pending_op = next_op;
+        for (_, raw, unq) in segs {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let (words, _) = parse_shell_segment(&raw);
+            let Some((raw_prog, prog, args)) = shell_prog_and_args(&words) else {
+                continue;
+            };
+            let has_heredoc = unq.contains("<<") && (!body.is_empty() || unq.contains("<<<"));
+            let (inner_raw, inner_prog, inner_args) = unwrap_runner_prog(raw_prog, prog, args);
+            let inline_interp = if is_python_prog(inner_prog) {
+                Some(("python", &["-c"][..]))
+            } else if matches!(inner_prog, "node" | "tsx" | "ts-node") {
+                Some(("node", &["-e", "--eval", "-p", "--print"][..]))
+            } else if inner_prog == "ruby" {
+                Some(("ruby", &["-e"][..]))
+            } else if inner_prog == "perl" {
+                Some(("perl", &["-e", "-E"][..]))
+            } else {
+                None
+            };
+            if let Some((interp, flags)) = inline_interp {
+                if let Some(pos) = inner_args.iter().position(|a| flags.contains(&a.as_str())) {
+                    if inner_args.get(pos + 1).is_some_and(|code| script_has_assertion(interp, code)) {
+                        return true;
+                    }
+                    continue;
+                }
+                if has_heredoc && !body.is_empty() {
+                    if script_has_assertion(interp, &body) {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            if is_verification_cmd(inner_raw, inner_prog, inner_args, has_heredoc, &body) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cold]
@@ -3784,7 +3937,7 @@ fn inspect_invoked_script(
             return ScriptOutcome::Unverifiable;
         }
         let (sub_e, sub_c, sub_m) = classify_author_bash_depth(&text, depth + 1, current_dir, project_root);
-        let checked = if is_scratch_script && sub_c && !script_has_assertion("sh", &text) {
+        let checked = if is_scratch_script && sub_c && !shell_script_has_real_check(&text) {
             false
         } else {
             sub_c
@@ -9962,20 +10115,51 @@ mod tests {
         );
 
         let validate_js = scratch_dir.join("validate.js");
-        std::fs::write(&validate_js, "// assert(ok); throw new Error();\n/* expect(1) */\nconsole.log('assert process.exit');\n").unwrap();
-        assert_eq!(classify_author_bash(&format!("node {}", validate_js.display())), (false, false, false));
+        for non_check_js in [
+            "// assert(ok); throw new Error();\n/* expect(1) */\nconsole.log('assert process.exit');\n",
+            "const assert = require('assert');\nconsole.log(1);\n",
+            "console.log(1); process.exit(0);\n",
+            "console.log(1); process.exit();\n",
+        ] {
+            std::fs::write(&validate_js, non_check_js).unwrap();
+            assert_eq!(classify_author_bash(&format!("node {}", validate_js.display())), (false, false, false), "{non_check_js}");
+        }
+
+        // Unchecked Python scripts (bare imports, sys.exit(0), sys.exit()) must NOT verify!
+        let unchecked_py = scratch_dir.join("unchecked.py");
+        for non_check_py in [
+            "import unittest\nprint(1)\n",
+            "import pytest\nprint(1)\n",
+            "import sys\nprint(1)\nsys.exit(0)\n",
+            "import sys\nprint(1)\nsys.exit()\n",
+            "from numpy.testing import assert_allclose\nprint(1)\n",
+        ] {
+            std::fs::write(&unchecked_py, non_check_py).unwrap();
+            assert_eq!(classify_author_bash(&format!("python {}", unchecked_py.display())), (false, false, false), "{non_check_py}");
+        }
 
         let validate_sh = scratch_dir.join("validate.sh");
-        std::fs::write(&validate_sh, "#!/bin/sh\n# set -e\npython3 -c \"print('ratio 0.009')\"\necho \"exit 1\"\n").unwrap();
-        assert_eq!(classify_author_bash(&format!("bash {}", validate_sh.display())), (false, false, false));
+        for non_check_sh in [
+            "#!/bin/sh\n# set -e\npython3 -c \"print('ratio 0.009')\"\necho \"exit 1\"\n",
+            "#!/bin/sh\nset -e\npython3 -c \"print('ratio 0.009')\"\n",
+            "#!/bin/sh\npython3 -c \"import sys; sys.exit(0)\"\n",
+            "#!/bin/sh\necho ok\nexit 0\n",
+        ] {
+            std::fs::write(&validate_sh, non_check_sh).unwrap();
+            assert_eq!(classify_author_bash(&format!("bash {}", validate_sh.display())), (false, false, false), "{non_check_sh}");
+        }
 
         let validate_rb = scratch_dir.join("validate.rb");
-        std::fs::write(&validate_rb, "# raise 'bad'\nputs 'assert ok'\n").unwrap();
-        assert_eq!(classify_author_bash(&format!("ruby {}", validate_rb.display())), (false, false, false));
+        for non_check_rb in ["# raise 'bad'\nputs 'assert ok'\n", "puts 'ok'\nexit 0\n"] {
+            std::fs::write(&validate_rb, non_check_rb).unwrap();
+            assert_eq!(classify_author_bash(&format!("ruby {}", validate_rb.display())), (false, false, false), "{non_check_rb}");
+        }
 
         let validate_pl = scratch_dir.join("validate.pl");
-        std::fs::write(&validate_pl, "# die 'bad'\nprint \"exit 1\\n\";\n").unwrap();
-        assert_eq!(classify_author_bash(&format!("perl {}", validate_pl.display())), (false, false, false));
+        for non_check_pl in ["# die 'bad'\nprint \"exit 1\\n\";\n", "print \"ok\\n\"; exit(0);\n"] {
+            std::fs::write(&validate_pl, non_check_pl).unwrap();
+            assert_eq!(classify_author_bash(&format!("perl {}", validate_pl.display())), (false, false, false), "{non_check_pl}");
+        }
 
         // (b) Scratch scripts WITH failure-signaling assertions verify cleanly -> (false, true, false).
         let verify_py = scratch_dir.join("verify.py");
@@ -9983,10 +10167,13 @@ mod tests {
             "err = 1e-8\nassert abs(err) < 1e-6\n",
             "assert(True)\n",
             "import sys\nif 1 == 2: sys.exit(1)\n",
+            "import sys\nif 1 == 2: sys.exit('bad')\n",
             "if False: raise ValueError('bad')\n",
             "import numpy as np\nnp.testing.assert_allclose([1.0], [1.0])\n",
+            "from numpy.testing import assert_allclose\nassert_allclose([1.0], [1.0])\n",
             "import torch\ntorch.testing.assert_close(a, b)\n",
             "import unittest\nunittest.main()\n",
+            "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(1, 1)\n",
             "import pytest\npytest.main([])\n",
         ] {
             std::fs::write(&verify_py, py_body).unwrap();
@@ -10000,6 +10187,7 @@ mod tests {
         let verify_js = scratch_dir.join("verify.js");
         for js_body in [
             "const assert = require('assert'); assert.strictEqual(1, 1);\n",
+            "const assert = require('assert'); assert(1 === 1);\n",
             "if (1 !== 1) process.exit(1);\n",
             "if (false) throw new Error('bad');\n",
             "expect(1).toBe(1);\n",
@@ -10010,8 +10198,10 @@ mod tests {
 
         let verify_sh = scratch_dir.join("verify.sh");
         for sh_body in [
+            "#!/bin/sh\npytest -q\n",
             "#!/bin/sh\nset -euo pipefail\npytest -q\n",
             "#!/bin/sh\ncd /app; set -u -o errexit\npytest -q\n",
+            "#!/bin/sh\npython3 -c \"assert 1 == 1\"\n",
             "#!/bin/sh\n[ -f /app/out.txt ]\n",
             "#!/bin/sh\ntest -f /app/out.txt\n",
             "#!/bin/sh\ncmp a b\n",
@@ -10021,6 +10211,9 @@ mod tests {
             std::fs::write(&verify_sh, sh_body).unwrap();
             assert_eq!(classify_author_bash(&format!("bash {}", verify_sh.display())), (false, true, false), "{sh_body}");
         }
+        // Unmasked scratch wrapper ending with echo after pytest stays masked (checked=true, masked=true).
+        std::fs::write(&verify_sh, "#!/bin/sh\npytest -q\necho done\n").unwrap();
+        assert_eq!(classify_author_bash(&format!("bash {}", verify_sh.display())), (false, true, true));
 
         let verify_rb = scratch_dir.join("verify.rb");
         std::fs::write(&verify_rb, "raise 'mismatch' unless 1 == 1\n").unwrap();
