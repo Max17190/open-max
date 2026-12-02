@@ -268,7 +268,7 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
 }
 
 /// Maximum initial reply asks by effort when `settings.max_tokens` is at its default.
-const LOW_EFFORT_FIRST_ASK_CAP: usize = 8_192;
+const LOW_EFFORT_FIRST_ASK_CAP: usize = 12_288;
 const MEDIUM_EFFORT_FIRST_ASK_CAP: usize = 12_288;
 const HIGH_EFFORT_FIRST_ASK_CAP: usize = 12_288;
 /// Cumulative pure-thought tokens spent before consecutive pure-thought cuts evict circular reasoning.
@@ -1910,40 +1910,41 @@ mod tests {
         med_cs.on_uncut(med.keeps_base_ask());
         assert_eq!((med_cs.thought_cuts, med_cs.thought_tokens, med_cs.thought_evictions), (0, 0, 0));
         assert_eq!(med.raised_limit(1_000, med_cs.raise), 12_288);
-        // Low effort opens at 8,192 (4x reply_room = 32,768) with 4,096 reserve, holds base ask across uncut turns,
-        // escalates 1 step to 16,384 on cut #2 (capped by THOUGHT_LOOP_EVICT_TOKENS and reply_ceiling),
-        // and snaps back to 8,192 on uncut.
+        // Low effort opens at 12,288 (4x reply_room = 49,152) with 4,096 reserve, holds base ask across uncut turns,
+        // escalates 1 step to 24,576 on cut #2 (capped by THOUGHT_LOOP_EVICT_TOKENS and reply_ceiling),
+        // and snaps back to 12,288 on uncut.
         let low = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(crate::config::ReasoningEffort::Low), ..Default::default() }, &dir).unwrap();
-        assert_eq!((low.max_tokens, low.reply_reserve, low.reply_room, low.reply_ceiling), (8_192, 4096, 32_768, 393_216));
+        assert_eq!((low.max_tokens, low.reply_reserve, low.reply_room, low.reply_ceiling), (12_288, 4096, 49_152, 393_216));
         assert!(low.keeps_base_ask());
         let mut low_cs = CutState { cuts: 1, ..Default::default() };
-        assert!(!low_cs.note_thought_cut(true, 8_192, low.reply_ceiling), "Low cut #1 keeps reasoning");
-        assert_eq!(low_cs.advance(&low, 1_000, true, true, false, true), None, "Low cut #1 stays at 8,192");
-        assert!(!low_cs.note_thought_cut(true, 8_192, low.reply_ceiling), "Low cut #2 (16,384 < 24,576) keeps reasoning");
+        assert!(!low_cs.note_thought_cut(true, 12_288, low.reply_ceiling), "Low cut #1 keeps reasoning");
+        assert_eq!(low_cs.advance(&low, 1_000, true, true, false, true), None, "Low cut #1 stays at 12,288");
+        assert!(low_cs.note_thought_cut(true, 12_288, low.reply_ceiling), "Low cut #2 (24,576 >= 24,576) evicts");
         low_cs.cuts = 2;
-        assert_eq!(low_cs.advance(&low, 1_000, true, true, false, true), Some(1), "Low cut #2 escalates 1 step to 16,384");
-        assert_eq!(low.raised_limit(1_000, low_cs.raise), 16_384);
-        assert!(low_cs.note_thought_cut(true, 16_384, low.reply_ceiling), "Low cut #3 (32,768 >= 24,576) evicts");
+        assert_eq!(low_cs.advance(&low, 1_000, true, true, false, true), Some(1), "Low cut #2 escalates 1 step to 24,576");
+        assert_eq!(low.raised_limit(1_000, low_cs.raise), 24_576);
+        assert_eq!(low_cs.stalled, 0, "first eviction grants evicted retry #1");
+        assert!(low_cs.note_thought_cut(true, 24_576, low.reply_ceiling), "Low cut #3 stays capped at 24,576");
         low_cs.cuts = 3;
         assert_eq!(low_cs.advance(&low, 1_000, true, true, false, true), None);
-        assert_eq!(low.raised_limit(1_000, low_cs.raise), 16_384);
-        assert_eq!(low_cs.stalled, 0, "first eviction grants evicted retry #1");
+        assert_eq!(low.raised_limit(1_000, low_cs.raise), 24_576);
+        assert_eq!(low_cs.stalled, 1);
         low_cs.on_uncut(low.keeps_base_ask());
-        assert_eq!((low_cs.base_raise, low.raised_limit(1_000, low_cs.raise)), (0, 8_192), "Low snaps back to 8,192 without latching base_raise");
-        let mut low_12k = low.clone();
-        low_12k.reply_ceiling = 12_288;
-        let mut low_12k_cs = CutState { cuts: 1, ..Default::default() };
-        assert!(!low_12k_cs.note_thought_cut(true, 8_192, low_12k.reply_ceiling));
-        assert_eq!(low_12k_cs.advance(&low_12k, 1_000, true, true, false, true), None);
-        assert!(low_12k_cs.note_thought_cut(true, 8_192, low_12k.reply_ceiling), "16,384 >= 12,288 ceiling evicts");
-        low_12k_cs.cuts = 2;
-        assert_eq!(low_12k_cs.advance(&low_12k, 1_000, true, true, false, true), Some(1), "Low cut #2 raises once to 12,288 when ceiling fits");
-        assert_eq!(low_12k.raised_limit(1_000, low_12k_cs.raise), 12_288);
-        let mut low_text = CutState { cuts: 2, floor: 32_768, ..Default::default() };
+        assert_eq!((low_cs.base_raise, low.raised_limit(1_000, low_cs.raise)), (0, 12_288), "Low snaps back to 12,288 without latching base_raise");
+        let mut low_16k = low.clone();
+        low_16k.reply_ceiling = 16_384;
+        let mut low_16k_cs = CutState { cuts: 1, ..Default::default() };
+        assert!(!low_16k_cs.note_thought_cut(true, 12_288, low_16k.reply_ceiling));
+        assert_eq!(low_16k_cs.advance(&low_16k, 1_000, true, true, false, true), None);
+        assert!(low_16k_cs.note_thought_cut(true, 12_288, low_16k.reply_ceiling), "24,576 >= 16,384 ceiling evicts");
+        low_16k_cs.cuts = 2;
+        assert_eq!(low_16k_cs.advance(&low_16k, 1_000, true, true, false, true), Some(1), "Low cut #2 raises once to 16,384 when ceiling fits");
+        assert_eq!(low_16k.raised_limit(1_000, low_16k_cs.raise), 16_384);
+        let mut low_text = CutState { cuts: 2, floor: 49_152, ..Default::default() };
         assert_eq!(low_text.advance(&low, 1_000, true, false, false, true), Some(3));
-        assert_eq!(low.raised_limit(1_000, low_text.raise), 65_536);
+        assert_eq!(low.raised_limit(1_000, low_text.raise), 98_304);
         low_text.on_uncut(low.keeps_base_ask());
-        assert_eq!((low_text.base_raise, low.raised_limit(1_000, low_text.raise)), (0, 8_192));
+        assert_eq!((low_text.base_raise, low.raised_limit(1_000, low_text.raise)), (0, 12_288));
         let pinned_low = resolve(&Settings { provider: Some("p".into()), model: "m".into(), max_tokens: 8000, reasoning_effort: Some(crate::config::ReasoningEffort::Low), ..Default::default() }, &dir).unwrap();
         assert_eq!((pinned_low.max_tokens, pinned_low.reply_reserve, pinned_low.reply_ceiling), (8000, 8000, 8000));
         assert!(!pinned_low.keeps_base_ask());

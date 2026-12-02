@@ -278,9 +278,9 @@ than 2,000 bytes (bounded multi-line commands are supported), or whose command
 passes when Open Max runs it again itself (for at most 120 seconds, through the
 project's permission rules and `pre_tool_use` hooks), keeps a difference of reading aside as information, and sends what is left, at
 most five, with the output it just got, to the run's own session in one message
-(bounded at 8 requests and 16,384 cumulative completion tokens, with a per-request cap of 8,192 at `low`/`minimal`/`none` effort, or a smaller `--max-agent-iterations` cap). After that
+(bounded at 8 requests and 32,768 cumulative completion tokens, with a per-request cap of 16,384 at `low`/`minimal`/`none` effort, or a smaller `--max-agent-iterations` cap). After that
 turn finishes, Open Max runs those commands again to verify the fixes (normalizing a hand-back iteration-cap exit `4` to `0` when all verified commands now pass); if that
-turn exited 0 and any command still fails (while cumulative hand-back output stays under 16,384 tokens), it sends only the still-failing
+turn exited 0 and any command still fails (while cumulative hand-back output stays under 32,768 tokens), it sends only the still-failing
 commands and their fresh output back to the run's own session one final time
 (bounded at 8 requests, with no second checker session) and runs them once more
 to record the final pass/fail status. If deterministic failures still remain after that second repair turn

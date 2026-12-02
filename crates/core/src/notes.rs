@@ -431,6 +431,25 @@ const TOTAL_BASH_MS_WARN: u64 = 420_000;
 const MAX_RISK_NOTES_PER_ROUND: usize = 2;
 const MAX_CLEAN_PASS_CONVERGENCE_FIRES: u8 = 3;
 
+const DIAG_MARKERS: &str = "AssertionError|command not found|ModuleNotFoundError|ImportError|TypeError|AttributeError|SyntaxError|Segmentation fault|panicked at";
+
+fn output_has_failure_indicator(output: &str) -> bool {
+    const SUB: &str = "Traceback (most recent call last)|test result: FAILED|--- FAIL:| FAILED ";
+    const PRE: &str = "FAILED|FAIL |FAIL\t|ERROR:|ERROR |ERROR\t|error:|error[|fatal:";
+    output.lines().map(str::trim).filter(|l| !l.is_empty()).any(|l| {
+        if l.strip_prefix("exit code ").is_some_and(|r| r.split_whitespace().next() != Some("0")) { return true; }
+        if is_output_wrapper(l) { return false; }
+        let (lo, mut prev) = (l.to_ascii_lowercase(), "");
+        let nz = lo.split_whitespace().any(|w| {
+            let c = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            let hit = matches!(c, "failed" | "error" | "errors") && prev.bytes().all(|b| b.is_ascii_digit()) && prev.bytes().any(|b| b != b'0');
+            prev = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            hit
+        });
+        nz || l == "FAIL" || l.ends_with(" FAILED") || DIAG_MARKERS.split('|').any(|m| l.contains(m)) || SUB.split('|').any(|m| l.contains(m)) || PRE.split('|').any(|p| l.starts_with(p))
+    })
+}
+
 fn is_output_wrapper(l: &str) -> bool {
     const PREFIXES: &str = "exit code |killed by signal |[middle of output truncated|[start of output truncated|[output truncated|[… |[openmax:";
     matches!(l, "[stderr]" | "(no output)") || PREFIXES.split('|').any(|p| l.starts_with(p))
@@ -438,19 +457,7 @@ fn is_output_wrapper(l: &str) -> bool {
 
 fn is_api_diag(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    ["typeerror", "attributeerror", "importerror", "modulenotfounderror"].iter().any(|k| lower.contains(k))
-}
-
-fn file_basename(path: &str) -> Option<String> {
-    let cleaned = path.trim().trim_matches(|c| matches!(c, '\'' | '"')).trim_end_matches('/');
-    if cleaned.is_empty() || matches!(cleaned, "." | "..") {
-        return None;
-    }
-    Path::new(cleaned)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
-        .map(str::to_string)
+    "typeerror|attributeerror|importerror|modulenotfounderror".split('|').any(|k| lower.contains(k))
 }
 
 fn hash_norm_diag(tag: u8, line: &str) -> u64 {
@@ -495,11 +502,10 @@ impl FailureStreak {
         if ok && !verify_failed && (matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "write_file" | "edit_file") || is_inspect_bash) {
             return;
         }
-        const SPECIFIC: &str = "AssertionError|command not found|ModuleNotFoundError|ImportError|TypeError|AttributeError|SyntaxError|Segmentation fault|panicked at";
         let (mut seen, mut saw_tb, mut last) = (HashMap::<u64, bool>::new(), false, "");
         for line in output.lines().map(str::trim).filter(|l| !l.is_empty() && !is_output_wrapper(l)) {
             last = line;
-            if SPECIFIC.split('|').any(|m| line.contains(m)) {
+            if DIAG_MARKERS.split('|').any(|m| line.contains(m)) {
                 let sig = hash_norm_diag(0, line);
                 if seen.len() < 8 || seen.contains_key(&sig) {
                     *seen.entry(sig).or_insert(false) |= is_api_diag(line);
@@ -572,17 +578,23 @@ impl FailureStreak {
 }
 
 #[derive(Default)]
+struct RoundState {
+    executed: bool,
+    calls: u16,
+    non_inspect: bool,
+    edit: bool,
+    ok_edit: bool,
+    mutated: bool,
+    verify: Option<bool>,
+    non_inspect_bash: bool,
+    slice_target: Option<String>,
+    resets_slice_spin: bool,
+}
+
+#[derive(Default)]
 struct ClosingState {
     executed_rounds: usize,
-    round_executed: bool,
-    round_calls: u16,
-    round_non_inspect: bool,
-    round_edit: bool,
-    round_ok_edit: bool,
-    round_mutated: bool,
-    round_non_inspect_bash: bool,
-    round_slice_target: Option<String>,
-    round_resets_slice_spin: bool,
+    round: RoundState,
     consecutive_non_edit_turns: usize,
     convergence_fires: usize,
     post_edit_clean_streak: u8,
@@ -630,15 +642,13 @@ impl<'a> ClosingCheck<'a> {
         }
         self.failures.record(name, args, ok, output);
         let st = &mut self.st;
-        st.round_executed = true;
-        st.round_calls = st.round_calls.saturating_add(1);
+        st.round.executed = true;
+        st.round.calls = st.round.calls.saturating_add(1);
         let bash_cmds = if name == "bash" { crate::tools::bash_commands_for_notes(args) } else { Vec::new() };
         let is_inspect = (matches!(name, "read_file" | "grep" | "glob" | "list_dir" | "ls")
             && !output.starts_with(crate::tools::UNCHANGED_READ_PREFIX))
             || (name == "bash" && !bash_cmds.is_empty() && bash_cmds.iter().all(|c| crate::compaction::is_inspect_cmd(c, true)));
-        if !is_inspect {
-            st.round_non_inspect = true;
-        }
+        st.round.non_inspect |= !is_inspect;
         let raw_edit_paths = if matches!(name, "edit_file" | "write_file") {
             crate::tools::edit_target_paths(args)
         } else {
@@ -650,28 +660,19 @@ impl<'a> ClosingCheck<'a> {
                     || normalize_project_rel(self.root, p).is_some_and(|r| is_meta_rel(&r))
             });
         if matches!(name, "edit_file" | "write_file") && !non_project_edit {
-            st.round_edit = true;
-            st.round_resets_slice_spin = true;
-            if ok {
-                st.round_ok_edit = true;
-            }
+            (st.round.edit, st.round.resets_slice_spin) = (true, true);
+            st.round.ok_edit |= ok;
         }
-        if name == "bash" && !is_inspect {
-            st.round_non_inspect_bash = true;
-        }
+        st.round.non_inspect_bash |= name == "bash" && !is_inspect;
         let slice_target = if name == "read_file" {
-            args["path"].as_str().and_then(file_basename)
+            args["path"].as_str().and_then(crate::compaction::target_basename)
         } else if name == "bash" && bash_cmds.len() == 1 {
             crate::compaction::inspect_bash_target(&bash_cmds[0])
         } else {
             None
         };
         if let Some(target) = slice_target {
-            if st.round_calls == 1 {
-                st.round_slice_target = Some(target);
-            } else {
-                st.round_slice_target = None;
-            }
+            st.round.slice_target = (st.round.calls == 1).then_some(target);
         } else if name == "bash"
             && bash_cmds.iter().any(|c| {
                 crate::compaction::is_workspace_edit_cmd(c)
@@ -679,18 +680,22 @@ impl<'a> ClosingCheck<'a> {
                     || !crate::compaction::is_inspect_cmd(c, true)
             })
         {
-            st.round_resets_slice_spin = true;
+            st.round.resets_slice_spin = true;
         }
+        let add_bash_ms = |st: &mut ClosingState| {
+            st.total_bash_ms = st.total_bash_ms.saturating_add(elapsed_ms);
+            st.long_bash_calls = st.long_bash_calls.saturating_add(u16::from(elapsed_ms >= LONG_BASH_MS));
+            if !st.bash_time_noted && (st.long_bash_calls >= 2 || st.total_bash_ms >= TOTAL_BASH_MS_WARN) {
+                st.bash_time_noted = true;
+                st.pending_notes.push(BASH_TIME_NOTE.into());
+            }
+        };
+        let note_verify = |st: &mut ClosingState, clean: bool, out: &str, check_out: bool| {
+            if check_out && output_has_failure_indicator(out) { st.round.verify = Some(false); } else if clean { st.round.verify.get_or_insert(true); }
+        };
         match name {
             "bash" => {
-                st.total_bash_ms = st.total_bash_ms.saturating_add(elapsed_ms);
-                if elapsed_ms >= LONG_BASH_MS {
-                    st.long_bash_calls = st.long_bash_calls.saturating_add(1);
-                }
-                if !st.bash_time_noted && (st.long_bash_calls >= 2 || st.total_bash_ms >= TOTAL_BASH_MS_WARN) {
-                    st.bash_time_noted = true;
-                    st.pending_notes.push(BASH_TIME_NOTE.into());
-                }
+                add_bash_ms(st);
                 if !st.long_sleep_noted && bash_cmds.iter().any(|c| crate::compaction::has_long_sleep_cmd(c)) {
                     st.long_sleep_noted = true;
                     st.pending_notes.push(LONG_SLEEP_NOTE.into());
@@ -713,18 +718,19 @@ impl<'a> ClosingCheck<'a> {
                         (st.edited_since_bash, st.last_bash_failed) = (false, false);
                         st.passed_after_edit |= st.edited_ever;
                     } else {
+                        let (mut cmd_v, mut tainted) = (false, false);
                         for cmd in &bash_cmds {
-                            let (bash_edited, bash_checked) = crate::compaction::classify_bash_for_closing(cmd);
-                            if bash_edited {
+                            let (be, bc, bv) = crate::compaction::classify_bash_for_closing(cmd);
+                            if be {
                                 st.edits_this_turn = st.edits_this_turn.saturating_add(1);
                                 (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
-                                st.round_mutated = true;
+                                (st.round.mutated, cmd_v) = (true, false);
                             }
-                            if bash_checked {
-                                (st.edited_since_bash, st.last_bash_failed) = (false, false);
-                                st.passed_after_edit |= st.edited_ever;
-                            }
+                            if bc { (st.edited_since_bash, st.last_bash_failed) = (false, false); st.passed_after_edit |= st.edited_ever; }
+                            cmd_v |= bv;
+                            tainted |= crate::compaction::is_non_failfast_check(cmd);
                         }
+                        note_verify(st, cmd_v && !tainted, output, !is_inspect);
                     }
                 } else {
                     let empty_exit_one = output.strip_prefix("exit code 1\n").is_some_and(|r| matches!(r.trim(), "" | "(no output)"));
@@ -734,40 +740,25 @@ impl<'a> ClosingCheck<'a> {
                 }
             }
             "edit_file" | "write_file" if ok => {
-                let rels: Vec<String> = raw_edit_paths
-                    .iter()
-                    .filter_map(|p| normalize_project_rel(self.root, p))
-                    .collect();
                 if !non_project_edit {
                     st.edits_this_turn = st.edits_this_turn.saturating_add(1);
-                    (st.edited_ever, st.edited_since_bash, st.passed_after_edit) = (true, true, false);
-                    st.round_mutated = true;
-                    for rel in rels.into_iter().filter(|r| !is_meta_rel(r)) {
+                    (st.edited_ever, st.edited_since_bash, st.passed_after_edit, st.round.mutated) = (true, true, false, true);
+                    for rel in raw_edit_paths.iter().filter_map(|p| normalize_project_rel(self.root, p)).filter(|r| !is_meta_rel(r)) {
                         let edits = st.path_edits.entry(rel.clone()).or_insert(0);
                         *edits = edits.saturating_add(1);
                         if matches!(*edits, EDIT_THRASH_AT | EDIT_THRASH_AGAIN) {
-                            let n = *edits;
                             st.pending_notes.push(format!(
-                                "[note: {rel} has been edited {n} times this turn without finishing; step back, review the full requirement and architecture, and run a targeted end-to-end check before making more incremental edits.]"
+                                "[note: {rel} has been edited {edits} times this turn without finishing; step back, review the full requirement and architecture, and run a targeted end-to-end check before making more incremental edits.]"
                             ));
                         }
                     }
                 }
                 if let Some(verify_cmd) = crate::tools::verify_command(args) {
-                    st.total_bash_ms = st.total_bash_ms.saturating_add(elapsed_ms);
-                    if elapsed_ms >= LONG_BASH_MS {
-                        st.long_bash_calls = st.long_bash_calls.saturating_add(1);
-                    }
-                    if !st.bash_time_noted && (st.long_bash_calls >= 2 || st.total_bash_ms >= TOTAL_BASH_MS_WARN) {
-                        st.bash_time_noted = true;
-                        st.pending_notes.push(BASH_TIME_NOTE.into());
-                    }
-                    if output.contains("\n[verify exit 0]\n") {
-                        let (_, bash_checked) = crate::compaction::classify_bash_for_closing(verify_cmd);
-                        if bash_checked {
-                            (st.edited_since_bash, st.last_bash_failed) = (false, false);
-                            st.passed_after_edit |= st.edited_ever;
-                        }
+                    add_bash_ms(st);
+                    if let Some((_, verify_out)) = output.split_once("\n[verify exit 0]\n") {
+                        let (_, bc, bv) = crate::compaction::classify_bash_for_closing(verify_cmd);
+                        if bc { (st.edited_since_bash, st.last_bash_failed) = (false, false); st.passed_after_edit |= st.edited_ever; }
+                        note_verify(st, bv, verify_out, true);
                     } else if output.contains("\n[verify ") && !output.contains("\n[verify skipped:") {
                         (st.edited_since_bash, st.last_bash_failed, st.passed_after_edit) = (false, true, false);
                         self.failures.mark_round_failed();
@@ -791,21 +782,14 @@ impl<'a> ClosingCheck<'a> {
     pub(crate) fn end_round(&mut self, batch_executed: bool, readonly: bool) {
         let round_failed = self.failures.take_round_failed();
         let st = &mut self.st;
-        let round_calls = std::mem::take(&mut st.round_calls);
-        let round_non_inspect = std::mem::take(&mut st.round_non_inspect);
-        let round_edit = std::mem::take(&mut st.round_edit);
-        let round_ok_edit = std::mem::take(&mut st.round_ok_edit);
-        let round_mutated = std::mem::take(&mut st.round_mutated);
-        let round_non_inspect_bash = std::mem::take(&mut st.round_non_inspect_bash);
-        let round_slice_target = st.round_slice_target.take();
-        let round_resets_slice_spin = std::mem::take(&mut st.round_resets_slice_spin);
-        if std::mem::take(&mut st.round_executed) || batch_executed {
+        let r = std::mem::take(&mut st.round);
+        if r.executed || batch_executed {
             st.executed_rounds += 1;
-            let single = !batch_executed && round_calls == 1;
+            let single = !batch_executed && r.calls == 1;
             let specs = [
-                (single && !round_non_inspect, 5, MICRO_STEP_NOTE),
-                (single && round_edit, 5, MICRO_EDIT_NOTE),
-                (single && round_non_inspect_bash, 10, MICRO_BASH_NOTE),
+                (single && !r.non_inspect, 5, MICRO_STEP_NOTE),
+                (single && r.edit, 5, MICRO_EDIT_NOTE),
+                (single && r.non_inspect_bash, 10, MICRO_BASH_NOTE),
             ];
             for ((count, fired), (hit, at, note)) in st.micro.iter_mut().zip(specs) {
                 *count = if hit { count.saturating_add(1) } else { 0 };
@@ -814,7 +798,7 @@ impl<'a> ClosingCheck<'a> {
                     st.pending_notes.push(note.into());
                 }
             }
-            if let Some(target) = (single && !round_resets_slice_spin).then_some(round_slice_target).flatten() {
+            if let Some(target) = (single && !r.resets_slice_spin).then_some(r.slice_target).flatten() {
                 st.slice_spin_streak = if st.slice_spin_target.as_deref() == Some(target.as_str()) {
                     st.slice_spin_streak.saturating_add(1)
                 } else {
@@ -834,7 +818,7 @@ impl<'a> ClosingCheck<'a> {
             } else {
                 (st.slice_spin_target, st.slice_spin_streak) = (None, 0);
             }
-            if round_mutated || round_ok_edit || readonly {
+            if r.mutated || r.ok_edit || readonly {
                 st.consecutive_non_edit_turns = 0;
             } else {
                 st.consecutive_non_edit_turns += 1;
@@ -844,20 +828,21 @@ impl<'a> ClosingCheck<'a> {
                     st.pending_notes.push(EXPLORATION_CONVERGENCE_NOTE.into());
                 }
             }
-            if round_mutated || round_ok_edit {
-                st.post_edit_clean_streak = 0;
+            let clean_verify = r.verify == Some(true)
+                && !readonly
+                && !round_failed
+                && st.edits_this_turn > 0
+                && st.passed_after_edit
+                && !st.edited_since_bash
+                && !st.last_bash_failed;
+            if r.mutated || r.ok_edit {
+                st.post_edit_clean_streak = u8::from(clean_verify);
                 st.post_edit_clean_noted = false;
-            } else if readonly
-                || round_failed
-                || st.edits_this_turn == 0
-                || !st.passed_after_edit
-                || st.edited_since_bash
-                || st.last_bash_failed
-            {
+            } else if !clean_verify {
                 st.post_edit_clean_streak = 0;
             } else {
                 st.post_edit_clean_streak = st.post_edit_clean_streak.saturating_add(1);
-                if st.post_edit_clean_streak >= 2
+                if st.post_edit_clean_streak >= 3
                     && !st.post_edit_clean_noted
                     && st.post_edit_clean_fires < MAX_CLEAN_PASS_CONVERGENCE_FIRES
                 {
@@ -2310,61 +2295,90 @@ mod tests {
     fn post_edit_clean_pass_convergence_fires_once_per_edit_cycle_and_tracks_verify() {
         let root = Path::new("/repo");
 
-        // 1. Never fires before real project edits (including scratch writes under /tmp/openmax-scratch
-        //    or .openmax meta writes) or after edits without a passing check.
+        // 1. 0-edit turns (including scratch writes under /tmp/openmax-scratch) NEVER fire even after 5 passing pytest runs.
         let mut check = ClosingCheck::new(root);
         check.record("write_file", &serde_json::json!({"path": "/tmp/openmax-scratch/trace.asm"}), true, true, "wrote", 0);
         check.end_round(false, false);
         let _ = check.drain_risk_notes();
-        for _ in 0..3 {
-            check.record("bash", &serde_json::json!({"command": "awk 'NR<=50' /tmp/openmax-scratch/trace.asm"}), true, true, "ok", 0);
+        for _ in 0..5 {
+            check.record("bash", &serde_json::json!({"command": "pytest -q"}), true, true, "5 passed in 0.1s", 0);
             check.end_round(false, false);
-            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "scratch writes must not arm CLEAN_PASS_CONVERGENCE_NOTE");
+            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "0-edit turns must never arm CLEAN_PASS_CONVERGENCE_NOTE");
         }
-        for _ in 0..3 {
-            check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-            check.end_round(false, false);
-            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
-        }
+
+        // 2. Edit + passive read-only inspection (`ss -ltnp`, `ls`, `cat`, `nginx -v`, `ps`, `grep`, `git status`, `read_file`, scratch scripts)
+        //    or masked `; echo` / `|| true` / failure-bearing exit-0 output NEVER fires CLEAN_PASS_CONVERGENCE_NOTE.
         check.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "edited", 0);
         check.end_round(false, false);
         let _ = check.drain_risk_notes();
-        for _ in 0..2 {
+        for (cmd, out) in [
+            ("ss -ltnp", "LISTEN 0 128 0.0.0.0:80"),
+            ("ls -la", "src\nCargo.toml"),
+            ("cat src/lib.rs", "fn main() {}"),
+            ("nginx -v", "nginx version: nginx/1.24.0"),
+            ("ps aux", "root 1 nginx"),
+            ("grep fn src/lib.rs", "fn main()"),
+            ("git status", "clean"),
+            ("python /tmp/openmax-scratch/validate.py", "ratio std/mean 0.009"),
+            ("pytest -q; echo done", "done"),
+            ("pytest -q || true", "ok"),
+            ("pytest -q", "FAILED tests/test_a.py::test_x\n1 failed, 2 passed"),
+            ("pytest -q", "Traceback (most recent call last):\nAssertionError: mismatch"),
+        ] {
+            check.record("bash", &serde_json::json!({"command": cmd}), true, true, out, 0);
+            check.end_round(false, false);
+            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "must not fire after {cmd}");
+        }
+        for _ in 0..3 {
             check.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 x\n", 0);
             check.end_round(false, false);
-            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "no check passed yet");
+            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "read_file must not increment clean verify streak");
         }
 
-        // 2. Edit -> clean check (round 1) -> clean read/check (round 2) fires once; round 3 stays silent.
-        check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+        // 3. Edit + 2 passing pytest runs does NOT fire yet; 3rd consecutive clean verification fires once; 4th stays silent.
+        //    Normal passing cargo test output ("0 failed") and test names like `test_error_case` must NOT false-positive.
+        check.record("bash", &serde_json::json!({"command": "pytest -q"}), true, true, "test_error_case PASSED\n5 passed in 0.1s", 0);
         check.end_round(false, false);
-        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "round 1 after edit");
-        check.record("bash", &serde_json::json!({"command": "git status"}), true, true, "clean", 0);
+        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "round 1 of 3");
+        check.record("bash", &serde_json::json!({"command": "pytest -v"}), true, true, "test_failed_login PASSED\n5 passed", 0);
         check.end_round(false, false);
-        assert!(check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string()), "fires on 2nd clean round");
-        check.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 x\n", 0);
+        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "round 2 of 3 must not fire yet");
+        check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "test result: ok. 12 passed; 0 failed; 0 ignored", 0);
+        check.end_round(false, false);
+        assert!(check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string()), "fires on 3rd consecutive clean verification");
+        check.record("bash", &serde_json::json!({"command": "pytest -q"}), true, true, "5 passed", 0);
         check.end_round(false, false);
         assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "1-shot per edit cycle");
 
-        // 3. New edit starts a fresh edit cycle; failure resets streak; next 2 clean rounds fire once.
+        // 4. New edit starts a fresh cycle; interleaved inspection (`ls`) and failures reset streak; next 3 consecutive clean verify runs fire once.
         check.record("edit_file", &serde_json::json!({"files": [{"path": "src/a.rs"}, {"path": "src/b.rs"}]}), true, true, "edited", 0);
         check.end_round(false, false);
         let _ = check.drain_risk_notes();
-        check.record("bash", &serde_json::json!({"commands": ["cargo test", "cargo clippy"]}), true, true, "ok", 0);
+        for _ in 0..2 {
+            check.record("bash", &serde_json::json!({"commands": ["cargo test", "cargo clippy"]}), true, true, "ok", 0);
+            check.end_round(false, false);
+            assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
+        }
+        // Passive inspection breaks consecutive verification streak.
+        check.record("bash", &serde_json::json!({"command": "ls"}), true, true, "src", 0);
         check.end_round(false, false);
         assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
+        check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+        check.end_round(false, false);
+        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "streak reset by ls");
         // Failure breaks streak.
         check.record("bash", &serde_json::json!({"command": "cargo test --extra"}), true, false, "exit code 1\nerr", 0);
         check.end_round(false, false);
         assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
-        // Two clean rounds after fixing/re-verifying fire once.
-        check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-        check.end_round(false, false);
-        assert!(!check.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
-        check.end_round(true, false); // clean parallel readonly batch
-        assert!(check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string()));
+        // 3 consecutive clean verification runs fire once.
+        for round in 1..=3 {
+            check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+            check.end_round(false, false);
+            assert_eq!(check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string()), round == 3, "round {round}");
+        }
 
-        // 4. Inline verify on edit_file satisfies closing check on exit 0 and flags failure on non-zero exit.
+        // 5. Inline verify on edit_file satisfies closing check on exit 0, counts as clean verify #1 when genuine,
+        //    ignores non-verify inline commands (`ls`), and flags failure on non-zero exit.
         let mut inline = ClosingCheck::new(root);
         for _ in 0..3 {
             inline.record(
@@ -2376,8 +2390,15 @@ mod tests {
                 0,
             );
             inline.end_round(false, false);
+            assert!(!inline.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "each edit resets cycle to streak 1");
         }
         assert!(inline.note_if_due(3, 10, false).is_none(), "inline verify exit 0 satisfies closing check");
+        inline.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+        inline.end_round(false, false);
+        assert!(!inline.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE), "streak 2 of 3");
+        inline.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+        inline.end_round(false, false);
+        assert!(inline.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string()), "inline verify + 2 clean runs = 3");
         inline.record(
             "edit_file",
             &serde_json::json!({"path": "src/lib.rs", "verify": "cargo test"}),
@@ -2390,26 +2411,25 @@ mod tests {
         let due = inline.note_if_due(4, 10, false).expect("failed inline verify triggers closing check");
         assert!(due.contains("last bash command failed"), "{due}");
 
-        // 5. Readonly mode suppresses the convergence note, and total fires cap at MAX_CLEAN_PASS_CONVERGENCE_FIRES per turn.
+        // 6. Readonly mode suppresses the convergence note, and total fires cap at MAX_CLEAN_PASS_CONVERGENCE_FIRES per turn.
         for cycle in 3..=5 {
             check.record("edit_file", &serde_json::json!({"path": format!("src/f{cycle}.rs")}), true, true, "edited", 0);
             check.end_round(false, false);
             let _ = check.drain_risk_notes();
-            check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-            check.end_round(false, false);
-            let _ = check.drain_risk_notes();
-            check.record("bash", &serde_json::json!({"command": "git status"}), true, true, "clean", 0);
-            check.end_round(false, false);
-            let fired = check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string());
-            assert_eq!(fired, cycle == 3, "cycle {cycle} (cap {MAX_CLEAN_PASS_CONVERGENCE_FIRES})");
+            for step in 1..=3 {
+                check.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+                check.end_round(false, false);
+                let fired = check.drain_risk_notes().contains(&CLEAN_PASS_CONVERGENCE_NOTE.to_string());
+                assert_eq!(fired, cycle == 3 && step == 3, "cycle {cycle} step {step} (cap {MAX_CLEAN_PASS_CONVERGENCE_FIRES})");
+            }
         }
         let mut ro = ClosingCheck::new(root);
         ro.record("edit_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "ok", 0);
         ro.end_round(false, false);
-        ro.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
-        ro.end_round(false, false);
-        ro.record("read_file", &serde_json::json!({"path": "src/lib.rs"}), true, true, "1 x\n", 0);
-        ro.end_round(false, true);
-        assert!(!ro.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
+        for _ in 0..3 {
+            ro.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+            ro.end_round(false, true);
+            assert!(!ro.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
+        }
     }
 }

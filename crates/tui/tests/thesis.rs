@@ -782,12 +782,17 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // obs-prune, capped at 2) and raising the flat-priced large-window (>= 256k)
     // destructive cliff floor to 150k add 42 net lines over 42,382, raising the
     // baseline and ceiling to 42,424.
-    const BASELINE: usize = 42_424;
+    // Tightening `CLEAN_PASS_CONVERGENCE_NOTE` to require 3 consecutive clean
+    // unmasked verification rounds (rejecting passive read-only inspection,
+    // masked `;`/`||`/`|` checks, and failure-bearing output) and raising
+    // `LOW_EFFORT_FIRST_ASK_CAP` to 12,288 add 28 net lines over 42,424, raising
+    // the baseline and ceiling to 42,452.
+    const BASELINE: usize = 42_452;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 42_424;
+    const CEILING: usize = 42_452;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

@@ -1400,15 +1400,18 @@ fn prog_and_args(words: &[String]) -> Option<(&str, &[String])> {
     Some((prog.rsplit('/').next().unwrap_or(prog), &words[i + 1..]))
 }
 
-fn git_subcommand(args: &[String]) -> Option<&str> {
+fn first_sub<'a>(args: &'a [String], valued: &str) -> Option<(&'a str, &'a [String])> {
     let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") { i += 2; continue; }
-        if a.starts_with('-') { i += 1; continue; }
-        return Some(a);
+    while let Some(a) = args.get(i).map(String::as_str) {
+        if in_word_list(valued, a) { i += 2; continue; }
+        if a.starts_with('-') || a.starts_with('+') { i += 1; continue; }
+        return Some((a, &args[i + 1..]));
     }
     None
+}
+
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    first_sub(args, "-C -c --git-dir --work-tree").map(|(s, _)| s)
 }
 
 fn in_word_list(list: &str, word: &str) -> bool {
@@ -1586,66 +1589,77 @@ fn split_heredoc_lines(cmd: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Classify a passing bash command for `ClosingCheck`: returns
-/// `(edited_workspace, checked_after_last_edit)`.
-pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool) {
-    if is_inspect_cmd(cmd, false) {
-        return (false, false);
+fn set_opt(a: &[String], pre: &str, ch: char, opt: &str) -> bool {
+    a.iter().enumerate().any(|(i, x)| {
+        x.strip_prefix(pre).is_some_and(|s| {
+            !s.starts_with('-') && (s.contains(ch) || (s.ends_with('o') && a.get(i + 1).is_some_and(|v| v == opt)))
+        })
+    })
+}
+
+fn is_verify_seg(p: &str, a: &[String]) -> bool {
+    const DIR: &str = "pytest py.test ctest tox nox jest vitest mocha ava tap playwright cypress rspec minitest phpunit mypy pyright flake8 pylint tsc shellcheck hadolint ruff eslint biome make gmake cmake ninja rustc gcc g++ clang clang++ cc javac";
+    const SUB: &str = "test t check c clippy build b nextest bench vet lint typecheck compile verify";
+    const PY: &str = "pytest unittest mypy pyright ruff flake8 pylint compileall doctest";
+    let has = |l| a.iter().any(|x| in_word_list(l, x));
+    let s = first_sub(a, "-C --manifest-path --target-dir --color --prefix --cwd --dir --directory --project --python");
+    if has("-V --version -h --help") { return false; }
+    if in_word_list(DIR, p) { return !has("--fix --write clean install uninstall"); }
+    if in_word_list("cargo go dotnet zig swift mix deno npm yarn pnpm bun", p) {
+        return s.is_some_and(|(k, r)| in_word_list(SUB, k) || (k == "run" && in_word_list("npm yarn pnpm bun", p) && r.first().is_some_and(|x| !in_word_list("install setup prepare format fmt", x))));
     }
-    let (mut edited, mut checked) = (false, false);
-    let (mut pending_op, mut in_or_fallback, mut pipe_is_build_test) = (ShellOp::Start, false, false);
+    if in_word_list("npx bunx uv poetry pipenv pdm hatch bundle", p) {
+        let i = if matches!(p, "npx" | "bunx") { first_sub(a, "-p --package -c") } else { s.filter(|(k, _)| *k == if p == "bundle" { "exec" } else { "run" }).and_then(|(_, r)| first_sub(r, "--extra --with --python -p")) };
+        return i.is_some_and(|(q, r)| is_verify_seg(q.rsplit('/').next().unwrap_or(q), r));
+    }
+    (matches!(p, "python" | "python3") && a.windows(2).any(|w| w[0] == "-m" && in_word_list(PY, &w[1])))
+        || (p == "node" && has("--test"))
+        || (in_word_list("mvn mvnw gradle gradlew", p) && a.iter().any(|x| in_word_list(SUB, x.rsplit(':').next().unwrap_or(""))))
+}
+
+/// Classify a passing bash command for `ClosingCheck`: returns
+/// `(edited_workspace, checked_after_last_edit, clean_verify_after_last_edit)`.
+pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool, bool) {
+    if is_inspect_cmd(cmd, false) { return (false, false, false); }
+    let (mut edited, mut checked, mut verify, mut pending_op, mut in_or, mut pipe_bt) = (false, false, false, ShellOp::Start, false, false);
+    let (mut errexit, mut pipefail, mut masked, mut unguarded, mut pipe_v) = (false, false, is_non_failfast_check(cmd), false, false);
     for (line, body) in split_heredoc_lines(cmd) {
-        let line_trimmed = line.trim();
-        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
-            continue;
-        }
+        if line.trim().is_empty() || line.trim_start().starts_with('#') { continue; }
         let (segs, next_op) = split_shell_ops(&line, pending_op);
         pending_op = next_op;
         for (op, raw, unq) in segs {
             match op {
-                ShellOp::Start | ShellOp::Seq => {
-                    in_or_fallback = false;
-                    pipe_is_build_test = false;
-                }
-                ShellOp::Or => {
-                    in_or_fallback = true;
-                    pipe_is_build_test = false;
-                }
-                ShellOp::And => {
-                    pipe_is_build_test = false;
-                }
-                ShellOp::Pipe => {}
+                ShellOp::Start | ShellOp::Seq => (in_or, pipe_bt, pipe_v) = (false, false, false),
+                ShellOp::Or => (in_or, pipe_bt, pipe_v) = (true, false, false),
+                ShellOp::And => (pipe_bt, pipe_v) = (false, false),
+                ShellOp::Pipe => masked |= pipe_v && !pipefail,
             }
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            if raw.trim().is_empty() || raw.trim_start().starts_with('#') { continue; }
+            masked |= matches!(op, ShellOp::Start | ShellOp::Seq) && unguarded && !errexit;
+            let (words, _) = parse_shell_segment(&raw);
+            let pa = prog_and_args(&words);
+            if let Some(("set", a)) = pa {
+                errexit = (errexit || set_opt(a, "-", 'e', "errexit")) && !set_opt(a, "+", 'e', "errexit");
+                pipefail = (pipefail || set_opt(a, "-", '\0', "pipefail")) && !set_opt(a, "+", '\0', "pipefail");
                 continue;
             }
-            let (words, _) = parse_shell_segment(&raw);
-            let prog = prog_and_args(&words).map(|(p, _)| p);
-            let build_test = is_build_or_test_cmd(&raw);
-            let piped_log_tee = op == ShellOp::Pipe && pipe_is_build_test && prog == Some("tee");
-            pipe_is_build_test |= build_test;
-            let seg_edits = if build_test {
-                // Build/test commands redirecting output (`cargo test > test.log`,
-                // `pytest 2>&1 > out.log`) capture logs rather than editing source.
-                segment_writes_workspace(&raw, &unq, &body, false, false)
-            } else if piped_log_tee {
-                // `cargo test 2>&1 | tee test.log` captures test output rather than editing source.
-                false
-            } else {
-                segment_writes_workspace(&raw, &unq, &body, false, true)
-            };
+            let bt = is_build_or_test_cmd(&raw);
+            let seg_edits = !(op == ShellOp::Pipe && pipe_bt && pa.map(|(p, _)| p) == Some("tee")) && segment_writes_workspace(&raw, &unq, &body, false, !bt);
+            pipe_bt |= bt;
             if seg_edits {
-                edited = true;
-                checked = false;
-            } else if !in_or_fallback && !is_inspect_cmd(&raw, false) {
-                // Segments in a `||` fallback branch may have been skipped when the
-                // preceding command exited 0, so they cannot mark edits as verified.
-                checked = true;
+                (edited, checked, verify, unguarded, pipe_v) = (true, false, false, false, false);
+            } else if in_or {
+                let ff = pa.is_some_and(|(p, a)| matches!(p, "exit" | "return") && a.first().map(String::as_str) != Some("0"));
+                if verify { unguarded &= !ff; masked |= !ff; }
+            } else {
+                checked |= !is_inspect_cmd(&raw, false);
+                if !is_inspect_cmd(&raw, true) && pa.is_some_and(|(p, a)| is_verify_seg(p, a)) {
+                    (verify, unguarded, pipe_v) = (true, true, true);
+                }
             }
         }
     }
-    (edited, checked)
+    (edited, checked, verify && !masked)
 }
 
 /// True when every shell segment is read-only listing/viewing (`include_search` adds `rg`/`grep`/`nl`/`less`/`more`/`sed -n`).
@@ -1692,20 +1706,17 @@ pub(crate) fn is_non_failfast_check(cmd: &str) -> bool {
     let clauses = split_unquoted(cmd, ";");
     if clauses.len() < 2 { return false; }
     let mut saw_cmp = false;
-    let has_flag = |args: &[String], ch: char| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(ch));
     for clause in clauses {
         let (mut clause_cmp, mut clause_guarded) = (false, false);
         for (or_idx, branch) in split_unquoted(clause, "||").into_iter().enumerate() {
             for (raw, _) in split_shell_segments(branch) {
                 let (words, _) = parse_shell_segment(&raw);
                 let Some((prog, args)) = prog_and_args(&words) else { continue };
-                if prog == "set" && (has_flag(args, 'e') || args.windows(2).any(|w| w[0] == "-o" && w[1] == "errexit")) {
-                    return false;
-                }
+                if prog == "set" && set_opt(args, "-", 'e', "errexit") { return false; }
                 if saw_cmp && matches!(prog, "echo" | "printf") { return true; }
                 clause_guarded |= or_idx > 0 && matches!(prog, "exit" | "return");
                 clause_cmp |= matches!(prog, "diff" | "cmp")
-                    || (prog == "grep" && (has_flag(args, 'q') || args.iter().any(|a| a == "--quiet" || a == "--silent")));
+                    || (prog == "grep" && (set_opt(args, "-", 'q', "\0") || args.iter().any(|a| a == "--quiet" || a == "--silent")));
             }
         }
         saw_cmp |= clause_cmp && !clause_guarded;
@@ -1715,50 +1726,40 @@ pub(crate) fn is_non_failfast_check(cmd: &str) -> bool {
 
 /// True when a shell command contains a foreground `sleep` of 30 seconds or longer.
 pub(crate) fn has_long_sleep_cmd(cmd: &str) -> bool {
-    let parse_secs = |arg: &str| -> Option<f64> {
-        let (num, mult) = match arg.as_bytes().last() {
-            Some(b's') => (&arg[..arg.len() - 1], 1.0),
-            Some(b'm') => (&arg[..arg.len() - 1], 60.0),
-            Some(b'h') => (&arg[..arg.len() - 1], 3600.0),
-            Some(b'd') => (&arg[..arg.len() - 1], 86400.0),
-            _ => (arg, 1.0),
+    let parse_secs = |a: &str| -> Option<f64> {
+        let (n, m) = match a.as_bytes().last() {
+            Some(b's') => (1, 1.0),
+            Some(b'm') => (1, 60.0),
+            Some(b'h') => (1, 3600.0),
+            Some(b'd') => (1, 86400.0),
+            _ => (0, 1.0),
         };
-        num.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v * mult)
+        a[..a.len() - n].parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v * m)
     };
-    for (line, _) in split_heredoc_lines(cmd) {
-        for (raw, _) in split_shell_segments(&line) {
-            let t = raw.trim();
-            if t.is_empty() || t.starts_with('#') { continue; }
+    split_heredoc_lines(cmd).into_iter().any(|(line, _)| {
+        split_shell_segments(&line).into_iter().any(|(raw, _)| {
+            if raw.trim().is_empty() || raw.trim_start().starts_with('#') { return false; }
             let (words, _) = parse_shell_segment(&raw);
-            let skip = words.iter().take_while(|w| matches!(w.as_str(), "do" | "then" | "else" | "if" | "while" | "until" | "!" | "{")).count();
-            let Some((prog, args)) = prog_and_args(&words[skip..]) else { continue };
-            if prog == "sleep" && !args.is_empty() && args.last().map(String::as_str) != Some("&") {
-                let mut total = 0.0;
-                let mut ok = true;
-                for a in args {
-                    match parse_secs(a) { Some(s) => total += s, None => { ok = false; break; } }
-                }
-                if ok && total >= 30.0 { return true; }
-            }
-        }
-    }
-    false
+            let skip = words.iter().take_while(|w| in_word_list("do then else if while until ! {", w)).count();
+            prog_and_args(&words[skip..]).is_some_and(|(p, a)| {
+                p == "sleep" && !a.is_empty() && a.last().map(String::as_str) != Some("&")
+                    && a.iter().try_fold(0.0, |t, x| parse_secs(x).map(|s| t + s)).is_some_and(|t| t >= 30.0)
+            })
+        })
+    })
 }
 
 pub(crate) fn is_build_or_test_cmd(cmd: &str) -> bool {
     const BUILD_PROGS: &str = "cargo rustc make cmake ninja npm yarn pnpm bun pytest go mvn gradle pip pip3 uv poetry docker gcc g++ clang cc ctest tox";
     const PY_MODS: &str = "pytest unittest pip build venv";
-    for (raw, _) in split_shell_segments(cmd) {
+    split_shell_segments(cmd).into_iter().any(|(raw, _)| {
         let (words, _) = parse_shell_segment(&raw);
-        let Some((prog, args)) = prog_and_args(&words) else { continue };
-        if in_word_list(BUILD_PROGS, prog)
-            || (matches!(prog, "python" | "python3") && args.windows(2).any(|w| w[0] == "-m" && in_word_list(PY_MODS, &w[1])))
-            || (prog == "node" && raw.contains("--test"))
-        {
-            return true;
-        }
-    }
-    false
+        prog_and_args(&words).is_some_and(|(p, a)| {
+            in_word_list(BUILD_PROGS, p)
+                || (matches!(p, "python" | "python3") && a.windows(2).any(|w| w[0] == "-m" && in_word_list(PY_MODS, &w[1])))
+                || (p == "node" && raw.contains("--test"))
+        })
+    })
 }
 
 fn is_clean_check_cmd(cmd: &str) -> bool {
@@ -1779,14 +1780,9 @@ fn is_clean_check_cmd(cmd: &str) -> bool {
 /// the same file without editing or running tests).
 /// True when `path` targets the harness-scoped scratch/check temp directories rather than project files.
 pub(crate) fn is_scoped_scratch_path(path: &str) -> bool {
-    let p = Path::new(path.trim());
-    let tmp = std::env::temp_dir();
-    p.starts_with("/tmp/openmax-scratch")
-        || p.starts_with("/tmp/openmax-check")
-        || p.starts_with("/var/tmp/openmax-scratch")
-        || p.starts_with("/var/tmp/openmax-check")
-        || p.starts_with(tmp.join("openmax-scratch"))
-        || p.starts_with(tmp.join("openmax-check"))
+    let (p, t) = (Path::new(path.trim()), std::env::temp_dir());
+    let hit = |r: &Path| p.starts_with(r.join("openmax-scratch")) || p.starts_with(r.join("openmax-check"));
+    hit(Path::new("/tmp")) || hit(Path::new("/var/tmp")) || hit(&t)
 }
 
 fn is_scratch_only_edit(args: &Value) -> bool {
@@ -1794,7 +1790,7 @@ fn is_scratch_only_edit(args: &Value) -> bool {
     !paths.is_empty() && paths.iter().all(|p| is_scoped_scratch_path(p))
 }
 
-fn target_basename(raw: &str) -> Option<String> {
+pub(crate) fn target_basename(raw: &str) -> Option<String> {
     let cleaned = raw.trim().trim_matches(|c| matches!(c, '\'' | '"')).trim_end_matches('/');
     if cleaned.is_empty() || matches!(cleaned, "-" | "." | "..") {
         return None;
@@ -4617,8 +4613,8 @@ pub(crate) mod tests {
         assert!(!is_readonly_tool_call("bash", r#"{"command":"git commit -m 'save work'"}"#));
         assert!(!classify_bash_for_closing("git commit -m 'save work'").0);
         assert!(!classify_bash_for_closing("git add -A && git commit -m 'save work'").0);
-        assert_eq!(classify_bash_for_closing("cargo test && git commit -m 'save work'"), (false, true));
-        assert_eq!(classify_bash_for_closing("git apply fix.patch"), (true, false));
+        assert_eq!(classify_bash_for_closing("cargo test && git commit -m 'save work'"), (false, true, true));
+        assert_eq!(classify_bash_for_closing("git apply fix.patch"), (true, false, false));
         for real_edit in [
             "echo hi > out.txt",
             "echo 'x=1' > app.py",
@@ -4658,18 +4654,20 @@ pub(crate) mod tests {
 
     #[test]
     fn classify_bash_for_closing_handles_test_logs_and_or_short_circuit() {
-        // Saved build/test logs count as checks rather than unverified workspace edits.
-        for log_check in [
-            "cargo test > test.log",
-            "pytest 2>&1 > out.log",
-            "python3 -m pytest > pytest.log 2>&1",
-            "cargo test 2>&1 | tee test.log",
-            "cargo test > test.log && cat test.log",
+        // Saved build/test logs count as checks rather than unverified workspace edits;
+        // unpiped logs are clean verifications while `| tee` requires `pipefail`.
+        for (log_check, clean_verify) in [
+            ("cargo test > test.log", true),
+            ("pytest 2>&1 > out.log", true),
+            ("python3 -m pytest > pytest.log 2>&1", true),
+            ("cargo test 2>&1 | tee test.log", false),
+            ("set -o pipefail; cargo test 2>&1 | tee test.log", true),
+            ("cargo test > test.log && cat test.log", true),
         ] {
-            assert_eq!(classify_bash_for_closing(log_check), (false, true), "saved test log should be a check: {log_check}");
+            assert_eq!(classify_bash_for_closing(log_check), (false, true, clean_verify), "saved test log: {log_check}");
         }
-        assert_eq!(classify_bash_for_closing("sed -i 's/old/new/' a.py && cargo test > test.log"), (true, true));
-        assert_eq!(classify_bash_for_closing("cargo test > test.log && sed -i 's/old/new/' a.py"), (true, false));
+        assert_eq!(classify_bash_for_closing("sed -i 's/old/new/' a.py && cargo test > test.log"), (true, true, true));
+        assert_eq!(classify_bash_for_closing("cargo test > test.log && sed -i 's/old/new/' a.py"), (true, false, false));
 
         // Non-build/test redirects still count as workspace edits.
         for edit_redirect in [
@@ -4677,7 +4675,7 @@ pub(crate) mod tests {
             "cat <<'EOF' > a.py\nx = 1\nEOF",
             "echo foo | tee app.py",
         ] {
-            assert_eq!(classify_bash_for_closing(edit_redirect), (true, false), "redirect write must stay edit: {edit_redirect}");
+            assert_eq!(classify_bash_for_closing(edit_redirect), (true, false, false), "redirect write must stay edit: {edit_redirect}");
         }
 
         // Segments after `||` may be skipped when the preceding command succeeds, so they do not verify edits.
@@ -4688,9 +4686,9 @@ pub(crate) mod tests {
             "sed -i 's/old/new/' a.py ||\npytest",
             "pytest || sed -i 's/old/new/' a.py",
         ] {
-            assert_eq!(classify_bash_for_closing(skipped_check), (true, false), "|| branch must not mark verified: {skipped_check}");
+            assert_eq!(classify_bash_for_closing(skipped_check), (true, false, false), "|| branch must not mark verified: {skipped_check}");
         }
-        assert_eq!(classify_bash_for_closing("cat a.py || pytest"), (false, false));
+        assert_eq!(classify_bash_for_closing("cat a.py || pytest"), (false, false, false));
 
         // Sequential or `&&` checks after an edit still mark verified.
         for verified in [
@@ -4698,7 +4696,45 @@ pub(crate) mod tests {
             "sed -i 's/old/new/' a.py || true; pytest",
             "sed -i 's/old/new/' a.py || true\npytest",
         ] {
-            assert_eq!(classify_bash_for_closing(verified), (true, true), "unconditional check must verify: {verified}");
+            assert_eq!(classify_bash_for_closing(verified), (true, true, true), "unconditional check must verify: {verified}");
+        }
+
+        // Passive inspection, version probes, scratch scripts, and masked verification commands
+        // must never set clean_verify (3rd tuple element).
+        for not_clean_verify in [
+            "ls -la",
+            "cat src/lib.rs",
+            "ss -ltnp",
+            "ps aux",
+            "nginx -v",
+            "pytest --version",
+            "cargo --version",
+            "grep foo src/lib.rs",
+            "python /tmp/openmax-scratch/validate.py",
+            "uv run echo pytest",
+            "uv add pytest",
+            "pytest; echo done",
+            "pytest\necho done",
+            "pytest || true",
+            "pytest || echo fail",
+            "pytest | tail -n 10",
+            "diff a b; echo ok; pytest",
+        ] {
+            assert!(!classify_bash_for_closing(not_clean_verify).2, "must not be clean_verify: {not_clean_verify}");
+        }
+        for clean_verify in [
+            "pytest -v",
+            "python3 -m unittest discover",
+            "cargo +1.97.0 test --workspace",
+            "uv run pytest -q",
+            "set -e; pytest; echo done",
+            "set -o pipefail; pytest | tail -n 10",
+            "pytest || exit 1",
+            "pytest && echo ok",
+            "npm test",
+            "npx vitest run",
+        ] {
+            assert_eq!(classify_bash_for_closing(clean_verify), (false, true, true), "expected clean_verify: {clean_verify}");
         }
     }
 
