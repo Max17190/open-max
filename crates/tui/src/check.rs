@@ -88,20 +88,21 @@ const CLEAN_VERIFIED_MAX_CUTS: usize = 1;
 /// so a surgical fix never turns into an unbounded rewrite spiral.
 const HANDBACK_MAX_REQUESTS: usize = 8;
 const REVERIFY_MAX_REQUESTS: usize = 8;
-/// Cumulative output-token budget across author hand-back turns (`16_384`), plus
-/// the pinned per-request `max_tokens` ceiling (distinct from
+/// Cumulative output-token budget across author hand-back turns (`32_768`), plus
+/// the pinned per-request `max_tokens` ceilings (distinct from
 /// `Settings::default().max_tokens == 4_096` so `providers::reply_asks` stays
-/// pinned and prevents 24k+ per-request runaway hand-back output).
-const HANDBACK_MAX_OUTPUT_TOKENS: u64 = 16_384;
+/// pinned while giving reasoning models headroom to finish verified fixes).
+const HANDBACK_MAX_OUTPUT_TOKENS: u64 = 32_768;
 const HANDBACK_MAX_TOKENS: usize = HANDBACK_MAX_OUTPUT_TOKENS as usize;
+const HANDBACK_LOW_MAX_TOKENS: usize = 16_384;
 /// Character caps for the last author verification summary shown to the checker.
 const LAST_CHECK_CMD_CHARS: usize = 200;
 const LAST_CHECK_OUTPUT_CHARS: usize = 600;
-/// Pinned `max_tokens` caps for the checker session. Both `8_192` and `12_288`
+/// Pinned `max_tokens` caps for the checker session. Both `12_288` caps
 /// stay distinct from `Settings::default().max_tokens == 4_096` so
 /// `providers::reply_asks` stays pinned while giving checker turns enough
 /// headroom for thorough verification scripts without Turn-1 reply cuts.
-const CHECKER_MAX_TOKENS_LOW: usize = 8_192;
+const CHECKER_MAX_TOKENS_LOW: usize = 12_288;
 const CHECKER_MAX_TOKENS_MEDIUM: usize = 12_288;
 /// How long the harness lets an objection's command run, and how long a
 /// read-only git inspection command may run before its process group is killed.
@@ -3391,6 +3392,7 @@ enum ScriptOutcome {
     Writes,
     ShellResult { edited: bool, checked: bool, masked: bool },
     ReadOnly,
+    InspectOnly,
     Unverifiable,
 }
 
@@ -3542,6 +3544,340 @@ fn read_script_bounded(path: &Path) -> Option<(String, bool)> {
 }
 
 #[cold]
+fn strip_script_comments_and_strings(interp: &str, code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let is_js = interp == "node";
+    let is_py = interp == "python";
+    let is_sh = interp == "sh";
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_js && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if is_js && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        if !is_js && b == b'#' {
+            let is_comment = if is_sh || interp == "perl" {
+                i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(')
+            } else {
+                true
+            };
+            if is_comment {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if is_py
+            && (b == b'\'' || b == b'"')
+            && bytes.get(i + 1) == Some(&b)
+            && bytes.get(i + 2) == Some(&b)
+        {
+            let q = b;
+            i += 3;
+            let mut had_chars = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    had_chars = true;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q && bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
+                    i += 3;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                had_chars = true;
+                i += 1;
+            }
+            out.push_str(if had_chars { "\"_\"" } else { "\"\"" });
+            continue;
+        }
+        if b == b'\'' || b == b'"' || (is_js && b == b'`') {
+            let q = b;
+            let esc_allowed = !(is_sh && q == b'\'');
+            let multiline = q == b'`' || is_sh;
+            i += 1;
+            let mut had_chars = false;
+            while i < bytes.len() {
+                if esc_allowed && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    had_chars = true;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    if !multiline {
+                        i += 1;
+                        break;
+                    }
+                }
+                had_chars = true;
+                i += 1;
+            }
+            out.push_str(if had_chars { "\"_\"" } else { "\"\"" });
+            continue;
+        }
+        if b.is_ascii() {
+            out.push(b as char);
+            i += 1;
+        } else if let Some(ch) = code[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+#[cold]
+fn has_nonzero_exit_call(stripped: &str, call: &str) -> bool {
+    let bytes = stripped.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    stripped.match_indices(call).any(|(pos, _)| {
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            return false;
+        }
+        let mut i = pos + call.len();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'(') {
+            return false;
+        }
+        let arg_start = i + 1;
+        let mut depth = 1usize;
+        i = arg_start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            if depth > 0 {
+                i += 1;
+            }
+        }
+        let arg = stripped[arg_start..i].trim();
+        !arg.is_empty() && !matches!(arg, "0" | "None" | "False" | "false" | "undefined" | "null")
+    })
+}
+
+#[cold]
+fn has_nonzero_bare_exit(stripped: &str) -> bool {
+    let bytes = stripped.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    stripped.match_indices("exit").any(|(pos, _)| {
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            return false;
+        }
+        let rest = &stripped[pos + 4..];
+        if !rest.starts_with([' ', '\t']) {
+            return false;
+        }
+        let stmt = rest
+            .split([';', '\n', '\r', '|', '&', ')'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        !stmt.is_empty() && stmt != "0"
+    })
+}
+
+#[cold]
+fn has_call_with_prefix(stripped: &str, prefix: &str, require_upper_after: bool) -> bool {
+    let bytes = stripped.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    stripped.match_indices(prefix).any(|(pos, _)| {
+        if !prefix.starts_with('.') && pos > 0 && is_ident(bytes[pos - 1]) {
+            return false;
+        }
+        let mut i = pos + prefix.len();
+        if require_upper_after && !bytes.get(i).is_some_and(u8::is_ascii_uppercase) {
+            return false;
+        }
+        while i < bytes.len() && is_ident(bytes[i]) {
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        bytes.get(i) == Some(&b'(')
+    })
+}
+
+#[cold]
+fn script_has_assertion(interp: &str, code: &str) -> bool {
+    let stripped = strip_script_comments_and_strings(interp, code);
+    let bytes = stripped.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let has_call = |callee: &str| {
+        stripped.match_indices(callee).any(|(pos, _)| {
+            if pos > 0 && is_ident(bytes[pos - 1]) {
+                return false;
+            }
+            let mut i = pos + callee.len();
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            bytes.get(i) == Some(&b'(')
+        })
+    };
+    let has_kw_delim = |kw: &str, allow_paren: bool| {
+        stripped.match_indices(kw).any(|(pos, _)| {
+            let left_ok = pos == 0 || !is_ident(bytes[pos - 1]);
+            let right_ok = bytes.get(pos + kw.len()).is_some_and(|&c| {
+                matches!(c, b' ' | b'\t') || (allow_paren && c == b'(')
+            });
+            left_ok && right_ok
+        })
+    };
+    match interp {
+        "python" => {
+            has_kw_delim("assert", true)
+                || has_kw_delim("raise", true)
+                || has_nonzero_exit_call(&stripped, "sys.exit")
+                || has_call("pytest.main")
+                || has_call("pytest.fail")
+                || has_call("pytest.raises")
+                || has_call("unittest.main")
+                || has_call_with_prefix(&stripped, ".assert", true)
+                || has_call_with_prefix(&stripped, "assert_", false)
+                || has_call_with_prefix(&stripped, "np.testing.assert", false)
+                || has_call_with_prefix(&stripped, "numpy.testing.assert", false)
+                || has_call_with_prefix(&stripped, "torch.testing.assert", false)
+        }
+        "node" => {
+            has_call("assert")
+                || has_call_with_prefix(&stripped, "assert.", false)
+                || has_nonzero_exit_call(&stripped, "process.exit")
+                || has_kw_delim("throw", true)
+                || has_call("expect")
+        }
+        "sh" => {
+            let has_set_e = stripped.lines().any(|line| {
+                line.split([';', '&', '|']).any(|seg| {
+                    let toks: Vec<&str> = seg.split_whitespace().collect();
+                    toks.first() == Some(&"set")
+                        && (toks[1..].iter().any(|t| t.starts_with('-') && !t.starts_with("--") && t[1..].contains('e'))
+                            || toks[1..].windows(2).any(|w| w[0] == "-o" && w[1] == "errexit"))
+                })
+            });
+            let has_bracket = |tok: &str| {
+                stripped.match_indices(tok).any(|(pos, _)| {
+                    pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b'!')
+                })
+            };
+            has_set_e
+                || has_nonzero_bare_exit(&stripped)
+                || has_kw_delim("test", false)
+                || has_bracket("[ ")
+                || has_bracket("[[ ")
+                || has_kw_delim("cmp", false)
+                || has_kw_delim("diff", false)
+                || stripped.contains("|| ")
+        }
+        "ruby" | "perl" => {
+            has_kw_delim("raise", true)
+                || has_kw_delim("die", true)
+                || has_nonzero_exit_call(&stripped, "exit")
+                || has_nonzero_bare_exit(&stripped)
+                || has_kw_delim("assert", true)
+                || has_call_with_prefix(&stripped, "assert_", false)
+                || has_kw_delim("fail", true)
+                || stripped.match_indices("assert_").any(|(pos, _)| {
+                    if pos > 0 && is_ident(bytes[pos - 1]) {
+                        return false;
+                    }
+                    let mut i = pos + 7;
+                    while i < bytes.len() && is_ident(bytes[i]) {
+                        i += 1;
+                    }
+                    bytes.get(i).is_some_and(|&c| matches!(c, b' ' | b'\t' | b'('))
+                })
+        }
+        _ => true,
+    }
+}
+
+#[cold]
+fn shell_script_has_real_check(text: &str) -> bool {
+    let mut pending_op = BashOp::Start;
+    for (line, body) in split_heredoc_lines(text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (segs, next_op) = split_shell_ops(&line, pending_op);
+        pending_op = next_op;
+        for (_, raw, unq) in segs {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let (words, _) = parse_shell_segment(&raw);
+            let Some((raw_prog, prog, args)) = shell_prog_and_args(&words) else {
+                continue;
+            };
+            let has_heredoc = unq.contains("<<") && (!body.is_empty() || unq.contains("<<<"));
+            let (inner_raw, inner_prog, inner_args) = unwrap_runner_prog(raw_prog, prog, args);
+            let inline_interp = if is_python_prog(inner_prog) {
+                Some(("python", &["-c"][..]))
+            } else if matches!(inner_prog, "node" | "tsx" | "ts-node") {
+                Some(("node", &["-e", "--eval", "-p", "--print"][..]))
+            } else if inner_prog == "ruby" {
+                Some(("ruby", &["-e"][..]))
+            } else if inner_prog == "perl" {
+                Some(("perl", &["-e", "-E"][..]))
+            } else {
+                None
+            };
+            if let Some((interp, flags)) = inline_interp {
+                if let Some(pos) = inner_args.iter().position(|a| flags.contains(&a.as_str())) {
+                    if inner_args.get(pos + 1).is_some_and(|code| script_has_assertion(interp, code)) {
+                        return true;
+                    }
+                    continue;
+                }
+                if has_heredoc && !body.is_empty() {
+                    if script_has_assertion(interp, &body) {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            if is_verification_cmd(inner_raw, inner_prog, inner_args, has_heredoc, &body) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cold]
 fn inspect_invoked_script(
     raw_prog: &str,
     prog: &str,
@@ -3553,14 +3889,26 @@ fn inspect_invoked_script(
     let Some((interp, script_arg)) = extract_invoked_script(raw_prog, prog, args) else {
         return ScriptOutcome::None;
     };
+    let canon_project_root = project_root.and_then(|r| std::fs::canonicalize(r).ok());
     let raw_path = expand_tmpdir_prefix(script_arg);
     let tmp_roots = temp_script_roots();
-    let is_temp_like = tmp_roots.iter().any(|r| raw_path.starts_with(r));
+    let dir_is_outside_temp = current_dir.is_some_and(|d| {
+        tmp_roots.iter().any(|r| d.starts_with(r))
+            && !canon_project_root
+                .as_ref()
+                .is_some_and(|cr| std::fs::canonicalize(d).is_ok_and(|cd| cd.starts_with(cr)))
+    });
+    let candidate_path = if raw_path.is_relative() && dir_is_outside_temp {
+        current_dir.unwrap().join(&raw_path)
+    } else {
+        raw_path
+    };
+    let is_temp_like = tmp_roots.iter().any(|r| candidate_path.starts_with(r));
     let resolved = if is_temp_like {
-        if has_parent_dir(&raw_path) {
+        if has_parent_dir(&candidate_path) {
             return ScriptOutcome::Unverifiable;
         }
-        let Ok(canon) = std::fs::canonicalize(&raw_path) else {
+        let Ok(canon) = std::fs::canonicalize(&candidate_path) else {
             return ScriptOutcome::Unverifiable;
         };
         if !tmp_roots.iter().any(|r| canon.starts_with(r)) {
@@ -3568,22 +3916,26 @@ fn inspect_invoked_script(
         }
         canon
     } else if let Some(root) = project_root {
-        let Ok(canon_root) = std::fs::canonicalize(root) else {
+        let Some(canon_root) = canon_project_root.as_ref() else {
             return ScriptOutcome::None;
         };
-        let cand = if raw_path.is_absolute() {
-            raw_path
+        let cand = if candidate_path.is_absolute() {
+            candidate_path
         } else {
-            current_dir.unwrap_or(root).join(&raw_path)
+            current_dir.unwrap_or(root).join(&candidate_path)
         };
         match std::fs::canonicalize(&cand) {
-            Ok(canon) if canon.starts_with(&canon_root) => canon,
+            Ok(canon) if canon.starts_with(canon_root) => canon,
             Ok(_) => return ScriptOutcome::Unverifiable,
             Err(_) => return ScriptOutcome::None,
         }
     } else {
         return ScriptOutcome::None;
     };
+    let is_scratch_script = is_temp_like
+        && !canon_project_root
+            .as_ref()
+            .is_some_and(|cr| resolved.starts_with(cr));
     let Some((text, truncated)) = read_script_bounded(&resolved) else {
         return ScriptOutcome::Unverifiable;
     };
@@ -3592,17 +3944,24 @@ fn inspect_invoked_script(
             return ScriptOutcome::Unverifiable;
         }
         let (sub_e, sub_c, sub_m) = classify_author_bash_depth(&text, depth + 1, current_dir, project_root);
-        if sub_e && !sub_c {
+        let checked = if is_scratch_script && sub_c && !shell_script_has_real_check(&text) {
+            false
+        } else {
+            sub_c
+        };
+        if sub_e && !checked {
             ScriptOutcome::Writes
         } else if truncated {
             ScriptOutcome::Unverifiable
         } else {
-            ScriptOutcome::ShellResult { edited: sub_e, checked: sub_c, masked: sub_m }
+            ScriptOutcome::ShellResult { edited: sub_e, checked, masked: sub_m }
         }
     } else if script_writes_files(interp, &text) {
         ScriptOutcome::Writes
     } else if truncated {
         ScriptOutcome::Unverifiable
+    } else if is_scratch_script && !script_has_assertion(interp, &text) {
+        ScriptOutcome::InspectOnly
     } else {
         ScriptOutcome::ReadOnly
     }
@@ -3821,6 +4180,8 @@ fn classify_author_bash_depth(
                     unguarded_check = !sub_m;
                     pipe_checked = true;
                 }
+            } else if script_outcome == ScriptOutcome::InspectOnly {
+                // Assertion-less non-mutating temp/scratch script: read-only inspection only.
             } else if is_verification_cmd(raw_prog, prog, args, has_heredoc, &body) {
                 checked = true;
                 unguarded_check = true;
@@ -4304,7 +4665,7 @@ impl Drop for CheckerSettingsGuard<'_> {
 }
 
 /// Temporarily caps `max_agent_iterations` to `min(prev, cap)`, pins
-/// `max_tokens` to at most `max_tokens_cap` (or `CHECKER_MAX_TOKENS_LOW` when
+/// `max_tokens` to at most `max_tokens_cap` (or `HANDBACK_LOW_MAX_TOKENS` when
 /// `max_tokens` is at its default under `None`/`Minimal`/`Low` effort, staying
 /// distinct from `Settings::default().max_tokens == 4_096` so
 /// `providers::reply_asks` stays pinned), and binds a shared cumulative
@@ -4348,7 +4709,7 @@ impl<'a> HandbackIterationsGuard<'a> {
             settings.reasoning_effort,
             Some(ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low)
         ) {
-            max_tokens_cap.min(CHECKER_MAX_TOKENS_LOW)
+            max_tokens_cap.min(HANDBACK_LOW_MAX_TOKENS)
         } else {
             max_tokens_cap
         };
@@ -8698,8 +9059,8 @@ mod tests {
             s.max_tokens = default_mt;
         }
 
-        // Fast-path pins max_tokens to CHECKER_MAX_TOKENS_LOW (8,192, distinct from default 4,096) and restores on drop.
-        assert_eq!(CHECKER_MAX_TOKENS_LOW, 8_192);
+        // Fast-path pins max_tokens to CHECKER_MAX_TOKENS_LOW (12,288, distinct from default 4,096) and restores on drop.
+        assert_eq!(CHECKER_MAX_TOKENS_LOW, 12_288);
         assert_ne!(CHECKER_MAX_TOKENS_LOW, default_mt);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
@@ -8711,7 +9072,7 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Low, Minimal, and None effort without fast_path all pin to CHECKER_MAX_TOKENS_LOW (8,192).
+        // Low, Minimal, and None effort without fast_path all pin to CHECKER_MAX_TOKENS_LOW (12,288).
         for effort in [ReasoningEffort::Low, ReasoningEffort::Minimal, ReasoningEffort::None] {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(effort)), false);
             assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_LOW, "{effort:?}");
@@ -8777,11 +9138,12 @@ mod tests {
         }
 
         // Hand-back #1 caps max_agent_iterations at HANDBACK_MAX_REQUESTS (8) and pins
-        // default max_tokens (4,096) to HANDBACK_MAX_TOKENS (16,384) while leaving effort untouched.
+        // default max_tokens (4,096) to HANDBACK_MAX_TOKENS (32,768) while leaving effort untouched.
         assert_eq!(HANDBACK_MAX_REQUESTS, 8);
         assert_eq!(REVERIFY_MAX_REQUESTS, 8);
-        assert_eq!(HANDBACK_MAX_OUTPUT_TOKENS, 16_384);
-        assert_eq!(HANDBACK_MAX_TOKENS, 16_384);
+        assert_eq!(HANDBACK_MAX_OUTPUT_TOKENS, 32_768);
+        assert_eq!(HANDBACK_MAX_TOKENS, 32_768);
+        assert_eq!(HANDBACK_LOW_MAX_TOKENS, 16_384);
         assert_ne!(HANDBACK_MAX_TOKENS, default_mt);
         {
             let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
@@ -8803,26 +9165,17 @@ mod tests {
         }
 
         // Low, Minimal, and None effort with default max_tokens cap per-request max_tokens at
-        // CHECKER_MAX_TOKENS_LOW (8,192), bounded by remaining cumulative output budget.
+        // HANDBACK_LOW_MAX_TOKENS (16,384, never 8,192), bounded by remaining cumulative output budget (32,768).
         for effort in [ReasoningEffort::Low, ReasoningEffort::Minimal, ReasoningEffort::None] {
             core.settings.lock().unwrap().reasoning_effort = Some(effort);
             {
                 let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
-                let s = core.settings.lock().unwrap();
-                assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_LOW, "{effort:?} hb1");
+                let s = core.settings.lock().unwrap().clone();
+                assert_eq!(s.max_tokens, HANDBACK_LOW_MAX_TOKENS, "{effort:?} hb1");
                 assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(HANDBACK_MAX_OUTPUT_TOKENS as usize));
-            }
-            {
-                let _g = HandbackIterationsGuard::enter_with_budget(
-                    &core,
-                    REVERIFY_MAX_REQUESTS,
-                    handback_remaining_max_tokens(2_000),
-                    (HANDBACK_MAX_OUTPUT_TOKENS - 2_000) as usize,
-                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                );
-                let s = core.settings.lock().unwrap();
-                assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_LOW, "{effort:?} hb2 >8k remaining");
-                assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(14_384));
+                let ep = open_max_core::providers::resolve_endpoint(&s, &core.data_dir).unwrap();
+                assert_eq!(ep.max_tokens, HANDBACK_LOW_MAX_TOKENS);
+                assert_eq!(ep.reply_ceiling, HANDBACK_LOW_MAX_TOKENS);
             }
             {
                 let _g = HandbackIterationsGuard::enter_with_budget(
@@ -8833,15 +9186,27 @@ mod tests {
                     Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 );
                 let s = core.settings.lock().unwrap();
-                assert_eq!(s.max_tokens, 6_384, "{effort:?} hb2 <8k remaining");
-                assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(6_384));
+                assert_eq!(s.max_tokens, HANDBACK_LOW_MAX_TOKENS, "{effort:?} hb2 >16k remaining");
+                assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(22_768));
+            }
+            {
+                let _g = HandbackIterationsGuard::enter_with_budget(
+                    &core,
+                    REVERIFY_MAX_REQUESTS,
+                    handback_remaining_max_tokens(20_000),
+                    (HANDBACK_MAX_OUTPUT_TOKENS - 20_000) as usize,
+                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                );
+                let s = core.settings.lock().unwrap();
+                assert_eq!(s.max_tokens, 12_768, "{effort:?} hb2 <16k remaining");
+                assert_eq!(s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap), Some(12_768));
             }
             assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
             assert!(core.settings.lock().unwrap().max_agent_output_tokens.is_none());
         }
         core.settings.lock().unwrap().reasoning_effort = Some(ReasoningEffort::High);
 
-        // Smaller user-pinned max_tokens (12,000 < 16,384) is preserved and restored on drop.
+        // Smaller user-pinned max_tokens (12,000 < 32,768) is preserved and restored on drop.
         core.settings.lock().unwrap().max_tokens = 12_000;
         {
             let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
@@ -8849,42 +9214,42 @@ mod tests {
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
 
-        // Larger user-pinned max_tokens (24,576 > 16,384) is capped down to 16,384 and restored on drop.
-        core.settings.lock().unwrap().max_tokens = 24_576;
+        // Larger user-pinned max_tokens (49,152 > 32,768) is capped down to 32,768 and restored on drop.
+        core.settings.lock().unwrap().max_tokens = 49_152;
         {
             let _g = HandbackIterationsGuard::enter(&core, HANDBACK_MAX_REQUESTS);
             assert_eq!(core.settings.lock().unwrap().max_tokens, HANDBACK_MAX_TOKENS);
         }
-        assert_eq!(core.settings.lock().unwrap().max_tokens, 24_576);
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 49_152);
         core.settings.lock().unwrap().max_tokens = default_mt;
 
         // Hand-back #2 (reverify) shares the same AtomicUsize spent counter and restores all caps on drop.
         {
-            let shared_spent = Arc::new(std::sync::atomic::AtomicUsize::new(10_000));
+            let shared_spent = Arc::new(std::sync::atomic::AtomicUsize::new(20_000));
             let _g = HandbackIterationsGuard::enter_with_budget(
                 &core,
                 REVERIFY_MAX_REQUESTS,
-                handback_remaining_max_tokens(10_000),
+                handback_remaining_max_tokens(20_000),
                 HANDBACK_MAX_OUTPUT_TOKENS as usize,
                 shared_spent,
             );
             let s = core.settings.lock().unwrap();
             assert_eq!(s.max_agent_iterations, REVERIFY_MAX_REQUESTS);
-            assert_eq!(s.max_tokens, 6_384);
+            assert_eq!(s.max_tokens, 12_768);
             let (cap, counter) = s.max_agent_output_tokens.as_ref().unwrap();
-            assert_eq!(*cap, 16_384);
-            assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 10_000);
+            assert_eq!(*cap, 32_768);
+            assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 20_000);
         }
         assert_eq!(core.settings.lock().unwrap().max_agent_iterations, 300);
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
         assert!(core.settings.lock().unwrap().max_agent_output_tokens.is_none());
 
         // Remaining hand-back max_tokens never exceeds remaining budget and never collides with default 4,096.
-        assert_eq!(handback_remaining_max_tokens(0), 16_384);
-        assert_eq!(handback_remaining_max_tokens(10_000), 6_384);
-        assert_eq!(handback_remaining_max_tokens(12_288), 4_095);
-        assert_ne!(handback_remaining_max_tokens(12_288), default_mt);
-        assert_eq!(handback_remaining_max_tokens(15_000), 1_384);
+        assert_eq!(handback_remaining_max_tokens(0), 32_768);
+        assert_eq!(handback_remaining_max_tokens(20_000), 12_768);
+        assert_eq!(handback_remaining_max_tokens(28_672), 4_095);
+        assert_ne!(handback_remaining_max_tokens(28_672), default_mt);
+        assert_eq!(handback_remaining_max_tokens(31_000), 1_768);
 
         // Larger user iteration cap (12 > 8) is capped down to HANDBACK_MAX_REQUESTS (8) and restored on drop.
         core.settings.lock().unwrap().max_agent_iterations = 12;
@@ -9630,8 +9995,10 @@ mod tests {
         // 4b. Multibyte UTF-8 in long open() args never panics, dynamic positional mode counts as write, and `pytest; cd .` masks failure!
         let unicode_py = scratch_dir.join("unicode.py");
         let long_utf8 = "é".repeat(320);
-        std::fs::write(&unicode_py, format!("open('{long_utf8}', 'r').read()\n")).unwrap();
+        std::fs::write(&unicode_py, format!("assert open('{long_utf8}', 'r').read() is not None\n")).unwrap();
         assert_eq!(classify_author_bash(&format!("python {}", unicode_py.display())), (false, true, false));
+        std::fs::write(&unicode_py, format!("open('{long_utf8}', 'r').read()\n")).unwrap();
+        assert_eq!(classify_author_bash(&format!("python {}", unicode_py.display())), (false, false, false));
         std::fs::write(&unicode_py, format!("open('{long_utf8}', 'w').write('x')\n")).unwrap();
         assert_eq!(classify_author_bash(&format!("python {}", unicode_py.display())), (true, false, false));
         assert_eq!(
@@ -9717,6 +10084,221 @@ mod tests {
         let stats_after_big = collect_author_audit_in(&core, Some(&proj_dir), &sid_after_big, &done_msgs).0.unwrap();
         assert!(!stats_after_big.verified_after_last_edit, "oversized script after passing test must invalidate verification");
         assert!(!stats_after_big.can_skip_clean_verified(None, &[]));
+
+        let _ = std::fs::remove_dir_all(&scratch_dir);
+        let _ = std::fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn print_only_scratch_scripts_block_clean_verified_skip_while_asserting_and_workspace_scripts_verify() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let scratch_dir = std::env::temp_dir().join("openmax-scratch").join(format!("m26-assert-{}-{nanos}", std::process::id()));
+        let proj_dir = std::env::temp_dir().join(format!("openmax-m26-proj-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        // (a) Print-only scratch scripts (including fake comments/strings/docstrings mentioning assert/raise/throw/set -e)
+        //     must return (edited=false, checked=false, masked=false).
+        let validate_py = scratch_dir.join("validate.py");
+        std::fs::write(
+            &validate_py,
+            "\"\"\"validate and assert metrics\"\"\"\n\
+             # TODO: raise error if bad\n\
+             ratio = 0.009\n\
+             print(f'ratio std/mean {ratio} assert ok sys.exit(1)')\n",
+        )
+        .unwrap();
+        assert_eq!(classify_author_bash(&format!("python {}", validate_py.display())), (false, false, false));
+        assert_eq!(classify_author_bash_in(&format!("python3 {}", validate_py.display()), Some(&proj_dir)), (false, false, false));
+        assert_eq!(
+            classify_author_bash_in(&format!("cd {} && python validate.py", scratch_dir.display()), Some(&proj_dir)),
+            (false, false, false),
+            "relative scratch invocation via cd into /tmp must also require assertions"
+        );
+        // Print-only scratch script after passing cargo test must NOT claim an edit occurred.
+        assert_eq!(
+            classify_author_bash(&format!("cargo test && python {}", validate_py.display())),
+            (false, true, false)
+        );
+
+        let validate_js = scratch_dir.join("validate.js");
+        for non_check_js in [
+            "// assert(ok); throw new Error();\n/* expect(1) */\nconsole.log('assert process.exit');\n",
+            "const assert = require('assert');\nconsole.log(1);\n",
+            "console.log(1); process.exit(0);\n",
+            "console.log(1); process.exit();\n",
+        ] {
+            std::fs::write(&validate_js, non_check_js).unwrap();
+            assert_eq!(classify_author_bash(&format!("node {}", validate_js.display())), (false, false, false), "{non_check_js}");
+        }
+
+        // Unchecked Python scripts (bare imports, sys.exit(0), sys.exit()) must NOT verify!
+        let unchecked_py = scratch_dir.join("unchecked.py");
+        for non_check_py in [
+            "import unittest\nprint(1)\n",
+            "import pytest\nprint(1)\n",
+            "import sys\nprint(1)\nsys.exit(0)\n",
+            "import sys\nprint(1)\nsys.exit()\n",
+            "from numpy.testing import assert_allclose\nprint(1)\n",
+        ] {
+            std::fs::write(&unchecked_py, non_check_py).unwrap();
+            assert_eq!(classify_author_bash(&format!("python {}", unchecked_py.display())), (false, false, false), "{non_check_py}");
+        }
+
+        let validate_sh = scratch_dir.join("validate.sh");
+        for non_check_sh in [
+            "#!/bin/sh\n# set -e\npython3 -c \"print('ratio 0.009')\"\necho \"exit 1\"\n",
+            "#!/bin/sh\nset -e\npython3 -c \"print('ratio 0.009')\"\n",
+            "#!/bin/sh\npython3 -c \"import sys; sys.exit(0)\"\n",
+            "#!/bin/sh\necho ok\nexit 0\n",
+        ] {
+            std::fs::write(&validate_sh, non_check_sh).unwrap();
+            assert_eq!(classify_author_bash(&format!("bash {}", validate_sh.display())), (false, false, false), "{non_check_sh}");
+        }
+
+        let validate_rb = scratch_dir.join("validate.rb");
+        for non_check_rb in ["# raise 'bad'\nputs 'assert ok'\n", "puts 'ok'\nexit 0\n"] {
+            std::fs::write(&validate_rb, non_check_rb).unwrap();
+            assert_eq!(classify_author_bash(&format!("ruby {}", validate_rb.display())), (false, false, false), "{non_check_rb}");
+        }
+
+        let validate_pl = scratch_dir.join("validate.pl");
+        for non_check_pl in ["# die 'bad'\nprint \"exit 1\\n\";\n", "print \"ok\\n\"; exit(0);\n"] {
+            std::fs::write(&validate_pl, non_check_pl).unwrap();
+            assert_eq!(classify_author_bash(&format!("perl {}", validate_pl.display())), (false, false, false), "{non_check_pl}");
+        }
+
+        // (b) Scratch scripts WITH failure-signaling assertions verify cleanly -> (false, true, false).
+        let verify_py = scratch_dir.join("verify.py");
+        for py_body in [
+            "err = 1e-8\nassert abs(err) < 1e-6\n",
+            "assert(True)\n",
+            "import sys\nif 1 == 2: sys.exit(1)\n",
+            "import sys\nif 1 == 2: sys.exit('bad')\n",
+            "if False: raise ValueError('bad')\n",
+            "import numpy as np\nnp.testing.assert_allclose([1.0], [1.0])\n",
+            "from numpy.testing import assert_allclose\nassert_allclose([1.0], [1.0])\n",
+            "import torch\ntorch.testing.assert_close(a, b)\n",
+            "import unittest\nunittest.main ()\n",
+            "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(1, 1)\n",
+            "import pytest\npytest.main([])\n",
+        ] {
+            std::fs::write(&verify_py, py_body).unwrap();
+            assert_eq!(
+                classify_author_bash(&format!("python {}", verify_py.display())),
+                (false, true, false),
+                "asserting scratch Python script must verify: {py_body}"
+            );
+        }
+
+        let verify_js = scratch_dir.join("verify.js");
+        for js_body in [
+            "const assert = require('assert'); assert.strictEqual(1, 1);\n",
+            "const assert = require('assert'); assert (1 === 1);\n",
+            "if (1 !== 1) process.exit(1);\n",
+            "if (false) throw new Error('bad');\n",
+            "expect (1).toBe(1);\n",
+        ] {
+            std::fs::write(&verify_js, js_body).unwrap();
+            assert_eq!(classify_author_bash(&format!("node {}", verify_js.display())), (false, true, false), "{js_body}");
+        }
+
+        let verify_sh = scratch_dir.join("verify.sh");
+        for sh_body in [
+            "#!/bin/sh\npytest -q\n",
+            "#!/bin/sh\nset -euo pipefail\npytest -q\n",
+            "#!/bin/sh\ncd /app; set -u -o errexit\npytest -q\n",
+            "#!/bin/sh\npython3 -c \"assert 1 == 1\"\n",
+            "#!/bin/sh\n[ -f /app/out.txt ]\n",
+            "#!/bin/sh\ntest -f /app/out.txt\n",
+            "#!/bin/sh\ncmp a b\n",
+            "#!/bin/sh\ndiff a b\n",
+            "#!/bin/sh\ngrep -q ok /app/out.txt || exit 1\n",
+        ] {
+            std::fs::write(&verify_sh, sh_body).unwrap();
+            assert_eq!(classify_author_bash(&format!("bash {}", verify_sh.display())), (false, true, false), "{sh_body}");
+        }
+        // Unmasked scratch wrapper ending with echo after pytest stays masked (checked=true, masked=true).
+        std::fs::write(&verify_sh, "#!/bin/sh\npytest -q\necho done\n").unwrap();
+        assert_eq!(classify_author_bash(&format!("bash {}", verify_sh.display())), (false, true, true));
+
+        let verify_rb = scratch_dir.join("verify.rb");
+        std::fs::write(&verify_rb, "raise 'mismatch' unless 1 == 1\n").unwrap();
+        assert_eq!(classify_author_bash(&format!("ruby {}", verify_rb.display())), (false, true, false));
+        let verify_pl = scratch_dir.join("verify.pl");
+        std::fs::write(&verify_pl, "die 'mismatch' unless 1 == 1;\n").unwrap();
+        assert_eq!(classify_author_bash(&format!("perl {}", verify_pl.display())), (false, true, false));
+
+        // (c) Mutating scratch script still returns (true, false, false) (PR #711 preserved!).
+        let gen_py = scratch_dir.join("gen.py");
+        std::fs::write(&gen_py, "open('/app/out.txt', 'w').write('x')\nassert True\n").unwrap();
+        assert_eq!(classify_author_bash(&format!("python {}", gen_py.display())), (true, false, false));
+
+        // (d) Workspace scripts (even print-only inside project_root) and repo test runners stay unaffected.
+        let ws_print = proj_dir.join("check_workspace.py");
+        std::fs::write(&ws_print, "print('running repo helper')\n").unwrap();
+        assert_eq!(classify_author_bash_in("python3 check_workspace.py", Some(&proj_dir)), (false, true, false));
+        assert_eq!(
+            classify_author_bash_in(&format!("python3 {}", ws_print.display()), Some(&proj_dir)),
+            (false, true, false),
+            "absolute workspace script inside project_root under /tmp stays unaffected"
+        );
+        assert_eq!(classify_author_bash(&format!("pytest {}", validate_py.display())), (false, true, false));
+
+        // (e) End-to-end audit: `edit_file` inline `verify` running print-only `/tmp/openmax-scratch/validate.py`
+        //     must NOT unlock clean_verified_skip, while asserting `verify.py` DOES!
+        let ev_pair = |id: &str, name: &str, args: Value, ok: bool, out: &str| {
+            format!(
+                "{}\n{}\n",
+                json!({"type": "tool_start", "call_id": id, "name": name, "args": args}),
+                json!({"type": "tool_end", "call_id": id, "ok": ok, "output": out}),
+            )
+        };
+        let data = proj_dir.join("data");
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        let seed_session = |events: &str| {
+            let sid = open_max_core::sessions::create(&core, proj_dir.display().to_string()).unwrap().id;
+            for _ in 0..5 {
+                open_max_core::sessions::append_usage(
+                    &core,
+                    &sid,
+                    &open_max_core::sessions::TokenUsage {
+                        ts: 1,
+                        prompt_tokens: 1000,
+                        completion_tokens: 100,
+                        cached_tokens: None,
+                        cache_write_tokens: None,
+                    },
+                );
+            }
+            std::fs::write(data.join("sessions").join(format!("{sid}.events.jsonl")), events).unwrap();
+            sid
+        };
+        let done_msgs = vec![open_max_core::types::ChatMessage::assistant(Some("Done.".into()), None)];
+        let print_only_events = ev_pair(
+            "e1",
+            "edit_file",
+            json!({"path": "solve.py", "verify": format!("python {}", validate_py.display())}),
+            true,
+            "edited solve.py (+1 -1)\n[verify exit 0]\nratio std/mean 0.009\n",
+        );
+        let sid_print = seed_session(&print_only_events);
+        let stats_print = collect_author_audit_in(&core, Some(&proj_dir), &sid_print, &done_msgs).0.unwrap();
+        assert!(!stats_print.verified_after_last_edit, "print-only scratch verify must NOT set verified_after_last_edit");
+        assert!(!stats_print.can_skip_clean_verified(None, &[]), "print-only scratch verify must block clean_verified_skip");
+
+        std::fs::write(&verify_py, "err = 1e-8\nassert abs(err) < 1e-6\n").unwrap();
+        let assert_events = ev_pair(
+            "e1",
+            "edit_file",
+            json!({"path": "solve.py", "verify": format!("python {}", verify_py.display())}),
+            true,
+            "edited solve.py (+1 -1)\n[verify exit 0]\nok\n",
+        );
+        let sid_assert = seed_session(&assert_events);
+        let stats_assert = collect_author_audit_in(&core, Some(&proj_dir), &sid_assert, &done_msgs).0.unwrap();
+        assert!(stats_assert.verified_after_last_edit, "asserting scratch verify must set verified_after_last_edit");
+        assert!(stats_assert.can_skip_clean_verified(None, &[]));
 
         let _ = std::fs::remove_dir_all(&scratch_dir);
         let _ = std::fs::remove_dir_all(&proj_dir);

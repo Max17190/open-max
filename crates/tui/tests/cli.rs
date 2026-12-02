@@ -4396,8 +4396,8 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     let run = checked_run_with("check-hb1-cap", &["--second-look"], CHECKED_TASK, "auto", |_| {}, hb1_spin);
     assert_eq!((run.code, run.sent.len()), (Some(4), 12), "{}", run.stderr);
     assert!(
-        run.sent[4]["max_tokens"].as_u64().is_some_and(|n| n <= 16_384),
-        "hand-back max_tokens must stay <= 16,384: {}",
+        run.sent[4]["max_tokens"].as_u64().is_some_and(|n| n <= 32_768),
+        "hand-back max_tokens must stay <= 32,768: {}",
         run.sent[4]
     );
     assert!(run.stdout.contains("\"stop_reason\":\"max_iterations\""), "{}", run.stdout);
@@ -4440,7 +4440,7 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     assert_eq!(run.record()["recovery"]["kept"], "attempt2", "{}", run.record());
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 
-    // 4. Hand-back #1 enforces remaining cumulative 16,384 output-token cap before each request,
+    // 4. Hand-back #1 enforces remaining cumulative 32,768 output-token cap before each request,
     // stops mid-turn once exhausted, and skips hand-back #2 cleanly.
     let bash_with_output = |command: &str, completion_tokens: u64| {
         sse(&[
@@ -4459,9 +4459,9 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     let mut hb1_heavy = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
     hb1_heavy.extend(checker_objects(&single));
     hb1_heavy.extend([
-        bash_with_output("printf 'still_one\\n' > out.txt", 9_000),
-        bash_with_output("printf 'still_one_b\\n' > out.txt", 7_384),
-        text_with_output("3rd hb1 request must not run after 16,384 output cap", 100),
+        bash_with_output("printf 'still_one\\n' > out.txt", 18_000),
+        bash_with_output("printf 'still_one_b\\n' > out.txt", 14_768),
+        text_with_output("3rd hb1 request must not run after 32,768 output cap", 100),
         sse_text("hand-back #2 must not run after output cap"),
     ]);
     let run = checked_run_with(
@@ -4473,16 +4473,16 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
         hb1_heavy,
     );
     assert_eq!((run.code, run.sent.len()), (Some(4), 6), "{}", run.stderr);
-    assert_eq!(run.sent[4]["max_tokens"], 16_384, "hand-back #1 req 1 pins max_tokens at 16,384: {}", run.sent[4]);
-    assert_eq!(run.sent[5]["max_tokens"], 7_384, "hand-back #1 req 2 clamps max_tokens to remaining 7,384: {}", run.sent[5]);
+    assert_eq!(run.sent[4]["max_tokens"], 32_768, "hand-back #1 req 1 pins max_tokens at 32,768: {}", run.sent[4]);
+    assert_eq!(run.sent[5]["max_tokens"], 14_768, "hand-back #1 req 2 clamps max_tokens to remaining 14,768: {}", run.sent[5]);
     assert!(run.stdout.contains("\"stop_reason\":\"budget_exhausted\""), "{}", run.stdout);
     assert!(
-        run.stderr.contains("openmax: check: skipping second hand-back (hand-back output cap reached: 16384 >= 16384 tokens)"),
+        run.stderr.contains("openmax: check: skipping second hand-back (hand-back output cap reached: 32768 >= 32768 tokens)"),
         "{}",
         run.stderr
     );
     let rec = run.record();
-    assert_eq!(rec["handback_output_tokens"], 16_384, "{rec}");
+    assert_eq!(rec["handback_output_tokens"], 32_768, "{rec}");
     assert_eq!(rec["handback_output_capped"], true, "{rec}");
     assert!(rec.get("second_handed_back").is_none(), "{rec}");
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
@@ -4491,13 +4491,13 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
     let mut hb2_budget = vec![bash_call("printf 'one\\n' > out.txt"), sse_text("wrote one")];
     hb2_budget.extend(checker_objects(&single));
     hb2_budget.extend([
-        // HB1 uses 9,000 + 1,000 = 10,000 (6,384 remaining for HB2).
-        bash_with_output("printf 'still_one\\n' > out.txt", 9_000),
-        text_with_output("tried in hb1", 1_000),
-        // HB2 req 1 gets max_tokens=6,384 (uses 4,000); req 2 gets max_tokens=2,384 (uses 2,384); req 3 blocked.
-        bash_with_output("printf 'still_one_2\\n' > out.txt", 4_000),
-        bash_with_output("printf 'still_one_3\\n' > out.txt", 2_384),
-        text_with_output("3rd hb2 request must not run once remaining 6,384 is exhausted", 100),
+        // HB1 uses 18,000 + 2,000 = 20,000 (12,768 remaining for HB2).
+        bash_with_output("printf 'still_one\\n' > out.txt", 18_000),
+        text_with_output("tried in hb1", 2_000),
+        // HB2 req 1 gets max_tokens=12,768 (uses 8,000); req 2 gets max_tokens=4,768 (uses 4,768); req 3 blocked.
+        bash_with_output("printf 'still_one_2\\n' > out.txt", 8_000),
+        bash_with_output("printf 'still_one_3\\n' > out.txt", 4_768),
+        text_with_output("3rd hb2 request must not run once remaining 12,768 is exhausted", 100),
     ]);
     let run = checked_run_with(
         "check-hb2-output-cap",
@@ -4508,11 +4508,11 @@ fn a_check_bounds_handback_and_reverify_requests_and_restores_cap() {
         hb2_budget,
     );
     assert_eq!((run.code, run.sent.len()), (Some(4), 8), "{}", run.stderr);
-    assert_eq!(run.sent[4]["max_tokens"], 16_384, "hb1 req 1: {}", run.sent[4]);
-    assert_eq!(run.sent[5]["max_tokens"], 7_384, "hb1 req 2: {}", run.sent[5]);
-    assert_eq!(run.sent[6]["max_tokens"], 6_384, "hb2 req 1: {}", run.sent[6]);
-    assert_eq!(run.sent[7]["max_tokens"], 2_384, "hb2 req 2 must clamp to remaining 2,384: {}", run.sent[7]);
-    assert_eq!(run.record()["handback_output_tokens"], 16_384, "{}", run.record());
+    assert_eq!(run.sent[4]["max_tokens"], 32_768, "hb1 req 1: {}", run.sent[4]);
+    assert_eq!(run.sent[5]["max_tokens"], 14_768, "hb1 req 2: {}", run.sent[5]);
+    assert_eq!(run.sent[6]["max_tokens"], 12_768, "hb2 req 1: {}", run.sent[6]);
+    assert_eq!(run.sent[7]["max_tokens"], 4_768, "hb2 req 2 must clamp to remaining 4,768: {}", run.sent[7]);
+    assert_eq!(run.record()["handback_output_tokens"], 32_768, "{}", run.record());
     assert_eq!(run.record()["handback_output_capped"], true, "{}", run.record());
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
