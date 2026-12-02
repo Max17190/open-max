@@ -719,6 +719,22 @@ struct WorkspaceSnapshot {
     complete: bool,
 }
 
+fn is_skipped_path(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf]) -> bool {
+    if skip.iter().any(|s| abs == s || abs.starts_with(s)) {
+        return true;
+    }
+    let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
+    cskip.iter().any(|s| canon == *s || canon.starts_with(s))
+}
+
+fn contains_skipped_path(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf]) -> bool {
+    if skip.iter().any(|s| s == abs || s.starts_with(abs)) {
+        return true;
+    }
+    let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
+    cskip.iter().any(|s| s == &canon || s.starts_with(&canon))
+}
+
 impl WorkspaceSnapshot {
     fn capture(
         root: &Path,
@@ -728,7 +744,12 @@ impl WorkspaceSnapshot {
     ) -> Result<Self, String> {
         ensure_private_dir(&copy).map_err(|e| format!("snapshot dir: {e}"))?;
         let (mut entries, mut head, mut git_index) = (BTreeMap::new(), None, None);
+        let cskip: Vec<_> = skip
+            .iter()
+            .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+            .collect();
         let dirs = scan_dir_modes(root, skip);
+        let files_root = copy.join("files");
         let save = |rel: &Path| -> Result<SavedEntry, String> {
             match fs::symlink_metadata(root.join(rel)) {
                 Ok(m) if m.file_type().is_symlink() => {
@@ -736,7 +757,7 @@ impl WorkspaceSnapshot {
                     Ok(SavedEntry::Symlink(target))
                 }
                 Ok(m) if m.is_file() => {
-                    copy_file_mode(&root.join(rel), &copy.join(rel), 0o600)
+                    copy_file_mode(&root.join(rel), &files_root.join(rel), 0o600)
                         .map_err(|e| e.to_string())?;
                     Ok(SavedEntry::File(mode(&m)))
                 }
@@ -749,7 +770,7 @@ impl WorkspaceSnapshot {
             if let Some(idx_path) = git_index_path(root) {
                 if let Ok(m) = fs::symlink_metadata(&idx_path) {
                     if m.is_file() {
-                        copy_file_mode(&idx_path, &copy.join(".omx-git-index"), 0o600)
+                        copy_file_mode(&idx_path, &copy.join("git-index"), 0o600)
                             .map_err(|e| e.to_string())?;
                         git_index = Some((idx_path, Some(mode(&m))));
                     }
@@ -759,11 +780,14 @@ impl WorkspaceSnapshot {
             }
             let (mut rem, mut all_ign) = (64u64 << 20, true);
             for (rel, xy) in git_status_all_map(root).unwrap_or_default() {
+                let abs = root.join(&rel);
+                if is_skipped_path(&abs, skip, &cskip) {
+                    continue;
+                }
                 if &xy == b"!!" {
                     if is_vendor_rel(&rel) {
                         continue;
                     }
-                    let abs = root.join(&rel);
                     let Ok(m) = fs::symlink_metadata(&abs) else {
                         continue;
                     };
@@ -774,6 +798,9 @@ impl WorkspaceSnapshot {
                         }
                         for sub in sub_files.into_keys() {
                             let full = rel.join(&sub);
+                            if is_skipped_path(&root.join(&full), skip, &cskip) {
+                                continue;
+                            }
                             let sz = fs::symlink_metadata(root.join(&full))
                                 .map_or(0, |fm| if fm.is_file() { fm.len() } else { 0 });
                             if sz <= rem {
@@ -827,6 +854,10 @@ impl WorkspaceSnapshot {
 
     fn restore(&self, root: &Path, skip: &[PathBuf]) -> (Vec<String>, Vec<String>) {
         let (mut fixed, mut failed) = (BTreeSet::new(), Vec::new());
+        let cskip: Vec<_> = skip
+            .iter()
+            .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+            .collect();
         let mut rec = |ok: bool, lbl: String| {
             if ok {
                 fixed.insert(lbl);
@@ -858,27 +889,40 @@ impl WorkspaceSnapshot {
                 if self.entries.contains_key(&rel) {
                     continue;
                 }
+                let abs = root.join(&rel);
+                if is_skipped_path(&abs, skip, &cskip) {
+                    continue;
+                }
                 if &xy == b"!!" {
                     if !self.complete || is_vendor_rel(&rel) {
                         continue;
                     }
-                    let abs = root.join(&rel);
                     match fs::symlink_metadata(&abs) {
                         Ok(m) if m.is_dir() => {
                             let (nf, nd) = scan_nongit(&abs, skip);
                             for sub in nf.into_keys() {
                                 let full = rel.join(&sub);
-                                if !self.entries.contains_key(&full) {
-                                    rec(remove_path(&root.join(&full)), full.display().to_string());
+                                let fabs = root.join(&full);
+                                if !self.entries.contains_key(&full)
+                                    && !is_skipped_path(&fabs, skip, &cskip)
+                                {
+                                    rec(remove_path(&fabs), full.display().to_string());
                                 }
                             }
                             for sub_d in nd.into_iter().rev() {
                                 let full = rel.join(&sub_d);
-                                if !self.dirs.contains_key(&full) && root.join(&full).exists() {
-                                    rec(remove_path(&root.join(&full)), full.display().to_string());
+                                let dabs = root.join(&full);
+                                if !self.dirs.contains_key(&full)
+                                    && dabs.exists()
+                                    && !contains_skipped_path(&dabs, skip, &cskip)
+                                {
+                                    rec(remove_path(&dabs), full.display().to_string());
                                 }
                             }
-                            if !self.dirs.contains_key(&rel) && abs.exists() {
+                            if !self.dirs.contains_key(&rel)
+                                && abs.exists()
+                                && !contains_skipped_path(&abs, skip, &cskip)
+                            {
                                 rec(remove_path(&abs), rel.display().to_string());
                             }
                         }
@@ -890,10 +934,10 @@ impl WorkspaceSnapshot {
                     continue;
                 }
                 let ok = if &xy == b"??" || head.is_none() {
-                    remove_path(&root.join(&rel))
+                    remove_path(&abs)
                 } else {
                     let _ = run_git(root, &["reset", "-q", "HEAD", "--"], Some(&rel));
-                    remove_path(&root.join(&rel));
+                    remove_path(&abs);
                     run_git(root, &["checkout", "-q", "HEAD", "--"], Some(&rel)).is_some()
                 };
                 rec(ok, rel.display().to_string());
@@ -931,7 +975,7 @@ impl WorkspaceSnapshot {
                     rec(remove_path(&abs), lbl)
                 }
                 SavedEntry::File(m) => {
-                    let bak = self.copy.join(rel);
+                    let bak = self.copy.join("files").join(rel);
                     let same =
                         fs::symlink_metadata(&abs).is_ok_and(|c| c.is_file() && mode(&c) == *m);
                     if !same || fs::read(&abs).ok() != fs::read(&bak).ok() {
@@ -968,7 +1012,7 @@ impl WorkspaceSnapshot {
         if let Some((idx_path, saved_mode)) = &self.git_index {
             match saved_mode {
                 Some(m) => {
-                    let bak = self.copy.join(".omx-git-index");
+                    let bak = self.copy.join("git-index");
                     let same = fs::symlink_metadata(idx_path)
                         .is_ok_and(|c| c.is_file() && mode(&c) == *m)
                         && fs::read(idx_path).ok() == fs::read(&bak).ok();
@@ -1003,7 +1047,7 @@ impl WorkspaceSnapshot {
     fn non_empty_files(&self) -> Vec<PathBuf> {
         let ok = |(p, e): (&PathBuf, &SavedEntry)| {
             matches!(e, SavedEntry::File(_))
-                && fs::symlink_metadata(self.copy.join(p)).is_ok_and(|m| m.len() > 0)
+                && fs::symlink_metadata(self.copy.join("files").join(p)).is_ok_and(|m| m.len() > 0)
         };
         self.entries
             .iter()
@@ -2205,8 +2249,8 @@ mod tests {
         assert!(diff_stat.contains("author.txt"), "{diff_stat}");
 
         let snap = WorkspaceSnapshot::capture(&dir, &[], &touched, snap_dir.clone()).unwrap();
-        assert!(snap_dir.join("author.txt").exists() && snap_dir.join("new_author.txt").exists());
-        assert!(!snap_dir.join("tracked.txt").exists() && !snap_dir.join("node_modules").exists());
+        assert!(snap_dir.join("files/author.txt").exists() && snap_dir.join("files/new_author.txt").exists());
+        assert!(!snap_dir.join("files/tracked.txt").exists() && !snap_dir.join("files/node_modules").exists());
 
         fs::write(dir.join("tracked.txt"), "checker-broke-tracked\n").unwrap();
         fs::write(dir.join("author.txt"), "checker-broke-author\n").unwrap();
@@ -2655,23 +2699,28 @@ mod tests {
             dir.file_name().unwrap().to_string_lossy()
         ));
         git(&dir, &["init", "-q"]);
-        fs::write(dir.join(".gitignore"), ".env\nout/\n").unwrap();
+        fs::write(dir.join(".gitignore"), ".env\nout/\n.openmax/\n").unwrap();
         fs::write(dir.join("tracked.txt"), "base\n").unwrap();
         fs::create_dir(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/a.txt"), "a\n").unwrap();
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-q", "-m", "init"]);
 
-        // Stage one version while working tree has a different version + local ignored .env + ignored dir deliverable + explicit dir mode.
+        // Stage one version while working tree has a different version + local ignored .env + ignored dir deliverable
+        // + skipped .openmax/ session dir + project file named `git-index` + explicit dir mode.
         fs::write(dir.join("tracked.txt"), "staged\n").unwrap();
         git(&dir, &["add", "tracked.txt"]);
         fs::write(dir.join("tracked.txt"), "working\n").unwrap();
+        fs::write(dir.join("git-index"), "project-file-not-git-index\n").unwrap();
         fs::write(dir.join(".env"), "SECRET=orig\n").unwrap();
         fs::create_dir(dir.join("out")).unwrap();
         fs::write(dir.join("out/deliverable.txt"), "artifact\n").unwrap();
+        fs::create_dir_all(dir.join(".openmax/sessions")).unwrap();
+        fs::write(dir.join(".openmax/sessions/s1.jsonl"), "{\"ok\":true}\n").unwrap();
+        let skip = vec![dir.join(".openmax")];
         assert!(set_dir_mode(&dir.join("sub"), 0o750));
 
-        let snap = WorkspaceSnapshot::capture(&dir, &[], &[], snap_dir.clone()).unwrap();
+        let snap = WorkspaceSnapshot::capture(&dir, &skip, &[], snap_dir.clone()).unwrap();
 
         // Checker corrupts index/HEAD, mutates ignored .env, deletes out/deliverable.txt, adds out/rogue.txt, and chmods sub to 0o777.
         fs::write(dir.join(".env"), "SECRET=corrupt\n").unwrap();
@@ -2681,11 +2730,20 @@ mod tests {
         git(&dir, &["add", "tracked.txt"]);
         git(&dir, &["commit", "-q", "-m", "rogue checker commit"]);
 
-        let (_fixed, failed) = snap.restore(&dir, &[]);
+        let (_fixed, failed) = snap.restore(&dir, &skip);
         assert!(failed.is_empty(), "restore failed: {failed:?}");
         assert_eq!(fs::read_to_string(dir.join("tracked.txt")).unwrap(), "working\n");
         let staged = String::from_utf8(run_git(&dir, &["show", ":tracked.txt"], None).unwrap()).unwrap();
         assert_eq!(staged, "staged\n", "staged index content must survive checker commit/reset");
+        assert_eq!(
+            fs::read_to_string(dir.join("git-index")).unwrap(),
+            "project-file-not-git-index\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".openmax/sessions/s1.jsonl")).unwrap(),
+            "{\"ok\":true}\n",
+            "skipped ignored .openmax dir must never be deleted"
+        );
         assert_eq!(fs::read_to_string(dir.join(".env")).unwrap(), "SECRET=orig\n");
         assert_eq!(fs::read_to_string(dir.join("out/deliverable.txt")).unwrap(), "artifact\n");
         assert!(!dir.join("out/rogue.txt").exists(), "checker-added file in ignored dir must be removed");
