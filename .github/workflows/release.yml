@@ -471,16 +471,109 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
+  publish-crates:
+    # LOCAL EDIT, not generated; see the note on the "Install dist" step in
+    # `plan`, and re-apply this job (and `announce`'s dependency on it) after
+    # regenerating.
+    #
+    # Publishes `open-max-core` and `openmax` to crates.io via Trusted
+    # Publishing (OIDC), with `id-token: write` scoped to this job alone and
+    # no long-lived registry secret. On a normal release neither crate exists
+    # at the tag's version yet and `cargo publish --workspace --locked` handles
+    # dependency order and index propagation; on a rerun after a partial
+    # failure, already-published crates are skipped so recovery stays safe.
+    needs:
+      - plan
+      - host
+    runs-on: "ubuntu-22.04"
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master, 2026-10-01
+        with:
+          toolchain: stable
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish workspace crates
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "v${version}" != "${RELEASE_TAG}" ] && [ "${version}" != "${RELEASE_TAG}" ]; then
+            echo "error: Cargo.toml version (${version}) does not match tag (${RELEASE_TAG})" >&2
+            exit 1
+          fi
+
+          is_published() {
+            local crate=$1
+            local status
+            status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
+              -A "openmax-release/${version}" \
+              "https://crates.io/api/v1/crates/${crate}/${version}")
+            case "$status" in
+              200) return 0 ;;
+              404) return 1 ;;
+              *)
+                echo "error: crates.io returned HTTP ${status} for ${crate} ${version}" >&2
+                exit 1
+                ;;
+            esac
+          }
+
+          wait_for_core_index() {
+            local attempt
+            for attempt in $(seq 1 20); do
+              if curl -fsSL -A "openmax-release/${version}" \
+                https://index.crates.io/op/en/open-max-core \
+                | grep -Fq "\"vers\":\"${version}\""; then
+                return 0
+              fi
+              sleep 3
+            done
+            echo "error: open-max-core ${version} did not appear in the sparse index within 60s" >&2
+            exit 1
+          }
+
+          core_live=false
+          tui_live=false
+          if is_published open-max-core; then core_live=true; fi
+          if is_published openmax; then tui_live=true; fi
+
+          if ! $core_live && ! $tui_live; then
+            cargo publish --workspace --locked
+          elif $core_live && ! $tui_live; then
+            echo "open-max-core ${version} is already on crates.io; waiting for index and publishing openmax"
+            wait_for_core_index
+            cargo publish -p openmax
+          elif ! $core_live && $tui_live; then
+            echo "error: openmax ${version} is published without open-max-core ${version}" >&2
+            exit 1
+          else
+            echo "open-max-core and openmax ${version} are already published on crates.io"
+          fi
+
   announce:
     needs:
       - plan
       - host
       - publish-homebrew-formula
       - publish-npm
+      - publish-crates
     # use "always() && ..." to allow us to wait for all publish jobs while
     # still allowing individual publish jobs to skip themselves (for prereleases).
     # "host" however must run to completion, no skipping allowed!
-    if: ${{ always() && needs.host.result == 'success' && (needs.publish-homebrew-formula.result == 'skipped' || needs.publish-homebrew-formula.result == 'success') && (needs.publish-npm.result == 'skipped' || needs.publish-npm.result == 'success') }}
+    if: ${{ always() && needs.host.result == 'success' && (needs.publish-homebrew-formula.result == 'skipped' || needs.publish-homebrew-formula.result == 'success') && (needs.publish-npm.result == 'skipped' || needs.publish-npm.result == 'success') && (needs.publish-crates.result == 'skipped' || needs.publish-crates.result == 'success') }}
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

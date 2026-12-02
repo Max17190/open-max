@@ -62,6 +62,12 @@ Every [release](https://github.com/Max17190/open-max/releases) also carries the
 plain tarballs and a `sha256.sum`, so you can download and verify by hand
 instead of piping a script into a shell.
 
+**With Cargo** (from crates.io, needs [Rust](https://rustup.rs) 1.89 or newer):
+
+```sh
+cargo install openmax --locked
+```
+
 **From source** instead, which needs [Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh

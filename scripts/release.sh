@@ -59,7 +59,7 @@ if $DRY_RUN; then
 fi
 
 echo
-printf 'This publishes a release to GitHub, the Homebrew tap and the install URL. Continue? [y/N] '
+printf 'This publishes a release to GitHub, crates.io, npm, the Homebrew tap and the install URL. Continue? [y/N] '
 read -r reply
 [ "$reply" = "y" ] || [ "$reply" = "Y" ] || { echo "aborted."; exit 1; }
 

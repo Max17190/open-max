@@ -65,6 +65,9 @@ libc = "0.2"
 # archive it downloads on macOS 14 and earlier instead of skipping the check,
 # and the "End the installer with the first command to run" step after it runs
 # scripts/patch-installer-first-command.sh, so its last line is the first run.
+# The `publish-crates` job (wired into `announce`) publishes `open-max-core`
+# and `openmax` to crates.io via Trusted Publishing (OIDC) after `host` creates
+# the GitHub Release.
 #
 # `allow-dirty = ["ci"]` is what lets those edits survive: without it `dist plan`
 # fails the job because the checked-in workflow no longer matches what it would

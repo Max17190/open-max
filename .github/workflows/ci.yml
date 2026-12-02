@@ -215,6 +215,12 @@ jobs:
       - name: Clippy
         run: cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings
 
+      # Catches crates.io packaging defects (missing included assets, broken
+      # workspace pins or unbuildable tarballs) on every pull request rather
+      # than on a live release tag.
+      - name: Package crates
+        run: cargo +1.97.0 package --workspace --locked
+
   # The thesis tests' timing assertions hold only in a release build, and the
   # test job builds in debug, so this job builds them in release, with the
   # profile the published binary ships with, on ubuntu-latest, and
