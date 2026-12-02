@@ -871,10 +871,12 @@ fn release_notes_say_whether_the_built_in_prompt_changed() {
 
 /// A tagged release publishes both workspace crates (`open-max-core` and
 /// `openmax`) to crates.io via Trusted Publishing (OIDC) after `host` creates
-/// the GitHub Release, with `id-token: write` scoped strictly to that job,
-/// every action in it pinned to a full commit SHA, and no static registry
-/// secret. CI's Clippy job packages the workspace on every pull request so
-/// packaging regressions fail before a tag is cut.
+/// the GitHub Release, bound to the `crates-io` environment with
+/// `id-token: write` scoped strictly to that job, every action in it pinned
+/// to a full commit SHA, pre-auth tag and locked packaging verification, TLS
+/// 1.2+ curl calls, and no static registry secret. CI's Clippy job packages
+/// the workspace on every pull request so packaging regressions fail before a
+/// tag is cut.
 #[test]
 fn the_release_publishes_workspace_crates_with_trusted_publishing() {
     let release = read(".github/workflows/release.yml");
@@ -885,16 +887,50 @@ fn the_release_publishes_workspace_crates_with_trusted_publishing() {
     );
 
     let job = workflow_job(".github/workflows/release.yml", "publish-crates");
-    for required in ["- plan", "- host", "contents: read", "id-token: write", "CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}"] {
+    for required in [
+        "- plan",
+        "- host",
+        "environment: crates-io",
+        "contents: read",
+        "id-token: write",
+        "persist-credentials: false",
+        "cargo package --workspace --locked",
+        "CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}",
+        "cargo publish --workspace --locked",
+        "cargo publish -p openmax --locked --no-verify",
+    ] {
         assert!(
             job.iter().any(|line| line.trim() == required),
             "release.yml's publish-crates job is missing `{required}`"
         );
     }
     assert!(
+        job.iter().any(|line| line.contains("github.repository == 'Max17190/open-max'") && line.contains("github.ref_type == 'tag'")),
+        "publish-crates must guard repository and tag ref_type"
+    );
+    assert!(
         !job.iter().any(|line| line.contains("secrets.CARGO_REGISTRY_TOKEN")),
         "publish-crates must use Trusted Publishing, not a static CARGO_REGISTRY_TOKEN secret"
     );
+
+    let at = |what: &str, wanted: &dyn Fn(&str) -> bool| {
+        job.iter()
+            .position(|line| wanted(line.trim()))
+            .unwrap_or_else(|| panic!("release.yml's publish-crates job has no {what}"))
+    };
+    let check = at("pre-auth verify step", &|line| line == "- name: Verify tag and package crates");
+    let auth = at("crates.io OIDC auth step", &|line| line == "- name: Authenticate with crates.io");
+    let publish = at("publish step", &|line| line == "- name: Publish workspace crates");
+    assert!(
+        check < auth && auth < publish,
+        "publish-crates must verify tag and packaging ({check}) before minting an OIDC token ({auth}) and publishing ({publish})"
+    );
+
+    let weak_curl: Vec<&String> = job
+        .iter()
+        .filter(|line| line.contains("curl ") && !line.contains("--proto '=https' --tlsv1.2"))
+        .collect();
+    assert!(weak_curl.is_empty(), "curl calls in publish-crates must enforce HTTPS TLS 1.2+: {weak_curl:?}");
 
     let actions: Vec<&str> = job
         .iter()
