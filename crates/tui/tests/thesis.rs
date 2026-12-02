@@ -794,12 +794,16 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // breaker (and tightening micro thresholds), and raising High/XHigh/Max first
     // ask to 24,576 while simplifying adjacent edit/notes boilerplate remove 4 net
     // lines, lowering the baseline and ceiling to 42,447.
-    const BASELINE: usize = 42_447;
+    // Adding bounded 6k tail retention (`COLLAPSE_KEEP_TOKENS`) on zero-reasoning
+    // collapse compaction and one-time `PIPE_MASK_NOTE` coaching for test/build
+    // runners piped into `tail`/`head`/`grep`/`rg` without `pipefail` add 49
+    // formatted lines, raising the baseline and ceiling to 42,496.
+    const BASELINE: usize = 42_496;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
     // CEILING.
-    const CEILING: usize = 42_447;
+    const CEILING: usize = 42_496;
     const { assert!(BASELINE <= CEILING, "BASELINE is raised past CEILING") };
     const RATCHET: usize = if BASELINE + MARGIN < CEILING { BASELINE + MARGIN } else { CEILING };
 

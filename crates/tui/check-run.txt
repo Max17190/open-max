@@ -9,7 +9,7 @@ Create verification scripts inside {dir} via bash (never write_file, which only 
 - Turn 2 (Verify): Write and run ONE self-contained verification script covering every requirement, error/exception contract, schema/format rule, and boundary/edge case in the request (not just happy-path examples), plus any side-effect or integration points (e.g. callers, bindings, or dispatchers) affected by the change, appending any confirmed failures directly to {dir}/objections.jsonl via bash rather than write_file; stop cleanly once all checks pass.
 Always reserve your final request to record confirmed failures; never spend turns debugging broken scratch scripts.
 
-For each check that fails, append one line of JSON to {dir}/objections.jsonl with these keys:
+For each check that fails, prefer the shell-safe helper `{dir}/record-objection --quote <quote> --command <cmd> --expected <exp> --observed <obs> [--kind fails|missing|reading]` (or `--command-file <script>`, or positional `<quote> <cmd> <exp> <obs> [kind]`; zero JSON escaping needed), or append one valid JSON object line to {dir}/objections.jsonl with these keys:
 - "quote": the exact words of the request the check rests on;
 - "command": one self-contained shell command (single-line or short multi-line script up to 2000 bytes), run from the project directory, that exits non-zero and prints the measured failure (when multiple outputs or constraints are required, verify all sibling contract requirements in the command so a fix to one defect cannot silently regress another);
 - "expected": what the request's words call for;

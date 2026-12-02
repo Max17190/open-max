@@ -4270,6 +4270,70 @@ fn a_check_hands_back_once_only_what_fails_again() {
     }
 }
 
+/// When a checker writes malformed JSONL to `objections.jsonl` (such as broken
+/// `\"` escaping), the harness grants at most one warm-cache repair turn
+/// (`max_agent_iterations = 1`) resuming the same checker session, loads the
+/// objection recorded via `{dir}/record-objection`, still restores any project
+/// edits made during repair, and hands the reproduced bug back to the author.
+#[test]
+fn a_check_recovers_malformed_jsonl_via_record_objection_and_restores_project() {
+    let broken_jsonl = format!(
+        r#"cat >> {CHECK_DIR}/objections.jsonl <<'EOF'
+{{"quote": "Write the word one", "command": "cat out.txt; grep -q two out.txt", "expected": "two", "observed": \"one\", "kind": "fails"}}
+EOF"#
+    );
+    let repair_call = format!(
+        r#"printf 'dirty-during-repair\n' > out.txt && {CHECK_DIR}/record-objection --quote 'Write the word one' --command 'cat out.txt; grep -q two out.txt' --expected 'the word two' --observed 'one'"#
+    );
+    let script = vec![
+        bash_call("printf 'one\\n' > out.txt"),
+        sse_text("wrote out.txt"),
+        bash_call(&broken_jsonl),
+        sse_text("1 objection"),
+        bash_call(&repair_call),
+        bash_call("printf 'two\\n' > out.txt"),
+        sse_text("fixed"),
+    ];
+    let run = checked_run("check-jsonl-repair", true, "auto", |_| {}, script);
+    let stderr = &run.stderr;
+    assert_eq!(run.code, Some(0), "{stderr}");
+    assert_eq!(run.sent.len(), 7, "expected 1-shot repair turn + hand-back: {stderr}");
+
+    // Req 4 is the warm-cache repair turn in the SAME checker session.
+    let repair_req = run.sent[4].to_string();
+    assert!(
+        repair_req.contains("Malformed JSONL detected") && repair_req.contains("record-objection"),
+        "{repair_req}"
+    );
+    assert!(
+        repair_req.contains("1 objection"),
+        "repair turn must resume the checker session for warm KV cache: {repair_req}"
+    );
+
+    // Project restore ran AFTER the repair turn so rerun saw `"one"`, never `"dirty-during-repair"`.
+    let handback = run.last(5);
+    assert!(handback.contains("cat out.txt; grep -q two out.txt"), "{handback}");
+    assert!(handback.contains("one") && !handback.contains("dirty-during-repair"), "{handback}");
+    assert!(stderr.contains("1 malformed line in objections.jsonl; running 1 warm-cache repair turn"), "{stderr}");
+    assert!(stderr.contains("openmax: check: 1 of 1 objection reproduced"), "{stderr}");
+
+    let record = run.record();
+    assert_eq!(record["jsonl_repair"]["malformed_before"], 1, "{record}");
+    assert_eq!(record["objections"].as_array().unwrap().len(), 1, "{record}");
+    assert_eq!(record["objections"][0]["verdict"], "kept", "{record}");
+    assert!(
+        record["checker"]["put_back"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "out.txt"),
+        "project file dirtied during repair turn must be restored: {record}"
+    );
+    assert_eq!(record["last_re_run"][0]["passes"], true, "{record}");
+    assert_eq!(std::fs::read_to_string(run.project.join("out.txt")).unwrap(), "two\n");
+    let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
+}
+
 /// Closed-loop deterministic re-verification: if the author's first hand-back
 /// turn exits 0 while one or more handed-back commands still fail, Open Max
 /// hands ONLY the still-failing command(s) and their fresh output back to the

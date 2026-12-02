@@ -381,6 +381,7 @@ pub(crate) const DIAG_REPEAT_NOTE: &str = "[note: the same error repeated across
 pub(crate) const API_DIAG_REPEAT_NOTE: &str = "[note: the same API/import error repeated across steps; stop guessing signatures or imports and inspect the installed library's actual source or signature directly once before editing.]";
 pub(crate) const BASH_TIME_NOTE: &str = "[note: foreground bash commands have consumed substantial wall time this turn; use bounded per-case timeouts or minimal targeted checks so long loops do not exhaust wall time.]";
 pub(crate) const NON_FAILFAST_NOTE: &str = "[note: non-fail-fast shell checks separated by ';' followed by echo/printf can mask earlier failures with exit 0; use 'set -e', '&&', or '|| exit 1' so mismatches fail loudly.]";
+pub(crate) const PIPE_MASK_NOTE: &str = "[note: piping a test or verification command into tail/head/grep without 'set -o pipefail' masks its exit code with 0; use 'set -o pipefail' or run the check unpiped so failures exit non-zero.]";
 pub(crate) const MICRO_STEP_NOTE: &str = "[note: consecutive single-call inspections; batch independent reads/queries into parallel tool calls or one combined command, and read whole relevant sections instead of small line slices.]";
 pub(crate) const MICRO_EDIT_NOTE: &str = "[note: consecutive single-file edits; combine related hunks in one edit_file call and emit independent file edits together in one response before running checks.]";
 pub(crate) const MICRO_BASH_NOTE: &str = "[note: consecutive single bash commands; combine related checks or setup steps into one chained bash command or short script instead of spending one turn per command.]";
@@ -589,6 +590,7 @@ struct ClosingState {
     total_bash_ms: u64,
     bash_time_noted: bool,
     non_failfast_noted: bool,
+    pipe_mask_noted: bool,
     long_sleep_noted: bool,
     pending_notes: Vec<String>,
 }
@@ -672,6 +674,10 @@ impl<'a> ClosingCheck<'a> {
                         st.non_failfast_noted = true;
                         st.pending_notes.push(NON_FAILFAST_NOTE.into());
                     }
+                    if !st.pipe_mask_noted && bash_cmds.iter().any(|c| crate::compaction::is_pipe_masked_verify(c)) {
+                        st.pipe_mask_noted = true;
+                        st.pending_notes.push(PIPE_MASK_NOTE.into());
+                    }
                     if bash_cmds.iter().any(|c| crate::compaction::is_workspace_edit_cmd(c)) {
                         st.bash_edits = st.bash_edits.saturating_add(1);
                         if matches!(st.bash_edits, EDIT_THRASH_AT | EDIT_THRASH_AGAIN) {
@@ -723,6 +729,10 @@ impl<'a> ClosingCheck<'a> {
                 if let Some(verify_cmd) = crate::tools::verify_command(args) {
                     add_bash_ms(st);
                     if let Some((_, verify_out)) = output.split_once("\n[verify exit 0]\n") {
+                        if !st.pipe_mask_noted && crate::compaction::is_pipe_masked_verify(verify_cmd) {
+                            st.pipe_mask_noted = true;
+                            st.pending_notes.push(PIPE_MASK_NOTE.into());
+                        }
                         let (_, bc, bv) = crate::compaction::classify_bash_for_closing(verify_cmd);
                         if bc { (st.edited_since_bash, st.last_bash_failed) = (false, false); st.passed_after_edit |= st.edited_ever; }
                         note_verify(st, bv, verify_out, true);
@@ -2446,5 +2456,58 @@ mod tests {
             ro.end_round(false, true);
             assert!(!ro.drain_risk_notes().iter().any(|n| n == CLEAN_PASS_CONVERGENCE_NOTE));
         }
+    }
+
+    #[test]
+    fn pipe_mask_note_warns_once_on_piped_test_runners_without_pipefail() {
+        let root = Path::new("/tmp/project");
+
+        // Positive cases: test/build command piped into tail/head/grep/rg without pipefail.
+        for risky in [
+            "pytest -q | tail -n 20",
+            "cargo test 2>&1 | head -n 50",
+            "npm test | grep -E 'PASS|FAIL'",
+            "cargo test 2>&1 | tee /tmp/t.log | tail -n 20",
+            "set -e; python3 -m unittest | tail -n 10",
+            "go test ./... | rg FAIL",
+        ] {
+            assert!(crate::compaction::is_pipe_masked_verify(risky), "expected pipe-masked: {risky}");
+        }
+
+        // Negative cases: pipefail enabled, unpiped, or non-verification commands.
+        for safe in [
+            "set -o pipefail; pytest -q | tail -n 20",
+            "set -euo pipefail; cargo test | head -n 40",
+            "pytest -q",
+            "cargo test && tail -n 20 out.log",
+            "cat output.txt | tail -n 20",
+            "ls -la | grep foo",
+            "git log | head -n 10",
+        ] {
+            assert!(!crate::compaction::is_pipe_masked_verify(safe), "expected safe: {safe}");
+        }
+
+        // Emits PIPE_MASK_NOTE at most once per turn on bash, and does not emit when pipefail is set.
+        let mut check = ClosingCheck::new(root);
+        check.record("bash", &serde_json::json!({"command": "set -o pipefail; pytest -q | tail -n 20"}), true, true, "ok", 0);
+        assert!(check.drain_risk_notes().is_empty(), "pipefail must not warn");
+        check.record("bash", &serde_json::json!({"command": "cat a.log | tail -n 20"}), true, true, "ok", 0);
+        assert!(check.drain_risk_notes().is_empty(), "non-verify pipe must not warn");
+        check.record("bash", &serde_json::json!({"command": "pytest -q | tail -n 20"}), true, true, "ok", 0);
+        assert_eq!(check.drain_risk_notes(), vec![PIPE_MASK_NOTE.to_string()]);
+        check.record("bash", &serde_json::json!({"command": "cargo test | head -n 20"}), true, true, "ok", 0);
+        assert!(check.drain_risk_notes().is_empty(), "PIPE_MASK_NOTE must fire at most once per turn");
+
+        // Also catches inline `edit_file.verify` pipe-masked checks.
+        let mut inline = ClosingCheck::new(root);
+        inline.record(
+            "edit_file",
+            &serde_json::json!({"path": "src/lib.rs", "verify": "pytest -q | tail -n 20"}),
+            true,
+            true,
+            "edited src/lib.rs (+1 -1)\n[verify exit 0]\nok",
+            0,
+        );
+        assert_eq!(inline.drain_risk_notes(), vec![PIPE_MASK_NOTE.to_string()]);
     }
 }

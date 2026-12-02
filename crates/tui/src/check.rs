@@ -22,7 +22,7 @@
 //! written back, and everything the check added is removed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -98,12 +98,12 @@ const HANDBACK_LOW_MAX_TOKENS: usize = 16_384;
 /// Character caps for the last author verification summary shown to the checker.
 const LAST_CHECK_CMD_CHARS: usize = 200;
 const LAST_CHECK_OUTPUT_CHARS: usize = 600;
-/// Pinned `max_tokens` caps for the checker session. Both `12_288` caps
-/// stay distinct from `Settings::default().max_tokens == 4_096` so
-/// `providers::reply_asks` stays pinned while giving checker turns enough
-/// headroom for thorough verification scripts without Turn-1 reply cuts.
+/// Explicit-pin `max_tokens` caps for the checker session. When `max_tokens`
+/// stays at `Settings::default().max_tokens` (`4_096`), `CheckerSettingsGuard`
+/// keeps it unpinned so `providers::reply_asks` still starts at `12_288` on
+/// `Low` and `Medium` while allowing `CutState` escalation on length-cut replies.
 const CHECKER_MAX_TOKENS_LOW: usize = 12_288;
-const CHECKER_MAX_TOKENS_MEDIUM: usize = 12_288;
+const CHECKER_MAX_TOKENS_MEDIUM: usize = 24_576;
 /// How long the harness lets an objection's command run, and how long a
 /// read-only git inspection command may run before its process group is killed.
 const RERUN_LIMIT: Duration = Duration::from_secs(120);
@@ -2383,6 +2383,162 @@ fn is_passing_test_summary_skip(lower: &str, at: usize) -> bool {
     !has_nonzero_failure
 }
 
+/// True when `pos` in an author's final message is immediately preceded by a
+/// historical qualifier (e.g. `previously failed in coldstart`) AND the same
+/// sentence carries explicit resolution evidence (`fixed`, `resolved`, `passes`,
+/// etc.) with no unresolved-work caveat (`still`, `needs`, `remains`, `unfixed`,
+/// `but`, etc.).
+#[cold]
+fn has_resolved_past_prefix(s: &str, pos: usize) -> bool {
+    let (prev1, _, _) = prev_clause_tokens(s, pos);
+    if !prev1.is_some_and(|w| {
+        matches!(w, "previously" | "formerly" | "originally" | "initially" | "earlier")
+    }) {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let is_sent_end = |idx: usize| -> bool {
+        match bytes[idx] {
+            b'\n' | b';' | b'!' | b'?' => true,
+            b'.' => idx + 1 >= bytes.len() || bytes[idx + 1].is_ascii_whitespace(),
+            _ => false,
+        }
+    };
+    let mut start = pos;
+    while start > 0 && !is_sent_end(start - 1) {
+        start -= 1;
+    }
+    let mut end = pos;
+    while end < bytes.len() && !is_sent_end(end) {
+        end += 1;
+    }
+    let sentence = &s[start..end];
+    let mut saw_resolved = false;
+    for tok in sentence.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if matches!(
+            tok,
+            "still"
+                | "remains"
+                | "remaining"
+                | "needs"
+                | "need"
+                | "requires"
+                | "require"
+                | "todo"
+                | "pending"
+                | "unfixed"
+                | "unresolved"
+                | "not"
+                | "never"
+                | "cannot"
+                | "unable"
+                | "couldn"
+                | "didn"
+                | "doesn"
+                | "isn"
+                | "aren"
+                | "wasn"
+                | "weren"
+                | "won"
+                | "fail"
+                | "fails"
+                | "but"
+                | "however"
+                | "although"
+                | "though"
+                | "yet"
+        ) {
+            return false;
+        }
+        if matches!(
+            tok,
+            "fixed"
+                | "resolved"
+                | "repaired"
+                | "corrected"
+                | "enabled"
+                | "restored"
+                | "cleared"
+                | "eliminated"
+                | "addressed"
+                | "passed"
+                | "passes"
+                | "passing"
+                | "succeeded"
+                | "succeeds"
+                | "working"
+                | "works"
+                | "green"
+        ) {
+            saw_resolved = true;
+        }
+    }
+    saw_resolved
+}
+
+/// True when a section-1 failure/skip word at `at..end` sits inside `(...)` on
+/// a line that begins (after leading whitespace) with a zero-count bucket such
+/// as `0 tests not started (parent test skipped or failed)` and carries no
+/// explicit nonzero count inside the parentheses.
+#[cold]
+fn is_zero_count_parenthetical(lower: &str, at: usize, end: usize) -> bool {
+    let prev_nl = lower[..at].rfind('\n').map_or(0, |i| i + 1);
+    let next_nl = lower[at..].find('\n').map_or(lower.len(), |i| at + i);
+    let line = &lower[prev_nl..next_nl];
+    let rel = at - prev_nl;
+    let rel_end = end - prev_nl;
+
+    let (mut depth, mut open_pos) = (0usize, None);
+    for (idx, b) in line.bytes().enumerate().take(rel) {
+        match b {
+            b'(' => {
+                if depth == 0 {
+                    open_pos = Some(idx);
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    open_pos = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open_idx) = open_pos.filter(|_| depth > 0) else {
+        return false;
+    };
+    if !line[rel_end..].contains(')') {
+        return false;
+    }
+
+    let (p1, p2, _) = prev_clause_tokens(line, rel);
+    if p1.is_some_and(is_nonzero_int_token)
+        || (p1.is_some() && p2.is_some_and(is_nonzero_int_token))
+        || has_nonzero_assignment_suffix(line, rel_end)
+    {
+        return false;
+    }
+
+    let prefix = line[..open_idx].trim();
+    let mut words = prefix.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if !is_zero_token(first) {
+        return false;
+    }
+    let mut saw_word = false;
+    for w in words {
+        if !w.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-' | b'/')) {
+            return false;
+        }
+        saw_word = true;
+    }
+    saw_word
+}
+
 #[cold]
 #[inline(never)]
 fn text_has_caveat(text: &str, is_final_message: bool) -> bool {
@@ -2403,6 +2559,8 @@ fn text_has_caveat(text: &str, is_final_message: bool) -> bool {
                 && right_boundary(end)
                 && !has_zero_or_negation_prefix(&lower, at)
                 && !has_zero_or_none_suffix(&lower, end, false)
+                && !(is_final_message && has_resolved_past_prefix(&lower, at))
+                && !is_zero_count_parenthetical(&lower, at, end)
                 && !(word == "skipped" && is_passing_test_summary_skip(&lower, at))
             {
                 return true;
@@ -2490,7 +2648,18 @@ fn text_has_caveat(text: &str, is_final_message: bool) -> bool {
         "unverified",
         "did not run",
         "didn't run",
-        "partial",
+        "partial fix",
+        "partial solution",
+        "partial implementation",
+        "partial pass",
+        "partial result",
+        "partial results",
+        "only partial",
+        "partially implemented",
+        "partially fixed",
+        "partially verified",
+        "partially working",
+        "partially complete",
         "incomplete",
         "with errors",
         "with an error",
@@ -3009,11 +3178,423 @@ fn py_mode_expr_is_readonly(bytes: &[u8], pos: usize, end: usize) -> Option<usiz
     }
 }
 
-/// Detect Python `open(...)` / `Path.open(...)` calls that pass a writing or
-/// dynamically computed mode (positional or `mode=...`), using byte-safe scanning
-/// so valid multibyte UTF-8 text never panics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptLang {
+    Python,
+    Node,
+    Ruby,
+    Perl,
+}
+
+#[derive(Clone, Copy)]
+enum MutTarget {
+    First,
+    Second,
+    Both,
+    All,
+    Receiver,
+    ReceiverAndFirst,
+    Always,
+}
+
 #[cold]
-fn has_python_write_open(code: &str) -> bool {
+fn skip_script_ws_and_comments(bytes: &[u8], i: &mut usize, end: usize, lang: ScriptLang) {
+    while *i < end {
+        if bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        } else if (lang != ScriptLang::Node && bytes[*i] == b'#')
+            || (lang == ScriptLang::Node && bytes[*i] == b'/' && bytes.get(*i + 1) == Some(&b'/'))
+        {
+            while *i < end && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else if lang == ScriptLang::Node && bytes[*i] == b'/' && bytes.get(*i + 1) == Some(&b'*') {
+            *i += 2;
+            while *i + 1 < end && !(bytes[*i] == b'*' && bytes[*i + 1] == b'/') {
+                *i += 1;
+            }
+            *i = (*i + 2).min(end);
+        } else {
+            break;
+        }
+    }
+}
+
+#[cold]
+fn read_script_plain_quoted(
+    bytes: &[u8],
+    pos: usize,
+    end: usize,
+    lang: ScriptLang,
+) -> Option<(&[u8], usize, u8)> {
+    if lang == ScriptLang::Python {
+        let q_pos = if pos + 1 < end
+            && matches!(bytes[pos], b'r' | b'R' | b'u' | b'U' | b'b' | b'B')
+            && matches!(bytes[pos + 1], b'\'' | b'"')
+        {
+            pos + 1
+        } else {
+            pos
+        };
+        let (lit, next) = read_py_plain_quoted(bytes, pos, end)?;
+        return Some((lit, next, bytes[q_pos]));
+    }
+    if pos >= end {
+        return None;
+    }
+    let q = bytes[pos];
+    if !matches!(q, b'\'' | b'"') {
+        return None;
+    }
+    let start = pos + 1;
+    let mut i = start;
+    while i < end {
+        if bytes[i] == b'\\' && i + 1 < end {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == q {
+            return Some((&bytes[start..i], i + 1, q));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cold]
+fn tmp_literal_inside_project(s: &str, project_root: &Path) -> bool {
+    let p = Path::new(s);
+    if p.starts_with(project_root) {
+        return true;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(project_root) else {
+        return false;
+    };
+    if p.starts_with(&canon_root) {
+        return true;
+    }
+    for prefix in ["/tmp/", "/var/tmp/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches('/');
+            let root_prefix = Path::new(prefix.trim_end_matches('/'));
+            if let Ok(canon_prefix) = std::fs::canonicalize(root_prefix) {
+                if canon_prefix.join(rest).starts_with(&canon_root) {
+                    return true;
+                }
+            }
+        }
+    }
+    let mut cur = Some(p);
+    while let Some(cand) = cur {
+        if let Ok(canon) = std::fs::canonicalize(cand) {
+            return canon.starts_with(&canon_root);
+        }
+        cur = cand.parent();
+    }
+    false
+}
+
+#[cold]
+fn is_safe_tmp_literal(
+    lit: &[u8],
+    quote: u8,
+    lang: ScriptLang,
+    project_root: Option<&Path>,
+) -> bool {
+    let Ok(s) = std::str::from_utf8(lit) else {
+        return false;
+    };
+    if s.contains('\0') || s.contains('\\') {
+        return false;
+    }
+    if lang == ScriptLang::Ruby && quote == b'"' && s.contains("#{") {
+        return false;
+    }
+    if lang == ScriptLang::Perl && quote == b'"' && (s.contains('$') || s.contains('@')) {
+        return false;
+    }
+    let rest = if let Some(r) = s.strip_prefix("/tmp/") {
+        r
+    } else if let Some(r) = s.strip_prefix("/var/tmp/") {
+        r
+    } else {
+        return false;
+    };
+    if rest.trim_start_matches('/').is_empty() || s.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    !project_root.is_some_and(|root| tmp_literal_inside_project(s, root))
+}
+
+/// True when the expression at `pos` is an explicit, uninterpolated `/tmp/` or
+/// `/var/tmp/` string literal (outside `project_root`, with no `..` traversal
+/// and no trailing `+`/`%`/etc. expression) immediately followed by `,` or `)`.
+#[cold]
+fn expr_is_safe_tmp_path(
+    bytes: &[u8],
+    pos: usize,
+    end: usize,
+    lang: ScriptLang,
+    allow_py_path_ctor: bool,
+    project_root: Option<&Path>,
+) -> Option<usize> {
+    if let Some((lit, mut next, quote)) = read_script_plain_quoted(bytes, pos, end, lang) {
+        if !is_safe_tmp_literal(lit, quote, lang, project_root) {
+            return None;
+        }
+        skip_script_ws_and_comments(bytes, &mut next, end, lang);
+        return (next < end && matches!(bytes[next], b',' | b')')).then_some(next);
+    }
+    if allow_py_path_ctor && lang == ScriptLang::Python {
+        let mut p = pos;
+        if bytes[p..end].starts_with(b"pathlib.") {
+            p += b"pathlib.".len();
+        }
+        if !bytes[p..end].starts_with(b"Path(") {
+            return None;
+        }
+        p += b"Path(".len();
+        skip_script_ws_and_comments(bytes, &mut p, end, lang);
+        let (lit, mut next, quote) = read_script_plain_quoted(bytes, p, end, lang)?;
+        if !is_safe_tmp_literal(lit, quote, lang, project_root) {
+            return None;
+        }
+        skip_script_ws_and_comments(bytes, &mut next, end, lang);
+        if next >= end || bytes[next] != b')' {
+            return None;
+        }
+        next += 1;
+        skip_script_ws_and_comments(bytes, &mut next, end, lang);
+        return (next < end && matches!(bytes[next], b',' | b')')).then_some(next);
+    }
+    None
+}
+
+/// True when the receiver immediately preceding `dot_pos` is `Path('/tmp/...')`
+/// or `pathlib.Path('/tmp/...')` with a safe literal path outside `project_root`
+/// and no chained ops.
+#[cold]
+fn receiver_is_safe_tmp_path(bytes: &[u8], dot_pos: usize, project_root: Option<&Path>) -> bool {
+    let line_start = bytes[..dot_pos].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+    let prefix = &bytes[line_start..dot_pos];
+    let mut scan = prefix.len();
+    while scan >= b"Path(".len() {
+        let Some(rel) = prefix[..scan].windows(b"Path(".len()).rposition(|w| w == b"Path(") else {
+            return false;
+        };
+        let abs = line_start + rel;
+        let left_ok = if abs == 0 {
+            true
+        } else if bytes[abs - 1] == b'.' {
+            bytes[..abs].ends_with(b"pathlib.")
+                && (abs == b"pathlib.".len()
+                    || !(bytes[abs - b"pathlib.".len() - 1].is_ascii_alphanumeric()
+                        || bytes[abs - b"pathlib.".len() - 1] == b'_'))
+        } else {
+            !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_')
+        };
+        if left_ok {
+            let mut p = abs + b"Path(".len();
+            skip_script_ws_and_comments(bytes, &mut p, dot_pos, ScriptLang::Python);
+            if let Some((lit, mut next, quote)) =
+                read_script_plain_quoted(bytes, p, dot_pos, ScriptLang::Python)
+            {
+                if is_safe_tmp_literal(lit, quote, ScriptLang::Python, project_root) {
+                    skip_script_ws_and_comments(bytes, &mut next, dot_pos, ScriptLang::Python);
+                    if next < dot_pos && bytes[next] == b')' {
+                        next += 1;
+                        while next < dot_pos && matches!(bytes[next], b' ' | b'\t') {
+                            next += 1;
+                        }
+                        if next == dot_pos {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        scan = rel;
+    }
+    false
+}
+
+/// Skip one quoted string literal (or JS template literal) starting at `bytes[*i]`.
+#[cold]
+fn skip_script_string(bytes: &[u8], i: &mut usize, end: usize, lang: ScriptLang) {
+    let q = bytes[*i];
+    if lang == ScriptLang::Python
+        && (q == b'\'' || q == b'"')
+        && *i + 2 < end
+        && bytes[*i + 1] == q
+        && bytes[*i + 2] == q
+    {
+        *i += 3;
+        while *i < end {
+            if bytes[*i] == b'\\' && *i + 1 < end {
+                *i += 2;
+                continue;
+            }
+            if bytes[*i] == q && *i + 2 < end && bytes[*i + 1] == q && bytes[*i + 2] == q {
+                *i += 3;
+                return;
+            }
+            *i += 1;
+        }
+        return;
+    }
+    *i += 1;
+    while *i < end {
+        if bytes[*i] == b'\\' && *i + 1 < end {
+            *i += 2;
+            continue;
+        }
+        if bytes[*i] == q {
+            *i += 1;
+            return;
+        }
+        *i += 1;
+    }
+}
+
+/// True when the call whose `(` is at `open_paren` has a balanced closing `)`
+/// and its target path argument(s) (per `target`) are explicit safe `/tmp/` or
+/// `/var/tmp/` string literals.
+#[cold]
+fn call_targets_only_safe_tmp(
+    bytes: &[u8],
+    open_paren: usize,
+    target: MutTarget,
+    lang: ScriptLang,
+    project_root: Option<&Path>,
+) -> bool {
+    if matches!(target, MutTarget::Always) || bytes.get(open_paren) != Some(&b'(') {
+        return false;
+    }
+    let end = bytes.len();
+    let mut i = open_paren + 1;
+    let (mut depth, mut arg_idx, mut at_arg_start) = (1usize, 0usize, true);
+    let (mut arg0_ok, mut arg1_ok, mut all_ok, mut saw_arg, mut closed) =
+        (false, false, true, false, false);
+    while i < end {
+        if depth == 1 && at_arg_start {
+            skip_script_ws_and_comments(bytes, &mut i, end, lang);
+            if i >= end {
+                break;
+            }
+            if bytes[i] == b')' {
+                closed = true;
+                break;
+            }
+            saw_arg = true;
+            if lang == ScriptLang::Python && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                let kw_start = i;
+                let mut kw_end = i + 1;
+                while kw_end < end
+                    && (bytes[kw_end].is_ascii_alphanumeric() || bytes[kw_end] == b'_')
+                {
+                    kw_end += 1;
+                }
+                let mut eq = kw_end;
+                while eq < end && bytes[eq].is_ascii_whitespace() {
+                    eq += 1;
+                }
+                if eq < end && bytes[eq] == b'=' && bytes.get(eq + 1) != Some(&b'=') {
+                    let kw = &bytes[kw_start..kw_end];
+                    i = eq + 1;
+                    skip_script_ws_and_comments(bytes, &mut i, end, lang);
+                    if matches!(target, MutTarget::First)
+                        && matches!(kw, b"path" | b"file" | b"filename" | b"fname" | b"path_or_buf")
+                    {
+                        if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, false, project_root) {
+                            arg0_ok = true;
+                            i = next;
+                        }
+                    } else {
+                        all_ok = false;
+                    }
+                    at_arg_start = false;
+                    continue;
+                }
+            }
+            let allow_path = matches!(target, MutTarget::ReceiverAndFirst) && arg_idx == 0;
+            if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, allow_path, project_root) {
+                match arg_idx {
+                    0 => arg0_ok = true,
+                    1 => arg1_ok = true,
+                    _ => {}
+                }
+                i = next;
+            } else {
+                all_ok = false;
+            }
+            at_arg_start = false;
+            continue;
+        }
+        match bytes[i] {
+            b'#' if lang != ScriptLang::Node => {
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if lang == ScriptLang::Node && bytes.get(i + 1) == Some(&b'/') => {
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if lang == ScriptLang::Node && bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < end && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(end);
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                arg_idx += 1;
+                at_arg_start = true;
+                i += 1;
+            }
+            b'\'' | b'"' => skip_script_string(bytes, &mut i, end, lang),
+            b'`' if lang == ScriptLang::Node => skip_script_string(bytes, &mut i, end, lang),
+            _ => i += 1,
+        }
+    }
+    if !closed {
+        return false;
+    }
+    match target {
+        MutTarget::First | MutTarget::ReceiverAndFirst => arg0_ok,
+        MutTarget::Second => arg1_ok,
+        MutTarget::Both => arg0_ok && arg1_ok,
+        MutTarget::All => saw_arg && all_ok,
+        MutTarget::Receiver => true,
+        MutTarget::Always => false,
+    }
+}
+
+/// Detect Python (or Ruby `File.open`) `open(...)` / `Path.open(...)` calls that
+/// pass a writing or dynamically computed mode (positional or `mode=...`), using
+/// byte-safe scanning so valid multibyte UTF-8 text never panics. When `allow_tmp`
+/// is true, explicit uninterpolated `/tmp/` or `/var/tmp/` string-literal targets
+/// outside `project_root` (without `..`) do not count as workspace edits.
+#[cold]
+fn has_python_write_open_in(
+    code: &str,
+    lang: ScriptLang,
+    project_root: Option<&Path>,
+    allow_tmp: bool,
+) -> bool {
     let bytes = code.as_bytes();
     for (idx, _) in code.match_indices("open(") {
         if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_') {
@@ -3046,10 +3627,20 @@ fn has_python_write_open(code: &str) -> bool {
         let mut i = idx + "open(".len();
         let end = bytes.len();
         let (mut depth, mut arg_idx, mut at_arg_start) = (1usize, 0usize, true);
+        let mut writes = false;
+        let mut closed = false;
+        let mut target_is_safe_tmp = is_path_method
+            && lang == ScriptLang::Python
+            && idx > 0
+            && receiver_is_safe_tmp_path(bytes, idx - 1, project_root);
         while i < end {
             if depth == 1 && at_arg_start {
                 skip_py_ws_and_comments(bytes, &mut i, end);
-                if i >= end || bytes[i] == b')' {
+                if i >= end {
+                    break;
+                }
+                if bytes[i] == b')' {
+                    closed = true;
                     break;
                 }
                 if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
@@ -3065,16 +3656,30 @@ fn has_python_write_open(code: &str) -> bool {
                         eq += 1;
                     }
                     if eq < end && bytes[eq] == b'=' && bytes.get(eq + 1) != Some(&b'=') {
-                        let is_mode_kw = &bytes[kw_start..kw_end] == b"mode";
+                        let kw = &bytes[kw_start..kw_end];
                         i = eq + 1;
-                        if is_mode_kw {
+                        if kw == b"mode" {
                             skip_py_ws_and_comments(bytes, &mut i, end);
                             if let Some(next) = py_mode_expr_is_readonly(bytes, i, end) {
                                 i = next;
                             } else {
-                                return true;
+                                writes = true;
+                            }
+                        } else if !is_path_method && matches!(kw, b"file" | b"filename") {
+                            skip_py_ws_and_comments(bytes, &mut i, end);
+                            if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, true, project_root) {
+                                target_is_safe_tmp = true;
+                                i = next;
                             }
                         }
+                        at_arg_start = false;
+                        continue;
+                    }
+                }
+                if !is_path_method && arg_idx == 0 {
+                    if let Some(next) = expr_is_safe_tmp_path(bytes, i, end, lang, true, project_root) {
+                        target_is_safe_tmp = true;
+                        i = next;
                         at_arg_start = false;
                         continue;
                     }
@@ -3083,7 +3688,7 @@ fn has_python_write_open(code: &str) -> bool {
                     if let Some(next) = py_mode_expr_is_readonly(bytes, i, end) {
                         i = next;
                     } else {
-                        return true;
+                        writes = true;
                     }
                 }
                 at_arg_start = false;
@@ -3102,6 +3707,7 @@ fn has_python_write_open(code: &str) -> bool {
                 b')' | b']' | b'}' => {
                     depth -= 1;
                     if depth == 0 {
+                        closed = true;
                         break;
                     }
                     i += 1;
@@ -3128,51 +3734,283 @@ fn has_python_write_open(code: &str) -> bool {
                 _ => i += 1,
             }
         }
+        if writes && !(allow_tmp && closed && target_is_safe_tmp) {
+            return true;
+        }
     }
     false
 }
 
 #[cold]
-fn script_writes_files(prog: &str, code: &str) -> bool {
-    let any_non_comment = |comment: &str, needles: &[&str]| {
-        code.lines()
-            .filter(|l| !l.trim_start().starts_with(comment))
-            .any(|l| needles.iter().any(|m| l.contains(m)))
-    };
-    if is_python_prog(prog) {
-        const PY_MUT: &[&str] = &[
-            ".write_text(", ".write_bytes(", "shutil.copy", "shutil.move", "shutil.rmtree",
-            "os.remove", "os.unlink", "os.rename", "os.replace", "os.makedirs", ".unlink(", ".rename(",
-            "json.dump(", ".to_csv(", ".to_json(", ".to_parquet(", ".to_excel(", ".to_pickle(",
-            ".savefig(", "np.save(", "np.savez(", "np.savetxt(", "imwrite(", "torch.save(",
-            "pickle.dump(", "yaml.dump(", "yaml.safe_dump(", "O_WRONLY", "O_RDWR", "O_CREAT",
-            "O_TRUNC", "O_APPEND",
-        ];
-        return has_python_write_open(code) || any_non_comment("#", PY_MUT);
-    }
-    if matches!(prog, "node" | "tsx" | "ts-node" | "deno" | "bun") {
-        const NODE_MUT: &[&str] = &[
-            "writeFile", "appendFile", "createWriteStream", "cpSync", "copyFile",
-            "unlink", "renameSync", "mkdirSync", "rmSync", "writeTextFile", "Bun.write(",
-            "fs.rm(", "promises.rm(", "fs.rename(", "fs.mkdir(",
-        ];
-        return any_non_comment("//", NODE_MUT);
-    }
-    if prog == "ruby" {
-        const RUBY_MUT: &[&str] = &[
-            "File.write(", "IO.write(", "FileUtils.", "File.delete(", "File.unlink(", "File.rename(", "Dir.mkdir(",
-        ];
-        return any_non_comment("#", RUBY_MUT)
-            || (code.contains("File.open(") && has_python_write_open(code));
-    }
-    if prog == "perl" {
-        const PERL_MUT: &[&str] = &["spew(", "unlink(", "rename("];
-        let perl_write_open = code.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| {
-            l.contains("open(") && ["'>'", "\">\"", "'>>'", "\">>\"", "'>", "\">"].iter().any(|m| l.contains(m))
-        });
-        return perl_write_open || any_non_comment("#", PERL_MUT);
+fn has_mut_call_outside_tmp(
+    code: &str,
+    comment: &str,
+    needles: &[(&str, MutTarget)],
+    lang: ScriptLang,
+    project_root: Option<&Path>,
+    allow_tmp: bool,
+) -> bool {
+    let bytes = code.as_bytes();
+    for &(needle, target) in needles {
+        for (idx, _) in code.match_indices(needle) {
+            let line_start = bytes[..idx].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+            if code[line_start..].trim_start().starts_with(comment) {
+                continue;
+            }
+            // `os.unlink(` and `os.rename(` are checked by their dedicated `os.*` entries.
+            if lang == ScriptLang::Python && matches!(needle, ".unlink(" | ".rename(") && idx >= 2 {
+                let is_os = &bytes[idx - 2..idx] == b"os"
+                    && (idx == 2 || !(bytes[idx - 3].is_ascii_alphanumeric() || bytes[idx - 3] == b'_'));
+                if is_os {
+                    continue;
+                }
+            }
+            if !allow_tmp || matches!(target, MutTarget::Always) {
+                return true;
+            }
+            if matches!(target, MutTarget::Receiver | MutTarget::ReceiverAndFirst)
+                && !receiver_is_safe_tmp_path(bytes, idx, project_root)
+            {
+                return true;
+            }
+            let open_paren = if needle.ends_with('(') {
+                idx + needle.len() - 1
+            } else {
+                let mut p = idx + needle.len();
+                while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+                    p += 1;
+                }
+                while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+                    p += 1;
+                }
+                if bytes.get(p) == Some(&b'(') {
+                    p
+                } else {
+                    return true;
+                }
+            };
+            if !call_targets_only_safe_tmp(bytes, open_paren, target, lang, project_root) {
+                return true;
+            }
+        }
     }
     false
+}
+
+#[cold]
+fn has_perl_write_open(code: &str, project_root: Option<&Path>, allow_tmp: bool) -> bool {
+    let bytes = code.as_bytes();
+    for (idx, _) in code.match_indices("open(") {
+        if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_') {
+            continue;
+        }
+        let line_start = bytes[..idx].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+        if code[line_start..].trim_start().starts_with('#') {
+            continue;
+        }
+        let line_end = bytes[idx..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |p| idx + p);
+        let line = &code[line_start..line_end];
+        if !["'>'", "\">\"", "'>>'", "\">>\"", "'>", "\">"].iter().any(|m| line.contains(m)) {
+            continue;
+        }
+        if !allow_tmp {
+            return true;
+        }
+        let end = bytes.len();
+        let mut i = idx + "open(".len();
+        let (mut depth, mut arg_idx, mut at_arg_start) = (1usize, 0usize, true);
+        let (mut closed, mut mode_only_write, mut two_arg_safe_tmp, mut three_arg_safe_tmp) =
+            (false, false, false, false);
+        while i < end {
+            if depth == 1 && at_arg_start {
+                skip_script_ws_and_comments(bytes, &mut i, end, ScriptLang::Perl);
+                if i >= end {
+                    break;
+                }
+                if bytes[i] == b')' {
+                    closed = true;
+                    break;
+                }
+                if arg_idx == 1 {
+                    if let Some((lit, mut next, quote)) =
+                        read_script_plain_quoted(bytes, i, end, ScriptLang::Perl)
+                    {
+                        skip_script_ws_and_comments(bytes, &mut next, end, ScriptLang::Perl);
+                        if next < end && matches!(bytes[next], b',' | b')') {
+                            let mode_str = std::str::from_utf8(lit).unwrap_or("");
+                            if matches!(mode_str, ">" | ">>" | "+>" | "+>>") {
+                                mode_only_write = true;
+                            } else if let Some(rest) = mode_str
+                                .strip_prefix("+>>")
+                                .or_else(|| mode_str.strip_prefix(">>"))
+                                .or_else(|| mode_str.strip_prefix("+>"))
+                                .or_else(|| mode_str.strip_prefix('>'))
+                            {
+                                let trimmed = rest.trim_start();
+                                if is_safe_tmp_literal(
+                                    trimmed.as_bytes(),
+                                    quote,
+                                    ScriptLang::Perl,
+                                    project_root,
+                                ) {
+                                    two_arg_safe_tmp = true;
+                                }
+                            }
+                            i = next;
+                            at_arg_start = false;
+                            continue;
+                        }
+                    }
+                } else if arg_idx == 2 {
+                    if let Some(next) =
+                        expr_is_safe_tmp_path(bytes, i, end, ScriptLang::Perl, false, project_root)
+                    {
+                        three_arg_safe_tmp = true;
+                        i = next;
+                        at_arg_start = false;
+                        continue;
+                    }
+                }
+                at_arg_start = false;
+                continue;
+            }
+            match bytes[i] {
+                b'#' => {
+                    while i < end && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                b',' if depth == 1 => {
+                    arg_idx += 1;
+                    at_arg_start = true;
+                    i += 1;
+                }
+                b'\'' | b'"' => skip_script_string(bytes, &mut i, end, ScriptLang::Perl),
+                _ => i += 1,
+            }
+        }
+        let safe_tmp = closed
+            && ((two_arg_safe_tmp && arg_idx == 1)
+                || (mode_only_write && three_arg_safe_tmp && arg_idx == 2));
+        if !safe_tmp {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+fn script_writes_files_mode(
+    prog: &str,
+    code: &str,
+    project_root: Option<&Path>,
+    allow_tmp: bool,
+) -> bool {
+    if is_python_prog(prog) {
+        const PY_MUT: &[(&str, MutTarget)] = &[
+            (".write_text(", MutTarget::Receiver),
+            (".write_bytes(", MutTarget::Receiver),
+            ("shutil.copy", MutTarget::Second),
+            ("shutil.move", MutTarget::Both),
+            ("shutil.rmtree", MutTarget::First),
+            ("os.remove", MutTarget::First),
+            ("os.unlink", MutTarget::First),
+            ("os.rename", MutTarget::Both),
+            ("os.replace", MutTarget::Both),
+            ("os.makedirs", MutTarget::First),
+            (".unlink(", MutTarget::Receiver),
+            (".rename(", MutTarget::ReceiverAndFirst),
+            ("json.dump(", MutTarget::Always),
+            (".to_csv(", MutTarget::First),
+            (".to_json(", MutTarget::First),
+            (".to_parquet(", MutTarget::First),
+            (".to_excel(", MutTarget::First),
+            (".to_pickle(", MutTarget::First),
+            (".savefig(", MutTarget::First),
+            ("np.save(", MutTarget::First),
+            ("np.savez(", MutTarget::First),
+            ("np.savetxt(", MutTarget::First),
+            ("imwrite(", MutTarget::First),
+            ("torch.save(", MutTarget::Second),
+            ("pickle.dump(", MutTarget::Always),
+            ("yaml.dump(", MutTarget::Always),
+            ("yaml.safe_dump(", MutTarget::Always),
+            ("O_WRONLY", MutTarget::Always),
+            ("O_RDWR", MutTarget::Always),
+            ("O_CREAT", MutTarget::Always),
+            ("O_TRUNC", MutTarget::Always),
+            ("O_APPEND", MutTarget::Always),
+        ];
+        return has_python_write_open_in(code, ScriptLang::Python, project_root, allow_tmp)
+            || has_mut_call_outside_tmp(code, "#", PY_MUT, ScriptLang::Python, project_root, allow_tmp);
+    }
+    if matches!(prog, "node" | "tsx" | "ts-node" | "deno" | "bun") {
+        const NODE_MUT: &[(&str, MutTarget)] = &[
+            ("writeFile", MutTarget::First),
+            ("appendFile", MutTarget::First),
+            ("createWriteStream", MutTarget::First),
+            ("cpSync", MutTarget::Second),
+            ("copyFile", MutTarget::Second),
+            ("unlink", MutTarget::First),
+            ("renameSync", MutTarget::Both),
+            ("mkdirSync", MutTarget::First),
+            ("rmSync", MutTarget::First),
+            ("writeTextFile", MutTarget::First),
+            ("Bun.write(", MutTarget::First),
+            ("fs.rm(", MutTarget::First),
+            ("promises.rm(", MutTarget::First),
+            ("fs.rename(", MutTarget::Both),
+            ("fs.mkdir(", MutTarget::First),
+        ];
+        return has_mut_call_outside_tmp(code, "//", NODE_MUT, ScriptLang::Node, project_root, allow_tmp);
+    }
+    if prog == "ruby" {
+        const RUBY_MUT: &[(&str, MutTarget)] = &[
+            ("File.write(", MutTarget::First),
+            ("IO.write(", MutTarget::First),
+            ("FileUtils.", MutTarget::Always),
+            ("File.delete(", MutTarget::All),
+            ("File.unlink(", MutTarget::All),
+            ("File.rename(", MutTarget::Both),
+            ("Dir.mkdir(", MutTarget::First),
+        ];
+        return has_mut_call_outside_tmp(code, "#", RUBY_MUT, ScriptLang::Ruby, project_root, allow_tmp)
+            || (code.contains("File.open(")
+                && has_python_write_open_in(code, ScriptLang::Ruby, project_root, allow_tmp));
+    }
+    if prog == "perl" {
+        const PERL_MUT: &[(&str, MutTarget)] = &[
+            ("spew(", MutTarget::Always),
+            ("unlink(", MutTarget::All),
+            ("rename(", MutTarget::Both),
+        ];
+        return has_perl_write_open(code, project_root, allow_tmp)
+            || has_mut_call_outside_tmp(code, "#", PERL_MUT, ScriptLang::Perl, project_root, allow_tmp);
+    }
+    false
+}
+
+#[cold]
+fn script_writes_files_in(prog: &str, code: &str, project_root: Option<&Path>) -> bool {
+    script_writes_files_mode(prog, code, project_root, true)
+}
+
+#[cfg(test)]
+#[cold]
+fn script_writes_files(prog: &str, code: &str) -> bool {
+    script_writes_files_in(prog, code, None)
 }
 
 #[cold]
@@ -3232,8 +4070,15 @@ fn is_pkg_mutating_cmd(prog: &str, args: &[String]) -> bool {
 /// build, lint, assertion, or script-execution command (never package installs,
 /// downloads, or shallow inspection commands).
 #[cold]
-fn is_verification_cmd(raw_prog: &str, prog: &str, args: &[String], has_heredoc: bool, heredoc_body: &str) -> bool {
-    is_verification_cmd_depth(raw_prog, prog, args, has_heredoc, heredoc_body, 0)
+fn is_verification_cmd(
+    raw_prog: &str,
+    prog: &str,
+    args: &[String],
+    has_heredoc: bool,
+    heredoc_body: &str,
+    project_root: Option<&Path>,
+) -> bool {
+    is_verification_cmd_depth(raw_prog, prog, args, has_heredoc, heredoc_body, project_root, 0)
 }
 
 #[cold]
@@ -3243,13 +4088,14 @@ fn is_verification_cmd_depth(
     args: &[String],
     has_heredoc: bool,
     heredoc_body: &str,
+    project_root: Option<&Path>,
     depth: u8,
 ) -> bool {
     let check_inner = |rest: &[String], valued: &[&str]| {
         depth < 2
             && first_subcommand(rest, valued).is_some_and(|(sub, sub_rest)| {
                 let base = sub.rsplit('/').next().unwrap_or(sub);
-                is_verification_cmd_depth(sub, base, sub_rest, has_heredoc, heredoc_body, depth + 1)
+                is_verification_cmd_depth(sub, base, sub_rest, has_heredoc, heredoc_body, project_root, depth + 1)
             })
     };
     let is_info_only = |a: &[String]| {
@@ -3315,8 +4161,10 @@ fn is_verification_cmd_depth(
         }),
         p if is_python_prog(p) => {
             if is_info_only(args)
-                || script_writes_files(prog, &args.join(" "))
-                || (has_heredoc && !heredoc_body.is_empty() && script_writes_files(prog, heredoc_body))
+                || script_writes_files_in(prog, &args.join(" "), project_root)
+                || (has_heredoc
+                    && !heredoc_body.is_empty()
+                    && script_writes_files_in(prog, heredoc_body, project_root))
             {
                 return false;
             }
@@ -3334,8 +4182,10 @@ fn is_verification_cmd_depth(
         }
         "node" | "tsx" | "ts-node" | "ruby" | "perl" | "php" | "Rscript" | "julia" | "lua" => {
             !is_info_only(args)
-                && !script_writes_files(prog, &args.join(" "))
-                && !(has_heredoc && !heredoc_body.is_empty() && script_writes_files(prog, heredoc_body))
+                && !script_writes_files_in(prog, &args.join(" "), project_root)
+                && !(has_heredoc
+                    && !heredoc_body.is_empty()
+                    && script_writes_files_in(prog, heredoc_body, project_root))
                 && (args.iter().any(|a| {
                     matches!(a.as_str(), "-e" | "-c" | "--eval" | "-p")
                         || !a.starts_with('-')
@@ -3824,7 +4674,7 @@ fn script_has_assertion(interp: &str, code: &str) -> bool {
 }
 
 #[cold]
-fn shell_script_has_real_check(text: &str) -> bool {
+fn shell_script_has_real_check(text: &str, project_root: Option<&Path>) -> bool {
     let mut pending_op = BashOp::Start;
     for (line, body) in split_heredoc_lines(text) {
         let trimmed = line.trim();
@@ -3869,7 +4719,7 @@ fn shell_script_has_real_check(text: &str) -> bool {
                     continue;
                 }
             }
-            if is_verification_cmd(inner_raw, inner_prog, inner_args, has_heredoc, &body) {
+            if is_verification_cmd(inner_raw, inner_prog, inner_args, has_heredoc, &body, project_root) {
                 return true;
             }
         }
@@ -3944,7 +4794,7 @@ fn inspect_invoked_script(
             return ScriptOutcome::Unverifiable;
         }
         let (sub_e, sub_c, sub_m) = classify_author_bash_depth(&text, depth + 1, current_dir, project_root);
-        let checked = if is_scratch_script && sub_c && !shell_script_has_real_check(&text) {
+        let checked = if is_scratch_script && sub_c && !shell_script_has_real_check(&text, project_root) {
             false
         } else {
             sub_c
@@ -3956,7 +4806,7 @@ fn inspect_invoked_script(
         } else {
             ScriptOutcome::ShellResult { edited: sub_e, checked, masked: sub_m }
         }
-    } else if script_writes_files(interp, &text) {
+    } else if script_writes_files_in(interp, &text, project_root) {
         ScriptOutcome::Writes
     } else if truncated {
         ScriptOutcome::Unverifiable
@@ -4073,12 +4923,15 @@ fn classify_author_bash_depth(
                 current_dir.as_deref(),
                 project_root,
             );
+            let args_joined = args.join(" ");
+            let inner_args_joined = inner_args.join(" ");
             let script_edits = matches!(script_outcome, ScriptOutcome::Writes | ScriptOutcome::Unverifiable)
-                || script_writes_files(prog, &raw)
-                || script_writes_files(inner_prog, &raw)
+                || script_writes_files_in(prog, &args_joined, project_root)
+                || script_writes_files_in(inner_prog, &inner_args_joined, project_root)
                 || (!body.is_empty()
                     && unq.contains("<<")
-                    && (script_writes_files(prog, &body) || script_writes_files(inner_prog, &body)));
+                    && (script_writes_files_in(prog, &body, project_root)
+                        || script_writes_files_in(inner_prog, &body, project_root)));
             let prog_edits = matches!(prog, "patch")
                 || (matches!(prog, "rm" | "rmdir" | "mkdir" | "touch" | "chmod" | "chown" | "ln" | "truncate" | "tee" | "mv" | "cp" | "install" | "dd")
                     && shell_targets_workspace(prog, args))
@@ -4182,7 +5035,7 @@ fn classify_author_bash_depth(
                 }
             } else if script_outcome == ScriptOutcome::InspectOnly {
                 // Assertion-less non-mutating temp/scratch script: read-only inspection only.
-            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc, &body) {
+            } else if is_verification_cmd(raw_prog, prog, args, has_heredoc, &body, project_root) {
                 checked = true;
                 unguarded_check = true;
                 pipe_checked = true;
@@ -4640,7 +5493,7 @@ impl<'a> CheckerSettingsGuard<'a> {
         };
         let default_max_tokens = open_max_core::config::Settings::default().max_tokens;
         settings.max_tokens = if was_max_tokens == default_max_tokens {
-            checker_cap
+            default_max_tokens
         } else {
             was_max_tokens.min(checker_cap)
         };
@@ -5753,8 +6606,8 @@ fn bash_may_write_outside_depth(cmd: &str, depth: u8) -> bool {
                     a == "--in-place" || a.starts_with("--in-place=") || has_short_flag(std::slice::from_ref(a), 'i')
                 }))
                 || (prog == "perl" && has_short_flag(args, 'i'))
-                || script_writes_files(prog, &raw)
-                || (!body.is_empty() && unq.contains("<<") && script_writes_files(prog, &body));
+                || script_writes_files_mode(prog, &raw, None, false)
+                || (!body.is_empty() && unq.contains("<<") && script_writes_files_mode(prog, &body, None, false));
             if is_writer {
                 return true;
             }
@@ -6306,11 +7159,11 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         }
     }
     let _ = ensure_private_dir(&dir);
+    let _ = install_record_objection(&dir);
     eprintln!("openmax: check: a new session checks the work; its files are in {}, the harness's record in {}", dir.display(), kept.display());
 
     // The checker: one bounded independent turn seeing the request, paths, commits, outside-project files, diff and final message.
     let shown = dir.display().to_string();
-    let objections_path = dir.join("objections.jsonl");
     let fast_path = left.author_stats.is_some_and(|s| s.is_clean_short());
     let check_requests = if fast_path { CHECK_REQUESTS_FAST } else { CHECK_REQUESTS };
     let text = format_checker_prompt(&shown, check_requests, &left);
@@ -6318,6 +7171,7 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
     record["checker_requests"] = json!(check_requests);
     let held = checkers.hold();
     let mut checker = None;
+    let mut before_repair: Option<LoadedObjections> = None;
     let effective_checker_effort = {
         let settings_guard = CheckerSettingsGuard::enter(&core, check_requests, checker_effort_override, fast_path);
         let checker_code = run_session(&core, &mut rx, &turn(&args, text, None, true), Some(&mut checker)).await;
@@ -6327,12 +7181,50 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
             while core.is_running(&sid) && !crate::signalled() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            if !crate::signalled() && read_objections(&objections_path).trim().is_empty() {
-                let flush = format!(
-                    "Your verification budget ran out before any objections were written. Do not run new exploratory checks; append every failure you already confirmed to {shown}/objections.jsonl via bash using the required JSONL format, then reply with one line stating how many objections you wrote."
-                );
-                settings_guard.set_requests(2);
-                run_session(&core, &mut rx, &turn(&args, flush, Some(sid), true), None).await;
+            if !crate::signalled() {
+                let check_dir = dir.clone();
+                let empty = crate::until_stopped(args.quit.notified(), &mut None, move || {
+                    load_objections(&check_dir).is_empty()
+                })
+                .await
+                .unwrap_or(false);
+                if empty && !crate::signalled() {
+                    let _ = install_record_objection(&dir);
+                    let flush = format!(
+                        "Your verification budget ran out before any objections were written. Do not run new exploratory checks; record every failure you already confirmed using `{shown}/record-objection --quote ... --command ... --expected ... --observed ... [--kind fails|missing|reading]` (or append valid JSONL to {shown}/objections.jsonl) via bash, then reply with one line stating how many objections you wrote."
+                    );
+                    settings_guard.set_requests(2);
+                    run_session(&core, &mut rx, &turn(&args, flush, Some(sid), true), None).await;
+                }
+            }
+        }
+        // If `{dir}/objections.jsonl` contains any malformed JSONL line(s), run
+        // at most one warm-cache repair turn so confirmed findings are not lost.
+        if let Some(sid) = checker.clone().filter(|_| !crate::signalled()) {
+            while core.is_running(&sid) && !crate::signalled() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if !crate::signalled() {
+                let check_dir = dir.clone();
+                if let Some(initial) = crate::until_stopped(args.quit.notified(), &mut None, move || {
+                    load_objections(&check_dir)
+                })
+                .await
+                .filter(|_| !crate::signalled())
+                {
+                    if !initial.malformed.is_empty() {
+                        eprintln!(
+                            "openmax: check: {} malformed line{} in objections.jsonl; running 1 warm-cache repair turn",
+                            initial.malformed.len(),
+                            if initial.malformed.len() == 1 { "" } else { "s" }
+                        );
+                        let _ = install_record_objection(&dir);
+                        let repair = format_jsonl_repair_prompt(&shown, &initial.malformed);
+                        settings_guard.set_requests(1);
+                        run_session(&core, &mut rx, &turn(&args, repair, Some(sid), true), None).await;
+                        before_repair = Some(initial);
+                    }
+                }
             }
         }
         settings_guard.effective_effort
@@ -6370,7 +7262,8 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         return stopped(code);
     }
 
-    let Some(objections) = crate::until_stopped(args.quit.notified(), &mut None, move || read_objections(&objections_path)).await
+    let check_dir = dir.clone();
+    let Some(loaded) = crate::until_stopped(args.quit.notified(), &mut None, move || load_objections(&check_dir)).await
         .filter(|_| !crate::signalled())
     else {
         if let Some(cleanup) = start_cleanup.take() {
@@ -6378,6 +7271,16 @@ async fn run_inner(core: Arc<Core>, mut rx: mpsc::UnboundedReceiver<AgentEventEn
         }
         save(&kept, &record);
         return stopped(code);
+    };
+    let objections = match before_repair {
+        Some(before) => {
+            record["jsonl_repair"] = json!({
+                "malformed_before": before.malformed.len(),
+                "malformed_after": loaded.malformed.len(),
+            });
+            merge_repaired_objections(&before, loaded)
+        }
+        None => loaded.entries,
     };
     let (failures, readings) = filter(&core, &project, &author, &checkers, &left.snap, &skip, &left.task, &objections, &checker_removed, &kept, &args.quit, &mut author_cleanup, &mut record).await;
     author_cleanup.clean().await;
@@ -7051,25 +7954,361 @@ async fn run_clean_slate_recovery(
     out_code
 }
 
-/// Read the checker's `objections.jsonl` only if it is a regular file (never a
-/// symlink or FIFO), bounded to `OBJECTIONS_BYTES`.
+/// Maximum number of `.recorded/<seq>` objection directories loaded per check.
+const MAX_RECORDED_OBJECTIONS: usize = 256;
+
+/// Pure-POSIX `/bin/sh` helper written to `{dir}/record-objection` (mode 0700)
+/// before launching the checker session so minimal containers lacking python/jq
+/// never need hand-escaped JSONL.
+const RECORD_OBJECTION_SH: &str = r#"#!/bin/sh
+set -eu
+umask 077
+case "$0" in
+  */*) base=${0%/*}; base=${base:-/} ;;
+  *) base=. ;;
+esac
+
+quote=""
+command=""
+command_file=""
+expected=""
+observed=""
+kind="fails"
+has_quote=0
+has_command=0
+used_flags=0
+
+if [ $# -gt 0 ]; then
+  case "$1" in
+    --quote|--quote=*|--command|--command=*|--command-file|--command-file=*|--expected|--expected=*|--observed|--observed=*|--kind|--kind=*)
+      used_flags=1
+      ;;
+  esac
+fi
+
+if [ "$used_flags" -eq 1 ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --quote)
+        [ $# -ge 2 ] || { printf 'record-objection: missing value for --quote\n' >&2; exit 2; }
+        quote=$2; has_quote=1; shift 2 ;;
+      --quote=*)
+        quote=${1#*=}; has_quote=1; shift ;;
+      --command)
+        [ $# -ge 2 ] || { printf 'record-objection: missing value for --command\n' >&2; exit 2; }
+        command=$2; command_file=""; has_command=1; shift 2 ;;
+      --command=*)
+        command=${1#*=}; command_file=""; has_command=1; shift ;;
+      --command-file)
+        [ $# -ge 2 ] || { printf 'record-objection: missing value for --command-file\n' >&2; exit 2; }
+        command_file=$2; command=""; has_command=1; shift 2 ;;
+      --command-file=*)
+        command_file=${1#*=}; command=""; has_command=1; shift ;;
+      --expected)
+        [ $# -ge 2 ] || { printf 'record-objection: missing value for --expected\n' >&2; exit 2; }
+        expected=$2; shift 2 ;;
+      --expected=*)
+        expected=${1#*=}; shift ;;
+      --observed)
+        [ $# -ge 2 ] || { printf 'record-objection: missing value for --observed\n' >&2; exit 2; }
+        observed=$2; shift 2 ;;
+      --observed=*)
+        observed=${1#*=}; shift ;;
+      --kind)
+        [ $# -ge 2 ] || { printf 'record-objection: missing value for --kind\n' >&2; exit 2; }
+        kind=$2; shift 2 ;;
+      --kind=*)
+        kind=${1#*=}; shift ;;
+      *)
+        printf 'record-objection: unknown argument: %s\n' "$1" >&2; exit 2 ;;
+    esac
+  done
+else
+  if [ $# -gt 0 ] && [ "$1" = "--" ]; then
+    shift
+  fi
+  if [ $# -lt 4 ] || [ $# -gt 5 ]; then
+    printf 'usage: record-objection --quote Q (--command C | --command-file F) --expected E --observed O [--kind fails|missing|reading]\n' >&2
+    printf '   or: record-objection <quote> <command> <expected> <observed> [kind]\n' >&2
+    exit 2
+  fi
+  quote=$1
+  command=$2
+  expected=$3
+  observed=$4
+  has_quote=1
+  has_command=1
+  if [ $# -eq 5 ]; then
+    kind=$5
+  fi
+fi
+
+if [ -z "$kind" ]; then
+  kind="fails"
+fi
+
+if [ "$has_quote" -eq 0 ]; then
+  printf 'record-objection: missing --quote\n' >&2
+  exit 2
+fi
+
+case "$kind" in
+  [Rr][Ee][Aa][Dd][Ii][Nn][Gg]) ;;
+  *)
+    if [ "$has_command" -eq 0 ]; then
+      printf 'record-objection: missing --command or --command-file\n' >&2
+      exit 2
+    fi
+    ;;
+esac
+
+if [ -n "$command_file" ] && [ "$command_file" != "-" ]; then
+  if [ ! -r "$command_file" ] || [ -d "$command_file" ]; then
+    printf 'record-objection: cannot read command file: %s\n' "$command_file" >&2
+    exit 2
+  fi
+fi
+
+rec="$base/.recorded"
+mkdir -p -- "$rec"
+seq=1
+while ! mkdir -- "$rec/$seq" 2>/dev/null; do
+  seq=$((seq + 1))
+  if [ "$seq" -gt 10000 ]; then
+    printf 'record-objection: failed to allocate sequence directory\n' >&2
+    exit 1
+  fi
+done
+d="$rec/$seq"
+printf '%s' "$quote" > "$d/quote"
+if [ "$command_file" = "-" ]; then
+  cat > "$d/command"
+elif [ -n "$command_file" ]; then
+  cat -- "$command_file" > "$d/command"
+else
+  printf '%s' "$command" > "$d/command"
+fi
+printf '%s' "$expected" > "$d/expected"
+printf '%s' "$observed" > "$d/observed"
+printf '%s' "$kind" > "$d/kind"
+printf 'recorded objection %s\n' "$seq"
+"#;
+
+/// Install the pure-POSIX `{dir}/record-objection` helper with mode `0700`
+/// using `fchmod` (`File::set_permissions`) so no new libSystem import is added.
 #[cold]
 #[inline(never)]
-fn read_objections(path: &Path) -> String {
+fn install_record_objection(dir: &Path) -> std::io::Result<PathBuf> {
+    let path = dir.join("record-objection");
+    if std::fs::symlink_metadata(&path).is_ok() {
+        let _ = remove(&path);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o700);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    }
+    let mut dst = opts.open(&path)?;
+    dst.write_all(RECORD_OBJECTION_SH.as_bytes())?;
+    #[cfg(unix)]
+    let _ = dst.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    Ok(path)
+}
+
+/// Read `path` only if it is a regular file (never a symlink or FIFO), bounded
+/// to `*remaining` bytes and debiting bytes read from `*remaining`.
+#[cold]
+#[inline(never)]
+fn read_regular_file_bounded(path: &Path, remaining: &mut u64) -> Option<String> {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
-        return String::new();
+        return None;
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let Ok(file) = opts.open(path) else { return String::new() };
+    let file = opts.open(path).ok()?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return String::new();
+        return None;
     }
     let mut buf = Vec::new();
-    let _ = file.take(OBJECTIONS_BYTES).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    let _ = file.take(*remaining).read_to_end(&mut buf);
+    *remaining = remaining.saturating_sub(buf.len() as u64);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[derive(Default)]
+struct LoadedObjections {
+    entries: Vec<Value>,
+    malformed: Vec<(usize, String)>,
+}
+
+impl LoadedObjections {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.malformed.is_empty()
+    }
+}
+
+#[cold]
+fn objection_dedup_key(v: &Value) -> Option<(String, String, String, String, String)> {
+    v.is_object().then(|| {
+        let raw_kind = field(v, "kind");
+        let k = raw_kind.trim().to_ascii_lowercase();
+        let kind = if k.is_empty() { "fails".to_string() } else { k };
+        (
+            field(v, "quote"),
+            field(v, "command"),
+            field(v, "expected"),
+            field(v, "observed"),
+            kind,
+        )
+    })
+}
+
+/// Load objections from BOTH `{dir}/objections.jsonl` and `{dir}/.recorded/<seq>/`
+/// (sorted numerically by `<seq>`), tracking any non-empty malformed JSONL lines.
+#[cold]
+#[inline(never)]
+fn load_objections(dir: &Path) -> LoadedObjections {
+    let mut out = LoadedObjections::default();
+    let mut seen_keys = HashSet::new();
+
+    let mut jsonl_rem = OBJECTIONS_BYTES;
+    if let Some(raw) = read_regular_file_bounded(&dir.join("objections.jsonl"), &mut jsonl_rem) {
+        for (idx, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(line) {
+                Ok(val) => {
+                    if let Some(key) = objection_dedup_key(&val) {
+                        seen_keys.insert(key);
+                    }
+                    out.entries.push(val);
+                }
+                Err(err) => {
+                    out.malformed.push((idx + 1, err.to_string()));
+                    out.entries.push(Value::Null);
+                }
+            }
+        }
+    }
+
+    let recorded_dir = dir.join(".recorded");
+    if std::fs::symlink_metadata(&recorded_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        let mut seq_dirs: Vec<(u64, String, PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&recorded_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(seq) = name.parse::<u64>() else { continue };
+                let path = entry.path();
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+                    seq_dirs.push((seq, name, path));
+                }
+            }
+        }
+        seq_dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut rec_rem = OBJECTIONS_BYTES;
+        for (_, _, entry_dir) in seq_dirs.into_iter().take(MAX_RECORDED_OBJECTIONS) {
+            if rec_rem == 0 {
+                break;
+            }
+            let quote = read_regular_file_bounded(&entry_dir.join("quote"), &mut rec_rem);
+            let command = read_regular_file_bounded(&entry_dir.join("command"), &mut rec_rem);
+            let expected = read_regular_file_bounded(&entry_dir.join("expected"), &mut rec_rem);
+            let observed = read_regular_file_bounded(&entry_dir.join("observed"), &mut rec_rem);
+            let kind = read_regular_file_bounded(&entry_dir.join("kind"), &mut rec_rem);
+            if quote.is_none()
+                && command.is_none()
+                && expected.is_none()
+                && observed.is_none()
+                && kind.is_none()
+            {
+                continue;
+            }
+            let raw_kind = kind.unwrap_or_default();
+            let trimmed_kind = raw_kind.trim();
+            let kind_str = if trimmed_kind.is_empty() { "fails" } else { trimmed_kind };
+            let obj = json!({
+                "quote": quote.unwrap_or_default(),
+                "command": command.unwrap_or_default(),
+                "expected": expected.unwrap_or_default(),
+                "observed": observed.unwrap_or_default(),
+                "kind": kind_str,
+            });
+            if let Some(key) = objection_dedup_key(&obj) {
+                if seen_keys.insert(key) {
+                    out.entries.push(obj);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cold]
+fn format_jsonl_repair_prompt(shown: &str, malformed: &[(usize, String)]) -> String {
+    let mut details = String::new();
+    for (line, err) in malformed.iter().take(5) {
+        details.push_str(&format!("- line {line}: {}\n", truncate_head_chars(err, 200)));
+    }
+    if malformed.len() > 5 {
+        details.push_str(&format!("- and {} more malformed line(s)\n", malformed.len() - 5));
+    }
+    format!(
+        "Malformed JSONL detected in {shown}/objections.jsonl:\n{details}\
+         Do not re-run exploratory checks. Re-record ONLY the failed objection(s) cleanly via bash using `{shown}/record-objection --quote <quote> --command <cmd> --expected <exp> --observed <obs> [--kind fails|missing|reading]` (or `--command-file <script>`, zero JSON escaping needed) or rewrite {shown}/objections.jsonl with valid JSONL, preserving any valid objections already recorded."
+    )
+}
+
+/// Merge objections captured before and after a 1-shot JSONL repair turn so
+/// previously valid entries are never lost, exact duplicates are collapsed, and
+/// only still-unrepaired malformed lines emit `Value::Null` drop entries.
+#[cold]
+fn merge_repaired_objections(before: &LoadedObjections, after: LoadedObjections) -> Vec<Value> {
+    let mut merged = Vec::new();
+    let mut before_keys = HashSet::new();
+    let mut seen = HashSet::new();
+    for entry in &before.entries {
+        if let Some(key) = objection_dedup_key(entry) {
+            before_keys.insert(key.clone());
+            if seen.insert(key) {
+                merged.push(entry.clone());
+            }
+        }
+    }
+    let mut recovered_new = 0usize;
+    for entry in after.entries {
+        if let Some(key) = objection_dedup_key(&entry) {
+            let is_new = !before_keys.contains(&key);
+            if seen.insert(key) {
+                if is_new {
+                    recovered_new += 1;
+                }
+                merged.push(entry);
+            }
+        } else if !entry.is_null() {
+            merged.push(entry);
+        }
+    }
+    let unrepaired = after.malformed.len().saturating_sub(recovered_new);
+    for _ in 0..unrepaired {
+        merged.push(Value::Null);
+    }
+    merged
+}
+
+#[cfg(test)]
+#[cold]
+fn read_objections(path: &Path) -> String {
+    let mut rem = OBJECTIONS_BYTES;
+    read_regular_file_bounded(path, &mut rem).unwrap_or_default()
 }
 
 #[derive(Clone, Copy)]
@@ -7089,22 +8328,21 @@ impl FailOutcome {
 /// failed, and what it printed.
 type Failure = (Value, FailOutcome, String);
 
-/// Keep the objections in `lines` whose quote is the request's and whose
+/// Keep the objections in `objections` whose quote is the request's and whose
 /// command fails again in the harness's hands, at most `KEPT`, and the
 /// readings aside; stops processes and restores the tree after every command so
 /// checks never pollute later checks. Each verdict goes to the record.
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &Arc<Snapshot>, skip: &[PathBuf], task: &str, lines: &str, checker_removed: &[String], kept: &Path, quit: &Arc<Notify>, cleanup: &mut SnapshotCleanup, record: &mut Value) -> (Vec<Failure>, Vec<Value>) {
+async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &Arc<Snapshot>, skip: &[PathBuf], task: &str, objections: &[Value], checker_removed: &[String], kept: &Path, quit: &Arc<Notify>, cleanup: &mut SnapshotCleanup, record: &mut Value) -> (Vec<Failure>, Vec<Value>) {
     let (mut failures, mut readings, mut verdicts, mut reruns, mut guarded) = (Vec::new(), Vec::new(), Vec::new(), 0, false);
     let (mut all_stopped, mut all_fixed, mut all_failed) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
-    for line in lines.lines().filter(|l| !l.trim().is_empty()) {
-        let objection: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+    for objection in objections {
         let (quote, command, kind) = (
-            field(&objection, "quote"),
-            field(&objection, "command"),
-            field(&objection, "kind").trim().to_ascii_lowercase(),
+            field(objection, "quote"),
+            field(objection, "command"),
+            field(objection, "kind").trim().to_ascii_lowercase(),
         );
         let verdict = match kind.as_str() {
             _ if !objection.is_object() => "dropped: not a JSON object".to_string(),
@@ -7136,7 +8374,7 @@ async fn filter(core: &Core, project: &Path, author: &str, mark: &Mark, snap: &A
                 all_stopped.extend(s);
                 all_fixed.extend(fx);
                 all_failed.extend(fl);
-                let observed = field(&objection, "observed");
+                let observed = field(objection, "observed");
                 match ran {
                     None if crate::signalled() => break,
                     None => "dropped: a permission rule or hook refuses its command".into(),
@@ -7542,6 +8780,7 @@ mod tests {
         assert!(RUN.contains("pre-existing test suite"), "{RUN}");
         assert!(RUN.contains("passively reading diffs"), "{RUN}");
         assert!(RUN.contains("never spend turns debugging broken scratch scripts"), "{RUN}");
+        assert!(RUN.contains("{dir}/record-objection"), "{RUN}");
         assert!(RUN.contains("{dir}/objections.jsonl"), "{RUN}");
         assert!(RUN.contains("via bash rather than write_file"), "{RUN}");
         assert!(RUN.contains("git branch or commit names"), "{RUN}");
@@ -9059,62 +10298,66 @@ mod tests {
             s.max_tokens = default_mt;
         }
 
-        // Fast-path pins max_tokens to CHECKER_MAX_TOKENS_LOW (12,288, distinct from default 4,096) and restores on drop.
+        // Default max_tokens (4,096) stays UNPINNED across Low, Medium, Minimal, None,
+        // and fast_path so `providers::reply_asks` starts at 12,288 on Low/Medium while
+        // preserving CutState escalation (`reply_ceiling > max_tokens`).
         assert_eq!(CHECKER_MAX_TOKENS_LOW, 12_288);
+        assert_eq!(CHECKER_MAX_TOKENS_MEDIUM, 24_576);
         assert_ne!(CHECKER_MAX_TOKENS_LOW, default_mt);
+        assert_ne!(CHECKER_MAX_TOKENS_MEDIUM, default_mt);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
             let s = core.settings.lock().unwrap().clone();
-            assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_LOW);
+            assert_eq!(s.max_tokens, default_mt, "default max_tokens must stay unpinned on fast_path");
             let ep = open_max_core::providers::resolve_endpoint(&s, &core.data_dir).unwrap();
-            assert_eq!(ep.max_tokens, CHECKER_MAX_TOKENS_LOW);
-            assert_eq!(ep.reply_ceiling, CHECKER_MAX_TOKENS_LOW);
+            assert_eq!(ep.max_tokens, 12_288);
+            assert!(ep.reply_ceiling > ep.max_tokens, "CutState escalation must stay enabled: {ep:?}");
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Low, Minimal, and None effort without fast_path all pin to CHECKER_MAX_TOKENS_LOW (12,288).
         for effort in [ReasoningEffort::Low, ReasoningEffort::Minimal, ReasoningEffort::None] {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(effort)), false);
-            assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_LOW, "{effort:?}");
+            assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt, "{effort:?}");
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
-        // Medium effort pins to CHECKER_MAX_TOKENS_MEDIUM (12,288, distinct from default 4,096)
-        // so `providers::resolve_endpoint` pins both `max_tokens` and `reply_ceiling` cleanly at 12,288.
-        assert_eq!(CHECKER_MAX_TOKENS_MEDIUM, 12_288);
-        assert_ne!(CHECKER_MAX_TOKENS_MEDIUM, default_mt);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
             let s = core.settings.lock().unwrap().clone();
-            assert_eq!(s.max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
+            assert_eq!(s.max_tokens, default_mt, "default max_tokens must stay unpinned on Medium");
             let ep = open_max_core::providers::resolve_endpoint(&s, &core.data_dir).unwrap();
-            assert_eq!(ep.max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
-            assert_eq!(ep.reply_ceiling, CHECKER_MAX_TOKENS_MEDIUM);
+            assert_eq!(ep.max_tokens, 12_288);
+            assert!(ep.reply_ceiling > ep.max_tokens, "CutState escalation must stay enabled on Medium: {ep:?}");
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
 
         // Smaller user-pinned max_tokens is respected and restored on drop (both Low and Medium).
-        core.settings.lock().unwrap().max_tokens = 1_024;
+        for (pin, effort, fast) in [
+            (1_024, ReasoningEffort::Low, true),
+            (8_192, ReasoningEffort::Low, true),
+            (8_192, ReasoningEffort::Medium, false),
+            (12_000, ReasoningEffort::Medium, false),
+        ] {
+            core.settings.lock().unwrap().max_tokens = pin;
+            {
+                let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(effort)), fast);
+                assert_eq!(core.settings.lock().unwrap().max_tokens, pin, "pin={pin} effort={effort:?}");
+            }
+            assert_eq!(core.settings.lock().unwrap().max_tokens, pin);
+        }
+
+        // Larger user-pinned max_tokens clamps to min(was_max_tokens, checker_cap) and restores on drop.
+        core.settings.lock().unwrap().max_tokens = 65_536;
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS_FAST, Some(Some(ReasoningEffort::Low)), true);
-            assert_eq!(core.settings.lock().unwrap().max_tokens, 1_024);
+            assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_LOW);
         }
-        assert_eq!(core.settings.lock().unwrap().max_tokens, 1_024);
-
-        core.settings.lock().unwrap().max_tokens = 12_000;
-        {
-            let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
-            assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
-        }
-        assert_eq!(core.settings.lock().unwrap().max_tokens, 12_000);
-
-        // Larger user-pinned max_tokens is capped down to checker_cap and restored on drop.
-        core.settings.lock().unwrap().max_tokens = 24_576;
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 65_536);
         {
             let _g = CheckerSettingsGuard::enter(&core, CHECK_REQUESTS, Some(Some(ReasoningEffort::Medium)), false);
             assert_eq!(core.settings.lock().unwrap().max_tokens, CHECKER_MAX_TOKENS_MEDIUM);
         }
-        assert_eq!(core.settings.lock().unwrap().max_tokens, 24_576);
+        assert_eq!(core.settings.lock().unwrap().max_tokens, 65_536);
 
         let _ = std::fs::remove_dir_all(data);
     }
@@ -10302,5 +11545,317 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&scratch_dir);
         let _ = std::fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn record_objection_helper_and_malformed_jsonl_repair_loading() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("openmax-rec-obj-{}-{nanos}", std::process::id()));
+        ensure_private_dir(&dir).unwrap();
+        let helper = install_record_objection(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&helper).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+
+        // 1. Flag form with tricky quotes, backslashes, $vars, single quotes, %s, leading `-`, and newlines.
+        let tricky_quote = "Print \"exact\" 'value' with \\backslash\\ and $HOME %s";
+        let tricky_cmd = "printf '%s\\n' \"$HOME\" 'a\"b\\c' && exit 1";
+        let tricky_exp = "-n expected \"quoted\"\nline 2";
+        let tricky_obs = "got 'wrong' \\\"raw\\\" $PATH";
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&helper)
+            .args([
+                "--quote", tricky_quote,
+                "--command", tricky_cmd,
+                "--expected", tricky_exp,
+                "--observed", tricky_obs,
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "flag form failed: {status}");
+
+        // 2. Flag form with multi-line `--command-file` and omitted `--kind` (defaults to "fails").
+        let script_file = dir.join("check_edge.sh");
+        let multiline_cmd = "set -eu\nval=\"a'b\\\"c\\d\"\necho \"$val\" | grep -q 'nope'\n";
+        std::fs::write(&script_file, multiline_cmd).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&helper)
+            .args([
+                "--quote=must match output",
+                &format!("--command-file={}", script_file.display()),
+                "--expected=match",
+                "--observed=no match",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "--command-file form failed: {status}");
+
+        // 3. Reading form omitting `--command` and `--observed`.
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&helper)
+            .args(["--quote", "list hidden files", "--expected", "dotfiles too", "--kind", "reading"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "reading form failed: {status}");
+
+        // 4. Positional form (4 args -> defaults to "fails", 5 args -> explicit "missing").
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&helper)
+            .args(["pos quote 1", "false", "exp1", "obs1"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "4-arg positional failed: {status}");
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&helper)
+            .args(["pos quote 2", "test -f out.bin", "out.bin exists", "missing", "missing"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "5-arg positional failed: {status}");
+
+        // 5. Numeric sorting: manually create `.recorded/10/` (empty kind defaults to "fails")
+        //    so numeric order places 1,2,3,4,5 before 10 (unlike lexicographic "1","10","2").
+        let ten = dir.join(".recorded/10");
+        std::fs::create_dir_all(&ten).unwrap();
+        std::fs::write(ten.join("quote"), "tenth quote").unwrap();
+        std::fs::write(ten.join("command"), "exit 2").unwrap();
+        std::fs::write(ten.join("expected"), "0").unwrap();
+        std::fs::write(ten.join("observed"), "2").unwrap();
+        std::fs::write(ten.join("kind"), "   \n").unwrap();
+
+        let loaded = load_objections(&dir);
+        assert!(loaded.malformed.is_empty());
+        assert_eq!(loaded.entries.len(), 6);
+        assert_eq!(loaded.entries[0]["quote"], tricky_quote);
+        assert_eq!(loaded.entries[0]["command"], tricky_cmd);
+        assert_eq!(loaded.entries[0]["expected"], tricky_exp);
+        assert_eq!(loaded.entries[0]["observed"], tricky_obs);
+        assert_eq!(loaded.entries[0]["kind"], "fails");
+        assert_eq!(loaded.entries[1]["command"], multiline_cmd);
+        assert_eq!(loaded.entries[1]["kind"], "fails");
+        assert_eq!(loaded.entries[2]["kind"], "reading");
+        assert_eq!(loaded.entries[2]["command"], "");
+        assert_eq!(loaded.entries[3]["quote"], "pos quote 1");
+        assert_eq!(loaded.entries[3]["kind"], "fails");
+        assert_eq!(loaded.entries[4]["quote"], "pos quote 2");
+        assert_eq!(loaded.entries[4]["kind"], "missing");
+        assert_eq!(loaded.entries[5]["quote"], "tenth quote");
+        assert_eq!(loaded.entries[5]["kind"], "fails");
+
+        // 6. Combined loading from BOTH `objections.jsonl` and `.recorded/<seq>/`,
+        //    malformed JSONL detection (e.g. sed-broken `\"` escaping), and clean merge after repair.
+        let dir2 = std::env::temp_dir().join(format!("openmax-rec-repair-{}-{nanos}", std::process::id()));
+        ensure_private_dir(&dir2).unwrap();
+        let helper2 = install_record_objection(&dir2).unwrap();
+        let valid_line = json!({"quote": "keep valid", "command": "false", "expected": "ok", "observed": "bad", "kind": "fails"});
+        let broken_line = r#"{"quote": "must handle \"quotes\"", "command": "python3 -c \"assert 1==2\"", "expected": "1", "observed": \"2\", "kind": "fails"}"#;
+        std::fs::write(dir2.join("objections.jsonl"), format!("{valid_line}\n{broken_line}\n")).unwrap();
+
+        let before = load_objections(&dir2);
+        assert_eq!(before.malformed.len(), 1);
+        assert_eq!(before.malformed[0].0, 2, "broken line is 1-based line 2");
+        let repair_prompt = format_jsonl_repair_prompt(&dir2.display().to_string(), &before.malformed);
+        assert!(repair_prompt.contains("line 2:") && repair_prompt.contains("record-objection"), "{repair_prompt}");
+
+        // Case A: repair turn uses `record-objection` while broken line remains in `objections.jsonl`.
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&helper2)
+            .args(["--quote", "must handle \"quotes\"", "--command", "false", "--expected", "1", "--observed", "2"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let after_a = load_objections(&dir2);
+        let merged_a = merge_repaired_objections(&before, after_a);
+        assert_eq!(merged_a.len(), 2, "valid preserved + repaired added, 0 spurious Nulls: {merged_a:?}");
+        assert_eq!(merged_a[0]["quote"], "keep valid");
+        assert_eq!(merged_a[1]["quote"], "must handle \"quotes\"");
+
+        // Case B: repair turn overwrites `objections.jsonl` with ONLY the repaired line (forgetting valid line).
+        let _ = std::fs::remove_dir_all(dir2.join(".recorded"));
+        let repaired_only = json!({"quote": "must handle \"quotes\"", "command": "false", "expected": "1", "observed": "2", "kind": "fails"});
+        std::fs::write(dir2.join("objections.jsonl"), format!("{repaired_only}\n")).unwrap();
+        let after_b = load_objections(&dir2);
+        assert!(after_b.malformed.is_empty());
+        let merged_b = merge_repaired_objections(&before, after_b);
+        assert_eq!(merged_b.len(), 2, "prior valid line must not be lost when repair overwrites jsonl: {merged_b:?}");
+        assert_eq!(merged_b[0]["quote"], "keep valid");
+        assert_eq!(merged_b[1]["quote"], "must handle \"quotes\"");
+
+        // Case C: repair turn fails to repair malformed line -> Value::Null stays so filter drops transparently.
+        std::fs::write(dir2.join("objections.jsonl"), format!("{valid_line}\n{broken_line}\n")).unwrap();
+        let after_c = load_objections(&dir2);
+        let merged_c = merge_repaired_objections(&before, after_c);
+        assert_eq!(merged_c.len(), 2);
+        assert_eq!(merged_c[0]["quote"], "keep valid");
+        assert!(merged_c[1].is_null(), "unrepaired malformed line keeps Value::Null: {merged_c:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn caveat_precision_handles_technical_partial_resolved_past_and_zero_parentheticals() {
+        // Clean messages / outputs (must NOT veto clean_verified_skip).
+        for (msg, out) in [
+            ("Implemented handling for partial writes and partial application.", Some("12 passed\n")),
+            ("Added partial read buffering in stream.rs.", Some("ok\n")),
+            ("Fixed the test that previously failed in coldstart.", Some("14 passed\n")),
+            ("Fixed src/coldstart.rs where coldstart previously failed.", Some("14 passed\n")),
+            ("The test that previously failed in coldstart now passes.", Some("14 passed\n")),
+            ("Repaired the formerly broken import and enabled the initially skipped test.", Some("14 passed\n")),
+            ("Resolved the originally failing assertion and what earlier failed on Linux.", Some("14 passed\n")),
+            ("All tests pass.", Some("18 passed\n0 tests not started (parent test skipped or failed)\n")),
+            ("All tests pass.", Some("   0 tests not started (parent test skipped or failed)\n")),
+        ] {
+            assert!(
+                author_reported_no_caveats(msg, out),
+                "expected clean (no caveat): msg={msg:?} out={out:?}"
+            );
+        }
+
+        // Real caveats (MUST veto clean_verified_skip).
+        for phrase in [
+            "partial fix",
+            "partial solution",
+            "partial implementation",
+            "partial pass",
+            "partial result",
+            "partial results",
+            "only partial",
+            "partially implemented",
+            "partially fixed",
+            "partially verified",
+            "partially working",
+            "partially complete",
+        ] {
+            let msg = format!("Done with {phrase} for now.");
+            assert!(!author_reported_no_caveats(&msg, Some("5 passed\n")), "expected caveat for {phrase:?}");
+        }
+        for (msg, out) in [
+            ("All done.", Some("test previously failed in coldstart\n")),
+            ("Previously passed, now failed.", Some("ok\n")),
+            ("Test failed previously.", Some("ok\n")),
+            ("Previously failed and is still failing.", Some("ok\n")),
+            ("The previously failing integration test still needs a fix.", Some("5 passed\n")),
+            ("The previously failing test is not passing.", Some("5 passed\n")),
+            ("Never fixed the previously failing test.", Some("5 passed\n")),
+            ("Fixed the parser; the previously failing integration test still needs a fix.", Some("5 passed\n")),
+            ("Previously failed in coldstart.", Some("5 passed\n")),
+            ("The previously failed migration remains unfixed.", Some("5 passed\n")),
+            ("All tests ran.", Some("2 tests not started (parent test skipped or failed)\n")),
+            ("All tests ran.", Some("0 passed, 2 failed (parent test skipped)\n")),
+            ("All tests ran.", Some("0 tests not started (2 tests failed)\n")),
+            ("All tests ran.", Some("0 (failed)\n")),
+        ] {
+            assert!(
+                !author_reported_no_caveats(msg, out),
+                "expected caveat detected: msg={msg:?} out={out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_writes_files_allows_explicit_tmp_literals_and_blocks_workspace_or_ambiguous_writes() {
+        // Explicit `/tmp/` and `/var/tmp/` string literals without `..` do NOT count as workspace edits.
+        for (prog, code) in [
+            ("python3", "import cv2\ncv2.imwrite('/tmp/openmax-scratch/overlay.png', canvas)\n"),
+            ("python3", "with open(\"/tmp/out.txt\", \"w\") as f:\n    f.write('ok')\n"),
+            ("python3", "open('/var/tmp/debug.log', 'a').write('x')\n"),
+            ("python3", "open(file='/tmp/a.txt', mode='w').write('x')\n"),
+            ("python3", "Path('/tmp/openmax-scratch/out.txt').write_text('ok')\n"),
+            ("python3", "Path('/tmp/openmax-scratch/out.bin').write_bytes(b'ok')\n"),
+            ("python3", "Path('/tmp/a.txt').open('w').write('ok')\n"),
+            ("python3", "Path('/tmp/a.txt').unlink()\nPath('/tmp/a.txt').rename('/tmp/b.txt')\n"),
+            ("python3", "import os, shutil\nos.unlink('/tmp/a.txt')\nos.rename('/tmp/a', '/tmp/b')\nshutil.copy2('src.txt', '/tmp/dst.txt')\n"),
+            ("python3", "import torch\ntorch.save(model, '/tmp/model.pt')\n"),
+            ("python3", "df.to_csv('/tmp/out.csv', index=False)\nplt.savefig('/tmp/plot.png')\n"),
+            ("node", "const fs = require('fs'); fs.writeFileSync('/tmp/out.json', '{}');\n"),
+            ("node", "fs.copyFileSync('src.txt', '/var/tmp/copy.txt'); fs.renameSync('/tmp/a', '/tmp/b');\n"),
+            ("ruby", "File.write('/tmp/out.txt', 'ok')\nFile.open('/tmp/a.txt', 'w') { |f| f.puts 1 }\nFile.delete('/tmp/a.log', '/var/tmp/b.log')\n"),
+            ("perl", "open(my $fh, '>', '/tmp/out.txt') or die $!;\n"),
+            ("perl", "open(my $fh, '>>/var/tmp/out.txt'); unlink('/tmp/a.txt'); rename('/tmp/a', '/tmp/b');\n"),
+        ] {
+            assert!(!script_writes_files(prog, code), "scratch /tmp literal must not count as workspace edit: ({prog}) {code}");
+        }
+
+        // Workspace paths, relative paths, variables, `..` traversal, interpolation, and mixed multi-call lines MUST return true!
+        for (prog, code) in [
+            ("python3", "open(bashrc, \"a\").write('x')\n"),
+            ("python3", "df.to_csv(out_path)\n"),
+            ("python3", "open('out.txt', 'w').write('x')\n"),
+            ("python3", "open('/app/out.txt', 'w').write('x')\n"),
+            ("python3", "open('/tmp/openmax-scratch/../out.txt', 'w').write('x')\n"),
+            ("python3", "open('/tmp/' + name, 'w').write('x')\n"),
+            ("python3", "open(f'/tmp/{name}', 'w').write('x')\n"),
+            ("python3", "cv2.imwrite('/tmp/a.png', c); cv2.imwrite('ws.png', c)\n"),
+            ("python3", "open('/tmp/a.txt', 'w'); open('ws.txt', 'w')\n"),
+            ("python3", "shutil.copy('/tmp/a.txt', 'ws.txt')\n"),
+            ("python3", "shutil.move('ws.txt', '/tmp/b.txt')\n"),
+            ("python3", "os.rename('ws.txt', '/tmp/b.txt')\n"),
+            ("python3", "Path('/tmp/a.txt').rename('ws.txt')\n"),
+            ("python3", "Path('ws.txt').rename('/tmp/b.txt')\n"),
+            ("python3", "open('/tmp//', 'w').write('x')\n"),
+            ("python3", "Path('/tmp/a').parent.write_text('x')\n"),
+            ("python3", "workspace.Path('/tmp/a').write_text('x')\n"),
+            ("python3", "torch.save(model, 'model.pt')\n"),
+            ("node", "fs.writeFileSync(`/tmp/${name}`, 'x');\n"),
+            ("node", "fs.writeFileSync('/tmp/' + name, 'x');\n"),
+            ("node", "fs.writeFileSync('/tmp/../ws.txt', 'x');\n"),
+            ("node", "fs.writeFileSync('out.txt', 'x');\n"),
+            ("node", "fs.writeFileSync('/tmp/a.txt', 'x'); fs.writeFileSync('b.txt', 'y');\n"),
+            ("node", "fs.renameSync('ws.txt', '/tmp/b.txt');\n"),
+            ("ruby", "File.write(\"/tmp/#{name}\", 'x')\n"),
+            ("ruby", "File.write('out.txt', 'x')\n"),
+            ("ruby", "File.open(\"/tmp/#{name}\", 'w')\n"),
+            ("ruby", "File.delete('/tmp/check.log', 'out.txt')\n"),
+            ("ruby", "File.unlink('/tmp/check.log', 'out.txt')\n"),
+            ("perl", "open(my $fh, '>', \"/tmp/$name\");\n"),
+            ("perl", "open(my $fh, '>', 'out.txt');\n"),
+            ("perl", "unlink('/tmp/a.txt', 'ws.txt');\n"),
+        ] {
+            assert!(script_writes_files(prog, code), "must count as workspace edit: ({prog}) {code}");
+        }
+
+        // Outside-deliverable mode (`allow_tmp = false`) MUST still flag `/tmp/` writes.
+        assert!(script_writes_files_mode(
+            "python3",
+            "shutil.copy2('src.json', '/tmp/deliverable/out.json')",
+            None,
+            false
+        ));
+
+        // When the project itself lives under `/tmp/`, writes targeting files inside
+        // `project_root` MUST count as workspace edits, while writes outside it stay scratch.
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let tmp_proj = Path::new("/tmp").join(format!("openmax-m28-tmpproj-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&tmp_proj).unwrap();
+        let proj_out = tmp_proj.join("out.txt");
+        let in_proj_cmd = format!("python3 -c \"open('{}', 'w').write('bad')\"", proj_out.display());
+        assert_eq!(
+            classify_author_bash_in(&in_proj_cmd, Some(&tmp_proj)),
+            (true, false, false),
+            "write into /tmp project_root must count as workspace edit"
+        );
+        let outside_scratch_cmd = "python3 -c \"open('/tmp/openmax-scratch/ok.txt', 'w').write('ok'); assert True\"";
+        assert_eq!(
+            classify_author_bash_in(outside_scratch_cmd, Some(&tmp_proj)),
+            (false, true, false),
+            "write into /tmp scratch outside /tmp project_root stays non-edit"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_proj);
+
+        // End-to-end: asserting scratch Python script that also writes a debug overlay to `/tmp/openmax-scratch/`
+        // counts as clean verification `(edited=false, checked=true, masked=false)`.
+        let scratch = std::env::temp_dir().join("openmax-scratch").join(format!("m28-tmpwrite-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let vis_check = scratch.join("check_vis.py");
+        std::fs::write(
+            &vis_check,
+            "import cv2\ncv2.imwrite('/tmp/openmax-scratch/overlay.png', canvas)\nassert score > 0.9\n",
+        )
+        .unwrap();
+        assert_eq!(classify_author_bash(&format!("python3 {}", vis_check.display())), (false, true, false));
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
