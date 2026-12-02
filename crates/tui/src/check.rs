@@ -46,9 +46,11 @@ const CHECK_MAX_ROUNDS: usize = 3;
 const MAX_OBJECTIONS: usize = 5;
 const MARKER: &str = "OPENMAX_CHECK";
 const VENDOR: &str = ".git node_modules .venv venv __pycache__ target .pnpm-store .yarn .mypy_cache .pytest_cache .tox .gradle .next .nuxt";
-const MUTATE: &str = "rm mv cp mkdir touch chmod chown ln tee";
+const MUTATE: &str = "rm mv cp mkdir touch chmod chown ln tee patch";
 const PASSIVE: &str =
     "ls pwd cat head tail echo printf wc stat file which whoami id date true cd tree find";
+const PIPE_FEEDER: &str = "echo printf cat head tail seq";
+const LOOKUP_PROBE: &str = "grep egrep fgrep rg pgrep test [ diff";
 
 fn has_word(list: &str, w: &str) -> bool {
     list.split(' ').any(|x| x == w)
@@ -272,7 +274,7 @@ impl ProcMark {
     }
 }
 
-// ── OS-grounded fast clean-skip gate (~80 lines, zero language ASTs) ────────
+// ── OS-grounded fast clean-skip gate (quote/heredoc-aware, zero language ASTs)
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CleanSkipAudit {
@@ -290,140 +292,895 @@ impl CleanSkipAudit {
     }
 }
 
-fn bash_segments(cmd: &str) -> Vec<&str> {
-    cmd.split([';', '\n', '|', '&'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
-        .collect()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BashEffect {
+    mutated: bool,
+    verified_after_last_mutation: bool,
 }
 
-fn seg_command_words(seg: &str) -> (&str, &str) {
-    let mut ws = seg.split_whitespace().skip_while(|w| {
-        matches!(*w, "env" | "command" | "sudo")
-            || w.split_once('=').is_some_and(|(k, _)| {
-                !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
-    });
-    let base = ws
-        .next()
-        .unwrap_or("")
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
-    let sub = ws.find(|w| !w.starts_with('-')).unwrap_or("");
-    (base, sub)
+struct HeredocSpec {
+    delim: String,
+    strip_tabs: bool,
+    quoted: bool,
 }
 
-fn is_mutating_bash(cmd: &str) -> bool {
-    let s = cmd.trim();
-    let redir = s.contains("<<")
-        || s.match_indices('>').any(|(i, _)| {
-            let a = s[i + 1..].trim_start_matches('>').trim_start();
-            !a.starts_with('&') && !a.starts_with("/dev/null")
-        });
-    if redir {
+fn is_safe_temp_path(p: &str) -> bool {
+    let Some(rest) = p
+        .strip_prefix("/tmp/")
+        .or_else(|| p.strip_prefix("/var/tmp/"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !p.contains('\0') && !p.split('/').any(|c| c == "..")
+}
+
+fn is_safe_cache_path(p: &str) -> bool {
+    let trimmed = p.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.split('/').any(|c| c == "..") {
+        return false;
+    }
+    let last = trimmed.rsplit('/').next().unwrap_or("");
+    if matches!(last, "__pycache__" | ".pytest_cache" | ".mypy_cache") {
         return true;
     }
-    bash_segments(s).into_iter().any(|seg| {
-        let (base, sub) = seg_command_words(seg);
-        has_word(MUTATE, base)
-            || (base == "sed" && (seg.contains(" -i") || seg.contains("--in-place")))
-            || (base == "git" && has_word("apply checkout reset clean mv rm restore add commit", sub))
+    let mut saw_glob = false;
+    for comp in trimmed.split('/') {
+        if matches!(comp, "__pycache__" | ".pytest_cache" | ".mypy_cache") && !saw_glob {
+            return true;
+        }
+        if comp.contains(['*', '?', '[']) {
+            saw_glob = true;
+        }
+    }
+    false
+}
+
+fn emit_quoted_literal(out: &mut String, inner: &str) {
+    if !inner.is_empty()
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-' | b'+'))
+    {
+        out.push_str(inner);
+    } else if is_safe_temp_path(inner) {
+        out.push_str("/tmp/_");
+    } else {
+        out.push('_');
+    }
+}
+
+fn has_unescaped_cmd_subst(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'`' || (b[i] == b'$' && b.get(i + 1) == Some(&b'(')) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strip quoted interiors (`'...'`, `"..."`, `$'...'`), comments, line continuations,
+/// and heredoc bodies (`<<['"]?WORD['"]?\n...\nWORD`) so shell-operator checks only
+/// inspect real top-level shell syntax. Returns `None` on unterminated quotes/heredocs.
+fn strip_shell_literals(cmd: &str) -> Option<String> {
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len());
+    let mut pending_heredocs: Vec<HeredocSpec> = Vec::new();
+    let mut i = 0;
+    let mut at_word_start = true;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                i += 1;
+                if !pending_heredocs.is_empty() {
+                    for hd in pending_heredocs.drain(..) {
+                        let mut found = false;
+                        while i < bytes.len() {
+                            let line_end = bytes[i..]
+                                .iter()
+                                .position(|&b| b == b'\n')
+                                .map_or(bytes.len(), |p| i + p);
+                            let raw_line = &cmd[i..line_end];
+                            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                            let candidate = if hd.strip_tabs {
+                                line.trim_start_matches('\t')
+                            } else {
+                                line
+                            };
+                            i = if line_end < bytes.len() {
+                                line_end + 1
+                            } else {
+                                bytes.len()
+                            };
+                            if candidate == hd.delim {
+                                found = true;
+                                break;
+                            }
+                            if !hd.quoted && has_unescaped_cmd_subst(line) {
+                                out.push_str(" $(subst)");
+                            }
+                        }
+                        if !found {
+                            return None;
+                        }
+                    }
+                    if i < bytes.len() {
+                        out.push('\n');
+                    }
+                } else {
+                    out.push('\n');
+                }
+                at_word_start = true;
+            }
+            b'#' if at_word_start => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                let next = bytes[i + 1];
+                if next == b'\n' {
+                    i += 2;
+                } else if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                    i += 3;
+                } else if next.is_ascii_alphanumeric()
+                    || matches!(next, b'.' | b'_' | b'/' | b'-' | b'+')
+                {
+                    out.push(next as char);
+                    i += 2;
+                    at_word_start = false;
+                } else {
+                    let ch = cmd[i + 1..].chars().next()?;
+                    out.push('_');
+                    i += 1 + ch.len_utf8();
+                    at_word_start = false;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i += 2;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        let ch = cmd[i + 1..].chars().next()?;
+                        i += 1 + ch.len_utf8();
+                    } else if bytes[i] == b'\'' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out.push('_');
+                at_word_start = false;
+            }
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                emit_quoted_literal(&mut out, &cmd[start..i]);
+                i += 1;
+                at_word_start = false;
+            }
+            b'"' => {
+                i += 1;
+                let mut unescaped = String::new();
+                let mut has_subst = false;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' if i + 1 < bytes.len() => {
+                            let next = bytes[i + 1];
+                            if next == b'\n' {
+                                i += 2;
+                            } else if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                                i += 3;
+                            } else if matches!(next, b'$' | b'`' | b'"' | b'\\') {
+                                unescaped.push(next as char);
+                                i += 2;
+                            } else {
+                                unescaped.push('\\');
+                                i += 1;
+                            }
+                        }
+                        b'`' => {
+                            has_subst = true;
+                            i += 1;
+                        }
+                        b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                            has_subst = true;
+                            i += 2;
+                        }
+                        b'"' => {
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                        _ => {
+                            let ch = cmd[i..].chars().next()?;
+                            unescaped.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                if has_subst {
+                    out.push_str("$(subst)");
+                } else {
+                    emit_quoted_literal(&mut out, &unescaped);
+                }
+                at_word_start = false;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                if bytes.get(i + 2) == Some(&b'<') {
+                    out.push_str("<<<");
+                    i += 3;
+                    at_word_start = false;
+                } else {
+                    i += 2;
+                    let strip_tabs = bytes.get(i) == Some(&b'-');
+                    if strip_tabs {
+                        i += 1;
+                    }
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    let mut delim = String::new();
+                    let mut quoted = false;
+                    while i < bytes.len()
+                        && !matches!(
+                            bytes[i],
+                            b' ' | b'\t'
+                                | b'\n'
+                                | b'\r'
+                                | b';'
+                                | b'&'
+                                | b'|'
+                                | b'('
+                                | b')'
+                                | b'<'
+                                | b'>'
+                        )
+                    {
+                        match bytes[i] {
+                            b'\'' => {
+                                quoted = true;
+                                i += 1;
+                                let start = i;
+                                while i < bytes.len() && bytes[i] != b'\'' {
+                                    i += 1;
+                                }
+                                if i >= bytes.len() {
+                                    return None;
+                                }
+                                delim.push_str(&cmd[start..i]);
+                                i += 1;
+                            }
+                            b'"' => {
+                                quoted = true;
+                                i += 1;
+                                let mut closed = false;
+                                while i < bytes.len() {
+                                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                        let ch = cmd[i + 1..].chars().next()?;
+                                        delim.push(ch);
+                                        i += 1 + ch.len_utf8();
+                                    } else if bytes[i] == b'"' {
+                                        closed = true;
+                                        i += 1;
+                                        break;
+                                    } else {
+                                        let ch = cmd[i..].chars().next()?;
+                                        delim.push(ch);
+                                        i += ch.len_utf8();
+                                    }
+                                }
+                                if !closed {
+                                    return None;
+                                }
+                            }
+                            b'\\' if i + 1 < bytes.len() && bytes[i + 1] != b'\n' => {
+                                quoted = true;
+                                let ch = cmd[i + 1..].chars().next()?;
+                                delim.push(ch);
+                                i += 1 + ch.len_utf8();
+                            }
+                            _ => {
+                                let ch = cmd[i..].chars().next()?;
+                                delim.push(ch);
+                                i += ch.len_utf8();
+                            }
+                        }
+                    }
+                    if delim.is_empty() {
+                        return None;
+                    }
+                    pending_heredocs.push(HeredocSpec {
+                        delim,
+                        strip_tabs,
+                        quoted,
+                    });
+                    out.push(' ');
+                    at_word_start = false;
+                }
+            }
+            b => {
+                let ch = cmd[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+                at_word_start = matches!(
+                    b,
+                    b' ' | b'\t' | b'\r' | b';' | b'&' | b'|' | b'(' | b')'
+                );
+            }
+        }
+    }
+
+    if !pending_heredocs.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn split_shell_stages(stripped: &str) -> Vec<&str> {
+    let bytes = stripped.as_bytes();
+    let mut stages = Vec::new();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_sep = matches!(b, b'\n' | b';' | b'(' | b')')
+            || (b == b'&'
+                && !matches!(bytes.get(i.wrapping_sub(1)), Some(b'>' | b'<'))
+                && bytes.get(i + 1) != Some(&b'>'))
+            || (b == b'|' && bytes.get(i.wrapping_sub(1)) != Some(&b'>'));
+        if is_sep {
+            let s = stripped[start..i].trim();
+            if !s.is_empty() {
+                stages.push(s);
+            }
+            start = i + 1;
+        }
+    }
+    let tail = stripped[start..].trim();
+    if !tail.is_empty() {
+        stages.push(tail);
+    }
+    stages
+}
+
+fn split_pipe_stages(seg: &str) -> Vec<&str> {
+    let bytes = seg.as_bytes();
+    let mut stages = Vec::new();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'|'
+            && !matches!(bytes.get(i.wrapping_sub(1)), Some(b'>' | b'|'))
+            && bytes.get(i + 1) != Some(&b'|')
+        {
+            stages.push(seg[start..i].trim());
+            start = i + 1;
+        }
+    }
+    stages.push(seg[start..].trim());
+    stages
+}
+
+fn has_workspace_redirect(stage: &str) -> bool {
+    let bytes = stage.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'>' {
+            let after = &stage[i + 1..];
+            if let Some(after_amp) = after.strip_prefix('&') {
+                if after_amp.starts_with('-')
+                    || after_amp.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                {
+                    i += 2;
+                    continue;
+                }
+                let target = after_amp
+                    .trim_start()
+                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>'))
+                    .next()
+                    .unwrap_or("");
+                if target != "/dev/null" && !is_safe_temp_path(target) {
+                    return true;
+                }
+            } else {
+                let (skip, rest) = if let Some(r) = after.strip_prefix('>') {
+                    (2, r)
+                } else if let Some(r) = after.strip_prefix('|') {
+                    (2, r)
+                } else {
+                    (1, after)
+                };
+                let target = rest
+                    .trim_start()
+                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>'))
+                    .next()
+                    .unwrap_or("");
+                if target != "/dev/null" && !is_safe_temp_path(target) {
+                    return true;
+                }
+                i += skip;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn strip_redir_op(s: &str) -> Option<&str> {
+    for op in [
+        "&>>", "&>", "<<<", "<<-", "<<", ">>", ">|", "<>", ">&", "<&", ">", "<",
+    ] {
+        if let Some(rest) = s.strip_prefix(op) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn stage_command_tokens(stage: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for tok in stage.split_whitespace() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let after_fd = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+        if let Some(rest) = strip_redir_op(after_fd) {
+            let amp_redir_with_fd = after_fd.len() != tok.len() && after_fd.starts_with('&');
+            if !amp_redir_with_fd {
+                if rest.is_empty() {
+                    skip_next = true;
+                }
+                continue;
+            }
+        }
+        if let Some(pos) = tok.find(['>', '<']) {
+            let prefix = tok[..pos].trim_end_matches('&');
+            if !prefix.is_empty() {
+                out.push(prefix);
+            }
+            if strip_redir_op(&tok[pos..]).is_some_and(str::is_empty) {
+                skip_next = true;
+            }
+            continue;
+        }
+        out.push(tok);
+    }
+    out
+}
+
+fn command_slice<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
+    let skip = tokens
+        .iter()
+        .take_while(|w| {
+            matches!(**w, "!" | "env" | "command" | "sudo")
+                || w.split_once('=').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+        })
+        .count();
+    &tokens[skip..]
+}
+
+fn stage_cmd_and_args<'a>(tokens: &'a [&'a str]) -> (&'a str, &'a [&'a str]) {
+    let slice = command_slice(tokens);
+    let Some((first, rest)) = slice.split_first() else {
+        return ("", &[]);
+    };
+    let base = first.rsplit('/').next().unwrap_or("");
+    (base, rest)
+}
+
+fn git_subcommand<'a>(args: &'a [&'a str]) -> &'a str {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if matches!(
+            a,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return a;
+    }
+    ""
+}
+
+fn sed_is_in_place(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let w = args[i];
+        if w == "--" {
+            break;
+        }
+        if matches!(w, "-e" | "-f") {
+            i += 2;
+            continue;
+        }
+        if w == "--in-place" || w.starts_with("--in-place=") || w == "-i" || w.starts_with("-i") {
+            return true;
+        }
+        if w.strip_prefix('-')
+            .is_some_and(|short| !short.starts_with('-') && short.contains('i'))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn positional_args<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut end_opts = false;
+    for &a in args {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') {
+            continue;
+        }
+        out.push(a);
+    }
+    out
+}
+
+fn find_exec_mutates(args: &[&str]) -> bool {
+    args.windows(2).any(|w| {
+        matches!(w[0], "-exec" | "-execdir" | "-ok" | "-okdir")
+            && has_word(MUTATE, w[1].rsplit('/').next().unwrap_or(""))
     })
 }
 
-fn is_passive_segment(seg: &str) -> bool {
-    let (b, sub) = seg_command_words(seg);
+fn is_stage_mutating(stage: &str) -> bool {
+    if has_workspace_redirect(stage) {
+        return true;
+    }
+    let tokens = stage_command_tokens(stage);
+    let (base, args) = stage_cmd_and_args(&tokens);
+    match base {
+        "rm" => {
+            let targets = positional_args(args);
+            targets.is_empty()
+                || !targets
+                    .iter()
+                    .all(|p| is_safe_temp_path(p) || is_safe_cache_path(p))
+        }
+        "mkdir" | "touch" => {
+            if args.iter().any(|a| matches!(*a, "-m" | "-t" | "-d" | "-r")) {
+                return true;
+            }
+            let targets = positional_args(args);
+            targets.is_empty() || !targets.iter().all(|p| is_safe_temp_path(p))
+        }
+        "tee" => {
+            let targets = positional_args(args);
+            !targets
+                .iter()
+                .all(|p| *p == "/dev/null" || is_safe_temp_path(p))
+        }
+        b if has_word(MUTATE, b) => true,
+        "sed" => sed_is_in_place(args),
+        "git" => has_word(
+            "apply checkout reset clean mv rm restore add commit",
+            git_subcommand(args),
+        ),
+        "find" => args.contains(&"-delete") || find_exec_mutates(args),
+        _ => false,
+    }
+}
+
+fn is_passive_stage(tokens: &[&str]) -> bool {
+    let (b, args) = stage_cmd_and_args(tokens);
     if b.is_empty() {
         return true;
     }
     if b == "git" {
-        return has_word("status diff log show branch rev-parse", sub);
+        return has_word("status diff log show branch rev-parse", git_subcommand(args));
     }
     if b == "find" {
-        return !seg
-            .split_whitespace()
-            .any(|w| matches!(w, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete"));
+        return !args
+            .iter()
+            .any(|w| matches!(*w, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete"));
     }
     if b == "sed" {
-        return seg.split_whitespace().any(|w| matches!(w, "-n" | "--quiet" | "--silent"));
+        return args
+            .iter()
+            .any(|w| matches!(*w, "-n" | "--quiet" | "--silent"));
     }
     has_word(PASSIVE, b)
 }
 
-fn has_unprotected_pipe(cmd: &str) -> bool {
-    let bytes = cmd.as_bytes();
-    bytes.iter().enumerate().any(|(i, &b)| {
-        b == b'|'
-            && bytes.get(i.wrapping_sub(1)) != Some(&b'|')
-            && bytes.get(i + 1) != Some(&b'|')
-    })
+fn is_non_verifying_stage(tokens: &[&str]) -> bool {
+    let (b, _) = stage_cmd_and_args(tokens);
+    is_passive_stage(tokens)
+        || matches!(
+            b,
+            "rm" | "mkdir"
+                | "touch"
+                | "tee"
+                | "set"
+                | "export"
+                | "unset"
+                | "ulimit"
+                | "umask"
+                | "shopt"
+                | "alias"
+                | "unalias"
+                | ":"
+        )
 }
 
-fn enables_pipefail(seg: &str) -> bool {
-    if has_unprotected_pipe(seg) {
-        return false;
-    }
-    let mut toks = seg.split_whitespace();
-    if toks.next() != Some("set") {
-        return false;
-    }
-    let rest: Vec<&str> = toks.collect();
-    if rest.iter().any(|t| t.starts_with('+')) {
-        return false;
-    }
-    rest.windows(2)
-        .any(|w| w[0].starts_with('-') && w[0].ends_with('o') && w[1] == "pipefail")
+fn is_control_keyword(seg: &str) -> bool {
+    matches!(
+        seg.split_whitespace().next().unwrap_or(""),
+        "if" | "elif"
+            | "else"
+            | "fi"
+            | "while"
+            | "until"
+            | "then"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "for"
+            | "select"
+            | "function"
+            | "{"
+            | "}"
+    )
 }
 
-fn is_unmasked_verification_bash(cmd: &str) -> bool {
-    let norm = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
-    if norm.is_empty() || is_mutating_bash(cmd) {
+fn is_set_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg.starts_with('!') {
         return false;
     }
-    // Reject fallbacks (`||`), unguarded separators (`;`, newline), subshells/substitutions,
-    // and backgrounding (`&`) that can mask an earlier failing verification command's exit status.
-    if norm.contains("||")
-        || norm.contains(';')
-        || cmd.contains('\n')
-        || norm.contains("$(")
-        || norm.contains('`')
-        || norm.contains('(')
-        || norm.contains(')')
-    {
+    let stages = split_pipe_stages(seg);
+    if stages.len() != 1 {
         return false;
     }
-    let b = norm.as_bytes();
-    if b.iter().enumerate().any(|(i, &c)| {
+    let tokens = stage_command_tokens(stages[0]);
+    stage_cmd_and_args(&tokens).0 == "set"
+}
+
+fn apply_set_options(args: &[&str], errexit: &mut bool, pipefail: &mut bool) {
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i];
+        if t == "--" || t == "-" {
+            break;
+        }
+        let parsed = t
+            .strip_prefix('-')
+            .map(|f| (true, f))
+            .or_else(|| t.strip_prefix('+').map(|f| (false, f)));
+        if let Some((enable, flags)) = parsed {
+            if let Some((before_o, after_o)) = flags.split_once('o') {
+                if before_o.contains('e') {
+                    *errexit = enable;
+                }
+                let opt = if !after_o.is_empty() {
+                    Some(after_o)
+                } else {
+                    i += 1;
+                    args.get(i).copied()
+                };
+                match opt {
+                    Some("pipefail") => *pipefail = enable,
+                    Some("errexit") => *errexit = enable,
+                    _ => {}
+                }
+            } else if flags.contains('e') {
+                *errexit = enable;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn has_background_amp(stripped: &str) -> bool {
+    let b = stripped.as_bytes();
+    b.iter().enumerate().any(|(i, &c)| {
         c == b'&'
             && !matches!(b.get(i.wrapping_sub(1)), Some(b'&' | b'>' | b'<'))
             && !matches!(b.get(i + 1), Some(b'&' | b'>'))
-    }) {
+    })
+}
+
+fn analyze_bash_command(cmd: &str) -> BashEffect {
+    let Some(stripped) = strip_shell_literals(cmd) else {
+        return BashEffect {
+            mutated: true,
+            verified_after_last_mutation: false,
+        };
+    };
+    let mutated = split_shell_stages(&stripped)
+        .into_iter()
+        .any(is_stage_mutating);
+
+    // Reject unquoted fallbacks (`||`), unguarded separators (`;`), subshells/substitutions,
+    // and backgrounding (`&`) that can mask an earlier failing verification command's exit status.
+    if stripped.contains("||")
+        || stripped.contains(';')
+        || stripped.contains("$(")
+        || stripped.contains('`')
+        || stripped.contains('(')
+        || stripped.contains(')')
+        || has_background_amp(&stripped)
+    {
+        return BashEffect {
+            mutated,
+            verified_after_last_mutation: false,
+        };
+    }
+
+    let lines: Vec<&str> = stripped
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return BashEffect {
+            mutated,
+            verified_after_last_mutation: false,
+        };
+    }
+
+    let mut errexit = false;
+    let mut pipefail = false;
+    let mut verified = false;
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        let is_last_line = line_idx + 1 == lines.len();
+        let segs: Vec<&str> = line.split("&&").map(str::trim).collect();
+        let all_set = segs.iter().all(|s| is_set_segment(s));
+        // Under bash `set -e`, `a && b` on a non-final line suppresses errexit when `a` fails,
+        // and any non-final command without `set -e` can fail silently before later lines run.
+        if !is_last_line && ((segs.len() > 1 && !all_set) || (!errexit && !all_set)) {
+            return BashEffect {
+                mutated,
+                verified_after_last_mutation: false,
+            };
+        }
+
+        for seg in segs {
+            if seg.is_empty() || seg.starts_with('!') || is_control_keyword(seg) {
+                return BashEffect {
+                    mutated,
+                    verified_after_last_mutation: false,
+                };
+            }
+            let stages = split_pipe_stages(seg);
+            if stages
+                .iter()
+                .any(|st| st.is_empty() || st.starts_with('!') || is_control_keyword(st))
+            {
+                return BashEffect {
+                    mutated,
+                    verified_after_last_mutation: false,
+                };
+            }
+            let seg_mut = stages.iter().any(|st| is_stage_mutating(st));
+            if stages.len() == 1 {
+                let tokens = stage_command_tokens(stages[0]);
+                let (base, args) = stage_cmd_and_args(&tokens);
+                if base == "set" {
+                    if seg_mut {
+                        verified = false;
+                    }
+                    apply_set_options(args, &mut errexit, &mut pipefail);
+                    continue;
+                }
+                if seg_mut {
+                    verified = false;
+                } else if !is_non_verifying_stage(&tokens) {
+                    verified = true;
+                }
+            } else if pipefail {
+                if seg_mut {
+                    verified = false;
+                } else if stages
+                    .iter()
+                    .any(|st| !is_non_verifying_stage(&stage_command_tokens(st)))
+                {
+                    verified = true;
+                }
+            } else {
+                if seg_mut {
+                    return BashEffect {
+                        mutated,
+                        verified_after_last_mutation: false,
+                    };
+                }
+                let Some((last, upstream)) = stages.split_last() else {
+                    return BashEffect {
+                        mutated,
+                        verified_after_last_mutation: false,
+                    };
+                };
+                let feeders_ok = upstream.iter().all(|st| {
+                    let t = stage_command_tokens(st);
+                    has_word(PIPE_FEEDER, stage_cmd_and_args(&t).0)
+                });
+                let last_active = !is_non_verifying_stage(&stage_command_tokens(last));
+                if feeders_ok && last_active {
+                    verified = true;
+                } else {
+                    return BashEffect {
+                        mutated,
+                        verified_after_last_mutation: false,
+                    };
+                }
+            }
+        }
+    }
+
+    BashEffect {
+        mutated,
+        verified_after_last_mutation: verified,
+    }
+}
+
+#[cfg(test)]
+fn is_mutating_bash(cmd: &str) -> bool {
+    analyze_bash_command(cmd).mutated
+}
+
+fn is_unmasked_verification_bash(cmd: &str) -> bool {
+    analyze_bash_command(cmd).verified_after_last_mutation
+}
+
+fn is_passive_lookup_bash(cmd: &str) -> bool {
+    let Some(stripped) = strip_shell_literals(cmd) else {
+        return false;
+    };
+    if stripped.contains("$(") || stripped.contains('`') {
         return false;
     }
-    let mut pipefail = false;
-    let mut has_active_check = false;
-    for raw_seg in norm.split("&&") {
-        let seg = raw_seg.trim();
-        if seg.is_empty() || seg.starts_with('!') {
+    let stages = split_shell_stages(&stripped);
+    if stages.is_empty() || stages.iter().any(|st| is_stage_mutating(st)) {
+        return false;
+    }
+    let mut has_probe = false;
+    for st in stages {
+        let tokens = stage_command_tokens(st);
+        let (base, _) = stage_cmd_and_args(&tokens);
+        if has_word(LOOKUP_PROBE, base) {
+            has_probe = true;
+        } else if !is_passive_stage(&tokens) && base != "set" {
             return false;
-        }
-        if seg.starts_with("set ") && seg.contains("+o") {
-            pipefail = false;
-            continue;
-        }
-        if enables_pipefail(seg) {
-            pipefail = true;
-            continue;
-        }
-        if has_unprotected_pipe(seg) && !pipefail {
-            return false;
-        }
-        if !is_passive_segment(seg) {
-            has_active_check = true;
         }
     }
-    has_active_check
+    has_probe
 }
 
 fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAudit {
@@ -471,15 +1228,28 @@ fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAu
                                 .map_or_else(Vec::new, |s| vec![s.into()])
                         };
                         if !ok {
-                            (ver, unres) = (false, true);
-                        } else if cmds.iter().any(|c| is_mutating_bash(c)) {
-                            (mut_, ver, unres) = (true, false, false);
-                        } else if !cmds.is_empty()
-                            && cmds.iter().all(|c| is_unmasked_verification_bash(c))
-                        {
-                            (ver, unres) = (ver || mut_ || workspace_changed, false);
+                            let passive_probe_miss = ver
+                                && parse_exit_code(false, out) == Some(1)
+                                && !cmds.is_empty()
+                                && cmds.iter().all(|c| is_passive_lookup_bash(c));
+                            if !passive_probe_miss {
+                                (ver, unres) = (false, true);
+                            }
+                        } else {
+                            for c in &cmds {
+                                let eff = analyze_bash_command(c);
+                                if eff.mutated {
+                                    mut_ = true;
+                                    ver = eff.verified_after_last_mutation;
+                                    unres = false;
+                                } else if eff.verified_after_last_mutation {
+                                    ver = ver || mut_ || workspace_changed;
+                                    unres = false;
+                                }
+                            }
                         }
                     }
+                    "read_file" | "glob" | "grep" | "list_dir" => {}
                     _ => unres |= !ok,
                 }
             }
@@ -2754,6 +3524,215 @@ mod tests {
         assert!(is_mutating_bash("cd sub && sed -i 's/a/b/' x.rs"));
         assert!(!is_unmasked_verification_bash("cd sub && rm -f foo.rs"));
         assert!(is_unmasked_verification_bash("cd sub && cargo test"));
+    }
+
+    #[test]
+    fn clean_skip_accepts_quoted_multiline_heredoc_temp_and_feeder_pipes() {
+        // 1. Semicolons, parens, and `>` inside quotes are literal arguments, not shell operators.
+        let quoted_py = r#"python3 -c "import a; print(f(x)); assert x > 0""#;
+        assert!(!is_mutating_bash(quoted_py));
+        assert!(is_unmasked_verification_bash(quoted_py));
+
+        // 2. Multi-line quoted inline scripts.
+        let multiline_py = "python3 -c \"\nimport a\nassert f(1) == 2\n\"";
+        assert!(!is_mutating_bash(multiline_py));
+        assert!(is_unmasked_verification_bash(multiline_py));
+
+        // 3. Read-only stdin heredocs (single-quoted, double-quoted, unquoted, tab-stripped, node).
+        let py_heredoc = "python3 - <<'EOF'\nimport a\nassert a.ok()\nEOF";
+        assert!(!is_mutating_bash(py_heredoc));
+        assert!(is_unmasked_verification_bash(py_heredoc));
+
+        let node_heredoc = "node <<'EOF'\nconst assert = require('assert');\nassert.strictEqual(2 + 2, 4);\nEOF";
+        assert!(!is_mutating_bash(node_heredoc));
+        assert!(is_unmasked_verification_bash(node_heredoc));
+
+        let tab_heredoc = "python3 - <<-'EOF'\n\tassert 1 > 0\n\tEOF";
+        assert!(!is_mutating_bash(tab_heredoc));
+        assert!(is_unmasked_verification_bash(tab_heredoc));
+
+        let unquoted_heredoc = "python3 - <<EOF\nimport a\nassert a.ok()\nEOF";
+        assert!(!is_mutating_bash(unquoted_heredoc));
+        assert!(is_unmasked_verification_bash(unquoted_heredoc));
+
+        // 4. Temp/cache cleanup before verification in `&&` chain.
+        let cache_clean = "cd /app && rm -rf __pycache__ && pytest";
+        assert!(!is_mutating_bash(cache_clean));
+        assert!(is_unmasked_verification_bash(cache_clean));
+        assert!(!is_mutating_bash("rm -rf src/__pycache__ .pytest_cache .mypy_cache /tmp/check.py && pytest"));
+        assert!(is_unmasked_verification_bash("rm -rf src/__pycache__ .pytest_cache .mypy_cache /tmp/check.py && pytest"));
+        assert!(!is_unmasked_verification_bash("rm -rf __pycache__"));
+
+        // 5. Temp-path redirects and temp scratch script + run.
+        let tmp_log = "make test > /tmp/openmax-scratch/tests.log 2>&1";
+        assert!(!is_mutating_bash(tmp_log));
+        assert!(is_unmasked_verification_bash(tmp_log));
+
+        let tmp_script = "cat > /tmp/check.py <<'EOF' && python3 /tmp/check.py\nimport a\nassert a.ok()\nEOF";
+        assert!(!is_mutating_bash(tmp_script));
+        assert!(is_unmasked_verification_bash(tmp_script));
+        assert!(!is_unmasked_verification_bash("cat > /tmp/check.py <<'EOF'\nassert 1 == 1\nEOF"));
+
+        // 6. Passive data-feeding pipes & here-strings into active verification binaries.
+        for valid_pipe in [
+            "echo '(+ 7 8)' | python3 interp.py",
+            "printf '1\\n2\\n' | ./solver",
+            "cat sample.in | python3 solve.py",
+            "head -n 10 data.csv | python3 validate.py",
+            "tail -n 5 data.csv | python3 validate.py",
+            "python3 interp.py <<< '(+ 7 8)'",
+            "set -o pipefail && echo '(+ 7 8)' | python3 interp.py | grep 15",
+            "set -o pipefail && pytest 2>&1 | tee /tmp/test.log",
+        ] {
+            assert!(!is_mutating_bash(valid_pipe), "must not mutate: {valid_pipe}");
+            assert!(is_unmasked_verification_bash(valid_pipe), "must accept: {valid_pipe}");
+        }
+
+        // 7. Multi-line `set -e` scripts vs unguarded top-level newlines.
+        assert!(is_unmasked_verification_bash("set -e\ncargo test\npytest"));
+        assert!(is_unmasked_verification_bash("set -euo pipefail\ncargo test | tail -n 20\npytest"));
+        assert!(is_unmasked_verification_bash(
+            "set -e\ncat > /tmp/check.py <<'EOF'\nassert 1 == 1\nEOF\npython3 /tmp/check.py"
+        ));
+        assert!(!is_unmasked_verification_bash("cargo test\necho done"));
+        assert!(!is_unmasked_verification_bash("cargo test\npytest"));
+    }
+
+    #[test]
+    fn clean_skip_blocks_adversarial_masking_substitutions_and_path_escapes() {
+        for masked in [
+            "echo \"$(cargo test)\"",
+            "echo \"`cargo test`\"",
+            "cat <<EOF\n$(cargo test)\nEOF",
+            "echo '(+ 7 8)' | python3 interp.py | grep 15",
+            "echo hi | cat",
+            "cat out.txt | head -n 5",
+            "pytest 2>&1 | tee /tmp/test.log",
+            "set -o pipefail && cargo test | tee out.log",
+            "set -e\ncargo test && echo ok\necho done",
+            "set -e\nset +e\ncargo test\necho done",
+            "set -e\nif cargo test\nthen\necho ok\nfi",
+            "set -o pipefail && set +o pipefail && cargo test | grep ok",
+            "cargo test && sed -i 's/a/b/' x.rs",
+            "cargo test && rm -f foo.rs",
+            "cat > out.txt <<'EOF'\nhello\nEOF",
+            "patch -p1 <<'EOF'\n--- a\n+++ b\nEOF",
+            "export PYTHONPATH=.",
+            ":",
+            "python3 -c \"unterminated",
+            "python3 - <<'EOF'\nunterminated",
+        ] {
+            assert!(
+                !is_unmasked_verification_bash(masked),
+                "must reject: {masked}"
+            );
+        }
+
+        for mutating in [
+            "make test > /tmp/../out.log",
+            "rm -rf /tmp/../foo.rs",
+            "rm -rf __pycache__/../src",
+            "rm -rf __pycache__ foo.rs",
+            "rm -rf /tmp/",
+            "\\rm -f foo.rs",
+            "'rm' -f foo.rs",
+            "git \"reset\" --hard",
+            "git -C sub reset --hard",
+            "sed '-i' 's/a/b/' file.txt",
+            "cat > out.txt <<'EOF'\nhi\nEOF",
+            "patch -p1 <<'EOF'\ndiff\nEOF",
+            "pytest &> out.log",
+            "pytest >| out.txt",
+            "set -o pipefail && cargo test | tee out.log",
+        ] {
+            assert!(is_mutating_bash(mutating), "must be mutating: {mutating}");
+        }
+    }
+
+    #[test]
+    fn clean_skip_evaluates_trailing_verify_and_ignores_read_misses_and_passive_exit1_probes() {
+        // 8a. Read-only exploration misses (`read_file`/`glob`/`grep`/`list_dir`) do not latch `unres`.
+        let with_read_miss = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+            json!({"type": "tool_start", "call_id": "r1", "name": "read_file", "args": {"path": "optional.toml"}}),
+            json!({"type": "tool_end", "call_id": "r1", "ok": false, "output": "not found"}),
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
+            json!({"type": "tool_start", "call_id": "g1", "name": "glob", "args": {"pattern": "*.missing"}}),
+            json!({"type": "tool_end", "call_id": "g1", "ok": false, "output": "no matches"}),
+            json!({"type": "tool_start", "call_id": "s1", "name": "grep", "args": {"pattern": "TODO"}}),
+            json!({"type": "tool_end", "call_id": "s1", "ok": false, "output": "no matches"}),
+            json!({"type": "tool_start", "call_id": "d1", "name": "list_dir", "args": {"path": "missing_dir"}}),
+            json!({"type": "tool_end", "call_id": "d1", "ok": false, "output": "no such dir"}),
+            json!({"type": "done", "stop_reason": "stop"}),
+        ]);
+        assert!(evaluate_clean_skip(&with_read_miss, true).can_skip());
+
+        // 8b. Passive exit-1 lookup probes (`grep`/`rg`/`pgrep`/`test`/`diff`) after passing verify
+        // do not wipe `ver` or poison `unres`.
+        for probe in [
+            "grep -rn \"TODO\" src/",
+            "rg \"FIXME\" src/",
+            "pgrep -f my_daemon",
+            "test -f /tmp/leftover.pid",
+            "[ -f /tmp/leftover.pid ]",
+            "diff -q a.txt b.txt",
+        ] {
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
+                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": probe}}),
+                json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1"}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            assert!(
+                evaluate_clean_skip(&log, true).can_skip(),
+                "exit-1 passive probe after verify must keep clean_skip: {probe}"
+            );
+        }
+
+        // Exit code 2 (actual grep error), failing test runner, or probe after unverified edit MUST NOT skip.
+        let grep_exit2 = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
+            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "grep -q x missing"}}),
+            json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 2"}),
+            json!({"type": "done", "stop_reason": "stop"}),
+        ]);
+        assert!(!evaluate_clean_skip(&grep_exit2, true).can_skip());
+
+        let probe_after_unverified_edit = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
+            json!({"type": "tool_start", "call_id": "e2", "name": "edit_file", "args": {"path": "a.py"}}),
+            json!({"type": "tool_end", "call_id": "e2", "ok": true, "output": "edited again"}),
+            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "rg TODO src/"}}),
+            json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1"}),
+            json!({"type": "done", "stop_reason": "stop"}),
+        ]);
+        assert!(!evaluate_clean_skip(&probe_after_unverified_edit, true).can_skip());
+
+        // 8c. Mutate-then-verify `&&` chain sets both `mut_` and `ver`; verify-then-mutate wipes `ver`.
+        let mutate_then_verify = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "sed -i 's/a/b/' x.rs && cargo test"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
+            json!({"type": "done", "stop_reason": "stop"}),
+        ]);
+        assert!(evaluate_clean_skip(&mutate_then_verify, true).can_skip());
+
+        let verify_then_mutate = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "cargo test && sed -i 's/a/b/' x.rs"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
+            json!({"type": "done", "stop_reason": "stop"}),
+        ]);
+        assert!(!evaluate_clean_skip(&verify_then_mutate, true).can_skip());
     }
 
     #[cfg(unix)]
