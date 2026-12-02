@@ -791,6 +791,8 @@ const DEFAULT_MAX_PRICED_RESETS: u32 = 3;
 const MAX_TIER_RESETS: u32 = 4;
 /// Default tail keep target (real tokens) for a priced cliff cut when `compaction_keep_tokens` is unset.
 const CLIFF_KEEP_TOKENS: usize = 16_000;
+/// Bounded tail retention (real tokens) for zero-reasoning collapse compaction.
+const COLLAPSE_KEEP_TOKENS: usize = 6_000;
 /// Minimum real-token context floor before a priced cliff cut may fire.
 const CLIFF_MIN_TOKENS: usize = 80_000;
 /// Executed tool rounds required after any cut before another priced cliff may fire.
@@ -1646,12 +1648,10 @@ fn is_verify_seg(p: &str, a: &[String]) -> bool {
         || (in_word_list("mvn mvnw gradle gradlew", p) && a.iter().any(|x| in_word_list(SUB, x.rsplit(':').next().unwrap_or(""))))
 }
 
-/// Classify a passing bash command for `ClosingCheck`: returns
-/// `(edited_workspace, checked_after_last_edit, clean_verify_after_last_edit)`.
-pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool, bool) {
-    if is_inspect_cmd(cmd, false) { return (false, false, false); }
+fn classify_bash_inner(cmd: &str) -> (bool, bool, bool, bool) {
+    if is_inspect_cmd(cmd, false) { return (false, false, false, false); }
     let (mut edited, mut checked, mut verify, mut pending_op, mut in_or, mut pipe_bt) = (false, false, false, ShellOp::Start, false, false);
-    let (mut errexit, mut pipefail, mut masked, mut unguarded, mut pipe_v) = (false, false, is_non_failfast_check(cmd), false, false);
+    let (mut errexit, mut pipefail, mut masked, mut unguarded, mut pipe_v, mut pipe_masked) = (false, false, is_non_failfast_check(cmd), false, false, false);
     for (line, body) in split_heredoc_lines(cmd) {
         if line.trim().is_empty() || line.trim_start().starts_with('#') { continue; }
         let (segs, next_op) = split_shell_ops(&line, pending_op);
@@ -1667,6 +1667,9 @@ pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool, bool) {
             masked |= matches!(op, ShellOp::Start | ShellOp::Seq) && unguarded && !errexit;
             let (words, _) = parse_shell_segment(&raw);
             let pa = prog_and_args(&words);
+            if op == ShellOp::Pipe && pipe_v && !pipefail && pa.is_some_and(|(p, _)| matches!(p, "tail" | "head" | "grep" | "egrep" | "fgrep" | "rg")) {
+                pipe_masked = true;
+            }
             if let Some(("set", a)) = pa {
                 errexit = (errexit || set_opt(a, "-", 'e', "errexit")) && !set_opt(a, "+", 'e', "errexit");
                 pipefail = (pipefail || set_opt(a, "-", '\0', "pipefail")) && !set_opt(a, "+", '\0', "pipefail");
@@ -1688,8 +1691,18 @@ pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool, bool) {
             }
         }
     }
-    (edited, checked, verify && !masked)
+    (edited, checked, verify && !masked, pipe_masked)
 }
+
+/// Classify a passing bash command for `ClosingCheck`: returns
+/// `(edited_workspace, checked_after_last_edit, clean_verify_after_last_edit)`.
+pub(crate) fn classify_bash_for_closing(cmd: &str) -> (bool, bool, bool) {
+    let (e, c, v, _) = classify_bash_inner(cmd);
+    (e, c, v)
+}
+
+/// True when a verification/test command is piped into `tail`/`head`/`grep`/`rg` without `pipefail`.
+pub(crate) fn is_pipe_masked_verify(cmd: &str) -> bool { classify_bash_inner(cmd).3 }
 
 /// True when every shell segment is read-only listing/viewing (`include_search` adds `rg`/`grep`/`nl`/`less`/`more`/`sed -n`).
 pub(crate) fn is_inspect_cmd(cmd: &str, include_search: bool) -> bool {
@@ -2105,7 +2118,8 @@ impl TurnCompaction {
         let cap_ok = self.collapse_compactions < 2 && cap.is_none_or(|c| used + self.resets < c);
         if live_turn && self.consec_zero_reason >= 15 && cap_ok && can_prune(messages) {
             self.collapse_cut_pending = true;
-            return (trigger.min(before - 1), 0, true);
+            let collapse_keep = keep.min(to_estimate(COLLAPSE_KEEP_TOKENS, setting_factor(prompt_ratio))).min(OBS_PRUNE_KEEP_FLAG - 1);
+            return (trigger.min(before - 1), collapse_keep, true);
         }
         let max_resets = cap.unwrap_or(DEFAULT_MAX_PRICED_RESETS);
         if let Some(prices) = endpoint.prices.filter(|p| max_resets > 0 && p.is_valid()) {
@@ -6572,12 +6586,46 @@ pub(crate) mod tests {
         }
         let (_, k14, c14) = tc.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est);
         assert!(!c14 || is_obs_prune_keep(k14), "below 15 does not force collapse cut");
-        // Round 15 bypasses Tier-1 obs_prune and forces tight-tail (keep == 0) destructive cliff!
+        // Round 15 bypasses Tier-1 obs_prune and forces bounded-tail (<= COLLAPSE_KEEP_TOKENS) destructive cliff!
         tc.on_response(&ep, &collapsed(0, ""), false);
         let disabled = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };
         assert!(!tc.plan(&ep, &disabled, 900_000, 500, 1.0, None, false, false, &bloated, est).2, "compaction_max_resets=0 disables collapse cut");
         let (trig1, keep1, cliff1) = tc.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est);
-        assert!(cliff1 && !is_obs_prune_keep(keep1) && keep1 == 0 && trig1 < 100_000, "collapse cut #1 bypasses Tier-1 obs_prune with tight tail");
+        assert!(
+            cliff1 && !is_obs_prune_keep(keep1) && keep1 > 0 && keep1 == COLLAPSE_KEEP_TOKENS && trig1 < 100_000,
+            "collapse cut #1 bypasses Tier-1 obs_prune with bounded 6k tail (got keep1={keep1})"
+        );
+        // prompt_ratio scales collapse_keep to <= 6,000 real tokens; smaller compaction_keep_tokens is respected.
+        let (_, keep_scaled, cliff_scaled) = tc.plan(&ep, &settings, 900_000, 500, 2.0, Some(2.0), false, false, &bloated, est);
+        assert!(cliff_scaled && !is_obs_prune_keep(keep_scaled) && keep_scaled == COLLAPSE_KEEP_TOKENS / 2);
+        let small_keep = crate::config::Settings { compaction_keep_tokens: Some(4_000), ..settings.clone() };
+        let (_, keep_small, cliff_small) = tc.plan(&ep, &small_keep, 900_000, 500, 1.0, None, false, false, &bloated, est);
+        assert!(cliff_small && keep_small == 4_000);
+        // Pruning a long history with `collapse_keep` preserves recent tail turns (> bare protected minimum)
+        // while compacting away the older collapsed history.
+        let mut tail_hist = vec![ChatMessage::system("Rules."), ChatMessage::user("Task.")];
+        for i in 0..20 {
+            let mut a = assistant_with_tools("bash", &format!(r#"{{"command":"check {i}"}}"#));
+            a.tool_calls.as_mut().unwrap()[0].id = format!("c_{i}");
+            tail_hist.push(a);
+            tail_hist.push(ChatMessage::tool(format!("c_{i}"), format!("step-{i}: {}", "d".repeat(6_000))));
+        }
+        let total_hist = 500 + tail_hist.iter().map(est).sum::<usize>();
+        let mut kept_collapse = tail_hist.clone();
+        let dig_collapse = prune_transcript(&mut kept_collapse, total_hist - 1, keep1, 500, total_hist, 200, est).unwrap();
+        let mut kept_zero = tail_hist.clone();
+        let _ = prune_transcript(&mut kept_zero, total_hist - 1, 0, 500, total_hist, 200, est).unwrap();
+        assert!(dig_collapse.message_count >= 20, "older collapsed turns must still be summarized");
+        assert!(
+            kept_collapse.len() > kept_zero.len(),
+            "bounded collapse_keep must retain more recent turns than keep=0 ({} vs {})",
+            kept_collapse.len(),
+            kept_zero.len()
+        );
+        assert!(
+            kept_collapse.iter().any(|m| m.content.as_deref().is_some_and(|c| c.contains("step-18:"))),
+            "recent diagnostic turn before the last turn must stay in tail"
+        );
         tc.on_cut(false, true);
         assert_eq!((tc.collapse_compactions, tc.consec_zero_reason, tc.priced_resets), (1, 0, 0));
 
@@ -6586,7 +6634,7 @@ pub(crate) mod tests {
             tc.on_response(&ep, &collapsed(0, ""), true);
         }
         let (_, keep2, cliff2) = tc.plan(&ep, &settings, 900_000, 500, 1.0, None, true, false, &bloated, est);
-        assert!(cliff2 && !is_obs_prune_keep(keep2) && keep2 == 0, "collapse cut #2 fires post-edit");
+        assert!(cliff2 && !is_obs_prune_keep(keep2) && keep2 == COLLAPSE_KEEP_TOKENS, "collapse cut #2 fires post-edit with bounded tail");
         tc.on_cut(false, true);
         assert_eq!((tc.collapse_compactions, tc.consec_zero_reason), (2, 0));
 
