@@ -169,7 +169,20 @@ pub(crate) fn count_usage(
         return;
     }
     if ok {
-        for rel in tools::edit_target_paths(args) {
+        let mut paths = tools::edit_target_paths(args);
+        if name == "read_file" {
+            let items: Option<Vec<Value>> = match &args["files"] {
+                Value::Array(a) => Some(a.clone()),
+                Value::String(t) => serde_json::from_str(t).ok(),
+                _ => None,
+            };
+            paths.extend(items.into_iter().flatten().filter_map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            }));
+        }
+        for rel in paths {
             if name == "read_file" {
                 let absolute = project_root.join(&rel);
                 if let Some(skill) = registry
@@ -316,6 +329,7 @@ async fn accept_steers(
     hooks: &Hooks,
     cancelled: &Arc<CancelToken>,
     messages: &mut Vec<ChatMessage>,
+    closing: &mut ClosingCheck<'_>,
 ) -> bool {
     let queued = std::mem::take(
         core.steers
@@ -347,6 +361,7 @@ async fn accept_steers(
     messages.extend(accepted.iter().cloned().map(ChatMessage::user));
     save_messages(core, session_id, messages, false).await;
     for text in accepted {
+        closing.observe_prompt(&text);
         core.send_agent(session_id, AgentEvent::SteerAccepted { text });
     }
     true
@@ -811,6 +826,9 @@ async fn run_loop(
         );
     }
     let mut closing = ClosingCheck::new(project_root);
+    if let Some(p) = guard.messages().iter().rev().find(|m| m.role == "user" && !m.harness_note).and_then(|m| m.content.as_deref()) {
+        closing.observe_prompt(p);
+    }
     // Tracks unchanged text-only `read_file` calls in the active context window;
     // cleared on compaction cuts and invalidated on writes/edits or non-inspect bash.
     let mut read_cache = tools::ReadCache::with_caps(project_root, caps);
@@ -842,6 +860,7 @@ async fn run_loop(
             &hooks,
             &cancelled,
             guard.messages(),
+            &mut closing,
         )
         .await;
         narrate_approval_policy(core, session_id, policy_mode, guard.messages()).await;
@@ -1337,6 +1356,7 @@ async fn run_loop(
                     &hooks,
                     &cancelled,
                     guard.messages(),
+                    &mut closing,
                 )
                 .await
             {
@@ -1873,12 +1893,10 @@ async fn run_loop(
         }
 
         if closing.end_round(batch_executed) {
-            epoch.observe_round(guard.messages(), factor, &estimate);
-            if let Some(cue) =
-                epoch.maybe_gloss_cue(&endpoint, &settings, guard.messages(), factor, &estimate)
-            {
-                append_and_emit_note(core, session_id, guard.messages(), cue);
+            if let Some(hint) = closing.take_loop_hint() {
+                append_and_emit_note(core, session_id, guard.messages(), &hint);
             }
+            epoch.observe_round(guard.messages(), factor, &estimate);
         }
         let paced = settings
             .request_budget_cycles
@@ -9850,42 +9868,41 @@ mod tests {
         let mut session = SoftCompactionSession::new(300_000, None, Some(&second)).await;
         let (stop, budgets) = session.turn("new context ".repeat(4_000)).await;
         assert_eq!(stop, "stop");
-        let [used] = budgets[..] else {
+        let [used_cal] = budgets[..] else {
             panic!("one request, one budget event: {budgets:?}")
         };
         assert!(
-            (150_000..160_000).contains(&used),
-            "the added context fits: {used}"
+            (90_000..115_000).contains(&used_cal),
+            "downward-calibrated budget fits well under 150k: {used_cal}"
         );
         assert_eq!(session.request_count(), 2);
 
-        // The last provider count still fits. The current transcript crosses
-        // the calibrated ceiling before another normal request goes out.
-        let ratio = 149_000.0 / used as f64;
+        // The second request taught ratio ~= 149_000 / est (~0.985). The next prompt
+        // crosses the calibrated 150,000 real-token ceiling and compacts cleanly.
+        let ratio = session.ratio().await.unwrap();
         let trigger = (150_000.0 / ratio) as usize;
-        assert!(
-            trigger < used + 4_000,
-            "the next prompt crosses it: {trigger}"
-        );
         let (stop, budgets) = session.turn("more context ".repeat(1_250)).await;
         assert_eq!(stop, "stop");
         let [used] = budgets[..] else {
             panic!("one request, one budget event: {budgets:?}")
         };
-        let target = {
+        let target_real = {
             let map = session.core.sessions.lock().await;
             let data = &map[&session.id];
-            cut_target(
-                trigger,
-                KEEP_RECENT_TOKENS,
-                request_overhead(&data.registry.schemas_wire_arc()),
-                &data.messages,
-                &ChatMessage::estimated_tokens,
+            to_real(
+                cut_target(
+                    trigger,
+                    KEEP_RECENT_TOKENS,
+                    request_overhead(&data.registry.schemas_wire_arc()),
+                    &data.messages,
+                    &ChatMessage::estimated_tokens,
+                ),
+                token_factor(Some(ratio)),
             )
         };
         assert!(
-            (target - 5_000..=target).contains(&used),
-            "cut to {used}, target {target}"
+            (target_real - 5_000..=target_real).contains(&used),
+            "cut to {used}, target {target_real}"
         );
         assert_eq!(
             session.request_count(),
@@ -9896,24 +9913,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forced_compaction_keeps_calibration_until_usage_is_missing() {
+    async fn forced_compaction_keeps_calibration_across_missing_usage() {
         let mut session = SoftCompactionSession::new(300_000, None, None).await;
         let (stop, budgets) = session.turn("new context ".repeat(4_000)).await;
         assert_eq!(stop, "stop");
-        let [used] = budgets[..] else {
-            panic!("one request, one budget event: {budgets:?}")
-        };
-        let ratio = 108_000.0 / used as f64;
+        assert_eq!(budgets.len(), 1);
+        let ratio = session.ratio().await.unwrap();
         let trigger = (150_000.0 / ratio) as usize;
-        let target = {
+        let target_real = {
             let map = session.core.sessions.lock().await;
             let data = &map[&session.id];
-            cut_target(
-                trigger,
-                KEEP_RECENT_TOKENS,
-                request_overhead(&data.registry.schemas_wire_arc()),
-                &data.messages,
-                &ChatMessage::estimated_tokens,
+            to_real(
+                cut_target(
+                    trigger,
+                    KEEP_RECENT_TOKENS,
+                    request_overhead(&data.registry.schemas_wire_arc()),
+                    &data.messages,
+                    &ChatMessage::estimated_tokens,
+                ),
+                token_factor(Some(ratio)),
             )
         };
         let receipt = run_compact(
@@ -9926,8 +9944,8 @@ mod tests {
         .unwrap();
         assert!(receipt.compacted_messages > 0);
         assert!(
-            receipt.tokens_after <= target,
-            "{} of {target}",
+            receipt.tokens_after <= target_real,
+            "{} of {target_real}",
             receipt.tokens_after
         );
         assert_eq!(
@@ -9945,15 +9963,15 @@ mod tests {
         assert_eq!(session.request_count(), 4);
         assert_eq!(
             session.ratio().await,
-            None,
-            "the completion reported no usage"
+            Some(ratio),
+            "a usage-less completion preserves the learned downward calibration"
         );
 
         let (stop, budgets) = session.turn("continue again".into()).await;
         assert_eq!(stop, "stop");
         assert!(
             budgets[0] <= 105_000,
-            "missing usage restores the plain target"
+            "calibrated budget remains bounded after the cut"
         );
         assert_eq!(
             session.request_count(),
@@ -9971,8 +9989,9 @@ mod tests {
         let (stop, budgets) = session.turn("new context ".repeat(4_000)).await;
         assert_eq!(stop, "error");
         assert!(
-            budgets[0] > 150_000,
-            "the failed request used the prior calibration"
+            budgets[0] < 150_000,
+            "the failed request used the prior downward calibration: {}",
+            budgets[0]
         );
         assert_eq!(session.request_count(), 2);
         assert_eq!(
@@ -9992,15 +10011,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn low_prompt_usage_keeps_the_window_and_spend_guards_conservative() {
+    async fn low_prompt_usage_calibrates_window_downward_and_respects_spend_guard() {
+        // Turn 1 taught ratio ~= 0.648; ~160k estimated tokens calibrate to ~104k real tokens,
+        // fitting cleanly inside a 157k window without premature compaction!
         let mut window = SoftCompactionSession::new(157_000, None, None).await;
         let (stop, budgets) = window.turn("new context ".repeat(7_000)).await;
         assert_eq!(stop, "stop");
-        assert!(budgets[0] <= (157_000 - 2_048) * 70 / 100);
-        assert_eq!(window.request_count(), 3);
+        assert!(
+            budgets[0] < 150_000,
+            "calibrated real usage fits: {}",
+            budgets[0]
+        );
+        assert_eq!(window.request_count(), 2);
         let _ = std::fs::remove_dir_all(window.dir);
 
-        let mut spend = SoftCompactionSession::new(300_000, Some(155_000), None).await;
+        // Spend cap still enforces calibrated real spend (~104k real > 100k cap -> refuses).
+        let mut spend = SoftCompactionSession::new(300_000, None, None).await;
+        spend.core.settings.lock().unwrap().max_agent_tokens = Some(100_000);
         let (stop, budgets) = spend.turn("new context ".repeat(7_000)).await;
         assert_eq!(stop, "budget_exhausted");
         assert!(budgets.is_empty());
@@ -12677,6 +12704,119 @@ echo run >> {}
             ],
             "one read and one successful write; the failed write and the source file do not count"
         );
+    }
+
+    #[test]
+    fn count_usage_tracks_read_file_batch_files_strings_and_objects() {
+        let dir = std::env::temp_dir().join(format!("omx-count-batch-{}", uuid::Uuid::new_v4()));
+        for name in ["alpha", "beta"] {
+            let skill_dir = dir.join(".agents/skills").join(name);
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name} skill\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let registry = Registry::build(&data_dir, &dir);
+        let usage = std::sync::Mutex::new(TurnUsage::default());
+        count_usage(
+            &usage,
+            &registry,
+            &dir,
+            "read_file",
+            &serde_json::json!({
+                "files": [
+                    ".agents/skills/alpha/SKILL.md",
+                    {"path": ".agents/skills/beta/SKILL.md"},
+                    ".openmax/memory/notes-a.md",
+                    {"path": ".openmax/memory/notes-b.md"},
+                    {"file": ".openmax/memory/notes-c.md"}
+                ]
+            }),
+            true,
+        );
+        count_usage(
+            &usage,
+            &registry,
+            &dir,
+            "read_file",
+            &serde_json::json!({
+                "files": r#"[".openmax/memory/notes-d.md"]"#
+            }),
+            true,
+        );
+        let delta = usage.lock().unwrap();
+        assert_eq!(
+            delta.ledger.skills,
+            vec!["beta".to_string(), "alpha".to_string()]
+        );
+        assert_eq!(
+            delta.memory,
+            vec![
+                ("notes-b".to_string(), "read".to_string()),
+                ("notes-c".to_string(), "read".to_string()),
+                ("notes-a".to_string(), "read".to_string()),
+                ("notes-d".to_string(), "read".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn accept_steers_observes_deliverables_for_closing_check() {
+        let dir =
+            std::env::temp_dir().join(format!("omx-steer-deliv-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (core, _rx) = Core::new(dir.join("data")).unwrap();
+        let sid = sessions::create(&core, project.display().to_string())
+            .unwrap()
+            .id;
+        core.steers.lock().unwrap().insert(
+            sid.clone(),
+            vec!["Also save the final report to reports/steer_summary.md.".into()],
+        );
+        let hooks = Hooks::discover(&project, &core.data_dir);
+        let cancelled = Arc::new(CancelToken::default());
+        let mut messages = vec![ChatMessage::user("start")];
+        let mut closing = ClosingCheck::new(&project);
+
+        let accepted = accept_steers(
+            &core,
+            &sid,
+            &project,
+            &hooks,
+            &cancelled,
+            &mut messages,
+            &mut closing,
+        )
+        .await;
+        assert!(accepted, "queued steer should be accepted");
+
+        let pre = closing.before_bash("bash", &serde_json::json!({"command": "true"}));
+        closing.record(
+            "bash",
+            &serde_json::json!({"command": "true"}),
+            true,
+            true,
+            "",
+            pre,
+        );
+        for _ in 0..3 {
+            closing.end_round(true);
+        }
+        let note = closing
+            .note_if_due(3, 20, false)
+            .expect("mid-turn steer deliverable must be observed by ClosingCheck");
+        assert!(
+            note.contains("reports/steer_summary.md"),
+            "expected steer deliverable in note: {note}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Measured: with two fat replies in the protected tail

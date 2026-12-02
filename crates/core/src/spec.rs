@@ -1067,187 +1067,98 @@ because they are about the same thing in the same words.
 
 const STDIO: &str = r#"# stdio protocol (openmax-stdio/14)
 
-`openmax --stdio` speaks line-delimited JSON both ways: commands on stdin,
-`AgentEvent` envelopes on stdout. This is the stable contract for custom
-frontends, editor integrations, and one openmax driving another.
+`openmax --stdio` speaks line-delimited JSON: commands on stdin, `AgentEvent`
+envelopes on stdout.
 
-Handshake: the first stdout line is
+Handshake: first stdout line is
 {"type":"hello","proto":"openmax-stdio/14","protocol_version":14,"session_id":"...","version":"...","project":"/abs/path","continued":false}.
-`protocol_version` is compared as an integer; any wire change bumps it.
+`protocol_version` is an integer; any wire change bumps it.
 
-Commands, one JSON object per line:
-- {"cmd":"user","text":"..."} starts a turn. Sent while a turn runs, it
-  steers that turn instead: the text, a `/name args` line expanded as a
-  prompt template first, passes the `user_prompt_submit` gate and becomes a
-  user message at the turn's next iteration boundary, before its next
-  request, and a `steer_accepted` (or `steer_blocked`) event carrying that
-  expanded text answers it.
-- {"cmd":"approve","approval_id":"...","approved":true|false} answers a
-  pending approval.
-- {"cmd":"approval_mode","mode":"auto"|"ask"|"readonly"} sets the gate for
-  this trusted project, saved in trust.json like the TUI's /approvals.
-  Agent-spawned clients cannot change it. Answered
-  by {"type":"approval_mode","mode":"..."} once the new mode is saved, or a
-  `protocol_error` naming the legal values; on a save failure the mode is
-  unchanged and the error says so.
-- {"cmd":"reload"} re-freezes tools, skills, and the prompt from current
-  config, like /reload; answered by a `refrozen` event, and refused with a
-  `protocol_error` while a turn is in flight.
-- {"cmd":"fork"} branches the session at its end into a new session, and
-  {"cmd":"rewind","turn":N} branches it at the end of turn N (1-based):
-  where the Nth turn whose prompt stayed in the transcript sent its `done`,
-  so a completion gate's refusal stays in the turn it refused. A prompt
-  refused before it ran (an input gate, an unresolvable endpoint) is no
-  turn; one whose process died before its end counts with the next turn
-  that ends. Turns a compaction folded into its summary end together, just
-  after it. A session saved before this version counts one turn per run of
-  user messages, through the first turn this version ends. The original
-  session is not changed, and neither are files: a rewind does not undo
-  edits made after its cut. The new session holds the original's messages
-  up to that point and its frozen tools, skills, and prompt, and is the one
-  driven from then on: answered by
-  {"type":"forked","session_id":"...","parent_id":"...","message_index":N},
-  and every later line carries the new `session_id`. Refused with a
-  `protocol_error` while a turn is in flight, before the session holds any
-  message, or when turn N does not exist; the session driven is then
-  unchanged, and a refusal after the branch was made names it.
+Commands (one JSON object per line):
+- {"cmd":"user","text":"..."} starts a turn. Sent mid-turn, it steers instead:
+  `/name args` template-expands, passes `user_prompt_submit`, enters before
+  the next request, and emits `steer_accepted` (or `steer_blocked`) with the
+  expanded text.
+- {"cmd":"approve","approval_id":"...","approved":true|false} answers a pending approval.
+- {"cmd":"approval_mode","mode":"auto"|"ask"|"readonly"} updates this trusted
+  project's gate in trust.json (blocked for agent-spawned clients). Answered by
+  {"type":"approval_mode","mode":"..."} once saved, or `protocol_error`.
+- {"cmd":"reload"} re-freezes tools, skills, and prompt; emits `refrozen`
+  (`protocol_error` mid-turn).
+- {"cmd":"fork"} branches at session end; {"cmd":"rewind","turn":N} branches
+  after 1-based completed turn N (prompt kept in transcript through `done`,
+  including completion-gate refusals; folded turns end with their summary;
+  never reverts disk edits). Answered by
+  {"type":"forked","session_id":"...","parent_id":"...","message_index":N};
+  later lines use the new `session_id`. Refused with `protocol_error` mid-turn,
+  on an empty session, or for an unknown turn.
 - {"cmd":"cancel"} cancels the running turn.
-- {"cmd":"quit"} drains the in-flight turn, then exits. EOF behaves like quit.
-  SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, or SIGUSR2 cancels that turn
-  instead, and exits 128 plus the signal number after its `done` and the
-  removal of a new session that saved nothing, or after 3 seconds at most,
-  plus up to 100 ms to check that the session is empty and up to 250 ms for
-  a tool command still being started. A tool command whose start outlasts
-  those 250 ms is not stopped, and runs on after the exit.
-Unknown `cmd` values yield {"type":"protocol_error","message":"..."} and the
-session continues; extra fields on a known command are ignored; blank lines
-are skipped.
+- {"cmd":"quit"} drains the in-flight turn and exits (EOF behaves like quit).
+  SIGTERM/SIGINT/SIGHUP/SIGQUIT/SIGUSR1/SIGUSR2 cancel the turn and exit
+  128+signal after `done` and empty-session cleanup (bounded to 3s + 100ms
+  empty check + 250ms for starting tool commands).
+Unknown `cmd` yields {"type":"protocol_error","message":"..."} and continues;
+extra fields are ignored; blank lines are skipped.
 
-`openmax --stdio --continue` reattaches to the directory's latest session,
-or with `--session <id>` to that session of the directory.
-After `hello` it emits one
+`openmax --stdio --continue` (or `--session <id>`) reattaches and emits one
 {"type":"transcript","session_id":"...","messages":[{"role":"user"|"assistant","content":"..."},...],"truncated":bool}
-line so the client can render what came before: user and assistant text only,
-bounded per message and in total (`truncated` says whether anything was cut),
-with the session file remaining the full record. No synthetic live events are
-replayed, so a `token` stream always means a running turn.
+after `hello` (bounded user/assistant text only; no synthetic live events).
 
-Events: every event line carries `session_id`, a `type` discriminator, then
-fields. Parse by field name, never by key order. Only two lines carry no
-`session_id`: `protocol_error` and the `approval_mode` acknowledgement
-(`hello`, `transcript`, and `forked` are not events either, but carry one). Types: `token` (text), `thinking`
-(text), `message_done` (text), `budget` (used_tokens: the transcript plus
-the tool schemas sent on every request, context_tokens),
-`usage` (prompt_tokens, completion_tokens, cached_tokens|null), `tool_start`
-(call_id, name, args), `tool_end` (call_id, ok, output, duration_ms), `tool_progress`
-(call_id, line, lines: a running bash call's last complete output line and line
-count, at most four a second plus one as a stream closes; display only, never sent to the model), `harness_note`
-(call_id, text: a note the harness wrote into the MODEL's transcript - a
-refreeze receipt, a policy/providers/settings/approval notice, or a request
-to retry a reply that looks like a tool call written as text. No call in reply
-text runs. Frontends can render these notes; `call_id` links a note to the
-tool result it rode, or is empty for a note inserted before the next prompt
-like a turn-start receipt), `retry` (attempt, max_attempts, reason: the
-model request is being resent after a transport failure, a 429 or transient
-5xx, or, before any reply text, a stream that died or went silent, or a
-stream or reply the provider failed with a rate limit, an overload, or a
-server fault, or a reply the network cut after its text began, at most
-twice; thinking and tokens streamed for that attempt are void), `diff` (call_id,
-path, diff, added, removed), `approval_request` (approval_id, name, summary,
-detail, reason, source_path, source_sha, and an optional `env`), `approval_settled` (approval_id,
-outcome), `refrozen` (tools, skills, changes: the refreeze receipt, one line
-per tool or skill file added, modified, or removed), `schemas_over_budget`
-(schema_tokens, budget_tokens: the tool schemas take
-most of what the window can spend, so compaction runs early and stops
-entirely once they reach it; advisory, at most once per session), `compacted` (tokens_before,
-tokens_after, compacted_messages: a cut a turn made, or the receipt of a forced
-compaction, where compacted_messages of 0 means the transcript was already at
-or under the prune target), `compaction_skipped` (reason: the notes a cut asked
-for did not arrive; a cut that can wait is not made and the history stays
-whole, and any other is made on the digest, with `compacted` after it),
-`hook_failed` (hook, event, detail: a hook did not run - an observe-only hook
-failed or a hook file on disk is not loaded, and the turn proceeded; or, in
-auto, a `user_prompt_submit` gate could not start and did not check the
-prompt, or a blocking `turn_end` gate could not start and the turn ends
-`unverified`; or a hook file fails closed and the turn ends `unverified`),
-`turn_refused` (hook, reason, continuation, continuations_left: a blocking
-`turn_end` hook refused the model's completion and the harness honored it;
-`reason` is already in the transcript as a user message - on disk before this
-event goes out - and the turn continues, so render it, or the live view shows
-the model finishing and then starting again with no visible cause while a
-replay of the same session from disk shows the injected message; the two
-counters are the numbers the hook's payload carried for this attempt),
-`turn_verified` (hooks: the model's end stands and every blocking `turn_end`
-gate that judged it passed, named in the order they ran, before `done`;
-no line when no gate judged the end or it ends any other way),
-`steer_accepted` (text: a `user` line sent while the turn ran entered the
-transcript as a user message here, after the output above it and before the
-next request, which carries it; `text` is the line's text after template
-expansion, so match answers to steers by it, since a `steer_blocked` can go
-out ahead of the `steer_accepted` of a steer sent before it. This event
-follows the save that records the message, or that save's own `error` when
-it fails, and the steer still goes to the model then. A turn that ends
-before the model answers it, even before the request carrying it goes out (a
-cancel, `budget_exhausted` at admission, a failed compaction), leaves it
-saved for the next turn's first request to carry; a model that stopped while
-it waited is sent round again for it, except on the turn's last iteration. A
-steer that gets neither answer before the turn's `done` never reached the
-model and may be sent again after that `done`: one waiting when the turn is
-cancelled, fails, runs out of budget, or reaches its last iteration, and one
-sent after the turn took the model's final answer, while a `turn_end` hook
-judges an answer it lets stand or as the turn saves and settles),
-`steer_blocked` (text, reason: a `user_prompt_submit` gate refused a steer,
-which entered nothing and sends no request; the text comes back so a
-frontend can hand it to the user to edit instead of sending it again), `done`
-(stop_reason), `error` (message).
+Events: every event line carries `session_id`, `type`, and fields (parse by
+name, not key order). Only `protocol_error` and `approval_mode` omit
+`session_id` (`hello`, `transcript`, `forked` carry it). Types:
+- `token` (text), `thinking` (text), `message_done` (text).
+- `budget` (used_tokens: transcript + frozen tool schemas, context_tokens).
+- `usage` (prompt_tokens, completion_tokens, cached_tokens|null).
+- `tool_start` (call_id, name, args), `tool_end` (call_id, ok, output, duration_ms).
+- `tool_progress` (call_id, line, lines: bash last line/count, <=4/s + stream close; display only).
+- `harness_note` (call_id, text: note written into the model transcript — refreeze
+  receipt, policy/providers/settings/approval notice, or text-tool-call retry;
+  `call_id` empty for pre-prompt notes).
+- `retry` (attempt, max_attempts, reason: resend after transport/429/5xx/stream
+  drop, <=2x after text started; prior streamed tokens/thinking are void).
+- `diff` (call_id, path, diff, added, removed).
+- `approval_request` (approval_id, name, summary, detail, reason, source_path,
+  source_sha, optional `env`), `approval_settled` (approval_id, outcome).
+- `refrozen` (tools, skills, changes: refreeze receipt per added/changed/removed file).
+- `schemas_over_budget` (schema_tokens, budget_tokens: advisory, <=1/session).
+- `compacted` (tokens_before, tokens_after, compacted_messages; 0 means already under target),
+  `compaction_skipped` (reason: notes missing; deferrable cut skipped, urgent cut uses digest).
+- `hook_failed` (hook, event, detail: observe-only/load failure, or failed
+  `user_prompt_submit` / blocking `turn_end` gate ending `unverified`).
+- `turn_refused` (hook, reason, continuation, continuations_left: blocking
+  `turn_end` gate refused completion; `reason` is persisted as a user message
+  before emit and the turn continues).
+- `turn_verified` (hooks: ordered passing blocking `turn_end` gates before `done`).
+- `steer_accepted` (text: expanded steer persisted before next request; survives
+  early stop/cancel for next turn; a steer with neither answer before `done`
+  never reached the model and may be resent), `steer_blocked` (text, reason).
+- `done` (stop_reason), `error` (message).
 
-`approval_request.reason` is `gate` (approval_mode or a permission rule) or
-`unapproved_source`: a call of an external tool whose exact bytes - the
-manifest, or the project-local code it runs - no human has approved.
-Only ask mode emits approval requests. Auto dispatches valid extensions
-without content grants; readonly refuses calls requiring approval. A pending
-ask request still needs an answer or cancellation after a mode change.
-Unattended clients must decline `unapproved_source` requests; it carries `source_path` (project-relative where possible) and
-`source_sha` (first 12 hex chars), so a client that cannot prompt can print
-`openmax --approve <source_path>`. Both are empty on `gate`. `env` is the list
-of environment variable NAMES the approved tool will receive (its manifest's
-`env` allowlist): a credential grant. It is omitted from the wire when empty,
-so a `gate` and a tool that forwards nothing carry no `env` key. When present,
-render it on its OWN line the card never clips - approving secrets a narrow
-terminal hid behind other detail is the failure the field exists to prevent;
-do not fold it into `detail`.
+`approval_request.reason` is `gate` (mode/permission rule) or `unapproved_source`
+(unapproved external tool manifest/code). Only ask mode emits approval requests;
+auto dispatches valid extensions; readonly refuses approval-gated calls. Pending
+requests still require approve/cancel after mode changes. Unattended clients must
+decline `unapproved_source` (`source_path`, 12-char `source_sha`, empty on `gate`,
+for `openmax --approve <source_path>`). Optional `env` lists forwarded env var
+NAMES (omitted when empty); render `env` on its own unclipped line, never folded
+into `detail`.
 
-For an admitted turn, `done` follows cleanup of running state and the cancellation
-token; the client may immediately submit another turn. A continued session is
-claimed before the handshake and stays owned between turns. An unreadable or
-damaged session index or transcript, or a competing owner, causes a nonzero
-exit before hello.
+For admitted turns, `done` follows state/cancel cleanup so the next turn can
+start immediately. Continued sessions are claimed before `hello`; corrupt
+transcript/index or competing owner exits nonzero before `hello`.
 
-Every `user` command sent while no turn runs is answered by exactly one
-`done`, and `done` is the only guaranteed terminator. A command that starts
-no turn (empty text, an untrusted project) still gets one, with stop_reason
-`refused`, after the `protocol_error` that says why. A turn that dies
-unexpectedly reports `error` and then `done` with stop_reason `error`; a
-provider stream that ends mid-answer with no completion signal is resent
-(each resend announced by a `retry`) while no reply text has streamed, or
-twice more if the connection dropped after it, and otherwise reports its
-partial `message_done`, then `error`, then `done` with stop_reason
-`truncated`, and no tool call it carried is run. A `user` sent
-while a turn is in flight steers the running turn, which owns the next
-`done`, so it gets none of its own (one with empty text, one that would make
-the steers still waiting for the turn pass 8 MiB together, or one that
-arrives as the turn settles, after it stopped taking steers, gets a
-`protocol_error` instead).
+Every idle `user` command gets exactly one `done` (the only guaranteed
+terminator; refused commands emit `protocol_error` then `done` with `refused`).
+Unexpected errors emit `error` then `done` (`error`); dropped streams past retry
+emit partial `message_done`, `error`, `done` (`truncated`, no tool calls run).
+Mid-turn `user` commands steer the active turn (empty text, >8 MiB queued steers,
+or late arrivals while settling yield `protocol_error`). Command lines >8 MiB or
+invalid UTF-8 yield `protocol_error` and are skipped. While live, approvals wait
+for `approve`; after quit/EOF, pending/later approvals auto-decline.
 
-A command line over 8 MiB, or one that is not valid UTF-8, is refused with a
-`protocol_error` and skipped; the session keeps reading.
-
-While a client is live, approvals are forwarded and openmax waits for an
-`approve`; after quit or EOF, pending and later approvals are declined so
-shutdown drains promptly.
-
-Validate a stream against the contract: `openmax --check --stdio` reads JSONL
-on stdin, reports each line, and exits nonzero on any violation.
+Validate a stream: `openmax --check --stdio` reads JSONL on stdin, reports each
+line, and exits nonzero on any violation.
 "#;
 
 const MCP: &str = r#"# MCP servers
@@ -1427,7 +1338,8 @@ mod tests {
     /// contract must still fit under it whole.
     #[test]
     fn every_contract_fits_one_bash_result_whole() {
-        let cap = crate::tools::OutputCaps::default().command_bytes;
+        let cap = crate::tools::OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000)).command_bytes;
+        assert_eq!(cap, 10 * 1024);
         for surface in SURFACES {
             let Some(text) = render(surface) else { continue };
             assert!(text.len() < cap, "--spec {surface} is {} bytes, over the {cap}-byte bash cap", text.len());
@@ -1439,7 +1351,8 @@ mod tests {
     /// pointer to a part that does not render is a dead end mid-task.
     #[test]
     fn every_spec_a_contract_names_renders() {
-        let cap = crate::tools::OutputCaps::default().command_bytes;
+        let cap = crate::tools::OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000)).command_bytes;
+        assert_eq!(cap, 10 * 1024);
         let mut named = Vec::new();
         for surface in SURFACES {
             let Some(text) = render(surface) else { continue };
@@ -1993,6 +1906,11 @@ mod tests {
                 assert!(text.contains(field.as_str()), "stdio spec omits `{ty}.{field}`");
             }
         }
+        let refrozen_line = text
+            .lines()
+            .find(|l| l.starts_with("- `refrozen`"))
+            .expect("stdio spec documents `refrozen`");
+        assert!(!refrozen_line.contains("runs"), "stdio spec must not list non-wire `runs` on `refrozen`: {refrozen_line}");
     }
 
 

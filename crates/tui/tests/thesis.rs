@@ -806,7 +806,13 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // block-aware `grep`, silent post-edit diagnostics, depth-4 `project_map`,
     // and `<shell_metadata>` removes 3,061 net formatted lines, lowering the
     // baseline to 39,435.
-    const BASELINE: usize = 39_435;
+    // Apex v2026.12.6 adds persistent `bash` `cwd`, plain-text multi-file
+    // `edit_file.patch` (unified diff + Codex `apply_patch`), batched
+    // `read_file.files[]` with `ReadCache`, Auto-mode unjailed writes, at-birth
+    // test/build output distillation, `t=0` missing-deliverable disk checks,
+    // per-file edit-doom-loop breaker, and warm-cache executable falsification
+    // gate, raising the baseline to 42,396 (100 lines under the 42,496 ceiling).
+    const BASELINE: usize = 42_396;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
@@ -998,7 +1004,10 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
     // Purging heuristic note tracking and replacing `TurnCompaction` with
     // `EpochController` + `read_cache.mark_epoch_archived()` removes 313
     // formatted lines from `agent.rs`, lowering the baseline to 2,185.
-    const BASELINE: usize = 2_185;
+    // Apex v2026.12.6 wires `ClosingCheck::observe_prompt`, `take_loop_hint`,
+    // and actionable pure-thought cut steering into `agent.rs`, setting the
+    // baseline to 2,209.
+    const BASELINE: usize = 2_209;
     const MARGIN: usize = 27;
     const RATCHET: usize = BASELINE + MARGIN;
     const LOOP: &str = "crates/core/src/agent.rs";
