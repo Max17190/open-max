@@ -3734,10 +3734,17 @@ fn script_has_assertion(interp: &str, code: &str) -> bool {
     let stripped = strip_script_comments_and_strings(interp, code);
     let bytes = stripped.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let has_word = |needle: &str| {
-        stripped
-            .match_indices(needle)
-            .any(|(pos, _)| pos == 0 || !is_ident(bytes[pos - 1]))
+    let has_call = |callee: &str| {
+        stripped.match_indices(callee).any(|(pos, _)| {
+            if pos > 0 && is_ident(bytes[pos - 1]) {
+                return false;
+            }
+            let mut i = pos + callee.len();
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            bytes.get(i) == Some(&b'(')
+        })
     };
     let has_kw_delim = |kw: &str, allow_paren: bool| {
         stripped.match_indices(kw).any(|(pos, _)| {
@@ -3753,10 +3760,10 @@ fn script_has_assertion(interp: &str, code: &str) -> bool {
             has_kw_delim("assert", true)
                 || has_kw_delim("raise", true)
                 || has_nonzero_exit_call(&stripped, "sys.exit")
-                || has_word("pytest.main(")
-                || has_word("pytest.fail(")
-                || has_word("pytest.raises(")
-                || has_word("unittest.main(")
+                || has_call("pytest.main")
+                || has_call("pytest.fail")
+                || has_call("pytest.raises")
+                || has_call("unittest.main")
                 || has_call_with_prefix(&stripped, ".assert", true)
                 || has_call_with_prefix(&stripped, "assert_", false)
                 || has_call_with_prefix(&stripped, "np.testing.assert", false)
@@ -3764,11 +3771,11 @@ fn script_has_assertion(interp: &str, code: &str) -> bool {
                 || has_call_with_prefix(&stripped, "torch.testing.assert", false)
         }
         "node" => {
-            has_word("assert(")
+            has_call("assert")
                 || has_call_with_prefix(&stripped, "assert.", false)
                 || has_nonzero_exit_call(&stripped, "process.exit")
                 || has_kw_delim("throw", true)
-                || has_word("expect(")
+                || has_call("expect")
         }
         "sh" => {
             let has_set_e = stripped.lines().any(|line| {
@@ -10172,7 +10179,7 @@ mod tests {
             "import numpy as np\nnp.testing.assert_allclose([1.0], [1.0])\n",
             "from numpy.testing import assert_allclose\nassert_allclose([1.0], [1.0])\n",
             "import torch\ntorch.testing.assert_close(a, b)\n",
-            "import unittest\nunittest.main()\n",
+            "import unittest\nunittest.main ()\n",
             "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(1, 1)\n",
             "import pytest\npytest.main([])\n",
         ] {
@@ -10187,10 +10194,10 @@ mod tests {
         let verify_js = scratch_dir.join("verify.js");
         for js_body in [
             "const assert = require('assert'); assert.strictEqual(1, 1);\n",
-            "const assert = require('assert'); assert(1 === 1);\n",
+            "const assert = require('assert'); assert (1 === 1);\n",
             "if (1 !== 1) process.exit(1);\n",
             "if (false) throw new Error('bad');\n",
-            "expect(1).toBe(1);\n",
+            "expect (1).toBe(1);\n",
         ] {
             std::fs::write(&verify_js, js_body).unwrap();
             assert_eq!(classify_author_bash(&format!("node {}", verify_js.display())), (false, true, false), "{js_body}");
