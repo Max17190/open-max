@@ -83,7 +83,7 @@ pub(crate) fn batchable_call(
     }
     // Ask needs the serial path so the approval UI runs; Deny stays serial for
     // a single clear error path (batch still handles Deny if it ever arrives).
-    match permissions.evaluate(name, &args) {
+    match crate::tools::evaluate_permissions(permissions, name, &args) {
         PermissionDecision::Ask | PermissionDecision::Deny { .. } => return false,
         PermissionDecision::Allow | PermissionDecision::Default => {}
     }
@@ -175,7 +175,7 @@ pub(crate) async fn execute_readonly_batch(
         // hooks pre → permissions → content gate. approval_mode is skipped
         // because batchable_call excludes mutating tools.
         let mode = *ctx.policy_mode;
-        let pre = ctx.hooks.pre_tool_use(ctx.session_id, name, &args, ctx.project_root, &ctx.cancelled).await;
+        let pre = crate::tools::pre_tool_use_checked(ctx.hooks, ctx.session_id, name, &args, ctx.project_root, &ctx.cancelled).await;
         refresh_approval_policy_canonical(ctx.core, ctx.session_id, ctx.project_root, ctx.canonical_root, ctx.policy_mode, ctx.hooks, ctx.permissions, messages).await;
         if mode != *ctx.policy_mode && !matches!(pre, PreToolResult::Cancelled) {
             // Nothing has executed. Refuse the batch without replaying hooks,
@@ -203,7 +203,7 @@ pub(crate) async fn execute_readonly_batch(
                 }
                 return true;
             }
-            PreToolResult::Allow => match ctx.permissions.evaluate(name, &args) {
+            PreToolResult::Allow => match crate::tools::evaluate_permissions(ctx.permissions, name, &args) {
                 PermissionDecision::Deny { reason } => Some(tools::ToolOutcome::err(reason)),
                 // Ask is excluded from batching (see batchable_call); if it
                 // still lands here outside auto, refuse the batch call.

@@ -999,13 +999,14 @@ impl ReadCache {
         Self::stub_for(&self.root_canon, canon, range)
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
     }
 
-    /// Preserve SHA-256 hashes, structural outlines, and post-edit diff baselines while clearing
-    /// `in_context` line coverage so reads after an epoch fold never falsely emit `[unchanged:]`.
-    #[allow(dead_code)]
+    /// Preserve SHA-256 hashes and structural outlines while clearing
+    /// `in_context` line coverage and `post_edit_base` so reads after an epoch
+    /// fold never falsely emit `[unchanged:]` or elide archived lines.
     pub(crate) fn mark_epoch_archived(&mut self) {
         for entry in self.entries.values_mut() {
             entry.in_context = false;
@@ -1015,11 +1016,11 @@ impl ReadCache {
             entry.outlined_head_end = 0;
             entry.byte_capped_starts.clear();
             entry.seen_requests.clear();
+            entry.post_edit_base = None;
         }
     }
 
     /// Compact summary of read/touched files with `[rev:xxxx]` and key structural spans, bounded by `max_bytes`.
-    #[allow(dead_code)]
     pub(crate) fn outlines_summary(&self, max_bytes: usize) -> String {
         if max_bytes == 0 || self.entries.is_empty() {
             return String::new();
@@ -3260,8 +3261,12 @@ fn collapse_internal_ws(line: &str) -> String {
     out
 }
 
-/// Stage 6: Block-anchor match (unique first+last anchor, >= 3 lines, inner sim >= 0.70).
+/// Stage 6: Block-anchor match (unique first+last anchor, >= 3 lines, interior lines match after
+/// stripping whitespace & inline comments so distinct code/operators/literals are never clobbered).
 fn find_unique_block_anchor_span(content: &str, needle: &str) -> Option<(usize, usize, String, String)> {
+    fn non_ws_tokens(line: &str) -> String {
+        line.chars().filter(|c| !c.is_whitespace()).collect()
+    }
     let (want, hay) = (normalized_lines(needle), normalized_lines(content));
     let m = want.len();
     if m < 3 || m > hay.len() { return None; }
@@ -3271,7 +3276,7 @@ fn find_unique_block_anchor_span(content: &str, needle: &str) -> Option<(usize, 
     let start = starts.next()?;
     if starts.next().is_some() || start + m > hay.len() || hay[start + m - 1].0.trim() != last_t { return None; }
     if !(0..m).all(|k| !want[k].4 || hay[start + k].4) || (0..m).all(|k| hay[start + k].0.trim() == want[k].0.trim()) { return None; }
-    if !(1..m - 1).all(|k| line_similarity(hay[start + k].0, want[k].0) >= 0.70) { return None; }
+    if !(1..m - 1).all(|k| non_ws_tokens(hay[start + k].0) == non_ws_tokens(want[k].0)) { return None; }
     let end = if want[m - 1].4 { hay[start + m - 1].3 } else { hay[start + m - 1].2 };
     Some((hay[start].1, end, common_indent(hay[start..start + m].iter().map(|l| l.0)).into(), common_indent(want.iter().map(|l| l.0)).into()))
 }
@@ -3467,14 +3472,18 @@ fn try_lenient_match(
         return Ok(Some((s, e, match_dominant_line_endings(&reindent_replacement(new_s, &wb, &hb), crlf, lf))));
     }
     if let Some(u_old) = unescape_common(old_s) {
-        let u_new = unescape_common(new_s).unwrap_or_else(|| new_s.to_string());
+        let u_new = if !new_s.contains('\n') {
+            unescape_common(new_s).unwrap_or_else(|| new_s.to_string())
+        } else {
+            new_s.to_string()
+        };
         if let Some((s, e)) = find_exact_or_norm(hay, &u_old) { return Ok(Some((s, e, match_dominant_line_endings(&u_new, crlf, lf)))); }
         if let Some((t_old, t_new)) = trim_boundary_blank_lines(&u_old, &u_new) {
-            if let Some((s, e)) = find_exact_or_norm(hay, &t_old) { return Ok(Some((s, e, match_dominant_line_endings(&t_new, crlf, lf)))); }
+            if let Some((s, e)) = find_unique_normalized_span(hay, &t_old) { return Ok(Some((s, e, match_dominant_line_endings(&t_new, crlf, lf)))); }
         }
     }
     if let Some((t_old, t_new)) = trim_boundary_blank_lines(old_s, new_s) {
-        if let Some((s, e)) = find_exact_or_norm(hay, &t_old) { return Ok(Some((s, e, match_dominant_line_endings(&t_new, crlf, lf)))); }
+        if let Some((s, e)) = find_unique_normalized_span(hay, &t_old) { return Ok(Some((s, e, match_dominant_line_endings(&t_new, crlf, lf)))); }
     }
     Ok(None)
 }
@@ -11286,36 +11295,38 @@ tests/test_e.py::test_e PASSED [100%]\n";
         assert!(s5.ok, "{}", s5.output);
         assert_eq!(std::fs::read_to_string(root.join("src/s5.rs")).unwrap(), "fn f() {\n    let val = 99;\n    return val;\n}\n");
 
-        // Stage 6: block-anchor match (>= 3 lines, unique first+last, inner sim >= 0.70) succeeds; <0.70 fails.
+        // Stage 6: block-anchor match (>= 3 lines, unique first+last, non-ws tokens match) succeeds;
+        // semantically different operators/literals MUST fail so we never silently clobber code!
         std::fs::write(
             root.join("src/s6.rs"),
             "fn process(input: i32) -> i32 {\n    let computed = input * 2 + 1;\n    let adjusted = computed + 5;\n    adjusted\n}\n",
         ).unwrap();
-        let s6_low = edit_file(&root, &json!({
-            "path": "src/s6.rs",
-            "old_string": "fn process(input: i32) -> i32 {\n    completely_unrelated_xyz();\n    another_totally_different();\n    adjusted\n}",
-            "new_string": "fn process(input: i32) -> i32 {\n    input\n}"
-        }));
-        assert!(!s6_low.ok, "inner similarity < 0.70 must fail: {}", s6_low.output);
-        let s6 = edit_file(&root, &json!({
+        let s6_sem_diff = edit_file(&root, &json!({
             "path": "src/s6.rs",
             "old_string": "fn process(input: i32) -> i32 {\n    let computed = input * 2 + 2;\n    let adjusted = computed + 5;\n    adjusted\n}",
+            "new_string": "fn process(input: i32) -> i32 {\n    input\n}"
+        }));
+        assert!(!s6_sem_diff.ok, "semantically different literal/operator must fail: {}", s6_sem_diff.output);
+        let s6 = edit_file(&root, &json!({
+            "path": "src/s6.rs",
+            "old_string": "fn process(input: i32) -> i32 {\n    let computed=input*2+1;\n    let adjusted=computed+5;\n    adjusted\n}",
             "new_string": "fn process(input: i32) -> i32 {\n    input * 3\n}"
         }));
         assert!(s6.ok, "{}", s6.output);
         assert_eq!(std::fs::read_to_string(root.join("src/s6.rs")).unwrap(), "fn process(input: i32) -> i32 {\n    input * 3\n}\n");
 
-        // Stage 7: escape-normalized match (literal \n / \t / \") succeeds uniquely.
+        // Stage 7: escape-normalized match (literal \n / \t / \") preserves real string escapes inside multiline new_string.
         std::fs::write(root.join("src/s7.rs"), "fn hi() {\n\tlet msg = \"ok\";\n}\n").unwrap();
         let s7 = edit_file(&root, &json!({
             "path": "src/s7.rs",
             "old_string": "fn hi() {\\n\\tlet msg = \\\"ok\\\";\\n}",
-            "new_string": "fn hi() {\n\tlet msg = \"done\";\n}"
+            "new_string": "fn hi() {\n\tlet msg = \"done\\n\";\n}"
         }));
         assert!(s7.ok, "{}", s7.output);
-        assert_eq!(std::fs::read_to_string(root.join("src/s7.rs")).unwrap(), "fn hi() {\n\tlet msg = \"done\";\n}\n");
+        assert_eq!(std::fs::read_to_string(root.join("src/s7.rs")).unwrap(), "fn hi() {\n\tlet msg = \"done\\n\";\n}\n");
 
-        // Stage 8 (+ Stage 7 -> Stage 8 fallthrough): stray leading/trailing blank lines in old_string succeed uniquely.
+        // Stage 8 (+ Stage 7 -> Stage 8 fallthrough): stray leading/trailing blank lines succeed on whole lines
+        // and NEVER silently corrupt mid-identifier substrings like `let foobar = 1;`.
         std::fs::write(root.join("src/s8.rs"), "fn a() {}\nfn target() {\n    let k = 1;\n}\nfn z() {}\n").unwrap();
         let s8 = edit_file(&root, &json!({
             "path": "src/s8.rs",
@@ -11331,6 +11342,14 @@ tests/test_e.py::test_e PASSED [100%]\n";
         }));
         assert!(s8_direct.ok, "Stage 8 direct blank-line trim must succeed: {}", s8_direct.output);
         assert_eq!(std::fs::read_to_string(root.join("src/s8.rs")).unwrap(), "fn a() {}\nfn target() {\n    let k = 3;\n}\nfn z() {}\n");
+        std::fs::write(root.join("src/s8_ident.rs"), "let foobar = 1;\n").unwrap();
+        let s8_ident = edit_file(&root, &json!({
+            "path": "src/s8_ident.rs",
+            "old_string": "\nfoo\n",
+            "new_string": "baz"
+        }));
+        assert!(!s8_ident.ok, "Stage 8 must never match bare substring inside identifier: {}", s8_ident.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/s8_ident.rs")).unwrap(), "let foobar = 1;\n");
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -11360,15 +11379,26 @@ tests/test_e.py::test_e PASSED [100%]\n";
             "failed edit_file must invalidate ReadCache immediately (Luna actionlint recovery fix)"
         );
 
-        // 2. Re-read, then archive epoch: in_context clears (next read returns fresh lines),
+        // 2. Re-read, edit (capturing post_edit_base), then archive epoch: both in_context and
+        //    post_edit_base clear so post-fold reads return full verbatim lines (never eliding archived lines),
         //    while SHA-256 / outlines_summary remain preserved!
         let mut r2 = read_file(&root, &full);
         cache.observe("read_file", &full, &mut r2, false);
         assert!(cache.lookup("read_file", &full).is_some());
+        let mut ok_edit = edit_file(&root, &json!({"path": "src/big.rs", "old_string": "pub fn f_50() -> usize { 50 }", "new_string": "pub fn f_50() -> usize { 500 }"}));
+        assert!(ok_edit.ok);
+        cache.observe("edit_file", &json!({"path": "src/big.rs"}), &mut ok_edit, true);
         cache.mark_epoch_archived();
         assert!(
             cache.lookup("read_file", &full).is_none(),
             "mark_epoch_archived must clear in_context so post-fold reads never return [unchanged:]"
+        );
+        let mut r3 = read_file(&root, &full);
+        cache.observe("read_file", &full, &mut r3, false);
+        assert!(
+            !r3.output.contains("unchanged]") && r3.output.contains("pub fn f_1()") && r3.output.contains("pub fn f_100()"),
+            "post-fold read after edit must not elide archived lines via stale post_edit_base: {}",
+            r3.output
         );
         let summary = cache.outlines_summary(2048);
         assert!(summary.contains("src/big.rs [rev:"), "summary must preserve path & rev: {summary}");

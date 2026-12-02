@@ -1,12 +1,13 @@
 //! `--second-look`: OS-grounded clean-skip gate + prefix-forked `CMD_ID` critic.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,
-    fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    io::AsRawFd,
 };
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -123,69 +124,151 @@ impl Drop for SnapGuard {
     }
 }
 
-#[cfg(unix)]
-fn marked_pids(tag: &str) -> Vec<i32> {
-    let env = format!("{MARKER}={tag}");
-    let me = std::process::id() as i32;
-    let flag = open_max_core::execution::LIFELINE_FLAG;
-    let suf = format!("/{me}.groups");
-    let life = |s: &str| s.contains(flag) && s.contains(&suf);
-    #[cfg(target_os = "linux")]
-    return fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let p: i32 = e.file_name().to_str()?.parse().ok().filter(|&p| p != me)?;
-            let b = fs::read(format!("/proc/{p}/environ")).ok()?;
-            b.split(|&c| c == 0)
-                .any(|v| v == env.as_bytes())
-                .then_some(())?;
-            let c = fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
-            (!life(&String::from_utf8_lossy(&c))).then_some(p)
-        })
-        .collect();
-    #[cfg(not(target_os = "linux"))]
-    {
-        let out = Command::new("ps")
-            .args(["axeww", "-o", "pid=,command="])
-            .output();
-        let txt = out.map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into());
-        txt.lines()
-            .filter_map(|l| {
-                let mut ws = l.split_whitespace();
-                let p: i32 = ws.next()?.parse().ok().filter(|&p| p != me)?;
-                (ws.any(|w| w == env) && !life(l)).then_some(p)
-            })
-            .collect()
-    }
+#[derive(Clone)]
+struct ProcMark {
+    tag: String,
+    file: PathBuf,
 }
 
-fn stop_marked(tag: &str) -> Vec<i32> {
-    #[cfg(unix)]
-    {
-        let mut stopped = Vec::new();
-        for r in 0..30 {
-            let pids = marked_pids(tag);
-            if pids.is_empty() {
-                break;
-            }
-            let sig = if r < 5 { libc::SIGTERM } else { libc::SIGKILL };
-            for pid in pids {
-                // SAFETY: signals a descendant carrying this check's env marker.
-                unsafe { libc::kill(pid, sig) };
-                if !stopped.contains(&pid) {
-                    stopped.push(pid);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        stopped
+impl ProcMark {
+    fn new(tag: String, file: PathBuf) -> Self {
+        Self { tag, file }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tag;
-        Vec::new()
+
+    fn hold(&self) -> Option<File> {
+        std::env::set_var(MARKER, &self.tag);
+        if let Some(p) = self.file.parent() {
+            let _ = ensure_private_dir(p);
+        }
+        #[cfg(unix)]
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&self.file)
+            .ok()?;
+        #[cfg(not(unix))]
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)
+            .ok()?;
+        #[cfg(unix)]
+        // SAFETY: clears FD_CLOEXEC on our own descriptor so children inherit it across exec/setsid.
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0);
+        }
+        Some(file)
+    }
+
+    fn release(held: Option<File>) {
+        drop(held);
+        std::env::remove_var(MARKER);
+    }
+
+    #[cfg(unix)]
+    fn pids(&self) -> Vec<i32> {
+        let env = format!("{MARKER}={}", self.tag);
+        let me = std::process::id() as i32;
+        let flag = open_max_core::execution::LIFELINE_FLAG;
+        let suf = format!("/{me}.groups");
+        let life = |s: &str| s.contains(flag) && s.contains(&suf);
+        let raw: Vec<i32> = if cfg!(target_os = "linux") {
+            let canonical = fs::canonicalize(&self.file).unwrap_or_else(|_| self.file.clone());
+            let deleted = OsString::from(format!("{} (deleted)", canonical.display()));
+            fs::read_dir("/proc")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let p: i32 = e.file_name().to_str()?.parse().ok().filter(|&p| p != me)?;
+                    let env_hit = fs::read(format!("/proc/{p}/environ"))
+                        .is_ok_and(|b| b.split(|&c| c == 0).any(|v| v == env.as_bytes()));
+                    let fd_hit = !env_hit
+                        && fs::read_dir(format!("/proc/{p}/fd"))
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|fd| {
+                                fs::read_link(fd.path()).is_ok_and(|t| {
+                                    t == self.file || t == canonical || t.as_os_str() == deleted
+                                })
+                            });
+                    if !(env_hit || fd_hit) {
+                        return None;
+                    }
+                    let c = fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
+                    (!life(&String::from_utf8_lossy(&c))).then_some(p)
+                })
+                .collect()
+        } else {
+            let lines = |prog: &str, args: &[&OsStr]| -> Vec<String> {
+                Command::new(prog)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .map_or_else(
+                        |_| Vec::new(),
+                        |o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .map(str::to_string)
+                            .collect()
+                    })
+            };
+            let shown = lines(
+                "ps",
+                &[
+                    "axeww".as_ref(),
+                    "-o".as_ref(),
+                    "pid=".as_ref(),
+                    "-o".as_ref(),
+                    "command=".as_ref(),
+                ],
+            )
+            .into_iter()
+            .filter_map(|l| {
+                let mut ws = l.split_whitespace();
+                let p: i32 = ws.next()?.parse().ok()?;
+                (ws.any(|w| w == env) && !life(&l)).then_some(p)
+            });
+            let holding = lines("lsof", &["-t".as_ref(), "--".as_ref(), self.file.as_os_str()])
+                .into_iter()
+                .filter_map(|l| l.trim().parse::<i32>().ok());
+            shown.chain(holding).filter(|&p| p != me).collect()
+        };
+        let mut pids = raw;
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn stop(&self) -> Vec<i32> {
+        #[cfg(unix)]
+        {
+            let mut stopped = Vec::new();
+            for r in 0..30 {
+                let pids = self.pids();
+                if pids.is_empty() {
+                    break;
+                }
+                let sig = if r < 5 { libc::SIGTERM } else { libc::SIGKILL };
+                for pid in pids {
+                    // SAFETY: signals a descendant carrying this check's env or inherited marker fd.
+                    unsafe { libc::kill(pid, sig) };
+                    if !stopped.contains(&pid) {
+                        stopped.push(pid);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            stopped
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
     }
 }
 
@@ -207,20 +290,65 @@ impl CleanSkipAudit {
     }
 }
 
-fn is_mutating_bash(cmd: &str) -> bool {
-    let s = cmd.trim();
-    let redir = s.match_indices('>').any(|(i, _)| {
-        let a = s[i + 1..].trim_start_matches('>').trim_start();
-        !a.starts_with('&') && !a.starts_with("/dev/null")
+fn bash_segments(cmd: &str) -> Vec<&str> {
+    cmd.split([';', '\n', '|', '&'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .collect()
+}
+
+fn seg_command_words(seg: &str) -> (&str, &str) {
+    let mut ws = seg.split_whitespace().skip_while(|w| {
+        matches!(*w, "env" | "command" | "sudo")
+            || w.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
     });
-    let base = s
-        .split_whitespace()
+    let base = ws
         .next()
         .unwrap_or("")
         .rsplit('/')
         .next()
         .unwrap_or("");
-    redir || has_word(MUTATE, base) || (base == "sed" && s.contains(" -i"))
+    let sub = ws.find(|w| !w.starts_with('-')).unwrap_or("");
+    (base, sub)
+}
+
+fn is_mutating_bash(cmd: &str) -> bool {
+    let s = cmd.trim();
+    let redir = s.contains("<<")
+        || s.match_indices('>').any(|(i, _)| {
+            let a = s[i + 1..].trim_start_matches('>').trim_start();
+            !a.starts_with('&') && !a.starts_with("/dev/null")
+        });
+    if redir {
+        return true;
+    }
+    bash_segments(s).into_iter().any(|seg| {
+        let (base, sub) = seg_command_words(seg);
+        has_word(MUTATE, base)
+            || (base == "sed" && (seg.contains(" -i") || seg.contains("--in-place")))
+            || (base == "git" && has_word("apply checkout reset clean mv rm restore add commit", sub))
+    })
+}
+
+fn is_passive_segment(seg: &str) -> bool {
+    let (b, sub) = seg_command_words(seg);
+    if b.is_empty() {
+        return true;
+    }
+    if b == "git" {
+        return has_word("status diff log show branch rev-parse", sub);
+    }
+    if b == "find" {
+        return !seg
+            .split_whitespace()
+            .any(|w| matches!(w, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete"));
+    }
+    if b == "sed" {
+        return seg.split_whitespace().any(|w| matches!(w, "-n" | "--quiet" | "--silent"));
+    }
+    has_word(PASSIVE, b)
 }
 
 fn is_unmasked_verification_bash(cmd: &str) -> bool {
@@ -228,7 +356,7 @@ fn is_unmasked_verification_bash(cmd: &str) -> bool {
     let bad = ["|| true", "|| :", "|| exit 0", "; true", "; :"];
     let masked =
         bad.iter().any(|m| norm.contains(m)) || norm.ends_with("||true") || norm.ends_with("||:");
-    if norm.is_empty() || is_mutating_bash(&norm) || masked {
+    if norm.is_empty() || is_mutating_bash(cmd) || masked {
         return false;
     }
     if !norm.contains("pipefail") {
@@ -241,16 +369,8 @@ fn is_unmasked_verification_bash(cmd: &str) -> bool {
             }
         }
     }
-    if !norm.contains(['&', '|', ';']) && !cmd.contains('\n') {
-        let mut w = norm.split_whitespace();
-        let b = w.next().unwrap_or("").rsplit('/').next().unwrap_or("");
-        let sub = w.next().unwrap_or("");
-        let ro_git = b == "git" && has_word("status diff log show branch rev-parse", sub);
-        if ro_git || has_word(PASSIVE, b) {
-            return false;
-        }
-    }
-    true
+    let segs = bash_segments(cmd);
+    !segs.is_empty() && !segs.into_iter().all(is_passive_segment)
 }
 
 fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAudit {
@@ -482,10 +602,18 @@ fn summarize_author_changes(
     (touched.into_iter().collect(), stat)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SavedEntry {
+    Missing,
+    File(u32),
+    Symlink(PathBuf),
+    Dir,
+}
+
 struct WorkspaceSnapshot {
     copy: PathBuf,
     head: Option<Option<String>>,
-    entries: BTreeMap<PathBuf, Option<u32>>,
+    entries: BTreeMap<PathBuf, SavedEntry>,
     dirs: BTreeSet<PathBuf>,
     complete: bool,
 }
@@ -500,14 +628,19 @@ impl WorkspaceSnapshot {
         ensure_private_dir(&copy).map_err(|e| format!("snapshot dir: {e}"))?;
         let (mut entries, mut dirs, mut head, mut complete) =
             (BTreeMap::new(), BTreeSet::new(), None, false);
-        let save = |rel: &Path| -> Result<Option<u32>, String> {
+        let save = |rel: &Path| -> Result<SavedEntry, String> {
             match fs::symlink_metadata(root.join(rel)) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    let target = fs::read_link(root.join(rel)).map_err(|e| e.to_string())?;
+                    Ok(SavedEntry::Symlink(target))
+                }
                 Ok(m) if m.is_file() => {
                     copy_file_mode(&root.join(rel), &copy.join(rel), 0o600)
                         .map_err(|e| e.to_string())?;
-                    Ok(Some(mode(&m)))
+                    Ok(SavedEntry::File(mode(&m)))
                 }
-                _ => Ok(None),
+                Ok(m) if m.is_dir() => Ok(SavedEntry::Dir),
+                _ => Ok(SavedEntry::Missing),
             }
         };
         if is_git_root(root) {
@@ -523,7 +656,8 @@ impl WorkspaceSnapshot {
                 if entries.contains_key(&rel) {
                     continue;
                 }
-                let sz = fs::symlink_metadata(root.join(&rel)).map_or(0, |m| m.len());
+                let sz = fs::symlink_metadata(root.join(&rel))
+                    .map_or(0, |m| if m.is_file() { m.len() } else { 0 });
                 if sz <= rem {
                     rem -= sz;
                     entries.insert(rel.clone(), save(&rel)?);
@@ -603,8 +737,10 @@ impl WorkspaceSnapshot {
         for (rel, saved) in &self.entries {
             let (abs, lbl) = (root.join(rel), rel.display().to_string());
             match saved {
-                None if fs::symlink_metadata(&abs).is_ok() => rec(remove_path(&abs), lbl),
-                Some(m) => {
+                SavedEntry::Missing if fs::symlink_metadata(&abs).is_ok() => {
+                    rec(remove_path(&abs), lbl)
+                }
+                SavedEntry::File(m) => {
                     let bak = self.copy.join(rel);
                     let same =
                         fs::symlink_metadata(&abs).is_ok_and(|c| c.is_file() && mode(&c) == *m);
@@ -613,15 +749,32 @@ impl WorkspaceSnapshot {
                         rec(copy_file_mode(&bak, &abs, *m).is_ok(), lbl);
                     }
                 }
-                None => {}
+                SavedEntry::Symlink(target) => {
+                    let same = fs::symlink_metadata(&abs)
+                        .is_ok_and(|c| c.file_type().is_symlink())
+                        && fs::read_link(&abs).ok().as_ref() == Some(target);
+                    if !same {
+                        remove_path(&abs);
+                        if let Some(p) = abs.parent() {
+                            let _ = fs::create_dir_all(p);
+                        }
+                        #[cfg(unix)]
+                        let ok = symlink(target, &abs).is_ok();
+                        #[cfg(not(unix))]
+                        let ok = false;
+                        rec(ok, lbl);
+                    }
+                }
+                SavedEntry::Dir | SavedEntry::Missing => {}
             }
         }
         (fixed.into_iter().collect(), failed)
     }
 
     fn non_empty_files(&self) -> Vec<PathBuf> {
-        let ok = |(p, e): (&PathBuf, &Option<u32>)| {
-            e.is_some() && fs::symlink_metadata(self.copy.join(p)).is_ok_and(|m| m.len() > 0)
+        let ok = |(p, e): (&PathBuf, &SavedEntry)| {
+            matches!(e, SavedEntry::File(_))
+                && fs::symlink_metadata(self.copy.join(p)).is_ok_and(|m| m.len() > 0)
         };
         self.entries
             .iter()
@@ -852,7 +1005,7 @@ fn verify_objections(
     (kept, verdicts)
 }
 
-async fn allowed(core: &Core, p: &Path, sess: &str, cmd: &str, tag: &str, q: &Notify) -> bool {
+async fn allowed(core: &Core, p: &Path, sess: &str, cmd: &str, mark: &ProcMark, q: &Notify) -> bool {
     core.refresh_saved_approval_modes();
     let args = json!({ "command": cmd });
     let perm = Permissions::discover_for_mode(p, &core.data_dir, ApprovalMode::Auto);
@@ -864,13 +1017,13 @@ async fn allowed(core: &Core, p: &Path, sess: &str, cmd: &str, tag: &str, q: &No
         return false;
     }
     let cancel = Arc::new(CancelToken::default());
-    std::env::set_var(MARKER, tag);
+    let held = mark.hold();
     let h = hooks::Hooks::discover_for_mode(p, &core.data_dir, ApprovalMode::Auto);
     let res = tokio::select! {
         r = h.pre_tool_use(sess, "bash", &args, p, &cancel) => Some(r),
         () = q.notified() => { cancel.cancel(); None }
     };
-    std::env::remove_var(MARKER);
+    ProcMark::release(held);
     core.refresh_saved_approval_modes();
     !crate::signalled()
         && core.approval_mode(p) == ApprovalMode::Auto
@@ -880,7 +1033,7 @@ async fn allowed(core: &Core, p: &Path, sess: &str, cmd: &str, tag: &str, q: &No
 async fn rerun_cmd(
     p: &Path,
     command: &str,
-    tag: &str,
+    mark: &ProcMark,
     q: &Notify,
 ) -> Option<(bool, Option<i32>, String)> {
     let sh = if Path::new("/bin/bash").is_file() {
@@ -888,20 +1041,23 @@ async fn rerun_cmd(
     } else {
         "bash"
     };
+    let held = mark.hold();
     let mut cmd = tokio::process::Command::new(sh);
     cmd.args(["-c", command]).current_dir(p).kill_on_drop(true);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd.envs([
-        (MARKER, tag),
+        (MARKER, mark.tag.as_str()),
         ("OPENMAX_SESSION", "1"),
         ("GIT_TERMINAL_PROMPT", "0"),
     ]);
     cmd.env_remove("OPENMAX_HUMAN_ATTEST");
     #[cfg(unix)]
     cmd.process_group(0);
-    let child = cmd.spawn().ok()?;
+    let child = cmd.spawn().ok();
+    ProcMark::release(held);
+    let child = child?;
     let pid = child.id();
     let res = tokio::select! {
         out = child.wait_with_output() => out.ok(),
@@ -1013,13 +1169,13 @@ fn read_events(core: &Core, sid: &str) -> String {
 }
 
 async fn stop_restore(
-    tag: &str,
+    mark: &ProcMark,
     r: &Path,
     s: &Arc<WorkspaceSnapshot>,
     sk: &[PathBuf],
 ) -> (Vec<i32>, Vec<String>, Vec<String>) {
-    let (t, r, s, sk) = (tag.to_string(), r.to_path_buf(), s.clone(), sk.to_vec());
-    let (p, (fx, fl)) = tokio::task::spawn_blocking(move || (stop_marked(&t), s.restore(&r, &sk)))
+    let (m, r, s, sk) = (mark.clone(), r.to_path_buf(), s.clone(), sk.to_vec());
+    let (p, (fx, fl)) = tokio::task::spawn_blocking(move || (m.stop(), s.restore(&r, &sk)))
         .await
         .unwrap_or_default();
     (p, fx, fl)
@@ -1053,6 +1209,11 @@ async fn run_inner(
         core.data_dir.join("checks").join(&id),
         format!("{id}-author"),
     );
+    let tmp_dir = checks_tmp.join(&id);
+    let cmark = ProcMark::new(id.clone(), kept.join("checker.mark"));
+    let amark = ProcMark::new(atag.clone(), kept.join("author.mark"));
+    let _cmark_guard = SnapGuard(Some(cmark.file.clone()));
+    let _amark_guard = SnapGuard(Some(amark.file.clone()));
     let finish = |c: i32, rec: Option<&Value>| {
         if let Some(r) = rec {
             save_record(&kept, r);
@@ -1075,12 +1236,10 @@ async fn run_inner(
         None
     };
 
-    if start.is_some() {
-        std::env::set_var(MARKER, &atag);
-    }
+    let a_held = if start.is_some() { amark.hold() } else { None };
     let mut author = None;
     let code = run_session(&core, &mut rx, &args, Some(&mut author)).await;
-    std::env::remove_var(MARKER);
+    ProcMark::release(a_held);
     let (Some(author), true) = (author, code == 0 && !crate::signalled()) else {
         return code;
     };
@@ -1144,7 +1303,7 @@ async fn run_inner(
         None => return finish(code, None),
     };
 
-    let _ = ensure_private_dir(&checks_tmp.join(&id));
+    let _ = ensure_private_dir(&tmp_dir);
     let budget = checker_token_budget(out_toks);
     let task = templates::expand_user_input(&core.data_dir, &project, &args.prompts.concat());
     let prompt = format_checker_prompt(forked.is_none().then_some(task.as_str()), &paths, &stat);
@@ -1155,7 +1314,7 @@ async fn run_inner(
     let k = kept.display();
     eprintln!("openmax: check: a new session checks the work; the harness's record is in {k}");
 
-    std::env::set_var(MARKER, &id);
+    let c_held = cmark.hold();
     let mut cid = forked.clone();
     let effort = {
         let eff = resolve_checker_effort(&core, args.check_options.effort);
@@ -1164,20 +1323,20 @@ async fn run_inner(
         run_session(&core, &mut rx, &cfg, Some(&mut cid)).await;
         g.eff
     };
-    std::env::remove_var(MARKER);
+    ProcMark::release(c_held);
     if let Some(e) = effort {
         rec["checker_effort"] = json!(e.as_str());
     }
     if let Some(sid) = cid.as_deref().filter(|s| core.is_running(s)) {
         core.cancel(sid);
-        let t = id.clone();
-        let _ = tokio::task::spawn_blocking(move || stop_marked(&t)).await;
+        let m = cmark.clone();
+        let _ = tokio::task::spawn_blocking(move || m.stop()).await;
         while core.is_running(sid) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
-    let (stopped, fixed, failed) = stop_restore(&id, &project, &snap, &skip).await;
+    let (stopped, fixed, failed) = stop_restore(&cmark, &project, &snap, &skip).await;
     if !failed.is_empty() {
         snap_guard.0 = None;
     }
@@ -1220,13 +1379,13 @@ async fn run_inner(
     if !fixed.is_empty() && !verified.is_empty() {
         let mut confirmed = Vec::new();
         for (mut cmd, reason) in verified {
-            let ok = allowed(&core, &project, &author, &cmd.command, &id, &args.quit).await;
+            let ok = allowed(&core, &project, &author, &cmd.command, &cmark, &args.quit).await;
             let res = if ok {
-                rerun_cmd(&project, &cmd.command, &id, &args.quit).await
+                rerun_cmd(&project, &cmd.command, &cmark, &args.quit).await
             } else {
                 None
             };
-            let _ = stop_restore(&id, &project, &snap, &skip).await;
+            let _ = stop_restore(&cmark, &project, &snap, &skip).await;
             if let Some((false, ec, tail)) = res {
                 (cmd.exit_code, cmd.output_tail) = (ec, tail);
                 confirmed.push((cmd, reason));
@@ -1274,7 +1433,7 @@ async fn run_inner(
     rec["handed_back"] = json!(hb_prompt);
 
     let mut spool = OutputSpool::create(kept.join("handback-stdout.spool")).ok();
-    std::env::set_var(MARKER, &atag);
+    let hb_held = amark.hold();
     let (hb_code, spent) = {
         let g = SettingsGuard::enter(&core, 8, 16_384, None);
         let hb = turn(&args, hb_prompt, Some(author.clone()), false);
@@ -1284,7 +1443,7 @@ async fn run_inner(
         };
         (c, g.spent.load(Ordering::Relaxed))
     };
-    std::env::remove_var(MARKER);
+    ProcMark::release(hb_held);
     if spent > 0 {
         rec["handback_output_tokens"] = json!(spent);
     }
@@ -1295,12 +1454,12 @@ async fn run_inner(
     let (mut passed, mut rows) = (0usize, Vec::new());
     if hb_code == 0 || hb_code == 4 {
         for (c, _) in &verified {
-            let ok = allowed(&core, &project, &author, &c.command, &id, &args.quit).await
-                && rerun_cmd(&project, &c.command, &id, &args.quit)
+            let ok = allowed(&core, &project, &author, &c.command, &cmark, &args.quit).await
+                && rerun_cmd(&project, &c.command, &cmark, &args.quit)
                     .await
                     .is_some_and(|(p, _, _)| p);
-            let t = id.clone();
-            let _ = tokio::task::spawn_blocking(move || stop_marked(&t)).await;
+            let m = cmark.clone();
+            let _ = tokio::task::spawn_blocking(move || m.stop()).await;
             passed += usize::from(ok);
             rows.push(
                 json!({ "cmd_id": format!("CMD_{}", c.id), "command": c.command, "passes": ok }),
@@ -1318,7 +1477,7 @@ async fn run_inner(
     }
     if rollback {
         let reason = if dead { "dead_tree" } else { "handback_error" };
-        let (_, _, rfail) = stop_restore(&atag, &project, &snap, &skip).await;
+        let (_, _, rfail) = stop_restore(&amark, &project, &snap, &skip).await;
         if !rfail.is_empty() {
             snap_guard.0 = None;
             rec["handback_restore_failed"] = json!(rfail);
@@ -2164,11 +2323,10 @@ mod tests {
     async fn rerun_cmd_captures_pass_and_fail_exit_codes() {
         let dir = temp_dir("rerun");
         let quit = Notify::new();
-        let (ok, code, out) = rerun_cmd(&dir, "echo hi_ok", "test-rerun", &quit)
-            .await
-            .unwrap();
+        let mark = ProcMark::new("test-rerun".into(), dir.join(".rerun.mark"));
+        let (ok, code, out) = rerun_cmd(&dir, "echo hi_ok", &mark, &quit).await.unwrap();
         assert!(ok && code == Some(0) && out.contains("hi_ok"));
-        let (ok2, code2, out2) = rerun_cmd(&dir, "echo fail_msg >&2; exit 7", "test-rerun", &quit)
+        let (ok2, code2, out2) = rerun_cmd(&dir, "echo fail_msg >&2; exit 7", &mark, &quit)
             .await
             .unwrap();
         assert!(!ok2 && code2 == Some(7) && out2.contains("fail_msg"));
@@ -2188,5 +2346,37 @@ mod tests {
         assert_eq!(snap.non_empty_files(), vec![PathBuf::from("full.txt")]);
         let _ = fs::remove_dir_all(&snap_dir);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_snapshot_preserves_author_symlinks_and_dirs_on_restore() {
+        let dir = temp_dir("symlink-preserve");
+        let snap_dir = dir.parent().unwrap().join(format!(
+            "{}-snap",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        fs::write(dir.join("target.txt"), "hello").unwrap();
+        symlink("target.txt", dir.join("link.txt")).unwrap();
+        let snap = WorkspaceSnapshot::capture(&dir, &[], &[], snap_dir.clone()).unwrap();
+        let (fixed, failed) = snap.restore(&dir, &[]);
+        assert!(fixed.is_empty() && failed.is_empty(), "unchanged symlink must not be deleted or flagged: {fixed:?} {failed:?}");
+        assert_eq!(fs::read_link(dir.join("link.txt")).unwrap(), PathBuf::from("target.txt"));
+        fs::remove_file(dir.join("link.txt")).unwrap();
+        let (fixed2, failed2) = snap.restore(&dir, &[]);
+        assert!(failed2.is_empty() && fixed2.iter().any(|p| p == "link.txt"), "{fixed2:?} {failed2:?}");
+        assert_eq!(fs::read_link(dir.join("link.txt")).unwrap(), PathBuf::from("target.txt"));
+        let _ = fs::remove_dir_all(&snap_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_skip_rejects_compound_passive_and_compound_mutating_bash() {
+        assert!(!is_unmasked_verification_bash("git status && git diff --stat"));
+        assert!(!is_unmasked_verification_bash("ls && cat out.txt"));
+        assert!(is_mutating_bash("cd sub && rm -f foo.rs"));
+        assert!(is_mutating_bash("cd sub && sed -i 's/a/b/' x.rs"));
+        assert!(!is_unmasked_verification_bash("cd sub && rm -f foo.rs"));
+        assert!(is_unmasked_verification_bash("cd sub && cargo test"));
     }
 }

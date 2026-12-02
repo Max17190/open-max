@@ -376,7 +376,26 @@ fn normalize_rel(root: &Path, path: &str) -> Option<String> {
 }
 
 fn is_meta(rel: &str) -> bool {
-    matches!(rel.split('/').next(), Some(".openmax" | ".agents" | ".git"))
+    rel.split('/').any(|c| {
+        matches!(
+            c,
+            ".openmax"
+                | ".agents"
+                | ".git"
+                | "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+                | ".venv"
+                | "venv"
+                | "target"
+                | "node_modules"
+                | "build"
+                | "dist"
+                | ".coverage"
+        )
+    }) || rel.ends_with(".pyc")
+        || rel.ends_with(".pyo")
 }
 fn is_scratch(p: &str) -> bool {
     p.starts_with("/tmp/openmax-scratch/") || p == "/tmp/openmax-scratch"
@@ -424,10 +443,9 @@ fn snapshot_ws(
         let mut stack = vec![(root.to_path_buf(), 0u8)];
         while let Some((dir, depth)) = stack.pop() {
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                if matches!(
-                    e.file_name().to_string_lossy().as_ref(),
-                    ".git" | ".openmax" | ".agents" | "target" | "node_modules"
-                ) {
+                let name = e.file_name();
+                let name_s = name.to_string_lossy();
+                if is_meta(&name_s) {
                     continue;
                 }
                 let Ok(ft) = e.file_type() else { continue };
@@ -531,6 +549,7 @@ struct ClosingState {
     asked_cycle: Option<u32>,
     asked_failure: bool,
     asked_daemon: bool,
+    emitted_count: u8,
     edited_after_bash: bool,
     last_bash_failed: bool,
     had_passing_bash: bool,
@@ -735,7 +754,7 @@ impl<'a> ClosingCheck<'a> {
         env: Option<&str>,
     ) -> Option<String> {
         let chk = env.is_some_and(|v| !v.is_empty() && !v.ends_with("-author"));
-        if ro || chk || self.st.executed_rounds < 3 || iter + 1 >= max {
+        if ro || chk || self.st.executed_rounds < 3 || iter + 1 >= max || self.st.emitted_count >= 2 {
             return None;
         }
         let s = &mut self.st;
@@ -766,6 +785,7 @@ impl<'a> ClosingCheck<'a> {
         };
         if note.is_some() {
             (s.asked_cycle, s.asked_failure, s.asked_daemon) = (Some(s.edit_cycle), true, true);
+            s.emitted_count = s.emitted_count.saturating_add(1);
         }
         note
     }
@@ -2303,6 +2323,52 @@ mod tests {
             cc.note_if_due_with_env(3, 20, false, None).as_deref(),
             Some(UNVERIFIED_EDIT_NOTE)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_check_ignores_test_cache_artifacts_and_caps_per_turn_nudges() {
+        let dir = temp_ws("cache-cap");
+        std::fs::write(dir.join("app.py"), "print(1)\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc, 3);
+        let pre = cc.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        std::fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        std::fs::write(dir.join("__pycache__/app.cpython-312.pyc"), b"pyc").unwrap();
+        std::fs::create_dir_all(dir.join(".pytest_cache")).unwrap();
+        std::fs::write(dir.join(".pytest_cache/README.md"), "cache").unwrap();
+        std::fs::write(dir.join(".coverage"), "cov").unwrap();
+        let changed = cc.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "1 passed",
+            pre,
+        );
+        assert!(!changed, "test-runner cache dirs must not look like workspace edits");
+        assert!(cc.note_if_due_with_env(3, 20, false, None).is_none());
+
+        for i in 1..=3 {
+            std::fs::write(dir.join("app.py"), format!("print({i})\n")).unwrap();
+            cc.record(
+                "write_file",
+                &serde_json::json!({"path": "app.py"}),
+                true,
+                true,
+                "wrote app.py",
+                None,
+            );
+            let got = cc.note_if_due_with_env(3 + i, 20, false, None);
+            if i <= 2 {
+                assert_eq!(got.as_deref(), Some(UNVERIFIED_EDIT_NOTE));
+            } else {
+                assert!(
+                    got.is_none(),
+                    "ClosingCheck must cap at 2 nudges per turn: {got:?}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
