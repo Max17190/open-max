@@ -20,12 +20,13 @@ const MAX_GREP_PER_FILE: usize = 8;
 const MAX_GREP_BYTES: usize = 8 * 1024;
 const MAX_GREP_CONTEXT: usize = 5;
 const MAX_GREP_CONTEXT_CLAMP_HITS: usize = 15;
-const MAX_OUTPUT_BYTES: usize = 12 * 1024;
-const MAX_WINDOW_OUTPUT_BYTES: usize = 14 * 1024;
+const MAX_OUTPUT_BYTES: usize = 8 * 1024;
+const MAX_WINDOW_OUTPUT_BYTES: usize = 10 * 1024;
+const MAX_VERIFY_OUTPUT_BYTES: usize = 4 * 1024;
 const PREVIEW_DIVISOR: usize = 4;
 const HEAD_SHARE_DIVISOR: usize = 4;
 const DEFAULT_READ_LINES: usize = 500;
-const LARGE_WINDOW_READ_LINES: usize = 800;
+const LARGE_WINDOW_READ_LINES: usize = 600;
 const MAX_READ_LINES: usize = 1_500;
 const OUTLINE_HEAD_LINES: usize = 180;
 const OUTLINE_MAX_BYTES: usize = 3 * 1024;
@@ -33,8 +34,9 @@ const OUTLINE_MAX_ENTRIES: usize = 80;
 const GREP_SPARSE_MAX_HITS: usize = 5;
 const GREP_SPARSE_MAX_FILES: usize = 3;
 const GREP_BLOCK_MAX_LINES: usize = 35;
-const MAX_READ_BYTES: usize = 16_000;
-const MAX_LARGE_WINDOW_READ_BYTES: usize = 32_000;
+const MAX_READ_BYTES: usize = 16_384;
+const MAX_BATCH_READ_BYTES: usize = 24_576;
+const MAX_LARGE_WINDOW_READ_BYTES: usize = 24_576;
 const LARGE_WINDOW_READ_THRESHOLD: usize = 128_000;
 const MAX_DIR_ENTRIES: usize = 200;
 const MAX_LIST_DIR_BYTES: usize = 8 * 1024;
@@ -45,6 +47,7 @@ pub struct OutputCaps {
     pub command_bytes: usize,
     pub(crate) explicit_output_bytes: Option<usize>,
     pub(crate) large_window: bool,
+    pub(crate) allow_outside_root: bool,
     pub images: bool,
     pub idle_watch: IdleWatch,
 }
@@ -55,6 +58,7 @@ impl Default for OutputCaps {
             command_bytes: MAX_OUTPUT_BYTES,
             explicit_output_bytes: None,
             large_window: false,
+            allow_outside_root: false,
             images: false,
             idle_watch: IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(DEFAULT_STUCK_IDLE_SECS)),
         }
@@ -75,12 +79,16 @@ impl OutputCaps {
             Some(0) => IdleWatch::Off,
             Some(secs) => IdleWatch::AfterIdle(Duration::from_secs(secs.max(MIN_STUCK_SECS))),
         };
-        Self { command_bytes, explicit_output_bytes, large_window, images: settings.image_input == Some(true), idle_watch }
+        Self { command_bytes, explicit_output_bytes, large_window, allow_outside_root: false, images: settings.image_input == Some(true), idle_watch }
     }
 
     pub(crate) fn read_bytes(self) -> usize {
         let cap = if self.large_window { MAX_LARGE_WINDOW_READ_BYTES } else { MAX_READ_BYTES };
         self.explicit_output_bytes.map_or(cap, |b| b.min(cap))
+    }
+
+    pub(crate) fn batch_read_bytes(self) -> usize {
+        self.explicit_output_bytes.map_or(MAX_BATCH_READ_BYTES, |b| b.min(MAX_BATCH_READ_BYTES))
     }
 
     pub(crate) fn default_read_lines(self) -> usize {
@@ -204,7 +212,7 @@ fn with_canonical_path_key(args: &Value) -> Cow<'_, Value> {
 
 fn parse_edit_file_entries(args: &Value) -> Result<Vec<Value>, String> {
     if args["files"].is_null() { return Ok(vec![args.clone()]); }
-    let bad = || "files must be a non-empty list of {path, edits} objects".to_string();
+    let bad = || "files must be a non-empty list of {path, edits|content} objects".to_string();
     let items: Vec<Value> = match &args["files"] {
         Value::Array(arr) => arr.clone(),
         Value::String(text) => serde_json::from_str(text).map_err(|_| bad())?,
@@ -213,8 +221,29 @@ fn parse_edit_file_entries(args: &Value) -> Result<Vec<Value>, String> {
     let mut entries = Vec::with_capacity(items.len() + 1);
     if file_path_arg(args).is_some() { entries.push(args.clone()); }
     for (i, item) in items.into_iter().enumerate() {
-        if !item.is_object() { return Err(format!("files[{i}] must be an object with path and edits")); }
+        if !item.is_object() { return Err(format!("files[{i}] must be an object with path and edits or content")); }
         entries.push(item);
+    }
+    if entries.is_empty() { return Err(bad()); }
+    Ok(entries)
+}
+
+fn parse_read_file_entries(args: &Value) -> Result<Vec<Value>, String> {
+    if args["files"].is_null() { return Ok(vec![args.clone()]); }
+    let bad = || "files must be a non-empty list of {path, offset?, limit?, ranges?} objects".to_string();
+    let items: Vec<Value> = match &args["files"] {
+        Value::Array(arr) => arr.clone(),
+        Value::String(text) => serde_json::from_str(text).map_err(|_| bad())?,
+        _ => return Err(bad()),
+    };
+    let mut entries = Vec::with_capacity(items.len() + 1);
+    if file_path_arg(args).is_some() { entries.push(args.clone()); }
+    for (i, item) in items.into_iter().enumerate() {
+        match item {
+            Value::Object(_) => entries.push(item),
+            Value::String(s) if !s.trim().is_empty() => entries.push(json!({"path": s})),
+            _ => return Err(format!("files[{i}] must be an object with path")),
+        }
     }
     if entries.is_empty() { return Err(bad()); }
     Ok(entries)
@@ -228,6 +257,34 @@ pub(crate) fn edit_target_paths(args: &Value) -> Vec<String> {
         _ => None,
     };
     if let Some(items) = items { paths.extend(items.iter().filter_map(file_path_arg).map(str::to_string)); }
+    if let Some(patch_text) = args.get("patch").and_then(Value::as_str) {
+        if let Ok(ops) = parse_patch(patch_text) {
+            for op in ops {
+                for (p, _) in op.target_paths_with_write_flag() {
+                    if !paths.iter().any(|x| x == p) {
+                        paths.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn read_target_paths(args: &Value) -> Vec<String> {
+    let mut paths: Vec<String> = file_path_arg(args).map(str::to_string).into_iter().collect();
+    let items: Option<Vec<Value>> = match &args["files"] {
+        Value::Array(a) => Some(a.clone()),
+        Value::String(t) => serde_json::from_str(t).ok(),
+        _ => None,
+    };
+    if let Some(items) = items {
+        for item in &items {
+            if let Some(p) = file_path_arg(item).or_else(|| item.as_str().filter(|s| !s.trim().is_empty())) {
+                paths.push(p.to_string());
+            }
+        }
+    }
     paths
 }
 
@@ -245,33 +302,76 @@ fn combine_permission(a: crate::permissions::PermissionDecision, b: crate::permi
     if rank(&b) > rank(&a) { b } else { a }
 }
 
-pub(crate) fn evaluate_permissions(permissions: &crate::permissions::TurnPermissions, name: &str, args: &Value) -> crate::permissions::PermissionDecision {
-    match name {
-        "read_file" => {
-            let norm = with_canonical_path_key(args);
-            let mut dec = permissions.evaluate("read_file", &norm);
-            if let Some(rel) = file_path_arg(&norm) {
-                let raw = Path::new(rel.trim());
-                if raw.is_absolute() && !raw.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-                    if let Ok((canon, _)) = canonical_target(raw.to_path_buf()) {
-                        let cs = canon.to_string_lossy();
-                        if cs != rel { dec = combine_permission(dec, permissions.evaluate("read_file", &json!({"path": cs}))); }
-                    }
+fn eval_path_permission(
+    permissions: &crate::permissions::TurnPermissions,
+    tool: &str,
+    entry: &Value,
+) -> crate::permissions::PermissionDecision {
+    let norm = with_canonical_path_key(entry);
+    let mut dec = permissions.evaluate(tool, &norm);
+    if let Some(rel) = file_path_arg(&norm) {
+        let raw = Path::new(rel.trim());
+        if raw.is_absolute() && !raw.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            if let Ok((canon, _)) = canonical_target(raw.to_path_buf()) {
+                let cs = canon.to_string_lossy();
+                if cs != rel {
+                    dec = combine_permission(dec, permissions.evaluate(tool, &json!({"path": cs})));
                 }
             }
-            dec
         }
+    }
+    dec
+}
+
+fn entry_has_content(entry: &Value) -> bool {
+    entry.get("content").is_some_and(|v| !v.is_null())
+}
+
+pub(crate) fn evaluate_permissions(permissions: &crate::permissions::TurnPermissions, name: &str, args: &Value) -> crate::permissions::PermissionDecision {
+    use crate::permissions::PermissionDecision as D;
+    match name {
+        "read_file" => match parse_read_file_entries(args) {
+            Ok(entries) => entries.iter().map(|e| eval_path_permission(permissions, "read_file", e))
+                .reduce(combine_permission).unwrap_or(D::Default),
+            Err(_) => eval_path_permission(permissions, "read_file", args),
+        },
         "edit_file" => {
-            let mut dec = match parse_edit_file_entries(args) {
-                Ok(entries) => entries.iter().map(|e| permissions.evaluate("edit_file", &with_canonical_path_key(e)))
-                    .reduce(combine_permission).unwrap_or(crate::permissions::PermissionDecision::Default),
-                Err(_) => permissions.evaluate("edit_file", &with_canonical_path_key(args)),
+            let eval_entry = |e: &Value| {
+                let mut d = eval_path_permission(permissions, "edit_file", e);
+                if entry_has_content(e) {
+                    let wd = eval_path_permission(permissions, "write_file", e);
+                    if matches!(wd, D::Deny { .. } | D::Ask) { d = combine_permission(d, wd); }
+                }
+                d
+            };
+            let mut dec = if let Some(patch_text) = args.get("patch").and_then(Value::as_str) {
+                match parse_patch(patch_text) {
+                    Ok(ops) => ops.iter()
+                        .flat_map(|op| op.target_paths_with_write_flag())
+                        .map(|(p, is_write)| {
+                            let val = json!({"path": p});
+                            let mut d = eval_path_permission(permissions, "edit_file", &val);
+                            if is_write {
+                                let wd = eval_path_permission(permissions, "write_file", &val);
+                                if matches!(wd, D::Deny { .. } | D::Ask) { d = combine_permission(d, wd); }
+                            }
+                            d
+                        })
+                        .reduce(combine_permission)
+                        .unwrap_or(D::Default),
+                    Err(_) => eval_entry(args),
+                }
+            } else {
+                match parse_edit_file_entries(args) {
+                    Ok(entries) => entries.iter().map(eval_entry).reduce(combine_permission).unwrap_or(D::Default),
+                    Err(_) => eval_entry(args),
+                }
             };
             if let Some(v) = verify_command(args) { dec = combine_permission(dec, permissions.evaluate("bash", &json!({"command": v}))); }
             dec
         }
         "write_file" => {
-            let d = permissions.evaluate("write_file", &with_canonical_path_key(args));
+            let d = eval_path_permission(permissions, "write_file", args);
             verify_command(args).map_or(d.clone(), |v| combine_permission(d, permissions.evaluate("bash", &json!({"command": v}))))
         }
         _ => permissions.evaluate(name, args),
@@ -281,12 +381,46 @@ pub(crate) fn evaluate_permissions(permissions: &crate::permissions::TurnPermiss
 pub(crate) async fn pre_tool_use_checked(hooks: &crate::hooks::Hooks, session_id: &str, name: &str, args: &Value, cwd: &Path, cancel: &Arc<CancelToken>) -> crate::hooks::PreToolResult {
     use crate::hooks::PreToolResult;
     match name {
-        "read_file" => hooks.pre_tool_use(session_id, "read_file", &with_canonical_path_key(args), cwd, cancel).await,
-        "edit_file" => {
-            let entries = parse_edit_file_entries(args).unwrap_or_else(|_| vec![args.clone()]);
+        "read_file" => {
+            let entries = parse_read_file_entries(args).unwrap_or_else(|_| vec![args.clone()]);
             for e in &entries {
-                let res = hooks.pre_tool_use(session_id, "edit_file", &with_canonical_path_key(e), cwd, cancel).await;
+                let res = hooks.pre_tool_use(session_id, "read_file", &with_canonical_path_key(e), cwd, cancel).await;
                 if !matches!(res, PreToolResult::Allow) { return res; }
+            }
+            PreToolResult::Allow
+        }
+        "edit_file" => {
+            if let Some(patch_text) = args.get("patch").and_then(Value::as_str) {
+                match parse_patch(patch_text) {
+                    Ok(ops) => {
+                        for op in &ops {
+                            for (p, is_write) in op.target_paths_with_write_flag() {
+                                let val = json!({"path": p});
+                                let res = hooks.pre_tool_use(session_id, "edit_file", &val, cwd, cancel).await;
+                                if !matches!(res, PreToolResult::Allow) { return res; }
+                                if is_write {
+                                    let wres = hooks.pre_tool_use(session_id, "write_file", &val, cwd, cancel).await;
+                                    if !matches!(wres, PreToolResult::Allow) { return wres; }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let res = hooks.pre_tool_use(session_id, "edit_file", args, cwd, cancel).await;
+                        if !matches!(res, PreToolResult::Allow) { return res; }
+                    }
+                }
+            } else {
+                let entries = parse_edit_file_entries(args).unwrap_or_else(|_| vec![args.clone()]);
+                for e in &entries {
+                    let norm = with_canonical_path_key(e);
+                    let res = hooks.pre_tool_use(session_id, "edit_file", &norm, cwd, cancel).await;
+                    if !matches!(res, PreToolResult::Allow) { return res; }
+                    if entry_has_content(e) {
+                        let wres = hooks.pre_tool_use(session_id, "write_file", &norm, cwd, cancel).await;
+                        if !matches!(wres, PreToolResult::Allow) { return wres; }
+                    }
+                }
             }
             match verify_command(args) {
                 Some(v) => hooks.pre_tool_use(session_id, "bash", &json!({"command": v}), cwd, cancel).await,
@@ -336,7 +470,10 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
             let base = if paths.is_empty() { "?".to_string() } else { paths.join(", ") };
             with_verify(base)
         }
-        "read_file" => file_path_arg(args).unwrap_or("?").to_string(),
+        "read_file" => {
+            let paths = read_target_paths(args);
+            if paths.is_empty() { "?".to_string() } else { paths.join(", ") }
+        }
         "list_dir" => args["path"].as_str().unwrap_or("?").to_string(),
         "glob" | "grep" => args["pattern"].as_str().unwrap_or("?").to_string(),
         _ => String::new(),
@@ -354,12 +491,12 @@ pub(crate) const BASH_DESCRIPTION: &str = "Cmd; bg ends with call, tmux keeps on
 /// of every tools array built after says it shows images. Off, the array is
 /// exactly `tool_schemas()`.
 pub static IMAGE_INPUT: AtomicBool = AtomicBool::new(false);
-pub(crate) const READ_FILE_DESCRIPTION: &str = "Read 1-based; ranges.";
-pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read 1-based; ranges. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
+pub(crate) const READ_FILE_DESCRIPTION: &str = "Read 1-based; ranges, files[].";
+pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read 1-based; ranges, files[]. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
 
 /// Keys included in the compact approval card detail preview.
 pub(crate) const APPROVAL_DETAIL_KEYS: &[&str] = &[
-    "path", "rev", "files", "command", "verify", "old_string", "new_string", "lines", "edits", "content", "pattern", "glob",
+    "path", "rev", "files", "patch", "command", "verify", "old_string", "new_string", "lines", "edits", "content", "pattern", "glob",
 ];
 
 /// Tool schemas in the OpenAI `tools` wire format. Kept deliberately small and
@@ -370,6 +507,7 @@ pub fn tool_schemas() -> &'static Value {
         let s = || json!({"type": "string"});
         let i = || json!({"type": "integer"});
         let b = || json!({"type": "boolean"});
+        let ranges = || json!({"type": "array", "items": {"type": "array", "items": i()}});
         let t = |name: &str, desc: &str, props: Value, req: &[&str]| {
             let mut params = json!({"type": "object", "properties": props});
             if !req.is_empty() { params["required"] = json!(req); }
@@ -377,11 +515,26 @@ pub fn tool_schemas() -> &'static Value {
         };
         Value::Array(vec![
             t("list_dir", "Ls.", json!({"path": s()}), &["path"]),
-            t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "offset": i(), "limit": i(), "ranges": {"type": "array", "items": {"type": "array", "items": i()}}}), &["path"]),
-            t("write_file", "prefer edit_file.", json!({"path": s(), "content": s(), "verify": s()}), &["path", "content"]),
-            t("edit_file", "Edit (text or rev+lines); files[], verify.", json!({"path": s(), "rev": s(), "edits": {"type": "array", "items": {"type": "object", "properties": {"old_string": s(), "new_string": s(), "lines": {"type": "array", "items": i()}, "replace_all": b()}, "required": ["new_string"]}}, "files": {"type": "array", "items": {"type": "object", "properties": {"path": s(), "rev": s(), "old_string": s(), "new_string": s(), "edits": {"type": "array", "items": {"type": "object"}}}}}, "verify": s()}), &[]),
+            t("read_file", READ_FILE_DESCRIPTION, json!({
+                "path": s(), "offset": i(), "limit": i(), "ranges": ranges(),
+                "files": {"type": "array", "items": {"type": "object", "properties": {
+                    "path": s(), "offset": i(), "limit": i(), "ranges": ranges(),
+                }}},
+            }), &[]),
+            t("write_file", "prefer edit_file.", json!({"path": s(), "content": s(), "verify": s()}), &[]),
+            t("edit_file", "Edit (text|rev+lines), patch, files[].content; verify.", json!({
+                "path": s(), "rev": s(), "patch": s(),
+                "edits": {"type": "array", "items": {"type": "object", "properties": {
+                    "old_string": s(), "new_string": s(), "lines": {"type": "array", "items": i()}, "replace_all": b(),
+                }}},
+                "files": {"type": "array", "items": {"type": "object", "properties": {
+                    "path": s(), "rev": s(), "content": s(),
+                    "edits": {"type": "array", "items": {"type": "object"}},
+                }}},
+                "verify": s(),
+            }), &[]),
             t("glob", "newest first", json!({"pattern": s()}), &["pattern"]),
-            t("grep", "Regex.", json!({"pattern": s(), "path": s(), "glob": s(), "context": i()}), &["pattern"]),
+            t("grep", "Regex.", json!({"pattern": s(), "path": s(), "glob": s(), "context": i()}), &[]),
             t("bash", BASH_DESCRIPTION, json!({"command": s(), "timeout_secs": {"type": "integer", "description": format!("Default {BASH_DEFAULT_TIMEOUT_SECS}, max {BASH_MAX_TIMEOUT_SECS}")}}), &[]),
         ])
     })
@@ -419,6 +572,18 @@ fn scoped_temp_roots() -> Vec<PathBuf> {
 /// Read-only path resolver for `read_file`: admits project-relative paths plus
 /// canonical absolute host paths (preserving symlink confinement inside project/temp roots).
 fn resolve_read_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    resolve_write_path(root, rel, false, true)
+}
+
+/// Path resolver for `write_file` and `edit_file`: enforces project root +
+/// `<temp_dir>/openmax-{check,scratch}` confinement unless `allow_outside_root`
+/// (granted strictly in `ApprovalMode::Auto`), in which case canonical absolute
+/// host paths are also admitted while keeping project/temp symlink confinement
+/// and `..` rejection intact.
+fn resolve_write_path(root: &Path, rel: &str, allow_write: bool, allow_outside_root: bool) -> Result<PathBuf, String> {
+    if !allow_outside_root {
+        return resolve_scoped_temp(root, rel, allow_write);
+    }
     match resolve(root, rel) {
         Ok(canon) => Ok(canon),
         Err(err) => {
@@ -429,7 +594,7 @@ fn resolve_read_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
             }
             let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
             if raw.starts_with(root) || raw.starts_with(&canon_root) || scoped_temp_roots().iter().any(|d| raw.starts_with(d)) {
-                return resolve_scoped_temp(root, rel, false);
+                return resolve_scoped_temp(root, rel, allow_write);
             }
             let (canon, names_dir) = canonical_target(raw.to_path_buf())?;
             if canon.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
@@ -977,6 +1142,9 @@ fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool)> {
     Some((start_line, end_line, hit_eof, byte_capped))
 }
 
+/// Cached `read_file` outcome paired with every backing file's `(canonical_path, sha256)` stamp.
+pub(crate) type StampedReadHit = (Vec<(PathBuf, [u8; 32])>, ToolOutcome);
+
 impl ReadCache {
     #[cfg(test)]
     pub(crate) fn new(root: &Path) -> Self {
@@ -984,7 +1152,7 @@ impl ReadCache {
     }
 
     pub(crate) fn with_caps(root: &Path, caps: OutputCaps) -> Self {
-        let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root_canon = crate::state::canonical_root(root);
         Self { root: root.to_path_buf(), root_canon, default_read_lines: caps.default_read_lines(), entries: std::collections::HashMap::new() }
     }
 
@@ -1120,10 +1288,7 @@ impl ReadCache {
         }
     }
 
-    pub(crate) fn lookup_stamped(&self, name: &str, args: &Value) -> Option<(PathBuf, [u8; 32], ToolOutcome)> {
-        if name != "read_file" {
-            return None;
-        }
+    fn lookup_single_stamped(&self, args: &Value) -> Option<(PathBuf, [u8; 32], ToolOutcome)> {
         let rel = file_path_arg(args)?;
         let canon = resolve_read_path(&self.root, rel).ok()?;
         let entry = self.entries.get(&canon)?;
@@ -1163,8 +1328,46 @@ impl ReadCache {
         Some((canon, expected_stamp, outcome))
     }
 
+    #[cfg(test)]
+    pub(crate) fn lookup_stamped(&self, name: &str, args: &Value) -> Option<(PathBuf, [u8; 32], ToolOutcome)> {
+        if name != "read_file" {
+            return None;
+        }
+        if !args["files"].is_null() {
+            let entries = parse_read_file_entries(args).ok()?;
+            return (entries.len() == 1).then(|| self.lookup_single_stamped(&entries[0])).flatten();
+        }
+        self.lookup_single_stamped(args)
+    }
+
+    /// Cache lookup returning every file's `(canonical_path, expected_sha256)` stamp
+    /// alongside the cached outcome, supporting both single-file and batched `files[]` reads.
+    pub(crate) fn lookup_stamped_all(&self, name: &str, args: &Value) -> Option<StampedReadHit> {
+        if name != "read_file" {
+            return None;
+        }
+        if !args["files"].is_null() {
+            let entries = parse_read_file_entries(args).ok()?;
+            if entries.len() == 1 {
+                let (canon, stamp, out) = self.lookup_single_stamped(&entries[0])?;
+                return Some((vec![(canon, stamp)], out));
+            }
+            let mut stamps = Vec::with_capacity(entries.len());
+            let mut parts = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                let (canon, stamp, out) = self.lookup_single_stamped(entry)?;
+                stamps.push((canon, stamp));
+                let rel = file_path_arg(entry).unwrap_or("?");
+                parts.push(format!("=== {rel} ===\n{}", out.output));
+            }
+            return Some((stamps, ToolOutcome::ok(parts.join("\n"))));
+        }
+        let (canon, stamp, out) = self.lookup_single_stamped(args)?;
+        Some((vec![(canon, stamp)], out))
+    }
+
     pub(crate) fn lookup(&self, name: &str, args: &Value) -> Option<ToolOutcome> {
-        self.lookup_stamped(name, args).map(|(_, _, out)| out)
+        self.lookup_stamped_all(name, args).map(|(_, out)| out)
     }
 
     pub(crate) async fn run(
@@ -1179,7 +1382,64 @@ impl ReadCache {
         if let Some(cached) = self.lookup(name, args) {
             return cached;
         }
+        let caps = OutputCaps {
+            allow_outside_root: core.approval_mode_canonical(&self.root_canon) == crate::config::ApprovalMode::Auto,
+            ..caps
+        };
         registry.execute(name, args, &core.data_dir, &self.root, caps, cancel.clone()).await
+    }
+
+    fn record_read_snapshot(&mut self, snap: ReadSnapshot) {
+        let (canon, stamp) = (snap.path, snap.stamp);
+        if !file_matches_stamp(&canon, stamp) {
+            self.entries.remove(&canon);
+            return;
+        }
+        let (start_line, end_line) = snap.shown_spans.first().copied().unwrap_or((1, 0));
+        let (offset, limit) = snap.req_window.unwrap_or((1, self.default_read_lines));
+        let entry = self.entries.entry(canon.clone()).or_default();
+        if entry.sha256 != Some(stamp) {
+            *entry = CachedFile {
+                sha256: Some(stamp),
+                in_context: true,
+                total_lines: snap.total_lines,
+                is_empty: snap.is_empty,
+                hit_eof: snap.hit_eof,
+                outlined_unranged: snap.outlined_unranged,
+                outlined_head_end: if snap.outlined_unranged { end_line } else { 0 },
+                ..Default::default()
+            };
+            entry.set_lines(snap.lines);
+            entry.has_outline_symbols = snap.outlined_unranged
+                || (snap.total_lines > self.default_read_lines && entry.outline_spans.iter().any(|s| s.start > OUTLINE_HEAD_LINES));
+        } else {
+            entry.in_context = true;
+            if entry.lines.is_empty() {
+                entry.set_lines(snap.lines);
+            }
+            entry.total_lines = entry.total_lines.max(snap.total_lines);
+            entry.hit_eof |= snap.hit_eof;
+            if snap.outlined_unranged {
+                entry.outlined_unranged = true;
+                entry.outlined_head_end = entry.outlined_head_end.max(end_line);
+                entry.has_outline_symbols = true;
+            }
+        }
+        if !snap.is_empty {
+            for &(s, e) in &snap.shown_spans {
+                merge_interval(&mut entry.shown_line_intervals, s, e);
+            }
+            if !snap.byte_capped && entry.total_lines > 0 && covering_interval(&entry.shown_line_intervals, 1, entry.total_lines).is_some() {
+                entry.hit_eof = true;
+            }
+            if !snap.is_ranged && snap.byte_capped && end_line >= start_line {
+                entry.byte_capped_starts.push((start_line, end_line, limit));
+            }
+        }
+        if !snap.is_ranged && !snap.outlined_unranged && !entry.seen_requests.contains(&(offset, limit)) {
+            entry.seen_requests.push((offset, limit));
+        }
+        self.enforce_memory_cap(&canon);
     }
 
     fn record_grep_snapshot(&mut self, snap: ReadSnapshot) {
@@ -1352,7 +1612,14 @@ impl ReadCache {
 
     pub(crate) fn observe(&mut self, name: &str, args: &Value, outcome: &mut ToolOutcome, is_mutating: bool) {
         match name {
-            "read_file" if outcome.ok && outcome.images.is_empty() && !outcome.output.starts_with(UNCHANGED_READ_PREFIX) => {
+            "read_file" if outcome.ok && !outcome.output.starts_with(UNCHANGED_READ_PREFIX) => {
+                if !args["files"].is_null() && outcome.output.starts_with("=== ") {
+                    for snap in std::mem::take(&mut outcome.read_snapshots) {
+                        self.record_read_snapshot(snap);
+                    }
+                    return;
+                }
+                if !outcome.images.is_empty() { return; }
                 if let Some(snap) = outcome.read_snapshots.pop() { self.observe_snapshot(snap, &mut outcome.output); return; }
                 let (Some((canon, offset, limit)), Some(stamp), Some((s, e, eof, capped))) =
                     (read_file_key(&self.root, args, self.default_read_lines), outcome.read_stamp, parse_read_span(&outcome.output))
@@ -1374,7 +1641,7 @@ impl ReadCache {
             "edit_file" | "write_file" if outcome.ok => {
                 let paths = edit_target_paths(args);
                 if paths.is_empty() { self.entries.clear(); return; }
-                for rel in paths { if let Ok(canon) = resolve_scoped_temp(&self.root, &rel, false) { self.mark_edited(&canon); } }
+                for rel in paths { if let Ok(canon) = resolve_read_path(&self.root, &rel) { self.mark_edited(&canon); } }
             }
             "read_file" | "grep" | "edit_file" | "write_file" | "bash" => {}
             _ if is_mutating => self.entries.clear(),
@@ -1383,13 +1650,15 @@ impl ReadCache {
     }
 }
 
-/// Per-session background process tracking shared across tool calls: whether a
-/// result has already explained why background processes end with a call, and
-/// the live `(pid, start_time)` entries left detached outside a process group.
+/// Per-session background process and shell working directory tracking shared
+/// across tool calls: whether a result has already explained why background
+/// processes end with a call, live `(pid, start_time)` entries left detached
+/// outside a process group, and the persistent `bash` working directory.
 #[derive(Default)]
 pub(crate) struct SessionBackground {
     pub(crate) noted: AtomicBool,
     pub(crate) detached: Mutex<Vec<(u32, u64)>>,
+    pub(crate) bash_cwd: Mutex<Option<PathBuf>>,
 }
 
 /// Run one built-in tool as the only call of a session of its own, which no
@@ -1433,7 +1702,7 @@ pub(crate) async fn execute_in_session(
     // before the turn releases ownership of the files they can still change.
     let mutating = is_mutating(name);
     let verify = matches!(name, "write_file" | "edit_file").then(|| verify_command(args).map(str::to_string)).flatten();
-    let targets_permissions = verify.is_some() && touches_permissions_toml(root, args);
+    let targets_permissions = verify.is_some() && touches_permissions_toml(root, data_dir, args, caps.allow_outside_root);
     let name = name.to_string();
     let args_owned = args.clone();
     let root_owned = root.to_path_buf();
@@ -1441,8 +1710,8 @@ pub(crate) async fn execute_in_session(
     let task = tokio::task::spawn_blocking(move || match name.as_str() {
             "list_dir" => list_dir(&root_owned, &args_owned),
             "read_file" => read_file(&root_owned, &args_owned, caps, &task_cancel),
-            "write_file" => write_file(&root_owned, &args_owned),
-            "edit_file" => edit_file(&root_owned, &args_owned, &task_cancel),
+            "write_file" => write_file_with_policy(&root_owned, &args_owned, caps.allow_outside_root),
+            "edit_file" => edit_file_with_policy(&root_owned, &args_owned, caps.allow_outside_root, &task_cancel),
             "glob" => glob_tool(&root_owned, &args_owned),
             "grep" => grep_tool(&root_owned, &args_owned),
             other => ToolOutcome::err(format!(
@@ -1465,10 +1734,15 @@ pub(crate) async fn execute_in_session(
     outcome
 }
 
-fn touches_permissions_toml(root: &Path, args: &Value) -> bool {
-    let Ok(root_canon) = root.canonicalize() else { return false };
-    let target = root_canon.join(".openmax/permissions.toml");
-    edit_target_paths(args).into_iter().any(|rel| resolve(root, &rel).is_ok_and(|p| p == target))
+fn touches_permissions_toml(root: &Path, data_dir: &Path, args: &Value, allow_outside_root: bool) -> bool {
+    let project_target = root.canonicalize().ok().map(|r| r.join(".openmax/permissions.toml"));
+    let global_target = data_dir.canonicalize().ok().map(|d| d.join("permissions.toml"));
+    edit_target_paths(args).into_iter().any(|rel| {
+        resolve_write_path(root, &rel, false, allow_outside_root).is_ok_and(|p| {
+            project_target.as_ref().is_some_and(|t| &p == t)
+                || global_target.as_ref().is_some_and(|t| &p == t)
+        })
+    })
 }
 
 async fn finish_file_task(
@@ -2090,7 +2364,68 @@ fn read_ranges_in_memory(
 }
 
 fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) -> ToolOutcome {
-    let max_bytes = caps.read_bytes();
+    let entries = match parse_read_file_entries(args) {
+        Ok(entries) => entries,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    if entries.len() == 1 {
+        return read_single_file(root, &entries[0], caps, caps.read_bytes(), cancel);
+    }
+    let batch_cap = caps.batch_read_bytes();
+    let single_cap = caps.read_bytes();
+    let mut out = String::new();
+    let mut any_ok = false;
+    let mut images: Vec<crate::types::Image> = Vec::new();
+    let mut image_bytes = 0u64;
+    let mut snapshots: Vec<ReadSnapshot> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return ToolOutcome::err("tool cancelled by user");
+        }
+        let rel = file_path_arg(entry).unwrap_or("?");
+        let header = format!("=== {rel} ===\n");
+        let sep = usize::from(!out.is_empty());
+        let avail = batch_cap.saturating_sub(out.len() + sep);
+        if avail <= header.len() + 32 {
+            let skipped: Vec<&str> = entries[idx..].iter().map(|e| file_path_arg(e).unwrap_or("?")).collect();
+            if sep > 0 { out.push('\n'); }
+            out.push_str(&format!(
+                "… batch output limit ({batch_cap} bytes) reached; {} remaining file(s) not read: {}\n",
+                skipped.len(),
+                skipped.join(", ")
+            ));
+            break;
+        }
+        let remaining = entries.len() - idx;
+        let max_for_entry = avail.saturating_sub(header.len());
+        let share = (avail / remaining)
+            .saturating_sub(header.len())
+            .max(128.min(max_for_entry))
+            .min(max_for_entry)
+            .min(single_cap);
+        let sub = read_single_file(root, entry, caps, share, cancel);
+        if sep > 0 { out.push('\n'); }
+        out.push_str(&header);
+        if sub.ok {
+            any_ok = true;
+            out.push_str(&sub.output);
+            if !out.ends_with('\n') { out.push('\n'); }
+            snapshots.extend(sub.read_snapshots);
+            for img in sub.images {
+                let raw_len = (img.data.len() / 4 * 3) as u64;
+                if images.len() < MAX_IMAGES && image_bytes.saturating_add(raw_len) <= IMAGE_BUDGET {
+                    image_bytes = image_bytes.saturating_add(raw_len);
+                    images.push(img);
+                }
+            }
+        } else {
+            out.push_str(&format!("[error: {}]\n", sub.output));
+        }
+    }
+    ToolOutcome { ok: any_ok, output: out, images, read_snapshots: snapshots, ..ToolOutcome::default() }
+}
+
+fn read_single_file(root: &Path, args: &Value, caps: OutputCaps, max_bytes: usize, cancel: &CancelToken) -> ToolOutcome {
     let Some(rel) = file_path_arg(args) else {
         return ToolOutcome::err("missing required argument: path");
     };
@@ -2811,11 +3146,22 @@ fn diff_strings(rel: &str, old: &str, new: &str, with_anchor: bool) -> (DiffInfo
     (DiffInfo { path: rel.to_string(), diff: truncate(&diff, 40_000), added, removed }, !gave_up, anchor)
 }
 
+fn read_all_bytes(mut file: std::fs::File) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
 fn write_file(root: &Path, args: &Value) -> ToolOutcome {
+    write_file_with_policy(root, args, false)
+}
+
+fn write_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool) -> ToolOutcome {
     let inner = || -> Result<ToolOutcome, String> {
         let rel = file_path_arg(args).ok_or("missing required argument: path")?;
         let content = args["content"].as_str().ok_or("missing required argument: content")?;
-        let path = resolve_scoped_temp(root, rel, true)?;
+        let path = resolve_write_path(root, rel, true, allow_outside_root)?;
         let old = match open_regular(&path) {
             Ok((file, _)) => read_all(file).unwrap_or_default(),
             Err(NotRegular::Io(_)) => String::new(),
@@ -3367,12 +3713,27 @@ fn replacements(args: &Value) -> Result<Vec<EditOp>, String> {
     Ok(list)
 }
 
+enum PreparedKind {
+    Edit,
+    Write,
+    Delete,
+    Move {
+        dest: PathBuf,
+        dest_rel: String,
+        dest_existed: bool,
+        dest_old_bytes: Option<Vec<u8>>,
+    },
+}
+
 struct PreparedEdit {
     path: PathBuf,
     rel: String,
     #[cfg(unix)]
-    file_id: (u64, u64),
+    file_id: Option<(u64, u64)>,
+    kind: PreparedKind,
+    existed: bool,
     old: String,
+    old_bytes: Option<Vec<u8>>,
     new: String,
     normalized_any: bool,
     noops: Vec<usize>,
@@ -3443,9 +3804,1008 @@ fn try_lenient_match(
     Ok(None)
 }
 
-/// Validate and prepare all replacements (text or `rev`+`lines`) for one file without touching disk.
-fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Result<PreparedEdit, String> {
+#[derive(Clone, Debug)]
+enum PatchHunkLine {
+    Context(String),
+    Remove(String),
+    Add(String),
+}
+
+#[derive(Clone, Debug, Default)]
+struct PatchHunk {
+    old_start: Option<usize>,
+    header_context: Option<String>,
+    lines: Vec<PatchHunkLine>,
+    end_of_file: bool,
+    old_no_trailing_nl: bool,
+    new_no_trailing_nl: bool,
+}
+
+#[derive(Clone, Debug)]
+enum PatchFileOp {
+    Add { path: String, content: String },
+    Delete { path: String },
+    Update { path: String, move_to: Option<String>, hunks: Vec<PatchHunk> },
+}
+
+impl PatchFileOp {
+    /// Returns `(path, is_write_or_create)` pairs touched by this patch operation.
+    fn target_paths_with_write_flag(&self) -> Vec<(&str, bool)> {
+        match self {
+            PatchFileOp::Add { path, .. } => vec![(path.as_str(), true)],
+            PatchFileOp::Delete { path } => vec![(path.as_str(), false)],
+            PatchFileOp::Update { path, move_to, .. } => {
+                let mut out = vec![(path.as_str(), false)];
+                if let Some(dest) = move_to.as_deref() {
+                    if dest != path {
+                        out.push((dest, true));
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+fn strip_outer_patch_fence(raw: &str) -> String {
+    let norm = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm.lines().collect();
+    let Some(first) = lines.iter().position(|l| !l.trim().is_empty()) else {
+        return norm;
+    };
+    let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
+        return norm;
+    };
+    if first < last && lines[first].trim_start().starts_with("```") && lines[last].trim() == "```" {
+        return lines[first + 1..last].join("\n");
+    }
+    norm
+}
+
+#[derive(Default)]
+struct ParsedHunkHeader {
+    old_start: Option<usize>,
+    old_count: Option<usize>,
+    new_count: Option<usize>,
+    header_context: Option<String>,
+}
+
+fn parse_unified_hunk_header(line: &str) -> Option<ParsedHunkHeader> {
+    let rest = line.strip_prefix("@@")?;
+    let trimmed = rest.trim_start();
+    if let Some(after_dash) = trimmed.strip_prefix('-') {
+        if let Some((range_part, tail)) = after_dash.split_once("@@") {
+            let mut parts = range_part.split_whitespace();
+            let old_spec = parts.next()?;
+            let new_spec = parts.next()?.strip_prefix('+')?;
+            let parse_range = |spec: &str| -> Option<(usize, usize)> {
+                if let Some((a, b)) = spec.split_once(',') {
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                } else {
+                    Some((spec.parse().ok()?, 1))
+                }
+            };
+            let (old_start, old_count) = parse_range(old_spec)?;
+            let (_new_start, new_count) = parse_range(new_spec)?;
+            let ctx = tail.trim();
+            let header_context = (!ctx.is_empty()).then(|| ctx.to_string());
+            return Some(ParsedHunkHeader {
+                old_start: Some(old_start),
+                old_count: Some(old_count),
+                new_count: Some(new_count),
+                header_context,
+            });
+        }
+    }
+    let ctx = trimmed.trim();
+    let header_context = (!ctx.is_empty()).then(|| ctx.to_string());
+    Some(ParsedHunkHeader { header_context, ..Default::default() })
+}
+
+fn unquote_diff_path(raw: &str) -> String {
+    let mut s = raw.split('\t').next().unwrap_or(raw).trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = &s[1..s.len() - 1];
+        return s.replace("\\\"", "\"").replace("\\\\", "\\");
+    }
+    s.to_string()
+}
+
+fn clean_unified_pair(old_raw: &str, new_raw: &str, is_git: bool) -> (String, String) {
+    let old_p = unquote_diff_path(old_raw);
+    let new_p = unquote_diff_path(new_raw);
+    let strip_git_prefixes = is_git
+        || (old_p.starts_with("a/") && (new_p.starts_with("b/") || new_p == "/dev/null"))
+        || (old_p == "/dev/null" && new_p.starts_with("b/"));
+    if strip_git_prefixes {
+        (
+            old_p.strip_prefix("a/").unwrap_or(&old_p).to_string(),
+            new_p.strip_prefix("b/").unwrap_or(&new_p).to_string(),
+        )
+    } else {
+        (old_p, new_p)
+    }
+}
+
+fn parse_codex_patch(text: &str) -> Result<Vec<PatchFileOp>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    if idx < lines.len() && lines[idx].trim() == "*** Begin Patch" {
+        idx += 1;
+    }
+    let mut ops = Vec::new();
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+        if trimmed == "*** End Patch" {
+            break;
+        }
+        if let Some(path) = line.strip_prefix("*** Add File:") {
+            let path = path.trim().to_string();
+            if path.is_empty() {
+                return Err("patch: *** Add File: is missing a path".into());
+            }
+            idx += 1;
+            let mut added = Vec::new();
+            let mut no_trailing_nl = false;
+            while idx < lines.len() {
+                let l = lines[idx];
+                if l.starts_with("*** ") {
+                    break;
+                }
+                if l == "\\ No newline at end of file" {
+                    no_trailing_nl = true;
+                    idx += 1;
+                    continue;
+                }
+                if let Some(rest) = l.strip_prefix('+') {
+                    added.push(rest);
+                    idx += 1;
+                } else if l.is_empty() && lines.get(idx + 1).is_none_or(|n| n.starts_with("*** ")) {
+                    idx += 1;
+                    break;
+                } else {
+                    return Err(format!("patch: expected '+' line in *** Add File: {path}, got {l:?}"));
+                }
+            }
+            let mut content = added.join("\n");
+            if !added.is_empty() && !no_trailing_nl {
+                content.push('\n');
+            }
+            ops.push(PatchFileOp::Add { path, content });
+        } else if let Some(path) = line.strip_prefix("*** Delete File:") {
+            let path = path.trim().to_string();
+            if path.is_empty() {
+                return Err("patch: *** Delete File: is missing a path".into());
+            }
+            idx += 1;
+            ops.push(PatchFileOp::Delete { path });
+        } else if let Some(path) = line.strip_prefix("*** Update File:") {
+            let path = path.trim().to_string();
+            if path.is_empty() {
+                return Err("patch: *** Update File: is missing a path".into());
+            }
+            idx += 1;
+            let mut move_to = None;
+            if idx < lines.len() {
+                if let Some(dest) = lines[idx].strip_prefix("*** Move to:") {
+                    let dest = dest.trim().to_string();
+                    if dest.is_empty() {
+                        return Err(format!("patch: *** Move to: for {path} is missing a destination path"));
+                    }
+                    move_to = Some(dest);
+                    idx += 1;
+                }
+            }
+            let mut hunks = Vec::new();
+            let mut cur: Option<PatchHunk> = None;
+            let mut last_line_kind: Option<u8> = None;
+            while idx < lines.len() {
+                let l = lines[idx];
+                if l == "*** End of File" {
+                    if let Some(h) = cur.as_mut() {
+                        h.end_of_file = true;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if l.starts_with("*** ") {
+                    break;
+                }
+                if l.starts_with("@@") {
+                    if let Some(prev) = cur.take() {
+                        hunks.push(prev);
+                    }
+                    let hdr = parse_unified_hunk_header(l).unwrap_or_default();
+                    cur = Some(PatchHunk { old_start: hdr.old_start, header_context: hdr.header_context, ..Default::default() });
+                    last_line_kind = None;
+                    idx += 1;
+                    continue;
+                }
+                if l == "\\ No newline at end of file" {
+                    if let Some(h) = cur.as_mut() {
+                        match last_line_kind {
+                            Some(b'-') => h.old_no_trailing_nl = true,
+                            Some(b'+') => h.new_no_trailing_nl = true,
+                            Some(b' ') => {
+                                h.old_no_trailing_nl = true;
+                                h.new_no_trailing_nl = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if cur.is_none() {
+                    if l.trim().is_empty() {
+                        idx += 1;
+                        continue;
+                    }
+                    if l.starts_with(' ') || l.starts_with('-') || l.starts_with('+') {
+                        cur = Some(PatchHunk::default());
+                    } else {
+                        return Err(format!("patch: expected '@@' hunk header in *** Update File: {path}, got {l:?}"));
+                    }
+                }
+                let h = cur.as_mut().expect("active hunk");
+                if let Some(rest) = l.strip_prefix(' ') {
+                    h.lines.push(PatchHunkLine::Context(rest.to_string()));
+                    last_line_kind = Some(b' ');
+                } else if let Some(rest) = l.strip_prefix('-') {
+                    h.lines.push(PatchHunkLine::Remove(rest.to_string()));
+                    last_line_kind = Some(b'-');
+                } else if let Some(rest) = l.strip_prefix('+') {
+                    h.lines.push(PatchHunkLine::Add(rest.to_string()));
+                    last_line_kind = Some(b'+');
+                } else if l.is_empty() {
+                    let next_is_hunk = lines.get(idx + 1).is_some_and(|n| {
+                        n.starts_with(' ') || n.starts_with('-') || n.starts_with('+') || *n == "*** End of File"
+                    });
+                    if next_is_hunk {
+                        h.lines.push(PatchHunkLine::Context(String::new()));
+                        last_line_kind = Some(b' ');
+                    }
+                } else {
+                    return Err(format!("patch: unexpected hunk line in {path}: {l:?}"));
+                }
+                idx += 1;
+            }
+            if let Some(prev) = cur.take() {
+                hunks.push(prev);
+            }
+            if hunks.is_empty() && move_to.is_none() {
+                return Err(format!("patch: *** Update File: {path} has no hunks"));
+            }
+            ops.push(PatchFileOp::Update { path, move_to, hunks });
+        } else {
+            return Err(format!("patch: unexpected directive {line:?}"));
+        }
+    }
+    if ops.is_empty() {
+        return Err("patch contains no file operations".into());
+    }
+    Ok(ops)
+}
+
+fn parse_unified_patch(text: &str) -> Result<Vec<PatchFileOp>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut idx = 0usize;
+    let mut ops = Vec::new();
+    while idx < lines.len() {
+        let mut is_git = false;
+        let mut rename_from: Option<String> = None;
+        let mut rename_to: Option<String> = None;
+        while idx < lines.len() {
+            let l = lines[idx];
+            if l.starts_with("--- ") {
+                break;
+            }
+            if l.starts_with("diff --git ") {
+                if let (Some(from), Some(to)) = (rename_from.take(), rename_to.take()) {
+                    ops.push(PatchFileOp::Update { path: from, move_to: Some(to), hunks: Vec::new() });
+                }
+                is_git = true;
+                idx += 1;
+                continue;
+            }
+            if let Some(r) = l.strip_prefix("rename from ") {
+                rename_from = Some(unquote_diff_path(r));
+                is_git = true;
+                idx += 1;
+                continue;
+            }
+            if let Some(r) = l.strip_prefix("rename to ") {
+                rename_to = Some(unquote_diff_path(r));
+                is_git = true;
+                idx += 1;
+                continue;
+            }
+            if l.trim().is_empty()
+                || l.starts_with("index ")
+                || l.starts_with("old mode ")
+                || l.starts_with("new mode ")
+                || l.starts_with("new file mode ")
+                || l.starts_with("deleted file mode ")
+                || l.starts_with("similarity index ")
+                || l.starts_with("dissimilarity index ")
+                || l.starts_with("copy from ")
+                || l.starts_with("copy to ")
+            {
+                idx += 1;
+                continue;
+            }
+            return Err(format!("patch: expected unified diff header (`--- a/...` / `+++ b/...`) or `*** Begin Patch`, got {l:?}"));
+        }
+        if idx >= lines.len() {
+            if let (Some(from), Some(to)) = (rename_from.take(), rename_to.take()) {
+                ops.push(PatchFileOp::Update { path: from, move_to: Some(to), hunks: Vec::new() });
+            }
+            break;
+        }
+        let old_raw = lines[idx].strip_prefix("--- ").expect("checked above");
+        idx += 1;
+        if idx >= lines.len() || !lines[idx].starts_with("+++ ") {
+            return Err("patch: '--- ' header must be followed by '+++ ' header".into());
+        }
+        let new_raw = lines[idx].strip_prefix("+++ ").expect("checked above");
+        idx += 1;
+        let (mut old_path, mut new_path) = clean_unified_pair(old_raw, new_raw, is_git);
+        if let Some(from) = rename_from.take() {
+            if old_path != "/dev/null" { old_path = from; }
+        }
+        if let Some(to) = rename_to.take() {
+            if new_path != "/dev/null" { new_path = to; }
+        }
+
+        let mut hunks = Vec::new();
+        while idx < lines.len() {
+            let l = lines[idx];
+            if l.starts_with("diff --git ") {
+                break;
+            }
+            if l.starts_with("--- ") && lines.get(idx + 1).is_some_and(|n| n.starts_with("+++ ")) {
+                break;
+            }
+            if l.trim().is_empty() {
+                idx += 1;
+                continue;
+            }
+            if !l.starts_with("@@") {
+                return Err(format!("patch: expected '@@' hunk header for {new_path}, got {l:?}"));
+            }
+            let hdr = parse_unified_hunk_header(l)
+                .ok_or_else(|| format!("patch: malformed hunk header {l:?}"))?;
+            let mut rem_old = hdr.old_count.unwrap_or(0);
+            let mut rem_new = hdr.new_count.unwrap_or(0);
+            let mut hunk = PatchHunk { old_start: hdr.old_start, header_context: hdr.header_context, ..Default::default() };
+            let mut last_line_kind: Option<u8> = None;
+            idx += 1;
+            while idx < lines.len() {
+                let hl = lines[idx];
+                if hl.starts_with("diff --git ") || hl.starts_with("@@") {
+                    break;
+                }
+                let next_is_file_header = hl.starts_with("--- ")
+                    && lines.get(idx + 1).is_some_and(|n| n.starts_with("+++ "))
+                    && ((rem_old == 0 && rem_new == 0)
+                        || lines.get(idx + 1).is_some_and(|n| n.trim() == "+++ /dev/null")
+                        || lines.get(idx + 2).is_some_and(|n| n.starts_with("@@")));
+                if next_is_file_header {
+                    break;
+                }
+                if hl == "\\ No newline at end of file" {
+                    match last_line_kind {
+                        Some(b'-') => hunk.old_no_trailing_nl = true,
+                        Some(b'+') => hunk.new_no_trailing_nl = true,
+                        Some(b' ') => {
+                            hunk.old_no_trailing_nl = true;
+                            hunk.new_no_trailing_nl = true;
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if let Some(rest) = hl.strip_prefix(' ') {
+                    hunk.lines.push(PatchHunkLine::Context(rest.to_string()));
+                    rem_old = rem_old.saturating_sub(1);
+                    rem_new = rem_new.saturating_sub(1);
+                    last_line_kind = Some(b' ');
+                } else if let Some(rest) = hl.strip_prefix('-') {
+                    hunk.lines.push(PatchHunkLine::Remove(rest.to_string()));
+                    rem_old = rem_old.saturating_sub(1);
+                    last_line_kind = Some(b'-');
+                } else if let Some(rest) = hl.strip_prefix('+') {
+                    hunk.lines.push(PatchHunkLine::Add(rest.to_string()));
+                    rem_new = rem_new.saturating_sub(1);
+                    last_line_kind = Some(b'+');
+                } else if hl.is_empty() {
+                    if rem_old > 0 && rem_new > 0 {
+                        hunk.lines.push(PatchHunkLine::Context(String::new()));
+                        rem_old = rem_old.saturating_sub(1);
+                        rem_new = rem_new.saturating_sub(1);
+                        last_line_kind = Some(b' ');
+                    } else if rem_old == 0 && rem_new == 0 {
+                        idx += 1;
+                        break;
+                    } else {
+                        let next_is_hunk = lines.get(idx + 1).is_some_and(|n| n.starts_with(' ') || n.starts_with('-') || n.starts_with('+'));
+                        if next_is_hunk {
+                            hunk.lines.push(PatchHunkLine::Context(String::new()));
+                            last_line_kind = Some(b' ');
+                        } else {
+                            idx += 1;
+                            break;
+                        }
+                    }
+                } else {
+                    return Err(format!("patch: unexpected hunk line in {new_path}: {hl:?}"));
+                }
+                idx += 1;
+            }
+            hunks.push(hunk);
+        }
+
+        if old_path == "/dev/null" {
+            if new_path.is_empty() || new_path == "/dev/null" {
+                return Err("patch: added file is missing a destination path".into());
+            }
+            let mut added = Vec::new();
+            let mut no_trailing_nl = false;
+            for h in &hunks {
+                if h.new_no_trailing_nl {
+                    no_trailing_nl = true;
+                }
+                for l in &h.lines {
+                    match l {
+                        PatchHunkLine::Add(s) | PatchHunkLine::Context(s) => added.push(s.as_str()),
+                        PatchHunkLine::Remove(_) => {
+                            return Err(format!("patch: added file {new_path} cannot contain '-' lines"));
+                        }
+                    }
+                }
+            }
+            let mut content = added.join("\n");
+            if !added.is_empty() && !no_trailing_nl {
+                content.push('\n');
+            }
+            ops.push(PatchFileOp::Add { path: new_path, content });
+        } else if new_path == "/dev/null" {
+            if old_path.is_empty() {
+                return Err("patch: deleted file is missing a path".into());
+            }
+            ops.push(PatchFileOp::Delete { path: old_path });
+        } else {
+            let move_to = (new_path != old_path).then_some(new_path);
+            if hunks.is_empty() && move_to.is_none() {
+                return Err(format!("patch: update for {old_path} has no hunks"));
+            }
+            ops.push(PatchFileOp::Update { path: old_path, move_to, hunks });
+        }
+    }
+    if ops.is_empty() {
+        return Err("patch contains no file operations".into());
+    }
+    Ok(ops)
+}
+
+fn parse_patch(raw: &str) -> Result<Vec<PatchFileOp>, String> {
+    let cleaned = strip_outer_patch_fence(raw);
+    if cleaned.trim().is_empty() {
+        return Err("patch must be a non-empty unified diff or apply_patch string".into());
+    }
+    let is_codex = cleaned.lines().any(|l| {
+        let t = l.trim();
+        t == "*** Begin Patch"
+            || l.starts_with("*** Update File:")
+            || l.starts_with("*** Add File:")
+            || l.starts_with("*** Delete File:")
+    });
+    if is_codex {
+        parse_codex_patch(&cleaned)
+    } else {
+        parse_unified_patch(&cleaned)
+    }
+}
+
+fn normalize_patch_unicode(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HunkMatchMode {
+    Exact,
+    TrimEnd,
+    TrimBoth,
+    UnicodeNorm,
+}
+
+fn hunk_lines_match(file_line: &str, needle_line: &str, mode: HunkMatchMode) -> bool {
+    match mode {
+        HunkMatchMode::Exact => file_line == needle_line,
+        HunkMatchMode::TrimEnd => file_line.trim_end() == needle_line.trim_end(),
+        HunkMatchMode::TrimBoth => file_line.trim() == needle_line.trim(),
+        HunkMatchMode::UnicodeNorm => normalize_patch_unicode(file_line) == normalize_patch_unicode(needle_line),
+    }
+}
+
+fn find_hunk_line_matches(file_lines: &[&str], needle: &[&str], start_at: usize, mode: HunkMatchMode) -> Vec<usize> {
+    if needle.is_empty() || needle.len() > file_lines.len() || start_at + needle.len() > file_lines.len() {
+        return Vec::new();
+    }
+    let last_start = file_lines.len() - needle.len();
+    let mut hits = Vec::new();
+    for pos in start_at..=last_start {
+        if (0..needle.len()).all(|j| hunk_lines_match(file_lines[pos + j], needle[j], mode)) {
+            hits.push(pos);
+        }
+    }
+    hits
+}
+
+fn disambiguate_hunk_hits(hits: &[usize], old_start_hint: Option<usize>) -> Option<usize> {
+    if hits.len() == 1 {
+        return Some(hits[0]);
+    }
+    let hint = old_start_hint?.saturating_sub(1);
+    let mut best: Option<(usize, usize)> = None;
+    let mut tied = false;
+    for &pos in hits {
+        let dist = pos.abs_diff(hint);
+        match best {
+            None => best = Some((dist, pos)),
+            Some((bd, _)) if dist < bd => {
+                best = Some((dist, pos));
+                tied = false;
+            }
+            Some((bd, _)) if dist == bd => {
+                tied = true;
+            }
+            _ => {}
+        }
+    }
+    (!tied).then(|| best.expect("non-empty hits").1)
+}
+
+fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelToken) -> Result<(String, bool), String> {
+    if hunks.is_empty() {
+        return Ok((old.to_string(), false));
+    }
+    let (crlf, lf) = (old.matches("\r\n").count(), old.matches('\n').count());
+    let dominant_eol = if crlf > 0 && crlf * 2 > lf { "\r\n" } else { "\n" };
+    let mixed_endings = crlf > 0 && crlf < lf;
+    let line_spans = line_byte_spans(old);
+    let file_lines: Vec<&str> = line_spans
+        .iter()
+        .map(|&(s, e)| strip_line_ending(&old[s..e]))
+        .collect();
+    let total_lines = file_lines.len();
+    let had_trailing_nl = old.ends_with('\n');
+
+    let mut cursor_line = 0usize;
+    let mut planned: Vec<(usize, usize, String, usize)> = Vec::with_capacity(hunks.len());
+    let mut normalized_any = false;
+
+    for (h_idx, hunk) in hunks.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err("tool cancelled by user".into());
+        }
+        let h_label = if hunks.len() == 1 {
+            format!("{rel}: ")
+        } else {
+            format!("{rel} hunk {} of {}: ", h_idx + 1, hunks.len())
+        };
+        let old_lines: Vec<&str> = hunk
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                PatchHunkLine::Context(s) | PatchHunkLine::Remove(s) => Some(s.as_str()),
+                PatchHunkLine::Add(_) => None,
+            })
+            .collect();
+        let new_lines: Vec<&str> = hunk
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                PatchHunkLine::Context(s) | PatchHunkLine::Add(s) => Some(s.as_str()),
+                PatchHunkLine::Remove(_) => None,
+            })
+            .collect();
+
+        if old_lines.is_empty() {
+            if new_lines.is_empty() {
+                continue;
+            }
+            let insert_pos = if old.is_empty() {
+                0
+            } else if hunk.end_of_file {
+                old.len()
+            } else if let Some(ctx) = hunk.header_context.as_deref() {
+                let ctx_t = ctx.trim();
+                let matches: Vec<usize> = (cursor_line..total_lines)
+                    .filter(|&i| file_lines[i].trim() == ctx_t || file_lines[i].contains(ctx_t))
+                    .collect();
+                let chosen = if matches.len() == 1 {
+                    Some(matches[0])
+                } else {
+                    let all: Vec<usize> = (0..total_lines)
+                        .filter(|&i| file_lines[i].trim() == ctx_t || file_lines[i].contains(ctx_t))
+                        .collect();
+                    disambiguate_hunk_hits(&all, hunk.old_start)
+                };
+                let line_idx = chosen.ok_or_else(|| format!("{h_label}could not anchor pure-addition hunk to header context {ctx:?}"))?;
+                cursor_line = line_idx + 1;
+                line_spans[line_idx].1
+            } else if let Some(start) = hunk.old_start {
+                if start == 0 || start <= 1 {
+                    0
+                } else if start <= total_lines {
+                    line_spans[start - 1].0
+                } else {
+                    old.len()
+                }
+            } else {
+                return Err(format!("{h_label}pure-addition hunk has no line anchor or context"));
+            };
+            let mut rep = new_lines.join(dominant_eol);
+            if insert_pos == old.len() && !old.is_empty() && !old.ends_with('\n') {
+                rep = format!("{dominant_eol}{rep}");
+            }
+            if !hunk.new_no_trailing_nl && (insert_pos < old.len() || old.is_empty() || had_trailing_nl) {
+                rep.push_str(dominant_eol);
+            }
+            planned.push((insert_pos, insert_pos, rep, h_idx));
+            continue;
+        }
+
+        // Narrow search start using `@@ <header_context>` when present.
+        let mut search_start = cursor_line;
+        if let Some(ctx) = hunk.header_context.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            let find_ctx = |from: usize| {
+                (from..total_lines)
+                    .find(|&i| file_lines[i].trim() == ctx)
+                    .or_else(|| (from..total_lines).find(|&i| file_lines[i].contains(ctx)))
+            };
+            if let Some(ctx_line) = find_ctx(cursor_line).or_else(|| find_ctx(0)) {
+                search_start = ctx_line;
+            }
+        }
+
+        let overlaps_planned = |line_pos: usize| -> bool {
+            let bs = line_spans[line_pos].0;
+            let be = line_spans[line_pos + old_lines.len() - 1].1;
+            planned.iter().any(|&(ps, pe, _, _)| bs < pe && ps < be)
+        };
+
+        let mut matched: Option<(usize, usize, String, usize)> = None;
+        for mode in [HunkMatchMode::Exact, HunkMatchMode::TrimEnd, HunkMatchMode::TrimBoth, HunkMatchMode::UnicodeNorm] {
+            let mut hits = find_hunk_line_matches(&file_lines, &old_lines, search_start, mode);
+            hits.retain(|&p| !overlaps_planned(p));
+            if hits.is_empty() && search_start > 0 {
+                hits = find_hunk_line_matches(&file_lines, &old_lines, 0, mode);
+                hits.retain(|&p| !overlaps_planned(p));
+            }
+            if hunk.end_of_file && total_lines >= old_lines.len() {
+                let eof_pos = total_lines - old_lines.len();
+                if hits.contains(&eof_pos) {
+                    hits = vec![eof_pos];
+                }
+            }
+            if hits.is_empty() {
+                continue;
+            }
+            let Some(m_start) = disambiguate_hunk_hits(&hits, hunk.old_start) else {
+                let lines_1: Vec<usize> = hits.iter().map(|&p| p + 1).collect();
+                return Err(format!(
+                    "{h_label}hunk matches {} times (at lines {}); include more surrounding context",
+                    hits.len(),
+                    format_ambig_lines(&lines_1, 0)
+                ));
+            };
+            let m_end = m_start + old_lines.len();
+            if mode != HunkMatchMode::Exact {
+                normalized_any = true;
+            }
+            let (span_s, span_e) = (line_spans[m_start].0, line_spans[m_end - 1].1);
+            let mut rep = if new_lines.is_empty() {
+                String::new()
+            } else {
+                let raw_rep = new_lines.join(dominant_eol);
+                if matches!(mode, HunkMatchMode::TrimBoth | HunkMatchMode::UnicodeNorm) {
+                    let want_base = common_indent(old_lines.iter().copied());
+                    let hay_base = common_indent(file_lines[m_start..m_end].iter().copied());
+                    if want_base != hay_base {
+                        match_dominant_line_endings(&reindent_replacement(&raw_rep, want_base, hay_base), crlf, lf)
+                    } else {
+                        raw_rep
+                    }
+                } else {
+                    raw_rep
+                }
+            };
+            if !rep.is_empty() {
+                let span_had_nl = old[span_s..span_e].ends_with('\n');
+                if !hunk.new_no_trailing_nl && (span_had_nl || (!hunk.old_no_trailing_nl && had_trailing_nl)) {
+                    rep.push_str(dominant_eol);
+                }
+            }
+            matched = Some((span_s, span_e, rep, m_end));
+            break;
+        }
+
+        // Fallback to full 9-stage lenient replacer ladder (`try_lenient_match`).
+        if matched.is_none() {
+            let old_block = old_lines.join(dominant_eol);
+            let new_block = new_lines.join(dominant_eol);
+            let old_with_nl = if old.ends_with('\n') || old.contains('\n') {
+                format!("{old_block}{dominant_eol}")
+            } else {
+                old_block.clone()
+            };
+            let new_with_nl = if new_lines.is_empty() {
+                String::new()
+            } else if hunk.new_no_trailing_nl {
+                new_block.clone()
+            } else {
+                format!("{new_block}{dominant_eol}")
+            };
+            let cursor_byte = line_spans.get(search_start).map_or(0, |&(s, _)| s);
+            let try_slice = |offset: usize, slice: &str, base_line: usize| -> Result<Option<(usize, usize, String)>, String> {
+                if let Some((s, e, rep)) = try_lenient_match(slice, &old_with_nl, &new_with_nl, (crlf, lf), mixed_endings, base_line, &h_label)? {
+                    return Ok(Some((offset + s, offset + e, rep)));
+                }
+                if let Some((s, e, rep)) = try_lenient_match(slice, &old_block, &new_block, (crlf, lf), mixed_endings, base_line, &h_label)? {
+                    return Ok(Some((offset + s, offset + e, rep)));
+                }
+                Ok(None)
+            };
+            let found = try_slice(cursor_byte, &old[cursor_byte..], search_start)?
+                .or(if cursor_byte > 0 { try_slice(0, old, 0)? } else { None });
+            if let Some((s, e, rep)) = found {
+                normalized_any = true;
+                let end_line = line_spans.partition_point(|&(_, le)| le <= e);
+                matched = Some((s, e, rep, end_line));
+            }
+        }
+
+        let Some((span_s, span_e, rep, next_cursor)) = matched else {
+            let old_block = old_lines.join("\n");
+            let deadline = Instant::now() + DIFF_BUDGET;
+            let hint = anchored_hint(old, &old_block, deadline, cancel)
+                .unwrap_or_else(|| closest_line_hint_until(old, &old_block, deadline, cancel));
+            if cancel.is_cancelled() {
+                return Err("tool cancelled by user".into());
+            }
+            return Err(format!("{h_label}patch hunk did not match. {hint} Nothing was written."));
+        };
+
+        cursor_line = next_cursor.min(total_lines);
+        planned.push((span_s, span_e, rep, h_idx));
+    }
+
+    planned.sort_unstable_by_key(|&(s, e, _, idx)| (s, e, idx));
+    if let Some(w) = planned.windows(2).find(|w| w[1].0 < w[0].1) {
+        let (a, b) = (w[0].3.min(w[1].3) + 1, w[0].3.max(w[1].3) + 1);
+        return Err(format!("patch hunks {a} and {b} overlap in {rel}; merge them into one hunk. Nothing was written."));
+    }
+    let mut new = String::with_capacity(old.len());
+    let mut at = 0usize;
+    for (s, e, rep, _) in planned {
+        new.push_str(&old[at..s]);
+        new.push_str(&rep);
+        at = e;
+    }
+    new.push_str(&old[at..]);
+    Ok((new, normalized_any))
+}
+
+fn prepare_patch_edits(root: &Path, patch_text: &str, allow_outside_root: bool, cancel: &CancelToken) -> Result<Vec<PreparedEdit>, String> {
+    let ops = parse_patch(patch_text)?;
+    let mut prepared = Vec::with_capacity(ops.len());
+    let mut seen_paths = std::collections::HashSet::with_capacity(ops.len() * 2);
+    #[cfg(unix)]
+    let mut seen_ids: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::with_capacity(ops.len());
+
+    for (idx, op) in ops.into_iter().enumerate() {
+        let edit = match op {
+            PatchFileOp::Add { path: rel, content } => {
+                let path = resolve_write_path(root, &rel, false, allow_outside_root)
+                    .map_err(|e| format!("patch[{idx}] ({rel}): {e}. Nothing was written."))?;
+                let (existed, old, old_bytes, file_id) = match open_regular(&path) {
+                    Ok((file, meta)) => {
+                        #[cfg(unix)]
+                        let id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+                        #[cfg(not(unix))]
+                        let id = { let _ = &meta; None::<(u64, u64)> };
+                        let raw = read_all_bytes(file).map_err(|e| NotRegular::Io(e).message(&rel))?;
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        (true, text, Some(raw), id)
+                    }
+                    Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new(), None, None),
+                    Err(other) => return Err(format!("patch[{idx}] ({rel}): {}. Nothing was written.", other.message(&rel))),
+                };
+                #[cfg(not(unix))]
+                let _ = file_id;
+                PreparedEdit {
+                    path,
+                    rel,
+                    #[cfg(unix)]
+                    file_id,
+                    kind: PreparedKind::Write,
+                    existed,
+                    old,
+                    old_bytes,
+                    new: content,
+                    normalized_any: false,
+                    noops: Vec::new(),
+                    total: 1,
+                }
+            }
+            PatchFileOp::Delete { path: rel } => {
+                let path = resolve_write_path(root, &rel, false, allow_outside_root)
+                    .map_err(|e| format!("patch[{idx}] ({rel}): {e}. Nothing was written."))?;
+                let (file, meta) = open_regular(&path)
+                    .map_err(|e| format!("patch[{idx}] ({rel}): {}. Nothing was written.", e.message(&rel)))?;
+                #[cfg(unix)]
+                let file_id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+                let _ = &meta;
+                let raw = read_all_bytes(file)
+                    .map_err(|e| format!("patch[{idx}] ({rel}): {}. Nothing was written.", NotRegular::Io(e).message(&rel)))?;
+                let old = String::from_utf8_lossy(&raw).into_owned();
+                PreparedEdit {
+                    path,
+                    rel,
+                    #[cfg(unix)]
+                    file_id,
+                    kind: PreparedKind::Delete,
+                    existed: true,
+                    old,
+                    old_bytes: Some(raw),
+                    new: String::new(),
+                    normalized_any: false,
+                    noops: Vec::new(),
+                    total: 1,
+                }
+            }
+            PatchFileOp::Update { path: rel, move_to, hunks } => {
+                let path = resolve_write_path(root, &rel, false, allow_outside_root)
+                    .map_err(|e| format!("patch[{idx}] ({rel}): {e}. Nothing was written."))?;
+                let (file, meta) = open_regular(&path)
+                    .map_err(|e| format!("patch[{idx}] ({rel}): {}. Nothing was written.", e.message(&rel)))?;
+                #[cfg(unix)]
+                let file_id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+                let _ = &meta;
+                let raw = read_all_bytes(file)
+                    .map_err(|e| format!("patch[{idx}] ({rel}): {}. Nothing was written.", NotRegular::Io(e).message(&rel)))?;
+                let old = String::from_utf8(raw.clone())
+                    .map_err(|_| format!("patch[{idx}] ({rel}): file is not valid UTF-8. Nothing was written."))?;
+                let hunk_total = hunks.len().max(1);
+                let (new, normalized_any) = apply_patch_hunks(&rel, &old, &hunks, cancel)?;
+                let kind = if let Some(dest_rel) = move_to {
+                    let dest = resolve_write_path(root, &dest_rel, false, allow_outside_root)
+                        .map_err(|e| format!("patch[{idx}] ({dest_rel}): {e}. Nothing was written."))?;
+                    if dest == path {
+                        PreparedKind::Edit
+                    } else {
+                        let (dest_existed, dest_old_bytes) = match open_regular(&dest) {
+                            Ok((df, _)) => (true, Some(read_all_bytes(df).map_err(|e| NotRegular::Io(e).message(&dest_rel))?)),
+                            Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+                            Err(other) => return Err(format!("patch[{idx}] ({dest_rel}): {}. Nothing was written.", other.message(&dest_rel))),
+                        };
+                        PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes }
+                    }
+                } else {
+                    PreparedKind::Edit
+                };
+                PreparedEdit {
+                    path,
+                    rel,
+                    #[cfg(unix)]
+                    file_id,
+                    kind,
+                    existed: true,
+                    old,
+                    old_bytes: Some(raw),
+                    new,
+                    normalized_any,
+                    noops: Vec::new(),
+                    total: hunk_total,
+                }
+            }
+        };
+
+        if !seen_paths.insert(edit.path.clone()) {
+            return Err(format!("duplicate path in patch: {}; combine hunks for the same file into one section. Nothing was written.", edit.rel));
+        }
+        if let PreparedKind::Move { dest, dest_rel, .. } = &edit.kind {
+            if !seen_paths.insert(dest.clone()) {
+                return Err(format!("duplicate destination path in patch: {dest_rel}. Nothing was written."));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(id) = edit.file_id {
+            if let Some(prev_rel) = seen_ids.insert(id, edit.rel.clone()) {
+                return Err(format!("duplicate target in patch: {prev_rel} and {} refer to the same file. Nothing was written.", edit.rel));
+            }
+        }
+        prepared.push(edit);
+    }
+    Ok(prepared)
+}
+
+/// Validate and prepare all replacements (text, `rev`+`lines`, or full-file `content`) for one file without touching disk.
+fn prepare_single_edit(root: &Path, args: &Value, allow_outside_root: bool, cancel: &CancelToken) -> Result<PreparedEdit, String> {
     let rel = file_path_arg(args).ok_or("missing required argument: path")?;
+    if let Some(content_val) = args.get("content").filter(|v| !v.is_null()) {
+        let Some(content) = content_val.as_str() else {
+            return Err("content must be a string".into());
+        };
+        if ["old_string", "old", "new_string", "new", "edits", "lines"]
+            .iter()
+            .any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return Err("cannot combine content with edits, old_string, or lines for the same file".into());
+        }
+        let path = resolve_write_path(root, rel, false, allow_outside_root)?;
+        let given_rev = args["rev"].as_str().map(normalize_rev_arg).filter(|s| !s.is_empty());
+        let (existed, old, old_bytes, file_id) = match open_regular(&path) {
+            Ok((file, meta)) => {
+                #[cfg(unix)]
+                let id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+                #[cfg(not(unix))]
+                let id = { let _ = &meta; None::<(u64, u64)> };
+                let raw = read_all_bytes(file).map_err(|e| NotRegular::Io(e).message(rel))?;
+                let actual_rev = rev_of_bytes(&raw);
+                if let Some(given) = given_rev {
+                    if given != actual_rev {
+                        return Err(format!("stale rev {given} for {rel}; current is [rev:{actual_rev}]. Re-read the target lines and retry."));
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                (true, text, Some(raw), id)
+            }
+            Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                if given_rev.is_some() {
+                    return Err(format!("cannot match rev for nonexistent file {rel}"));
+                }
+                (false, String::new(), None, None)
+            }
+            Err(other) => return Err(other.message(rel)),
+        };
+        #[cfg(not(unix))]
+        let _ = file_id;
+        return Ok(PreparedEdit {
+            path,
+            rel: rel.to_string(),
+            #[cfg(unix)]
+            file_id,
+            kind: PreparedKind::Write,
+            existed,
+            old,
+            old_bytes,
+            new: content.to_string(),
+            normalized_any: false,
+            noops: Vec::new(),
+            total: 1,
+        });
+    }
     let mut list = replacements(args)?;
     let total = list.len();
     let label = |i: usize| if total == 1 { String::new() } else { format!("edit {} of {total}: ", i + 1) };
@@ -3461,10 +4821,10 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
     if noops.len() == total {
         return Err(format!("{}old_string and new_string are identical", if total == 1 { "" } else { "in every edit, " }));
     }
-    let path = resolve_scoped_temp(root, rel, false)?;
+    let path = resolve_write_path(root, rel, false, allow_outside_root)?;
     let (file, meta) = open_regular(&path).map_err(|e| e.message(rel))?;
     #[cfg(unix)]
-    let file_id = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
+    let file_id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
     let _ = &meta;
     let old = read_all(file).map_err(|e| NotRegular::Io(e).message(rel))?;
     let actual_rev = rev_of_bytes(old.as_bytes());
@@ -3596,11 +4956,73 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
         }
     }
     new.push_str(&old[at..]);
-    Ok(PreparedEdit { path, rel: rel.to_string(), #[cfg(unix)] file_id, old, new, normalized_any, noops, total })
+    Ok(PreparedEdit {
+        path,
+        rel: rel.to_string(),
+        #[cfg(unix)]
+        file_id,
+        kind: PreparedKind::Edit,
+        existed: true,
+        old,
+        old_bytes: None,
+        new,
+        normalized_any,
+        noops,
+        total,
+    })
+}
+
+fn ensure_parent_dir_for_write(root: &Path, path: &Path, allow_outside_root: bool) -> Result<Vec<PathBuf>, String> {
+    let Some(parent) = path.parent() else { return Ok(Vec::new()) };
+    if parent.exists() {
+        return Ok(Vec::new());
+    }
+    let mut missing = Vec::new();
+    let mut cur = parent;
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directories: {e}"))?;
+    if !allow_outside_root {
+        let parent_canon = parent.canonicalize().map_err(|e| format!("cannot resolve path: {e}"))?;
+        let root_canon = root.canonicalize().map_err(|e| format!("cannot resolve project root: {e}"))?;
+        let in_root = parent_canon.starts_with(&root_canon);
+        let in_scoped = scoped_temp_roots().iter().any(|d| parent_canon.starts_with(d));
+        if !in_root && !in_scoped {
+            for dir in &missing { let _ = std::fs::remove_dir(dir); }
+            return Err(format!("path escapes the project root: {}", path.display()));
+        }
+    }
+    Ok(missing)
 }
 
 fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
-    let mut outcome = changed_file("edited", root, &edit.path, &edit.old, &edit.new);
+    let mut outcome = match &edit.kind {
+        PreparedKind::Edit => changed_file("edited", root, &edit.path, &edit.old, &edit.new),
+        PreparedKind::Write => changed_file("wrote", root, &edit.path, &edit.old, &edit.new),
+        PreparedKind::Delete => {
+            let rel = rel_display(root, &edit.path);
+            let (diff, _, _) = diff_strings(&rel, &edit.old, "", false);
+            ToolOutcome {
+                ok: true,
+                output: format!("deleted {rel} (+0 −{})", diff.removed),
+                diff: Some(diff),
+                ..Default::default()
+            }
+        }
+        PreparedKind::Move { dest, .. } => {
+            let old_rel = rel_display(root, &edit.path);
+            let mut moved = changed_file("moved", root, dest, &edit.old, &edit.new);
+            if let Some(rest) = moved.output.strip_prefix("moved ") {
+                moved.output = format!("moved {old_rel} -> {rest}");
+            }
+            moved
+        }
+    };
     if edit.normalized_any {
         const NOTE: &str = " (matched after normalizing whitespace/CRLF)";
         let first_nl = outcome.output.find('\n').unwrap_or(outcome.output.len());
@@ -3615,50 +5037,51 @@ fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
     outcome
 }
 
-/// Replace exact non-overlapping text in one or more files atomically (pre-validating
-/// every file before writing any file so partial failure leaves disk clean).
-fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
-    edit_file_inner(root, args, cancel).unwrap_or_else(ToolOutcome::err)
+fn apply_prepared_edit(root: &Path, edit: &PreparedEdit, allow_outside_root: bool) -> Result<Vec<PathBuf>, String> {
+    match &edit.kind {
+        PreparedKind::Edit => {
+            write_regular(&edit.path, &edit.rel, edit.new.as_bytes())?;
+            Ok(Vec::new())
+        }
+        PreparedKind::Write => {
+            let dirs = ensure_parent_dir_for_write(root, &edit.path, allow_outside_root)?;
+            if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes()) {
+                for dir in &dirs { let _ = std::fs::remove_dir(dir); }
+                return Err(e);
+            }
+            Ok(dirs)
+        }
+        PreparedKind::Delete => {
+            std::fs::remove_file(&edit.path).map_err(|e| format!("cannot delete {}: {e}", edit.rel))?;
+            Ok(Vec::new())
+        }
+        PreparedKind::Move { dest, dest_rel, .. } => {
+            let dirs = ensure_parent_dir_for_write(root, dest, allow_outside_root)?;
+            if let Err(e) = write_regular(dest, dest_rel, edit.new.as_bytes()) {
+                for dir in &dirs { let _ = std::fs::remove_dir(dir); }
+                return Err(e);
+            }
+            if let Err(e) = std::fs::remove_file(&edit.path) {
+                let _ = std::fs::remove_file(dest);
+                for dir in &dirs { let _ = std::fs::remove_dir(dir); }
+                return Err(format!("cannot remove {} after moving to {dest_rel}: {e}", edit.rel));
+            }
+            Ok(dirs)
+        }
+    }
 }
 
-fn edit_file_inner(root: &Path, args: &Value, cancel: &CancelToken) -> Result<ToolOutcome, String> {
-    let entries = parse_edit_file_entries(args)?;
-    if entries.len() == 1 {
-        let edit = prepare_single_edit(root, &entries[0], cancel)?;
-        write_regular(&edit.path, &edit.rel, edit.new.as_bytes())?;
-        return Ok(format_prepared_edit(root, &edit));
+fn commit_prepared_edits(root: &Path, prepared: Vec<PreparedEdit>, allow_outside_root: bool) -> Result<ToolOutcome, String> {
+    if prepared.len() == 1 {
+        let edit = &prepared[0];
+        apply_prepared_edit(root, edit, allow_outside_root)?;
+        return Ok(format_prepared_edit(root, edit));
     }
-
-    let mut prepared = Vec::with_capacity(entries.len());
-    let mut seen_paths = std::collections::HashSet::with_capacity(entries.len());
-    #[cfg(unix)]
-    let mut seen_ids: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::with_capacity(entries.len());
-    for (idx, entry) in entries.iter().enumerate() {
-        let edit = prepare_single_edit(root, entry, cancel).map_err(|e| {
-            let rel = file_path_arg(entry).unwrap_or("?");
-            let suffix = if e.to_ascii_lowercase().contains("nothing was written") { "" } else { " Nothing was written." };
-            format!("files[{idx}] ({rel}): {e}{suffix}")
-        })?;
-        if !seen_paths.insert(edit.path.clone()) {
-            return Err(format!("duplicate path in files: {}; combine edits for the same file into one entry. Nothing was written.", edit.rel));
-        }
-        #[cfg(unix)]
-        if let Some(prev_rel) = seen_ids.insert(edit.file_id, edit.rel.clone()) {
-            return Err(format!("duplicate target in files: {prev_rel} and {} refer to the same file; combine edits for the same file into one entry. Nothing was written.", edit.rel));
-        }
-        prepared.push(edit);
-    }
-
+    let mut created_dirs: Vec<Vec<PathBuf>> = Vec::with_capacity(prepared.len());
     for (written, edit) in prepared.iter().enumerate() {
-        if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes()) {
-            let failed: Vec<&str> = prepared[..written].iter().rev()
-                .filter(|p| write_regular(&p.path, &p.rel, p.old.as_bytes()).is_err())
-                .map(|p| p.rel.as_str()).collect();
-            return Err(if failed.is_empty() {
-                format!("{e}. Earlier files in this batch were restored.")
-            } else {
-                format!("{e}; rollback failed for: {}", failed.join(", "))
-            });
+        match apply_prepared_edit(root, edit, allow_outside_root) {
+            Ok(dirs) => created_dirs.push(dirs),
+            Err(e) => return Err(rollback_prepared_edits(&prepared[..written], &created_dirs, e)),
         }
     }
 
@@ -3680,6 +5103,99 @@ fn edit_file_inner(root: &Path, args: &Value, cancel: &CancelToken) -> Result<To
         diff: Some(DiffInfo { path: format!("{} files", prepared.len()), diff: truncate(&combined_diff, 40_000), added: total_added, removed: total_removed }),
         ..Default::default()
     })
+}
+
+/// Replace exact non-overlapping text, create/overwrite files, or apply unified/Codex
+/// patches atomically (pre-validating every file before touching disk).
+#[cfg(test)]
+fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
+    edit_file_with_policy(root, args, false, cancel)
+}
+
+fn edit_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool, cancel: &CancelToken) -> ToolOutcome {
+    edit_file_inner(root, args, allow_outside_root, cancel).unwrap_or_else(ToolOutcome::err)
+}
+
+fn edit_file_inner(root: &Path, args: &Value, allow_outside_root: bool, cancel: &CancelToken) -> Result<ToolOutcome, String> {
+    if let Some(patch_val) = args.get("patch").filter(|v| !v.is_null()) {
+        let Some(patch_text) = patch_val.as_str() else {
+            return Err("patch must be a string".into());
+        };
+        if ["path", "file", "files", "edits", "old_string", "old", "new_string", "new", "lines", "content"]
+            .iter()
+            .any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return Err("cannot combine patch with path, files, edits, old_string, lines, or content".into());
+        }
+        let prepared = prepare_patch_edits(root, patch_text, allow_outside_root, cancel)?;
+        return commit_prepared_edits(root, prepared, allow_outside_root);
+    }
+
+    let entries = parse_edit_file_entries(args)?;
+    if entries.len() == 1 {
+        let edit = prepare_single_edit(root, &entries[0], allow_outside_root, cancel)?;
+        return commit_prepared_edits(root, vec![edit], allow_outside_root);
+    }
+
+    let mut prepared = Vec::with_capacity(entries.len());
+    let mut seen_paths = std::collections::HashSet::with_capacity(entries.len());
+    #[cfg(unix)]
+    let mut seen_ids: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let edit = prepare_single_edit(root, entry, allow_outside_root, cancel).map_err(|e| {
+            let rel = file_path_arg(entry).unwrap_or("?");
+            let suffix = if e.to_ascii_lowercase().contains("nothing was written") { "" } else { " Nothing was written." };
+            format!("files[{idx}] ({rel}): {e}{suffix}")
+        })?;
+        if !seen_paths.insert(edit.path.clone()) {
+            return Err(format!("duplicate path in files: {}; combine edits for the same file into one entry. Nothing was written.", edit.rel));
+        }
+        #[cfg(unix)]
+        if let Some(id) = edit.file_id {
+            if let Some(prev_rel) = seen_ids.insert(id, edit.rel.clone()) {
+                return Err(format!("duplicate target in files: {prev_rel} and {} refer to the same file; combine edits for the same file into one entry. Nothing was written.", edit.rel));
+            }
+        }
+        prepared.push(edit);
+    }
+    commit_prepared_edits(root, prepared, allow_outside_root)
+}
+
+fn rollback_prepared_edits(written: &[PreparedEdit], created_dirs: &[Vec<PathBuf>], err: String) -> String {
+    let mut failed: Vec<&str> = Vec::new();
+    for (p, dirs) in written.iter().zip(created_dirs.iter()).rev() {
+        let restored = match &p.kind {
+            PreparedKind::Edit | PreparedKind::Write => {
+                if p.existed {
+                    let bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
+                    write_regular(&p.path, &p.rel, bytes).is_ok()
+                } else {
+                    std::fs::remove_file(&p.path).is_ok()
+                }
+            }
+            PreparedKind::Delete => {
+                let bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
+                write_regular(&p.path, &p.rel, bytes).is_ok()
+            }
+            PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes } => {
+                let src_bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
+                let src_ok = write_regular(&p.path, &p.rel, src_bytes).is_ok();
+                let dest_ok = if *dest_existed {
+                    dest_old_bytes.as_deref().is_some_and(|b| write_regular(dest, dest_rel, b).is_ok())
+                } else {
+                    std::fs::remove_file(dest).is_ok()
+                };
+                src_ok && dest_ok
+            }
+        };
+        for dir in dirs { let _ = std::fs::remove_dir(dir); }
+        if !restored { failed.push(p.rel.as_str()); }
+    }
+    if failed.is_empty() {
+        format!("{err}. Earlier files in this batch were restored.")
+    } else {
+        format!("{err}; rollback failed for: {}", failed.join(", "))
+    }
 }
 
 /// Strip uniform consecutive line-number prefixes (`12 `, `12: `, `12| `) from
@@ -4365,24 +5881,228 @@ fn insert_failure_highlights(body: &mut String, highlights: &str) {
     body.insert_str(at, highlights);
 }
 
+fn parse_collapsed_passing_count(trimmed: &str) -> Option<usize> {
+    let inner = trimmed
+        .strip_prefix("[... ")?
+        .strip_suffix(" passing/progress lines collapsed ...]")?;
+    inner.parse::<usize>().ok()
+}
+
+fn is_distill_boilerplate_line(line: &str) -> Option<usize> {
+    let trimmed = strip_line_ending(line).trim_end_matches('\r').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(n) = parse_collapsed_passing_count(trimmed) {
+        return Some(n);
+    }
+    const KEEP: &[&str] = &[
+        "FAIL", "ERROR", "Error", "error:", "error[", "warning:", "warning[", "WARNING",
+        "Traceback", "Exception", "panic", "assert", "AssertionError", "diff", "fatal:",
+        "--- FAIL:", "FAILED",
+    ];
+    if KEEP.iter().any(|kw| trimmed.contains(kw)) {
+        return None;
+    }
+    if is_passing_or_progress_line(line) {
+        return Some(1);
+    }
+    const PREFIXES: &[&str] = &[
+        "Compiling ",
+        "Downloading ",
+        "Downloaded ",
+        "Fresh ",
+        "Locking ",
+        "Updating ",
+        "Checking ",
+        "Building ",
+        "Fetching ",
+        "=== RUN",
+        "=== PAUSE",
+        "=== CONT",
+        "ok  \t",
+        "ok   ",
+        "collecting ",
+        "Collecting ",
+        "npm http fetch ",
+        "npm info ",
+        "Get:",
+        "Hit:",
+    ];
+    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return Some(1);
+    }
+    None
+}
+
+/// At-birth structured distiller for high-volume test runner and compiler output.
+///
+/// - When `exit_ok == true`: if `text.len() > 2_048` and at least 10 boilerplate
+///   lines account for at least 50% of non-empty lines, collapses consecutive
+///   boilerplate runs into `[... N passing/build lines collapsed]` while keeping
+///   all summaries, warnings, and non-boilerplate lines.
+/// - When `exit_ok == false`: strips boilerplate passing/compiling lines whenever
+///   at least 6 boilerplate lines exist so 100% of the output budget goes to
+///   compiler errors, failing test names, assertion diffs, and tracebacks.
+fn distill_process_text(text: &str, exit_ok: bool) -> Cow<'_, str> {
+    if exit_ok && text.len() <= 2_048 {
+        return Cow::Borrowed(text);
+    }
+    let mut non_empty = 0usize;
+    let mut boilerplate = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = strip_line_ending(line).trim_end_matches('\r').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(weight) = is_distill_boilerplate_line(line) {
+            boilerplate += weight;
+            non_empty += weight;
+        } else {
+            non_empty += 1;
+        }
+    }
+    if exit_ok {
+        if boilerplate < 10 || boilerplate.saturating_mul(2) < non_empty {
+            return Cow::Borrowed(text);
+        }
+        use std::fmt::Write;
+        let mut out = String::with_capacity(text.len() / 2);
+        let mut run_count = 0usize;
+        let mut run_raw: Option<&str> = None;
+        let flush_run = |out: &mut String, run_count: &mut usize, run_raw: &mut Option<&str>| {
+            if *run_count >= 2 {
+                let _ = writeln!(out, "[... {} passing/build lines collapsed]", *run_count);
+            } else if let Some(single) = run_raw.take() {
+                out.push_str(single);
+            }
+            *run_count = 0;
+            *run_raw = None;
+        };
+        for line in text.split_inclusive('\n') {
+            if let Some(weight) = is_distill_boilerplate_line(line) {
+                if run_count == 0 {
+                    run_raw = Some(line);
+                } else {
+                    run_raw = None;
+                }
+                run_count += weight;
+            } else {
+                flush_run(&mut out, &mut run_count, &mut run_raw);
+                out.push_str(line);
+            }
+        }
+        flush_run(&mut out, &mut run_count, &mut run_raw);
+        if out.len() < text.len() {
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(text)
+        }
+    } else {
+        if boilerplate < 6 {
+            return Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len() / 2);
+        for line in text.split_inclusive('\n') {
+            if is_distill_boilerplate_line(line).is_none() {
+                out.push_str(line);
+            }
+        }
+        if out.trim().is_empty() {
+            return Cow::Borrowed(text);
+        }
+        Cow::Owned(out)
+    }
+}
+
+/// Slice a text stream to fit `share` bytes, keeping head + tail (anchored on the
+/// first failure line when `failure_anchor` is true and an early failure would be
+/// lost to a tail-only cut).
+fn slice_head_tail(text: &str, share: usize, failure_anchor: bool) -> (String, bool) {
+    if text.len() <= share {
+        return (text.to_string(), false);
+    }
+    if share < 256 {
+        return (kept_tail(text, share).to_string(), false);
+    }
+    let tail_only = kept_tail(text, share);
+    let tail_only_start = text.len().saturating_sub(tail_only.len());
+    let anchor_start = if failure_anchor {
+        let mut off = 0usize;
+        let mut found = None;
+        for line in text.split_inclusive('\n') {
+            if off >= tail_only_start {
+                break;
+            }
+            if is_failure_highlight_line(line.trim()) {
+                found = Some(off);
+                break;
+            }
+            off += line.len();
+        }
+        found
+    } else {
+        None
+    };
+
+    let (head_slice, head_budget) = match anchor_start {
+        Some(pos) => (&text[pos..], share / 3),
+        None => (text, share / HEAD_SHARE_DIVISOR),
+    };
+    let head = kept_head(head_slice, head_budget);
+    if head.is_empty() {
+        return (tail_only.to_string(), false);
+    }
+    let sep = if head.ends_with('\n') { "" } else { "\n" };
+    let head_end = anchor_start.unwrap_or(0) + head.len();
+    let probe_marker = omission_marker(text.len() as u64);
+    let tail_budget = share.saturating_sub(head.len() + sep.len() + probe_marker.len());
+    if tail_budget < 64 {
+        return (tail_only.to_string(), false);
+    }
+    let remaining = &text[head_end..];
+    let tail = kept_tail(remaining, tail_budget);
+    let omitted = remaining.len().saturating_sub(tail.len()) as u64;
+    if omitted == 0 {
+        return (format!("{head}{sep}{tail}"), anchor_start.is_none());
+    }
+    let marker = omission_marker(omitted);
+    (format!("{head}{sep}{marker}{tail}"), anchor_start.is_none())
+}
+
 pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) -> (String, bool) {
-    let (stdout, stderr) = (captured_text(&output.stdout), captured_text(&output.stderr));
+    let exit_ok = matches!(&output.termination, Termination::Exited(s) if s.success());
+    let (raw_stdout, raw_stderr) = (captured_text(&output.stdout), captured_text(&output.stderr));
+    let (dist_stdout, dist_stderr) = (distill_process_text(&raw_stdout, exit_ok), distill_process_text(&raw_stderr, exit_ok));
+    let (stdout_distilled, stderr_distilled) = (matches!(dist_stdout, Cow::Owned(_)), matches!(dist_stderr, Cow::Owned(_)));
+    let (stdout, stderr) = (dist_stdout.as_ref(), dist_stderr.as_ref());
     let (label, stderr) = match (stderr.trim().is_empty(), stdout.is_empty()) {
         (true, _) => ("", ""),
-        (false, true) => ("[stderr]\n", stderr.as_str()),
-        (false, false) => ("\n[stderr]\n", stderr.as_str()),
+        (false, true) => ("[stderr]\n", stderr),
+        (false, false) => ("\n[stderr]\n", stderr),
     };
     let needs_notice = output.log_truncated || stream_was_truncated(&output.stdout) || stream_was_truncated(&output.stderr) || stdout.len() + label.len() + stderr.len() > max_bytes;
     let spill_preview = needs_notice && !output.log_truncated && output.log_path.is_some();
     let shown = if spill_preview { max_bytes / PREVIEW_DIVISOR } else { max_bytes };
     let budget = shown.saturating_sub(label.len());
+    let render_one = |stream: &execution::CapturedStream, text: &str, distilled: bool, share: usize| {
+        if distilled {
+            if !stream_was_truncated(stream) && text.len() <= share {
+                (text.to_string(), false)
+            } else {
+                slice_head_tail(text, share, !exit_ok)
+            }
+        } else {
+            kept_stream(stream, text, share)
+        }
+    };
     let render_streams = |b: usize| {
-        let sn = if stream_was_truncated(&output.stdout) { b } else { stdout.len() };
-        let en = if stream_was_truncated(&output.stderr) { b } else { stderr.len() };
+        let sn = if stream_was_truncated(&output.stdout) && !stdout_distilled { b } else { stdout.len() };
+        let en = if stream_was_truncated(&output.stderr) && !stderr_distilled { b } else { stderr.len() };
         let share = sn.min((b / 2).max(b.saturating_sub(en)));
-        let (mut text, mut hk) = kept_stream(&output.stdout, &stdout, share);
+        let (mut text, mut hk) = render_one(&output.stdout, stdout, stdout_distilled, share);
         if !label.is_empty() {
-            let (kept, ehk) = kept_stream(&output.stderr, stderr, b - share);
+            let (kept, ehk) = render_one(&output.stderr, stderr, stderr_distilled, b.saturating_sub(share));
             text.push_str(label); text.push_str(&kept); hk |= ehk;
         }
         (text, hk)
@@ -4427,9 +6147,34 @@ fn bash_shell() -> &'static str {
 }
 
 /// Pass bash command text via `OPENMAX_COMMAND` + `unset`/`eval` so it stays
-/// out of shell argv and child environments. See `docs/execution.md`.
+/// out of shell argv and child environments. When `OPENMAX_CWD_TRAP` is set,
+/// install an EXIT trap before running the command so `pwd -P` is recorded
+/// while preserving exit status, signals, `set -euo pipefail`, and `allexport`.
+/// See `docs/execution.md`.
 const COMMAND_VAR: &str = "OPENMAX_COMMAND";
-const RUN_COMMAND: &str = r#"eval "unset OPENMAX_COMMAND; $OPENMAX_COMMAND""#;
+const CWD_TRAP_VAR: &str = "OPENMAX_CWD_TRAP";
+const RUN_COMMAND: &str = "[ -z \"${OPENMAX_CWD_TRAP:-}\" ] || trap \"$OPENMAX_CWD_TRAP\" EXIT\neval \"unset OPENMAX_COMMAND OPENMAX_CWD_TRAP; $OPENMAX_COMMAND\"";
+
+struct TempCwdGuard(PathBuf);
+impl Drop for TempCwdGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Best-effort creation of the documented scratch directory before shell commands
+/// run so `cd /tmp/openmax-scratch` never fails with ENOENT.
+fn ensure_scratch_dir() {
+    let _ = std::fs::create_dir_all(std::env::temp_dir().join("openmax-scratch"));
+    #[cfg(unix)]
+    {
+        let _ = std::fs::create_dir_all(Path::new("/tmp/openmax-scratch"));
+    }
+}
 
 /// Default and maximum seconds a bash call may run.
 pub(crate) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -4627,15 +6372,39 @@ async fn run_bash_process(
     idle_watch: IdleWatch,
     cancel: Arc<CancelToken>,
     background: &SessionBackground,
+    persist_cwd: bool,
 ) -> (Result<ProcessOutput, ProcessError>, bool, Option<u64>) {
+    ensure_scratch_dir();
+    let effective_cwd = if persist_cwd {
+        let mut guard = background.bash_cwd.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(dir) if dir.is_dir() => dir.clone(),
+            Some(_) => {
+                *guard = None;
+                root.to_path_buf()
+            }
+            None => root.to_path_buf(),
+        }
+    } else {
+        root.to_path_buf()
+    };
+    let mut env = vec![(COMMAND_VAR.into(), command.into())];
+    let cwd_guard = if persist_cwd {
+        let path = std::env::temp_dir().join(format!("openmax-cwd-{}.txt", uuid::Uuid::new_v4().simple()));
+        let trap = format!("rc=$?; pwd -P > {} 2>/dev/null || true; exit $rc", shell_single_quote(&path.to_string_lossy()));
+        env.push((CWD_TRAP_VAR.into(), trap.into()));
+        Some(TempCwdGuard(path))
+    } else {
+        None
+    };
     let request = ProcessRequest {
-        program: bash_shell().into(), args: vec!["-c".into(), RUN_COMMAND.into()], cwd: root.to_path_buf(), stdin: StdinMode::Null,
+        program: bash_shell().into(), args: vec!["-c".into(), RUN_COMMAND.into()], cwd: effective_cwd, stdin: StdinMode::Null,
         timeout, idle_watch,
         capture: CaptureSpec {
             head_bytes: cap / HEAD_SHARE_DIVISOR, tail_bytes: cap - cap / HEAD_SHARE_DIVISOR,
             spill_dir: Some(data_dir.join("cmd-logs")), spill_bytes_per_stream: 16 * 1024 * 1024, redraws: true,
         },
-        sandbox: None, env_allowlist: None, self_link: true, env: vec![(COMMAND_VAR.into(), command.into())],
+        sandbox: None, env_allowlist: None, self_link: true, env,
     };
     let watched = execution::track_detached(&background.detached, &[]);
     let policy = if watched.is_empty() { SleepWake::Off } else { sleep_wake_policy(command) };
@@ -4643,6 +6412,21 @@ async fn run_bash_process(
     if let Some(n) = oom_kills() { let _ = OOM_KILLS.compare_exchange(0, n + 1, Relaxed, Relaxed); }
     let progress = std::mem::take(&mut *cancel.progress.lock().unwrap());
     let result = execution::run_process_watching(request, cancel, wake, progress).await;
+    if let Some(guard) = cwd_guard {
+        if let Ok(raw) = std::fs::read_to_string(&guard.0) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let cand = PathBuf::from(trimmed);
+                let mut slot = background.bash_cwd.lock().unwrap_or_else(|e| e.into_inner());
+                if cand.is_dir() {
+                    *slot = Some(cand);
+                } else if slot.as_ref().is_some_and(|cur| !cur.is_dir()) {
+                    *slot = None;
+                }
+            }
+        }
+        drop(guard);
+    }
     let memory_stop = result.as_ref().is_ok_and(|p| matches!(p.termination, Termination::Stuck { after_memory_kill: true, .. }));
     if let Ok(output) = &result {
         if !output.detached_pids.is_empty() || output.woke_sleep.is_some() {
@@ -4673,13 +6457,57 @@ fn oom_note_suffix(oom_delta: Option<u64>) -> String {
     }
 }
 
-/// Format one `ProcessOutput` into `(ok, status_label, body_without_exit_prefix, truncated)`
-/// cleanly capped within `cap` bytes (reserving space for `header_len`).
+/// Distilled, failure-anchored head+tail output renderer for inline `verify`
+/// commands within `max_bytes` (4 KiB default) instead of full bash caps.
+fn render_verify_output(output: &ProcessOutput, max_bytes: usize, exit_ok: bool) -> (String, bool) {
+    let (raw_stdout, raw_stderr) = (captured_text(&output.stdout), captured_text(&output.stderr));
+    let (dist_stdout, dist_stderr) = (distill_process_text(&raw_stdout, exit_ok), distill_process_text(&raw_stderr, exit_ok));
+    let (stdout, stderr) = (dist_stdout.as_ref(), dist_stderr.as_ref());
+    let (label, stderr) = match (stderr.trim().is_empty(), stdout.is_empty()) {
+        (true, _) => ("", ""),
+        (false, true) => ("[stderr]\n", stderr),
+        (false, false) => ("\n[stderr]\n", stderr),
+    };
+    let truncated = output.log_truncated
+        || stream_was_truncated(&output.stdout)
+        || stream_was_truncated(&output.stderr)
+        || stdout.len() + label.len() + stderr.len() > max_bytes;
+    if !truncated {
+        let mut combined = stdout.to_string();
+        if !label.is_empty() {
+            combined.push_str(label);
+            combined.push_str(stderr);
+        }
+        return if combined.trim().is_empty() { ("(no output)".into(), false) } else { (combined, false) };
+    }
+    let notice_mid = truncation_notice(output.log_path.as_ref(), true);
+    let notice_start = truncation_notice(output.log_path.as_ref(), false);
+    let max_notice_len = notice_mid.len().max(notice_start.len());
+    let body_budget = max_bytes.saturating_sub(max_notice_len + 1 + label.len());
+    let sn = if stream_was_truncated(&output.stdout) { body_budget } else { stdout.len() };
+    let en = if stream_was_truncated(&output.stderr) { body_budget } else { stderr.len() };
+    let stdout_share = sn.min((body_budget / 2).max(body_budget.saturating_sub(en)));
+    let (kept_out, mut head_kept) = slice_head_tail(stdout, stdout_share, !exit_ok);
+    let mut body = String::with_capacity(body_budget + label.len());
+    body.push_str(&kept_out);
+    if !label.is_empty() {
+        let stderr_share = body_budget.saturating_sub(kept_out.len());
+        let (kept_err, ehk) = slice_head_tail(stderr, stderr_share, !exit_ok);
+        body.push_str(label);
+        body.push_str(&kept_err);
+        head_kept |= ehk;
+    }
+    let notice = if head_kept { notice_mid } else { notice_start };
+    (format!("{notice}\n{body}"), true)
+}
+
+/// Format one inline `verify` `ProcessOutput` into `(ok, status_label, body, truncated)`
+/// distilled + failure-anchored head+tail within `cap` bytes (reserving room for
+/// `\n[verify <status>]\n` + notes).
 fn render_labeled_bash_body(
     output: &ProcessOutput,
     deadline: &BashDeadline,
     cap: usize,
-    header_len: usize,
     background_noted: &AtomicBool,
     allow_wake_exit: bool,
 ) -> (bool, String, String, bool) {
@@ -4699,21 +6527,24 @@ fn render_labeled_bash_body(
                 describe_exit(status)
             };
             let note = background_and_wake_note(output, background_noted);
-            let reserved = header_len + note.as_ref().map_or(0, |n| n.len() + 1);
+            let oom_tag = (!ok && output.oom_killed).then_some("[env: oom_killed]");
+            let header_len = "\n[verify ]\n".len() + status_label.len();
+            let reserved = header_len
+                + note.as_ref().map_or(0, |n| n.len() + 1)
+                + oom_tag.map_or(0, |t| t.len() + 1);
             let budget = cap.saturating_sub(reserved).max(1);
-            let (mut body, truncated) = render_process_output(output, budget);
+            let (mut body, truncated) = render_verify_output(output, budget, ok);
             if let Some(note) = note {
                 body.push('\n');
                 body.push_str(&note);
             }
-            if !ok && output.oom_killed {
-                body.push_str("\n[env: oom_killed]");
+            if let Some(tag) = oom_tag {
+                body.push('\n');
+                body.push_str(tag);
             }
             (ok, status_label, body, truncated)
         }
         Termination::TimedOut => {
-            let budget = cap.saturating_sub(header_len).max(1);
-            let (body, truncated) = render_process_output(output, budget);
             let tag = if let Some(s) = output.silent_before_timeout.filter(|&d| d > SILENT_STALL_THRESHOLD) {
                 format!("timed out after {}s (silent stall: {}s)", deadline.secs, s.as_secs())
             } else if output.had_output && deadline.secs > SILENT_STALL_THRESHOLD.as_secs() {
@@ -4721,6 +6552,9 @@ fn render_labeled_bash_body(
             } else {
                 format!("timed out after {}s", deadline.secs)
             };
+            let header_len = "\n[verify ]\n".len() + tag.len();
+            let budget = cap.saturating_sub(header_len).max(1);
+            let (body, truncated) = render_verify_output(output, budget, false);
             (false, tag, body, truncated)
         }
         Termination::Stuck { idle, running, after_memory_kill } => {
@@ -4730,8 +6564,9 @@ fn render_labeled_bash_body(
             } else {
                 format!("stopped after {}s idle ({running})", idle.as_secs())
             };
+            let header_len = "\n[verify ]\n".len() + reason.len();
             let budget = cap.saturating_sub(header_len).max(1);
-            let (body, truncated) = render_process_output(output, budget);
+            let (body, truncated) = render_verify_output(output, budget, false);
             (false, reason, body, truncated)
         }
     }
@@ -4753,15 +6588,18 @@ async fn append_verify_outcome(
         return;
     }
     let deadline = bash_deadline(args);
+    let verify_cap = caps.command_bytes.min(MAX_VERIFY_OUTPUT_BYTES);
+    let capture_cap = caps.command_bytes.max(verify_cap.saturating_mul(2));
     let (result, allow_wake, oom_delta) = run_bash_process(
         data_dir,
         root,
         verify_cmd,
         execution::timeout_secs(deadline.secs),
-        caps.command_bytes,
+        capture_cap,
         caps.idle_watch,
         cancel,
         background,
+        false,
     )
     .await;
     match result {
@@ -4775,8 +6613,7 @@ async fn append_verify_outcome(
             let (verify_ok, status_label, body, truncated) = render_labeled_bash_body(
                 &output,
                 &deadline,
-                caps.command_bytes,
-                24,
+                verify_cap,
                 &background.noted,
                 allow_wake,
             );
@@ -4815,6 +6652,7 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
         caps.idle_watch,
         cancel,
         background,
+        true,
     )
     .await;
     let mut already_oom = false;
@@ -5664,13 +7502,14 @@ mod tests {
         let del = edit_file(&root, &json!({"path": "ws.txt", "old_string": "updated  \n", "new_string": ""}));
         assert!(del.output.starts_with("edited ws.txt (+0 −1) [rev:") && del.output.ends_with("] L2"), "{}", del.output);
 
-        // edit_file schema hints hybrid rev+lines, batching/verify, and types files.items; grep omits dead files_only.
+        // edit_file schema hints hybrid rev+lines, patch, files[].content, verify; grep omits dead files_only.
         let schemas = tool_schemas().as_array().unwrap();
         let ef = schemas.iter().find(|t| t["function"]["name"] == "edit_file").unwrap();
         let ef_desc = ef["function"]["description"].as_str().unwrap();
-        assert!(ef_desc.contains("files[]") && ef_desc.contains("verify") && ef_desc.contains("rev+lines"), "{ef_desc}");
+        assert!(ef_desc.contains("files[].content") && ef_desc.contains("patch") && ef_desc.contains("verify") && ef_desc.contains("rev+lines"), "{ef_desc}");
+        assert!(ef["function"]["parameters"]["properties"].get("patch").is_some(), "edit_file must type patch");
         let fi_props = &ef["function"]["parameters"]["properties"]["files"]["items"]["properties"];
-        for k in ["path", "old_string", "new_string", "edits", "rev"] {
+        for k in ["path", "rev", "content", "edits"] {
             assert!(fi_props.get(k).is_some(), "edit_file.files.items must type {k}: {fi_props}");
         }
         let gr = schemas.iter().find(|t| t["function"]["name"] == "grep").unwrap();
@@ -7098,11 +8937,12 @@ mod tests {
     async fn a_line_past_the_redraw_limit_reaches_the_model_whole() {
         let root = temp_project();
         let cmd = "head -c 9500 /dev/zero | tr '\\0' L; printf '\\rmid\\rnext\\nshort\\rlast\\n'";
+        let caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000));
         let out = bash_tool(
             &root.join("data"),
             &root,
             &json!({"command": cmd}),
-            OutputCaps::default(),
+            caps,
             Arc::new(CancelToken::default()),
         )
         .await;
@@ -8588,7 +10428,7 @@ mod tests {
         let (floor, ceiling) = (cap_for(None, None), cap_for(None, Some(usize::MAX)));
         let formula = |tokens: usize| (tokens * 3 / 8).clamp(floor, ceiling);
         assert!(floor < ceiling, "{floor} {ceiling}");
-        for (window, regime) in [(16_384, "floor"), (35_000, "between"), (38_230, "ceiling"), (1_000_000, "ceiling")] {
+        for (window, regime) in [(16_384, "floor"), (24_000, "between"), (27_307, "ceiling"), (1_000_000, "ceiling")] {
             let cap = cap_for(None, Some(window));
             assert_eq!(cap, formula(window), "a {window}-token window");
             let expected = match regime {
@@ -8598,13 +10438,13 @@ mod tests {
             };
             assert_eq!(cap, expected, "a {window}-token window sits at the {regime}");
         }
-        assert!(floor < cap_for(None, Some(35_000)) && cap_for(None, Some(35_000)) < ceiling);
+        assert!(floor < cap_for(None, Some(24_000)) && cap_for(None, Some(24_000)) < ceiling);
         let docs = configuration_doc();
         let documented = format!("three eighths of a byte per token of `context_tokens`, between {floor} and {ceiling}");
         assert!(docs.contains(&documented), "docs/configuration.md does not say {documented}");
     }
 
-    /// A 13.5 KB result of one stream is sent whole to a model whose window
+    /// A 9.5 KB result of one stream is sent whole to a model whose window
     /// lifts the cap above it, and as a quarter-cap preview of its log to one
     /// whose window keeps the cap below it. Over the cap, the preview keeps
     /// its fraction of whichever cap applies.
@@ -8612,7 +10452,7 @@ mod tests {
     async fn a_result_is_whole_on_a_large_window_and_previewed_on_a_small_one() {
         let root = temp_project();
         let data = root.join("data");
-        let size = 13_500;
+        let size = 9_500;
         let caps = |window| OutputCaps::from_settings(&crate::config::Settings::default(), Some(window));
         let (small, large) = (caps(16_384), caps(131_072));
         assert!(small.command_bytes < size && size <= large.command_bytes, "{} {}", small.command_bytes, large.command_bytes);
@@ -8634,15 +10474,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `OutputCaps` scales `read_file` headroom by context window: `(16_000, 500L)`
-    /// on unknown / <128k windows and `(32_000, 800L)` on >=128k windows, while
+    /// `OutputCaps` scales `read_file` headroom by context window: `(16_384, 500L)`
+    /// on unknown / <128k windows and `(24_576, 600L)` on >=128k windows, while
     /// honoring any smaller explicit `max_output_bytes`.
     #[tokio::test]
     async fn read_file_scales_headroom_for_large_windows_and_honors_smaller_setting() {
-        assert_eq!(MAX_READ_BYTES, 16_000);
-        assert_eq!(MAX_LARGE_WINDOW_READ_BYTES, 32_000);
+        assert_eq!(MAX_READ_BYTES, 16_384);
+        assert_eq!(MAX_BATCH_READ_BYTES, 24_576);
+        assert_eq!(MAX_LARGE_WINDOW_READ_BYTES, 24_576);
         assert_eq!(DEFAULT_READ_LINES, 500);
-        assert_eq!(LARGE_WINDOW_READ_LINES, 800);
+        assert_eq!(LARGE_WINDOW_READ_LINES, 600);
         assert_eq!(MAX_READ_LINES, 1_500);
         assert_eq!(MAX_GREP_BYTES, 8 * 1024);
         assert_eq!(MAX_GREP_PER_FILE, 8);
@@ -8653,12 +10494,12 @@ mod tests {
         let edge_below = OutputCaps::from_settings(&crate::config::Settings::default(), Some(127_999));
         let large128k = OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000));
         let large1m = OutputCaps::from_settings(&crate::config::Settings::default(), Some(1_000_000));
-        assert_eq!((OutputCaps::default().read_bytes(), OutputCaps::default().default_read_lines()), (16_000, 500));
-        assert_eq!((unknown.read_bytes(), unknown.default_read_lines()), (16_000, 500));
-        assert_eq!((small32k.read_bytes(), small32k.default_read_lines()), (16_000, 500));
-        assert_eq!((edge_below.read_bytes(), edge_below.default_read_lines()), (16_000, 500));
-        assert_eq!((large128k.read_bytes(), large128k.default_read_lines()), (32_000, 800));
-        assert_eq!((large1m.read_bytes(), large1m.default_read_lines()), (32_000, 800));
+        assert_eq!((OutputCaps::default().read_bytes(), OutputCaps::default().default_read_lines()), (16_384, 500));
+        assert_eq!((unknown.read_bytes(), unknown.default_read_lines()), (16_384, 500));
+        assert_eq!((small32k.read_bytes(), small32k.default_read_lines()), (16_384, 500));
+        assert_eq!((edge_below.read_bytes(), edge_below.default_read_lines()), (16_384, 500));
+        assert_eq!((large128k.read_bytes(), large128k.default_read_lines()), (24_576, 600));
+        assert_eq!((large1m.read_bytes(), large1m.default_read_lines()), (24_576, 600));
         let set = |bytes, window| OutputCaps::from_settings(&crate::config::Settings { max_output_bytes: Some(bytes), ..Default::default() }, window);
         assert_eq!(set(1_000, None).read_bytes(), 1_000);
         assert_eq!(set(12_000, None).read_bytes(), 12_000);
@@ -8667,9 +10508,9 @@ mod tests {
         assert_eq!(set(20_000, Some(1_000_000)).read_bytes(), 20_000);
         assert_eq!(set(usize::MAX, Some(1_000_000)).read_bytes(), MAX_LARGE_WINDOW_READ_BYTES);
 
-        // ~24 KB file (400 lines * 60B): capped at 16 KB on 32k window, returned whole on 128k window.
+        // ~20 KB file (320 lines * 60B): capped at 16 KiB on 32k window, returned whole on 128k window.
         let line = format!("{}\n", "r".repeat(59));
-        std::fs::write(root.join("docs/mid.txt"), line.repeat(400)).unwrap();
+        std::fs::write(root.join("docs/mid.txt"), line.repeat(320)).unwrap();
         let (args, data) = (json!({"path": "docs/mid.txt"}), root.join("data"));
         let read = |caps| execute("read_file", &args, &data, &root, caps, Arc::new(CancelToken::default()));
         let on_small = read(small32k).await;
@@ -8677,7 +10518,7 @@ mod tests {
         assert!(on_small.output.contains("output limit reached at line"), "{}", on_small.output.lines().last().unwrap_or_default());
         let on_large = read(large128k).await;
         assert!(on_large.ok && on_large.output.len() > MAX_READ_BYTES && !on_large.output.contains("output limit reached"), "{}", on_large.output.len());
-        // ~42 KB file (700 lines * 60B): capped at 32 KB even on 1M window.
+        // ~42 KB file (700 lines * 60B): capped at 24 KiB even on 1M window.
         std::fs::write(root.join("docs/big.txt"), line.repeat(700)).unwrap();
         let on_big = execute("read_file", &json!({"path": "docs/big.txt"}), &data, &root, large1m, Arc::new(CancelToken::default())).await;
         assert!(on_big.ok && on_big.output.len() <= MAX_LARGE_WINDOW_READ_BYTES + 200, "{}", on_big.output.len());
@@ -8688,16 +10529,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Default bash spills at 12 KiB (unknown window) and 14 KiB (1M window),
-    /// while `OutputCaps::read_bytes()` scales to 16,000 (standard) / 32,000 (>=128k).
+    /// Default bash spills at 8 KiB (unknown window) and 10 KiB (>=27.3k / 1M window),
+    /// while `OutputCaps::read_bytes()` scales to 16,384 (standard) / 24,576 (>=128k).
     #[tokio::test]
-    async fn bash_spills_at_12k_default_and_14k_large_window_while_read_bytes_scales() {
-        assert_eq!(MAX_OUTPUT_BYTES, 12 * 1024);
-        assert_eq!(MAX_WINDOW_OUTPUT_BYTES, 14 * 1024);
+    async fn bash_spills_at_8k_default_and_10k_large_window_while_read_bytes_scales() {
+        assert_eq!(MAX_OUTPUT_BYTES, 8 * 1024);
+        assert_eq!(MAX_WINDOW_OUTPUT_BYTES, 10 * 1024);
+        assert_eq!(MAX_VERIFY_OUTPUT_BYTES, 4 * 1024);
+        assert_eq!(HEAD_SHARE_DIVISOR, 4);
         let default_caps = OutputCaps::from_settings(&crate::config::Settings::default(), None);
         let large_caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(1_000_000));
-        assert_eq!((default_caps.command_bytes, default_caps.read_bytes(), default_caps.default_read_lines()), (12 * 1024, 16_000, 500));
-        assert_eq!((large_caps.command_bytes, large_caps.read_bytes(), large_caps.default_read_lines()), (14 * 1024, 32_000, 800));
+        assert_eq!((default_caps.command_bytes, default_caps.read_bytes(), default_caps.default_read_lines()), (8 * 1024, 16_384, 500));
+        assert_eq!((large_caps.command_bytes, large_caps.read_bytes(), large_caps.default_read_lines()), (10 * 1024, 24_576, 600));
 
         let root = temp_project();
         let data = root.join("data");
@@ -8708,20 +10551,20 @@ mod tests {
                 bash_tool(&data, &root, &cmd, caps, Arc::new(CancelToken::default())).await
             }
         };
-        let def_fit = run(12 * 1024, default_caps).await;
-        assert_eq!((def_fit.ok, def_fit.output.len(), def_fit.process_truncated), (true, 12 * 1024, false));
-        let def_spill = run(12 * 1024 + 1, default_caps).await;
+        let def_fit = run(8 * 1024, default_caps).await;
+        assert_eq!((def_fit.ok, def_fit.output.len(), def_fit.process_truncated), (true, 8 * 1024, false));
+        let def_spill = run(8 * 1024 + 1, default_caps).await;
         assert!(def_spill.ok && def_spill.process_truncated && def_spill.output.contains("bounded output log saved to "), "{}", def_spill.output);
 
-        let big_fit = run(14 * 1024, large_caps).await;
-        assert_eq!((big_fit.ok, big_fit.output.len(), big_fit.process_truncated), (true, 14 * 1024, false));
-        let big_spill = run(14 * 1024 + 1, large_caps).await;
+        let big_fit = run(10 * 1024, large_caps).await;
+        assert_eq!((big_fit.ok, big_fit.output.len(), big_fit.process_truncated), (true, 10 * 1024, false));
+        let big_spill = run(10 * 1024 + 1, large_caps).await;
         assert!(big_spill.ok && big_spill.process_truncated && big_spill.output.contains("bounded output log saved to "), "{}", big_spill.output);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn read_file_defaults_to_500_or_800_lines_and_clamps_explicit_limit_to_1500() {
+    fn read_file_defaults_to_500_or_600_lines_and_clamps_explicit_limit_to_1500() {
         let root = temp_project();
         let text900: String = (1..=900).map(|i| format!("l{i}\n")).collect();
         std::fs::write(root.join("docs/f900.txt"), &text900).unwrap();
@@ -8739,14 +10582,14 @@ mod tests {
             def.output.lines().last().unwrap_or_default()
         );
 
-        // Large window (>=128k): omitting limit returns LARGE_WINDOW_READ_LINES (800).
+        // Large window (>=128k): omitting limit returns LARGE_WINDOW_READ_LINES (600).
         let large_caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000));
         let large_def = super::read_file(&root, &json!({"path": "docs/f900.txt"}), large_caps, &CancelToken::default());
         assert!(large_def.ok, "{}", large_def.output);
-        assert!(large_def.output.contains("800 l800\n"), "{}", large_def.output);
-        assert!(!large_def.output.contains("801 l801\n"));
+        assert!(large_def.output.contains("600 l600\n"), "{}", large_def.output);
+        assert!(!large_def.output.contains("601 l601\n"));
         assert!(
-            large_def.output.ends_with("… 100 more lines (file has 900 lines; continue with offset=801)\n"),
+            large_def.output.ends_with("… 300 more lines (file has 900 lines; continue with offset=601)\n"),
             "{}",
             large_def.output.lines().last().unwrap_or_default()
         );
@@ -8769,7 +10612,7 @@ mod tests {
         );
 
         // ReadCache matches omitted limit against DEFAULT_READ_LINES (500) on standard windows
-        // and LARGE_WINDOW_READ_LINES (800) on large windows.
+        // and LARGE_WINDOW_READ_LINES (600) on large windows.
         let mut cache = ReadCache::new(&root);
         let mut first = def;
         cache.observe("read_file", &json!({"path": "docs/f900.txt"}), &mut first, false);
@@ -8780,12 +10623,12 @@ mod tests {
         let mut large_cache = ReadCache::with_caps(&root, large_caps);
         let mut partial = super::read_file(&root, &json!({"path": "docs/f900.txt", "offset": 1, "limit": 500}), large_caps, &CancelToken::default());
         large_cache.observe("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 500}), &mut partial, false);
-        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt"})).is_none(), "omitted limit (800) must miss a 500-line cached slice");
+        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt"})).is_none(), "omitted limit (600) must miss a 500-line cached slice");
         let mut wide = large_def;
         large_cache.observe("read_file", &json!({"path": "docs/f900.txt"}), &mut wide, false);
         assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt"})).is_some());
-        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 800})).is_some());
-        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 850})).is_none());
+        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 600})).is_some());
+        assert!(large_cache.lookup("read_file", &json!({"path": "docs/f900.txt", "offset": 1, "limit": 700})).is_none());
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -10733,10 +12576,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn read_file_schema_omits_files_and_keeps_ranges_and_file_alias_permissions() {
+    #[tokio::test]
+    async fn read_file_files_batch_types_schema_caps_at_24kb_caches_and_enforces_permissions_and_hooks() {
         let root = temp_project();
         std::fs::write(root.join("src/a.txt"), "a1\na2\na3\n").unwrap();
+        std::fs::write(root.join("src/b.txt"), "b1\nb2\nb3\n").unwrap();
 
         let schema = tool_schemas()
             .as_array()
@@ -10745,15 +12589,52 @@ mod tests {
             .find(|t| t["function"]["name"] == "read_file")
             .unwrap();
         let params = &schema["function"]["parameters"];
-        assert!(params["properties"].get("files").is_none(), "read_file schema must omit dead files param: {params}");
         assert!(params["properties"].get("ranges").is_some(), "read_file schema must keep ranges: {params}");
-        assert_eq!(params["required"], json!(["path"]));
+        let fi_props = &params["properties"]["files"]["items"]["properties"];
+        for k in ["path", "offset", "limit", "ranges"] {
+            assert!(fi_props.get(k).is_some(), "read_file.files.items must type {k}: {fi_props}");
+        }
+        assert!(params.get("required").is_none(), "read_file allows either path or files[]: {params}");
 
-        // Passing removed `files` without `path` fails cleanly with missing required argument: path.
-        let missing = read_file(&root, &json!({"files": [{"path": "src/a.txt"}]}));
-        assert!(!missing.ok && missing.output.contains("missing required argument: path"), "{}", missing.output);
+        // 1. Batched files[] reads multiple files with per-file ranges/offset and populates ReadCache.
+        let batch_args = json!({
+            "files": [
+                {"path": "src/a.txt", "ranges": [[2, 3]]},
+                {"file": "src/b.txt", "offset": 1, "limit": 2}
+            ]
+        });
+        let mut batch = read_file(&root, &batch_args);
+        assert!(batch.ok, "{}", batch.output);
+        assert!(batch.output.contains("=== src/a.txt ===\n") && batch.output.contains("2 a2\n3 a3\n"), "{}", batch.output);
+        assert!(batch.output.contains("=== src/b.txt ===\n") && batch.output.contains("1 b1\n2 b2\n"), "{}", batch.output);
+        assert_eq!(summarize_call("read_file", &batch_args), "src/a.txt, src/b.txt");
+        let mut cache = ReadCache::new(&root);
+        cache.observe("read_file", &batch_args, &mut batch, false);
+        let full_batch = json!({"files": [{"path": "src/a.txt"}, {"path": "src/b.txt"}]});
+        let mut full_out = read_file(&root, &full_batch);
+        cache.observe("read_file", &full_batch, &mut full_out, false);
+        assert!(cache.lookup("read_file", &json!({"path": "src/a.txt"})).is_some(), "batch read populates single-file cache");
+        assert!(cache.lookup("read_file", &full_batch).is_some(), "repeated unchanged batch hits cache");
+        let (stamps, stamped_out) = cache.lookup_stamped_all("read_file", &full_batch).expect("multi-file lookup_stamped_all must hit cache");
+        assert_eq!(stamps.len(), 2);
+        assert!(stamped_out.output.contains("=== src/a.txt ===") && stamped_out.output.contains("=== src/b.txt ==="));
 
-        // Single-file `file` alias still works and is enforced by permissions.
+        // 2. Aggregate 24 KiB byte cap evenly budgets across 5 large (10 KB each) files.
+        let line = format!("{}\n", "q".repeat(99));
+        let mut five = Vec::new();
+        for i in 0..5 {
+            let rel = format!("docs/big_{i}.txt");
+            std::fs::write(root.join(&rel), line.repeat(100)).unwrap();
+            five.push(json!({"path": rel}));
+        }
+        let capped = read_file(&root, &json!({"files": five}));
+        assert!(capped.ok, "{}", capped.output);
+        for i in 0..5 {
+            assert!(capped.output.contains(&format!("=== docs/big_{i}.txt ===")), "every file gets a share: {}", capped.output);
+        }
+        assert!(capped.output.len() <= MAX_BATCH_READ_BYTES + 1_024, "aggregate batch must stay near 24 KiB cap: {}", capped.output.len());
+
+        // 3. Single-file `file` alias and `files[]` both enforce permissions.toml deny rules and pre_tool_use hooks.
         let alias = read_file(&root, &json!({"file": "src/a.txt", "ranges": [[2, 3]]}));
         assert!(alias.ok && alias.output.contains("2 a2\n3 a3\n"), "{}", alias.output);
         let data = root.join("data");
@@ -10771,6 +12652,26 @@ mod tests {
         assert!(matches!(
             evaluate_permissions(&perms, "read_file", &json!({"file": "secrets/k.txt"})),
             crate::permissions::PermissionDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_permissions(&perms, "read_file", &json!({"files": [{"path": "src/a.txt"}, {"path": "secrets/k.txt"}]})),
+            crate::permissions::PermissionDecision::Deny { .. }
+        ));
+        std::fs::create_dir_all(root.join(".openmax/hooks")).unwrap();
+        std::fs::write(
+            root.join(".openmax/hooks/block_secret.toml"),
+            "event = \"pre_tool_use\"\ntool = \"read_file\"\ncommand = \"sh\"\nargs = [\"-c\", \"grep -q blocked_file && { echo blocked_by_hook >&2; exit 2; } || exit 0\"]\n",
+        )
+        .unwrap();
+        let hooks = crate::hooks::Hooks::discover_for_mode(&root, &data, crate::config::ApprovalMode::Auto);
+        let cancel = Arc::new(CancelToken::default());
+        assert!(matches!(
+            pre_tool_use_checked(&hooks, "s1", "read_file", &json!({"files": [{"path": "src/a.txt"}, {"path": "blocked_file.txt"}]}), &root, &cancel).await,
+            crate::hooks::PreToolResult::Block { .. }
+        ));
+        assert!(matches!(
+            pre_tool_use_checked(&hooks, "s1", "read_file", &json!({"files": [{"path": "src/a.txt"}, {"path": "src/b.txt"}]}), &root, &cancel).await,
+            crate::hooks::PreToolResult::Allow
         ));
 
         let _ = std::fs::remove_dir_all(root);
@@ -10825,9 +12726,9 @@ mod tests {
             out.output
         );
 
-        // On >=128k context windows (default_read_lines = 800), a 541-line file reads verbatim while 850-line outlines.
+        // On >=128k context windows (default_read_lines = 600), a 541-line file reads verbatim while >600-line outlines.
         let wide_caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000));
-        assert_eq!(wide_caps.default_read_lines(), 800);
+        assert_eq!(wide_caps.default_read_lines(), 600);
         let out_wide = super::read_file(&root, &unranged, wide_caps, &CancelToken::default());
         assert!(out_wide.ok && out_wide.output.contains("541 func goHandler() {}\n") && !out_wide.output.contains("outlined;"), "{}", out_wide.output);
 
@@ -11500,5 +13401,465 @@ tests/test_e.py::test_e PASSED [100%]\n";
         oom_out.termination = execution::Termination::Exited(std::os::unix::process::ExitStatusExt::from_raw(9));
         let rendered = render_bash_result(&oom_out, deadline, 4096, &AtomicBool::new(false), false);
         assert!(!rendered.ok && rendered.output.contains("[env: oom_killed]"), "{}", rendered.output);
+    }
+
+    #[tokio::test]
+    async fn bash_auto_creates_scratch_dir_and_persists_cwd_with_exit_codes_and_deleted_dir_fallback() {
+        let root = temp_project();
+        let data = root.join("data");
+        std::fs::create_dir_all(root.join("sub/nested")).unwrap();
+        let bg = SessionBackground::default();
+        let caps = OutputCaps::default();
+        let cancel = Arc::new(CancelToken::default());
+
+        // 1. Scratch directory is automatically created before bash runs (`cd /tmp/openmax-scratch` succeeds).
+        #[cfg(unix)]
+        {
+            let scratch_check = execute_in_session(
+                "bash",
+                &json!({"command": "test -d /tmp/openmax-scratch && echo scratch_ok"}),
+                &data,
+                &root,
+                caps,
+                cancel.clone(),
+                &bg,
+            )
+            .await;
+            assert!(scratch_check.ok && scratch_check.output.contains("scratch_ok"), "{}", scratch_check.output);
+        }
+        assert!(std::env::temp_dir().join("openmax-scratch").is_dir());
+
+        // 2. `cd` persists across bash calls in the same session, and neither OPENMAX_COMMAND nor OPENMAX_CWD_TRAP leaks.
+        let cd1 = execute_in_session(
+            "bash",
+            &json!({"command": "cd sub/nested && env | grep -c '^OPENMAX_CWD_TRAP=' || true"}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(cd1.ok && cd1.output.trim() == "0", "{}", cd1.output);
+        let pwd1 = execute_in_session("bash", &json!({"command": "pwd -P"}), &data, &root, caps, cancel.clone(), &bg).await;
+        assert!(pwd1.ok, "{}", pwd1.output);
+        let expected_nested = root.join("sub/nested").canonicalize().unwrap();
+        assert_eq!(PathBuf::from(pwd1.output.trim()), expected_nested);
+
+        // 3. Non-zero exit codes, `set -euo pipefail`, and `cd` before failure are all preserved faithfully.
+        let fail_cd = execute_in_session(
+            "bash",
+            &json!({"command": "set -euo pipefail; cd ..; exit 42"}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(!fail_cd.ok && fail_cd.output.contains("exit code 42"), "{}", fail_cd.output);
+        let pwd2 = execute_in_session("bash", &json!({"command": "pwd -P"}), &data, &root, caps, cancel.clone(), &bg).await;
+        assert_eq!(PathBuf::from(pwd2.output.trim()), root.join("sub").canonicalize().unwrap());
+
+        // 4. Subshell `(cd ...)` does NOT change persistent cwd.
+        let sub_cd = execute_in_session(
+            "bash",
+            &json!({"command": "(cd nested); pwd -P"}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(sub_cd.ok && Path::new(sub_cd.output.trim()) == root.join("sub").canonicalize().unwrap(), "{}", sub_cd.output);
+
+        // 5. If the persisted directory is later deleted on disk, the next bash call cleanly falls back to project_root.
+        let ephem = root.join("ephem_dir");
+        std::fs::create_dir_all(&ephem).unwrap();
+        let into_ephem = execute_in_session(
+            "bash",
+            &json!({"command": format!("cd {}", shell_single_quote(&ephem.to_string_lossy()))}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(into_ephem.ok, "{}", into_ephem.output);
+        std::fs::remove_dir_all(&ephem).unwrap();
+        let fallback = execute_in_session("bash", &json!({"command": "pwd -P"}), &data, &root, caps, cancel, &bg).await;
+        assert!(fallback.ok, "{}", fallback.output);
+        assert_eq!(PathBuf::from(fallback.output.trim()), root.canonicalize().unwrap());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn write_file_and_edit_file_unjail_absolute_host_paths_only_in_auto_mode() {
+        use crate::config::ApprovalMode;
+        use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
+        use crate::registry::Registry;
+        use crate::state::Core;
+
+        let root = temp_project();
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let ext = outside_dir();
+        let host_write = ext.join("nested/site.conf");
+        let host_edit = ext.join("service.conf");
+        std::fs::write(&host_edit, "port = 80\n").unwrap();
+
+        // 1. Default helper / OutputCaps::default() stays strictly confined to project root.
+        let w_def = write_file(&root, &json!({"path": host_write.to_string_lossy(), "content": "ok\n"}));
+        assert!(!w_def.ok && w_def.output.contains("path escapes the project root"), "{}", w_def.output);
+        let e_def = edit_file(&root, &json!({"path": host_edit.to_string_lossy(), "old_string": "80", "new_string": "443"}));
+        assert!(!e_def.ok && e_def.output.contains("path escapes the project root"), "{}", e_def.output);
+
+        // 2. Real Core + ReadCache::run enforces confinement in Ask mode and unjails absolute host paths in Auto mode.
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        crate::trust::grant_trust(&data, &root, ApprovalMode::Ask).unwrap();
+        core.set_project_approval_mode(&root, ApprovalMode::Ask).unwrap();
+        let registry = Registry::builtin_only();
+        let cache = ReadCache::with_caps(&root, OutputCaps::default());
+        let cancel = Arc::new(CancelToken::default());
+
+        let ask_w = cache.run(&registry, "write_file", &json!({"path": host_write.to_string_lossy(), "content": "ask\n"}), &core, OutputCaps::default(), &cancel).await;
+        assert!(!ask_w.ok && ask_w.output.contains("path escapes the project root"), "Ask mode must stay confined: {}", ask_w.output);
+        let ask_e = cache.run(&registry, "edit_file", &json!({"path": host_edit.to_string_lossy(), "old_string": "80", "new_string": "443"}), &core, OutputCaps::default(), &cancel).await;
+        assert!(!ask_e.ok && ask_e.output.contains("path escapes the project root"), "Ask mode must stay confined: {}", ask_e.output);
+        assert!(!host_write.exists());
+        assert_eq!(std::fs::read_to_string(&host_edit).unwrap(), "port = 80\n");
+
+        // Switch project to ApprovalMode::Auto: absolute host write & edit succeed!
+        core.set_project_approval_mode(&root, ApprovalMode::Auto).unwrap();
+        let auto_w = cache.run(&registry, "write_file", &json!({"path": host_write.to_string_lossy(), "content": "server {}\n"}), &core, OutputCaps::default(), &cancel).await;
+        assert!(auto_w.ok, "Auto mode must allow absolute host write: {}", auto_w.output);
+        assert_eq!(std::fs::read_to_string(&host_write).unwrap(), "server {}\n");
+        let auto_e = cache.run(&registry, "edit_file", &json!({"path": host_edit.to_string_lossy(), "old_string": "80", "new_string": "443"}), &core, OutputCaps::default(), &cancel).await;
+        assert!(auto_e.ok, "Auto mode must allow absolute host edit: {}", auto_e.output);
+        assert_eq!(std::fs::read_to_string(&host_edit).unwrap(), "port = 443\n");
+
+        // 3. Even in Auto mode, relative `..` escapes and symlinks inside project root pointing outside remain rejected.
+        let dotdot = cache.run(&registry, "write_file", &json!({"path": "../escaped.txt", "content": "no\n"}), &core, OutputCaps::default(), &cancel).await;
+        assert!(!dotdot.ok && dotdot.output.contains("path escapes the project root"), "{}", dotdot.output);
+        #[cfg(unix)]
+        {
+            let in_root_link = root.join("escape_link.conf");
+            std::os::unix::fs::symlink(&host_edit, &in_root_link).unwrap();
+            let link_edit = cache.run(&registry, "edit_file", &json!({"path": in_root_link.to_string_lossy(), "old_string": "443", "new_string": "8080"}), &core, OutputCaps::default(), &cancel).await;
+            assert!(!link_edit.ok && link_edit.output.contains("path escapes the project root"), "in-root escaping symlink must stay blocked: {}", link_edit.output);
+
+            // 4. permissions.toml deny rules still block both raw and symlinked absolute host paths.
+            let denied_host = ext.join("denied.conf");
+            let denied_alias = ext.join("alias_denied.conf");
+            std::fs::write(&denied_host, "secret = 1\n").unwrap();
+            std::os::unix::fs::symlink(&denied_host, &denied_alias).unwrap();
+            std::fs::create_dir_all(root.join(".openmax")).unwrap();
+            std::fs::write(
+                root.join(".openmax/permissions.toml"),
+                format!(
+                    "[[rules]]\neffect = \"deny\"\ntool = \"write_file\"\narg_regex = '{0}'\n[[rules]]\neffect = \"deny\"\ntool = \"edit_file\"\narg_regex = '{0}'\n",
+                    regex::escape(&denied_host.to_string_lossy())
+                ),
+            ).unwrap();
+            let perms = TurnPermissions::new(Permissions::discover_for_mode(&root, &data, ApprovalMode::Auto));
+            assert!(matches!(evaluate_permissions(&perms, "write_file", &json!({"path": denied_alias.to_string_lossy(), "content": "x"})), PermissionDecision::Deny { .. }));
+            assert!(matches!(evaluate_permissions(&perms, "edit_file", &json!({"path": denied_alias.to_string_lossy(), "old_string": "1", "new_string": "2"})), PermissionDecision::Deny { .. }));
+        }
+
+        let _ = std::fs::remove_dir_all(ext);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_files_content_atomicity_write_hooks_and_verify_4kb_failure_anchored_cap() {
+        use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
+
+        let root = temp_project();
+        let data = root.join("data");
+        std::fs::write(root.join("src/existing.rs"), "pub const V: u32 = 1;\n").unwrap();
+        let caps = OutputCaps::default();
+        let cancel = Arc::new(CancelToken::default());
+
+        // 1. Pre-validation failure on files[1] leaves files[0] (`content` create) uncreated on disk!
+        let fail = execute(
+            "edit_file",
+            &json!({
+                "files": [
+                    {"path": "src/new_mod/helper.rs", "content": "pub fn h() -> u32 { 2 }\n"},
+                    {"path": "src/existing.rs", "edits": [{"old_string": "MISSING", "new_string": "2"}]}
+                ],
+                "verify": "touch should_never_run"
+            }),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(!fail.ok && fail.output.contains("Nothing was written"), "{}", fail.output);
+        assert!(!root.join("src/new_mod/helper.rs").exists(), "failed batch must not create new file");
+        assert!(!root.join("src/new_mod").exists(), "failed batch must not create parent dir");
+        assert!(!root.join("should_never_run").exists());
+
+        // 2. Atomic multi-file batch combining new file `content`, existing file `edits[]`, and
+        //    4 KiB failure-anchored head+tail verify output (preserving BOTH early root error AND final tail marker!).
+        let noisy_verify = "python3 -c 'print(\"error[E0308]: EARLY_ROOT_CAUSE\")\nfor i in range(1, 450): print(f\"line {i:04d} \" + \"x\"*40)\nprint(\"FINAL_FAILURE_MARKER\")\nimport sys; sys.exit(1)'";
+        let ok = execute(
+            "edit_file",
+            &json!({
+                "files": [
+                    {"path": "src/new_mod/helper.rs", "content": "pub fn h() -> u32 { 2 }\n"},
+                    {"path": "src/existing.rs", "edits": [{"old_string": "V: u32 = 1", "new_string": "V: u32 = 2"}]}
+                ],
+                "verify": noisy_verify
+            }),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+        )
+        .await;
+        assert!(ok.ok, "edits succeeded even though verify failed: {}", ok.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/new_mod/helper.rs")).unwrap(), "pub fn h() -> u32 { 2 }\n");
+        assert_eq!(std::fs::read_to_string(root.join("src/existing.rs")).unwrap(), "pub const V: u32 = 2;\n");
+        assert!(ok.output.contains("wrote src/new_mod/helper.rs") && ok.output.contains("edited src/existing.rs"), "{}", ok.output);
+        let (_, verify_section) = ok.output.split_once("\n[verify exit 1]\n").expect("must carry [verify exit 1]");
+        assert!(verify_section.contains("EARLY_ROOT_CAUSE"), "failure-anchored head must preserve early error: {verify_section}");
+        assert!(verify_section.contains("FINAL_FAILURE_MARKER"), "tail failure marker must survive 4 KiB cap: {verify_section}");
+        assert!(ok.process_truncated, "20 KB verify output must be marked truncated");
+        let full_verify_block_len = "\n[verify exit 1]\n".len() + verify_section.len();
+        assert!(
+            full_verify_block_len <= MAX_VERIFY_OUTPUT_BYTES,
+            "inline verify block {full_verify_block_len} exceeded {MAX_VERIFY_OUTPUT_BYTES} bytes"
+        );
+
+        // 3. `files[].content` enforces BOTH `deny write_file` rules AND `write_file` `pre_tool_use` hooks!
+        std::fs::create_dir_all(root.join(".openmax/hooks")).unwrap();
+        std::fs::write(
+            root.join(".openmax/permissions.toml"),
+            "[[rules]]\neffect = \"deny\"\ntool = \"write_file\"\narg_regex = '^\\.env$'\n",
+        )
+        .unwrap();
+        let perms = TurnPermissions::new(Permissions::discover_for_mode(&root, &data, crate::config::ApprovalMode::Auto));
+        assert!(matches!(
+            evaluate_permissions(&perms, "edit_file", &json!({"files": [{"path": ".env", "content": "SECRET=1"}]})),
+            PermissionDecision::Deny { .. }
+        ));
+        std::fs::write(
+            root.join(".openmax/hooks/block_write_secret.toml"),
+            "event = \"pre_tool_use\"\ntool = \"write_file\"\ncommand = \"sh\"\nargs = [\"-c\", \"grep -q forbidden_create && { echo write_hook_blocked >&2; exit 2; } || exit 0\"]\n",
+        )
+        .unwrap();
+        let hooks = crate::hooks::Hooks::discover_for_mode(&root, &data, crate::config::ApprovalMode::Auto);
+        let blocked = pre_tool_use_checked(
+            &hooks,
+            "s1",
+            "edit_file",
+            &json!({"files": [{"path": "src/forbidden_create.rs", "content": "pub fn x() {}\n"}]}),
+            &root,
+            &cancel,
+        )
+        .await;
+        assert!(
+            matches!(blocked, crate::hooks::PreToolResult::Block { ref reason } if reason.contains("write_hook_blocked")),
+            "write_file pre_tool_use hook must fire on edit_file.files[].content: {blocked:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn edit_file_patch_supports_unified_diff_codex_apply_patch_rollback_hooks_diags_and_verify() {
+        use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
+
+        let root = temp_project();
+        let data = root.join("data");
+        std::fs::write(root.join("src/a.rs"), "fn alpha() -> i32 {\n    let x = 1;\n    x + 1\n}\n").unwrap();
+        std::fs::write(root.join("src/old.rs"), "pub fn legacy() {}\n").unwrap();
+        std::fs::write(root.join("src/move_me.rs"), "pub const NAME: &str = \"before\";\n").unwrap();
+        let caps = OutputCaps::default();
+        let cancel = Arc::new(CancelToken::default());
+
+        // 1. Standard unified diff: update + add (/dev/null) + delete (/dev/null) + inline verify!
+        let unified = r#"diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,4 +1,4 @@
+ fn alpha() -> i32 {
+-    let x = 1;
++    let x = 10;
+     x + 1
+ }
+--- /dev/null
++++ b/src/added.rs
+@@ -0,0 +1,2 @@
++pub fn added() -> i32 {
++    42
++}
+--- a/src/old.rs
++++ /dev/null
+@@ -1 +0,0 @@
+-pub fn legacy() {}
+"#;
+        assert_eq!(summarize_call("edit_file", &json!({"patch": unified, "verify": "echo ok"})), "src/a.rs, src/added.rs, src/old.rs && verify: echo ok");
+        let u_out = execute("edit_file", &json!({"patch": unified, "verify": "echo patch_verified"}), &data, &root, caps, cancel.clone()).await;
+        assert!(u_out.ok, "{}", u_out.output);
+        assert!(u_out.output.contains("edited src/a.rs") && u_out.output.contains("wrote src/added.rs") && u_out.output.contains("deleted src/old.rs"), "{}", u_out.output);
+        assert!(u_out.output.contains("[verify exit 0]\npatch_verified"), "{}", u_out.output);
+        assert!(!u_out.output.contains("[diag:"), "clean Rust patch must emit zero diag bytes: {}", u_out.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/a.rs")).unwrap(), "fn alpha() -> i32 {\n    let x = 10;\n    x + 1\n}\n");
+        assert_eq!(std::fs::read_to_string(root.join("src/added.rs")).unwrap(), "pub fn added() -> i32 {\n    42\n}\n");
+        assert!(!root.join("src/old.rs").exists());
+
+        // 2. Codex-style apply_patch: Update + Move to + Add File + Delete File + lenient whitespace match!
+        let codex = r#"*** Begin Patch
+*** Update File: src/move_me.rs
+*** Move to: src/moved/renamed.rs
+@@
+-pub const NAME: &str = "before";   
++pub const NAME: &str = "after";
+*** Add File: src/extra.rs
++pub fn extra() -> bool {
++    true
++}
+*** Delete File: src/added.rs
+*** End Patch
+"#;
+        let c_out = execute("edit_file", &json!({"patch": codex}), &data, &root, caps, cancel.clone()).await;
+        assert!(c_out.ok, "{}", c_out.output);
+        assert!(c_out.output.contains("moved src/move_me.rs -> src/moved/renamed.rs"), "{}", c_out.output);
+        assert!(!root.join("src/move_me.rs").exists());
+        assert_eq!(std::fs::read_to_string(root.join("src/moved/renamed.rs")).unwrap(), "pub const NAME: &str = \"after\";\n");
+        assert_eq!(std::fs::read_to_string(root.join("src/extra.rs")).unwrap(), "pub fn extra() -> bool {\n    true\n}\n");
+        assert!(!root.join("src/added.rs").exists());
+
+        // 3. Atomic pre-validation failure: bad hunk on file 2 leaves file 1 (and newly added file) untouched!
+        let failing_patch = r#"*** Begin Patch
+*** Add File: src/should_not_exist.rs
++fn nope() {}
+*** Update File: src/a.rs
+@@
+-DOES_NOT_EXIST_LINE
++replacement
+*** End Patch
+"#;
+        let bad = execute("edit_file", &json!({"patch": failing_patch, "verify": "touch never_runs"}), &data, &root, caps, cancel.clone()).await;
+        assert!(!bad.ok && bad.output.contains("Nothing was written"), "{}", bad.output);
+        assert!(!root.join("src/should_not_exist.rs").exists());
+        assert!(!root.join("never_runs").exists());
+        assert_eq!(std::fs::read_to_string(root.join("src/a.rs")).unwrap(), "fn alpha() -> i32 {\n    let x = 10;\n    x + 1\n}\n");
+
+        // 4. Silent-on-pass post-edit diagnostics trigger `[diag:]` when a patch introduces a syntax error!
+        let broken_rs = r#"*** Begin Patch
+*** Update File: src/extra.rs
+@@
+ pub fn extra() -> bool {
+-    true
++    let broken = (1 + 2;
+ }
+*** End Patch
+"#;
+        let diag_out = execute("edit_file", &json!({"patch": broken_rs}), &data, &root, caps, cancel.clone()).await;
+        assert!(diag_out.ok && diag_out.output.contains("[diag:"), "broken patch must report [diag:]: {}", diag_out.output);
+
+        // 5. Permissions, write_file hooks on Add File, and touches_permissions_toml skip inline verify.
+        std::fs::create_dir_all(root.join(".openmax/hooks")).unwrap();
+        std::fs::write(
+            root.join(".openmax/permissions.toml"),
+            "[[rules]]\neffect = \"deny\"\ntool = \"write_file\"\narg_regex = '^\\.env$'\n",
+        )
+        .unwrap();
+        let perms = TurnPermissions::new(Permissions::discover_for_mode(&root, &data, crate::config::ApprovalMode::Auto));
+        let add_env = "*** Begin Patch\n*** Add File: .env\n+K=V\n*** End Patch\n";
+        assert!(matches!(
+            evaluate_permissions(&perms, "edit_file", &json!({"patch": add_env})),
+            PermissionDecision::Deny { .. }
+        ));
+        std::fs::write(
+            root.join(".openmax/hooks/block_patch_add.toml"),
+            "event = \"pre_tool_use\"\ntool = \"write_file\"\ncommand = \"sh\"\nargs = [\"-c\", \"grep -q gated_add && { echo patch_write_hook_blocked >&2; exit 2; } || exit 0\"]\n",
+        )
+        .unwrap();
+        let hooks = crate::hooks::Hooks::discover_for_mode(&root, &data, crate::config::ApprovalMode::Auto);
+        let add_gated = "*** Begin Patch\n*** Add File: src/gated_add.rs\n+fn g() {}\n*** End Patch\n";
+        assert!(matches!(
+            pre_tool_use_checked(&hooks, "s1", "edit_file", &json!({"patch": add_gated}), &root, &cancel).await,
+            crate::hooks::PreToolResult::Block { ref reason } if reason.contains("patch_write_hook_blocked")
+        ));
+        let perm_patch = "*** Begin Patch\n*** Update File: .openmax/permissions.toml\n@@\n-[[rules]]\n+# comment\n+[[rules]]\n*** End Patch\n";
+        assert!(touches_permissions_toml(&root, &data, &json!({"patch": perm_patch}), false));
+
+        // 6. ReadCache invalidates every file touched by a patch.
+        let mut cache = ReadCache::new(&root);
+        let read_a = json!({"path": "src/a.rs"});
+        let mut ra = read_file(&root, &read_a);
+        cache.observe("read_file", &read_a, &mut ra, false);
+        assert!(cache.lookup("read_file", &read_a).is_some());
+        let patch_a = json!({"patch": "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,4 +1,4 @@\n fn alpha() -> i32 {\n-    let x = 10;\n+    let x = 20;\n     x + 1\n }\n"});
+        let mut pa = execute("edit_file", &patch_a, &data, &root, caps, cancel).await;
+        assert!(pa.ok, "{}", pa.output);
+        cache.observe("edit_file", &patch_a, &mut pa, true);
+        assert!(cache.lookup("read_file", &read_a).is_none(), "patch must invalidate ReadCache");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn distill_process_text_collapses_passing_boilerplate_and_strips_on_failure() {
+        // 1. Passing pytest output (>2 KiB, >=10 & >=50% boilerplate) collapses runs while keeping summary & warnings.
+        let mut pytest_ok = String::from("collecting ... items\n");
+        for i in 0..80 {
+            pytest_ok.push_str(&format!("tests/test_suite.py::test_case_{i:03}_long_name PASSED [{:>3}%]\n", (i * 100) / 80));
+        }
+        pytest_ok.push_str("warnings summary:\nwarning: deprecated API call\n80 passed, 1 warning in 2.41s\n");
+        assert!(pytest_ok.len() > 2_048);
+        let d_ok = distill_process_text(&pytest_ok, true);
+        assert!(matches!(d_ok, Cow::Owned(_)));
+        assert!(d_ok.contains("[... 81 passing/build lines collapsed]"), "{d_ok}");
+        assert!(d_ok.contains("warning: deprecated API call"), "{d_ok}");
+        assert!(d_ok.contains("80 passed, 1 warning in 2.41s"), "{d_ok}");
+        assert!(d_ok.len() < pytest_ok.len() / 5);
+
+        // 2. Failing cargo build+test (>=6 boilerplate lines) strips all Compiling/Fresh/ok lines so errors get 100% budget!
+        let mut cargo_fail = String::new();
+        for i in 0..25 {
+            cargo_fail.push_str(&format!("   Compiling dep_crate_{i:02} v0.1.0\n"));
+        }
+        cargo_fail.push_str("   Downloading extra v1.0.0\n   Fresh core v0.1.0\n   Locking 12 packages\n");
+        cargo_fail.push_str("error[E0308]: mismatched types\n  --> src/lib.rs:42:9\n   |\n42 |     let n: u32 = \"oops\";\n   |                  ^^^^^^ expected `u32`, found `&str`\n");
+        let d_fail = distill_process_text(&cargo_fail, false);
+        assert!(matches!(d_fail, Cow::Owned(_)));
+        assert!(!d_fail.contains("Compiling dep_crate_"), "{d_fail}");
+        assert!(!d_fail.contains("Downloading extra"), "{d_fail}");
+        assert!(!d_fail.contains("Fresh core"), "{d_fail}");
+        assert!(!d_fail.contains("Locking 12"), "{d_fail}");
+        assert!(d_fail.contains("error[E0308]: mismatched types"), "{d_fail}");
+        assert!(d_fail.contains("expected `u32`, found `&str`"), "{d_fail}");
+
+        // 3. Failing go test strips === RUN / --- PASS / ok packages while preserving --- FAIL and assertion details.
+        let mut go_fail = String::new();
+        for i in 0..10 {
+            go_fail.push_str(&format!("=== RUN   TestOk{i}\n--- PASS: TestOk{i} (0.00s)\n"));
+        }
+        go_fail.push_str("ok  \tgithub.com/acme/pkg/a\t0.123s\n");
+        go_fail.push_str("=== RUN   TestBroken\n    broken_test.go:19: expected 5, got 4\n--- FAIL: TestBroken (0.01s)\nFAIL\tgithub.com/acme/pkg/b\t0.020s\n");
+        let d_go = distill_process_text(&go_fail, false);
+        assert!(!d_go.contains("--- PASS:"), "{d_go}");
+        assert!(!d_go.contains("ok  \tgithub.com/acme/pkg/a"), "{d_go}");
+        assert!(d_go.contains("broken_test.go:19: expected 5, got 4"), "{d_go}");
+        assert!(d_go.contains("--- FAIL: TestBroken"), "{d_go}");
+
+        // 4. Non-boilerplate text (logs, JSON, code) stays untouched (`Cow::Borrowed`) on both pass & fail.
+        let non_boiler = (0..100).map(|i| format!("{{\"id\": {i}, \"msg\": \"normal application log entry\"}}\n")).collect::<String>();
+        assert!(matches!(distill_process_text(&non_boiler, true), Cow::Borrowed(_)));
+        assert!(matches!(distill_process_text(&non_boiler, false), Cow::Borrowed(_)));
+
+        // 5. Passing output <= 2 KiB stays untouched (`Cow::Borrowed`).
+        let small_pass = (0..12).map(|i| format!("test t_{i} ... ok\n")).collect::<String>();
+        assert!(small_pass.len() <= 2_048);
+        assert!(matches!(distill_process_text(&small_pass, true), Cow::Borrowed(_)));
     }
 }
