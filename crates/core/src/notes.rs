@@ -22,7 +22,7 @@ pub(crate) const EDIT_FAIL_SKIP_BASH: &str =
     "Skipped: an earlier file edit in this turn failed; fix the edit before running verification.";
 pub(crate) const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
 pub(crate) const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
-pub(crate) const FALSIFICATION_NOTE: &str = "[harness: before finishing, run ONE fresh executable verification command (not a repeat of an earlier happy-path check) that programmatically asserts every quantitative constraint, output format, edge case, and error condition from the user's request against your actual files on disk, plus regression tests if present. Fix any failing assertion, remove temporary check scripts, then finish.]";
+pub(crate) const FALSIFICATION_NOTE: &str = "[harness: before finishing, run ONE fresh executable verification command (not a repeat of an earlier happy-path check) inline (e.g. `python3 -c` or a heredoc) or via a temporary script strictly under `/tmp/openmax-scratch/` — never creating or deleting check scripts in the repo or outside `/tmp/openmax-scratch/` — that programmatically asserts every quantitative constraint, output format, edge case, and error condition from the user's request against your actual files on disk, plus regression tests if present. Fix any failing assertion, then finish.]";
 pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
@@ -424,9 +424,18 @@ fn is_outside_meta(p: &Path) -> bool {
         || s.ends_with(".pyo")
 }
 
+fn is_legitimately_empty_file(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        matches!(
+            n,
+            "__init__.py" | ".gitkeep" | ".keep" | ".nojekyll" | "py.typed"
+        )
+    })
+}
+
 fn is_missing_or_empty(p: &Path) -> bool {
     match std::fs::metadata(p) {
-        Ok(m) => m.is_file() && m.len() == 0,
+        Ok(m) => m.is_file() && m.len() == 0 && !is_legitimately_empty_file(p),
         Err(_) => true,
     }
 }
@@ -442,119 +451,27 @@ mod prompt_deliverables {
     pub(super) const MAX_DELIVERABLES: usize = 8;
     const LOOKBACK_BYTES: usize = 64;
 
-    const STRONG_CUES: &[&str] = &[
-        "write",
-        "writes",
-        "writing",
-        "written",
-        "create",
-        "creates",
-        "creating",
-        "created",
-        "save",
-        "saves",
-        "saving",
-        "saved",
-        "output",
-        "outputs",
-        "outputting",
-        "generate",
-        "generates",
-        "generating",
-        "generated",
-        "produce",
-        "produces",
-        "producing",
-        "produced",
-        "store",
-        "stores",
-        "storing",
-        "stored",
-        "place",
-        "places",
-        "placing",
-        "placed",
-        "put",
-        "puts",
-        "putting",
-        "deliver",
-        "delivers",
-        "delivering",
-        "delivered",
-        "export",
-        "exports",
-        "exporting",
-        "exported",
-        "emit",
-        "emits",
-        "emitting",
-        "emitted",
-        "script at",
-        "file at",
-    ];
-
-    const READ_CUES: &[&str] = &[
-        "read",
-        "reads",
-        "reading",
-        "from",
-        "parse",
-        "parses",
-        "parsing",
-        "load",
-        "loads",
-        "loading",
-        "inspect",
-        "inspects",
-        "inspecting",
-        "delete",
-        "deletes",
-        "deleting",
-        "remove",
-        "removes",
-        "removing",
-        "input",
-    ];
-
-    const NEGATION_CUES: &[&str] = &[
-        "do not",
-        "don't",
-        "dont",
-        "never",
-        "avoid",
-        "without",
-        "instead of",
-        "rather than",
-        "not create",
-        "not write",
-        "not save",
-        "not modify",
-        "not generate",
-        "not produce",
-    ];
-
-    const EXAMPLE_CUES: &[&str] = &["e.g.", "e.g,", "for example", "such as"];
-    const ROUTE_CUES: &[&str] = &["endpoint", "route", "url", "uri"];
-    const HTTP_VERBS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
-
-    const NON_DEST_TO_PREFIXES: &[&str] = &[
-        "how to",
-        "compare to",
-        "similar to",
-        "equal to",
-        "connect to",
-        "listen to",
-        "refer to",
-        "link to",
-        "symlink to",
-        "due to",
-        "prior to",
-        "according to",
-        "relative to",
-        "point to",
-        "points to",
-        "pointing to",
-    ];
+    const STRONG_CUES: &str =
+        "write|create|save|output|generate|produce|store|place|put|deliver|export|emit|script at|file at";
+    const PASSIVE_REQUEST_MODALS: &str =
+        "must be|should be|needs to be|need to be|has to be|have to be";
+    const PASSIVE_PARTICIPLES: &str =
+        "written|created|saved|generated|produced|stored|placed|delivered|exported|emitted";
+    const INTERROGATIVE_DIAGNOSTIC_PREFIXES: &str =
+        "why|what|which|how|where|does|do|did|is|are|can|check if|check why|check whether|explain|investigate|tell me";
+    const DESCRIPTIVE_VERBS: &str =
+        "writes|creates|saves|outputs|generates|produces|stores|places|puts|delivers|exports|emits|logs|prints|dumps|redirects|sends|appends|written|created|saved|generated|produced|stored|placed|delivered|exported|emitted";
+    const OUTPUT_NOUN_PREFIXES: &str =
+        "the|an|a|this|that|its|my|our|your|their|existing|previous|current|expected|actual|missing";
+    const READ_CUES: &str =
+        "read|reads|reading|from|parse|parses|parsing|load|loads|loading|inspect|inspects|inspecting|delete|deletes|deleting|remove|removes|removing|input";
+    const NEGATION_CUES: &str =
+        "do not|don't|dont|never|avoid|without|instead of|rather than|not create|not write|not save|not modify|not generate|not produce";
+    const EXAMPLE_CUES: &str = "e.g.|e.g,|for example|such as";
+    const ROUTE_CUES: &str = "endpoint|route|url|uri";
+    const HTTP_VERBS: &str = "GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS";
+    const NON_DEST_TO_PREFIXES: &str =
+        "how to|compare to|similar to|equal to|connect to|listen to|refer to|link to|symlink to|due to|prior to|according to|relative to|point to|points to|pointing to";
 
     fn whitespace_tokens(s: &str) -> impl Iterator<Item = (usize, &str)> {
         let mut i = 0;
@@ -609,6 +526,161 @@ mod prompt_deliverables {
         prefix.is_empty() || !prefix.chars().next_back().is_some_and(is_word_char)
     }
 
+    fn starts_with_phrase(haystack: &str, phrase: &str) -> bool {
+        let Some(rest) = haystack.strip_prefix(phrase) else {
+            return false;
+        };
+        rest.is_empty() || !rest.chars().next().is_some_and(is_word_char)
+    }
+
+    fn clause_start_before(s: &str, pos: usize) -> usize {
+        let prefix = &s[..pos];
+        let mut cut = 0;
+        for sep in [
+            "\n\n", ". ", ".\n", ".\r", "? ", "?\n", "?\r", "! ", "!\n", "!\r", "; ", ";\n", ";\r",
+        ] {
+            if let Some(p) = prefix.rfind(sep) {
+                cut = cut.max(p + sep.len());
+            }
+        }
+        for sep in ["\n- ", "\n* ", "\n• ", "\n#"] {
+            if let Some(p) = prefix.rfind(sep) {
+                cut = cut.max(p + 1);
+            }
+        }
+        cut
+    }
+
+    fn clause_end_after(prompt: &str, raw_tok: &str, tok_end: usize) -> usize {
+        let tok_trim = raw_tok.trim_end_matches(['`', '\'', '"', ')', ']', '}']);
+        if tok_trim.ends_with(['?', '.', '!', ';']) {
+            return tok_end;
+        }
+        let rest = &prompt[tok_end..];
+        let mut limit = rest.len();
+        for sep in ["\n\n", "\n- ", "\n* ", "\n• ", "\n#"] {
+            if let Some(p) = rest.find(sep) {
+                limit = limit.min(p);
+            }
+        }
+        let scan = &rest[..limit];
+        for (i, ch) in scan.char_indices() {
+            if matches!(ch, '?' | '.' | '!' | ';') {
+                let after = scan[i + ch.len_utf8()..]
+                    .trim_start_matches(['`', '\'', '"', ')', ']', '}']);
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    return tok_end + i + ch.len_utf8();
+                }
+            }
+        }
+        tok_end + limit
+    }
+
+    fn strip_clause_lead(s: &str) -> &str {
+        let mut cur = s.trim_start();
+        loop {
+            let prev = cur;
+            cur = cur.trim_start_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '-' | '*' | '•' | '>' | '#' | '"' | '\'' | '`' | '(')
+            });
+            let digits = cur.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                if let Some(rest) = cur[digits..]
+                    .strip_prefix(". ")
+                    .or_else(|| cur[digits..].strip_prefix(") "))
+                {
+                    cur = rest.trim_start();
+                }
+            }
+            if cur == prev {
+                break;
+            }
+        }
+        cur
+    }
+
+    fn is_interrogative_or_diagnostic_clause(full_clause: &str) -> bool {
+        let trimmed_end = full_clause
+            .trim_end()
+            .trim_end_matches(['`', '\'', '"', ')', ']', '}']);
+        if trimmed_end.ends_with('?') {
+            return true;
+        }
+        let lead = strip_clause_lead(full_clause).to_ascii_lowercase();
+        let matches_prefix = |s: &str| {
+            INTERROGATIVE_DIAGNOSTIC_PREFIXES
+                .split('|')
+                .any(|p| starts_with_phrase(s, p))
+        };
+        if matches_prefix(&lead) {
+            return true;
+        }
+        lead.strip_prefix("please")
+            .filter(|r| r.starts_with(char::is_whitespace) || r.starts_with(','))
+            .is_some_and(|rest| {
+                matches_prefix(rest.trim_start_matches(|c: char| c.is_whitespace() || c == ','))
+            })
+    }
+
+    fn last_passive_request_pos(haystack: &str) -> Option<usize> {
+        let mut last = None;
+        for modal in PASSIVE_REQUEST_MODALS.split('|') {
+            let mut from = 0;
+            while let Some(rel) = haystack[from..].find(modal) {
+                let pos = from + rel;
+                let after_modal = pos + modal.len();
+                let left_ok =
+                    pos == 0 || !haystack[..pos].chars().next_back().is_some_and(is_word_char);
+                if left_ok && haystack[after_modal..].starts_with(char::is_whitespace) {
+                    let rest = haystack[after_modal..].trim_start();
+                    if PASSIVE_PARTICIPLES
+                        .split('|')
+                        .any(|p| starts_with_phrase(rest, p))
+                    {
+                        last = Some(last.map_or(pos, |l: usize| l.max(pos)));
+                    }
+                }
+                from = after_modal;
+            }
+        }
+        last
+    }
+
+    fn last_strong_cue_pos(haystack: &str, allow_descriptive_output: bool) -> Option<usize> {
+        let mut best = last_passive_request_pos(haystack);
+        for cue in STRONG_CUES.split('|') {
+            if cue == "output" {
+                let mut from = 0;
+                while let Some(rel) = haystack[from..].find(cue) {
+                    let pos = from + rel;
+                    let end = pos + cue.len();
+                    let left_ok = pos == 0
+                        || !haystack[..pos].chars().next_back().is_some_and(is_word_char);
+                    let right_ok = end == haystack.len()
+                        || !haystack[end..].chars().next().is_some_and(is_word_char);
+                    if left_ok && right_ok {
+                        let before = haystack[..pos].trim_end();
+                        let noun_det = OUTPUT_NOUN_PREFIXES
+                            .split('|')
+                            .any(|p| ends_with_phrase(before, p));
+                        let desc_before = !allow_descriptive_output
+                            && DESCRIPTIVE_VERBS
+                                .split('|')
+                                .any(|v| ends_with_phrase(before, v));
+                        if !noun_det && !desc_before {
+                            best = Some(best.map_or(pos, |b| b.max(pos)));
+                        }
+                    }
+                    from = end;
+                }
+            } else if let Some(pos) = last_phrase_pos(haystack, cue) {
+                best = Some(best.map_or(pos, |b| b.max(pos)));
+            }
+        }
+        best
+    }
+
     fn slice_back_bytes(s: &str, end: usize, max_bytes: usize) -> &str {
         let mut start = end.saturating_sub(max_bytes);
         while start < end && !s.is_char_boundary(start) {
@@ -617,20 +689,13 @@ mod prompt_deliverables {
         &s[start..end]
     }
 
-    fn clamp_to_clause(window: &str) -> &str {
-        let mut cut = 0;
-        for sep in ["\n\n", ". ", ".\n", "? ", "?\n", "! ", "!\n", "; ", ";\n"] {
-            if let Some(pos) = window.rfind(sep) {
-                cut = cut.max(pos + sep.len());
-            }
-        }
-        &window[cut..]
-    }
-
     fn trailing_dest_prep_pos(window_lower: &str) -> Option<usize> {
         let tail = window_lower
             .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '\'' | '"' | '`' | '('));
-        if NON_DEST_TO_PREFIXES.iter().any(|bad| ends_with_phrase(tail, bad)) {
+        if NON_DEST_TO_PREFIXES
+            .split('|')
+            .any(|bad| ends_with_phrase(tail, bad))
+        {
             return None;
         }
         for pat in [
@@ -677,17 +742,9 @@ mod prompt_deliverables {
     }
 
     fn is_known_extensionless_file(name: &str) -> bool {
-        matches!(
-            name,
-            "Makefile"
-                | "Dockerfile"
-                | "Containerfile"
-                | "Justfile"
-                | "Procfile"
-                | "Vagrantfile"
-                | "Gemfile"
-                | "Rakefile"
-        )
+        "Makefile|Dockerfile|Containerfile|Justfile|Procfile|Vagrantfile|Gemfile|Rakefile"
+            .split('|')
+            .any(|k| k == name)
     }
 
     fn has_plausible_extension(filename: &str) -> bool {
@@ -703,24 +760,10 @@ mod prompt_deliverables {
             return false;
         }
         let ext_low = ext.to_ascii_lowercase();
-        if matches!(
-            ext_low.as_str(),
-            "com"
-                | "org"
-                | "net"
-                | "edu"
-                | "gov"
-                | "mil"
-                | "int"
-                | "io"
-                | "ai"
-                | "co"
-                | "uk"
-                | "de"
-                | "fr"
-                | "jp"
-                | "cn"
-        ) {
+        if "com|org|net|edu|gov|mil|int|io|ai|co|uk|de|fr|jp|cn"
+            .split('|')
+            .any(|t| t == ext_low)
+        {
             return false;
         }
         if stem.len() == 1
@@ -739,135 +782,9 @@ mod prompt_deliverables {
     }
 
     fn is_common_file_ext(ext: &str) -> bool {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "py" | "rs"
-                | "js"
-                | "mjs"
-                | "cjs"
-                | "ts"
-                | "tsx"
-                | "jsx"
-                | "json"
-                | "jsonl"
-                | "ndjson"
-                | "txt"
-                | "md"
-                | "markdown"
-                | "rst"
-                | "csv"
-                | "tsv"
-                | "yaml"
-                | "yml"
-                | "toml"
-                | "ini"
-                | "cfg"
-                | "conf"
-                | "xml"
-                | "html"
-                | "htm"
-                | "css"
-                | "scss"
-                | "sass"
-                | "less"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "fish"
-                | "vim"
-                | "sql"
-                | "c"
-                | "h"
-                | "cc"
-                | "cpp"
-                | "cxx"
-                | "hpp"
-                | "hh"
-                | "go"
-                | "java"
-                | "kt"
-                | "scala"
-                | "rb"
-                | "pl"
-                | "pm"
-                | "php"
-                | "lua"
-                | "r"
-                | "swift"
-                | "ex"
-                | "exs"
-                | "erl"
-                | "hs"
-                | "ml"
-                | "mli"
-                | "zig"
-                | "nim"
-                | "dart"
-                | "jl"
-                | "awk"
-                | "sed"
-                | "tex"
-                | "bib"
-                | "pdf"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "svg"
-                | "webp"
-                | "bmp"
-                | "ico"
-                | "wav"
-                | "mp3"
-                | "mp4"
-                | "tar"
-                | "gz"
-                | "tgz"
-                | "bz2"
-                | "xz"
-                | "zip"
-                | "7z"
-                | "whl"
-                | "so"
-                | "dylib"
-                | "dll"
-                | "wasm"
-                | "bin"
-                | "dat"
-                | "db"
-                | "sqlite"
-                | "sqlite3"
-                | "parquet"
-                | "npy"
-                | "npz"
-                | "pt"
-                | "pth"
-                | "onnx"
-                | "h5"
-                | "hdf5"
-                | "pkl"
-                | "pickle"
-                | "pem"
-                | "crt"
-                | "key"
-                | "pub"
-                | "lock"
-                | "diff"
-                | "patch"
-                | "out"
-                | "log"
-                | "proto"
-                | "graphql"
-                | "gql"
-                | "tf"
-                | "hcl"
-                | "nix"
-                | "cmake"
-                | "mk"
-                | "docx"
-                | "xlsx"
-                | "pptx"
-        )
+        const EXTS: &str = "py|rs|js|mjs|cjs|ts|tsx|jsx|json|jsonl|ndjson|txt|md|markdown|rst|csv|tsv|yaml|yml|toml|ini|cfg|conf|xml|html|htm|css|scss|sass|less|sh|bash|zsh|fish|vim|sql|c|h|cc|cpp|cxx|hpp|hh|go|java|kt|scala|rb|pl|pm|php|lua|r|swift|ex|exs|erl|hs|ml|mli|zig|nim|dart|jl|awk|sed|tex|bib|pdf|png|jpg|jpeg|gif|svg|webp|bmp|ico|wav|mp3|mp4|tar|gz|tgz|bz2|xz|zip|7z|whl|so|dylib|dll|wasm|bin|dat|db|sqlite|sqlite3|parquet|npy|npz|pt|pth|onnx|h5|hdf5|pkl|pickle|pem|crt|key|pub|lock|diff|patch|out|log|proto|graphql|gql|tf|hcl|nix|cmake|mk|docx|xlsx|pptx";
+        let low = ext.to_ascii_lowercase();
+        EXTS.split('|').any(|e| e == low)
     }
 
     fn validate_and_resolve(tok: &str, root_canon: &Path) -> Option<(PathBuf, String, bool)> {
@@ -984,22 +901,32 @@ mod prompt_deliverables {
             // Check unclamped short prefix for examples ("e.g.", "for example") and HTTP method/route markers.
             let near_raw = slice_back_bytes(prompt, start, 28);
             let near_trim = near_raw.trim_end();
-            if HTTP_VERBS.iter().any(|v| ends_with_phrase(near_trim, v)) {
+            if HTTP_VERBS.split('|').any(|v| ends_with_phrase(near_trim, v)) {
                 continue;
             }
             let near_low = near_raw.to_ascii_lowercase();
-            if EXAMPLE_CUES.iter().any(|c| near_low.contains(c))
+            if EXAMPLE_CUES.split('|').any(|c| near_low.contains(c))
                 || ROUTE_CUES
-                    .iter()
+                    .split('|')
                     .any(|c| last_phrase_pos(&near_low, c).is_some())
             {
                 continue;
             }
-            let raw_window = slice_back_bytes(prompt, start, LOOKBACK_BYTES);
-            let clause = clamp_to_clause(raw_window);
-            let clause_low = clause.to_ascii_lowercase();
+            let tok_end = start + raw_tok.len();
+            let c_start = clause_start_before(prompt, start);
+            let c_end = clause_end_after(prompt, raw_tok, tok_end);
+            if is_interrogative_or_diagnostic_clause(&prompt[c_start..c_end]) {
+                continue;
+            }
+            let clause_prefix_low = prompt[c_start..start].to_ascii_lowercase();
+            let clause_has_imperative = last_strong_cue_pos(&clause_prefix_low, false).is_some();
+            let mut win_start = start.saturating_sub(LOOKBACK_BYTES).max(c_start);
+            while win_start < start && !prompt.is_char_boundary(win_start) {
+                win_start += 1;
+            }
+            let clause_low = prompt[win_start..start].to_ascii_lowercase();
             if NEGATION_CUES
-                .iter()
+                .split('|')
                 .any(|neg| last_phrase_pos(&clause_low, neg).is_some())
             {
                 continue;
@@ -1009,23 +936,25 @@ mod prompt_deliverables {
             if ends_with_phrase(tail_trim, "not") {
                 continue;
             }
-            let strong_pos = STRONG_CUES
-                .iter()
-                .filter_map(|cue| last_phrase_pos(&clause_low, cue))
-                .max();
+            let strong_pos = last_strong_cue_pos(&clause_low, clause_has_imperative);
             let prep_pos = if needs_strong_cue {
                 None
             } else {
-                trailing_dest_prep_pos(&clause_low)
+                trailing_dest_prep_pos(&clause_low).filter(|_| {
+                    clause_has_imperative
+                        || !DESCRIPTIVE_VERBS
+                            .split('|')
+                            .any(|v| last_phrase_pos(&clause_prefix_low, v).is_some())
+                })
             };
             let Some(cue_pos) = strong_pos.into_iter().chain(prep_pos).max() else {
                 continue;
             };
             let read_pos = READ_CUES
-                .iter()
+                .split('|')
                 .filter_map(|rc| {
                     let pos = last_phrase_pos(&clause_low, rc)?;
-                    if *rc == "from" && clause_low[pos..].starts_with("from scratch") {
+                    if rc == "from" && clause_low[pos..].starts_with("from scratch") {
                         return None;
                     }
                     Some(pos)
@@ -1237,6 +1166,7 @@ impl<'a> ClosingCheck<'a> {
             .iter()
             .map(|(p, _)| p.clone())
             .collect();
+        let before = self.st.expected_deliverables.len();
         for (resolved, display) in prompt_deliverables::extract(prompt, &self.root_canon) {
             if self.st.expected_deliverables.len() >= prompt_deliverables::MAX_DELIVERABLES {
                 break;
@@ -1245,6 +1175,9 @@ impl<'a> ClosingCheck<'a> {
             if !resolved.exists() && seen.insert(resolved.clone()) {
                 self.st.expected_deliverables.push((resolved, display));
             }
+        }
+        if self.st.expected_deliverables.len() > before {
+            self.st.asked_deliverable = false;
         }
     }
 
@@ -1477,7 +1410,7 @@ impl<'a> ClosingCheck<'a> {
         let chk = env.is_some_and(|v| !v.is_empty() && !v.ends_with("-author"));
         if ro
             || chk
-            || self.st.executed_rounds == 0
+            || self.st.executed_rounds < 3
             || iter + 1 >= max
             || self.st.emitted_count >= 2
         {
@@ -1491,8 +1424,8 @@ impl<'a> ClosingCheck<'a> {
                 .copied()
                 .map_or(cur.is_some() || rec.is_none(), |v| cur != v)
         });
-        let unverified = s.executed_rounds >= 3 && dirty && s.asked_cycle != Some(s.edit_cycle);
-        let failed_bash = s.executed_rounds >= 3 && s.last_bash_failed && !s.asked_failure;
+        let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
+        let failed_bash = s.last_bash_failed && !s.asked_failure;
         let acted = !s.mutated.is_empty() || s.had_bash;
         let missing_deliverables: Vec<&str> = if acted && !s.expected_deliverables.is_empty() {
             s.expected_deliverables
@@ -1503,7 +1436,7 @@ impl<'a> ClosingCheck<'a> {
         } else {
             Vec::new()
         };
-        let dead_daemons: Vec<String> = if s.executed_rounds >= 3 && !s.daemons.is_empty() {
+        let dead_daemons: Vec<String> = if !s.daemons.is_empty() {
             s.daemons
                 .iter()
                 .filter(|d| proc_watch::alive_start(d.0) != Some(d.1))
@@ -2030,10 +1963,17 @@ pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: Option<usize>, kep
 
 pub(crate) fn thought_loop_note(max: usize, room: Option<usize>) -> String {
     let next = room.map_or_else(
-        || "Stop deliberating and immediately emit a concrete tool call or final answer now.".into(),
-        |r| format!("The next reply may be up to {r} tokens: stop deliberating and immediately emit a concrete tool call or final answer now."),
+        || {
+            "Immediately run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now."
+                .into()
+        },
+        |r| {
+            format!(
+                "The next reply may be up to {r} tokens: immediately run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now."
+            )
+        },
     );
-    format!("[reply cut: it reached max_tokens ({max}) repeatedly while reasoning with no action, so the circular thought was not retained. {next}]")
+    format!("[reply cut: reasoning hit max_tokens ({max}) repeatedly without emitting a tool call, so the circular thought was not retained. {next}]")
 }
 
 pub(crate) fn continuation_note(
@@ -2388,6 +2328,29 @@ mod tests {
         assert_eq!(
             reply_cut_note(16_384, CutKind::Thought, None, false),
             "[reply cut: it reached max_tokens (16384) before any tool call and was not retained; skip long deliberation and act now.]"
+        );
+        let mut asked = false;
+        let loop_with_room = continuation_note(
+            true,
+            &mut asked,
+            16_384,
+            CutKind::Thought,
+            Some(32_768),
+            false,
+            true,
+        );
+        assert_eq!(loop_with_room, thought_loop_note(16_384, Some(32_768)));
+        assert!(
+            loop_with_room.contains("circular thought was not retained")
+                && loop_with_room.contains("32768 tokens")
+                && loop_with_room.contains("short script or tool call"),
+            "{loop_with_room}"
+        );
+        let loop_no_room = thought_loop_note(16_384, None);
+        assert!(
+            loop_no_room.contains("circular thought was not retained")
+                && loop_no_room.contains("Immediately run a short script or tool call"),
+            "{loop_no_room}"
         );
     }
 
@@ -3278,7 +3241,7 @@ mod tests {
             "read-only session must not trigger deliverable gate"
         );
 
-        // After bash ran (even at executed_rounds == 2 < 3), missing deliverables bounce back ONCE.
+        // After bash ran but still under 3 executed rounds, deliverable gate must NOT fire.
         let pre = cc.before_bash("bash", &serde_json::json!({"command": "echo hi"}));
         cc.record(
             "bash",
@@ -3289,9 +3252,16 @@ mod tests {
             pre,
         );
         cc.end_round(false);
+        assert!(
+            cc.note_if_due_with_env(2, 20, false, None).is_none(),
+            "deliverable gate must respect uniform executed_rounds >= 3 threshold"
+        );
+
+        // Once executed_rounds >= 3, missing deliverables bounce back ONCE.
+        cc.end_round(true);
         let note = cc
-            .note_if_due_with_env(2, 20, false, None)
-            .expect("missing deliverables must fire once");
+            .note_if_due_with_env(3, 20, false, None)
+            .expect("missing deliverables must fire once at executed_rounds >= 3");
         assert!(
             note.starts_with(
                 "[harness: expected output file(s) mentioned in the request are missing or empty on disk: "
@@ -3301,11 +3271,11 @@ mod tests {
         assert!(note.contains(&abs_str), "{note}");
         assert!(note.contains("reports/summary.md"), "{note}");
         assert!(
-            cc.note_if_due_with_env(3, 20, false, None).is_none(),
+            cc.note_if_due_with_env(4, 20, false, None).is_none(),
             "deliverable gate must cap at 1 emission"
         );
 
-        // Empty (0-byte) deliverable still triggers once.
+        // Empty (0-byte) non-sentinel deliverable still triggers once at executed_rounds >= 3.
         let mut cc_empty = ClosingCheck::new(&proj);
         cc_empty.observe_prompt(&format!("Write output to `{abs_str}`."));
         std::fs::write(&abs_out, "").unwrap();
@@ -3318,9 +3288,9 @@ mod tests {
             "",
             pre,
         );
-        cc_empty.end_round(false);
+        bump_rounds(&mut cc_empty, 3);
         let empty_note = cc_empty
-            .note_if_due_with_env(1, 20, false, None)
+            .note_if_due_with_env(3, 20, false, None)
             .expect("0-byte deliverable must trigger");
         assert!(empty_note.contains(&abs_str), "{empty_note}");
 
@@ -3347,11 +3317,132 @@ mod tests {
             "",
             pre,
         );
-        cc_ok.end_round(false);
-        assert!(cc_ok.note_if_due_with_env(1, 20, false, None).is_none());
+        bump_rounds(&mut cc_ok, 3);
+        assert!(cc_ok.note_if_due_with_env(3, 20, false, None).is_none());
 
         let _ = std::fs::remove_dir_all(&proj);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn closing_check_deliverable_gate_qa_diagnostic_and_empty_sentinel_immunity() {
+        let proj = temp_ws("deliv-qa-sentinel");
+        let qa_and_diagnostic_prompts = [
+            "Which function writes to data/cache.db?",
+            "Check why the generated report.json is missing",
+            "Check if out/summary.csv exists",
+            "Why does the worker save state to state.json?",
+            "What writes to out/result.txt?",
+            "How does the parser generate reports/summary.md?",
+            "Does the build output dist/bundle.js?",
+            "Do we create logs/run.log?",
+            "Did the job produce out/metrics.json?",
+            "Is report.json created by this script?",
+            "Are results saved to out/data.csv?",
+            "Can the CLI emit artifacts/out.bin?",
+            "Explain why the service outputs stats.json",
+            "Investigate why the saved checkpoint.dat is empty",
+            "Tell me which module writes to data/cache.db",
+            "Please check why the created summary.md is stale",
+            "The legacy worker writes to data/cache.db. Fix the crash in parser.py.",
+            "The generated report.json is missing. Check parser.py.",
+            "The script saves output to out/final.json. Fix the crash.",
+            "Inspect the output report.json",
+        ];
+        for prompt in qa_and_diagnostic_prompts {
+            let mut cc = ClosingCheck::new(&proj);
+            cc.observe_prompt(prompt);
+            assert!(
+                cc.st.expected_deliverables.is_empty(),
+                "Q&A/diagnostic/descriptive prompt must not extract deliverables for {prompt:?}: {:?}",
+                cc.st.expected_deliverables
+            );
+            let pre = cc.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+            cc.record(
+                "bash",
+                &serde_json::json!({"command": "pytest"}),
+                true,
+                true,
+                "ok",
+                pre,
+            );
+            bump_rounds(&mut cc, 3);
+            assert!(
+                cc.note_if_due_with_env(3, 20, false, None).is_none(),
+                "must never fire on Q&A/diagnostic prompt: {prompt:?}"
+            );
+        }
+
+        // Explicit modal passive request ("must be written") still extracts.
+        let mut cc_modal = ClosingCheck::new(&proj);
+        cc_modal.observe_prompt("The final summary must be written to reports/final.md.");
+        assert_eq!(
+            cc_modal
+                .st
+                .expected_deliverables
+                .iter()
+                .map(|(_, d)| d.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reports/final.md"]
+        );
+
+        // Legitimately empty sentinel/package files: flagged when absent, immune when 0 bytes on disk.
+        let sentinel_dir = proj.join("pkg");
+        std::fs::create_dir_all(&sentinel_dir).unwrap();
+        for name in ["__init__.py", ".gitkeep", ".keep", ".nojekyll", "py.typed"] {
+            let p = sentinel_dir.join(name);
+            assert!(
+                is_missing_or_empty(&p),
+                "absent sentinel {name} must still be flagged as missing"
+            );
+            std::fs::write(&p, "").unwrap();
+            assert!(
+                !is_missing_or_empty(&p),
+                "0-byte sentinel {name} must be exempt from empty-file check"
+            );
+        }
+
+        // End-to-end ClosingCheck with pkg/__init__.py: missing triggers, 0-byte passes cleanly.
+        let init_dir = proj.join("mypkg");
+        let init_path = init_dir.join("__init__.py");
+        let mut cc_init = ClosingCheck::new(&proj);
+        cc_init.observe_prompt("Create mypkg/__init__.py for the package.");
+        assert_eq!(cc_init.st.expected_deliverables.len(), 1);
+        let pre = cc_init.before_bash("bash", &serde_json::json!({"command": "true"}));
+        cc_init.record(
+            "bash",
+            &serde_json::json!({"command": "true"}),
+            true,
+            true,
+            "",
+            pre,
+        );
+        bump_rounds(&mut cc_init, 3);
+        let missing_note = cc_init
+            .note_if_due_with_env(3, 20, false, None)
+            .expect("absent mypkg/__init__.py must trigger deliverable gate");
+        assert!(missing_note.contains("mypkg/__init__.py"), "{missing_note}");
+
+        let mut cc_init_empty = ClosingCheck::new(&proj);
+        cc_init_empty.observe_prompt("Create mypkg/__init__.py for the package.");
+        std::fs::create_dir_all(&init_dir).unwrap();
+        std::fs::write(&init_path, "").unwrap();
+        let pre = cc_init_empty.before_bash("bash", &serde_json::json!({"command": "true"}));
+        cc_init_empty.record(
+            "bash",
+            &serde_json::json!({"command": "true"}),
+            true,
+            true,
+            "",
+            pre,
+        );
+        bump_rounds(&mut cc_init_empty, 3);
+        assert!(
+            cc_init_empty.note_if_due_with_env(3, 20, false, None).is_none(),
+            "0-byte mypkg/__init__.py must not trigger deliverable gate"
+        );
+
+        let _ = std::fs::remove_dir_all(&proj);
     }
 
     #[test]
@@ -3770,6 +3861,81 @@ mod tests {
             .note_if_due_with_flags(11, 30, false, None, false)
             .is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn falsification_note_directs_inline_or_scratch_and_avoids_dirty_delete_loop() {
+        assert!(
+            FALSIFICATION_NOTE.contains("inline")
+                && FALSIFICATION_NOTE.contains("/tmp/openmax-scratch/")
+                && !FALSIFICATION_NOTE.contains("remove temporary check scripts"),
+            "{FALSIFICATION_NOTE}"
+        );
+
+        let dir = temp_ws("falsify-scratch");
+        std::fs::write(dir.join("a.py"), "v1\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc, 8);
+        for v in ["v2\n", "v3\n"] {
+            std::fs::write(dir.join("a.py"), v).unwrap();
+            cc.record(
+                "edit_file",
+                &serde_json::json!({"path": "a.py"}),
+                true,
+                true,
+                "ok",
+                None,
+            );
+        }
+        let pre = cc.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "ok",
+            pre,
+        );
+        // Falsification note fires once (emitted_count == 1, still under cap of 2).
+        assert_eq!(
+            cc.note_if_due_with_flags(8, 30, false, None, false)
+                .as_deref(),
+            Some(FALSIFICATION_NOTE)
+        );
+        // Following FALSIFICATION_NOTE: write + run + delete a script under /tmp/openmax-scratch/
+        // must NOT dirty ClosingCheck or trigger a spurious UNVERIFIED_EDIT_NOTE.
+        let scratch_dir = PathBuf::from("/tmp/openmax-scratch");
+        let _ = std::fs::create_dir_all(&scratch_dir);
+        let script = scratch_dir.join(format!("verify-{}.py", uuid::Uuid::new_v4()));
+        let script_str = script.to_string_lossy().into_owned();
+        std::fs::write(&script, "assert True\n").unwrap();
+        assert!(!cc.record(
+            "write_file",
+            &serde_json::json!({"path": script_str}),
+            true,
+            true,
+            "ok",
+            None,
+        ));
+        let pre_del = cc.before_bash(
+            "bash",
+            &serde_json::json!({"command": format!("python3 {script_str} && rm -f {script_str}")}),
+        );
+        let _ = std::fs::remove_file(&script);
+        assert!(!cc.record(
+            "bash",
+            &serde_json::json!({"command": format!("python3 {script_str} && rm -f {script_str}")}),
+            true,
+            true,
+            "ok",
+            pre_del,
+        ));
+        assert!(
+            cc.note_if_due_with_flags(9, 30, false, None, false)
+                .is_none(),
+            "scratch check script write+delete must not trigger UNVERIFIED_EDIT_NOTE"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

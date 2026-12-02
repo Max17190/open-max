@@ -1065,6 +1065,32 @@ fn read_file_path_label(v: &Value) -> Option<String> {
     Some(out)
 }
 
+fn read_file_path_labels(v: &Value) -> Vec<String> {
+    let mut labels = Vec::new();
+    if let Some(l) = read_file_path_label(v) {
+        labels.push(l);
+    }
+    let items: Option<Vec<Value>> = match &v["files"] {
+        Value::Array(a) => Some(a.clone()),
+        Value::String(t) => serde_json::from_str(t).ok(),
+        _ => None,
+    };
+    for item in items.into_iter().flatten() {
+        let label = match &item {
+            Value::String(s) => {
+                let c = clip_one_line(s, 100);
+                (!c.is_empty()).then_some(c)
+            }
+            Value::Object(_) => read_file_path_label(&item),
+            _ => None,
+        };
+        if let Some(l) = label {
+            labels.push(l);
+        }
+    }
+    labels
+}
+
 fn push_unique(xs: &mut Vec<String>, item: String, cap: usize) {
     if item.is_empty() {
         return;
@@ -1197,7 +1223,7 @@ impl WorkspaceProjection {
                                 }
                             }
                             "read_file" => {
-                                if let Some(l) = read_file_path_label(&v) {
+                                for l in read_file_path_labels(&v) {
                                     push_unique(&mut read, l, 16);
                                 }
                             }
@@ -1661,7 +1687,7 @@ pub(crate) fn updated_prompt_ratio(
                 || (r >= 0.25 && done && u.cached_tokens.is_none_or(|c| c <= u.prompt_tokens)))
                 .then_some(r)
         })
-        .or(prev.filter(|&r| r >= 1.0))
+        .or(prev.filter(|&r| r >= 0.25))
 }
 pub(crate) fn refusal_ratio(msg: &str, est: usize, fits: usize, factor: f64) -> Option<f64> {
     refused_for_length(msg)
@@ -3141,7 +3167,21 @@ pub(crate) mod tests {
             updated_prompt_ratio(None, &reported(1_200), 1_000),
             Some(1.2)
         );
-        assert_eq!(updated_prompt_ratio(Some(0.6), &reported(0), 1_000), None);
+        assert_eq!(
+            updated_prompt_ratio(Some(0.6), &reported(0), 1_000),
+            Some(0.6),
+            "zero prompt_tokens preserves learned downward calibration >= 0.25"
+        );
+        assert_eq!(
+            updated_prompt_ratio(Some(0.6), &completion(None), 1_000),
+            Some(0.6),
+            "missing usage preserves learned downward calibration >= 0.25"
+        );
+        assert_eq!(
+            updated_prompt_ratio(Some(0.2), &completion(None), 1_000),
+            None,
+            "invalid prior ratio below 0.25 is not preserved"
+        );
         assert_eq!(
             updated_prompt_ratio(None, &reported(10), 1_000),
             None,
@@ -3156,7 +3196,8 @@ pub(crate) mod tests {
         assert_eq!(updated_prompt_ratio(None, &limited, 1_000), Some(0.6));
         for reason in [TRUNCATED, "cancelled"] {
             limited.finish_reason = reason.into();
-            assert_eq!(updated_prompt_ratio(Some(0.6), &limited, 1_000), None);
+            assert_eq!(updated_prompt_ratio(None, &limited, 1_000), None);
+            assert_eq!(updated_prompt_ratio(Some(0.6), &limited, 1_000), Some(0.6));
             assert_eq!(updated_prompt_ratio(Some(1.2), &limited, 1_000), Some(1.2));
         }
         let inconsistent = |prompt_tokens| {
@@ -3167,8 +3208,12 @@ pub(crate) mod tests {
             }))
         };
         assert_eq!(
-            updated_prompt_ratio(Some(0.6), &inconsistent(600), 1_000),
+            updated_prompt_ratio(None, &inconsistent(600), 1_000),
             None
+        );
+        assert_eq!(
+            updated_prompt_ratio(Some(0.6), &inconsistent(600), 1_000),
+            Some(0.6)
         );
         assert_eq!(
             updated_prompt_ratio(None, &inconsistent(1_200), 1_000),
@@ -6043,5 +6088,79 @@ pub(crate) mod tests {
         );
         let v3 = serde_json::json!({"file": "src/c.rs"});
         assert_eq!(read_file_path_label(&v3).as_deref(), Some("src/c.rs"));
+        let v_batch = serde_json::json!({
+            "files": [
+                "src/a.rs",
+                {"path": "src/b.rs", "offset": 10, "limit": 5},
+                {"file": "src/c.rs", "ranges": [[1, 3]]}
+            ]
+        });
+        assert_eq!(
+            read_file_path_labels(&v_batch),
+            vec!["src/a.rs", "src/b.rs L10-14", "src/c.rs L1-3"]
+        );
+        let v_json_str = serde_json::json!({
+            "files": r#"["src/d.rs", {"path": "src/e.rs", "offset": 2}]"#
+        });
+        assert_eq!(
+            read_file_path_labels(&v_json_str),
+            vec!["src/d.rs", "src/e.rs L2+"]
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_projection_build_captures_read_file_batch_files_array() {
+        let dir =
+            std::env::temp_dir().join(format!("omx-proj-batch-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dropped = vec![ChatMessage::assistant(
+            None,
+            Some(vec![
+                ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: ToolCallFunction {
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({
+                            "files": [
+                                "src/alpha.rs",
+                                {"path": "src/beta.rs", "offset": 5, "limit": 10},
+                                {"file": "src/gamma.rs", "ranges": [[1, 4]]}
+                            ]
+                        })
+                        .to_string(),
+                    },
+                    extra_content: None,
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    kind: "function".into(),
+                    function: ToolCallFunction {
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({
+                            "files": r#"["src/delta.rs"]"#
+                        })
+                        .to_string(),
+                    },
+                    extra_content: None,
+                },
+            ]),
+        )];
+        let proj = WorkspaceProjection::build(&dir, &dropped, "").await;
+        assert_eq!(
+            proj.read_paths,
+            vec![
+                "src/alpha.rs",
+                "src/beta.rs L5-14",
+                "src/gamma.rs L1-4",
+                "src/delta.rs",
+            ]
+        );
+        let rendered = proj.format(1, 1, 100, "archive.jsonl");
+        assert!(
+            rendered.contains("read=[src/alpha.rs, src/beta.rs L5-14, src/gamma.rs L1-4, src/delta.rs]"),
+            "{rendered}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
