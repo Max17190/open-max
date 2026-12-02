@@ -26,7 +26,10 @@ use open_max_core::{hooks, providers, sessions, templates, tools};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
-use crate::headless::{run_session, run_session_captured, HeadlessArgs, OutputSpool};
+use crate::headless::{
+    format_cap_stop_line, run_session, run_session_with_options, HeadlessArgs, OutputSpool,
+    RunOptions,
+};
 
 #[derive(Clone, Debug)]
 pub struct CheckOptions {
@@ -726,20 +729,22 @@ fn has_workspace_redirect(stage: &str) -> bool {
         if bytes[i] == b'>' {
             let after = &stage[i + 1..];
             if let Some(after_amp) = after.strip_prefix('&') {
-                if after_amp.starts_with('-')
-                    || after_amp.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                {
-                    i += 2;
-                    continue;
-                }
                 let target = after_amp
                     .trim_start()
                     .split(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>'))
                     .next()
                     .unwrap_or("");
-                if target != "/dev/null" && !is_safe_temp_path(target) {
+                let is_fd_dup = target == "-"
+                    || (!target.is_empty()
+                        && (target.bytes().all(|b| b.is_ascii_digit())
+                            || target.strip_suffix('-').is_some_and(|d| {
+                                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                            })));
+                if !is_fd_dup && target != "/dev/null" && !is_safe_temp_path(target) {
                     return true;
                 }
+                i += 2;
+                continue;
             } else {
                 let (skip, rest) = if let Some(r) = after.strip_prefix('>') {
                     (2, r)
@@ -1063,7 +1068,9 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
     };
     let mutated = split_shell_stages(&stripped)
         .into_iter()
-        .any(is_stage_mutating);
+        .any(is_stage_mutating)
+        || stripped.contains("$(")
+        || stripped.contains('`');
 
     // Reject unquoted fallbacks (`||`), unguarded separators (`;`), subshells/substitutions,
     // and backgrounding (`&`) that can mask an earlier failing verification command's exit status.
@@ -2343,6 +2350,7 @@ fn read_events(core: &Core, sid: &str) -> String {
     .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn last_session_stop_reason(events_log: &str) -> Option<String> {
     events_log
         .lines()
@@ -2665,16 +2673,26 @@ async fn run_inner(
         })
         .ok();
     let hb_held = amark.hold();
-    let (hb_code, spent) = {
+    let (hb_code, hb_stop_reason, spent, deferred_cap_stderr) = {
         let g = SettingsGuard::enter(&core, 8, 16_384, None);
-        // Suppress raw hand-back `Done` events until recheck decides whether a
-        // capped hand-back passed all checks and promotes to exit 0 / `"stop"`.
-        let hb = turn(&args, hb_prompt, Some(author.clone()), true);
-        let c = match spool.as_mut() {
-            Some(sp) => run_session_captured(&core, &mut rx, &hb, None, sp).await,
-            None => run_session(&core, &mut rx, &hb, None).await,
-        };
-        (c, g.spent.load(Ordering::Relaxed))
+        // Defer hand-back `Done` and cap-exit stderr until recheck decides
+        // whether a capped hand-back passed all checks and promotes to exit 0.
+        let hb = turn(&args, hb_prompt, Some(author.clone()), false);
+        let (c, stop_reason) = run_session_with_options(
+            &core,
+            &mut rx,
+            &hb,
+            None,
+            spool.as_mut(),
+            RunOptions { defer_done: true },
+        )
+        .await;
+        let cap_stderr = (!args.json && c == 4).then(|| {
+            let reason = stop_reason.as_deref().unwrap_or("max_iterations");
+            format_cap_stop_line(&core, reason)
+                .unwrap_or_else(|| format!("openmax: stopped ({reason})"))
+        });
+        (c, stop_reason, g.spent.load(Ordering::Relaxed), cap_stderr)
     };
     ProcMark::release(hb_held);
     if spent > 0 {
@@ -2725,19 +2743,20 @@ async fn run_inner(
         if let Some(sp) = spool.as_mut() {
             let _ = sp.write_to_stdout();
         }
-        if !crate::signalled() {
-            if args.json {
-                let stop_reason = if out_code == 0 {
-                    "stop".to_string()
-                } else {
-                    last_session_stop_reason(&read_events(&core, &author))
-                        .unwrap_or_else(|| "max_iterations".to_string())
-                };
-                emit_json_done(&author, &stop_reason);
+    }
+    if !crate::signalled() {
+        if args.json {
+            let stop_reason = if promoted_cap_pass || out_code == 0 {
+                "stop"
             } else {
-                let mut out = std::io::stdout();
-                let _ = writeln!(out);
-                let _ = out.flush();
+                hb_stop_reason
+                    .as_deref()
+                    .unwrap_or(if out_code == 4 { "max_iterations" } else { "error" })
+            };
+            emit_json_done(&author, stop_reason);
+        } else if out_code == 4 {
+            if let Some(line) = deferred_cap_stderr {
+                eprintln!("{line}");
             }
         }
     }
@@ -4079,5 +4098,112 @@ mod tests {
             json!({"session_id": "other", "type": "done", "stop_reason": "max_iterations"}),
         );
         assert!(promote_last_done_event(&wrong_sid, "s1").is_none());
+    }
+
+    #[test]
+    fn clean_skip_fails_closed_on_command_substitution_after_verification() {
+        let subst_cmds = [
+            "echo \"$(rm -rf src/a.py)\"",
+            "echo \"`rm src/a.py`\"",
+            "echo `rm src/a.py`",
+            "echo $(rm -rf src/a.py)",
+            "cat <<EOF\n$(rm -rf src/a.py)\nEOF",
+            "cat <<EOF\n`rm -rf src/a.py`\nEOF",
+            "python3 -c \"print(1)\" && echo \"$(touch evil.txt)\"",
+        ];
+        for cmd in subst_cmds {
+            let eff = analyze_bash_command(cmd);
+            assert!(
+                eff.mutated && !eff.verified_after_last_mutation,
+                "command substitution must fail closed as mutating: {cmd} -> {eff:?}"
+            );
+
+            // Running any of these after a passing verification must invalidate clean-skip.
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "src/a.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
+                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": cmd}}),
+                json!({"type": "tool_end", "call_id": "b2", "ok": true, "output": ""}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            let audit = evaluate_clean_skip(&log, true);
+            assert!(
+                !audit.can_skip() && !audit.verified_after_last_edit,
+                "post-verify command substitution must invalidate clean-skip: {cmd} -> {audit:?}"
+            );
+        }
+
+        // Single-quoted literals and quoted heredocs do not execute shell substitutions.
+        for safe in [
+            "python3 -c 'print(\"$(not_a_subst)\")'",
+            "python3 - <<'EOF'\nprint(\"$(not_a_subst)\")\nEOF",
+        ] {
+            let eff = analyze_bash_command(safe);
+            assert!(
+                !eff.mutated && eff.verified_after_last_mutation,
+                "quoted literal must remain non-mutating and verifying: {safe} -> {eff:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_workspace_redirect_catches_redirect_amp_filename_bypasses() {
+        for bypass in [
+            "python3 gen.py >&1_out.py",
+            "python3 gen.py >&-out.py",
+            "python3 gen.py >&--",
+            "python3 gen.py >&1-out.py",
+            "python3 gen.py >& 1_out.py",
+            "python3 gen.py >& -out.py",
+            "python3 gen.py >&",
+            "python3 gen.py 2>&1>out.txt",
+        ] {
+            assert!(
+                is_mutating_bash(bypass),
+                "`>&` file redirect bypass must be detected as mutating: {bypass}"
+            );
+            assert!(
+                !is_unmasked_verification_bash(bypass),
+                "`>&` file redirect bypass must not count as clean verify: {bypass}"
+            );
+
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "gen.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
+                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": bypass}}),
+                json!({"type": "tool_end", "call_id": "b2", "ok": true, "output": ""}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            let audit = evaluate_clean_skip(&log, true);
+            assert!(
+                !audit.can_skip() && !audit.verified_after_last_edit,
+                "post-verify `>&` redirect must invalidate clean-skip: {bypass} -> {audit:?}"
+            );
+        }
+
+        // Valid fd duplications, closes, and safe targets remain non-mutating.
+        for safe in [
+            "pytest -q 2>&1",
+            "pytest -q 2>&-",
+            "pytest -q 2>&1-",
+            "pytest -q 2>& 1",
+            "pytest -q 2>&10",
+            "pytest -q >&/dev/null",
+            "pytest -q >&/tmp/test.log",
+            "pytest -q >&1>/dev/null",
+        ] {
+            assert!(
+                !is_mutating_bash(safe),
+                "valid fd dup / safe redirect must not be mutating: {safe}"
+            );
+            assert!(
+                is_unmasked_verification_bash(safe),
+                "valid fd dup / safe redirect must remain verifying: {safe}"
+            );
+        }
     }
 }
