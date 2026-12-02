@@ -281,7 +281,7 @@ fn parse_usize_value(v: &Value) -> Option<usize> {
 }
 
 /// Parse `read_file` `ranges`: list of `[start, end]` pairs or `{start, end}` / `{start_line, end_line}` objects.
-fn parse_read_ranges(args: &Value) -> Result<Option<Vec<(usize, usize)>>, String> {
+pub(crate) fn parse_read_ranges(args: &Value) -> Result<Option<Vec<(usize, usize)>>, String> {
     if args["ranges"].is_null() {
         return Ok(None);
     }
@@ -3607,16 +3607,21 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
         return Err(format!("{what} overlap in {rel}; merge them into one edit. Nothing was written."));
     }
 
-    // Splice every replacement in one pass.
-    if total == 1 && spans.is_empty() {
-        let (first, all) = (&list[0].0, list[0].2);
-        spans.extend(old.match_indices(first.as_str()).take(if all { usize::MAX } else { 1 }).map(|(at, _)| (at, at + first.len(), 0)));
-    }
+    // Splice every replacement in one pass (stream single-edit matches without collecting `spans`).
     let (mut new, mut at) = (String::with_capacity(old.len()), 0);
-    for (start, end, i) in spans {
-        new.push_str(&old[at..start]);
-        new.push_str(&list[i].1);
-        at = end;
+    if total == 1 && spans.is_empty() {
+        let (first, rep, all) = (&list[0].0, &list[0].1, list[0].2);
+        for (start, _) in old.match_indices(first.as_str()).take(if all { usize::MAX } else { 1 }) {
+            new.push_str(&old[at..start]);
+            new.push_str(rep);
+            at = start + first.len();
+        }
+    } else {
+        for (start, end, i) in spans {
+            new.push_str(&old[at..start]);
+            new.push_str(&list[i].1);
+            at = end;
+        }
     }
     new.push_str(&old[at..]);
 

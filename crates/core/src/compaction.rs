@@ -836,22 +836,21 @@ fn read_file_elide_hint(args: &str) -> Option<String> {
     let raw = crate::text::one_line(v["path"].as_str().or_else(|| v["file"].as_str())?);
     let mut out = take_note_bytes(raw.trim(), 120).to_string();
     if out.is_empty() { return None; }
-    let lim = v["limit"].as_u64().filter(|&l| l > 0);
-    if let Some(rs) = v["ranges"].as_array() {
-        let mut n = 0;
-        for r in rs.iter().take(3) {
-            if let (Some(s), Some(e)) = (r[0].as_u64(), r[1].as_u64()) {
-                let _ = write!(out, "{}{s}", if n == 0 { " L" } else { "," });
-                if e != s { let _ = write!(out, "-{e}"); }
-                n += 1;
-            }
+    if let Ok(Some(rs)) = crate::tools::parse_read_ranges(&v) {
+        for (i, &(s, e)) in rs.iter().take(3).enumerate() {
+            let _ = write!(out, "{}{s}", if i == 0 { " L" } else { "," });
+            if e != s { let _ = write!(out, "-{e}"); }
         }
-        if n > 0 && rs.len() > 3 { out.push_str(",..."); }
-    } else if let Some(o) = v["offset"].as_u64() {
-        let _ = write!(out, " L{o}");
-        let _ = match lim { Some(l) => write!(out, "-{}", o.saturating_add(l - 1)), None => out.write_str("+") };
-    } else if let Some(l) = lim {
-        let _ = write!(out, " L1-{l}");
+        if rs.len() > 3 { out.push_str(",..."); }
+    } else {
+        let off = crate::tools::arg(&v, "offset", Value::as_u64).map(|o| o.max(1));
+        let lim = crate::tools::arg(&v, "limit", Value::as_u64).filter(|&l| l > 0);
+        let _ = match (off, lim) {
+            (Some(o), Some(l)) => write!(out, " L{o}-{}", o.saturating_add(l - 1)),
+            (Some(o), None) => write!(out, " L{o}+"),
+            (None, Some(l)) => write!(out, " L1-{l}"),
+            (None, None) => Ok(()),
+        };
     }
     Some(out)
 }
@@ -6198,9 +6197,12 @@ pub(crate) mod tests {
         assert!(body_of("ancient_3").starts_with("[bash output elided (~"), ">12-turn old error can be elided");
         assert_eq!(body_of("mid_large"), "[read_file src/lib.rs elided (~16 KB); re-read if needed]");
         assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","offset":10,"limit":50}"#).as_deref(), Some("src/a.rs L10-59"));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","offset":"100","limit":"50"}"#).as_deref(), Some("src/a.rs L100-149"));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","offset":0,"limit":20}"#).as_deref(), Some("src/a.rs L1-20"));
         assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","offset":100}"#).as_deref(), Some("src/a.rs L100+"));
         assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","limit":40}"#).as_deref(), Some("src/a.rs L1-40"));
         assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","ranges":[[1,10],[20,20],[30,40],[50,60]]}"#).as_deref(), Some("src/a.rs L1-10,20,30-40,..."));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","ranges":"[[0,5],{\"start\":10,\"end\":20}]"}"#).as_deref(), Some("src/a.rs L1-5,10-20"));
         assert_eq!(read_file_elide_hint(r#"{"file":"src/alias.rs"}"#).as_deref(), Some("src/alias.rs"));
         assert_eq!(read_file_elide_hint(r#"{}"#), None);
         // Protected non-elided tool outputs:
