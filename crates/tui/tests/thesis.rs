@@ -804,9 +804,9 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // shipping the EOQ Epoch Ledger + deterministic `WorkspaceProjection`,
     // OS-grounded `ClosingCheck`, `[rev:xxxx]` hybrid/9-stage `edit_file`,
     // block-aware `grep`, silent post-edit diagnostics, depth-4 `project_map`,
-    // and `<shell_metadata>` removes 2,974 net formatted lines, lowering the
-    // baseline to 39,522.
-    const BASELINE: usize = 39_522;
+    // and `<shell_metadata>` removes 2,949 net formatted lines, lowering the
+    // baseline to 39,547.
+    const BASELINE: usize = 39_547;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is

@@ -3244,15 +3244,31 @@ fn match_dominant_line_endings(new_string: &str, crlf: usize, lf: usize) -> Stri
     }
 }
 
-fn collapse_internal_ws(line: &str) -> String {
-    let lead = leading_indent(line);
-    let rest = line[lead.len()..].trim();
-    if rest.is_empty() { return String::new(); }
-    let (mut out, mut in_ws) = (String::with_capacity(line.len()), false);
-    out.push_str(lead);
-    for ch in rest.chars() {
-        if matches!(ch, ' ' | '\t') {
-            if !in_ws { out.push(' '); in_ws = true; }
+/// Normalize whitespace strictly OUTSIDE quoted literals (`"..."`, `'...'`, `` `...` ``) so
+/// string/char literal values are never altered by lenient whitespace matching.
+fn normalize_ws_outside_quotes(text: &str, strip_all: bool) -> String {
+    let (mut out, mut in_ws, mut quote, mut esc) = (String::with_capacity(text.len()), false, None::<char>, false);
+    for ch in text.chars() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' && q != '`' {
+                esc = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            quote = Some(ch);
+            in_ws = false;
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            if !strip_all && !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
         } else {
             out.push(ch);
             in_ws = false;
@@ -3261,12 +3277,16 @@ fn collapse_internal_ws(line: &str) -> String {
     out
 }
 
+fn collapse_internal_ws(line: &str) -> String {
+    let lead = leading_indent(line);
+    let rest = line[lead.len()..].trim();
+    if rest.is_empty() { return String::new(); }
+    format!("{lead}{}", normalize_ws_outside_quotes(rest, false))
+}
+
 /// Stage 6: Block-anchor match (unique first+last anchor, >= 3 lines, interior lines match after
-/// stripping whitespace & inline comments so distinct code/operators/literals are never clobbered).
+/// stripping whitespace strictly outside quoted literals so distinct code/operators/strings are never clobbered).
 fn find_unique_block_anchor_span(content: &str, needle: &str) -> Option<(usize, usize, String, String)> {
-    fn non_ws_tokens(line: &str) -> String {
-        line.chars().filter(|c| !c.is_whitespace()).collect()
-    }
     let (want, hay) = (normalized_lines(needle), normalized_lines(content));
     let m = want.len();
     if m < 3 || m > hay.len() { return None; }
@@ -3276,7 +3296,7 @@ fn find_unique_block_anchor_span(content: &str, needle: &str) -> Option<(usize, 
     let start = starts.next()?;
     if starts.next().is_some() || start + m > hay.len() || hay[start + m - 1].0.trim() != last_t { return None; }
     if !(0..m).all(|k| !want[k].4 || hay[start + k].4) || (0..m).all(|k| hay[start + k].0.trim() == want[k].0.trim()) { return None; }
-    if !(1..m - 1).all(|k| non_ws_tokens(hay[start + k].0) == non_ws_tokens(want[k].0)) { return None; }
+    if !(1..m - 1).all(|k| normalize_ws_outside_quotes(hay[start + k].0, true) == normalize_ws_outside_quotes(want[k].0, true)) { return None; }
     let end = if want[m - 1].4 { hay[start + m - 1].3 } else { hay[start + m - 1].2 };
     Some((hay[start].1, end, common_indent(hay[start..start + m].iter().map(|l| l.0)).into(), common_indent(want.iter().map(|l| l.0)).into()))
 }
@@ -11307,6 +11327,22 @@ tests/test_e.py::test_e PASSED [100%]\n";
             "new_string": "fn process(input: i32) -> i32 {\n    input\n}"
         }));
         assert!(!s6_sem_diff.ok, "semantically different literal/operator must fail: {}", s6_sem_diff.output);
+        std::fs::write(
+            root.join("src/s56_str.rs"),
+            "fn greet() {\n    let s = \"a  b\";\n    println!(\"{s}\");\n}\n",
+        ).unwrap();
+        let s5_str = edit_file(&root, &json!({
+            "path": "src/s56_str.rs",
+            "old_string": "    let s = \"a b\";",
+            "new_string": "    let s = \"x\";"
+        }));
+        assert!(!s5_str.ok, "Stage 5 must preserve whitespace inside string literals: {}", s5_str.output);
+        let s6_str = edit_file(&root, &json!({
+            "path": "src/s56_str.rs",
+            "old_string": "fn greet() {\n    let s = \"a b\";\n    println!(\"{s}\");\n}",
+            "new_string": "fn greet() {\n    let s = \"x\";\n}"
+        }));
+        assert!(!s6_str.ok, "Stage 6 must preserve whitespace inside string literals: {}", s6_str.output);
         let s6 = edit_file(&root, &json!({
             "path": "src/s6.rs",
             "old_string": "fn process(input: i32) -> i32 {\n    let computed=input*2+1;\n    let adjusted=computed+5;\n    adjusted\n}",

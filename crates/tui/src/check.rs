@@ -351,23 +351,35 @@ fn is_passive_segment(seg: &str) -> bool {
     has_word(PASSIVE, b)
 }
 
+fn has_unprotected_pipe(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'|'
+            && bytes.get(i.wrapping_sub(1)) != Some(&b'|')
+            && bytes.get(i + 1) != Some(&b'|')
+    })
+}
+
 fn is_unmasked_verification_bash(cmd: &str) -> bool {
     let norm = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bad = ["|| true", "|| :", "|| exit 0", "; true", "; :"];
-    let masked =
-        bad.iter().any(|m| norm.contains(m)) || norm.ends_with("||true") || norm.ends_with("||:");
-    if norm.is_empty() || is_mutating_bash(cmd) || masked {
+    if norm.is_empty() || is_mutating_bash(cmd) {
         return false;
     }
-    if !norm.contains("pipefail") {
-        if let Some((_, t)) = norm.replace("||", "  ").rsplit_once('|') {
-            if has_word(
-                "tail head cat tee wc true",
-                t.split_whitespace().next().unwrap_or(""),
-            ) {
-                return false;
-            }
-        }
+    // Reject fallbacks (`||`), unguarded command separators (`;`, newline), and backgrounding (`&`)
+    // that can mask an earlier failing verification command's exit status.
+    if norm.contains("||") || norm.contains(';') || cmd.contains('\n') {
+        return false;
+    }
+    let b = norm.as_bytes();
+    if b.iter().enumerate().any(|(i, &c)| {
+        c == b'&'
+            && !matches!(b.get(i.wrapping_sub(1)), Some(b'&' | b'>' | b'<'))
+            && !matches!(b.get(i + 1), Some(b'&' | b'>'))
+    }) {
+        return false;
+    }
+    if has_unprotected_pipe(&norm) && !norm.contains("pipefail") {
+        return false;
     }
     let segs = bash_segments(cmd);
     !segs.is_empty() && !segs.into_iter().all(is_passive_segment)
@@ -607,14 +619,103 @@ enum SavedEntry {
     Missing,
     File(u32),
     Symlink(PathBuf),
-    Dir,
+    Dir(u32),
+}
+
+fn set_dir_mode(path: &Path, m: u32) -> bool {
+    #[cfg(unix)]
+    return fs::set_permissions(path, fs::Permissions::from_mode(m & 0o7777)).is_ok();
+    #[cfg(not(unix))]
+    {
+        let _ = (path, m);
+        true
+    }
+}
+
+fn is_vendor_rel(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        matches!(c, Component::Normal(s) if s.to_str().is_some_and(|n| has_word(VENDOR, n)))
+    })
+}
+
+fn git_index_path(root: &Path) -> Option<PathBuf> {
+    let raw = run_git(root, &["rev-parse", "--git-path", "index"], None)?;
+    let rel = String::from_utf8_lossy(&raw).trim().to_string();
+    if rel.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(rel);
+    Some(if p.is_absolute() { p } else { root.join(p) })
+}
+
+fn git_status_all_map(root: &Path) -> Option<BTreeMap<PathBuf, [u8; 2]>> {
+    let raw = run_git(
+        root,
+        &["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"],
+        None,
+    )?;
+    let (mut out, mut it) = (BTreeMap::new(), raw.split(|&b| b == 0));
+    while let Some(e) = it.next() {
+        if e.len() >= 4 && e[2] == b' ' {
+            if let Some(rel) = bytes_to_rel_path(&e[3..]) {
+                out.insert(rel, [e[0], e[1]]);
+            }
+            if matches!(e[0], b'R' | b'C') || matches!(e[1], b'R' | b'C') {
+                let _ = it.next();
+            }
+        }
+    }
+    Some(out)
+}
+
+fn scan_dir_modes(root: &Path, skip: &[PathBuf]) -> BTreeMap<PathBuf, u32> {
+    let cskip: Vec<_> = skip
+        .iter()
+        .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
+        .collect();
+    let mut dirs = BTreeMap::new();
+    if let Ok(m) = fs::symlink_metadata(root) {
+        dirs.insert(PathBuf::new(), mode(&m));
+    }
+    let mut stack = vec![PathBuf::new()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(root.join(&dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = e.file_name();
+            let rel = if dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                dir.join(&name)
+            };
+            let abs = root.join(&rel);
+            let Ok(m) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if m.is_dir() {
+                let vend = name.to_str().is_some_and(|n| has_word(VENDOR, n));
+                let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+                if vend || skip.contains(&abs) || cskip.contains(&canon) {
+                    continue;
+                }
+                if dirs.len() < MAX_FILES {
+                    dirs.insert(rel.clone(), mode(&m));
+                    stack.push(rel);
+                }
+            }
+        }
+    }
+    dirs
 }
 
 struct WorkspaceSnapshot {
     copy: PathBuf,
     head: Option<Option<String>>,
+    git_index: Option<(PathBuf, Option<u32>)>,
     entries: BTreeMap<PathBuf, SavedEntry>,
-    dirs: BTreeSet<PathBuf>,
+    dirs: BTreeMap<PathBuf, u32>,
     complete: bool,
 }
 
@@ -626,8 +727,8 @@ impl WorkspaceSnapshot {
         copy: PathBuf,
     ) -> Result<Self, String> {
         ensure_private_dir(&copy).map_err(|e| format!("snapshot dir: {e}"))?;
-        let (mut entries, mut dirs, mut head, mut complete) =
-            (BTreeMap::new(), BTreeSet::new(), None, false);
+        let (mut entries, mut head, mut git_index) = (BTreeMap::new(), None, None);
+        let dirs = scan_dir_modes(root, skip);
         let save = |rel: &Path| -> Result<SavedEntry, String> {
             match fs::symlink_metadata(root.join(rel)) {
                 Ok(m) if m.file_type().is_symlink() => {
@@ -639,18 +740,65 @@ impl WorkspaceSnapshot {
                         .map_err(|e| e.to_string())?;
                     Ok(SavedEntry::File(mode(&m)))
                 }
-                Ok(m) if m.is_dir() => Ok(SavedEntry::Dir),
+                Ok(m) if m.is_dir() => Ok(SavedEntry::Dir(mode(&m))),
                 _ => Ok(SavedEntry::Missing),
             }
         };
-        if is_git_root(root) {
+        let complete = if is_git_root(root) {
             head = Some(git_head(root));
-            for rel in git_status_map(root).unwrap_or_default().into_keys() {
-                entries.insert(rel.clone(), save(&rel)?);
+            if let Some(idx_path) = git_index_path(root) {
+                if let Ok(m) = fs::symlink_metadata(&idx_path) {
+                    if m.is_file() {
+                        copy_file_mode(&idx_path, &copy.join(".omx-git-index"), 0o600)
+                            .map_err(|e| e.to_string())?;
+                        git_index = Some((idx_path, Some(mode(&m))));
+                    }
+                } else {
+                    git_index = Some((idx_path, None));
+                }
             }
+            let (mut rem, mut all_ign) = (64u64 << 20, true);
+            for (rel, xy) in git_status_all_map(root).unwrap_or_default() {
+                if &xy == b"!!" {
+                    if is_vendor_rel(&rel) {
+                        continue;
+                    }
+                    let abs = root.join(&rel);
+                    let Ok(m) = fs::symlink_metadata(&abs) else {
+                        continue;
+                    };
+                    if m.is_dir() {
+                        let (sub_files, _) = scan_nongit(&abs, skip);
+                        if sub_files.len() >= MAX_FILES {
+                            all_ign = false;
+                        }
+                        for sub in sub_files.into_keys() {
+                            let full = rel.join(&sub);
+                            let sz = fs::symlink_metadata(root.join(&full))
+                                .map_or(0, |fm| if fm.is_file() { fm.len() } else { 0 });
+                            if sz <= rem {
+                                rem -= sz;
+                                entries.insert(full.clone(), save(&full)?);
+                            } else {
+                                all_ign = false;
+                            }
+                        }
+                        continue;
+                    }
+                    let sz = if m.is_file() { m.len() } else { 0 };
+                    if sz <= rem {
+                        rem -= sz;
+                        entries.insert(rel.clone(), save(&rel)?);
+                    } else {
+                        all_ign = false;
+                    }
+                } else {
+                    entries.insert(rel.clone(), save(&rel)?);
+                }
+            }
+            all_ign
         } else {
-            let (files, d) = scan_nongit(root, skip);
-            dirs = d;
+            let (files, _) = scan_nongit(root, skip);
             let (mut rem, mut all) = (64u64 << 20, true);
             for rel in changed.iter().cloned().chain(files.into_keys()) {
                 if entries.contains_key(&rel) {
@@ -665,11 +813,12 @@ impl WorkspaceSnapshot {
                     all = false;
                 }
             }
-            complete = all;
-        }
+            all
+        };
         Ok(Self {
             copy,
             head,
+            git_index,
             entries,
             dirs,
             complete,
@@ -685,6 +834,16 @@ impl WorkspaceSnapshot {
                 failed.push(lbl);
             }
         };
+        // Temporarily ensure existing directories are owner-writable/searchable so file restoration succeeds
+        // even if the checker ran `chmod 500 dir`. Exact saved modes are restored at the end.
+        for d in self.dirs.keys() {
+            let abs = root.join(d);
+            if let Ok(m) = fs::symlink_metadata(&abs) {
+                if m.is_dir() && (mode(&m) & 0o700) != 0o700 {
+                    let _ = set_dir_mode(&abs, mode(&m) | 0o700);
+                }
+            }
+        }
         if let Some(head) = &self.head {
             if let Some(h) = head
                 .as_deref()
@@ -695,8 +854,39 @@ impl WorkspaceSnapshot {
                     "HEAD".into(),
                 );
             }
-            for (rel, xy) in git_status_map(root).unwrap_or_default() {
+            for (rel, xy) in git_status_all_map(root).unwrap_or_default() {
                 if self.entries.contains_key(&rel) {
+                    continue;
+                }
+                if &xy == b"!!" {
+                    if !self.complete || is_vendor_rel(&rel) {
+                        continue;
+                    }
+                    let abs = root.join(&rel);
+                    match fs::symlink_metadata(&abs) {
+                        Ok(m) if m.is_dir() => {
+                            let (nf, nd) = scan_nongit(&abs, skip);
+                            for sub in nf.into_keys() {
+                                let full = rel.join(&sub);
+                                if !self.entries.contains_key(&full) {
+                                    rec(remove_path(&root.join(&full)), full.display().to_string());
+                                }
+                            }
+                            for sub_d in nd.into_iter().rev() {
+                                let full = rel.join(&sub_d);
+                                if !self.dirs.contains_key(&full) && root.join(&full).exists() {
+                                    rec(remove_path(&root.join(&full)), full.display().to_string());
+                                }
+                            }
+                            if !self.dirs.contains_key(&rel) && abs.exists() {
+                                rec(remove_path(&abs), rel.display().to_string());
+                            }
+                        }
+                        Ok(_) => {
+                            rec(remove_path(&abs), rel.display().to_string());
+                        }
+                        Err(_) => {}
+                    }
                     continue;
                 }
                 let ok = if &xy == b"??" || head.is_none() {
@@ -709,8 +899,8 @@ impl WorkspaceSnapshot {
                 rec(ok, rel.display().to_string());
             }
         } else {
-            for d in std::iter::once(PathBuf::new()).chain(self.dirs.iter().cloned()) {
-                let abs = root.join(&d);
+            for d in self.dirs.keys() {
+                let abs = root.join(d);
                 if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
                     continue;
                 }
@@ -725,7 +915,7 @@ impl WorkspaceSnapshot {
             if self.complete {
                 let (nf, nd) = scan_nongit(root, skip);
                 let f = nf.keys().filter(|k| !self.entries.contains_key(*k));
-                let d = nd.iter().rev().filter(|k| !self.dirs.contains(*k));
+                let d = nd.iter().rev().filter(|k| !self.dirs.contains_key(*k));
                 for rel in f.chain(d) {
                     let abs = root.join(rel);
                     if fs::symlink_metadata(&abs).is_ok() {
@@ -765,7 +955,46 @@ impl WorkspaceSnapshot {
                         rec(ok, lbl);
                     }
                 }
-                SavedEntry::Dir | SavedEntry::Missing => {}
+                SavedEntry::Dir(m) => {
+                    if let Ok(cur) = fs::symlink_metadata(&abs) {
+                        if cur.is_dir() && (mode(&cur) & 0o7777) != (*m & 0o7777) {
+                            rec(set_dir_mode(&abs, *m), lbl);
+                        }
+                    }
+                }
+                SavedEntry::Missing => {}
+            }
+        }
+        if let Some((idx_path, saved_mode)) = &self.git_index {
+            match saved_mode {
+                Some(m) => {
+                    let bak = self.copy.join(".omx-git-index");
+                    let same = fs::symlink_metadata(idx_path)
+                        .is_ok_and(|c| c.is_file() && mode(&c) == *m)
+                        && fs::read(idx_path).ok() == fs::read(&bak).ok();
+                    if !same {
+                        rec(copy_file_mode(&bak, idx_path, *m).is_ok(), ".git/index".into());
+                    }
+                }
+                None => {
+                    if fs::symlink_metadata(idx_path).is_ok() {
+                        rec(remove_path(idx_path), ".git/index".into());
+                    }
+                }
+            }
+        }
+        // Restore exact directory permissions bottom-up (children before parents, root last).
+        for (d, m) in self.dirs.iter().rev() {
+            let abs = root.join(d);
+            if let Ok(cur) = fs::symlink_metadata(&abs) {
+                if cur.is_dir() && (mode(&cur) & 0o7777) != (*m & 0o7777) {
+                    let lbl = if d.as_os_str().is_empty() {
+                        ".".into()
+                    } else {
+                        d.display().to_string()
+                    };
+                    rec(set_dir_mode(&abs, *m), lbl);
+                }
             }
         }
         (fixed.into_iter().collect(), failed)
@@ -1030,12 +1259,38 @@ async fn allowed(core: &Core, p: &Path, sess: &str, cmd: &str, mark: &ProcMark, 
         && matches!(res, Some(hooks::PreToolResult::Allow))
 }
 
+async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>, cap: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let Some(r) = reader.as_mut() else {
+        return Vec::new();
+    };
+    let (mut keep, mut chunk) = (Vec::new(), [0u8; 4096]);
+    while let Ok(n) = r.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        if slice.len() >= cap {
+            keep.clear();
+            keep.extend_from_slice(&slice[slice.len() - cap..]);
+        } else {
+            if keep.len() + slice.len() > cap {
+                let drop = keep.len() + slice.len() - cap;
+                keep.drain(..drop);
+            }
+            keep.extend_from_slice(slice);
+        }
+    }
+    keep
+}
+
 async fn rerun_cmd(
     p: &Path,
     command: &str,
     mark: &ProcMark,
     q: &Notify,
 ) -> Option<(bool, Option<i32>, String)> {
+    const MAX_STREAM_BYTES: usize = 32 * 1024;
     let sh = if Path::new("/bin/bash").is_file() {
         "/bin/bash"
     } else {
@@ -1057,10 +1312,20 @@ async fn rerun_cmd(
     cmd.process_group(0);
     let child = cmd.spawn().ok();
     ProcMark::release(held);
-    let child = child?;
+    let mut child = child?;
     let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let run = async {
+        let (st, out, err) = tokio::join!(
+            child.wait(),
+            drain_tail(stdout, MAX_STREAM_BYTES),
+            drain_tail(stderr, MAX_STREAM_BYTES),
+        );
+        st.ok().map(|s| (s, out, err))
+    };
     let res = tokio::select! {
-        out = child.wait_with_output() => out.ok(),
+        out = run => out,
         _ = tokio::time::sleep(Duration::from_secs(120)) => None,
         () = q.notified() => None,
     };
@@ -1068,17 +1333,13 @@ async fn rerun_cmd(
     if let (None, Some(pid)) = (&res, pid) {
         unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     }
-    let out = (!crate::signalled()).then_some(res).flatten()?;
+    let (status, out, err) = (!crate::signalled()).then_some(res).flatten()?;
     let combined = format!(
         "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
     );
-    Some((
-        out.status.success(),
-        out.status.code(),
-        trim_tail(&combined, 1_500),
-    ))
+    Some((status.success(), status.code(), trim_tail(&combined, 1_500)))
 }
 
 // ── Prompts & main orchestrator ─────────────────────────────────────────────
@@ -2374,9 +2635,63 @@ mod tests {
     fn clean_skip_rejects_compound_passive_and_compound_mutating_bash() {
         assert!(!is_unmasked_verification_bash("git status && git diff --stat"));
         assert!(!is_unmasked_verification_bash("ls && cat out.txt"));
+        assert!(!is_unmasked_verification_bash("cargo test || echo failed"));
+        assert!(!is_unmasked_verification_bash("cargo test; echo done"));
+        assert!(!is_unmasked_verification_bash("cargo test | grep ok"));
+        assert!(!is_unmasked_verification_bash("cargo test | sort"));
+        assert!(is_unmasked_verification_bash("set -o pipefail && cargo test | grep ok"));
         assert!(is_mutating_bash("cd sub && rm -f foo.rs"));
         assert!(is_mutating_bash("cd sub && sed -i 's/a/b/' x.rs"));
         assert!(!is_unmasked_verification_bash("cd sub && rm -f foo.rs"));
         assert!(is_unmasked_verification_bash("cd sub && cargo test"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_snapshot_restores_staged_index_ignored_files_and_dir_modes() {
+        let dir = temp_dir("git-index-ignored-modes");
+        let snap_dir = dir.parent().unwrap().join(format!(
+            "{}-snap",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        git(&dir, &["init", "-q"]);
+        fs::write(dir.join(".gitignore"), ".env\nout/\n").unwrap();
+        fs::write(dir.join("tracked.txt"), "base\n").unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+
+        // Stage one version while working tree has a different version + local ignored .env + ignored dir deliverable + explicit dir mode.
+        fs::write(dir.join("tracked.txt"), "staged\n").unwrap();
+        git(&dir, &["add", "tracked.txt"]);
+        fs::write(dir.join("tracked.txt"), "working\n").unwrap();
+        fs::write(dir.join(".env"), "SECRET=orig\n").unwrap();
+        fs::create_dir(dir.join("out")).unwrap();
+        fs::write(dir.join("out/deliverable.txt"), "artifact\n").unwrap();
+        assert!(set_dir_mode(&dir.join("sub"), 0o750));
+
+        let snap = WorkspaceSnapshot::capture(&dir, &[], &[], snap_dir.clone()).unwrap();
+
+        // Checker corrupts index/HEAD, mutates ignored .env, deletes out/deliverable.txt, adds out/rogue.txt, and chmods sub to 0o777.
+        fs::write(dir.join(".env"), "SECRET=corrupt\n").unwrap();
+        let _ = fs::remove_file(dir.join("out/deliverable.txt"));
+        fs::write(dir.join("out/rogue.txt"), "extra\n").unwrap();
+        assert!(set_dir_mode(&dir.join("sub"), 0o777));
+        git(&dir, &["add", "tracked.txt"]);
+        git(&dir, &["commit", "-q", "-m", "rogue checker commit"]);
+
+        let (_fixed, failed) = snap.restore(&dir, &[]);
+        assert!(failed.is_empty(), "restore failed: {failed:?}");
+        assert_eq!(fs::read_to_string(dir.join("tracked.txt")).unwrap(), "working\n");
+        let staged = String::from_utf8(run_git(&dir, &["show", ":tracked.txt"], None).unwrap()).unwrap();
+        assert_eq!(staged, "staged\n", "staged index content must survive checker commit/reset");
+        assert_eq!(fs::read_to_string(dir.join(".env")).unwrap(), "SECRET=orig\n");
+        assert_eq!(fs::read_to_string(dir.join("out/deliverable.txt")).unwrap(), "artifact\n");
+        assert!(!dir.join("out/rogue.txt").exists(), "checker-added file in ignored dir must be removed");
+        assert_eq!(mode(&fs::symlink_metadata(dir.join("sub")).unwrap()) & 0o777, 0o750);
+
+        let _ = fs::remove_dir_all(&snap_dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
