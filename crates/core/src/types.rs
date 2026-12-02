@@ -198,7 +198,7 @@ fn details_embed_visible(raw: &RawValue) -> bool {
 }
 
 /// Effective character length of `reasoning_details`, discounting opaque base64
-/// `encrypted_content` blobs by 2/3 (~12 bytes/token instead of 4 bytes/token)
+/// `encrypted_content` blobs by 4/5 (~20 bytes/token instead of 4 bytes/token)
 /// while keeping non-encrypted fields (and plain-text fixtures) at full length.
 fn reasoning_details_chars(raw: &RawValue) -> usize {
     let total = raw.get().len();
@@ -213,13 +213,13 @@ fn reasoning_details_chars(raw: &RawValue) -> usize {
             .iter()
             .filter_map(|item| item.get("encrypted_content").and_then(serde_json::Value::as_str))
             .filter(|s| is_b64(s))
-            .map(|s| s.len() * 2 / 3)
+            .map(|s| s.len() * 4 / 5)
             .sum(),
         None => v
             .get("encrypted_content")
             .and_then(serde_json::Value::as_str)
             .filter(|s| is_b64(s))
-            .map_or(0, |s| s.len() * 2 / 3),
+            .map_or(0, |s| s.len() * 4 / 5),
     };
     total.saturating_sub(discount)
 }
@@ -758,8 +758,8 @@ mod tests {
 
     #[test]
     fn encrypted_content_base64_is_discounted_while_plain_reasoning_is_unchanged() {
-        let b64_blob = "gAAAAAB".to_string() + &"A".repeat(11_993);
-        assert_eq!(b64_blob.len(), 12_000);
+        let b64_blob = "gAAAAAB".to_string() + &"A".repeat(19_993);
+        assert_eq!(b64_blob.len(), 20_000);
         let mut encrypted = ChatMessage::assistant(Some("ok".into()), None);
         encrypted.reasoning_details = Some(
             RawValue::from_string(
@@ -768,7 +768,14 @@ mod tests {
             .unwrap(),
         );
         let est = encrypted.estimated_tokens();
-        assert!((950..=1_150).contains(&est), "12k-byte encrypted_content should estimate ~1,000 tokens, got {est}");
+        assert!((980..=1_100).contains(&est), "20k-byte encrypted_content should estimate ~1,000 tokens (~20 B/tok), got {est}");
+
+        let mut single_obj = ChatMessage::assistant(Some("ok".into()), None);
+        single_obj.reasoning_details = Some(
+            RawValue::from_string(json!({"type":"reasoning","encrypted_content":b64_blob}).to_string()).unwrap(),
+        );
+        let single_est = single_obj.estimated_tokens();
+        assert!((980..=1_100).contains(&single_est), "single-object 20k encrypted_content should estimate ~1,000 tokens, got {single_est}");
 
         let mut plain = ChatMessage::assistant(Some("ok".into()), None);
         plain.reasoning_content = Some("a".repeat(12_000));
@@ -789,7 +796,7 @@ mod tests {
         interleaved.reasoning_details = Some(
             RawValue::from_string(
                 json!([
-                    {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"B".repeat(12_000)},
+                    {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"B".repeat(20_000)},
                     {"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"body".repeat(1_000)}]},
                 ])
                 .to_string(),
@@ -797,6 +804,6 @@ mod tests {
             .unwrap(),
         );
         let interleaved_est = interleaved.estimated_tokens();
-        assert!((1_950..=2_250).contains(&interleaved_est), "1k encrypted + 1k message should be ~2,000 tokens, got {interleaved_est}");
+        assert!((1_950..=2_250).contains(&interleaved_est), "1k encrypted (20k B) + 1k message should be ~2,000 tokens, got {interleaved_est}");
     }
 }

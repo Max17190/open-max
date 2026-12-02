@@ -5367,13 +5367,13 @@ pub(crate) mod tests {
         // Plain visible is ~1008 tokens; embedded reasoning adds ~100 tokens, not another ~1000 visible or ~500 plain reasoning.
         assert!(est > plain_tokens && est < plain_tokens + 250, "est={est}, plain={plain_tokens}");
 
-        // Legacy Responses reasoning-only array counts both reasoning (base64 encrypted_content at ~12 bytes/token) and visible payload.
+        // Legacy Responses reasoning-only array counts both reasoning (base64 encrypted_content at ~20 bytes/token) and visible payload.
         let legacy_details = json!([{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"c".repeat(400)}]);
         let mut legacy = plain_msg.clone();
         legacy.reasoning_details = Some(RawValue::from_string(legacy_details.to_string()).unwrap());
         legacy.reasoning_origin = Some(resp_origin.clone());
         let legacy_est = resp_est(&legacy);
-        assert!(legacy_est >= plain_tokens + 40 && legacy_est < plain_tokens + 100, "legacy={legacy_est}, plain={plain_tokens}");
+        assert!(legacy_est >= plain_tokens + 25 && legacy_est < plain_tokens + 80, "legacy={legacy_est}, plain={plain_tokens}");
 
         // Foreign origin excludes reasoning_details, plain reasoning, and extra_content on non-Chat wires.
         let mut foreign = msg;

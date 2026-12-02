@@ -9594,7 +9594,7 @@ fn one_edit_call_carries_several_replacements_end_to_end() {
         .map(|l| (l["ok"] == true, l["output"].as_str().unwrap_or_default().to_string()))
         .collect();
     assert_eq!(ends.len(), 3, "{stdout}");
-    assert!(ends[0].0 && ends[0].1 == "edited app.toml (+3 −2)", "{:?}", ends[0]);
+    assert!(ends[0].0 && ends[0].1 == "edited app.toml (+3 −2) L2, L6-7", "{:?}", ends[0]);
     assert!(!ends[1].0 && ends[1].1.starts_with("edit 2 of 2: old_string not found"), "{:?}", ends[1]);
     assert!(!ends[2].0 && ends[2].1.contains("permission rule denied"), "the deny rule covers every replacement of the call: {:?}", ends[2]);
 

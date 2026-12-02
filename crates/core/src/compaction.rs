@@ -809,8 +809,8 @@ const OBS_PRUNE_PROTECTED_TURNS: usize = 6;
 const OBS_PRUNE_PROTECTED_ERROR_TURNS: usize = 12;
 const OBS_PRUNE_MIN_BYTES: usize = 1_200;
 const OBS_PRUNE_MIN_DROPPABLE_TOKENS: usize = 15_000;
-const OBS_PRUNE_BREAKEVEN_TURNS: f64 = 12.0;
-const OBS_PRUNE_COOLDOWN_REQS: u32 = 18;
+const OBS_PRUNE_BREAKEVEN_TURNS: f64 = 16.0;
+const OBS_PRUNE_COOLDOWN_REQS: u32 = 14;
 const OBS_PRUNE_MAX_PER_TURN: u32 = 2;
 const ZERO_REASON_NOTE: &str = "[note: 10 tool calls without explicit reasoning or edits — pause, summarize what you know so far, form a concrete hypothesis, and make a targeted edit or test.]";
 
@@ -830,29 +830,59 @@ fn assistant_tail_start(messages: &[ChatMessage], keep_turns: usize) -> usize {
     messages.iter().enumerate().rev().filter(|(_, m)| m.role == "assistant").nth(keep_turns - 1).map_or(0, |(i, _)| i)
 }
 
+fn read_file_elide_hint(args: &str) -> Option<String> {
+    use std::fmt::Write as _;
+    let v: Value = serde_json::from_str(args).ok()?;
+    let raw = crate::text::one_line(v["path"].as_str().or_else(|| v["file"].as_str())?);
+    let mut out = take_note_bytes(raw.trim(), 120).to_string();
+    if out.is_empty() { return None; }
+    if let Ok(Some(rs)) = crate::tools::parse_read_ranges(&v) {
+        for (i, &(s, e)) in rs.iter().take(3).enumerate() {
+            let _ = write!(out, "{}{s}", if i == 0 { " L" } else { "," });
+            if e != s { let _ = write!(out, "-{e}"); }
+        }
+        if rs.len() > 3 { out.push_str(",..."); }
+    } else {
+        let off = crate::tools::arg(&v, "offset", Value::as_u64).map(|o| o.max(1));
+        let lim = crate::tools::arg(&v, "limit", Value::as_u64).filter(|&l| l > 0);
+        let _ = match (off, lim) {
+            (Some(o), Some(l)) => write!(out, " L{o}-{}", o.saturating_add(l - 1)),
+            (Some(o), None) => write!(out, " L{o}+"),
+            (None, Some(l)) => write!(out, " L1-{l}"),
+            (None, None) => Ok(()),
+        };
+    }
+    Some(out)
+}
+
 fn obs_prune_candidates(messages: &[ChatMessage]) -> Vec<(usize, String)> {
     let head = pinned_head(messages).min(messages.len());
     let tail_start = assistant_tail_start(messages, OBS_PRUNE_PROTECTED_TURNS);
     if tail_start <= head { return Vec::new(); }
     let err_start = assistant_tail_start(messages, OBS_PRUNE_PROTECTED_ERROR_TURNS);
-    let names: HashMap<&str, &str> = messages[..tail_start]
+    let calls: HashMap<&str, &crate::types::ToolCallFunction> = messages[..tail_start]
         .iter().filter(|m| m.role == "assistant")
         .flat_map(|m| m.tool_calls.iter().flatten())
-        .map(|c| (c.id.as_str(), c.function.name.as_str())).collect();
+        .map(|c| (c.id.as_str(), &c.function)).collect();
     let is_err = |c: &str| bash_failure_tail(c).is_some() || looks_like_read_error(c) || is_unrun_tool_reply(c) || c.trim_start().starts_with("old_string");
     let has_note = |c: &str| c.contains(crate::prompt::NOTE_HEADER) || c.contains(crate::notes::PERMISSION_NOTE_PREFIX_CLEAN) || c.contains("[execution policy:");
     messages.iter().enumerate().take(tail_start).skip(head).filter_map(|(idx, m)| {
         let content = m.content.as_deref().filter(|_| m.role == "tool" && !m.harness_note && m.images.is_none())?;
         if content.len() < OBS_PRUNE_MIN_BYTES || has_note(content) || (idx >= err_start && is_err(content)) { return None; }
-        let name = m.tool_call_id.as_deref().and_then(|id| names.get(id)).copied().filter(|n| !n.is_empty()).unwrap_or("tool");
+        let func = m.tool_call_id.as_deref().and_then(|id| calls.get(id)).copied();
+        let name = func.map(|f| f.name.as_str()).filter(|n| !n.is_empty()).unwrap_or("tool");
         let kb = (content.len().saturating_add(512) / 1_024).max(1);
-        let stub = format!("[{name} output elided (~{kb} KB) to save context; re-run if needed]");
+        let hint = func.filter(|_| name == "read_file").and_then(|f| read_file_elide_hint(&f.arguments));
+        let stub = hint.map_or_else(
+            || format!("[{name} output elided (~{kb} KB) to save context; re-run if needed]"),
+            |h| format!("[read_file {h} elided (~{kb} KB); re-read if needed]"),
+        );
         (stub.len() < content.len()).then_some((idx, stub))
     }).collect()
 }
 
 /// Evaluate whether Tier-1 non-destructive observation pruning saves `>= 15k` real tokens
-/// and pays back its KV-cache rewrite within `12` turns (`droppable * 12 > r_cw * rewrite`).
+/// and pays back its KV-cache rewrite within `16` turns (`droppable * 16 > r_cw * rewrite`).
 pub(crate) fn plan_obs_prune(
     messages: &[ChatMessage],
     prices: &crate::providers::Prices,
@@ -918,9 +948,8 @@ async fn apply_obs_prune(ctx: &CompactionCtx<'_>, messages: &mut [ChatMessage], 
 pub fn is_obs_prune_stub(m: &ChatMessage) -> bool {
     m.role == "tool"
         && m.content.as_deref().is_some_and(|c| {
-            c.starts_with('[')
-                && c.contains(" output elided (~")
-                && c.ends_with(" to save context; re-run if needed]")
+            (c.starts_with('[') && c.contains(" output elided (~") && c.ends_with(" to save context; re-run if needed]"))
+                || (c.starts_with("[read_file ") && c.contains(" elided (~") && c.ends_with("; re-read if needed]"))
         })
 }
 
@@ -2142,7 +2171,7 @@ impl TurnCompaction {
                 && self.executed_rounds > ZERO_EDIT_SAFETY_ROUNDS
                 && self.slice_spin_streak >= ZERO_EDIT_SAFETY_ROUNDS as u16
                 && c >= CLIFF_KEEP_TOKENS * 2;
-            let obs_min_tokens = cliff_base_tokens(&prices).min(120_000);
+            let obs_min_tokens = cliff_base_tokens(&prices).min(80_000);
             let obs_standalone = can_act
                 && c >= obs_min_tokens
                 && self.executed_rounds.max(self.reqs) >= OBS_PRUNE_COOLDOWN_REQS;
@@ -6039,12 +6068,17 @@ pub(crate) mod tests {
         let heavy_tail = build(10, 12_000, 38_000);
         assert!(plan_obs_prune(&heavy_tail, &luna, 1.0, est).is_none(), "Luna payback fails when rewrite > droppable");
         assert!(plan_obs_prune(&heavy_tail, &ds_modal, 1.0, est).is_none(), "DS Modal payback fails on heavy tail");
-        assert!(plan_obs_prune(&heavy_tail, &glm, 1.0, est).is_some(), "GLM 5x r_cw still pays back within 12 turns");
+        assert!(plan_obs_prune(&heavy_tail, &glm, 1.0, est).is_some(), "GLM 5x r_cw still pays back within 16 turns");
+
+        // 3b. 16-turn breakeven window: ~30k droppable vs ~33k rewrite on Luna (r_cw=12.5) needs >13.7 turns -> fires under 16.0!
+        let breakeven_16 = build(10, 12_000, 20_000);
+        let b16 = plan_obs_prune(&breakeven_16, &luna, 1.0, est).expect("16-turn breakeven fires on Luna");
+        assert!(b16.droppable_real as f64 * OBS_PRUNE_BREAKEVEN_TURNS > (luna.new_input() / luna.cached_input) * b16.rewrite_real as f64);
 
         // 4. DeepSeek Board (r_cw=42.86) DOES fire when stale tool outputs overwhelmingly dominate (~160k vs ~20k rewrite).
         let huge_bloated = build(16, 40_000, 1_000);
         let board_plan = plan_obs_prune(&huge_bloated, &ds_board, 1.0, est).expect("DeepSeek Board fires when truly profitable");
-        assert!(board_plan.droppable_real as f64 * 12.0 > (ds_board.new_input() / ds_board.cached_input) * board_plan.rewrite_real as f64);
+        assert!(board_plan.droppable_real as f64 * OBS_PRUNE_BREAKEVEN_TURNS > (ds_board.new_input() / ds_board.cached_input) * board_plan.rewrite_real as f64);
 
         // 5. Optimal first_masked_idx skips a tiny early 1.5KB tool output sitting before a 40k non-tool gap on Luna.
         let mut gapped = vec![ChatMessage::system("Rules."), ChatMessage::user("Solve.")];
@@ -6157,11 +6191,20 @@ pub(crate) mod tests {
             }
         }
         let body_of = |id: &str| messages.iter().find(|m| m.tool_call_id.as_deref() == Some(id)).and_then(|m| m.content.as_deref()).unwrap();
-        assert_eq!(body_of("ancient_0"), "[read_file output elided (~12 KB) to save context; re-run if needed]");
+        assert_eq!(body_of("ancient_0"), "[read_file src/lib.rs elided (~12 KB); re-read if needed]");
         assert_eq!(body_of("ancient_1"), "[grep output elided (~12 KB) to save context; re-run if needed]");
         assert_eq!(body_of("ancient_2"), "[bash output elided (~12 KB) to save context; re-run if needed]");
         assert!(body_of("ancient_3").starts_with("[bash output elided (~"), ">12-turn old error can be elided");
-        assert_eq!(body_of("mid_large"), "[read_file output elided (~16 KB) to save context; re-run if needed]");
+        assert_eq!(body_of("mid_large"), "[read_file src/lib.rs elided (~16 KB); re-read if needed]");
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","offset":10,"limit":50}"#).as_deref(), Some("src/a.rs L10-59"));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","offset":"100","limit":"50"}"#).as_deref(), Some("src/a.rs L100-149"));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","offset":0,"limit":20}"#).as_deref(), Some("src/a.rs L1-20"));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","offset":100}"#).as_deref(), Some("src/a.rs L100+"));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","limit":40}"#).as_deref(), Some("src/a.rs L1-40"));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","ranges":[[1,10],[20,20],[30,40],[50,60]]}"#).as_deref(), Some("src/a.rs L1-10,20,30-40,..."));
+        assert_eq!(read_file_elide_hint(r#"{"path":"src/a.rs","ranges":"[[0,5],{\"start\":10,\"end\":20}]"}"#).as_deref(), Some("src/a.rs L1-5,10-20"));
+        assert_eq!(read_file_elide_hint(r#"{"file":"src/alias.rs"}"#).as_deref(), Some("src/alias.rs"));
+        assert_eq!(read_file_elide_hint(r#"{}"#), None);
         // Protected non-elided tool outputs:
         assert!(body_of("small_old").contains("1 small body"));
         assert!(body_of("img_old").contains("IMAGE_CAPTION_"));
@@ -6312,7 +6355,7 @@ pub(crate) mod tests {
         let mut ep = crate::providers::resolve_endpoint(&settings, Path::new("/nonexistent")).unwrap();
 
         // (a) Tiered Luna (long_above=272k): cliff_min_tokens is 217,600 so destructive rent_due stays silent
-        //     at 160k, while non-destructive obs_standalone activates from 120k (and stays silent below 120k).
+        //     at 160k, while non-destructive obs_standalone activates from 80k (and stays silent below 80k).
         let luna = Prices { input: 0.10, cached_input: 0.01, output: 0.50, cache_write: Some(0.125), long_above: Some(272_000), long_multiplier: Some(2.0) };
         let luna_untiered = Prices { long_above: None, long_multiplier: None, ..luna };
         assert_eq!((cliff_base_tokens(&luna), cliff_min_tokens(&luna, 400_000), cliff_min_tokens(&luna_untiered, 200_000), cliff_min_tokens(&luna_untiered, 400_000)), (146_250, 217_600, 146_250, 150_000));
@@ -6334,12 +6377,16 @@ pub(crate) mod tests {
             }
             m
         };
-        let luna_110k = build_reads(13, 32_000); // ~105k (< 120k obs_min_tokens)
-        let luna_125k = build_reads(16, 32_000); // ~128k (>= 120k obs_min_tokens, < 217.6k cliff_min_tokens)
+        let luna_72k = build_reads(9, 32_000); // ~72k (< 80k obs_min_tokens)
+        let luna_88k = build_reads(11, 32_000); // ~88k (>= 80k obs_min_tokens, < 217.6k cliff_min_tokens)
         let mut ltc = TurnCompaction { executed_rounds: OBS_PRUNE_COOLDOWN_REQS, ..Default::default() };
-        assert!(!ltc.plan(&ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_110k, est).2, "obs_standalone stays silent below 120k on Luna");
-        let (_, lk, lc) = ltc.plan(&ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_125k, est);
-        assert!(lc && is_obs_prune_keep(lk), "obs_standalone fires at >=120k on Luna");
+        assert!(!ltc.plan(&ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_72k, est).2, "obs_standalone stays silent below 80k on Luna");
+        let (_, lk, lc) = ltc.plan(&ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_88k, est);
+        assert!(lc && is_obs_prune_keep(lk), "obs_standalone fires at >=80k on Luna");
+        let mut glm_80k_ep = ep.clone();
+        glm_80k_ep.prices = Some(Prices { input: 0.15, cached_input: 0.03, output: 0.50, cache_write: None, long_above: None, long_multiplier: None });
+        let (_, gk, gc) = ltc.plan(&glm_80k_ep, &settings, 380_000, 500, 1.0, None, false, false, &luna_88k, est);
+        assert!(gc && is_obs_prune_keep(gk), "obs_standalone fires at >=80k on GLM");
 
         // Destructive rent_due on Luna stays silent at ~160k (< 217,600) even with high rent and obs_prunes exhausted,
         // and activates once context reaches >= 217,600 (and on untiered Luna at 160k).
@@ -6405,6 +6452,7 @@ pub(crate) mod tests {
         // (c) Exported helpers distinguish Tier-1 obs-prune stubs from destructive compaction digests.
         let stub = ChatMessage::tool("c1", "[read_file output elided (~12 KB) to save context; re-run if needed]");
         assert!(is_obs_prune_stub(&stub));
+        assert!(is_obs_prune_stub(&ChatMessage::tool("c1", "[read_file src/lib.rs L10-40 elided (~12 KB); re-read if needed]")));
         assert!(!is_compaction_digest(&stub));
         assert!(!is_obs_prune_stub(&ChatMessage::user("[read_file output elided (~12 KB) to save context; re-run if needed]")));
         assert!(!is_obs_prune_stub(&ChatMessage::tool("c1", "read_file output elided (~12 KB) to save context; re-run if needed]")));
@@ -6488,7 +6536,8 @@ pub(crate) mod tests {
             unseen.on_response(&ep, &collapsed(0, ""), false);
             assert!(unseen.take_note().is_none());
         }
-        assert!(!unseen.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est).2);
+        let (_, uk, uc) = unseen.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est);
+        assert!(!uc || is_obs_prune_keep(uk), "no destructive collapse cut before seeing reasoning");
 
         // (b) Effort unset/None/Minimal never trips the breaker even after seeing reasoning.
         let mut no_effort = ep.clone();
@@ -6499,7 +6548,8 @@ pub(crate) mod tests {
             off_tc.on_response(&no_effort, &collapsed(0, ""), false);
             assert!(off_tc.take_note().is_none());
         }
-        assert!(!off_tc.plan(&no_effort, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est).2);
+        let (_, ok, oc) = off_tc.plan(&no_effort, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est);
+        assert!(!oc || is_obs_prune_keep(ok), "Minimal effort never fires collapse cut");
 
         // (c) 10 consecutive zero-reasoning tool calls emit reflection note; 15 bypass Tier-1 obs_prune and force tight-tail cliff; capped at 2.
         let mut tc = TurnCompaction::default();
@@ -6520,7 +6570,8 @@ pub(crate) mod tests {
             tc.on_response(&ep, &collapsed(2, ""), false);
             assert!(tc.take_note().is_none());
         }
-        assert!(!tc.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est).2, "below 15 does not force collapse cut");
+        let (_, k14, c14) = tc.plan(&ep, &settings, 900_000, 500, 1.0, None, false, false, &bloated, est);
+        assert!(!c14 || is_obs_prune_keep(k14), "below 15 does not force collapse cut");
         // Round 15 bypasses Tier-1 obs_prune and forces tight-tail (keep == 0) destructive cliff!
         tc.on_response(&ep, &collapsed(0, ""), false);
         let disabled = crate::config::Settings { compaction_max_resets: Some(0), ..settings.clone() };

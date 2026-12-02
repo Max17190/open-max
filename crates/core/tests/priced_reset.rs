@@ -746,7 +746,7 @@ async fn tier1_obs_prune_elides_old_tool_outputs_without_summary_and_preserves_i
     assert!(wire_text.contains("IMG_KEPT"), "image tool output intact");
     assert!(wire_text.contains("RECENT_ERR_KEPT"), "recent 12-turn error intact");
     assert!(wire_text.contains("TAIL_BODY_0"), "recent 6-turn tail intact");
-    assert!(wire_text.contains("[read_file output elided (~"), "old read_file elided to 1-line stub");
+    assert!(wire_text.contains("[read_file src/f0.rs elided (~"), "old read_file elided to 1-line stub with path hint");
     assert!(wire_text.contains("[grep output elided (~"), "old grep elided to 1-line stub");
     assert!(wire_text.contains("[bash output elided (~"), "old bash elided to 1-line stub");
     // Verify ALL assistant messages + tool_call_id pairing remain intact in adjacency.

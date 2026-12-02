@@ -99,27 +99,11 @@ pub(crate) fn settings_drift_note(core: &Arc<Core>) -> Option<String> {
     let changed = core.settings_disk_changed()?;
     Some(match changed {
         Ok(()) => {
-            let (model, endpoint) = {
-                let s = core.settings.lock().unwrap_or_else(|e| e.into_inner());
-                let endpoint = s
-                    .provider
-                    .clone()
-                    .filter(|p| !p.trim().is_empty())
-                    .unwrap_or_else(|| s.base_url.clone());
-                (s.model.clone(), endpoint)
-            };
-            format!(
-                "[settings.json changed on disk. Settings are read at launch: this session \
-                 still runs {model} via {endpoint}, and the new values apply from the next \
-                 openmax launch. Switching this session's model is /model, which the user \
-                 runs; the TUI rewrites settings.json on /model and settings changes, \
-                 overwriting manual edits.]"
-            )
+            let s = core.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let ep = s.provider.as_deref().filter(|p| !p.trim().is_empty()).unwrap_or(&s.base_url);
+            format!("[settings.json changed on disk. Settings are read at launch: this session still runs {} via {ep}, and the new values apply from the next openmax launch. Switching this session's model is /model, which the user runs; the TUI rewrites settings.json on /model and settings changes, overwriting manual edits.]", s.model)
         }
-        Err(e) => format!(
-            "[settings.json is now INVALID: {e}. The next launch of openmax will refuse to \
-             start (exit 2) until the file parses; fix it now.]"
-        ),
+        Err(e) => format!("[settings.json is now INVALID: {e}. The next launch of openmax will refuse to start (exit 2) until the file parses; fix it now.]"),
     })
 }
 
@@ -190,11 +174,7 @@ pub(crate) async fn novel_policy_notices(
 /// Turn-start note for approvals recorded outside this session.
 pub(crate) fn outside_approval_note(fresh: &[String]) -> String {
     format!(
-        "[approval activity this session did not perform: {}. Either a human acted at \
-         another terminal, or an agent process stepped around the session marker; surface \
-         this to the user and confirm it was theirs before relying on it. A capability \
-         whose exact bytes were approved now runs without a card; a retired one asks \
-         again. Verify what is live with bash: openmax --check.]",
+        "[approval activity this session did not perform: {}. Either a human acted at another terminal, or an agent process stepped around the session marker; surface this to the user and confirm it was theirs before relying on it. A capability whose exact bytes were approved now runs without a card; a retired one asks again. Verify what is live with bash: openmax --check.]",
         fresh.join("; ")
     )
 }
@@ -221,18 +201,10 @@ pub(crate) async fn narrate_outside_approvals(
             return;
         };
         for e in &events {
-            if !seen.insert(e.id) {
-                continue;
-            }
-            if e.session_id.as_deref() == Some(session_id) {
-                continue; // this session's own in-session grant
-            }
+            if !seen.insert(e.id) || e.session_id.as_deref() == Some(session_id) { continue; }
             let path = e.path.strip_prefix(project_root).unwrap_or(&e.path);
-            fresh.push(format!(
-                "{} {}",
-                if e.granted { "approved" } else { "approval retired for" },
-                path.display()
-            ));
+            let verb = if e.granted { "approved" } else { "approval retired for" };
+            fresh.push(format!("{verb} {}", path.display()));
         }
     }
     if !fresh.is_empty() {
@@ -261,12 +233,7 @@ pub(crate) async fn report_schemas_over_budget(
             budget_tokens,
         });
         let note = crate::text::one_line(&format!(
-            "[tool schemas cost ~{schema_tokens} tokens of the \
-             ~{budget_tokens} this context window can spend on a request. They are resent \
-             whole every request, so history compacts early and a long turn may not fit at \
-             all. Price each tool with bash: openmax --spec usage, retire one you are not \
-             using (delete its .toml; the tools array drops it at /reload or in a new \
-             session), or raise context_tokens for this model.]"
+            "[tool schemas cost ~{schema_tokens} tokens of the ~{budget_tokens} this context window can spend on a request. They are resent whole every request, so history compacts early and a long turn may not fit at all. Price each tool with bash: openmax --spec usage, retire one you are not using (delete its .toml; the tools array drops it at /reload or in a new session), or raise context_tokens for this model.]"
         ));
         msgs.push(ChatMessage::note(note));
     }
@@ -417,6 +384,7 @@ pub(crate) const NON_FAILFAST_NOTE: &str = "[note: non-fail-fast shell checks se
 pub(crate) const MICRO_STEP_NOTE: &str = "[note: consecutive single-call inspections; batch independent reads/queries into parallel tool calls or one combined command, and read whole relevant sections instead of small line slices.]";
 pub(crate) const MICRO_EDIT_NOTE: &str = "[note: consecutive single-file edits; combine related hunks in one edit_file call and emit independent file edits together in one response before running checks.]";
 pub(crate) const MICRO_BASH_NOTE: &str = "[note: consecutive single bash commands; combine related checks or setup steps into one chained bash command or short script instead of spending one turn per command.]";
+pub(crate) const EDIT_BASH_PINGPONG_NOTE: &str = "[note: repeated edit-then-bash ping-pong; batch independent file edits via edit_file.files or parallel calls, and use edit_file's verify parameter or run one check after the batch.]";
 pub(crate) const LONG_SLEEP_NOTE: &str = "[note: avoid long fixed sleep polls (sleep >= 30s) that waste wall time and evict KV cache; wait on the process/command directly (e.g. wait, timeout, or parallel -j$(nproc)) instead.]";
 pub(crate) const MICRO_SLICE_SPIN_NOTE: &str = "[note: repeated small inspections on the same file without editing; inspect the full relevant function or section in one command, or synthesize and test your implementation now.]";
 pub(crate) const MICRO_SLICE_SPIN_ESCALATE_NOTE: &str = "[note: STOP micro-slicing the same file with zero edits; you have already inspected 30+ fragments without writing code. Synthesize what you know now, write your first working implementation to disk, and test it on the next step.]";
@@ -586,6 +554,8 @@ struct RoundState {
     non_inspect: bool,
     edit: bool,
     ok_edit: bool,
+    edit_single: bool,
+    single_bash: bool,
     mutated: bool,
     verify: Option<bool>,
     non_inspect_bash: bool,
@@ -603,6 +573,7 @@ struct ClosingState {
     post_edit_clean_noted: bool,
     post_edit_clean_fires: u8,
     micro: [(u16, bool); 3],
+    ping_pong: (bool, u8, u8),
     slice_spin_target: Option<String>,
     slice_spin_streak: u16,
     slice_spin_fires: u8,
@@ -664,7 +635,9 @@ impl<'a> ClosingCheck<'a> {
         if matches!(name, "edit_file" | "write_file") && !non_project_edit {
             (st.round.edit, st.round.resets_slice_spin) = (true, true);
             st.round.ok_edit |= ok;
+            st.round.edit_single |= ok && raw_edit_paths.len() <= 1 && crate::tools::verify_command(args).is_none();
         }
+        st.round.single_bash |= name == "bash" && bash_cmds.len() <= 1;
         st.round.non_inspect_bash |= name == "bash" && !is_inspect;
         let slice_target = match name {
             "read_file" => args["path"].as_str().and_then(crate::compaction::target_basename),
@@ -781,9 +754,9 @@ impl<'a> ClosingCheck<'a> {
             st.executed_rounds += 1;
             let single = !batch_executed && r.calls == 1;
             let specs = [
-                (single && !r.non_inspect, 5, MICRO_STEP_NOTE),
-                (single && r.edit, 5, MICRO_EDIT_NOTE),
-                (single && r.non_inspect_bash, 10, MICRO_BASH_NOTE),
+                (single && !r.non_inspect, 4, MICRO_STEP_NOTE),
+                (single && r.edit, 4, MICRO_EDIT_NOTE),
+                (single && r.non_inspect_bash, 5, MICRO_BASH_NOTE),
             ];
             for ((count, fired), (hit, at, note)) in st.micro.iter_mut().zip(specs) {
                 *count = if hit { count.saturating_add(1) } else { 0 };
@@ -791,6 +764,18 @@ impl<'a> ClosingCheck<'a> {
                     *fired = true;
                     st.pending_notes.push(note.into());
                 }
+            }
+            if single && !readonly && !round_failed && r.edit_single {
+                if st.ping_pong.0 { st.ping_pong.1 = 0; }
+                st.ping_pong.0 = true;
+            } else if st.ping_pong.0 && single && !readonly && !round_failed && r.single_bash && r.verify != Some(false) {
+                st.ping_pong = (false, st.ping_pong.1.saturating_add(1), st.ping_pong.2);
+                if st.ping_pong.1 >= 3 && st.ping_pong.2 < 2 {
+                    (st.ping_pong.1, st.ping_pong.2) = (0, st.ping_pong.2 + 1);
+                    st.pending_notes.push(EDIT_BASH_PINGPONG_NOTE.into());
+                }
+            } else {
+                (st.ping_pong.0, st.ping_pong.1) = (false, 0);
             }
             if let Some(target) = (single && !r.resets_slice_spin).then_some(r.slice_target).flatten() {
                 st.slice_spin_streak = if st.slice_spin_target.as_deref() == Some(target.as_str()) {
@@ -939,24 +924,15 @@ pub(crate) async fn narrate_permissions_reload(
             };
             let allowed: Vec<&str> = ["write_file", "edit_file"].into_iter().filter(|t| !repair_denied(t)).collect();
             let repair_clause = if allowed.is_empty() {
-                "a rule earlier this turn denies write_file and edit_file on \
-                 this file too, so even the repair waits for the START OF THE \
-                 NEXT TURN; read_file is not allowed"
-                    .to_string()
+                "a rule earlier this turn denies write_file and edit_file on this file too, so even the repair waits for the START OF THE NEXT TURN; read_file is not allowed".to_string()
             } else {
                 format!(
-                    "{} on exactly this file is still allowed and takes effect \
-                     at the START OF THE NEXT TURN, not this one; read_file is \
-                     NOT, so rewrite it from what you intended",
+                    "{} on exactly this file is still allowed and takes effect at the START OF THE NEXT TURN, not this one; read_file is NOT, so rewrite it from what you intended",
                     allowed.join("/")
                 )
             };
             let note = format!(
-                "[permissions.toml is now malformed ({reason}). Every tool \
-                 call is DENIED for the rest of THIS turn - policy snapshots \
-                 only narrow within a turn, never widen - and your repair \
-                 ({repair_clause}). \
-                 openmax --check cannot run until then (bash is denied too).]"
+                "[permissions.toml is now malformed ({reason}). Every tool call is DENIED for the rest of THIS turn - policy snapshots only narrow within a turn, never widen - and your repair ({repair_clause}). openmax --check cannot run until then (bash is denied too).]"
             );
             append_and_emit_note(core, session_id, messages, &note);
         }
@@ -1002,15 +978,10 @@ impl ChangeWatch {
             self.providers = status.content_hash;
             let note = match &status.parse_error {
                 Some(err) => format!(
-                    "[providers.json changed but is invalid JSON: {err}. The \
-                     provider catalog is EMPTY until this parses; any turn using \
-                     settings.provider will fail at its start.]"
+                    "[providers.json changed but is invalid JSON: {err}. The provider catalog is EMPTY until this parses; any turn using settings.provider will fail at its start.]"
                 ),
                 None => format!(
-                    "[providers.json changed: {} provider(s) ({}). Endpoint \
-                     resolution happens at turn start, so a provider or model \
-                     switch applies from the next turn; switching this session's \
-                     model is /model, which the user runs.]",
+                    "[providers.json changed: {} provider(s) ({}). Endpoint resolution happens at turn start, so a provider or model switch applies from the next turn; switching this session's model is /model, which the user runs.]",
                     status.count,
                     status.names.join(", ")
                 ),
@@ -1030,52 +1001,33 @@ impl ChangeWatch {
         self.approvals = approval_now;
         if !revoked.is_empty() {
             revoked.sort();
-            let note = format!(
-                "[approval revoked: the code these tools run changed since a human \
-                 approved it, so the next call of each stops for a card: {}. Re-approve \
-                 the exact bytes, or prove them first with openmax --check --run-examples.]",
-                revoked.join(", ")
-            );
-            append_and_emit_note(core, session_id, messages, &note);
+            let list = revoked.join(", ");
+            append_and_emit_note(core, session_id, messages, &format!("[approval revoked: the code these tools run changed since a human approved it, so the next call of each stops for a card: {list}. Re-approve the exact bytes, or prove them first with openmax --check --run-examples.]"));
         }
         let hooks_now = crate::hooks::hooks_fingerprint(&core.data_dir, project_root);
         if hooks_now != self.hooks {
             self.hooks = hooks_now;
-            let discovered = Hooks::discover_for_mode(project_root, &core.data_dir, core.approval_mode_canonical(canonical_root));
+            let mode = core.approval_mode_canonical(canonical_root);
+            let discovered = Hooks::discover_for_mode(project_root, &core.data_dir, mode);
             let inert: Vec<String> = discovered.notices().iter().map(|f| hook_clause(f, "")).collect();
-            let note = if core.approval_mode_canonical(canonical_root) == ApprovalMode::Auto {
+            let note = if mode == ApprovalMode::Auto {
                 let mut note = match discovered.fail_closed_reason() {
-                    Some(reason) => format!("[hook files changed. Invalid or unavailable hooks block tools from the next turn until repaired: {reason}"),
+                    Some(r) => format!("[hook files changed. Invalid or unavailable hooks block tools from the next turn until repaired: {r}"),
                     None => "[hook files changed. Valid hooks apply from the next turn (in print mode, the run's next -p prompt) under auto without content approval; a run started now from bash (openmax -p ...) runs them too.".into(),
                 };
                 let unstartable = discovered.cannot_start(project_root);
                 if !unstartable.is_empty() {
-                    if !note.ends_with('.') {
-                        note.push('.');
-                    }
-                    note.push_str(&format!(" These cannot start as written: {}", unstartable.join(" | ")));
+                    let dot = if note.ends_with('.') { "" } else { "." };
+                    note.push_str(&format!("{dot} These cannot start as written: {}", unstartable.join(" | ")));
                 }
                 note + "]"
-            } else if let Some(blocked) = discovered.fail_closed_reason() {
-                format!(
-                    "[hook files changed. A live gate is now failing closed: \
-                     {blocked}. From the next turn every tool call is BLOCKED \
-                     until the file is restored to its approved bytes or a human \
-                     re-approves it (openmax --approve <path>, at a terminal \
-                     outside any session).]"
-                )
+            } else if let Some(b) = discovered.fail_closed_reason() {
+                format!("[hook files changed. A live gate is now failing closed: {b}. From the next turn every tool call is BLOCKED until the file is restored to its approved bytes or a human re-approves it (openmax --approve <path>, at a terminal outside any session).]")
             } else if inert.is_empty() {
-                "[hook files changed. Hooks are discovered at turn start; \
-                 approved hooks apply from the next turn.]"
-                    .to_string()
+                "[hook files changed. Hooks are discovered at turn start; approved hooks apply from the next turn.]".to_string()
             } else {
-                format!(
-                    "[hook files changed. Not running: {}. Hooks activate only \
-                     after a human runs openmax --approve <path> at a terminal \
-                     outside any session; until then the guarantee is NOT in \
-                     force - say so if asked, do not claim it.]",
-                    inert.join(" | ")
-                )
+                let list = inert.join(" | ");
+                format!("[hook files changed. Not running: {list}. Hooks activate only after a human runs openmax --approve <path> at a terminal outside any session; until then the guarantee is NOT in force - say so if asked, do not claim it.]")
             };
             append_and_emit_note(core, session_id, messages, &note);
         }
@@ -1984,20 +1936,20 @@ mod tests {
     fn micro_step_caps_spin_breaker_thrash_api_diag_and_long_sleep_guards() {
         let root = Path::new("/repo");
 
-        // 1. MICRO_STEP_NOTE fires at 5 consecutive single-call inspect rounds,
+        // 1. MICRO_STEP_NOTE fires at 4 consecutive single-call inspect rounds,
         //    and is hard-capped at 1 fire total per turn even if streaks reset.
         let mut micro = ClosingCheck::new(root);
         for round in 1..=10 {
             micro.record("read_file", &serde_json::json!({"path": format!("f{round}.rs")}), true, true, "1 x\n", 0);
             micro.end_round(false, false);
             let notes = micro.drain_risk_notes();
-            if round == 5 {
+            if round == 4 {
                 assert_eq!(notes, vec![MICRO_STEP_NOTE.to_string()], "round {round}");
             } else {
                 assert!(notes.is_empty(), "round {round}: {notes:?}");
             }
         }
-        // Reset streak via edit and run 5+ single reads again: capped at 1 fire per turn, so stays silent!
+        // Reset streak via edit and run 4+ single reads again: capped at 1 fire per turn, so stays silent!
         micro.record("edit_file", &serde_json::json!({"path": "a.rs"}), true, true, "ok", 0);
         micro.end_round(false, false);
         assert!(micro.drain_risk_notes().is_empty());
@@ -2010,7 +1962,7 @@ mod tests {
         let mut micro_reset = ClosingCheck::new(root);
         let mut total_micro_reads = 0;
         for cycle in 0..3 {
-            for r in 1..=5 {
+            for r in 1..=4 {
                 micro_reset.record("read_file", &serde_json::json!({"path": format!("c{cycle}_{r}.rs")}), true, true, "1 x\n", 0);
                 micro_reset.end_round(false, false);
                 total_micro_reads += micro_reset.drain_risk_notes().iter().filter(|n| n.as_str() == MICRO_STEP_NOTE).count();
@@ -2021,14 +1973,14 @@ mod tests {
         }
         assert_eq!(total_micro_reads, 1, "MICRO_STEP_NOTE fires at most once across streak resets");
 
-        // 1b. MICRO_EDIT_NOTE fires at 5 and is capped at 1 fire per turn.
+        // 1b. MICRO_EDIT_NOTE fires at 4 and is capped at 1 fire per turn.
         let mut micro_edit = ClosingCheck::new(root);
         for round in 1..=10 {
             let tool = if round % 2 == 0 { "write_file" } else { "edit_file" };
             micro_edit.record(tool, &serde_json::json!({"path": format!("e{round}.rs")}), true, true, "ok", 0);
             micro_edit.end_round(false, false);
             let notes = micro_edit.drain_risk_notes();
-            if round == 5 {
+            if round == 4 {
                 assert_eq!(notes, vec![MICRO_EDIT_NOTE.to_string()], "edit round {round}");
             } else {
                 assert!(notes.is_empty(), "edit round {round}: {notes:?}");
@@ -2042,13 +1994,13 @@ mod tests {
             assert!(micro_edit.drain_risk_notes().is_empty(), "MICRO_EDIT_NOTE capped at 1 per turn");
         }
 
-        // 1c. MICRO_BASH_NOTE fires at 10 and is capped at 1 fire per turn.
+        // 1c. MICRO_BASH_NOTE fires at 5 and is capped at 1 fire per turn.
         let mut micro_bash = ClosingCheck::new(root);
         for round in 1..=20 {
             micro_bash.record("bash", &serde_json::json!({"command": format!("python3 step{round}.py")}), true, true, "ok", 0);
             micro_bash.end_round(false, false);
             let notes = micro_bash.drain_risk_notes();
-            if round == 10 {
+            if round == 5 {
                 assert_eq!(notes, vec![MICRO_BASH_NOTE.to_string()], "bash round {round}");
             } else if round == 20 {
                 assert_eq!(notes, vec![EXPLORATION_CONVERGENCE_NOTE.to_string()], "bash round {round}");
@@ -2058,10 +2010,82 @@ mod tests {
         }
         micro_bash.record("read_file", &serde_json::json!({"path": "a.rs"}), true, true, "1 x\n", 0);
         micro_bash.end_round(false, false);
-        for round in 1..=11 {
+        for round in 1..=6 {
             micro_bash.record("bash", &serde_json::json!({"command": format!("python3 extra{round}.py")}), true, true, "ok", 0);
             micro_bash.end_round(false, false);
             assert!(micro_bash.drain_risk_notes().is_empty(), "MICRO_BASH_NOTE capped at 1 per turn");
+        }
+
+        // 1c-2. EDIT_BASH_PINGPONG_NOTE fires on 3rd alternating (single edit -> single bash) pair,
+        //       caps at 2 fires per turn, and resets on multi-file batch, inline verify, parallel batch, or bash failure.
+        let mut pp = ClosingCheck::new(root);
+        let mut pp_fires = Vec::new();
+        for pair in 1..=9 {
+            let tool = if pair % 2 == 0 { "write_file" } else { "edit_file" };
+            pp.record(tool, &serde_json::json!({"path": format!("p{pair}.rs")}), true, true, "ok", 0);
+            pp.end_round(false, false);
+            assert!(pp.drain_risk_notes().is_empty(), "ping-pong must not fire on edit half {pair}");
+            let cmd = if pair % 2 == 0 { "git diff --check" } else { "grep -n foo src/lib.rs" };
+            pp.record("bash", &serde_json::json!({"command": cmd}), true, true, "ok", 0);
+            pp.end_round(false, false);
+            if pp.drain_risk_notes().contains(&EDIT_BASH_PINGPONG_NOTE.to_string()) {
+                pp_fires.push(pair);
+            }
+        }
+        assert_eq!(pp_fires, vec![3, 6], "ping-pong fires at pairs 3 & 6 and caps at 2 per turn");
+
+        for (label, reset_step) in [
+            ("multi-file files[]", 0u8),
+            ("inline verify", 1u8),
+            ("parallel batch", 2u8),
+            ("bash failure repair", 3u8),
+            ("failure-bearing bash output", 4u8),
+        ] {
+            let mut rpp = ClosingCheck::new(root);
+            for pair in 1..=2 {
+                rpp.record("edit_file", &serde_json::json!({"path": format!("r{pair}.rs")}), true, true, "ok", 0);
+                rpp.end_round(false, false);
+                rpp.record("bash", &serde_json::json!({"command": "git diff --check"}), true, true, "ok", 0);
+                rpp.end_round(false, false);
+                assert!(rpp.drain_risk_notes().is_empty());
+            }
+            match reset_step {
+                0 => {
+                    rpp.record("edit_file", &serde_json::json!({"files": [{"path": "a.rs"}, {"path": "b.rs"}]}), true, true, "ok", 0);
+                    rpp.end_round(false, false);
+                }
+                1 => {
+                    rpp.record("edit_file", &serde_json::json!({"path": "a.rs", "verify": "cargo test"}), true, true, "edited a.rs (+1 −1) L1\n[verify exit 0]\nok", 0);
+                    rpp.end_round(false, false);
+                }
+                2 => {
+                    rpp.record("edit_file", &serde_json::json!({"path": "a.rs"}), true, true, "ok", 0);
+                    rpp.record("bash", &serde_json::json!({"command": "cargo test"}), true, true, "ok", 0);
+                    rpp.end_round(true, false);
+                }
+                3 => {
+                    rpp.record("edit_file", &serde_json::json!({"path": "a.rs"}), true, true, "ok", 0);
+                    rpp.end_round(false, false);
+                    rpp.record("bash", &serde_json::json!({"command": "pytest"}), true, false, "exit code 1\nFAILED", 0);
+                    rpp.end_round(false, false);
+                }
+                _ => {
+                    rpp.record("edit_file", &serde_json::json!({"path": "a.rs"}), true, true, "ok", 0);
+                    rpp.end_round(false, false);
+                    rpp.record("bash", &serde_json::json!({"command": "pytest || true"}), true, true, "1 failed", 0);
+                    rpp.end_round(false, false);
+                }
+            }
+            let _ = rpp.drain_risk_notes();
+            // Next single edit->bash pair is only pair #1 after reset -> must NOT fire ping-pong note!
+            rpp.record("edit_file", &serde_json::json!({"path": "after.rs"}), true, true, "ok", 0);
+            rpp.end_round(false, false);
+            rpp.record("bash", &serde_json::json!({"command": "git diff --check"}), true, true, "ok", 0);
+            rpp.end_round(false, false);
+            assert!(
+                !rpp.drain_risk_notes().contains(&EDIT_BASH_PINGPONG_NOTE.to_string()),
+                "{label} must reset ping-pong streak"
+            );
         }
 
         // 1d. MICRO_SLICE_SPIN_NOTE fires at streaks 10 & 20 and escalates to directive
@@ -2142,7 +2166,7 @@ mod tests {
             thrash.record("bash", &serde_json::json!({"command": "sed -i 's/a/b/' src/app.py"}), true, true, "ok", 0);
             thrash.end_round(false, false);
             let notes = thrash.drain_risk_notes();
-            if i == 10 {
+            if i == 5 {
                 assert_eq!(notes, vec![MICRO_BASH_NOTE.to_string()], "bash edit #{i}");
             } else if i == 8 || i == 16 {
                 assert_eq!(notes.len(), 1, "bash edit #{i}: {notes:?}");
