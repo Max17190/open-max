@@ -719,20 +719,44 @@ struct WorkspaceSnapshot {
     complete: bool,
 }
 
+/// Canonicalize `abs`'s parent directory without following a symlink at `abs` itself,
+/// so a symlink pointing into a skipped directory is judged by the link's own location.
+fn canon_location(abs: &Path) -> PathBuf {
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| abs.to_path_buf()),
+        _ => fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf()),
+    }
+}
+
+fn canonical_skips(skip: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(skip.len() * 2);
+    for s in skip {
+        let loc = canon_location(s);
+        let tgt = fs::canonicalize(s).unwrap_or_else(|_| s.clone());
+        out.push(loc);
+        if out.last() != Some(&tgt) {
+            out.push(tgt);
+        }
+    }
+    out
+}
+
 fn is_skipped_path(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf]) -> bool {
     if skip.iter().any(|s| abs == s || abs.starts_with(s)) {
         return true;
     }
-    let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
-    cskip.iter().any(|s| canon == *s || canon.starts_with(s))
+    let loc = canon_location(abs);
+    cskip.iter().any(|s| loc == *s || loc.starts_with(s))
 }
 
 fn contains_skipped_path(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf]) -> bool {
     if skip.iter().any(|s| s == abs || s.starts_with(abs)) {
         return true;
     }
-    let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
-    cskip.iter().any(|s| s == &canon || s.starts_with(&canon))
+    let loc = canon_location(abs);
+    cskip.iter().any(|s| s == &loc || s.starts_with(&loc))
 }
 
 impl WorkspaceSnapshot {
@@ -744,10 +768,7 @@ impl WorkspaceSnapshot {
     ) -> Result<Self, String> {
         ensure_private_dir(&copy).map_err(|e| format!("snapshot dir: {e}"))?;
         let (mut entries, mut head, mut git_index) = (BTreeMap::new(), None, None);
-        let cskip: Vec<_> = skip
-            .iter()
-            .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
-            .collect();
+        let cskip = canonical_skips(skip);
         let dirs = scan_dir_modes(root, skip);
         let files_root = copy.join("files");
         let save = |rel: &Path| -> Result<SavedEntry, String> {
@@ -854,10 +875,7 @@ impl WorkspaceSnapshot {
 
     fn restore(&self, root: &Path, skip: &[PathBuf]) -> (Vec<String>, Vec<String>) {
         let (mut fixed, mut failed) = (BTreeSet::new(), Vec::new());
-        let cskip: Vec<_> = skip
-            .iter()
-            .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
-            .collect();
+        let cskip = canonical_skips(skip);
         let mut rec = |ok: bool, lbl: String| {
             if ok {
                 fixed.insert(lbl);
@@ -2701,6 +2719,7 @@ mod tests {
         git(&dir, &["init", "-q"]);
         fs::write(dir.join(".gitignore"), ".env\nout/\n.openmax/\n").unwrap();
         fs::write(dir.join("tracked.txt"), "base\n").unwrap();
+        fs::write(dir.join("clean.txt"), "clean\n").unwrap();
         fs::create_dir(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/a.txt"), "a\n").unwrap();
         git(&dir, &["add", "."]);
@@ -2722,7 +2741,10 @@ mod tests {
 
         let snap = WorkspaceSnapshot::capture(&dir, &skip, &[], snap_dir.clone()).unwrap();
 
-        // Checker corrupts index/HEAD, mutates ignored .env, deletes out/deliverable.txt, adds out/rogue.txt, and chmods sub to 0o777.
+        // Checker corrupts index/HEAD, replaces clean tracked file with symlink to skipped session file,
+        // mutates ignored .env, deletes out/deliverable.txt, adds out/rogue.txt, and chmods sub to 0o777.
+        fs::remove_file(dir.join("clean.txt")).unwrap();
+        symlink(dir.join(".openmax/sessions/s1.jsonl"), dir.join("clean.txt")).unwrap();
         fs::write(dir.join(".env"), "SECRET=corrupt\n").unwrap();
         let _ = fs::remove_file(dir.join("out/deliverable.txt"));
         fs::write(dir.join("out/rogue.txt"), "extra\n").unwrap();
@@ -2733,6 +2755,11 @@ mod tests {
         let (_fixed, failed) = snap.restore(&dir, &skip);
         assert!(failed.is_empty(), "restore failed: {failed:?}");
         assert_eq!(fs::read_to_string(dir.join("tracked.txt")).unwrap(), "working\n");
+        assert!(
+            !fs::symlink_metadata(dir.join("clean.txt")).unwrap().file_type().is_symlink(),
+            "checker symlink pointing to skipped path must be removed and restored"
+        );
+        assert_eq!(fs::read_to_string(dir.join("clean.txt")).unwrap(), "clean\n");
         let staged = String::from_utf8(run_git(&dir, &["show", ":tracked.txt"], None).unwrap()).unwrap();
         assert_eq!(staged, "staged\n", "staged index content must survive checker commit/reset");
         assert_eq!(
@@ -2742,7 +2769,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.join(".openmax/sessions/s1.jsonl")).unwrap(),
             "{\"ok\":true}\n",
-            "skipped ignored .openmax dir must never be deleted"
+            "skipped ignored .openmax dir must never be deleted or modified"
         );
         assert_eq!(fs::read_to_string(dir.join(".env")).unwrap(), "SECRET=orig\n");
         assert_eq!(fs::read_to_string(dir.join("out/deliverable.txt")).unwrap(), "artifact\n");
