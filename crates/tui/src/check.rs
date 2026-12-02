@@ -2428,6 +2428,20 @@ fn has_resolved_past_prefix(s: &str, pos: usize) -> bool {
                 | "pending"
                 | "unfixed"
                 | "unresolved"
+                | "not"
+                | "never"
+                | "cannot"
+                | "unable"
+                | "couldn"
+                | "didn"
+                | "doesn"
+                | "isn"
+                | "aren"
+                | "wasn"
+                | "weren"
+                | "won"
+                | "fail"
+                | "fails"
                 | "but"
                 | "however"
                 | "although"
@@ -3261,6 +3275,7 @@ fn tmp_literal_inside_project(s: &str, project_root: &Path) -> bool {
     }
     for prefix in ["/tmp/", "/var/tmp/"] {
         if let Some(rest) = s.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches('/');
             let root_prefix = Path::new(prefix.trim_end_matches('/'));
             if let Ok(canon_prefix) = std::fs::canonicalize(root_prefix) {
                 if canon_prefix.join(rest).starts_with(&canon_root) {
@@ -3305,7 +3320,7 @@ fn is_safe_tmp_literal(
     } else {
         return false;
     };
-    if rest.is_empty() || s.split('/').any(|seg| seg == "..") {
+    if rest.trim_start_matches('/').is_empty() || s.split('/').any(|seg| seg == "..") {
         return false;
     }
     !project_root.is_some_and(|root| tmp_literal_inside_project(s, root))
@@ -3368,8 +3383,16 @@ fn receiver_is_safe_tmp_path(bytes: &[u8], dot_pos: usize, project_root: Option<
             return false;
         };
         let abs = line_start + rel;
-        let left_ok = abs == 0
-            || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let left_ok = if abs == 0 {
+            true
+        } else if bytes[abs - 1] == b'.' {
+            bytes[..abs].ends_with(b"pathlib.")
+                && (abs == b"pathlib.".len()
+                    || !(bytes[abs - b"pathlib.".len() - 1].is_ascii_alphanumeric()
+                        || bytes[abs - b"pathlib.".len() - 1] == b'_'))
+        } else {
+            !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_')
+        };
         if left_ok {
             let mut p = abs + b"Path(".len();
             skip_script_ws_and_comments(bytes, &mut p, dot_pos, ScriptLang::Python);
@@ -11715,6 +11738,8 @@ mod tests {
             ("Test failed previously.", Some("ok\n")),
             ("Previously failed and is still failing.", Some("ok\n")),
             ("The previously failing integration test still needs a fix.", Some("5 passed\n")),
+            ("The previously failing test is not passing.", Some("5 passed\n")),
+            ("Never fixed the previously failing test.", Some("5 passed\n")),
             ("Fixed the parser; the previously failing integration test still needs a fix.", Some("5 passed\n")),
             ("Previously failed in coldstart.", Some("5 passed\n")),
             ("The previously failed migration remains unfixed.", Some("5 passed\n")),
@@ -11770,7 +11795,9 @@ mod tests {
             ("python3", "os.rename('ws.txt', '/tmp/b.txt')\n"),
             ("python3", "Path('/tmp/a.txt').rename('ws.txt')\n"),
             ("python3", "Path('ws.txt').rename('/tmp/b.txt')\n"),
+            ("python3", "open('/tmp//', 'w').write('x')\n"),
             ("python3", "Path('/tmp/a').parent.write_text('x')\n"),
+            ("python3", "workspace.Path('/tmp/a').write_text('x')\n"),
             ("python3", "torch.save(model, 'model.pt')\n"),
             ("node", "fs.writeFileSync(`/tmp/${name}`, 'x');\n"),
             ("node", "fs.writeFileSync('/tmp/' + name, 'x');\n"),
