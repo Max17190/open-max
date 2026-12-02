@@ -22,6 +22,7 @@ pub(crate) const EDIT_FAIL_SKIP_BASH: &str =
     "Skipped: an earlier file edit in this turn failed; fix the edit before running verification.";
 pub(crate) const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
 pub(crate) const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
+pub(crate) const FALSIFICATION_NOTE: &str = "[harness: before finishing, run ONE fresh executable verification command (not a repeat of an earlier happy-path check) that programmatically asserts every quantitative constraint, output format, edge case, and error condition from the user's request against your actual files on disk, plus regression tests if present. Fix any failing assertion, remove temporary check scripts, then finish.]";
 pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
@@ -401,6 +402,645 @@ fn is_scratch(p: &str) -> bool {
     p.starts_with("/tmp/openmax-scratch/") || p == "/tmp/openmax-scratch"
 }
 
+fn is_outside_meta(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    is_scratch(&s)
+        || p.components().any(|c| {
+            matches!(
+                c.as_os_str().to_str(),
+                Some(
+                    ".openmax"
+                        | ".agents"
+                        | ".git"
+                        | "__pycache__"
+                        | ".pytest_cache"
+                        | ".mypy_cache"
+                        | ".ruff_cache"
+                        | ".coverage"
+                )
+            )
+        })
+        || s.ends_with(".pyc")
+        || s.ends_with(".pyo")
+}
+
+fn is_missing_or_empty(p: &Path) -> bool {
+    match std::fs::metadata(p) {
+        Ok(m) => m.is_file() && m.len() == 0,
+        Err(_) => true,
+    }
+}
+
+fn no_falsify_from_env() -> bool {
+    std::env::var("OPENMAX_NO_FALSIFY").ok().as_deref() == Some("1")
+}
+
+#[allow(dead_code)] // Called by ClosingCheck::observe_prompt (wired in agent.rs during merge).
+mod prompt_deliverables {
+    use super::{is_meta, is_outside_meta, is_scratch};
+    use std::path::{Path, PathBuf};
+
+    pub(super) const MAX_DELIVERABLES: usize = 8;
+    const LOOKBACK_BYTES: usize = 64;
+
+    const STRONG_CUES: &[&str] = &[
+        "write",
+        "writes",
+        "writing",
+        "written",
+        "create",
+        "creates",
+        "creating",
+        "created",
+        "save",
+        "saves",
+        "saving",
+        "saved",
+        "output",
+        "outputs",
+        "outputting",
+        "generate",
+        "generates",
+        "generating",
+        "generated",
+        "produce",
+        "produces",
+        "producing",
+        "produced",
+        "store",
+        "stores",
+        "storing",
+        "stored",
+        "place",
+        "places",
+        "placing",
+        "placed",
+        "put",
+        "puts",
+        "putting",
+        "deliver",
+        "delivers",
+        "delivering",
+        "delivered",
+        "export",
+        "exports",
+        "exporting",
+        "exported",
+        "emit",
+        "emits",
+        "emitting",
+        "emitted",
+        "script at",
+        "file at",
+    ];
+
+    const READ_CUES: &[&str] = &[
+        "read",
+        "reads",
+        "reading",
+        "from",
+        "parse",
+        "parses",
+        "parsing",
+        "load",
+        "loads",
+        "loading",
+        "inspect",
+        "inspects",
+        "inspecting",
+        "delete",
+        "deletes",
+        "deleting",
+        "remove",
+        "removes",
+        "removing",
+        "input",
+    ];
+
+    const NEGATION_CUES: &[&str] = &[
+        "do not",
+        "don't",
+        "dont",
+        "never",
+        "avoid",
+        "without",
+        "instead of",
+        "rather than",
+        "not create",
+        "not write",
+        "not save",
+        "not modify",
+        "not generate",
+        "not produce",
+    ];
+
+    const EXAMPLE_CUES: &[&str] = &["e.g.", "e.g,", "for example", "such as"];
+    const ROUTE_CUES: &[&str] = &["endpoint", "route", "url", "uri"];
+    const HTTP_VERBS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+
+    const NON_DEST_TO_PREFIXES: &[&str] = &[
+        "how to",
+        "compare to",
+        "similar to",
+        "equal to",
+        "connect to",
+        "listen to",
+        "refer to",
+        "link to",
+        "symlink to",
+        "due to",
+        "prior to",
+        "according to",
+        "relative to",
+        "point to",
+        "points to",
+        "pointing to",
+    ];
+
+    fn whitespace_tokens(s: &str) -> impl Iterator<Item = (usize, &str)> {
+        let mut i = 0;
+        std::iter::from_fn(move || {
+            while i < s.len() {
+                let ch = s[i..].chars().next()?;
+                if ch.is_whitespace() {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if i >= s.len() {
+                return None;
+            }
+            let start = i;
+            while i < s.len() {
+                let ch = s[i..].chars().next()?;
+                if ch.is_whitespace() {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            Some((start, &s[start..i]))
+        })
+    }
+
+    fn is_word_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_' || c == '-'
+    }
+
+    fn last_phrase_pos(haystack: &str, phrase: &str) -> Option<usize> {
+        let mut last = None;
+        let mut from = 0;
+        while let Some(rel) = haystack[from..].find(phrase) {
+            let pos = from + rel;
+            let end = pos + phrase.len();
+            let left_ok = pos == 0 || !haystack[..pos].chars().next_back().is_some_and(is_word_char);
+            let right_ok = end == haystack.len() || !haystack[end..].chars().next().is_some_and(is_word_char);
+            if left_ok && right_ok {
+                last = Some(pos);
+            }
+            from = pos + phrase.len();
+        }
+        last
+    }
+
+    fn ends_with_phrase(haystack: &str, phrase: &str) -> bool {
+        let Some(prefix) = haystack.strip_suffix(phrase) else {
+            return false;
+        };
+        prefix.is_empty() || !prefix.chars().next_back().is_some_and(is_word_char)
+    }
+
+    fn slice_back_bytes(s: &str, end: usize, max_bytes: usize) -> &str {
+        let mut start = end.saturating_sub(max_bytes);
+        while start < end && !s.is_char_boundary(start) {
+            start += 1;
+        }
+        &s[start..end]
+    }
+
+    fn clamp_to_clause(window: &str) -> &str {
+        let mut cut = 0;
+        for sep in ["\n\n", ". ", ".\n", "? ", "?\n", "! ", "!\n", "; ", ";\n"] {
+            if let Some(pos) = window.rfind(sep) {
+                cut = cut.max(pos + sep.len());
+            }
+        }
+        &window[cut..]
+    }
+
+    fn trailing_dest_prep_pos(window_lower: &str) -> Option<usize> {
+        let tail = window_lower
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '\'' | '"' | '`' | '('));
+        if NON_DEST_TO_PREFIXES.iter().any(|bad| ends_with_phrase(tail, bad)) {
+            return None;
+        }
+        for pat in [
+            "into the output file",
+            "to the output file",
+            "into the new file",
+            "to the new file",
+            "into the file",
+            "to the file",
+            "into file",
+            "to file",
+            "into",
+            "to",
+        ] {
+            if ends_with_phrase(tail, pat) {
+                return Some(tail.len() - pat.len());
+            }
+        }
+        None
+    }
+
+    fn clean_candidate_token(raw: &str) -> Option<&str> {
+        if raw.contains("://") || raw.starts_with('-') || raw.contains('@') {
+            return None;
+        }
+        let trimmed_punct = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if (trimmed_punct.starts_with('<') && trimmed_punct.ends_with('>'))
+            || (trimmed_punct.starts_with('{') && trimmed_punct.ends_with('}'))
+            || (trimmed_punct.starts_with('[') && trimmed_punct.ends_with(']'))
+        {
+            return None;
+        }
+        let mut s = raw;
+        for _ in 0..2 {
+            for wrap in ["**", "__", "`", "\"", "'"] {
+                if let Some(inner) = s.strip_prefix(wrap).and_then(|x| x.strip_suffix(wrap)) {
+                    s = inner;
+                }
+            }
+            s = s.trim_start_matches(['`', '\'', '"', '(']);
+            s = s.trim_end_matches(['`', '\'', '"', ')', '.', ',', ';', ':', '!', '?']);
+        }
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn is_known_extensionless_file(name: &str) -> bool {
+        matches!(
+            name,
+            "Makefile"
+                | "Dockerfile"
+                | "Containerfile"
+                | "Justfile"
+                | "Procfile"
+                | "Vagrantfile"
+                | "Gemfile"
+                | "Rakefile"
+        )
+    }
+
+    fn has_plausible_extension(filename: &str) -> bool {
+        let Some((stem, ext)) = filename.rsplit_once('.') else {
+            return false;
+        };
+        if stem.is_empty() || stem.ends_with('.') || ext.is_empty() || ext.len() > 8 {
+            return false;
+        }
+        if !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !ext.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            return false;
+        }
+        let ext_low = ext.to_ascii_lowercase();
+        if matches!(
+            ext_low.as_str(),
+            "com"
+                | "org"
+                | "net"
+                | "edu"
+                | "gov"
+                | "mil"
+                | "int"
+                | "io"
+                | "ai"
+                | "co"
+                | "uk"
+                | "de"
+                | "fr"
+                | "jp"
+                | "cn"
+        ) {
+            return false;
+        }
+        if stem.len() == 1
+            && ext.len() == 1
+            && !matches!(ext_low.as_str(), "c" | "h" | "r" | "s" | "m")
+        {
+            return false;
+        }
+        if ext.len() >= 2
+            && ext.as_bytes()[0].is_ascii_uppercase()
+            && ext[1..].bytes().any(|b| b.is_ascii_lowercase())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn is_common_file_ext(ext: &str) -> bool {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "py" | "rs"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "json"
+                | "jsonl"
+                | "ndjson"
+                | "txt"
+                | "md"
+                | "markdown"
+                | "rst"
+                | "csv"
+                | "tsv"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "xml"
+                | "html"
+                | "htm"
+                | "css"
+                | "scss"
+                | "sass"
+                | "less"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "vim"
+                | "sql"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "hpp"
+                | "hh"
+                | "go"
+                | "java"
+                | "kt"
+                | "scala"
+                | "rb"
+                | "pl"
+                | "pm"
+                | "php"
+                | "lua"
+                | "r"
+                | "swift"
+                | "ex"
+                | "exs"
+                | "erl"
+                | "hs"
+                | "ml"
+                | "mli"
+                | "zig"
+                | "nim"
+                | "dart"
+                | "jl"
+                | "awk"
+                | "sed"
+                | "tex"
+                | "bib"
+                | "pdf"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "svg"
+                | "webp"
+                | "bmp"
+                | "ico"
+                | "wav"
+                | "mp3"
+                | "mp4"
+                | "tar"
+                | "gz"
+                | "tgz"
+                | "bz2"
+                | "xz"
+                | "zip"
+                | "7z"
+                | "whl"
+                | "so"
+                | "dylib"
+                | "dll"
+                | "wasm"
+                | "bin"
+                | "dat"
+                | "db"
+                | "sqlite"
+                | "sqlite3"
+                | "parquet"
+                | "npy"
+                | "npz"
+                | "pt"
+                | "pth"
+                | "onnx"
+                | "h5"
+                | "hdf5"
+                | "pkl"
+                | "pickle"
+                | "pem"
+                | "crt"
+                | "key"
+                | "pub"
+                | "lock"
+                | "diff"
+                | "patch"
+                | "out"
+                | "log"
+                | "proto"
+                | "graphql"
+                | "gql"
+                | "tf"
+                | "hcl"
+                | "nix"
+                | "cmake"
+                | "mk"
+                | "docx"
+                | "xlsx"
+                | "pptx"
+        )
+    }
+
+    fn validate_and_resolve(tok: &str, root_canon: &Path) -> Option<(PathBuf, String, bool)> {
+        if tok.is_empty() || tok.len() > 240 || tok.ends_with('/') {
+            return None;
+        }
+        if tok.contains("..")
+            || tok.contains("//")
+            || tok.chars().any(|c| {
+                matches!(
+                    c,
+                    '*' | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '$'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '\\'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '='
+                        | ':'
+                ) || c.is_control()
+            })
+            || is_scratch(tok)
+        {
+            return None;
+        }
+        let is_abs = tok.starts_with('/');
+        let norm = if is_abs {
+            tok
+        } else {
+            tok.trim_start_matches("./")
+        };
+        if norm.is_empty() {
+            return None;
+        }
+        let comps: Vec<&str> = norm.trim_start_matches('/').split('/').collect();
+        if comps.iter().any(|c| {
+            c.is_empty()
+                || *c == "."
+                || *c == ".."
+                || !c
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        }) {
+            return None;
+        }
+        let filename = *comps.last()?;
+        if filename.starts_with('-') || filename.ends_with('.') {
+            return None;
+        }
+        if is_abs {
+            if comps.len() < 2
+                || matches!(comps[0], "proc" | "dev" | "sys")
+                || norm.starts_with("/path/to/")
+            {
+                return None;
+            }
+            if !has_plausible_extension(filename) && !is_known_extensionless_file(filename) {
+                return None;
+            }
+            let p = PathBuf::from(norm);
+            if is_outside_meta(&p) {
+                return None;
+            }
+            let needs_strong_cue = matches!(comps[0], "usr" | "bin" | "sbin" | "lib" | "lib64");
+            Some((p, norm.to_string(), needs_strong_cue))
+        } else {
+            if norm.starts_with("path/to/") || is_meta(norm) {
+                return None;
+            }
+            if comps.len() >= 2 {
+                if !has_plausible_extension(filename) && !is_known_extensionless_file(filename) {
+                    return None;
+                }
+            } else if !is_known_extensionless_file(filename) {
+                let low = filename.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "console.log" | "sys.out" | "sys.err" | "std.out" | "std.err"
+                ) {
+                    return None;
+                }
+                let (stem, ext) = filename.rsplit_once('.')?;
+                if stem.is_empty() || !is_common_file_ext(ext) {
+                    return None;
+                }
+            }
+            Some((root_canon.join(norm), norm.to_string(), false))
+        }
+    }
+
+    pub(super) fn extract(prompt: &str, root_canon: &Path) -> Vec<(PathBuf, String)> {
+        let prompt = prompt
+            .split_once(crate::prompt::NOTE_SEPARATOR)
+            .map_or(prompt, |(head, _)| head);
+        let mut out = Vec::new();
+        for (start, raw_tok) in whitespace_tokens(prompt) {
+            let Some(tok) = clean_candidate_token(raw_tok) else {
+                continue;
+            };
+            let Some((resolved, display, needs_strong_cue)) = validate_and_resolve(tok, root_canon)
+            else {
+                continue;
+            };
+            // Check unclamped short prefix for examples ("e.g.", "for example") and HTTP method/route markers.
+            let near_raw = slice_back_bytes(prompt, start, 28);
+            let near_trim = near_raw.trim_end();
+            if HTTP_VERBS.iter().any(|v| ends_with_phrase(near_trim, v)) {
+                continue;
+            }
+            let near_low = near_raw.to_ascii_lowercase();
+            if EXAMPLE_CUES.iter().any(|c| near_low.contains(c))
+                || ROUTE_CUES
+                    .iter()
+                    .any(|c| last_phrase_pos(&near_low, c).is_some())
+            {
+                continue;
+            }
+            let raw_window = slice_back_bytes(prompt, start, LOOKBACK_BYTES);
+            let clause = clamp_to_clause(raw_window);
+            let clause_low = clause.to_ascii_lowercase();
+            if NEGATION_CUES
+                .iter()
+                .any(|neg| last_phrase_pos(&clause_low, neg).is_some())
+            {
+                continue;
+            }
+            let tail_trim = clause_low
+                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '('));
+            if ends_with_phrase(tail_trim, "not") {
+                continue;
+            }
+            let strong_pos = STRONG_CUES
+                .iter()
+                .filter_map(|cue| last_phrase_pos(&clause_low, cue))
+                .max();
+            let prep_pos = if needs_strong_cue {
+                None
+            } else {
+                trailing_dest_prep_pos(&clause_low)
+            };
+            let Some(cue_pos) = strong_pos.into_iter().chain(prep_pos).max() else {
+                continue;
+            };
+            let read_pos = READ_CUES
+                .iter()
+                .filter_map(|rc| {
+                    let pos = last_phrase_pos(&clause_low, rc)?;
+                    if *rc == "from" && clause_low[pos..].starts_with("from scratch") {
+                        return None;
+                    }
+                    Some(pos)
+                })
+                .max();
+            if read_pos.is_some_and(|rp| rp > cue_pos) {
+                continue;
+            }
+            out.push((resolved, display));
+        }
+        out
+    }
+}
+
 fn snapshot_ws(
     root: &Path,
     is_git: bool,
@@ -542,6 +1182,9 @@ pub(crate) struct BashSnapshot {
 struct ClosingState {
     mutated: HashMap<PathBuf, Stamp>,
     verified: HashMap<PathBuf, Stamp>,
+    edit_counts: HashMap<PathBuf, usize>,
+    loop_nudged: HashSet<PathBuf>,
+    expected_deliverables: Vec<(PathBuf, String)>,
     daemons: Vec<Daemon>,
     executed_rounds: usize,
     round_executed: bool,
@@ -549,10 +1192,20 @@ struct ClosingState {
     asked_cycle: Option<u32>,
     asked_failure: bool,
     asked_daemon: bool,
+    asked_deliverable: bool,
+    asked_falsification: bool,
     emitted_count: u8,
     edited_after_bash: bool,
     last_bash_failed: bool,
     had_passing_bash: bool,
+    had_bash: bool,
+    had_any_failure: bool,
+}
+
+enum ClosingNoteKind {
+    Core,
+    Deliverable,
+    Falsification,
 }
 
 /// OS-grounded closing-check contract: SHA-256 disk mutations, bash exit status, and Linux `/proc` daemon liveness.
@@ -576,6 +1229,45 @@ impl<'a> ClosingCheck<'a> {
             is_git,
             st: ClosingState::default(),
         }
+    }
+
+    #[allow(dead_code)] // Wired in agent.rs during merge.
+    pub(crate) fn observe_prompt(&mut self, prompt: &str) {
+        let mut seen: HashSet<PathBuf> = self
+            .st
+            .expected_deliverables
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        for (resolved, display) in prompt_deliverables::extract(prompt, &self.root_canon) {
+            if self.st.expected_deliverables.len() >= prompt_deliverables::MAX_DELIVERABLES {
+                break;
+            }
+            // Only record paths absent on disk at t = 0 to prevent false positives on existing inputs or Q&A.
+            if !resolved.exists() && seen.insert(resolved.clone()) {
+                self.st.expected_deliverables.push((resolved, display));
+            }
+        }
+    }
+
+    #[allow(dead_code)] // Wired in agent.rs during merge.
+    pub(crate) fn take_loop_hint(&mut self) -> Option<String> {
+        let (path, count) = self
+            .st
+            .edit_counts
+            .iter()
+            .filter(|(p, &count)| count >= 5 && !self.st.loop_nudged.contains(*p))
+            .max_by(|(pa, ca), (pb, cb)| ca.cmp(cb).then_with(|| pb.cmp(pa)))
+            .map(|(p, &c)| (p.clone(), c))?;
+        self.st.loop_nudged.insert(path.clone());
+        let display_name = path
+            .strip_prefix(&self.root_canon)
+            .or_else(|_| path.strip_prefix(self.project_root))
+            .unwrap_or(&path)
+            .display();
+        Some(format!(
+            "[harness: {display_name} has been edited {count} times without a passing verification. Step back, re-check your root assumptions, or isolate a minimal reproducer before editing again.]"
+        ))
     }
 
     pub(crate) fn before_bash(&self, name: &str, args: &serde_json::Value) -> Option<BashSnapshot> {
@@ -605,6 +1297,8 @@ impl<'a> ClosingCheck<'a> {
             *s = file_stamp(p, true);
             self.st.verified.insert(p.clone(), *s);
         }
+        self.st.edit_counts.clear();
+        self.st.loop_nudged.clear();
         let s = &mut self.st;
         (
             s.had_passing_bash,
@@ -642,10 +1336,22 @@ impl<'a> ClosingCheck<'a> {
             for raw in targets.iter().filter(|p| !is_scratch(p)) {
                 let rel = normalize_rel(self.project_root, raw)
                     .or_else(|| normalize_rel(&self.root_canon, raw));
-                if let Some(r) = rel.filter(|r| !is_meta(r)) {
-                    let j = self.root_canon.join(r);
-                    let p = std::fs::canonicalize(&j).unwrap_or(j);
+                let tracked = match rel {
+                    Some(r) if !is_meta(&r) => {
+                        let j = self.root_canon.join(r);
+                        Some(std::fs::canonicalize(&j).unwrap_or(j))
+                    }
+                    None if Path::new(raw).is_absolute() => {
+                        let raw_path = Path::new(raw);
+                        let p = std::fs::canonicalize(raw_path)
+                            .unwrap_or_else(|_| raw_path.to_path_buf());
+                        (!is_outside_meta(raw_path) && !is_outside_meta(&p)).then_some(p)
+                    }
+                    _ => None,
+                };
+                if let Some(p) = tracked {
                     self.st.mutated.insert(p.clone(), file_stamp(&p, true));
+                    *self.st.edit_counts.entry(p).or_insert(0) += 1;
                     mutated = true;
                 }
             }
@@ -655,11 +1361,14 @@ impl<'a> ClosingCheck<'a> {
             }
             if crate::tools::verify_command(args).is_some() {
                 if output.contains("\n[verify exit 0]\n") || output.ends_with("\n[verify exit 0]") {
+                    self.st.had_bash = true;
                     self.mark_verified();
                 } else if output
                     .split_once("\n[verify ")
                     .is_some_and(|(_, r)| !r.starts_with("skipped:"))
                 {
+                    self.st.had_bash = true;
+                    self.st.had_any_failure = true;
                     (
                         self.st.last_bash_failed,
                         self.st.asked_failure,
@@ -672,6 +1381,7 @@ impl<'a> ClosingCheck<'a> {
         if name != "bash" {
             return false;
         }
+        self.st.had_bash = true;
         self.add_daemons(detached_from_output(output));
         if let Some(before) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) {
             self.add_daemons(proc_watch::new_daemons(before, &self.root_canon));
@@ -683,6 +1393,7 @@ impl<'a> ClosingCheck<'a> {
             for (p, st) in &after {
                 if snap.files.get(p) != Some(st) {
                     self.st.mutated.insert(p.clone(), file_stamp(p, true));
+                    *self.st.edit_counts.entry(p.clone()).or_insert(0) += 1;
                     changed = true;
                 }
             }
@@ -692,6 +1403,7 @@ impl<'a> ClosingCheck<'a> {
                 .filter(|p| !after.contains_key(*p) && !p.exists())
             {
                 self.st.mutated.insert(p.clone(), None);
+                *self.st.edit_counts.entry(p.clone()).or_insert(0) += 1;
                 changed = true;
             }
         }
@@ -715,6 +1427,7 @@ impl<'a> ClosingCheck<'a> {
         );
         if !ok {
             if !(self.st.had_passing_bash && !changed && e1) {
+                self.st.had_any_failure = true;
                 (self.st.last_bash_failed, self.st.asked_failure) = (true, false);
                 if !changed {
                     self.st.edited_after_bash = false;
@@ -753,8 +1466,24 @@ impl<'a> ClosingCheck<'a> {
         ro: bool,
         env: Option<&str>,
     ) -> Option<String> {
+        self.note_if_due_with_flags(iter, max, ro, env, no_falsify_from_env())
+    }
+
+    fn note_if_due_with_flags(
+        &mut self,
+        iter: usize,
+        max: usize,
+        ro: bool,
+        env: Option<&str>,
+        no_falsify: bool,
+    ) -> Option<String> {
         let chk = env.is_some_and(|v| !v.is_empty() && !v.ends_with("-author"));
-        if ro || chk || self.st.executed_rounds < 3 || iter + 1 >= max || self.st.emitted_count >= 2 {
+        if ro
+            || chk
+            || self.st.executed_rounds == 0
+            || iter + 1 >= max
+            || self.st.emitted_count >= 2
+        {
             return None;
         }
         let s = &mut self.st;
@@ -765,26 +1494,87 @@ impl<'a> ClosingCheck<'a> {
                 .copied()
                 .map_or(cur.is_some() || rec.is_none(), |v| cur != v)
         });
-        let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
-        let note = if unverified && s.edited_after_bash {
-            Some(UNVERIFIED_EDIT_NOTE.into())
-        } else if s.last_bash_failed && !s.asked_failure {
-            Some(FAILING_BASH_NOTE.into())
-        } else if unverified {
-            Some(UNVERIFIED_EDIT_NOTE.into())
-        } else if !s.asked_daemon {
-            let dead: Vec<String> = s
-                .daemons
+        let unverified = s.executed_rounds >= 3 && dirty && s.asked_cycle != Some(s.edit_cycle);
+        let failed_bash = s.executed_rounds >= 3 && s.last_bash_failed && !s.asked_failure;
+        let acted = !s.mutated.is_empty() || s.had_bash;
+        let missing_deliverables: Vec<&str> = if acted && !s.expected_deliverables.is_empty() {
+            s.expected_deliverables
+                .iter()
+                .filter(|(p, _)| is_missing_or_empty(p))
+                .map(|(_, disp)| disp.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let dead_daemons: Vec<String> = if s.executed_rounds >= 3 && !s.daemons.is_empty() {
+            s.daemons
                 .iter()
                 .filter(|d| proc_watch::alive_start(d.0) != Some(d.1))
                 .map(|d| format!("{} (pid {})", d.2, d.0))
-                .collect();
-            (!dead.is_empty()).then(|| format!("[harness: background process(es) started in this session are no longer running: {}. Check whether the service crashed or should be restarted before finishing.]", dead.join(", ")))
+                .collect()
         } else {
-            None
+            Vec::new()
         };
-        if note.is_some() {
-            (s.asked_cycle, s.asked_failure, s.asked_daemon) = (Some(s.edit_cycle), true, true);
+
+        let (note, kind) = if unverified && s.edited_after_bash {
+            (
+                Some(UNVERIFIED_EDIT_NOTE.into()),
+                Some(ClosingNoteKind::Core),
+            )
+        } else if failed_bash {
+            (Some(FAILING_BASH_NOTE.into()), Some(ClosingNoteKind::Core))
+        } else if unverified {
+            (
+                Some(UNVERIFIED_EDIT_NOTE.into()),
+                Some(ClosingNoteKind::Core),
+            )
+        } else if !s.asked_deliverable && !missing_deliverables.is_empty() {
+            (
+                Some(format!(
+                    "[harness: expected output file(s) mentioned in the request are missing or empty on disk: {}. Create and verify them before finishing.]",
+                    missing_deliverables.join(", ")
+                )),
+                Some(ClosingNoteKind::Deliverable),
+            )
+        } else if !s.asked_daemon && !dead_daemons.is_empty() {
+            (
+                Some(format!(
+                    "[harness: background process(es) started in this session are no longer running: {}. Check whether the service crashed or should be restarted before finishing.]",
+                    dead_daemons.join(", ")
+                )),
+                Some(ClosingNoteKind::Core),
+            )
+        } else if !no_falsify
+            && !s.asked_falsification
+            && s.executed_rounds >= 8
+            && !s.mutated.is_empty()
+            && !dirty
+            && !s.last_bash_failed
+            && missing_deliverables.is_empty()
+            && dead_daemons.is_empty()
+            && (s.edit_cycle >= 2 || s.mutated.len() >= 2 || s.had_any_failure)
+        {
+            (
+                Some(FALSIFICATION_NOTE.into()),
+                Some(ClosingNoteKind::Falsification),
+            )
+        } else {
+            (None, None)
+        };
+
+        if let Some(kind) = kind {
+            match kind {
+                ClosingNoteKind::Core => {
+                    (s.asked_cycle, s.asked_failure, s.asked_daemon) =
+                        (Some(s.edit_cycle), true, true);
+                }
+                ClosingNoteKind::Deliverable => {
+                    s.asked_deliverable = true;
+                }
+                ClosingNoteKind::Falsification => {
+                    s.asked_falsification = true;
+                }
+            }
             s.emitted_count = s.emitted_count.saturating_add(1);
         }
         note
@@ -2369,6 +3159,620 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_check_tracks_outside_root_absolute_edits_and_excludes_meta_and_scratch() {
+        let proj = temp_ws("out-proj");
+        let outside = temp_ws("out-host");
+        let target = outside.join("solution.py");
+        std::fs::write(&target, "print('v1')\n").unwrap();
+
+        let mut cc = ClosingCheck::new(&proj);
+        bump_rounds(&mut cc, 3);
+        let mutated = cc.record(
+            "write_file",
+            &serde_json::json!({"path": target.to_string_lossy()}),
+            true,
+            true,
+            "wrote",
+            None,
+        );
+        assert!(mutated, "outside-root absolute write must be tracked");
+        assert_eq!(
+            cc.note_if_due_with_env(3, 20, false, None).as_deref(),
+            Some(UNVERIFIED_EDIT_NOTE)
+        );
+
+        // Passing non-trivial bash verifies the outside-root file too.
+        let pre = cc.before_bash("bash", &serde_json::json!({"command": "python3 /app/test.py"}));
+        cc.record(
+            "bash",
+            &serde_json::json!({"command": "python3 /app/test.py"}),
+            true,
+            true,
+            "ok",
+            pre,
+        );
+        assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
+
+        // Subsequent bash overwrite of the tracked outside-root file is caught by SHA-256 diff.
+        let pre2 = cc.before_bash("bash", &serde_json::json!({"command": "echo v2 > out"}));
+        std::fs::write(&target, "print('v2')\n").unwrap();
+        assert!(cc.record(
+            "bash",
+            &serde_json::json!({"command": "echo v2 > out"}),
+            true,
+            true,
+            "",
+            pre2,
+        ));
+        assert_eq!(
+            cc.note_if_due_with_env(5, 20, false, None).as_deref(),
+            Some(UNVERIFIED_EDIT_NOTE)
+        );
+
+        // Outside-root metadata (.git, .openmax) and scratch remain excluded.
+        std::fs::create_dir_all(outside.join(".git")).unwrap();
+        std::fs::create_dir_all(outside.join(".openmax")).unwrap();
+        let git_cfg = outside.join(".git/config");
+        let omx_cfg = outside.join(".openmax/settings.json");
+        std::fs::write(&git_cfg, "[core]\n").unwrap();
+        std::fs::write(&omx_cfg, "{}\n").unwrap();
+        let mut cc2 = ClosingCheck::new(&proj);
+        bump_rounds(&mut cc2, 3);
+        cc2.record(
+            "write_file",
+            &serde_json::json!({"path": git_cfg.to_string_lossy()}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        cc2.record(
+            "edit_file",
+            &serde_json::json!({"path": omx_cfg.to_string_lossy()}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        cc2.record(
+            "write_file",
+            &serde_json::json!({"path": "/tmp/openmax-scratch/scratch.py"}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        assert!(cc2.st.mutated.is_empty());
+        assert!(cc2.note_if_due_with_env(3, 20, false, None).is_none());
+
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn closing_check_deliverable_gate_catches_missing_and_empty_targets_once() {
+        let proj = temp_ws("deliv-proj");
+        let outside = temp_ws("deliv-out");
+        let abs_out = outside.join("solution.py");
+        let abs_str = abs_out.to_string_lossy().into_owned();
+        let prompt = format!(
+            "Create a script at `{abs_str}` and save the summary to `reports/summary.md`."
+        );
+
+        // Read-only round (no bash, no mutation) never triggers deliverable gate.
+        let mut cc = ClosingCheck::new(&proj);
+        cc.observe_prompt(&prompt);
+        assert_eq!(cc.st.expected_deliverables.len(), 2);
+        cc.record(
+            "read_file",
+            &serde_json::json!({"path": "README.md"}),
+            true,
+            true,
+            "readme",
+            None,
+        );
+        cc.end_round(false);
+        assert!(
+            cc.note_if_due_with_env(1, 20, false, None).is_none(),
+            "read-only session must not trigger deliverable gate"
+        );
+
+        // After bash ran (even at executed_rounds == 2 < 3), missing deliverables bounce back ONCE.
+        let pre = cc.before_bash("bash", &serde_json::json!({"command": "echo hi"}));
+        cc.record(
+            "bash",
+            &serde_json::json!({"command": "echo hi"}),
+            true,
+            true,
+            "hi",
+            pre,
+        );
+        cc.end_round(false);
+        let note = cc
+            .note_if_due_with_env(2, 20, false, None)
+            .expect("missing deliverables must fire once");
+        assert!(
+            note.starts_with(
+                "[harness: expected output file(s) mentioned in the request are missing or empty on disk: "
+            ),
+            "{note}"
+        );
+        assert!(note.contains(&abs_str), "{note}");
+        assert!(note.contains("reports/summary.md"), "{note}");
+        assert!(
+            cc.note_if_due_with_env(3, 20, false, None).is_none(),
+            "deliverable gate must cap at 1 emission"
+        );
+
+        // Empty (0-byte) deliverable still triggers once.
+        let mut cc_empty = ClosingCheck::new(&proj);
+        cc_empty.observe_prompt(&format!("Write output to `{abs_str}`."));
+        std::fs::write(&abs_out, "").unwrap();
+        let pre = cc_empty.before_bash("bash", &serde_json::json!({"command": "true"}));
+        cc_empty.record(
+            "bash",
+            &serde_json::json!({"command": "true"}),
+            true,
+            true,
+            "",
+            pre,
+        );
+        cc_empty.end_round(false);
+        let empty_note = cc_empty
+            .note_if_due_with_env(1, 20, false, None)
+            .expect("0-byte deliverable must trigger");
+        assert!(empty_note.contains(&abs_str), "{empty_note}");
+
+        // Non-empty deliverable passes cleanly.
+        let mut cc_ok = ClosingCheck::new(&proj);
+        let ok_target = outside.join("nonempty.json");
+        let ok_str = ok_target.to_string_lossy().into_owned();
+        cc_ok.observe_prompt(&format!("Save the JSON output into `{ok_str}`."));
+        std::fs::write(&ok_target, "{\"ok\": true}\n").unwrap();
+        cc_ok.record(
+            "write_file",
+            &serde_json::json!({"path": ok_str}),
+            true,
+            true,
+            "wrote",
+            None,
+        );
+        let pre = cc_ok.before_bash("bash", &serde_json::json!({"command": "true"}));
+        cc_ok.record(
+            "bash",
+            &serde_json::json!({"command": "true"}),
+            true,
+            true,
+            "",
+            pre,
+        );
+        cc_ok.end_round(false);
+        assert!(cc_ok.note_if_due_with_env(1, 20, false, None).is_none());
+
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn closing_check_deliverable_gate_zero_false_positives_on_existing_qa_urls_globs_routes() {
+        let proj = temp_ws("deliv-fp");
+        std::fs::write(proj.join("existing.py"), "x = 1\n").unwrap();
+        let mut cc = ClosingCheck::new(&proj);
+
+        // Existing file at t=0, Q&A, URLs, globs, flags, HTTP routes, MIME types, code attrs,
+        // negations, examples, system paths, read-only input references, and appended notes.
+        let noisy = format!(
+            "Write tests for existing.py. \
+             Explain how /tmp/omx-nonexistent-qa.py works and how to debug /tmp/omx-nonexistent-qa2.py? \
+             Write a script to fetch https://example.com/api/data.json, match /tmp/foo_*.py and /tmp/bar_?.json, \
+             handle --output=/tmp/flag.json and <placeholder.py>, serve POST /api/v1/items.json returning application/json, \
+             create an endpoint at /api/v2/status.json, log via console.log and sys.stdout, \
+             do not create /tmp/omx-forbidden.txt, write a file e.g. /tmp/omx-example.txt, \
+             redirect output to /dev/null and /proc/self/fd/1, \
+             and write a parser that reads /tmp/omx-input-only.csv.{NOTE_SEPARATOR}create /tmp/omx-from-note.txt"
+        );
+        cc.observe_prompt(&noisy);
+        assert!(
+            cc.st.expected_deliverables.is_empty(),
+            "unexpected deliverables extracted from noise: {:?}",
+            cc.st.expected_deliverables
+        );
+
+        // Semicolon clause separation + read-vs-write disambiguation.
+        let uid = uuid::Uuid::new_v4();
+        let skipped_neg = format!("/tmp/omx-neg-{uid}.txt");
+        let kept_after_semi = format!("/tmp/omx-kept-{uid}.vim");
+        let skipped_input = format!("/tmp/omx-in-{uid}.csv");
+        let kept_rel = "out/final_result.json";
+        let mixed = format!(
+            "Do not create {skipped_neg}; write a Vim script at `{kept_after_semi}` that reads {skipped_input} and saves output to `{kept_rel}`."
+        );
+        let mut cc2 = ClosingCheck::new(&proj);
+        cc2.observe_prompt(&mixed);
+        let got: Vec<&str> = cc2
+            .st
+            .expected_deliverables
+            .iter()
+            .map(|(_, d)| d.as_str())
+            .collect();
+        assert_eq!(got, vec![kept_after_semi.as_str(), kept_rel]);
+
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn closing_check_edit_doom_loop_breaker_triggers_at_five_and_resets_on_verify() {
+        let proj = temp_ws("loop-proj");
+        let outside = temp_ws("loop-out");
+        std::fs::write(proj.join("a.py"), "v0\n").unwrap();
+        std::fs::write(proj.join("b.py"), "v0\n").unwrap();
+        let ext_file = outside.join("ext.py");
+        std::fs::write(&ext_file, "v0\n").unwrap();
+
+        let mut cc = ClosingCheck::new(&proj);
+        for i in 1..=4 {
+            std::fs::write(proj.join("a.py"), format!("v{i}\n")).unwrap();
+            cc.record(
+                "edit_file",
+                &serde_json::json!({"path": "a.py"}),
+                true,
+                true,
+                "ok",
+                None,
+            );
+            assert!(
+                cc.take_loop_hint().is_none(),
+                "must not fire before 5 edits (at {i})"
+            );
+        }
+        // 5th edit triggers hint once.
+        std::fs::write(proj.join("a.py"), "v5\n").unwrap();
+        cc.record(
+            "edit_file",
+            &serde_json::json!({"path": "a.py"}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        let hint = cc
+            .take_loop_hint()
+            .expect("5th unverified edit must trigger loop hint");
+        assert_eq!(
+            hint,
+            "[harness: a.py has been edited 5 times without a passing verification. Step back, re-check your root assumptions, or isolate a minimal reproducer before editing again.]"
+        );
+        // 6th edit without verify does not re-fire for the same file.
+        std::fs::write(proj.join("a.py"), "v6\n").unwrap();
+        cc.record(
+            "edit_file",
+            &serde_json::json!({"path": "a.py"}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        assert!(cc.take_loop_hint().is_none());
+
+        // Passing bash verification resets edit_counts and loop_nudged.
+        let pre = cc.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "1 passed",
+            pre,
+        );
+        assert!(cc.st.edit_counts.is_empty());
+        assert!(cc.st.loop_nudged.is_empty());
+
+        // New streak of 5 unverified edits triggers again!
+        for i in 1..=5 {
+            std::fs::write(proj.join("a.py"), format!("r{i}\n")).unwrap();
+            cc.record(
+                "edit_file",
+                &serde_json::json!({"path": "a.py"}),
+                true,
+                true,
+                "ok",
+                None,
+            );
+            if i < 5 {
+                assert!(cc.take_loop_hint().is_none());
+            }
+        }
+        let hint2 = cc
+            .take_loop_hint()
+            .expect("post-verify streak of 5 edits must trigger again");
+        assert!(hint2.contains("a.py has been edited 5 times"), "{hint2}");
+
+        // Bash-driven workspace mutations also increment edit_counts.
+        for i in 1..=5 {
+            let pre = cc.before_bash("bash", &serde_json::json!({"command": "echo x > b.py"}));
+            std::fs::write(proj.join("b.py"), format!("b{i}\n")).unwrap();
+            cc.record(
+                "bash",
+                &serde_json::json!({"command": "echo x > b.py"}),
+                true,
+                true,
+                "",
+                pre,
+            );
+        }
+        let b_hint = cc
+            .take_loop_hint()
+            .expect("5 bash workspace mutations must trigger loop hint");
+        assert!(b_hint.contains("b.py has been edited 5 times"), "{b_hint}");
+
+        // Outside-root file displays its full path in the loop hint.
+        let ext_str = ext_file.to_string_lossy().into_owned();
+        for i in 1..=5 {
+            std::fs::write(&ext_file, format!("e{i}\n")).unwrap();
+            cc.record(
+                "edit_file",
+                &serde_json::json!({"path": ext_str}),
+                true,
+                true,
+                "ok",
+                None,
+            );
+        }
+        let ext_hint = cc
+            .take_loop_hint()
+            .expect("outside-root 5 edits must trigger loop hint");
+        let ext_canon = std::fs::canonicalize(&ext_file).unwrap_or(ext_file);
+        assert!(
+            ext_hint.contains(&format!(
+                "{} has been edited 5 times",
+                ext_canon.display()
+            )),
+            "{ext_hint}"
+        );
+
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn closing_check_falsification_gate_triggers_once_for_substantive_tasks_and_respects_guards() {
+        let dir = temp_ws("falsify");
+        std::fs::write(dir.join("a.py"), "v1\n").unwrap();
+        std::fs::write(dir.join("b.py"), "v1\n").unwrap();
+
+        // 1. Read-only >= 8 rounds -> NEVER fires.
+        let mut cc_ro = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc_ro, 10);
+        let pre = cc_ro.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc_ro.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "ok",
+            pre,
+        );
+        assert!(cc_ro
+            .note_if_due_with_flags(10, 30, false, None, false)
+            .is_none());
+
+        // 2. Short task (< 8 rounds) even with 2 edit cycles -> NEVER fires.
+        let mut cc_short = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc_short, 7);
+        for v in ["v2\n", "v3\n"] {
+            std::fs::write(dir.join("a.py"), v).unwrap();
+            cc_short.record(
+                "edit_file",
+                &serde_json::json!({"path": "a.py"}),
+                true,
+                true,
+                "ok",
+                None,
+            );
+        }
+        let pre = cc_short.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc_short.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "ok",
+            pre,
+        );
+        assert!(cc_short
+            .note_if_due_with_flags(7, 30, false, None, false)
+            .is_none());
+
+        // 3. Single trivial edit (1 cycle, 1 file, no failure) even at >= 8 rounds -> NEVER fires.
+        let mut cc_triv = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc_triv, 8);
+        cc_triv.record(
+            "edit_file",
+            &serde_json::json!({"path": "a.py"}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        let pre = cc_triv.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc_triv.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "ok",
+            pre,
+        );
+        assert!(cc_triv
+            .note_if_due_with_flags(8, 30, false, None, false)
+            .is_none());
+
+        // 4. Substantive via edit_cycle >= 2, verified, >= 8 rounds -> fires ONCE, then never again.
+        let mut cc_cyc = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc_cyc, 8);
+        for v in ["c1\n", "c2\n"] {
+            std::fs::write(dir.join("a.py"), v).unwrap();
+            cc_cyc.record(
+                "edit_file",
+                &serde_json::json!({"path": "a.py"}),
+                true,
+                true,
+                "ok",
+                None,
+            );
+        }
+        let pre = cc_cyc.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc_cyc.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "ok",
+            pre,
+        );
+        // Suppressed when OPENMAX_NO_FALSIFY=1.
+        assert!(cc_cyc
+            .note_if_due_with_flags(8, 30, false, None, true)
+            .is_none());
+        // Default ON -> fires once!
+        assert_eq!(
+            cc_cyc
+                .note_if_due_with_flags(8, 30, false, None, false)
+                .as_deref(),
+            Some(FALSIFICATION_NOTE)
+        );
+        assert!(
+            cc_cyc
+                .note_if_due_with_flags(9, 30, false, None, false)
+                .is_none(),
+            "falsification gate must fire at most once"
+        );
+
+        // 5. Substantive via mutated.len() >= 2 (in a single multi-file write or 2 files) -> fires once.
+        let mut cc_multi = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc_multi, 8);
+        cc_multi.record(
+            "edit_file",
+            &serde_json::json!({"files": [{"path": "a.py"}, {"path": "b.py"}]}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        assert_eq!(cc_multi.st.edit_cycle, 1);
+        assert_eq!(cc_multi.st.mutated.len(), 2);
+        let pre = cc_multi.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc_multi.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "ok",
+            pre,
+        );
+        assert_eq!(
+            cc_multi
+                .note_if_due_with_flags(8, 30, false, None, false)
+                .as_deref(),
+            Some(FALSIFICATION_NOTE)
+        );
+
+        // 6. Substantive via had_any_failure (1 file, 1 edit_cycle, 1 prior failure then pass) -> fires once.
+        let mut cc_fail = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc_fail, 8);
+        cc_fail.record(
+            "edit_file",
+            &serde_json::json!({"path": "a.py"}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        let pre_f = cc_fail.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc_fail.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            false,
+            "Error: exit code 1\n1 failed",
+            pre_f,
+        );
+        let pre_p = cc_fail.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc_fail.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "1 passed",
+            pre_p,
+        );
+        assert_eq!(cc_fail.st.edit_cycle, 1);
+        assert_eq!(cc_fail.st.mutated.len(), 1);
+        assert!(cc_fail.st.had_any_failure);
+        assert_eq!(
+            cc_fail
+                .note_if_due_with_flags(8, 30, false, None, false)
+                .as_deref(),
+            Some(FALSIFICATION_NOTE)
+        );
+
+        // 7. Precedence & budget: 1 UNVERIFIED_EDIT_NOTE at round 3 still leaves budget for 1 falsification at round 8,
+        //    and dirty state never falls through to falsification.
+        let mut cc_prec = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc_prec, 8);
+        std::fs::write(dir.join("a.py"), "p1\n").unwrap();
+        cc_prec.record(
+            "edit_file",
+            &serde_json::json!({"path": "a.py"}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        std::fs::write(dir.join("a.py"), "p2\n").unwrap();
+        cc_prec.record(
+            "edit_file",
+            &serde_json::json!({"path": "a.py"}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        // Dirty -> UNVERIFIED_EDIT_NOTE first (emitted_count = 1).
+        assert_eq!(
+            cc_prec
+                .note_if_due_with_flags(8, 30, false, None, false)
+                .as_deref(),
+            Some(UNVERIFIED_EDIT_NOTE)
+        );
+        // Still dirty (model ignored unverified note) -> must NOT fall through to falsification!
+        assert!(cc_prec
+            .note_if_due_with_flags(9, 30, false, None, false)
+            .is_none());
+        // Once verified cleanly -> falsification fires (emitted_count = 2), then cap blocks further notes.
+        let pre = cc_prec.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc_prec.record(
+            "bash",
+            &serde_json::json!({"command": "pytest"}),
+            true,
+            true,
+            "ok",
+            pre,
+        );
+        assert_eq!(
+            cc_prec
+                .note_if_due_with_flags(10, 30, false, None, false)
+                .as_deref(),
+            Some(FALSIFICATION_NOTE)
+        );
+        assert!(cc_prec
+            .note_if_due_with_flags(11, 30, false, None, false)
+            .is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

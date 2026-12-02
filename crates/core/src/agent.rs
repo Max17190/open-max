@@ -62,6 +62,24 @@ const MAX_CUT_CONTINUATIONS: usize = 4;
 /// Cap evicted pure-thought retries at the 2x ceiling so a stuck loop stops after 2 retries instead of 4.
 const MAX_THOUGHT_LOOP_STALLS: usize = 2;
 
+/// Action-oriented steering note emitted when consecutive pure-thought cuts trigger circular-thought eviction.
+fn thought_eviction_note(limit: usize, room: Option<usize>) -> String {
+    let next = room.map_or_else(
+        || {
+            "Immediately run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now."
+                .into()
+        },
+        |r| {
+            format!(
+                "The next reply may be up to {r} tokens: immediately run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now."
+            )
+        },
+    );
+    format!(
+        "[reply cut: reasoning hit max_tokens ({limit}) repeatedly without emitting a tool call, so the circular thought was not retained. {next}]"
+    )
+}
+
 /// Persisted without `Error: ` prefix; callers match exact equality so tool output is not misread.
 pub const APPROVAL_TIMEOUT_MESSAGE: &str =
     "Approval request timed out with no response. Stop and summarize what you were about to do.";
@@ -1306,15 +1324,19 @@ async fn run_loop(
                     .into_iter()
                     .chain(up.map(|_| endpoint.raised_limit(next, cs.raise)))
                     .max();
-                let note = crate::notes::continuation_note(
-                    capped,
-                    &mut asked,
-                    limit,
-                    kind,
-                    ask,
-                    kept,
-                    thought_loop,
-                );
+                let note = if capped && thought_loop && thought {
+                    thought_eviction_note(limit, ask)
+                } else {
+                    crate::notes::continuation_note(
+                        capped,
+                        &mut asked,
+                        limit,
+                        kind,
+                        ask,
+                        kept,
+                        thought_loop,
+                    )
+                };
                 save_note(core, session_id, guard.messages(), note).await;
                 continue 'turns;
             }
@@ -1874,11 +1896,6 @@ async fn run_loop(
 
         if closing.end_round(batch_executed) {
             epoch.observe_round(guard.messages(), factor, &estimate);
-            if let Some(cue) =
-                epoch.maybe_gloss_cue(&endpoint, &settings, guard.messages(), factor, &estimate)
-            {
-                append_and_emit_note(core, session_id, guard.messages(), cue);
-            }
         }
         let paced = settings
             .request_budget_cycles
@@ -9850,42 +9867,41 @@ mod tests {
         let mut session = SoftCompactionSession::new(300_000, None, Some(&second)).await;
         let (stop, budgets) = session.turn("new context ".repeat(4_000)).await;
         assert_eq!(stop, "stop");
-        let [used] = budgets[..] else {
+        let [used_cal] = budgets[..] else {
             panic!("one request, one budget event: {budgets:?}")
         };
         assert!(
-            (150_000..160_000).contains(&used),
-            "the added context fits: {used}"
+            (90_000..115_000).contains(&used_cal),
+            "downward-calibrated budget fits well under 150k: {used_cal}"
         );
         assert_eq!(session.request_count(), 2);
 
-        // The last provider count still fits. The current transcript crosses
-        // the calibrated ceiling before another normal request goes out.
-        let ratio = 149_000.0 / used as f64;
+        // The second request taught ratio ~= 149_000 / est (~0.985). The next prompt
+        // crosses the calibrated 150,000 real-token ceiling and compacts cleanly.
+        let ratio = session.ratio().await.unwrap();
         let trigger = (150_000.0 / ratio) as usize;
-        assert!(
-            trigger < used + 4_000,
-            "the next prompt crosses it: {trigger}"
-        );
         let (stop, budgets) = session.turn("more context ".repeat(1_250)).await;
         assert_eq!(stop, "stop");
         let [used] = budgets[..] else {
             panic!("one request, one budget event: {budgets:?}")
         };
-        let target = {
+        let target_real = {
             let map = session.core.sessions.lock().await;
             let data = &map[&session.id];
-            cut_target(
-                trigger,
-                KEEP_RECENT_TOKENS,
-                request_overhead(&data.registry.schemas_wire_arc()),
-                &data.messages,
-                &ChatMessage::estimated_tokens,
+            to_real(
+                cut_target(
+                    trigger,
+                    KEEP_RECENT_TOKENS,
+                    request_overhead(&data.registry.schemas_wire_arc()),
+                    &data.messages,
+                    &ChatMessage::estimated_tokens,
+                ),
+                token_factor(Some(ratio)),
             )
         };
         assert!(
-            (target - 5_000..=target).contains(&used),
-            "cut to {used}, target {target}"
+            (target_real - 5_000..=target_real).contains(&used),
+            "cut to {used}, target {target_real}"
         );
         assert_eq!(
             session.request_count(),
@@ -9900,20 +9916,21 @@ mod tests {
         let mut session = SoftCompactionSession::new(300_000, None, None).await;
         let (stop, budgets) = session.turn("new context ".repeat(4_000)).await;
         assert_eq!(stop, "stop");
-        let [used] = budgets[..] else {
-            panic!("one request, one budget event: {budgets:?}")
-        };
-        let ratio = 108_000.0 / used as f64;
+        assert_eq!(budgets.len(), 1);
+        let ratio = session.ratio().await.unwrap();
         let trigger = (150_000.0 / ratio) as usize;
-        let target = {
+        let target_real = {
             let map = session.core.sessions.lock().await;
             let data = &map[&session.id];
-            cut_target(
-                trigger,
-                KEEP_RECENT_TOKENS,
-                request_overhead(&data.registry.schemas_wire_arc()),
-                &data.messages,
-                &ChatMessage::estimated_tokens,
+            to_real(
+                cut_target(
+                    trigger,
+                    KEEP_RECENT_TOKENS,
+                    request_overhead(&data.registry.schemas_wire_arc()),
+                    &data.messages,
+                    &ChatMessage::estimated_tokens,
+                ),
+                token_factor(Some(ratio)),
             )
         };
         let receipt = run_compact(
@@ -9926,8 +9943,8 @@ mod tests {
         .unwrap();
         assert!(receipt.compacted_messages > 0);
         assert!(
-            receipt.tokens_after <= target,
-            "{} of {target}",
+            receipt.tokens_after <= target_real,
+            "{} of {target_real}",
             receipt.tokens_after
         );
         assert_eq!(
@@ -9971,8 +9988,9 @@ mod tests {
         let (stop, budgets) = session.turn("new context ".repeat(4_000)).await;
         assert_eq!(stop, "error");
         assert!(
-            budgets[0] > 150_000,
-            "the failed request used the prior calibration"
+            budgets[0] < 150_000,
+            "the failed request used the prior downward calibration: {}",
+            budgets[0]
         );
         assert_eq!(session.request_count(), 2);
         assert_eq!(
@@ -9992,15 +10010,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn low_prompt_usage_keeps_the_window_and_spend_guards_conservative() {
+    async fn low_prompt_usage_calibrates_window_downward_and_respects_spend_guard() {
+        // Turn 1 taught ratio ~= 0.648; ~160k estimated tokens calibrate to ~104k real tokens,
+        // fitting cleanly inside a 157k window without premature compaction!
         let mut window = SoftCompactionSession::new(157_000, None, None).await;
         let (stop, budgets) = window.turn("new context ".repeat(7_000)).await;
         assert_eq!(stop, "stop");
-        assert!(budgets[0] <= (157_000 - 2_048) * 70 / 100);
-        assert_eq!(window.request_count(), 3);
+        assert!(
+            budgets[0] < 150_000,
+            "calibrated real usage fits: {}",
+            budgets[0]
+        );
+        assert_eq!(window.request_count(), 2);
         let _ = std::fs::remove_dir_all(window.dir);
 
-        let mut spend = SoftCompactionSession::new(300_000, Some(155_000), None).await;
+        // Spend cap still enforces calibrated real spend (~104k real > 100k cap -> refuses).
+        let mut spend = SoftCompactionSession::new(300_000, None, None).await;
+        spend.core.settings.lock().unwrap().max_agent_tokens = Some(100_000);
         let (stop, budgets) = spend.turn("new context ".repeat(7_000)).await;
         assert_eq!(stop, "budget_exhausted");
         assert!(budgets.is_empty());

@@ -106,13 +106,8 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "You are Open Max, an expert coding agent working on the project at {root}.\n\
-        \n\
         Tools: bash (chain steps); read_file; edit_file; write_file.\n\
-        \n\
-        Rules:\n\
-        - API tools only, no JSON/XML; batch reads/searches, pair edits+verify (edit fail skips bash).\n\
-        - Concise; verify directly, fix failed calls without repeating.\n\
-        - Once verified, stop tools; summarize without repeating file contents."
+        Rules: batch reads & multi-file edits+verify; concise, stop verified without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, header: &str, body: &str| {

@@ -228,12 +228,12 @@ pub(crate) async fn execute_readonly_batch(
         blocked.push(block);
     }
 
-    let cached: Vec<Option<(std::path::PathBuf, [u8; 32], tools::ToolOutcome)>> = calls
+    let cached: Vec<Option<tools::StampedReadHit>> = calls
         .iter()
         .zip(parsed.iter())
         .zip(blocked.iter())
         .map(|((call, args), block)| {
-            block.is_none().then(|| ctx.read_cache.lookup_stamped(call.function.name.as_str(), args)).flatten()
+            block.is_none().then(|| ctx.read_cache.lookup_stamped_all(call.function.name.as_str(), args)).flatten()
         })
         .collect();
     let core = ctx.core;
@@ -272,8 +272,8 @@ pub(crate) async fn execute_readonly_batch(
                         return (tools::ToolOutcome::err(MODE_LEFT_AUTO_BEFORE_START), false);
                     }
                 }
-                if let Some((canon, stamp, outcome)) = hit {
-                    if tools::file_matches_stamp(&canon, stamp) {
+                if let Some((stamps, outcome)) = hit {
+                    if stamps.iter().all(|(canon, stamp)| tools::file_matches_stamp(canon, *stamp)) {
                         return (outcome, true);
                     }
                 }
@@ -308,4 +308,98 @@ pub(crate) async fn execute_readonly_batch(
         end_call(ctx.core, ctx.session_id, &call.id, &outcome, messages);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permissions::Permissions;
+    use crate::types::ToolCallFunction;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn readonly_batch_hits_read_cache_for_multi_file_read_file_and_detects_disk_change() {
+        let dir = std::env::temp_dir().join(format!("omx-batch-cache-{}", uuid::Uuid::new_v4()));
+        let data = dir.join("data");
+        let root = dir.join("project");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.txt"), "alpha1\nalpha2\n").unwrap();
+        std::fs::write(root.join("src/b.txt"), "beta1\nbeta2\n").unwrap();
+        std::fs::write(root.join("src/c.txt"), "gamma1\ngamma2\n").unwrap();
+
+        let (core, _rx) = Core::new(data.clone()).unwrap();
+        let core = Arc::new(core);
+        crate::trust::grant_trust(&data, &root, ApprovalMode::Auto).unwrap();
+        core.set_project_approval_mode(&root, ApprovalMode::Auto).unwrap();
+        let canonical_root = crate::state::canonical_root(&root);
+        let registry = Arc::new(Registry::builtin_only());
+        let mut hooks = Hooks::discover_for_mode(&root, &data, ApprovalMode::Auto);
+        let mut permissions = TurnPermissions::new(Permissions::discover_for_mode(&root, &data, ApprovalMode::Auto));
+        let mut policy_mode = ApprovalMode::Auto;
+        let usage = std::sync::Mutex::new(TurnUsage::default());
+        let mut executed = false;
+        let mut failed = false;
+        let mut failures = FailureStreak;
+        let mut read_cache = tools::ReadCache::new(&root);
+
+        let mk_call = |id: &str, args: Value| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: ToolCallFunction { name: "read_file".into(), arguments: args.to_string() },
+            extra_content: None,
+        };
+        let multi_args = json!({"files": [{"path": "src/a.txt"}, {"path": "src/b.txt"}]});
+        let single_args = json!({"path": "src/c.txt"});
+
+        let mut messages = Vec::new();
+        let calls1 = vec![mk_call("c1", multi_args.clone()), mk_call("c2", single_args.clone())];
+        let mut ctx = ReadonlyBatchCtx {
+            core: &core,
+            session_id: "s-batch",
+            registry: &registry,
+            project_root: &root,
+            canonical_root: &canonical_root,
+            caps: tools::OutputCaps::default(),
+            cancelled: Arc::new(CancelToken::default()),
+            hooks: &mut hooks,
+            permissions: &mut permissions,
+            policy_mode: &mut policy_mode,
+            parallelism: 4,
+            usage: &usage,
+            executed: &mut executed,
+            failed: &mut failed,
+            failures: &mut failures,
+            read_cache: &mut read_cache,
+        };
+        assert!(!execute_readonly_batch(&mut ctx, &calls1, &mut messages).await);
+        let m1_0 = messages[0].content.as_deref().unwrap_or("");
+        assert!(m1_0.contains("1 alpha1") && m1_0.contains("1 beta1"), "{m1_0}");
+
+        // Second concurrent batch with the same multi-file read_file hits ReadCache per entry!
+        let mut messages2 = Vec::new();
+        let calls2 = vec![mk_call("c3", multi_args.clone()), mk_call("c4", single_args.clone())];
+        assert!(!execute_readonly_batch(&mut ctx, &calls2, &mut messages2).await);
+        let m2_0 = messages2[0].content.as_deref().unwrap_or("");
+        let m2_1 = messages2[1].content.as_deref().unwrap_or("");
+        assert!(
+            m2_0.contains("=== src/a.txt ===\n[unchanged:")
+                && m2_0.contains("=== src/b.txt ===\n[unchanged:"),
+            "multi-file read_file in batch.rs must hit ReadCache: {m2_0}"
+        );
+        assert!(m2_1.starts_with(tools::UNCHANGED_READ_PREFIX), "{m2_1}");
+
+        // Mutate one file on disk: multi-file read_file in batch.rs detects stamp mismatch and re-reads fresh content!
+        std::fs::write(root.join("src/b.txt"), "beta_updated\n").unwrap();
+        let mut messages3 = Vec::new();
+        let calls3 = vec![mk_call("c5", multi_args), mk_call("c6", single_args)];
+        assert!(!execute_readonly_batch(&mut ctx, &calls3, &mut messages3).await);
+        let m3_0 = messages3[0].content.as_deref().unwrap_or("");
+        assert!(
+            m3_0.contains("1 beta_updated"),
+            "modified file in multi-file batch must re-read from disk: {m3_0}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
