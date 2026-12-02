@@ -3728,14 +3728,15 @@ enum PreparedKind {
         dest_rel: String,
         dest_existed: bool,
         dest_old_bytes: Option<Vec<u8>>,
+        dest_old_mode: Option<u32>,
     },
 }
 
 struct PreparedEdit {
     path: PathBuf,
     rel: String,
-    #[cfg(unix)]
     file_id: Option<(u64, u64)>,
+    old_mode: Option<u32>,
     kind: PreparedKind,
     existed: bool,
     old: String,
@@ -3830,7 +3831,7 @@ struct PatchHunk {
 #[derive(Clone, Debug)]
 enum PatchFileOp {
     Add { path: String, content: String },
-    Delete { path: String },
+    Delete { path: String, hunks: Vec<PatchHunk> },
     Update { path: String, move_to: Option<String>, hunks: Vec<PatchHunk> },
 }
 
@@ -3839,7 +3840,7 @@ impl PatchFileOp {
     fn target_paths_with_write_flag(&self) -> Vec<(&str, bool)> {
         match self {
             PatchFileOp::Add { path, .. } => vec![(path.as_str(), true)],
-            PatchFileOp::Delete { path } => vec![(path.as_str(), false)],
+            PatchFileOp::Delete { path, .. } => vec![(path.as_str(), false)],
             PatchFileOp::Update { path, move_to, .. } => {
                 let mut out = vec![(path.as_str(), false)];
                 if let Some(dest) = move_to.as_deref() {
@@ -3997,7 +3998,7 @@ fn parse_codex_patch(text: &str) -> Result<Vec<PatchFileOp>, String> {
                 return Err("patch: *** Delete File: is missing a path".into());
             }
             idx += 1;
-            ops.push(PatchFileOp::Delete { path });
+            ops.push(PatchFileOp::Delete { path, hunks: Vec::new() });
         } else if let Some(path) = line.strip_prefix("*** Update File:") {
             let path = path.trim().to_string();
             if path.is_empty() {
@@ -4275,7 +4276,12 @@ fn parse_unified_patch(text: &str) -> Result<Vec<PatchFileOp>, String> {
             if old_path.is_empty() {
                 return Err("patch: deleted file is missing a path".into());
             }
-            ops.push(PatchFileOp::Delete { path: old_path });
+            for h in &hunks {
+                if h.lines.iter().any(|l| matches!(l, PatchHunkLine::Add(_))) {
+                    return Err(format!("patch: deleted file {old_path} cannot contain '+' lines"));
+                }
+            }
+            ops.push(PatchFileOp::Delete { path: old_path, hunks });
         } else {
             let move_to = (new_path != old_path).then_some(new_path);
             if hunks.is_empty() && move_to.is_none() {
@@ -4614,58 +4620,76 @@ fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelT
     Ok((new, normalized_any))
 }
 
-#[cfg(unix)]
-fn inode_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((meta.dev(), meta.ino()))
+fn meta_id_mode(meta: &std::fs::Metadata) -> (Option<(u64, u64)>, Option<u32>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        (Some((meta.dev(), meta.ino())), Some(meta.permissions().mode()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (None, None)
+    }
+}
+
+fn restore_file_mode(path: &Path, mode: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        mode.is_none_or(|m| std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).is_ok())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        true
+    }
 }
 
 fn prepare_patch_edits(root: &Path, patch_text: &str, allow_outside_root: bool, cancel: &CancelToken) -> Result<Vec<PreparedEdit>, String> {
     let ops = parse_patch(patch_text)?;
     let mut prepared = Vec::with_capacity(ops.len());
     let mut seen_paths = std::collections::HashSet::with_capacity(ops.len() * 2);
-    #[cfg(unix)]
     let mut seen_ids: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::with_capacity(ops.len());
 
     for (idx, op) in ops.into_iter().enumerate() {
         let p_err = |p: &str, e: String| format!("patch[{idx}] ({p}): {e}. Nothing was written.");
-        #[cfg(unix)]
         let mut move_dest_id: Option<(u64, u64)> = None;
         let edit = match op {
             PatchFileOp::Add { path: rel, content } => {
                 let path = resolve_write_path(root, &rel, false, allow_outside_root).map_err(|e| p_err(&rel, e))?;
-                let (existed, old, old_bytes, file_id) = match open_regular(&path) {
+                let (existed, old, old_bytes, file_id, old_mode) = match open_regular(&path) {
                     Ok((file, meta)) => {
-                        #[cfg(unix)]
-                        let id = inode_id(&meta);
-                        #[cfg(not(unix))]
-                        let id = { let _ = &meta; None::<(u64, u64)> };
+                        let (id, mode) = meta_id_mode(&meta);
                         let raw = read_all_bytes(file).map_err(|e| NotRegular::Io(e).message(&rel))?;
-                        (true, String::from_utf8_lossy(&raw).into_owned(), Some(raw), id)
+                        (true, String::from_utf8_lossy(&raw).into_owned(), Some(raw), id, mode)
                     }
-                    Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new(), None, None),
+                    Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new(), None, None, None),
                     Err(other) => return Err(p_err(&rel, other.message(&rel))),
                 };
-                #[cfg(not(unix))]
-                let _ = file_id;
-                PreparedEdit { path, rel, #[cfg(unix)] file_id, kind: PreparedKind::Write, existed, old, old_bytes, new: content, normalized_any: false, noops: Vec::new(), total: 1 }
+                PreparedEdit { path, rel, file_id, old_mode, kind: PreparedKind::Write, existed, old, old_bytes, new: content, normalized_any: false, noops: Vec::new(), total: 1 }
             }
-            PatchFileOp::Delete { path: rel } => {
+            PatchFileOp::Delete { path: rel, hunks } => {
                 let path = resolve_write_path(root, &rel, false, allow_outside_root).map_err(|e| p_err(&rel, e))?;
                 let (file, meta) = open_regular(&path).map_err(|e| p_err(&rel, e.message(&rel)))?;
-                #[cfg(unix)]
-                let file_id = inode_id(&meta);
-                let _ = &meta;
+                let (file_id, old_mode) = meta_id_mode(&meta);
                 let raw = read_all_bytes(file).map_err(|e| p_err(&rel, NotRegular::Io(e).message(&rel)))?;
-                let old = String::from_utf8_lossy(&raw).into_owned();
-                PreparedEdit { path, rel, #[cfg(unix)] file_id, kind: PreparedKind::Delete, existed: true, old, old_bytes: Some(raw), new: String::new(), normalized_any: false, noops: Vec::new(), total: 1 }
+                let old = if hunks.is_empty() {
+                    String::from_utf8_lossy(&raw).into_owned()
+                } else {
+                    let utf8 = String::from_utf8(raw.clone()).map_err(|_| p_err(&rel, "file is not valid UTF-8".into()))?;
+                    let (remaining, _) = apply_patch_hunks(&rel, &utf8, &hunks, cancel)?;
+                    if !remaining.is_empty() {
+                        return Err(p_err(&rel, "deletion hunks do not match the entire file on disk".into()));
+                    }
+                    utf8
+                };
+                PreparedEdit { path, rel, file_id, old_mode, kind: PreparedKind::Delete, existed: true, old, old_bytes: Some(raw), new: String::new(), normalized_any: false, noops: Vec::new(), total: 1 }
             }
             PatchFileOp::Update { path: rel, move_to, hunks } => {
                 let path = resolve_write_path(root, &rel, false, allow_outside_root).map_err(|e| p_err(&rel, e))?;
                 let (file, meta) = open_regular(&path).map_err(|e| p_err(&rel, e.message(&rel)))?;
-                #[cfg(unix)]
-                let file_id = inode_id(&meta);
-                let _ = &meta;
+                let (file_id, old_mode) = meta_id_mode(&meta);
                 let raw = read_all_bytes(file).map_err(|e| p_err(&rel, NotRegular::Io(e).message(&rel)))?;
                 let old = String::from_utf8(raw.clone()).map_err(|_| p_err(&rel, "file is not valid UTF-8".into()))?;
                 let hunk_total = hunks.len().max(1);
@@ -4675,22 +4699,21 @@ fn prepare_patch_edits(root: &Path, patch_text: &str, allow_outside_root: bool, 
                     if dest == path {
                         PreparedKind::Edit
                     } else {
-                        let (dest_existed, dest_old_bytes) = match open_regular(&dest) {
+                        let (dest_existed, dest_old_bytes, dest_old_mode) = match open_regular(&dest) {
                             Ok((df, dmeta)) => {
-                                #[cfg(unix)]
-                                { move_dest_id = inode_id(&dmeta); }
-                                let _ = &dmeta;
-                                (true, Some(read_all_bytes(df).map_err(|e| NotRegular::Io(e).message(&dest_rel))?))
+                                let (did, dmode) = meta_id_mode(&dmeta);
+                                move_dest_id = did;
+                                (true, Some(read_all_bytes(df).map_err(|e| NotRegular::Io(e).message(&dest_rel))?), dmode)
                             }
-                            Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+                            Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (false, None, None),
                             Err(other) => return Err(p_err(&dest_rel, other.message(&dest_rel))),
                         };
-                        PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes }
+                        PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes, dest_old_mode }
                     }
                 } else {
                     PreparedKind::Edit
                 };
-                PreparedEdit { path, rel, #[cfg(unix)] file_id, kind, existed: true, old, old_bytes: Some(raw), new, normalized_any, noops: Vec::new(), total: hunk_total }
+                PreparedEdit { path, rel, file_id, old_mode, kind, existed: true, old, old_bytes: Some(raw), new, normalized_any, noops: Vec::new(), total: hunk_total }
             }
         };
 
@@ -4702,13 +4725,11 @@ fn prepare_patch_edits(root: &Path, patch_text: &str, allow_outside_root: bool, 
                 return Err(format!("duplicate destination path in patch: {dest_rel}. Nothing was written."));
             }
         }
-        #[cfg(unix)]
         if let Some(id) = edit.file_id {
             if let Some(prev_rel) = seen_ids.insert(id, edit.rel.clone()) {
                 return Err(format!("duplicate target in patch: {prev_rel} and {} refer to the same file. Nothing was written.", edit.rel));
             }
         }
-        #[cfg(unix)]
         if let (PreparedKind::Move { dest_rel, .. }, Some(id)) = (&edit.kind, move_dest_id) {
             if let Some(prev_rel) = seen_ids.insert(id, dest_rel.clone()) {
                 return Err(format!("duplicate target in patch: {prev_rel} and {dest_rel} refer to the same file. Nothing was written."));
@@ -4734,12 +4755,9 @@ fn prepare_single_edit(root: &Path, args: &Value, allow_outside_root: bool, canc
         }
         let path = resolve_write_path(root, rel, false, allow_outside_root)?;
         let given_rev = args["rev"].as_str().map(normalize_rev_arg).filter(|s| !s.is_empty());
-        let (existed, old, old_bytes, file_id) = match open_regular(&path) {
+        let (existed, old, old_bytes, file_id, old_mode) = match open_regular(&path) {
             Ok((file, meta)) => {
-                #[cfg(unix)]
-                let id = inode_id(&meta);
-                #[cfg(not(unix))]
-                let id = { let _ = &meta; None::<(u64, u64)> };
+                let (id, mode) = meta_id_mode(&meta);
                 let raw = read_all_bytes(file).map_err(|e| NotRegular::Io(e).message(rel))?;
                 let actual_rev = rev_of_bytes(&raw);
                 if let Some(given) = given_rev {
@@ -4748,23 +4766,21 @@ fn prepare_single_edit(root: &Path, args: &Value, allow_outside_root: bool, canc
                     }
                 }
                 let text = String::from_utf8_lossy(&raw).into_owned();
-                (true, text, Some(raw), id)
+                (true, text, Some(raw), id, mode)
             }
             Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 if given_rev.is_some() {
                     return Err(format!("cannot match rev for nonexistent file {rel}"));
                 }
-                (false, String::new(), None, None)
+                (false, String::new(), None, None, None)
             }
             Err(other) => return Err(other.message(rel)),
         };
-        #[cfg(not(unix))]
-        let _ = file_id;
         return Ok(PreparedEdit {
             path,
             rel: rel.to_string(),
-            #[cfg(unix)]
             file_id,
+            old_mode,
             kind: PreparedKind::Write,
             existed,
             old,
@@ -4792,9 +4808,7 @@ fn prepare_single_edit(root: &Path, args: &Value, allow_outside_root: bool, canc
     }
     let path = resolve_write_path(root, rel, false, allow_outside_root)?;
     let (file, meta) = open_regular(&path).map_err(|e| e.message(rel))?;
-    #[cfg(unix)]
-    let file_id = inode_id(&meta);
-    let _ = &meta;
+    let (file_id, old_mode) = meta_id_mode(&meta);
     let old = read_all(file).map_err(|e| NotRegular::Io(e).message(rel))?;
     let actual_rev = rev_of_bytes(old.as_bytes());
     let needs_rev = list.iter().any(|op| op.old_string.is_none());
@@ -4928,8 +4942,8 @@ fn prepare_single_edit(root: &Path, args: &Value, allow_outside_root: bool, canc
     Ok(PreparedEdit {
         path,
         rel: rel.to_string(),
-        #[cfg(unix)]
         file_id,
+        old_mode,
         kind: PreparedKind::Edit,
         existed: true,
         old,
@@ -5006,9 +5020,9 @@ fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
     outcome
 }
 
-fn restore_move_dest(dest: &Path, dest_rel: &str, existed: bool, old_bytes: Option<&[u8]>) -> bool {
+fn restore_move_dest(dest: &Path, dest_rel: &str, existed: bool, old_bytes: Option<&[u8]>, old_mode: Option<u32>) -> bool {
     if existed {
-        old_bytes.is_some_and(|b| write_regular(dest, dest_rel, b).is_ok())
+        old_bytes.is_some_and(|b| write_regular(dest, dest_rel, b).is_ok() && restore_file_mode(dest, old_mode))
     } else {
         std::fs::remove_file(dest).is_ok()
     }
@@ -5032,16 +5046,22 @@ fn apply_prepared_edit(root: &Path, edit: &PreparedEdit, allow_outside_root: boo
             std::fs::remove_file(&edit.path).map_err(|e| format!("cannot delete {}: {e}", edit.rel))?;
             Ok(Vec::new())
         }
-        PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes } => {
+        PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes, dest_old_mode } => {
             let dirs = ensure_parent_dir_for_write(root, dest, allow_outside_root)?;
             if let Err(e) = write_regular(dest, dest_rel, edit.new.as_bytes()) {
                 for dir in &dirs { let _ = std::fs::remove_dir(dir); }
                 return Err(e);
             }
-            if let Err(e) = std::fs::remove_file(&edit.path) {
-                let _ = restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref());
+            let step = if !restore_file_mode(dest, edit.old_mode) {
+                Err(format!("cannot preserve permissions on {dest_rel}"))
+            } else {
+                std::fs::remove_file(&edit.path)
+                    .map_err(|e| format!("cannot remove {} after moving to {dest_rel}: {e}", edit.rel))
+            };
+            if let Err(e) = step {
+                let _ = restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref(), *dest_old_mode);
                 for dir in &dirs { let _ = std::fs::remove_dir(dir); }
-                return Err(format!("cannot remove {} after moving to {dest_rel}: {e}", edit.rel));
+                return Err(e);
             }
             Ok(dirs)
         }
@@ -5116,7 +5136,6 @@ fn edit_file_inner(root: &Path, args: &Value, allow_outside_root: bool, cancel: 
 
     let mut prepared = Vec::with_capacity(entries.len());
     let mut seen_paths = std::collections::HashSet::with_capacity(entries.len());
-    #[cfg(unix)]
     let mut seen_ids: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::with_capacity(entries.len());
     for (idx, entry) in entries.iter().enumerate() {
         let edit = prepare_single_edit(root, entry, allow_outside_root, cancel).map_err(|e| {
@@ -5127,7 +5146,6 @@ fn edit_file_inner(root: &Path, args: &Value, allow_outside_root: bool, cancel: 
         if !seen_paths.insert(edit.path.clone()) {
             return Err(format!("duplicate path in files: {}; combine edits for the same file into one entry. Nothing was written.", edit.rel));
         }
-        #[cfg(unix)]
         if let Some(id) = edit.file_id {
             if let Some(prev_rel) = seen_ids.insert(id, edit.rel.clone()) {
                 return Err(format!("duplicate target in files: {prev_rel} and {} refer to the same file; combine edits for the same file into one entry. Nothing was written.", edit.rel));
@@ -5141,23 +5159,19 @@ fn edit_file_inner(root: &Path, args: &Value, allow_outside_root: bool, cancel: 
 fn rollback_prepared_edits(written: &[PreparedEdit], created_dirs: &[Vec<PathBuf>], err: String) -> String {
     let mut failed: Vec<&str> = Vec::new();
     for (p, dirs) in written.iter().zip(created_dirs.iter()).rev() {
+        let bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
         let restored = match &p.kind {
-            PreparedKind::Edit | PreparedKind::Write => {
+            PreparedKind::Edit | PreparedKind::Write | PreparedKind::Delete => {
                 if p.existed {
-                    let bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
-                    write_regular(&p.path, &p.rel, bytes).is_ok()
+                    write_regular(&p.path, &p.rel, bytes).is_ok() && restore_file_mode(&p.path, p.old_mode)
                 } else {
                     std::fs::remove_file(&p.path).is_ok()
                 }
             }
-            PreparedKind::Delete => {
-                let bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
+            PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes, dest_old_mode } => {
                 write_regular(&p.path, &p.rel, bytes).is_ok()
-            }
-            PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes } => {
-                let src_bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
-                write_regular(&p.path, &p.rel, src_bytes).is_ok()
-                    && restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref())
+                    && restore_file_mode(&p.path, p.old_mode)
+                    && restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref(), *dest_old_mode)
             }
         };
         for dir in dirs { let _ = std::fs::remove_dir(dir); }
@@ -6120,7 +6134,8 @@ pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) ->
         }
     }
     if needs_notice { text = format!("{}\n{text}", truncation_notice(output.log_path.as_ref(), head_kept)); }
-    if text.trim().is_empty() { ("(no output)".into(), needs_notice) } else { (text, needs_notice) }
+    let reported_truncated = needs_notice || stdout_distilled || stderr_distilled;
+    if text.trim().is_empty() { ("(no output)".into(), reported_truncated) } else { (text, reported_truncated) }
 }
 
 /// Fixed-path bash lookup (never via PATH, non-login `-c`) so project PATH
@@ -6453,6 +6468,7 @@ fn oom_note_suffix(oom_delta: Option<u64>) -> String {
 fn render_verify_output(output: &ProcessOutput, max_bytes: usize, exit_ok: bool) -> (String, bool) {
     let (raw_stdout, raw_stderr) = (captured_text(&output.stdout), captured_text(&output.stderr));
     let (dist_stdout, dist_stderr) = (distill_process_text(&raw_stdout, exit_ok), distill_process_text(&raw_stderr, exit_ok));
+    let (stdout_distilled, stderr_distilled) = (matches!(dist_stdout, Cow::Owned(_)), matches!(dist_stderr, Cow::Owned(_)));
     let (stdout, stderr) = (dist_stdout.as_ref(), dist_stderr.as_ref());
     let (label, stderr) = match (stderr.trim().is_empty(), stdout.is_empty()) {
         (true, _) => ("", ""),
@@ -6469,7 +6485,8 @@ fn render_verify_output(output: &ProcessOutput, max_bytes: usize, exit_ok: bool)
             combined.push_str(label);
             combined.push_str(stderr);
         }
-        return if combined.trim().is_empty() { ("(no output)".into(), false) } else { (combined, false) };
+        let reported_truncated = stdout_distilled || stderr_distilled;
+        return if combined.trim().is_empty() { ("(no output)".into(), reported_truncated) } else { (combined, reported_truncated) };
     }
     let notice_mid = truncation_notice(output.log_path.as_ref(), true);
     let notice_start = truncation_notice(output.log_path.as_ref(), false);
@@ -14005,13 +14022,14 @@ E: Unable to locate package nonexistent\n";
         let edit_overwrite = PreparedEdit {
             path: missing_src.clone(),
             rel: "src/already_gone.rs".into(),
-            #[cfg(unix)]
             file_id: None,
+            old_mode: None,
             kind: PreparedKind::Move {
                 dest: existing_dest.clone(),
                 dest_rel: "src/existing_dest.rs".into(),
                 dest_existed: true,
                 dest_old_bytes: Some(b"original dest\n".to_vec()),
+                dest_old_mode: None,
             },
             existed: true,
             old: "src\n".into(),
@@ -14030,13 +14048,14 @@ E: Unable to locate package nonexistent\n";
         let edit_new = PreparedEdit {
             path: missing_src,
             rel: "src/already_gone.rs".into(),
-            #[cfg(unix)]
             file_id: None,
+            old_mode: None,
             kind: PreparedKind::Move {
                 dest: new_dest.clone(),
                 dest_rel: "src/new_dest.rs".into(),
                 dest_existed: false,
                 dest_old_bytes: None,
+                dest_old_mode: None,
             },
             existed: true,
             old: "src\n".into(),
@@ -14154,6 +14173,98 @@ diff --git a/src/doc.txt b/src/doc.txt
         assert!(!r2.ok && r2.output.contains("duplicate target in patch"), "{}", r2.output);
         assert!(root.join("src/x.rs").exists());
         assert_eq!(std::fs::read_to_string(root.join("src/dest.rs")).unwrap(), "const D: i32 = 1;\n");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unified_deletion_patch_verifies_hunks_and_distillation_marks_truncated() {
+        let root = temp_project();
+        std::fs::write(root.join("src/drop.txt"), "newer line 1\nnewer line 2\n").unwrap();
+        let stale_del = "\
+--- a/src/drop.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-old line 1
+-old line 2
+";
+        let r_stale = edit_file(&root, &json!({"patch": stale_del}));
+        assert!(!r_stale.ok, "stale unified deletion must fail");
+        assert_eq!(std::fs::read_to_string(root.join("src/drop.txt")).unwrap(), "newer line 1\nnewer line 2\n");
+
+        let partial_del = "\
+--- a/src/drop.txt
++++ /dev/null
+@@ -1,1 +0,0 @@
+-newer line 1
+";
+        let r_partial = edit_file(&root, &json!({"patch": partial_del}));
+        assert!(!r_partial.ok && r_partial.output.contains("entire file"), "{}", r_partial.output);
+        assert!(root.join("src/drop.txt").exists());
+
+        let exact_del = "\
+--- a/src/drop.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-newer line 1
+-newer line 2
+";
+        let r_ok = edit_file(&root, &json!({"patch": exact_del}));
+        assert!(r_ok.ok, "{}", r_ok.output);
+        assert!(!root.join("src/drop.txt").exists());
+
+        // Distillation dropping lines must report `truncated = true` even when distilled text fits max_bytes.
+        let passing: String = (0..120).map(|i| format!("   Compiling crate_{i:03} v0.1.0 (/workspace/crate_{i:03})\n")).collect();
+        let proc_out = rendered_output(
+            stream(passing.len() as u64, passing.as_bytes(), &[]),
+            stream(0, &[], &[]),
+            None,
+            false,
+        );
+        let (rendered_bash, bash_trunc) = render_process_output(&proc_out, 16_384);
+        assert!(bash_trunc, "distilled bash output must report process_truncated=true: {rendered_bash}");
+        assert!(rendered_bash.contains("passing/build lines collapsed"), "{rendered_bash}");
+        let (rendered_verify, verify_trunc) = render_verify_output(&proc_out, 16_384, true);
+        assert!(verify_trunc, "distilled verify output must report truncated=true: {rendered_verify}");
+        assert!(rendered_verify.contains("passing/build lines collapsed"), "{rendered_verify}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_move_and_rollback_preserve_executable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_project();
+        let src = root.join("src/run.sh");
+        std::fs::write(&src, "#!/bin/sh\necho old\n").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mv = "*** Begin Patch\n*** Update File: src/run.sh\n*** Move to: src/run2.sh\n@@\n-echo old\n+echo new\n*** End Patch\n";
+        let res = edit_file(&root, &json!({"patch": mv}));
+        assert!(res.ok, "{}", res.output);
+        let dest = root.join("src/run2.sh");
+        assert!(!src.exists() && dest.exists());
+        assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // Rollback of delete restores original executable mode.
+        let del_edit = PreparedEdit {
+            path: dest.clone(),
+            rel: "src/run2.sh".into(),
+            file_id: None,
+            old_mode: Some(0o755),
+            kind: PreparedKind::Delete,
+            existed: true,
+            old: "#!/bin/sh\necho new\n".into(),
+            old_bytes: Some(b"#!/bin/sh\necho new\n".to_vec()),
+            new: String::new(),
+            normalized_any: false,
+            noops: Vec::new(),
+            total: 1,
+        };
+        std::fs::remove_file(&dest).unwrap();
+        let _ = rollback_prepared_edits(&[del_edit], &[Vec::new()], "boom".into());
+        assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o755);
 
         let _ = std::fs::remove_dir_all(root);
     }

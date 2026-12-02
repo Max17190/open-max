@@ -53,8 +53,6 @@ const VENDOR: &str = ".git node_modules .venv venv __pycache__ target .pnpm-stor
 const MUTATE: &str = "rm mv cp mkdir touch chmod chown ln tee patch";
 const PASSIVE: &str =
     "ls pwd cat head tail echo printf wc stat file which whoami id date true cd tree find";
-const PIPE_FEEDER: &str = "echo printf cat head tail seq";
-const LOOKUP_PROBE: &str = "grep egrep fgrep rg pgrep test [ diff";
 
 fn has_word(list: &str, w: &str) -> bool {
     list.split(' ').any(|x| x == w)
@@ -1160,31 +1158,10 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
                     verified = true;
                 }
             } else {
-                if seg_mut {
-                    return BashEffect {
-                        mutated,
-                        verified_after_last_mutation: false,
-                    };
-                }
-                let Some((last, upstream)) = stages.split_last() else {
-                    return BashEffect {
-                        mutated,
-                        verified_after_last_mutation: false,
-                    };
+                return BashEffect {
+                    mutated,
+                    verified_after_last_mutation: false,
                 };
-                let feeders_ok = upstream.iter().all(|st| {
-                    let t = stage_command_tokens(st);
-                    has_word(PIPE_FEEDER, stage_cmd_and_args(&t).0)
-                });
-                let last_active = !is_non_verifying_stage(&stage_command_tokens(last));
-                if feeders_ok && last_active {
-                    verified = true;
-                } else {
-                    return BashEffect {
-                        mutated,
-                        verified_after_last_mutation: false,
-                    };
-                }
             }
         }
     }
@@ -1202,30 +1179,6 @@ fn is_mutating_bash(cmd: &str) -> bool {
 
 fn is_unmasked_verification_bash(cmd: &str) -> bool {
     analyze_bash_command(cmd).verified_after_last_mutation
-}
-
-fn is_passive_lookup_bash(cmd: &str) -> bool {
-    let Some(stripped) = strip_shell_literals(cmd) else {
-        return false;
-    };
-    if stripped.contains("$(") || stripped.contains('`') {
-        return false;
-    }
-    let stages = split_shell_stages(&stripped);
-    if stages.is_empty() || stages.iter().any(|st| is_stage_mutating(st)) {
-        return false;
-    }
-    let mut has_probe = false;
-    for st in stages {
-        let tokens = stage_command_tokens(st);
-        let (base, _) = stage_cmd_and_args(&tokens);
-        if has_word(LOOKUP_PROBE, base) {
-            has_probe = true;
-        } else if !is_passive_stage(&tokens) && base != "set" {
-            return false;
-        }
-    }
-    has_probe
 }
 
 fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAudit {
@@ -1265,22 +1218,16 @@ fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAu
                         }
                     }
                     "bash" => {
-                        let cmds = if !args["commands"].is_null() {
-                            tools::parse_bash_commands(&args).unwrap_or_default()
-                        } else {
-                            args["command"]
-                                .as_str()
-                                .map_or_else(Vec::new, |s| vec![s.into()])
-                        };
                         if !ok {
-                            let passive_probe_miss = ver
-                                && parse_exit_code(false, out) == Some(1)
-                                && !cmds.is_empty()
-                                && cmds.iter().all(|c| is_passive_lookup_bash(c));
-                            if !passive_probe_miss {
-                                (ver, unres) = (false, true);
-                            }
+                            (ver, unres) = (false, true);
                         } else {
+                            let cmds = if !args["commands"].is_null() {
+                                tools::parse_bash_commands(&args).unwrap_or_default()
+                            } else {
+                                args["command"]
+                                    .as_str()
+                                    .map_or_else(Vec::new, |s| vec![s.into()])
+                            };
                             for c in &cmds {
                                 let eff = analyze_bash_command(c);
                                 if eff.mutated {
@@ -2041,6 +1988,7 @@ impl Drop for SettingsGuard<'_> {
 struct RecordedCmd {
     id: usize,
     command: String,
+    cwd: Option<PathBuf>,
     ok: bool,
     exit_code: Option<i32>,
     output_tail: String,
@@ -2057,8 +2005,23 @@ fn parse_exit_code(ok: bool, out: &str) -> Option<i32> {
         .ok()
 }
 
-fn collect_checker_commands(events_log: &str) -> Vec<RecordedCmd> {
+fn parse_bash_cwd_note(out: &str, root_canon: &Path) -> Option<Option<PathBuf>> {
+    const PREFIX: &str = "[bash cwd: ";
+    const SUFFIX: &str = "; file tools resolve relative to project root]";
+    let last = out.rsplit('\n').next()?;
+    let raw = last.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let resolved = root_canon.join(raw);
+    let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
+    Some((canon != root_canon).then_some(canon))
+}
+
+fn collect_checker_commands(events_log: &str, project: &Path) -> Vec<RecordedCmd> {
+    let root_canon = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     let (mut pending, mut next_id, mut out) = (HashMap::new(), 1usize, Vec::new());
+    let mut active_cwd: Option<PathBuf> = None;
     for ev in events_log
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -2085,9 +2048,14 @@ fn collect_checker_commands(events_log: &str) -> Vec<RecordedCmd> {
                     ev["ok"].as_bool().unwrap_or(false),
                     ev["output"].as_str().unwrap_or(""),
                 );
+                let cwd = active_cwd.clone();
+                if let Some(next_cwd) = parse_bash_cwd_note(txt, &root_canon) {
+                    active_cwd = next_cwd;
+                }
                 out.push(RecordedCmd {
                     id,
                     command,
+                    cwd,
                     ok,
                     exit_code: parse_exit_code(ok, txt),
                     output_tail: trim_tail(txt, 1_500),
@@ -2207,6 +2175,7 @@ async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>, cap:
 
 async fn rerun_cmd(
     p: &Path,
+    cwd: Option<&Path>,
     command: &str,
     mark: &ProcMark,
     q: &Notify,
@@ -2219,7 +2188,9 @@ async fn rerun_cmd(
     };
     let held = mark.hold();
     let mut cmd = tokio::process::Command::new(sh);
-    cmd.args(["-c", command]).current_dir(p).kill_on_drop(true);
+    cmd.args(["-c", command])
+        .current_dir(cwd.unwrap_or(p))
+        .kill_on_drop(true);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2298,8 +2269,12 @@ fn format_handback_prompt(objs: &[(RecordedCmd, String)]) -> String {
             .exit_code
             .map_or_else(|| "non-zero".into(), |e| format!("exit {e}"));
         let (n, id, cmd, tail) = (i + 1, c.id, c.command.trim(), c.output_tail.trim_end());
+        let dir_line = c
+            .cwd
+            .as_ref()
+            .map_or_else(String::new, |d| format!("Directory: `{}`\n", d.display()));
         msg.push_str(&format!(
-            "\n{n}. [CMD_{id}] ({st}): {reason}\nCommand: `{cmd}`\nOutput:\n```\n{tail}\n```\n"
+            "\n{n}. [CMD_{id}] ({st}): {reason}\n{dir_line}Command: `{cmd}`\nOutput:\n```\n{tail}\n```\n"
         ));
     }
     msg.push_str("\nFix the root cause directly and re-run each failing command to confirm exit 0 before stopping.");
@@ -2608,7 +2583,7 @@ async fn run_inner(
             .unwrap_or_default();
         verify_objections(
             &parse_cmd_objections(&reply),
-            &collect_checker_commands(&read_events(&core, sid)),
+            &collect_checker_commands(&read_events(&core, sid), &project),
         )
     });
     if !fixed.is_empty() && !verified.is_empty() {
@@ -2616,7 +2591,14 @@ async fn run_inner(
         for (mut cmd, reason) in verified {
             let ok = allowed(&core, &project, &author, &cmd.command, &cmark, &args.quit).await;
             let res = if ok {
-                rerun_cmd(&project, &cmd.command, &cmark, &args.quit).await
+                rerun_cmd(
+                    &project,
+                    cmd.cwd.as_deref(),
+                    &cmd.command,
+                    &cmark,
+                    &args.quit,
+                )
+                .await
             } else {
                 None
             };
@@ -2706,7 +2688,7 @@ async fn run_inner(
     if hb_code == 0 || hb_code == 4 {
         for (c, _) in &verified {
             let ok = allowed(&core, &project, &author, &c.command, &cmark, &args.quit).await
-                && rerun_cmd(&project, &c.command, &cmark, &args.quit)
+                && rerun_cmd(&project, c.cwd.as_deref(), &c.command, &cmark, &args.quit)
                     .await
                     .is_some_and(|(p, _, _)| p);
             let m = cmark.clone();
@@ -3101,7 +3083,7 @@ mod tests {
             json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1\nmissing two"}),
             json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
         ]);
-        let cmds = collect_checker_commands(&log);
+        let cmds = collect_checker_commands(&log, Path::new("."));
         assert_eq!(cmds.len(), 2);
         assert_eq!(
             (cmds[0].id, cmds[0].ok, cmds[0].exit_code),
@@ -3112,6 +3094,32 @@ mod tests {
             (2, false, Some(1))
         );
         assert!(cmds[1].output_tail.contains("missing two"));
+    }
+
+    #[test]
+    fn collect_checker_commands_tracks_persistent_bash_cwd() {
+        let dir = temp_dir("checker-cwd");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let root_canon = fs::canonicalize(&dir).unwrap();
+        let sub_canon = fs::canonicalize(&sub).unwrap();
+        let log = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "cd sub"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "\n[bash cwd: sub; file tools resolve relative to project root]"}),
+            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "python3 check.py"}}),
+            json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1\nassertion failed"}),
+            json!({"type": "tool_start", "call_id": "b3", "name": "bash", "args": {"command": "cd .."}}),
+            json!({"type": "tool_end", "call_id": "b3", "ok": true, "output": format!("\n[bash cwd: {}; file tools resolve relative to project root]", root_canon.display())}),
+            json!({"type": "tool_start", "call_id": "b4", "name": "bash", "args": {"command": "pwd"}}),
+            json!({"type": "tool_end", "call_id": "b4", "ok": true, "output": root_canon.display().to_string()}),
+        ]);
+        let cmds = collect_checker_commands(&log, &dir);
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds[0].cwd, None);
+        assert_eq!(cmds[1].cwd.as_deref(), Some(sub_canon.as_path()));
+        assert_eq!(cmds[2].cwd.as_deref(), Some(sub_canon.as_path()));
+        assert_eq!(cmds[3].cwd, None);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3147,6 +3155,7 @@ mod tests {
             RecordedCmd {
                 id: 1,
                 command: "true".into(),
+                cwd: None,
                 ok: true,
                 exit_code: Some(0),
                 output_tail: String::new(),
@@ -3154,6 +3163,7 @@ mod tests {
             RecordedCmd {
                 id: 2,
                 command: "false".into(),
+                cwd: None,
                 ok: false,
                 exit_code: Some(1),
                 output_tail: "bad".into(),
@@ -3189,6 +3199,7 @@ mod tests {
             .map(|id| RecordedCmd {
                 id,
                 command: format!("fail-{id}"),
+                cwd: None,
                 ok: false,
                 exit_code: Some(1),
                 output_tail: String::new(),
@@ -3488,6 +3499,7 @@ mod tests {
             RecordedCmd {
                 id: 2,
                 command: "grep -q two out.txt".into(),
+                cwd: None,
                 ok: false,
                 exit_code: Some(1),
                 output_tail: "one".into(),
@@ -3571,6 +3583,7 @@ mod tests {
         let cmds = vec![RecordedCmd {
             id: 1,
             command: "   ".into(),
+            cwd: None,
             ok: false,
             exit_code: Some(1),
             output_tail: String::new(),
@@ -3620,14 +3633,23 @@ mod tests {
     #[tokio::test]
     async fn rerun_cmd_captures_pass_and_fail_exit_codes() {
         let dir = temp_dir("rerun");
+        let sub = dir.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("local.txt"), "from_nested\n").unwrap();
         let quit = Notify::new();
         let mark = ProcMark::new("test-rerun".into(), dir.join(".rerun.mark"));
-        let (ok, code, out) = rerun_cmd(&dir, "echo hi_ok", &mark, &quit).await.unwrap();
+        let (ok, code, out) = rerun_cmd(&dir, None, "echo hi_ok", &mark, &quit)
+            .await
+            .unwrap();
         assert!(ok && code == Some(0) && out.contains("hi_ok"));
-        let (ok2, code2, out2) = rerun_cmd(&dir, "echo fail_msg >&2; exit 7", &mark, &quit)
+        let (ok2, code2, out2) = rerun_cmd(&dir, None, "echo fail_msg >&2; exit 7", &mark, &quit)
             .await
             .unwrap();
         assert!(!ok2 && code2 == Some(7) && out2.contains("fail_msg"));
+        let (ok3, code3, out3) = rerun_cmd(&dir, Some(&sub), "cat local.txt", &mark, &quit)
+            .await
+            .unwrap();
+        assert!(ok3 && code3 == Some(0) && out3.contains("from_nested"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3737,14 +3759,11 @@ mod tests {
         assert!(is_unmasked_verification_bash(tmp_script));
         assert!(!is_unmasked_verification_bash("cat > /tmp/check.py <<'EOF'\nassert 1 == 1\nEOF"));
 
-        // 6. Passive data-feeding pipes & here-strings into active verification binaries.
+        // 6. Here-strings and `pipefail`-protected pipes into active verification binaries.
         for valid_pipe in [
-            "echo '(+ 7 8)' | python3 interp.py",
-            "printf '1\\n2\\n' | ./solver",
-            "cat sample.in | python3 solve.py",
-            "head -n 10 data.csv | python3 validate.py",
-            "tail -n 5 data.csv | python3 validate.py",
             "python3 interp.py <<< '(+ 7 8)'",
+            "set -o pipefail && echo '(+ 7 8)' | python3 interp.py",
+            "set -o pipefail && cat sample.in | python3 solve.py",
             "set -o pipefail && echo '(+ 7 8)' | python3 interp.py | grep 15",
             "set -o pipefail && pytest 2>&1 | tee /tmp/test.log",
         ] {
@@ -3768,6 +3787,9 @@ mod tests {
             "echo \"$(cargo test)\"",
             "echo \"`cargo test`\"",
             "cat <<EOF\n$(cargo test)\nEOF",
+            "echo '(+ 7 8)' | python3 interp.py",
+            "cat missing.in | python3 solve.py",
+            "head -n 10 data.csv | python3 validate.py",
             "echo '(+ 7 8)' | python3 interp.py | grep 15",
             "echo hi | cat",
             "cat out.txt | head -n 5",
@@ -3833,8 +3855,8 @@ mod tests {
         ]);
         assert!(evaluate_clean_skip(&with_read_miss, true).can_skip());
 
-        // 8b. Passive exit-1 lookup probes (`grep`/`rg`/`pgrep`/`test`/`diff`) after passing verify
-        // do not wipe `ver` or poison `unres`.
+        // 8b. Non-zero shell checks (`grep`/`rg`/`pgrep`/`test`/`diff`) after passing verify
+        // stay unresolved so failed assertions cannot skip second-look.
         for probe in [
             "grep -rn \"TODO\" src/",
             "rg \"FIXME\" src/",
@@ -3853,8 +3875,8 @@ mod tests {
                 json!({"type": "done", "stop_reason": "stop"}),
             ]);
             assert!(
-                evaluate_clean_skip(&log, true).can_skip(),
-                "exit-1 passive probe after verify must keep clean_skip: {probe}"
+                !evaluate_clean_skip(&log, true).can_skip(),
+                "exit-1 shell check after verify must not skip clean_skip: {probe}"
             );
         }
 
