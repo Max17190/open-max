@@ -5020,9 +5020,33 @@ fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
     outcome
 }
 
+fn restore_regular(path: &Path, rel: &str, bytes: &[u8], old_mode: Option<u32>) -> bool {
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if m.file_type().is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let cur = m.permissions().mode();
+                if cur & 0o200 == 0 {
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(cur | 0o200));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = m.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
+                }
+            }
+        }
+    }
+    write_regular(path, rel, bytes).is_ok() && restore_file_mode(path, old_mode)
+}
+
 fn restore_move_dest(dest: &Path, dest_rel: &str, existed: bool, old_bytes: Option<&[u8]>, old_mode: Option<u32>) -> bool {
     if existed {
-        old_bytes.is_some_and(|b| write_regular(dest, dest_rel, b).is_ok() && restore_file_mode(dest, old_mode))
+        old_bytes.is_some_and(|b| restore_regular(dest, dest_rel, b, old_mode))
     } else {
         std::fs::remove_file(dest).is_ok()
     }
@@ -5059,9 +5083,9 @@ fn apply_prepared_edit(root: &Path, edit: &PreparedEdit, allow_outside_root: boo
                     .map_err(|e| format!("cannot remove {} after moving to {dest_rel}: {e}", edit.rel))
             };
             if let Err(e) = step {
-                let _ = restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref(), *dest_old_mode);
+                let restored = restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref(), *dest_old_mode);
                 for dir in &dirs { let _ = std::fs::remove_dir(dir); }
-                return Err(e);
+                return Err(if restored { e } else { format!("{e}; rollback failed for: {dest_rel}") });
             }
             Ok(dirs)
         }
@@ -5163,14 +5187,13 @@ fn rollback_prepared_edits(written: &[PreparedEdit], created_dirs: &[Vec<PathBuf
         let restored = match &p.kind {
             PreparedKind::Edit | PreparedKind::Write | PreparedKind::Delete => {
                 if p.existed {
-                    write_regular(&p.path, &p.rel, bytes).is_ok() && restore_file_mode(&p.path, p.old_mode)
+                    restore_regular(&p.path, &p.rel, bytes, p.old_mode)
                 } else {
                     std::fs::remove_file(&p.path).is_ok()
                 }
             }
             PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes, dest_old_mode } => {
-                write_regular(&p.path, &p.rel, bytes).is_ok()
-                    && restore_file_mode(&p.path, p.old_mode)
+                restore_regular(&p.path, &p.rel, bytes, p.old_mode)
                     && restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref(), *dest_old_mode)
             }
         };
@@ -14265,6 +14288,35 @@ diff --git a/src/doc.txt b/src/doc.txt
         std::fs::remove_file(&dest).unwrap();
         let _ = rollback_prepared_edits(&[del_edit], &[Vec::new()], "boom".into());
         assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // Moving a read-only (0o444) source over an existing writable (0o644) dest rolls back cleanly on remove failure.
+        let ro_dest = root.join("src/existing.txt");
+        std::fs::write(&ro_dest, "original\n").unwrap();
+        std::fs::set_permissions(&ro_dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let ro_move = PreparedEdit {
+            path: root.join("src/missing_ro_src.txt"),
+            rel: "src/missing_ro_src.txt".into(),
+            file_id: None,
+            old_mode: Some(0o444),
+            kind: PreparedKind::Move {
+                dest: ro_dest.clone(),
+                dest_rel: "src/existing.txt".into(),
+                dest_existed: true,
+                dest_old_bytes: Some(b"original\n".to_vec()),
+                dest_old_mode: Some(0o644),
+            },
+            existed: true,
+            old: "ro\n".into(),
+            old_bytes: Some(b"ro\n".to_vec()),
+            new: "overwritten\n".into(),
+            normalized_any: false,
+            noops: Vec::new(),
+            total: 1,
+        };
+        let err = apply_prepared_edit(&root, &ro_move, false).unwrap_err();
+        assert!(!err.contains("rollback failed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&ro_dest).unwrap(), "original\n");
+        assert_eq!(std::fs::metadata(&ro_dest).unwrap().permissions().mode() & 0o777, 0o644);
 
         let _ = std::fs::remove_dir_all(root);
     }
