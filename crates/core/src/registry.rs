@@ -525,6 +525,8 @@ impl Registry {
         self.frozen_memory_rows = sent.frozen_memory_rows.clone();
         *self.background.detached.get_mut().unwrap_or_else(|e| e.into_inner()) =
             execution::track_detached(&sent.background.detached, &[]);
+        *self.background.bash_cwd.get_mut().unwrap_or_else(|e| e.into_inner()) =
+            sent.background.bash_cwd.lock().unwrap_or_else(|e| e.into_inner()).clone();
     }
 
     /// A registry with built-ins only: the shape a session without a

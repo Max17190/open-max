@@ -829,6 +829,9 @@ async fn run_loop(
         );
     }
     let mut closing = ClosingCheck::new(project_root);
+    if let Some(p) = guard.messages().iter().rev().find(|m| m.role == "user" && !m.harness_note).and_then(|m| m.content.as_deref()) {
+        closing.observe_prompt(p);
+    }
     // Tracks unchanged text-only `read_file` calls in the active context window;
     // cleared on compaction cuts and invalidated on writes/edits or non-inspect bash.
     let mut read_cache = tools::ReadCache::with_caps(project_root, caps);
@@ -1895,6 +1898,9 @@ async fn run_loop(
         }
 
         if closing.end_round(batch_executed) {
+            if let Some(hint) = closing.take_loop_hint() {
+                append_and_emit_note(core, session_id, guard.messages(), &hint);
+            }
             epoch.observe_round(guard.messages(), factor, &estimate);
         }
         let paced = settings

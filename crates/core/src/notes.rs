@@ -435,7 +435,6 @@ fn no_falsify_from_env() -> bool {
     std::env::var("OPENMAX_NO_FALSIFY").ok().as_deref() == Some("1")
 }
 
-#[allow(dead_code)] // Called by ClosingCheck::observe_prompt (wired in agent.rs during merge).
 mod prompt_deliverables {
     use super::{is_meta, is_outside_meta, is_scratch};
     use std::path::{Path, PathBuf};
@@ -1231,7 +1230,6 @@ impl<'a> ClosingCheck<'a> {
         }
     }
 
-    #[allow(dead_code)] // Wired in agent.rs during merge.
     pub(crate) fn observe_prompt(&mut self, prompt: &str) {
         let mut seen: HashSet<PathBuf> = self
             .st
@@ -1250,7 +1248,6 @@ impl<'a> ClosingCheck<'a> {
         }
     }
 
-    #[allow(dead_code)] // Wired in agent.rs during merge.
     pub(crate) fn take_loop_hint(&mut self) -> Option<String> {
         let (path, count) = self
             .st
