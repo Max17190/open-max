@@ -316,15 +316,18 @@ and the run that writes a key already uses it.
   warns while such a connection runs at the default. To let cut replies be
   raised up to the model's longest reply, set `max_tokens` on the model's
   providers.json entry to it; when `max_tokens` is at its default in
-  settings.json, the first ask starts up to 12,288 at `low` or `medium` and up
-  to 24,576 at `high`, `xhigh`, or `max` effort within that ceiling
-  while keeping the 4096 reserve as the refusal fallback floor (consecutive
-  pure-thought cuts escalate immediately — 12,288 to 24,576 to 49,152 at
-  `low`/`medium`, and 24,576 to 49,152 at `high`/`xhigh`/`max` — and evict
-  circular reasoning once cumulative pure-thought spend reaches 49,152 tokens
-  across two or more cuts, returning to the effort's base ask once a reply
-  completes, while cut tool calls and cut text still receive four-times room up
-  to the ceiling). To raise every request's first ask regardless of
+  settings.json, the first ask starts at a non-sticky 4,096-token soft
+  checkpoint at `low`, `medium`, `high`, `xhigh`, or `max` effort within that
+  ceiling while keeping the 4096 reserve as the refusal fallback floor
+  (pure-thought cut #1 holds 4,096 with a brief-thinking nudge, cuts #2/#3
+  escalate progressively from 4,096 to 8,192 to 16,384, and circular reasoning
+  is evicted once cumulative pure-thought spend reaches 28,672 tokens across
+  two or more cuts with two evicted recovery retries up to 32,768 within the
+  ceiling; every uncut reply snaps straight back to 4,096, while a cut streamed
+  tool call gets one four-times room retry — 16,384 — before falling back to
+  split advice if cut again, and cut text or dropped/unseen replies get 16,384
+  and double up to the ceiling before snapping back). To raise every request's
+  first ask regardless of
   effort, set it in settings.json: the input budget holds back at most the
   larger of 4096 and an eighth of the window for it, and a request asks for
   more only when its prompt leaves the room. A 4096 counts as chosen only on

@@ -318,7 +318,7 @@ async fn custom_endpoint_rejections_keep_the_backend_error_without_changing_effo
 }
 
 #[tokio::test]
-async fn high_effort_raises_default_first_ask_and_falls_back_to_reserve_on_refusal() {
+async fn soft_checkpoint_4k_starts_all_efforts_at_4k_and_falls_back_on_refusal() {
     use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
 
     let sse_ok = (
@@ -330,19 +330,28 @@ async fn high_effort_raises_default_first_ask_and_falls_back_to_reserve_on_refus
             json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
         ),
     );
+    let cut_call_4k = (
+        200u16,
+        "application/json",
+        json!({
+            "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"a.txt\",\"content\":\"cut"}}]}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 4_096}
+        })
+        .to_string(),
+    );
     let refused = (
         400u16,
         "application/json",
         json!({"error":{"message":"max_tokens exceeds server limit"}}).to_string(),
     );
 
-    let run_case = |effort: Option<&'static str>, replies: Vec<(u16, &'static str, String)>| async move {
+    let run_case = |effort: Option<&'static str>, max_tokens: usize, replies: Vec<(u16, &'static str, String)>| async move {
         let (url, requests) = common::recording_http_script(replies).await;
         let scratch = Scratch::new();
         let (data, project) = (scratch.0.join("data"), scratch.0.join("project"));
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&project).unwrap();
-        let mut settings = json!({"provider": "fixture", "model": "m", "max_tokens": 4096});
+        let mut settings = json!({"provider": "fixture", "model": "m", "max_tokens": max_tokens});
         if let Some(level) = effort {
             settings["reasoning_effort"] = json!(level);
         }
@@ -362,30 +371,27 @@ async fn high_effort_raises_default_first_ask_and_falls_back_to_reserve_on_refus
         (limits, events)
     };
 
-    // High/Max open at 24,576; Medium and Low stay at 12,288; Minimal/unset stay at 4096; a 400 refusal falls back to 4096.
-    let (high_limits, high_events) = run_case(Some("high"), vec![sse_ok.clone()]).await;
-    assert_eq!(high_limits, vec![24_576]);
-    assert!(high_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    // Unpinned efforts (low, medium, high, xhigh, max, minimal) all open at the 4,096 soft checkpoint.
+    for effort in [Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max"), Some("minimal"), None] {
+        let (limits, events) = run_case(effort, 4_096, vec![sse_ok.clone()]).await;
+        assert_eq!(limits, vec![4_096], "{effort:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    }
 
-    let (med_limits, _) = run_case(Some("medium"), vec![sse_ok.clone()]).await;
-    assert_eq!(med_limits, vec![12_288]);
+    // Explicit user pin (settings.max_tokens != 4,096) is still respected.
+    let (pinned_limits, _) = run_case(Some("high"), 12_288, vec![sse_ok.clone()]).await;
+    assert_eq!(pinned_limits, vec![12_288]);
 
-    let (low_limits, _) = run_case(Some("low"), vec![sse_ok.clone()]).await;
-    assert_eq!(low_limits, vec![12_288]);
-
-    let (min_limits, _) = run_case(Some("minimal"), vec![sse_ok.clone()]).await;
-    assert_eq!(min_limits, vec![4096]);
-
-    let (low_fallback_limits, _) = run_case(Some("low"), vec![refused.clone(), sse_ok.clone()]).await;
-    assert_eq!(low_fallback_limits, vec![12_288, 4096]);
-
-    let (fallback_limits, fallback_events) = run_case(Some("max"), vec![refused, sse_ok]).await;
-    assert_eq!(fallback_limits, vec![24_576, 4096]);
-    assert!(fallback_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    // When a server refuses an escalated 16,384 retry with 400, Open Max falls back cleanly to 4,096.
+    for effort in [Some("low"), Some("max")] {
+        let (fallback_limits, fallback_events) = run_case(effort, 4_096, vec![cut_call_4k.clone(), refused.clone(), sse_ok.clone()]).await;
+        assert_eq!(fallback_limits, vec![4_096, 16_384, 4_096], "{effort:?}");
+        assert!(fallback_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    }
 }
 
 #[tokio::test]
-async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room() {
+async fn soft_checkpoint_4k_escalates_thoughts_gradually_and_gives_calls_full_room() {
     use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
 
     let json_reply = |body: Value| (200u16, "application/json", body.to_string());
@@ -428,92 +434,72 @@ async fn high_effort_caps_thought_raises_at_double_while_giving_calls_full_room(
         (limits, events)
     };
 
-    // High kept pure-thought cuts: opens at 24,576, cut #1 raises to 49,152 (keeping thought),
-    // cut #2 hits >= 49,152 cumulative -> evicts & stays capped at 49,152, cut #3 stays capped at 49,152, uncut snaps back to 24,576.
-    let (thought_limits, thought_events) = run("high", vec![
-        cut_thought(24_576),
-        cut_thought(49_152),
-        cut_thought(49_152),
-        ok_call.clone(),
-        done.clone(),
-    ]).await;
-    assert_eq!(thought_limits, vec![24_576, 49_152, 49_152, 49_152, 24_576]);
-    assert!(thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    // Low, Medium, and High kept pure-thought cuts:
+    // Cut #1 holds 4,096 ("think briefly, then act."); Cut #2 -> 8,192; Cut #3 -> 16,384;
+    // Cut #4 evicts at >= 28,672 cumulative and escalates to 32,768; uncut snaps straight back to 4,096.
+    for effort in ["low", "medium", "high"] {
+        let (thought_limits, thought_events) = run(effort, vec![
+            cut_thought(4_096),
+            cut_thought(4_096),
+            cut_thought(8_192),
+            cut_thought(16_384),
+            ok_call.clone(),
+            done.clone(),
+        ]).await;
+        assert_eq!(thought_limits, vec![4_096, 4_096, 8_192, 16_384, 32_768, 4_096], "{effort}");
+        let notes: Vec<&str> = thought_events.iter().filter_map(|e| match e {
+            AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:") => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(notes.len(), 4, "{effort}: {notes:?}");
+        assert!(notes[0].contains("max_tokens (4096) before any tool call; continue from where it stopped: think briefly, then act."), "{effort} cut #1: {}", notes[0]);
+        assert!(notes[1].contains("8192") && notes[1].contains("continue from where it stopped: think briefly, then act."), "{effort} cut #2: {}", notes[1]);
+        assert!(notes[2].contains("16384") && !notes[2].contains("circular thought was not retained"), "{effort} cut #3: {}", notes[2]);
+        assert!(notes[3].contains("circular thought was not retained") && notes[3].contains("32768"), "{effort} cut #4: {}", notes[3]);
+        assert!(thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
-    // Medium kept pure-thought cuts: cut #1 raises 12,288 -> 24,576 (keeping thought), cut #2 raises 24,576 -> 49,152 (keeping thought),
-    // cut #3 reaches >= 49,152 -> evicts & stays capped at 49,152, uncut snaps back to 12,288.
-    let (med_limits, med_events) = run("medium", vec![
-        cut_thought(12_288),
-        cut_thought(24_576),
-        cut_thought(49_152),
-        ok_call.clone(),
-        done.clone(),
-    ]).await;
-    assert_eq!(med_limits, vec![12_288, 24_576, 49_152, 49_152, 12_288]);
-    let med_notes: Vec<&str> = med_events.iter().filter_map(|e| match e {
-        AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:") => Some(text.as_str()),
-        _ => None,
-    }).collect();
-    assert_eq!(med_notes.len(), 3, "{med_notes:?}");
-    assert!(med_notes[0].contains("24576") && med_notes[0].contains("continue from where it stopped, then act."), "cut #1 raises calmly to 24,576: {}", med_notes[0]);
-    assert!(med_notes[1].contains("49152") && !med_notes[1].contains("circular thought was not retained"), "cut #2 raises to 49,152 while retaining thought: {}", med_notes[1]);
-    assert!(med_notes[2].contains("circular thought was not retained"), "cut #3 evicts at >= 49,152 cumulative: {}", med_notes[2]);
-    assert!(med_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+        // Cut tool call gets immediate 4x reply_room (16,384) on cut #1, then snaps back to 4,096 on uncut.
+        let (call_limits, call_events) = run(effort, vec![cut_call(4_096), ok_call.clone(), done.clone()]).await;
+        assert_eq!(call_limits, vec![4_096, 16_384, 4_096], "{effort}");
+        assert!(call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    }
 
-    // A cut tool call at High still receives full 4x reply_room (98,304) for one retry, then returns to 24,576.
-    let (call_limits, call_events) = run("high", vec![cut_call(24_576), ok_call.clone(), done.clone()]).await;
-    assert_eq!(call_limits, vec![24_576, 98_304, 24_576]);
-    assert!(call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
-
-    // Low opens at 12,288, escalates pure-thought cuts 12,288 -> 24,576 -> 49,152, gives cut tool calls 4x reply_room (49,152),
-    // and snaps back to 12,288 without latching.
-    let (low_thought_limits, low_thought_events) = run("low", vec![
-        cut_thought(12_288),
-        cut_thought(24_576),
-        cut_thought(49_152),
-        ok_call.clone(),
-        done.clone(),
-    ]).await;
-    assert_eq!(low_thought_limits, vec![12_288, 24_576, 49_152, 49_152, 12_288]);
-    assert!(low_thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
-
-    let (low_call_limits, low_call_events) = run("low", vec![cut_call(12_288), ok_call.clone(), done.clone()]).await;
-    assert_eq!(low_call_limits, vec![12_288, 49_152, 12_288]);
-    assert!(low_call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
-
-    // Switching from cut text (escalated to 131,072) to a kept cut pure thought clamps the next ask back to 49,152 (never 98k/131k).
+    // Non-thought cut text jumps to 16,384 on cut #1, doubles 32,768 -> 65,536 on cuts #2/#3;
+    // switching to a kept pure-thought cut clamps back to 32,768 (never 65k/131k), and uncut snaps back to 4,096.
     let cut_text = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "x".repeat(used as usize * 4)}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": 0}}
     }));
     let (mixed_limits, mixed_events) = run("high", vec![
-        cut_text(24_576),
-        cut_text(98_304),
-        cut_thought(131_072),
+        cut_text(4_096),
+        cut_text(16_384),
+        cut_text(32_768),
+        cut_thought(65_536),
         ok_call.clone(),
         done.clone(),
     ]).await;
-    assert_eq!(mixed_limits, vec![24_576, 98_304, 131_072, 49_152, 24_576]);
+    assert_eq!(mixed_limits, vec![4_096, 16_384, 32_768, 65_536, 32_768, 4_096]);
     assert!(mixed_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
     // Hidden reasoning (>70% reasoning tokens, no returned reasoning field) with a short saved text fragment
-    // escalates 24,576 -> 49,152 (never 98k), snaps back to 24,576 on uncut, and recovers cleanly.
+    // holds 4,096 on cut #1, escalates 8,192 -> 16,384 on cuts #2/#3, snaps back to 4,096 on uncut, and recovers cleanly.
     let cut_hidden_thought_with_text = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Checking..."}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": used.saturating_sub(10)}}
     }));
     let (hidden_limits, hidden_events) = run("high", vec![
-        cut_hidden_thought_with_text(24_576),
-        cut_hidden_thought_with_text(49_152),
+        cut_hidden_thought_with_text(4_096),
+        cut_hidden_thought_with_text(4_096),
+        cut_hidden_thought_with_text(8_192),
         ok_call,
         done,
     ]).await;
-    assert_eq!(hidden_limits, vec![24_576, 49_152, 49_152, 24_576]);
+    assert_eq!(hidden_limits, vec![4_096, 4_096, 8_192, 16_384, 4_096]);
     assert!(hidden_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }
 
 #[tokio::test]
-async fn high_effort_unkept_thought_escalates_twice_to_49k_with_honest_note() {
+async fn high_effort_unkept_thought_holds_4k_then_escalates_with_honest_note() {
     use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
 
     let sse = |ev: Value| (200u16, "text/event-stream", format!("data: {ev}\n\n"));
@@ -544,8 +530,9 @@ async fn high_effort_unkept_thought_escalates_twice_to_49k_with_honest_note() {
     }));
 
     let (url, requests) = common::recording_http_script(vec![
-        cut_unkept(24_576),
-        cut_unkept(49_152),
+        cut_unkept(4_096),
+        cut_unkept(4_096),
+        cut_unkept(8_192),
         ok_call,
         done,
     ]).await;
@@ -567,14 +554,15 @@ async fn high_effort_unkept_thought_escalates_twice_to_49k_with_honest_note() {
     let limits: Vec<u64> = requests.lock().unwrap().iter()
         .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_output_tokens"].as_u64().unwrap())
         .collect();
-    assert_eq!(limits, vec![24_576, 49_152, 49_152, 24_576]);
+    assert_eq!(limits, vec![4_096, 4_096, 8_192, 16_384, 4_096]);
     let notes: Vec<&str> = events.iter().filter_map(|e| match e {
         AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:") => Some(text.as_str()),
         _ => None,
     }).collect();
     assert_eq!(notes, vec![
-        "[reply cut: it reached max_tokens (24576) before any tool call and was not retained; the next reply may be up to 49152 tokens: skip long deliberation and act now.]",
-        "[reply cut: it reached max_tokens (49152) before any tool call and was not retained; skip long deliberation and act now.]",
+        "[reply cut: it reached max_tokens (4096) before any tool call and was not retained; skip long deliberation and act now.]",
+        "[reply cut: it reached max_tokens (4096) before any tool call and was not retained; the next reply may be up to 8192 tokens: skip long deliberation and act now.]",
+        "[reply cut: it reached max_tokens (8192) before any tool call and was not retained; the next reply may be up to 16384 tokens: skip long deliberation and act now.]",
     ]);
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }

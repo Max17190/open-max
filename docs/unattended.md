@@ -67,10 +67,16 @@ the window for a flat endpoint, pass `--context-tokens`.
 
 The longest reply on a model entry sets the ceiling for requests that need a
 longer reply. Where the connection sends a reply limit and `max_tokens` in
-`settings.json` stays at its default (`4096`), the first ask scales with
-reasoning effort within the ceiling: up to `4,096` tokens when effort is unset,
-`none`, or `minimal`, up to `12,288` at `low` or `medium`, and up to `24,576`
-at `high`, `xhigh`, or `max` (including on Responses and native Messages).
+`settings.json` stays at its default (`4096`), every request starts at up to
+`4,096` tokens within the ceiling (on Chat Completions, Responses, and native
+Messages). At `low`, `medium`, `high`, `xhigh`, or `max` effort that `4,096`
+limit is a non-sticky soft checkpoint: pure-thought cuts hold `4,096` once and
+escalate progressively (`8,192` -> `16,384` -> `32,768` after eviction at
+`28,672` cumulative tokens), a cut streamed tool call gets one `16,384` (4x)
+retry (falling back to split advice if cut again), cut text or dropped/unseen
+replies get `16,384` and double up to the ceiling, and every uncut turn snaps
+back to `4,096`. When effort is unset, `none`, or `minimal`, repeated cuts jump
+to `16,384` on the second cut and may keep the raised limit for the turn.
 For a fixed limit instead, set `max_tokens` in `settings.json` to a value
 other than `4096`. That pins both the first limit and the ceiling,
 within the model's maximum and the context window. Leave room for reasoning
@@ -175,8 +181,12 @@ must end by a fixed time.
 - `--effort <level>` selects reasoning effort (`default`, `none`, `minimal`,
   `low`, `medium`, `high`, `xhigh`, or `max`). Levels a route is known to
   refuse are rejected before any request is sent. When `max_tokens` stays at
-  its default, the first reply ask scales with effort (`12,288` at `low` and
-  `medium`, `24,576` at `high`, `xhigh`, or `max`).
+  its default, `low` through `max` start at a non-sticky `4,096`-token soft
+  checkpoint (pure-thought cuts hold once then step `8,192 -> 16,384 -> 32,768`
+  within the model ceiling, a cut streamed tool call gets one `16,384` retry
+  then split advice, and cut text/dropped replies double from `16,384` up to
+  the ceiling), snapping back to `4,096` on each uncut turn; unset, `none`, and
+  `minimal` keep the default sticky-raise behavior.
 - `--second-look` checks a single `-p` run in `auto` mode that exits 0. Open
   Max snapshots the workspace, runs a clean verification session against the
   prompt, diff, and final answer, restores the workspace, and reproduces each

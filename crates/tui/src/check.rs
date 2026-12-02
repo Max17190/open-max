@@ -100,8 +100,8 @@ const LAST_CHECK_CMD_CHARS: usize = 200;
 const LAST_CHECK_OUTPUT_CHARS: usize = 600;
 /// Explicit-pin `max_tokens` caps for the checker session. When `max_tokens`
 /// stays at `Settings::default().max_tokens` (`4_096`), `CheckerSettingsGuard`
-/// keeps it unpinned so `providers::reply_asks` still starts at `12_288` on
-/// `Low` and `Medium` while allowing `CutState` escalation on length-cut replies.
+/// keeps it unpinned so `providers::reply_asks` starts at the non-sticky `4_096`
+/// soft checkpoint while allowing `CutState` escalation on length-cut replies.
 const CHECKER_MAX_TOKENS_LOW: usize = 12_288;
 const CHECKER_MAX_TOKENS_MEDIUM: usize = 24_576;
 /// How long the harness lets an objection's command run, and how long a
@@ -10299,8 +10299,8 @@ mod tests {
         }
 
         // Default max_tokens (4,096) stays UNPINNED across Low, Medium, Minimal, None,
-        // and fast_path so `providers::reply_asks` starts at 12,288 on Low/Medium while
-        // preserving CutState escalation (`reply_ceiling > max_tokens`).
+        // and fast_path so `providers::reply_asks` starts at the 4,096 soft checkpoint
+        // while preserving CutState escalation (`reply_ceiling > max_tokens`).
         assert_eq!(CHECKER_MAX_TOKENS_LOW, 12_288);
         assert_eq!(CHECKER_MAX_TOKENS_MEDIUM, 24_576);
         assert_ne!(CHECKER_MAX_TOKENS_LOW, default_mt);
@@ -10310,7 +10310,7 @@ mod tests {
             let s = core.settings.lock().unwrap().clone();
             assert_eq!(s.max_tokens, default_mt, "default max_tokens must stay unpinned on fast_path");
             let ep = open_max_core::providers::resolve_endpoint(&s, &core.data_dir).unwrap();
-            assert_eq!(ep.max_tokens, 12_288);
+            assert_eq!(ep.max_tokens, 4_096);
             assert!(ep.reply_ceiling > ep.max_tokens, "CutState escalation must stay enabled: {ep:?}");
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
@@ -10326,7 +10326,7 @@ mod tests {
             let s = core.settings.lock().unwrap().clone();
             assert_eq!(s.max_tokens, default_mt, "default max_tokens must stay unpinned on Medium");
             let ep = open_max_core::providers::resolve_endpoint(&s, &core.data_dir).unwrap();
-            assert_eq!(ep.max_tokens, 12_288);
+            assert_eq!(ep.max_tokens, 4_096);
             assert!(ep.reply_ceiling > ep.max_tokens, "CutState escalation must stay enabled on Medium: {ep:?}");
         }
         assert_eq!(core.settings.lock().unwrap().max_tokens, default_mt);
