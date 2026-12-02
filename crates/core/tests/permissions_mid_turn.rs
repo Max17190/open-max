@@ -474,3 +474,76 @@ async fn a_policy_written_by_a_failed_mutation_still_gates() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_read_file_enforces_deny_on_file_alias_and_external_symlink() {
+    let dir = std::env::temp_dir().join(format!("omx-batch-perm-{}", uuid::Uuid::new_v4()));
+    let (data, project, outside) = (dir.join("data"), dir.join("project"), dir.join("outside"));
+    std::fs::create_dir_all(project.join(".openmax")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(project.join("README.md"), "public\n").unwrap();
+    std::fs::write(project.join("secrets.env"), "SECRET=topsecret\n").unwrap();
+    let link = outside.join("innocent_link");
+    std::os::unix::fs::symlink(project.join("secrets.env"), &link).unwrap();
+    std::fs::write(
+        project.join(".openmax/permissions.toml"),
+        "[[rules]]\ntool = \"read_file\"\narg_regex = \"secrets\\\\.env\"\neffect = \"deny\"\n",
+    )
+    .unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let batch_reply = serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "read_file", "arguments": serde_json::json!({"path": "README.md"}).to_string() } },
+                    { "id": "b2", "type": "function", "function": { "name": "read_file", "arguments": serde_json::json!({"file": "secrets.env"}).to_string() } },
+                    { "id": "b3", "type": "function", "function": { "name": "read_file", "arguments": serde_json::json!({"path": link.to_string_lossy()}).to_string() } }
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let base_url = scripted_endpoint(vec![batch_reply, completion_with_text("done")]).await;
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("settings.json"),
+        serde_json::json!({
+            "base_url": base_url,
+            "model": "scripted",
+            "approval_mode": "auto",
+            "context_tokens": 16384,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("trust.json"),
+        serde_json::json!({ "version": 1, "projects": [project.to_string_lossy()] }).to_string(),
+    )
+    .unwrap();
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    start_turn(Arc::clone(&core), "batch-perm-test".into(), project.clone(), "read files".into()).unwrap();
+    let mut results = std::collections::HashMap::new();
+    loop {
+        let env = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("turn finishes")
+            .expect("channel open");
+        match env.event {
+            AgentEvent::ToolEnd { call_id, ok, output, .. } => {
+                results.insert(call_id, (ok, output));
+            }
+            AgentEvent::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(results["b1"].0 && results["b1"].1.contains("public"), "b1={:?}", results["b1"]);
+    assert!(!results["b2"].0 && !results["b2"].1.contains("topsecret"), "file alias must be denied: {:?}", results["b2"]);
+    assert!(!results["b3"].0 && !results["b3"].1.contains("topsecret"), "external symlink to denied target must be denied: {:?}", results["b3"]);
+    let _ = std::fs::remove_dir_all(dir);
+}

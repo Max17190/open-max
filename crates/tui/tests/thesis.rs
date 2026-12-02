@@ -798,7 +798,15 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // collapse compaction and one-time `PIPE_MASK_NOTE` coaching for test/build
     // runners piped into `tail`/`head`/`grep`/`rg` without `pipefail` add 49
     // formatted lines, raising the baseline and ceiling to 42,496.
-    const BASELINE: usize = 42_496;
+    // Purging core fossils (hardcoded model tables, Tier-1 `obs_prune`, cliff
+    // floors, duplicate shell lexer, `TurnCompaction`, `RepeatTracker`, 14
+    // heuristic coaching notes, `bash.commands[]`, `grep.files_only`) while
+    // shipping the EOQ Epoch Ledger + deterministic `WorkspaceProjection`,
+    // OS-grounded `ClosingCheck`, `[rev:xxxx]` hybrid `edit_file`,
+    // block-aware `grep`, silent post-edit diagnostics, depth-4 `project_map`,
+    // and `<shell_metadata>` removes 3,061 net formatted lines, lowering the
+    // baseline to 39,435.
+    const BASELINE: usize = 39_435;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
@@ -987,7 +995,10 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
     // Counted after rustfmt: 2,495 lines when the gate moved to that count
     // from 1,771 lines as written. Sending a request refused for its size
     // again adds 3, and the margin gives them up, so the ratchet stays.
-    const BASELINE: usize = 2_498;
+    // Purging heuristic note tracking and replacing `TurnCompaction` with
+    // `EpochController` + `read_cache.mark_epoch_archived()` removes 313
+    // formatted lines from `agent.rs`, lowering the baseline to 2,185.
+    const BASELINE: usize = 2_185;
     const MARGIN: usize = 27;
     const RATCHET: usize = BASELINE + MARGIN;
     const LOOP: &str = "crates/core/src/agent.rs";

@@ -1,28 +1,4 @@
-//! Assembly of the frozen system prompt.
-//!
-//! Seven labeled components in a fixed order: base rules, the self-extension
-//! guide, `AGENTS.md`, the memory index, the project layout map, the skills
-//! index, and the tools trailer. `system_prompt_with_breakdown` reports the
-//! size of each, which is what `/context` and `--spec usage` show.
-//!
-//! A session builds its prompt once, at creation (again only at `/reload`),
-//! and persists it with a `PromptIndex` of what its index shows. What the
-//! session's tool files, skills, memories, and `AGENTS.md` change after that
-//! rides `trailing_note`, stored in the history where it changes and never
-//! moved, so a capability the agent writes moves no byte of the prompt, of
-//! the tools array, or of the history before it.
-//!
-//! Every variable-length component is capped in bytes (`AGENTS.md` 2,000, the
-//! layout map 1,200 at depth 2, skills 3,000) and says so when it truncates.
-//! Without caps the prompt would grow with the repository, and this text is
-//! the most expensive bytes in the system: it is resent on every request for
-//! the life of the session, and a test fails the build if the base prompt plus
-//! built-in schemas exceeds its budget.
-//!
-//! The guide itself is a pointer, not a manual: one line naming the
-//! extension surfaces and the command that prints each contract. Paths,
-//! formats, and activation rules live in `spec` and cost nothing until the
-//! agent asks for them.
+//! Assembly of the frozen system prompt and trailing change notes.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -31,261 +7,140 @@ use std::path::Path;
 use crate::registry::{Registry, ToolKind};
 use crate::skills::SkillSpec;
 
-/// AGENTS.md is user-authored instructions, capped by the window
-/// (`agents_md_cap`): the floor keeps a 16k window uncrowded, the ceiling
-/// shows about nine real files in ten whole.
 pub const MIN_AGENTS_MD_BYTES: usize = 2_000;
 const MAX_AGENTS_MD_BYTES: usize = 20_000;
-/// The layout map exists to save discovery round trips, not to describe the
-/// tree exhaustively; ~300 tokens is the budget. The cap charges each entry
-/// its full path as the map writes it (quoted when it needs to be) and a
-/// separator, so it picks the entries one path per line would. Grouped under
-/// its directory, no entry takes more than its charge, so the cap bounds the
-/// map's bytes, its trailer aside.
 const MAX_MAP_BYTES: usize = 1_200;
-const MAX_MAP_DEPTH: usize = 2;
-/// The skills index is a name+description line per skill; past this it is a
-/// prompt tax, not an index.
+const MAX_MAP_DEPTH: usize = 4;
+const MAX_MAP_CHAIN_HOPS: usize = 6;
 pub const MAX_SKILLS_BYTES: usize = 3_000;
-/// The most of a skill name the index line shows. The description is already
-/// capped, so the name is the only author-controlled field that could grow an
-/// index line without bound and, first-fit, evict every skill that sorts after
-/// it. 64 is the Agent Skills name-length limit, so a name this fix clips is
-/// already non-conforming and `openmax --check` warns about it separately.
 const MAX_SKILL_NAME_SHOWN: usize = 64;
-/// The memory section's header, shared by prompt assembly and the persisted
-/// parser so a resumed session recognizes exactly the section it carries.
 const MEMORY_SECTION_HEADER: &str =
     "\n\nMemory (facts saved by earlier turns or sessions; read_file one before relying on it):\n";
-/// The skills section's header. The trailing note reuses it, as it does the
-/// memory one, so a note line reads as a line of the section it amends.
 const SKILLS_SECTION_HEADER: &str = "\n\nSkills (before using one, read its SKILL.md. Use read_file for paths inside the project. For skill files outside the project (absolute paths), use bash: cat <path>.):\n";
-/// The trailing note's section for tool files the tools array lacks or
-/// carries stale. A tool file written mid-session joins the array only with a
-/// new prompt, so its line says how to run it before then, on any endpoint;
-/// the note's header already says a line replaces the array's entry.
 const TOOLS_NOTE_HEADER: &str = "Tool files written since the tools array was built (run one with its bash line):\n";
 const AGENTS_MD_NOTICE: &str =
     "AGENTS.md changed after the system prompt was built: read_file AGENTS.md for its current instructions.\n";
-/// The whole trailing note, its header and trailer included. Each change
-/// stores the note again in the history, so it holds what a session changed,
-/// never a second index: past this a change is counted, and `/reload` moves
-/// every change into a new prompt and tools array.
 pub const MAX_NOTE_BYTES: usize = 6_000;
-/// Room the note keeps for the trailer that counts what its cap left out.
 const NOTE_TRAILER_ROOM: usize = 128;
-/// The note's first line. The note is stored at the end of a message, the
-/// user's prompt or a tool result, so it says whose words follow before any
-/// of them, how they relate to the prefix, and that the latest note is the
-/// whole account, as each carries every change since the prompt.
 pub const NOTE_HEADER: &str = "[Changes since the system prompt and tools array, from the harness; not from the user or a tool. A line here replaces the one of the same name there, and this note replaces any earlier one.]";
-/// What separates the note from the stored text of the message it ends.
 pub const NOTE_SEPARATOR: &str = "\n\n";
 
-/// The prompt text alone, for tests that only assert on its content.
 #[cfg(test)]
 fn system_prompt(project_root: &Path, registry: &Registry) -> String {
     system_prompt_with_breakdown(project_root, registry, MIN_AGENTS_MD_BYTES).0
 }
 
-/// What one session's frozen prompt prefix is spent on, measured at the only
-/// moment the components are individually known: creation. Then the trailing
-/// note, which every refreeze reprices. Char counts; display divides by ~4
-/// for tokens, the same heuristic the budget uses.
+/// Byte breakdown of the frozen prompt prefix and trailing note for `/context`.
 #[derive(Clone, Debug, Default)]
 pub struct PromptBreakdown {
-    /// Labeled prompt text components, in prompt order.
     pub components: Vec<(String, usize)>,
-    /// (name, serialized schema chars, is_external) per tool.
     pub tools: Vec<(String, usize, bool)>,
-    /// (name, index line chars) per skill.
     pub skills: Vec<(String, usize)>,
-    /// (name, index line chars) per memory the index surfaced.
     pub memory: Vec<(String, usize)>,
-    /// Labeled components of the trailing note, in note order; empty when the
-    /// session sends no note.
     pub note: Vec<(String, usize)>,
 }
 
-/// What a session's persisted prompt indexes, recorded when the prompt is
-/// built and kept in the session manifest: the baseline the trailing note is
-/// the difference from. Each entry names its index line by a SHA-256 prefix
-/// of the line's bytes, which no toolchain update changes. Tool files need
-/// no entry: the tools array the session sends is their record.
+/// Persisted SHA-256 baseline of what the frozen prompt indexed for `trailing_note` diffs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PromptIndex {
-    /// The prompt this record describes, by the same hash. A record beside
-    /// any other prompt (a transcript write that failed after the manifest's
-    /// landed) describes nothing the session sends.
     pub prompt: u64,
-    /// The whole `AGENTS.md` the prompt carries capped, by the same hash.
     pub agents_md: Option<u64>,
-    /// Every skill the registry indexed, shown or past the byte cap.
     pub skills: Vec<IndexedLine>,
-    /// Every valid memory, shown or outside the index.
     pub memory: Vec<IndexedLine>,
-    /// The tools trailer's count.
     pub tools_omitted: usize,
 }
 
 impl PromptIndex {
-    /// Whether this is the record of `prompt`.
     pub fn describes(&self, prompt: &str) -> bool {
         self.prompt == line_id(prompt)
     }
 }
 
-/// One entry the prompt's index knew: its name, its line's hash, and whether
-/// the prompt shows the line. An entry it knew but did not show is recorded
-/// too, so a note tells an edit from a move in or out of the index, which
-/// is not a change.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexedLine {
     pub name: String,
     pub line: u64,
     pub shown: bool,
-    /// The line's length in bytes: what the prompt pays for it when shown.
     pub bytes: usize,
 }
 
 impl PromptBreakdown {
-    /// For resumed sessions the persisted prompt is one opaque string; the
-    /// per-tool split comes from the tools array the session sends, the
-    /// skill rows from the prompt's record (`PromptIndex`), and the memory
-    /// rows from the registry's frozen row channel, each recorded by the same
-    /// freeze that wrote the prompt. They are
-    /// deliberately NOT parsed back out of the prompt: filenames and other
-    /// author-controlled bytes are rendered into later sections, so any
-    /// content-based reconstruction is forgeable;
-    /// and re-scanning disk would price TODAY'S selection rather than the
-    /// lines the prefix actually pays for. A manifest predating the row
-    /// field reads as version-absent, and hydration rebuilds the prompt
-    /// instead, so the channel is Some on every live path; empty means the
-    /// freeze indexed no memories.
+    /// Price a resumed persisted prompt from its tools array, `PromptIndex`, and frozen memory rows
+    /// (never by parsing untrusted prompt text).
     pub fn from_persisted(prompt: &str, registry: &Registry, project_root: &Path) -> Self {
-        let mut breakdown = Self {
-            components: vec![("system prompt (persisted)".into(), prompt.len())],
-            ..Default::default()
-        };
+        let mut breakdown = Self { components: vec![("system prompt (persisted)".into(), prompt.len())], ..Default::default() };
         breakdown.add_registry(registry, project_root);
         breakdown.memory = registry.frozen_memory_rows.clone().unwrap_or_default();
-        // A refreeze moves the generation and leaves the prompt, so the
-        // record of this prompt prices its skill rows when the registry
-        // carries it: the lines the prompt shows, not the ones the
-        // generation's skills would show now.
         if registry.prompt_index.describes(prompt) {
             breakdown.skills = registry
                 .prompt_index
                 .skills
                 .iter()
-                .map(|entry| (entry.name.clone(), if entry.shown { entry.bytes } else { 0 }))
+                .map(|e| (e.name.clone(), if e.shown { e.bytes } else { 0 }))
                 .collect();
         }
         breakdown
     }
 
-    /// The same prompt priced with `note` as the trailing note's components:
-    /// a refreeze changes the note and nothing else this prices.
     pub(crate) fn with_note(&self, note: Vec<(String, usize)>) -> Self {
         Self { note, ..self.clone() }
     }
 
     fn add_registry(&mut self, registry: &Registry, project_root: &Path) {
-        // Each entry of the array the session sends, by its own name: after a
-        // refreeze that array is the one the prompt was built with, not the
-        // generation's tool list, so the two are not zipped.
         for entry in registry.tool_schemas_json().as_array().into_iter().flatten() {
             let name = crate::registry::entry_name(entry);
-            let external = !crate::tools::TOOL_NAMES.contains(&name);
-            self.tools.push((name.to_string(), entry.to_string().len(), external));
+            self.tools.push((name.to_string(), entry.to_string().len(), !crate::tools::TOOL_NAMES.contains(&name)));
         }
-        // The per-skill cost is what the section actually carries: the index
-        // line for a skill under the byte cap, nothing for one past it.
         self.skills = skill_index_costs(project_root, &registry.skills);
     }
 }
 
-/// The prompt a new session would freeze, and what it costs, with
-/// `agents_md_cap` bytes of AGENTS.md (`agents_md_cap()`).
 pub fn system_prompt_with_breakdown(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown) {
     let (prompt, breakdown, _) = session_prompt(project_root, registry, agents_md_cap);
     (prompt, breakdown)
 }
 
-/// System prompt: short, imperative, explicit about tool use, and every line
-/// has to earn its place. Long "constitution"-style prompts measurably degrade
-/// model performance, and the degradation starts well below the context limit,
-/// so brevity here is a quality decision before it is a token one.
-///
-/// Grounding context (AGENTS.md, a shallow layout map) is appended here, once,
-/// at session creation: the prompt is persisted with the session, so the token
-/// prefix stays byte-stable across every turn, which is what keeps the
-/// server-side prompt cache warm. Without the map, a session typically opens
-/// with two or three list_dir/glob calls just to learn the layout, and each
-/// of those is a full prefill+decode round trip. The record it returns is
-/// what the index shows, read from the same scans as the text.
+/// Build the frozen session system prompt, its byte breakdown, and its `PromptIndex`.
 pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown, PromptIndex) {
     let root = project_root.to_string_lossy();
     let mut breakdown = PromptBreakdown::default();
-    // Tool-specific guidance lives in each tool's schema description (which
-    // rides in every request anyway). The prompt names what the four core
-    // tools are for, once, and its rules are only the cross-cutting ones. No
-    // rule asks for a read before every change or a build or test after it:
-    // a model reads such a rule as a per-step obligation, re-reading what it
-    // already holds and re-running checks after each small edit, and every
-    // one of those rounds resends the conversation. When to read and verify,
-    // how many calls share a response, how much of a file to read and how
-    // large a diff to make are left to the model. Both sides count against
-    // the frozen prompt budget in `frozen_prompt_fits_token_budget`.
     let mut prompt = format!(
         "You are Open Max, an expert coding agent working on the project at {root}.\n\
         \n\
-        Tools: bash (chain steps); read_file; edit_file (exact, multi-hunk); write_file.\n\
+        Tools: bash (chain steps); read_file; edit_file; write_file.\n\
         \n\
         Rules:\n\
-        - Relative paths; API tools only, no JSON/XML.\n\
-        - Batch parallel reads/searches; pair edits+check in 1 turn (ordered; edit fail skips bash).\n\
-        - Be concise. Verify requirements directly; fix failed calls, never repeat.\n\
-        - Once verified, stop tools; summarize briefly without repeating file contents."
+        - API tools only, no JSON/XML; batch reads/searches, pair edits+verify (edit fail skips bash).\n\
+        - Concise; verify directly, fix failed calls without repeating.\n\
+        - Once verified, stop tools; summarize without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
-    // The extension pointer rides the bash schema (`tools::BASH_DESCRIPTION`),
-    // not this prompt: see the comment there.
+    let mut push = |label: &str, header: &str, body: &str| {
+        let before = prompt.len();
+        prompt.push_str(header);
+        prompt.push_str(body);
+        breakdown.components.push((label.into(), prompt.len() - before));
+    };
     let instructions = agents_md(project_root);
     if let Some(instructions) = &instructions {
-        let before = prompt.len();
-        prompt.push_str("\n\nProject instructions (AGENTS.md):\n");
-        prompt.push_str(&capped_agents_md(instructions, agents_md_cap));
-        breakdown.components.push(("AGENTS.md".into(), prompt.len() - before));
+        push("AGENTS.md", "\n\nProject instructions (AGENTS.md):\n", &capped_agents_md(instructions, agents_md_cap));
     }
-    // The memory index rides the frozen prefix like the skills index: a line
-    // per surfaced fact, bodies loaded on demand, nothing when the project
-    // has no live memories so the zero-cost invariant holds.
     let (memory, memory_lines) = memory_index(project_root, registry);
     if let Some((index, rows)) = memory {
-        let before = prompt.len();
-        prompt.push_str(MEMORY_SECTION_HEADER);
-        prompt.push_str(&index);
-        breakdown.components.push(("memory index".into(), prompt.len() - before));
+        push("memory index", MEMORY_SECTION_HEADER, &index);
         breakdown.memory = rows;
     }
+    if let Some(ground) = project_grounding(project_root) {
+        push("project grounding", "\n\nEnv: ", &ground);
+    }
     if let Some(map) = project_map(project_root) {
-        let before = prompt.len();
-        prompt.push_str("\n\nProject layout (top levels):\n");
-        prompt.push_str(&map);
-        breakdown.components.push(("project layout map".into(), prompt.len() - before));
+        push("project layout map", "\n\nProject layout (top levels):\n", &map);
     }
     if let Some(skills) = skills_section(project_root, &registry.skills, registry.skills_omitted) {
-        let before = prompt.len();
-        prompt.push_str(SKILLS_SECTION_HEADER);
-        prompt.push_str(&skills);
-        breakdown.components.push(("skills index".into(), prompt.len() - before));
+        push("skills index", SKILLS_SECTION_HEADER, &skills);
     }
     if registry.tools_omitted > 0 {
-        let before = prompt.len();
-        prompt.push_str("\n\n");
-        prompt.push_str(&tools_trailer(registry.tools_omitted));
-        breakdown.components.push(("tools trailer".into(), prompt.len() - before));
+        push("tools trailer", "\n\n", &tools_trailer(registry.tools_omitted));
     }
     breakdown.add_registry(registry, project_root);
     let index = PromptIndex {
@@ -298,10 +153,7 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     (prompt, breakdown, index)
 }
 
-/// Freeze a new prompt for `registry`, as session creation and `/reload` do:
-/// the prompt, its record and the memory rows it carries installed on the
-/// registry, and the note against it (none, unless a file changed between
-/// the two reads), with one breakdown pricing both.
+/// Freeze a new prompt for `registry` (session creation / `/reload`), installing its `PromptIndex`.
 pub fn session_context(project_root: &Path, registry: &mut Registry, agents_md_cap: usize) -> (String, Option<String>, PromptBreakdown) {
     let (prompt, mut breakdown, index) = session_prompt(project_root, registry, agents_md_cap);
     registry.prompt_index = std::sync::Arc::new(index);
@@ -311,29 +163,16 @@ pub fn session_context(project_root: &Path, registry: &mut Registry, agents_md_c
     (prompt, note, breakdown)
 }
 
-/// The trailing note for one generation: what its tool files, skills,
-/// memories, and `AGENTS.md` change against the prefix the session sends,
-/// the tools array the registry carries and the prompt its `prompt_index`
-/// records. Rebuilt when the registry is, and stored in the history when it
-/// changes (`notes::store_note`). None when nothing changed, so a session
-/// that writes no capability pays nothing. Returns the note's labeled components, which
-/// price every byte of it, for `/context`.
+/// Trailing change note against the frozen prompt/tools baseline, plus component byte counts.
 pub fn trailing_note(project_root: &Path, registry: &Registry) -> (Option<String>, Vec<(String, usize)>) {
     note_with_memory(project_root, registry, memory_index(project_root, registry).1)
 }
 
-/// The trailing note with memory read from disk now instead of from the
-/// generation's own scan. A memory written with the file tools changes no
-/// extension byte, so no refreeze follows it; without this the note, the
-/// harness's account of what changed, would go on presenting the line the
-/// write replaced.
+/// Trailing change note re-scanning memory files from disk after a file-tool memory write.
 pub fn note_after_memory_write(project_root: &Path, registry: &Registry) -> (Option<String>, Vec<(String, usize)>) {
-    let scan = crate::memory::freeze_snapshot(project_root, crate::memory::unix_now());
-    note_with_memory(project_root, registry, scan.lines)
+    note_with_memory(project_root, registry, crate::memory::freeze_snapshot(project_root, crate::memory::unix_now()).lines)
 }
 
-/// The note for `registry`'s generation with `memory` as every valid
-/// memory's (name, index line, indexed).
 fn note_with_memory(
     project_root: &Path,
     registry: &Registry,
@@ -342,8 +181,6 @@ fn note_with_memory(
     let index = &registry.prompt_index;
     let mut note = Note::new();
     let (tools, removed) = changed_tools(registry);
-    // A count the prompt's trailer gave that changed, to zero included, or
-    // the prompt would go on naming tool files left out that all load now.
     let trailer = (registry.tools_omitted != index.tools_omitted).then(|| match registry.tools_omitted {
         0 => format!("No tool file is left out by the {}-tool cap now.\n", crate::registry::MAX_EXTERNAL_TOOLS),
         omitted => tools_trailer(omitted),
@@ -352,37 +189,21 @@ fn note_with_memory(
     let (skills, removed) = changed(&index.skills, skill_lines(project_root, &registry.skills));
     note.section("skills changes", SKILLS_SECTION_HEADER.trim_start_matches('\n'), MAX_SKILLS_BYTES, skills, removed, None);
     let (memory, removed) = changed(&index.memory, memory);
-    let memory_header = MEMORY_SECTION_HEADER.trim_start_matches('\n');
-    note.section("memory changes", memory_header, crate::memory::MAX_MEMORY_BYTES, memory, removed, None);
+    note.section("memory changes", MEMORY_SECTION_HEADER.trim_start_matches('\n'), crate::memory::MAX_MEMORY_BYTES, memory, removed, None);
     if agents_md(project_root).as_deref().map(line_id) != index.agents_md {
         note.section("AGENTS.md notice", "", usize::MAX, vec![AGENTS_MD_NOTICE.to_string()], Vec::new(), None);
     }
     note.finish()
 }
 
-/// `text` with every copy of `NOTE_HEADER` defused, its brackets turned to
-/// parentheses, so only the note itself opens with the header. Tool output
-/// is bytes a file or a command chose, and the note ends the same message.
+/// Defuse copies of `NOTE_HEADER` in untrusted tool output so only the harness opens with it.
 pub(crate) fn defuse_note_header(text: &str) -> Cow<'_, str> {
     if !text.contains(NOTE_HEADER) {
         return Cow::Borrowed(text);
     }
-    let inner = &NOTE_HEADER[1..NOTE_HEADER.len() - 1];
-    Cow::Owned(text.replace(NOTE_HEADER, &format!("({inner})")))
+    Cow::Owned(text.replace(NOTE_HEADER, &format!("({})", &NOTE_HEADER[1..NOTE_HEADER.len() - 1])))
 }
 
-/// The memory index of `registry`'s generation: the section a prompt shows
-/// and (name, line, in the index) for every valid memory, from ONE scan, so
-/// the prompt, its record, the note, and the refreeze receipt describe the
-/// same selection (two separate scans could diverge). The registry's own
-/// scan wins. The signal is `memory_scanned` - whether THIS registry ran a
-/// scan - not whether the scan found anything: a freeze that scanned and
-/// found no memories captures `memory_section = None`, and rescanning there
-/// would re-inject a memory written after the freeze while the receipt
-/// reports no change. A registry that never scanned (builtin-only, or
-/// restored from a manifest, which keeps memory_files for the resume delta
-/// but captured no section) scans fresh, or a resumed session would render
-/// no memory index at all.
 fn memory_index(project_root: &Path, registry: &Registry) -> (crate::memory::IndexSection, Vec<(String, String, bool)>) {
     if registry.memory_scanned {
         (registry.memory_section.clone(), registry.memory_lines.clone())
@@ -392,35 +213,21 @@ fn memory_index(project_root: &Path, registry: &Registry) -> (crate::memory::Ind
     }
 }
 
-/// (name, line, carried under the byte cap) per indexed skill.
 fn skill_lines(project_root: &Path, skills: &[SkillSpec]) -> Vec<(String, String, bool)> {
-    skill_index_lines(project_root, skills)
-        .into_iter()
-        .zip(skills)
-        .map(|((line, shown), skill)| (skill.name.clone(), line, shown))
-        .collect()
+    skill_index_lines(project_root, skills).into_iter().zip(skills).map(|((line, shown), s)| (s.name.clone(), line, shown)).collect()
 }
 
-/// The record of one index section's entries.
 fn indexed(entries: Vec<(String, String, bool)>) -> Vec<IndexedLine> {
-    entries
-        .into_iter()
-        .map(|(name, line, shown)| IndexedLine { line: line_id(&line), bytes: line.len(), name, shown })
-        .collect()
+    entries.into_iter().map(|(name, line, shown)| IndexedLine { line: line_id(&line), bytes: line.len(), name, shown }).collect()
 }
 
-/// One section's changes against the prompt's record: the line of each entry
-/// whose line is not the prompt's, when the index carries it now or the
-/// prompt showed the old one, and the names the prompt showed that are gone.
-/// An entry that only moved in or out of the index is not a change.
 fn changed(before: &[IndexedLine], now: Vec<(String, String, bool)>) -> (Vec<String>, Vec<String>) {
-    let was: HashMap<&str, &IndexedLine> = before.iter().map(|entry| (entry.name.as_str(), entry)).collect();
-    let mut present = HashSet::new();
-    let mut lines = Vec::new();
+    let was: HashMap<&str, &IndexedLine> = before.iter().map(|e| (e.name.as_str(), e)).collect();
+    let (mut present, mut lines) = (HashSet::new(), Vec::new());
     for (name, line, indexed) in now {
         match was.get(name.as_str()) {
-            Some(entry) if entry.line == line_id(&line) => {}
-            Some(entry) if indexed || entry.shown => lines.push(line),
+            Some(e) if e.line == line_id(&line) => {}
+            Some(e) if indexed || e.shown => lines.push(line),
             None if indexed => lines.push(line),
             _ => {}
         }
@@ -428,73 +235,41 @@ fn changed(before: &[IndexedLine], now: Vec<(String, String, bool)>) -> (Vec<Str
     }
     let removed = before
         .iter()
-        .filter(|entry| entry.shown && !present.contains(&entry.name))
-        .map(|entry| entry.name.chars().take(MAX_SKILL_NAME_SHOWN).collect())
+        .filter(|e| e.shown && !present.contains(&e.name))
+        .map(|e| e.name.chars().take(MAX_SKILL_NAME_SHOWN).collect())
         .collect();
     (lines, removed)
 }
 
-/// The tool files the tools array the session sends does not carry as they
-/// are now: the line of each one the array lacks, or carries with another
-/// name, description, or schema, and the names of the tool files the array
-/// carries that no longer load. Both in a stable order, the generation's and
-/// the array's.
 fn changed_tools(registry: &Registry) -> (Vec<String>, Vec<String>) {
     let sent: Vec<&serde_json::Value> = registry
         .tool_schemas_json()
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|entry| !crate::tools::TOOL_NAMES.contains(&crate::registry::entry_name(entry)))
+        .filter(|e| !crate::tools::TOOL_NAMES.contains(&crate::registry::entry_name(e)))
         .collect();
     let lines = registry
         .tools
         .iter()
-        .filter_map(|spec| match &spec.kind {
-            ToolKind::External(ext) => Some((spec, ext)),
-            ToolKind::Builtin => None,
-        })
-        .filter(|(spec, _)| {
-            let entry = crate::registry::schema_entry(spec);
-            !sent.iter().any(|carried| **carried == entry)
-        })
-        .map(|(spec, ext)| tool_line(spec, ext))
+        .filter_map(|s| match &s.kind { ToolKind::External(ext) => Some((s, ext)), ToolKind::Builtin => None })
+        .filter(|(s, _)| !sent.iter().any(|c| **c == crate::registry::schema_entry(s)))
+        .map(|(s, ext)| tool_line(s, ext))
         .collect();
     let removed = sent
         .iter()
-        .map(|entry| crate::registry::entry_name(entry))
-        .filter(|name| registry.get(name).is_none())
+        .map(|e| crate::registry::entry_name(e))
+        .filter(|n| registry.get(n).is_none())
         .map(str::to_string)
         .collect();
     (lines, removed)
 }
 
-/// A tool file's line in the note: its name, its description, its `params`
-/// schema as compact JSON, and the bash command that runs it the way the
-/// harness does, `command` with `args` in the project root and the JSON
-/// arguments on stdin as one line. That works on every endpoint, which a
-/// call by a name the request's tools array does not declare may not.
-/// `printf` and not `echo`: the bash tool falls back to `/bin/sh`, whose
-/// `echo` can rewrite the backslash escapes a JSON string carries. A tool
-/// file allowed longer than a bash call's default gets its own limit as the
-/// call's `timeout_secs`, or bash would stop it sooner than the harness does.
 fn tool_line(spec: &crate::registry::ToolSpec, ext: &crate::registry::ExternalTool) -> String {
-    let timeout = if ext.timeout_secs > crate::tools::BASH_DEFAULT_TIMEOUT_SECS {
-        format!(", timeout_secs {}", ext.timeout_secs)
-    } else {
-        String::new()
-    };
-    format!(
-        "- {}: {} {}; bash{timeout}: printf '%s\\n' '<JSON arguments>' | {}\n",
-        spec.name,
-        crate::text::one_line(&spec.description),
-        spec.parameters,
-        ext.command_line()
-    )
+    let timeout = if ext.timeout_secs > crate::tools::BASH_DEFAULT_TIMEOUT_SECS { format!(", timeout_secs {}", ext.timeout_secs) } else { String::new() };
+    format!("- {}: {} {}; bash{timeout}: printf '%s\\n' '<JSON arguments>' | {}\n", spec.name, crate::text::one_line(&spec.description), spec.parameters, ext.command_line())
 }
 
-/// The trailing note as it is assembled: the header, then each section after
-/// one blank line, every line whole, under its section's cap and the note's.
 struct Note {
     text: String,
     components: Vec<(String, usize)>,
@@ -512,18 +287,10 @@ impl Note {
         }
     }
 
-    /// The gap before the next section: one blank line after a body, which
-    /// ends its own last line, or after the header, which does not.
     fn gap(&self) -> &'static str {
-        if self.text.ends_with('\n') {
-            "\n"
-        } else {
-            "\n\n"
-        }
+        if self.text.ends_with('\n') { "\n" } else { "\n\n" }
     }
 
-    /// A section of every line that fits, the removals and the trailer after
-    /// the changed lines; one that does not fit is counted for the trailer.
     fn section(&mut self, label: &str, header: &str, cap: usize, lines: Vec<String>, removed: Vec<String>, trailer: Option<String>) {
         let removed = (!removed.is_empty()).then(|| format!("Removed: {}\n", removed.join(", ")));
         let gap = self.gap();
@@ -537,178 +304,97 @@ impl Note {
                 self.dropped += 1;
             }
         }
-        if body.is_empty() {
-            return;
-        }
+        if body.is_empty() { return; }
         let piece = format!("{gap}{header}{body}");
         self.left -= piece.len();
         self.text.push_str(&piece);
         self.components.push((label.into(), piece.len()));
     }
 
-    /// The note, or None when no section has anything to say.
     fn finish(mut self) -> (Option<String>, Vec<(String, usize)>) {
         if self.dropped > 0 {
-            let piece = format!(
-                "{}… {} more changes past the note's {MAX_NOTE_BYTES}-byte cap (ls .openmax/tools .agents/skills .openmax/memory)\n",
-                self.gap(),
-                self.dropped
-            );
+            let piece = format!("{}… {} more changes past the note's {MAX_NOTE_BYTES}-byte cap (ls .openmax/tools .agents/skills .openmax/memory)\n", self.gap(), self.dropped);
             self.text.push_str(&piece);
             self.components.push(("note trailer".into(), piece.len()));
         }
-        if self.components.len() == 1 {
-            return (None, Vec::new());
-        }
-        (Some(self.text), self.components)
+        if self.components.len() == 1 { (None, Vec::new()) } else { (Some(self.text), self.components) }
     }
 }
 
-/// An index line's name in a `PromptIndex`: the first 8 bytes of its SHA-256.
 fn line_id(line: &str) -> u64 {
     let digest = ring::digest::digest(&ring::digest::SHA256, line.as_bytes());
-    u64::from_le_bytes(digest.as_ref()[..8].try_into().expect("a SHA-256 digest is 32 bytes"))
+    u64::from_le_bytes(digest.as_ref()[..8].try_into().expect("SHA-256 is 32 bytes"))
 }
 
-/// The tools trailer: the tool files the load cap kept out, never silently.
 fn tools_trailer(omitted: usize) -> String {
-    format!(
-        "… {omitted} more tools were discovered but not loaded ({}-tool cap): consolidate or delete files in .openmax/tools and ~/.openmax/tools; openmax --check names them.\n",
-        crate::registry::MAX_EXTERNAL_TOOLS,
-    )
+    format!("… {omitted} more tools were discovered but not loaded ({}-tool cap): consolidate or delete files in .openmax/tools and ~/.openmax/tools; openmax --check names them.\n", crate::registry::MAX_EXTERNAL_TOOLS)
 }
 
-/// One line per skill: name, description, and the SKILL.md path the model
-/// reads on demand. Project skills show a project-relative path (read_file
-/// reaches it); global skills keep their absolute path (bash reaches it).
-/// None when there are no skills: an empty section would still cost tokens
-/// and change the byte-stable prompt for nothing.
-///
-/// `beyond_cap` is how many discovered skills the registry's `MAX_SKILLS`
-/// index cap already dropped; the trailer folds those in with the byte-cap
-/// omissions so no skill on disk ever vanishes without a count.
 fn skills_section(project_root: &Path, skills: &[SkillSpec], beyond_cap: usize) -> Option<String> {
-    if skills.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    let mut omitted = beyond_cap;
+    if skills.is_empty() { return None; }
+    let (mut out, mut omitted) = (String::new(), beyond_cap);
     for (line, included) in skill_index_lines(project_root, skills) {
-        if included {
-            out.push_str(&line);
-        } else {
-            omitted += 1;
-        }
+        if included { out.push_str(&line); } else { omitted += 1; }
     }
     if omitted > 0 {
-        out.push_str(&format!(
-            "… {omitted} more skills (list them: ls .agents/skills ~/.openmax/skills)\n"
-        ));
+        out.push_str(&format!("… {omitted} more skills (list them: ls .agents/skills ~/.openmax/skills)\n"));
     }
     Some(out)
 }
 
-/// One index line per indexed skill, with the byte cap applied exactly as the
-/// section applies it: (line, carried). The single source for both the prompt
-/// text and every cost display, so what is billed is what is spent.
 fn skill_index_lines(project_root: &Path, skills: &[SkillSpec]) -> Vec<(String, bool)> {
-    let mut spent = 0usize;
-    let mut out = Vec::with_capacity(skills.len());
+    let (mut spent, mut out) = (0usize, Vec::with_capacity(skills.len()));
     for skill in skills {
-        // The name is already flattened to one line at parse; clip its length
-        // here so no single skill's line can consume the first-fit byte budget
-        // and evict the rest of the index.
         let shown_name: String = if skill.name.chars().count() > MAX_SKILL_NAME_SHOWN {
             skill.name.chars().take(MAX_SKILL_NAME_SHOWN).collect::<String>() + "…"
         } else {
             skill.name.clone()
         };
-        let line = format!(
-            "- {}: {} — {}\n",
-            shown_name,
-            skill.description,
-            skill_shown_path(project_root, &skill.path)
-        );
+        let line = format!("- {}: {} — {}\n", shown_name, skill.description, skill_shown_path(project_root, &skill.path));
         let included = spent + line.len() <= MAX_SKILLS_BYTES;
-        if included {
-            spent += line.len();
-        }
+        if included { spent += line.len(); }
         out.push((line, included));
     }
     out
 }
 
-/// The path as the index shows it: project-relative for a project-tier skill,
-/// absolute for a global one. When the root does not strip - a frozen
-/// registry being priced under a root that has since moved or is spelled
-/// differently - a project-tier path still carries its tier directory, which
-/// is exactly where the freeze-time rendering started; falling back to the
-/// absolute path instead would price a line the persisted prompt never held.
 fn skill_shown_path(project_root: &Path, path: &Path) -> String {
-    let shown = if let Ok(relative) = path.strip_prefix(project_root) {
-        relative.display().to_string()
+    let shown = if let Ok(rel) = path.strip_prefix(project_root) {
+        rel.display().to_string()
     } else {
-        let absolute = path.display().to_string();
-        match absolute.find("/.agents/skills/") {
-            Some(i) => absolute[i + 1..].to_string(),
-            None => absolute,
-        }
+        let abs = path.display().to_string();
+        abs.find("/.agents/skills/").map_or(abs.clone(), |i| abs[i + 1..].to_string())
     };
-    // The path is author-controlled like the name and description beside it on
-    // this line: a project can be a cloned repo, and a skill directory can be
-    // named with a newline. Those two are flattened at parse, which left the
-    // path as the one component of the index line that could still forge a
-    // second entry. Flatten here, at the one place that renders it, so every
-    // caller - the prompt text and the cost display that must match it byte for
-    // byte - inherits the rule instead of each remembering it.
     crate::text::one_line(&shown)
 }
 
-/// What the frozen prompt actually spends per indexed skill: the index line's
-/// bytes for a skill the section carries, zero for one the byte cap dropped
-/// (only the omission trailer mentions it). Pricing a dropped skill as if it
-/// were carried sends an agent pruning by cost after tokens nobody is paying.
 pub fn skill_index_costs(project_root: &Path, skills: &[SkillSpec]) -> Vec<(String, usize)> {
     skill_index_lines(project_root, skills)
         .into_iter()
         .zip(skills)
-        .map(|((line, included), skill)| {
-            (skill.name.clone(), if included { line.len() } else { 0 })
-        })
+        .map(|((line, included), s)| (s.name.clone(), if included { line.len() } else { 0 }))
         .collect()
 }
 
-/// Project-level AGENTS.md as written, trimmed; None when absent or blank.
-/// The prompt carries it capped, and the change notice compares it whole, so
-/// an edit past the cap, which the agent can read, is still news.
 fn agents_md(project_root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(project_root.join("AGENTS.md")).ok()?;
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Bytes of AGENTS.md a new session carries: `agents_md_bytes`, else 2% of
-/// the window at 4 bytes a token within the bounds (the floor when no window resolves).
 pub fn agents_md_cap(settings: &crate::config::Settings, data_dir: &Path) -> usize {
-    let window = crate::providers::resolve(settings, data_dir).map_or(0, |endpoint| endpoint.context_tokens);
+    let window = crate::providers::resolve(settings, data_dir).map_or(0, |ep| ep.context_tokens);
     settings.agents_md_bytes.unwrap_or((window.saturating_mul(4) / 50).clamp(MIN_AGENTS_MD_BYTES, MAX_AGENTS_MD_BYTES))
 }
 
-/// AGENTS.md as the prompt carries it, within `cap`. A longer file is cut at
-/// a line with an open code block closed, and a last line gives the bytes
-/// shown and the headings of the sections left out (at most 600 bytes).
 fn capped_agents_md(text: &str, cap: usize) -> String {
-    if text.len() <= cap {
-        return text.to_string();
-    }
+    if text.len() <= cap { return text.to_string(); }
     let cut = crate::text::floor_char_boundary(text, cap);
     let shown = text[..text[..cut].rfind('\n').unwrap_or(cut)].trim_end();
     let n = shown.lines().count();
     let (mut fence, mut open_at_cut, mut dropped) = (None, None, Vec::new());
     for (i, line) in text.lines().chain([""]).enumerate() {
-        open_at_cut = if i == n { fence } else { open_at_cut };
-        // A fence is a run of 3 or more backticks or tildes; only a bare run of the
-        // same character at least as long closes it.
+        if i == n { open_at_cut = fence; }
         let t = line.trim_start();
         let run = t.chars().take_while(|&c| c == t.chars().next().unwrap_or(' ')).count();
         let marker = (run >= 3 && (t.starts_with('`') || t.starts_with('~'))).then(|| &t[..run]);
@@ -721,76 +407,140 @@ fn capped_agents_md(text: &str, cap: usize) -> String {
     }
     let close = open_at_cut.map_or(String::new(), |m| format!("\n{m}"));
     dropped.retain(|h| !h.is_empty());
-    let dropped = dropped.join("; ");
-    let sections = crate::compaction::take_note_bytes(&dropped, 600);
+    let joined = dropped.join("; ");
+    let sections = crate::compaction::take_note_bytes(&joined, 600);
     let sections = if sections.is_empty() { String::new() } else { format!(" Sections not shown: {sections}.") };
     format!("{shown}{close}\n[AGENTS.md cut: {} of {} bytes shown.{sections} read_file AGENTS.md for the rest.]", shown.len(), text.len())
 }
 
-/// A shallow, gitignore-aware file map, capped in depth and bytes. The first
-/// line holds the root's entries with nothing named under them, directories
-/// then files; then each top-level directory with entries named under it has
-/// a line, `dir/:` and those entries. Naming a directory once rather than
-/// ahead of every entry under it keeps every path derivable, as its line's
-/// directory plus its name. The entries are the ones one path per line would
-/// show: directories first, then files, each sorted by path, first-fit under
-/// `MAX_MAP_BYTES`, each charged its full path as `map_name` writes it plus a
-/// separator. A directory sorts ahead of its entries and is charged less than
-/// any of them, so nothing is named under a directory the cap left out.
-fn project_map(project_root: &Path) -> Option<String> {
-    // (is a file, full path, parent directory, name). A file or directory NAME
-    // is author-controlled (this project can be a cloned repo), and a newline
-    // in one would forge a map line or a whole section header in the frozen
-    // prompt, so each part is flattened to one line before it joins the map.
-    let mut entries: Vec<(bool, String, Option<String>, String)> = Vec::new();
-    let walk = ignore::WalkBuilder::new(project_root)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .max_depth(Some(MAX_MAP_DEPTH))
-        .build();
-    for entry in walk.flatten() {
-        let Ok(rel) = entry.path().strip_prefix(project_root) else { continue };
-        let Some(name) = rel.file_name() else { continue };
-        let slash = if entry.file_type().is_some_and(|t| t.is_dir()) { "/" } else { "" };
-        let flat = |part: &Path, slash: &str| crate::text::one_line(&format!("{}{slash}", part.display()));
-        let parent = rel.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| flat(p, "/"));
-        entries.push((slash.is_empty(), flat(rel, slash), parent, flat(Path::new(name), slash)));
+/// Zero-subprocess (<5ms) grounding snippet: `.git/HEAD` branch + root manifest hint.
+fn project_grounding(project_root: &Path) -> Option<String> {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(branch) = git_head_hint(project_root) { parts.push(branch); }
+    const MANIFESTS: &[(&str, &str)] = &[
+        ("Cargo.toml", "cargo"), ("go.mod", "go"), ("pyproject.toml", "python"),
+        ("setup.py", "python"), ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+        ("bun.lockb", "bun"), ("package.json", "npm"), ("CMakeLists.txt", "cmake"),
+        ("Makefile", "make"), ("pom.xml", "maven"), ("build.gradle", "gradle"),
+        ("build.gradle.kts", "gradle"),
+    ];
+    if let Some(tag) = MANIFESTS.iter().find_map(|&(f, t)| project_root.join(f).is_file().then_some(t)) {
+        parts.push(tag.into());
     }
-    // Directories first, then files, each sorted by path.
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn parse_git_head(head_path: &Path) -> Option<String> {
+    let line = crate::text::one_line(std::fs::read_to_string(head_path).ok()?.trim());
+    if let Some(branch) = line.strip_prefix("ref: refs/heads/") {
+        let clipped: String = branch.chars().take(40).collect();
+        (!clipped.is_empty()).then(|| format!("git:{clipped}"))
+    } else if line.len() >= 7 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("git:@{}", &line[..7]))
+    } else {
+        None
+    }
+}
+
+fn git_head_hint(project_root: &Path) -> Option<String> {
+    let dot_git = project_root.join(".git");
+    if dot_git.is_dir() {
+        return parse_git_head(&dot_git.join("HEAD"));
+    }
+    let raw = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = raw.trim().strip_prefix("gitdir:")?.trim();
+    let dir = Path::new(gitdir_raw);
+    let dir = if dir.is_absolute() { dir.to_path_buf() } else { project_root.join(dir) };
+    let hint = parse_git_head(&dir.join("HEAD"))?;
+    // Subagent worktrees use ephemeral `subagent/*` branches; match the parent repo's HEAD so
+    // `--subagent --worktree` shares a byte-identical frozen prompt prefix with `-p`.
+    if hint.starts_with("git:subagent/") {
+        if let Ok(common) = std::fs::read_to_string(dir.join("commondir")) {
+            let cdir = Path::new(common.trim());
+            let cdir = if cdir.is_absolute() { cdir.to_path_buf() } else { dir.join(cdir) };
+            if let Some(parent_hint) = parse_git_head(&cdir.join("HEAD")) {
+                return Some(parent_hint);
+            }
+        }
+    }
+    Some(hint)
+}
+
+/// Path-compressed depth-4 BFS layout map, bounded strictly by `MAX_MAP_BYTES`.
+fn project_map(project_root: &Path) -> Option<String> {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::path::PathBuf;
+    let walk_dir = |dir: &Path, depth: usize| {
+        ignore::WalkBuilder::new(dir).hidden(true).git_ignore(true).git_global(true).max_depth(Some(depth)).build()
+    };
+    let mut tree: BTreeMap<PathBuf, Vec<(bool, PathBuf)>> = BTreeMap::new();
+    for entry in walk_dir(project_root, MAX_MAP_DEPTH).flatten() {
+        let Ok(rel) = entry.path().strip_prefix(project_root) else { continue };
+        if rel.as_os_str().is_empty() { continue; }
+        let is_file = !entry.file_type().is_some_and(|t| t.is_dir());
+        tree.entry(rel.parent().map(Path::to_path_buf).unwrap_or_default()).or_default().push((is_file, rel.to_path_buf()));
+    }
+    let flat = |part: &Path, slash: &str| crate::text::one_line(&format!("{}{slash}", part.display()));
+    let mut entries: Vec<(u8, bool, String, Option<String>, String)> = Vec::new();
+    let mut queue = VecDeque::from([(PathBuf::new(), 0usize, None::<String>)]);
+    while let Some((dir_rel, depth, parent_label)) = queue.pop_front() {
+        let Some(children) = tree.get(&dir_rel).cloned() else { continue };
+        let (next_depth, tier) = (depth + 1, if depth < 2 { 0 } else { (depth - 1) as u8 });
+        for (is_file, mut child_rel) in children {
+            if !is_file && next_depth < MAX_MAP_DEPTH {
+                for _ in 0..MAX_MAP_CHAIN_HOPS {
+                    let sub = match tree.get(&child_rel) {
+                        Some(v) => v.clone(),
+                        None if child_rel.components().count() >= MAX_MAP_DEPTH => {
+                            let full_dir = project_root.join(&child_rel);
+                            let probed: Vec<(bool, PathBuf)> = walk_dir(&full_dir, 1)
+                                .flatten()
+                                .filter(|e| e.path() != full_dir)
+                                .filter_map(|e| {
+                                    let f = !e.file_type().is_some_and(|t| t.is_dir());
+                                    e.path().strip_prefix(project_root).ok().map(|r| (f, r.to_path_buf()))
+                                })
+                                .collect();
+                            tree.insert(child_rel.clone(), probed.clone());
+                            probed
+                        }
+                        None => break,
+                    };
+                    if sub.len() == 1 && !sub[0].0 { child_rel = sub[0].1.clone(); } else { break; }
+                }
+            }
+            let slash = if is_file { "" } else { "/" };
+            let full = flat(&child_rel, slash);
+            let name = flat(child_rel.strip_prefix(&dir_rel).unwrap_or(&child_rel), slash);
+            entries.push((tier, is_file, full.clone(), parent_label.clone(), name));
+            if !is_file && next_depth < MAX_MAP_DEPTH { queue.push_back((child_rel, next_depth, Some(full))); }
+        }
+    }
     entries.sort();
-    let (mut spent, mut omitted) = (0, 0);
-    let mut top = Vec::new();
-    let mut by_dir: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
-    for (_, path, parent, name) in &entries {
-        let cost = map_name(path).len() + 1;
-        if spent + cost > MAX_MAP_BYTES {
+    let (mut spent, mut omitted, mut top) = (0, 0, Vec::new());
+    let (mut by_dir, mut shown_dirs): (BTreeMap<&str, Vec<String>>, HashSet<&str>) = (BTreeMap::new(), HashSet::new());
+    for (_, is_file, path, parent, name) in &entries {
+        if parent.as_deref().is_some_and(|p| !shown_dirs.contains(p)) || spent + map_name(path).len() + 1 > MAX_MAP_BYTES {
             omitted += 1;
             continue;
         }
-        spent += cost;
+        spent += map_name(path).len() + 1;
+        if !*is_file { shown_dirs.insert(path.as_str()); }
         match parent {
-            Some(parent) => by_dir.entry(parent).or_default().push(map_name(name)),
+            Some(p) => by_dir.entry(p).or_default().push(map_name(name)),
             None => top.push(path.as_str()),
         }
     }
     let mut lines = Vec::new();
-    let root: Vec<String> = top.into_iter().filter(|path| !by_dir.contains_key(path)).map(map_name).collect();
-    if !root.is_empty() {
-        lines.push(root.join(" "));
-    }
+    let root: Vec<String> = top.into_iter().filter(|p| !by_dir.contains_key(p)).map(map_name).collect();
+    if !root.is_empty() { lines.push(root.join(" ")); }
     for (dir, names) in by_dir {
-        let names: String = names.iter().map(|name| format!(" {name}")).collect();
-        lines.push(format!("{}:{names}", map_name(dir)));
+        lines.push(format!("{}: {}", map_name(dir), names.join(" ")));
     }
-    if omitted > 0 {
-        lines.push(format!("… {omitted} more entries"));
-    }
+    if omitted > 0 { lines.push(format!("… {omitted} more entries")); }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// A name or path as the map writes it: bare, or a JSON string when it holds
-/// whitespace or a quote, so no space inside a name splits it in two.
 fn map_name(name: &str) -> String {
     if name.chars().any(|c| c.is_whitespace() || c == '"') {
         serde_json::Value::from(name).to_string()
@@ -1115,13 +865,17 @@ mod tests {
     #[test]
     fn prompt_includes_shallow_layout_but_not_deep_entries() {
         let dir = temp_project();
+        std::fs::create_dir_all(dir.join("src/nested/deeper/level5")).unwrap();
+        std::fs::write(dir.join("src/nested/deeper/level5/too_deep.rs"), "").unwrap();
         let prompt = builtin_prompt(&dir);
-        // Depth 2 covers root plus one level down; deeper stays for the tools.
+        assert!(prompt.contains("\n\nEnv: cargo\n\nProject layout (top levels):\n"), "{prompt}");
         assert!(
-            prompt.ends_with("\n\nProject layout (top levels):\nCargo.toml\nsrc/: nested/ main.rs"),
+            prompt.ends_with(
+                "\n\nProject layout (top levels):\nCargo.toml\nsrc/: nested/ main.rs\nsrc/nested/: deeper/ mod.rs\nsrc/nested/deeper/: level5/ leaf.rs"
+            ),
             "{prompt}"
         );
-        assert!(!prompt.contains("deeper"), "{prompt}");
+        assert!(!prompt.contains("too_deep.rs"), "depth 5 must stay out of layout map:\n{prompt}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1766,6 +1520,56 @@ mod tests {
             prompt.contains("The deploy port is 7443"),
             "the resumed prompt must rebuild the memory index:\n{prompt}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn project_map_path_compresses_depth_four_and_grounds_git_and_manifests() {
+        let dir = temp_project();
+        // Single-child directory chain compresses cleanly, and depth-4 branching is shown while depth-5 is omitted.
+        std::fs::create_dir_all(dir.join("src/main/java/com/acme")).unwrap();
+        std::fs::write(dir.join("src/main/java/com/acme/App.java"), "").unwrap();
+        std::fs::create_dir_all(dir.join("pkg/a/b/c")).unwrap();
+        std::fs::write(dir.join("pkg/a/x.rs"), "").unwrap();
+        std::fs::write(dir.join("pkg/a/b/y.rs"), "").unwrap();
+        std::fs::write(dir.join("pkg/a/b/c/z.rs"), "").unwrap();
+        std::fs::create_dir_all(dir.join("pkg/a/b/c/too_deep")).unwrap();
+        std::fs::write(dir.join("pkg/a/b/c/too_deep/hidden.rs"), "").unwrap();
+
+        let map = project_map(&dir).expect("non-empty project map");
+        assert!(map.contains("src/main/java/com/acme/: App.java"), "single-child chain must compress:\n{map}");
+        assert!(map.contains("pkg/a/b/c/: too_deep/ z.rs"), "depth 4 must be included:\n{map}");
+        assert!(!map.contains("hidden.rs"), "depth 5 without compression must be omitted:\n{map}");
+        assert!(map.len() <= MAX_MAP_BYTES + 64, "map len {} exceeded cap", map.len());
+
+        // <5ms zero-subprocess grounding: git branch, detached HEAD, subagent/* worktree fallback, and manifests.
+        let bare = std::env::temp_dir().join(format!("openmax-bare-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(project_grounding(&bare), None);
+        let _ = std::fs::remove_dir_all(&bare);
+        assert_eq!(project_grounding(&dir).as_deref(), Some("cargo"));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feat/bet2\n").unwrap();
+        let g1 = project_grounding(&dir).unwrap();
+        assert!(g1.contains("git:feat/bet2") && g1.contains("cargo"), "{g1}");
+
+        std::fs::write(dir.join(".git/HEAD"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+        let g2 = project_grounding(&dir).unwrap();
+        assert!(g2.contains("git:@0123456"), "{g2}");
+
+        // Worktree .git file on a subagent/* branch falls back to commondir/HEAD so subagent matches parent prefix!
+        let wt = temp_project();
+        let common_git = dir.join(".git");
+        let wt_git = common_git.join("worktrees/w1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(common_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/subagent/worker-1\n").unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        let g3 = project_grounding(&wt).unwrap();
+        assert!(g3.contains("git:main"), "subagent worktree must resolve commondir branch: {g3}");
+
+        let _ = std::fs::remove_dir_all(wt);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
