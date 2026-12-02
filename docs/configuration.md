@@ -316,10 +316,11 @@ and the run that writes a key already uses it.
   warns while such a connection runs at the default. To let cut replies be
   raised up to the model's longest reply, set `max_tokens` on the model's
   providers.json entry to it; when `max_tokens` is at its default in
-  settings.json, the first ask starts up to 12,288 at `low`, `medium`, `high`,
-  `xhigh`, or `max` effort within that ceiling
+  settings.json, the first ask starts up to 12,288 at `low` or `medium` and up
+  to 24,576 at `high`, `xhigh`, or `max` effort within that ceiling
   while keeping the 4096 reserve as the refusal fallback floor (consecutive
-  pure-thought cuts escalate up to two steps — 24,576, then 49,152 — and evict
+  pure-thought cuts escalate immediately — 12,288 to 24,576 to 49,152 at
+  `low`/`medium`, and 24,576 to 49,152 at `high`/`xhigh`/`max` — and evict
   circular reasoning once cumulative pure-thought spend reaches 49,152 tokens
   across two or more cuts, returning to the effort's base ask once a reply
   completes, while cut tool calls and cut text still receive four-times room up

@@ -69,8 +69,8 @@ The longest reply on a model entry sets the ceiling for requests that need a
 longer reply. Where the connection sends a reply limit and `max_tokens` in
 `settings.json` stays at its default (`4096`), the first ask scales with
 reasoning effort within the ceiling: up to `4,096` tokens when effort is unset,
-`none`, or `minimal`, up to `8,192` at `low`, and up to `12,288` at `medium`,
-`high`, `xhigh`, or `max` (including on Responses and native Messages).
+`none`, or `minimal`, up to `12,288` at `low` or `medium`, and up to `24,576`
+at `high`, `xhigh`, or `max` (including on Responses and native Messages).
 For a fixed limit instead, set `max_tokens` in `settings.json` to a value
 other than `4096`. That pins both the first limit and the ceiling,
 within the model's maximum and the context window. Leave room for reasoning
@@ -175,8 +175,8 @@ must end by a fixed time.
 - `--effort <level>` selects reasoning effort (`default`, `none`, `minimal`,
   `low`, `medium`, `high`, `xhigh`, or `max`). Levels a route is known to
   refuse are rejected before any request is sent. When `max_tokens` stays at
-  its default, the first reply ask scales with effort (`8,192` at `low`,
-  `12,288` at `medium` through `max`).
+  its default, the first reply ask scales with effort (`12,288` at `low` and
+  `medium`, `24,576` at `high`, `xhigh`, or `max`).
 - `--second-look` checks a single `-p` run in `auto` mode that exits 0. Open
   Max snapshots the workspace, runs a clean verification session against the
   prompt, diff, and final answer, restores the workspace, and reproduces each

@@ -816,18 +816,56 @@ async fn m18_control_plane_micro_caps_spin_breaker_bash_thrash_api_diag_and_slee
             .unwrap()
             .to_string()
     };
-    assert!(!tool_msg("sp4").contains(MICRO_NOTE));
-    assert!(tool_msg("sp5").contains(MICRO_NOTE), "5th single-call inspect emits micro-step note once");
+    assert!(!tool_msg("sp3").contains(MICRO_NOTE));
+    assert!(tool_msg("sp4").contains(MICRO_NOTE), "4th single-call inspect emits micro-step note once");
     assert!(!tool_msg("sp8").contains(MICRO_NOTE), "micro-step note capped at 1 fire per turn");
     assert!(tool_msg("sp10").contains(SPIN_NOTE), "10th single-call slice on same file emits spin breaker");
-    assert!(!tool_msg("me4").contains(MICRO_EDIT));
-    assert!(tool_msg("me5").contains(MICRO_EDIT), "5th single-call edit emits micro-edit note");
+    assert!(!tool_msg("me3").contains(MICRO_EDIT));
+    assert!(tool_msg("me4").contains(MICRO_EDIT), "4th single-call edit emits micro-edit note");
     assert!(tool_msg("api2").contains(API_NOTE), "2nd TypeError emits API source-inspect note");
     assert!(tool_msg("slp1").contains(SLEEP_NOTE), "first sleep >= 30 emits long-sleep guard");
     assert!(!tool_msg("slp2").contains(SLEEP_NOTE), "long-sleep guard is one-shot");
-    assert!(!tool_msg("b5").contains(MICRO_BASH));
-    assert!(tool_msg("b6").contains(MICRO_BASH), "10th consecutive single-call bash emits micro-bash note once");
+    assert!(!tool_msg("slp2").contains(MICRO_BASH));
+    assert!(tool_msg("b1").contains(MICRO_BASH), "5th consecutive single-call bash emits micro-bash note once");
     assert!(!tool_msg("b8").contains(MICRO_BASH), "micro-bash note capped at 1 fire per turn");
     assert!(tool_msg("b8").contains("8 workspace edits have been made via bash") && tool_msg("b8").contains("prefer edit_file"));
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_bash_pingpong_breaker_fires_on_third_pair_and_caps_at_two() {
+    const PINGPONG_NOTE: &str = "[note: repeated edit-then-bash ping-pong; batch independent file edits via edit_file.files or parallel calls, and use edit_file's verify parameter or run one check after the batch.]";
+    let dir = std::env::temp_dir().join(format!("omx-pingpong-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    for i in 1..=7 {
+        std::fs::write(project.join(format!("p{i}.txt")), format!("v{i}\n")).unwrap();
+    }
+    let project = project.canonicalize().unwrap();
+    let mut script = Vec::new();
+    for i in 1..=7 {
+        script.push(call(&format!("e{i}"), "edit_file", json!({ "path": format!("p{i}.txt"), "old_string": format!("v{i}"), "new_string": format!("w{i}") })));
+        script.push(call(&format!("c{i}"), "bash", json!({ "command": "true" })));
+    }
+    script.push(text("done"));
+    let (url, bodies) = recording_endpoint(script).await;
+    configure(&data, &project, &url);
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "ping pong test").await;
+    let reqs: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(dir);
+
+    let tool_msg = |call_id: &str| -> String {
+        reqs.last().unwrap()["messages"].as_array().unwrap().iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            .unwrap()["content"].as_str().unwrap().to_string()
+    };
+    assert!(!tool_msg("c2").contains(PINGPONG_NOTE));
+    assert!(tool_msg("c3").contains(PINGPONG_NOTE), "3rd edit->bash pair emits ping-pong note");
+    assert!(!tool_msg("c5").contains(PINGPONG_NOTE));
+    assert!(tool_msg("c6").contains(PINGPONG_NOTE), "6th edit->bash pair emits 2nd ping-pong note");
+    assert!(!tool_msg("c7").contains(PINGPONG_NOTE));
+    let fires = events.iter().filter(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == PINGPONG_NOTE)).count();
+    assert_eq!(fires, 2, "ping-pong note capped at 2 fires per turn");
 }

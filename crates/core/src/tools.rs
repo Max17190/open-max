@@ -616,16 +616,18 @@ pub fn tool_schemas() -> &'static Value {
         let i = || json!({"type": "integer"});
         let b = || json!({"type": "boolean"});
         let t = |name: &str, desc: &str, props: Value, req: &[&str]| {
-            json!({"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": props, "required": req}}})
+            let mut params = json!({"type": "object", "properties": props});
+            if !req.is_empty() { params["required"] = json!(req); }
+            json!({"type": "function", "function": {"name": name, "description": desc, "parameters": params}})
         };
         Value::Array(vec![
             t("list_dir", "Ls.", json!({"path": s()}), &["path"]),
             t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "offset": i(), "limit": i(), "ranges": {"type": "array", "items": {"type": "array", "items": i()}}}), &["path"]),
             t("write_file", "prefer edit_file.", json!({"path": s(), "content": s(), "verify": s()}), &["path", "content"]),
-            t("edit_file", "Edit.", json!({"path": s(), "edits": {"type": "array", "items": {"type": "object", "properties": {"old_string": s(), "new_string": s(), "replace_all": b()}, "required": ["old_string", "new_string"]}}, "files": {"type": "array", "items": {"type": "object"}}, "verify": s()}), &[]),
+            t("edit_file", "Edit; batch via files[], run verify.", json!({"path": s(), "edits": {"type": "array", "items": {"type": "object", "properties": {"old_string": s(), "new_string": s(), "replace_all": b()}, "required": ["old_string", "new_string"]}}, "files": {"type": "array", "items": {"type": "object", "properties": {"path": s(), "old_string": s(), "new_string": s(), "edits": {"type": "array", "items": {"type": "object"}}}}}, "verify": s()}), &[]),
             t("glob", "newest first", json!({"pattern": s()}), &["pattern"]),
             t("grep", "Regex.", json!({"pattern": s(), "path": s(), "glob": s(), "context": i(), "files_only": b()}), &["pattern"]),
-            t("bash", BASH_DESCRIPTION, json!({"command": s(), "commands": {"type": "array", "items": s()}, "fail_fast": b(), "timeout_secs": {"type": "integer", "description": format!("Default {BASH_DEFAULT_TIMEOUT_SECS}, max {BASH_MAX_TIMEOUT_SECS}")}}), &[]),
+            t("bash", BASH_DESCRIPTION, json!({"command": s(), "timeout_secs": {"type": "integer", "description": format!("Default {BASH_DEFAULT_TIMEOUT_SECS}, max {BASH_MAX_TIMEOUT_SECS}")}}), &[]),
         ])
     })
 }
@@ -2892,16 +2894,41 @@ const DIFF_BUDGET: Duration = Duration::from_millis(200);
 /// Format a write/edit diff and summary; keep the upper-bound caveat after
 /// `(+N −M)` so session replay still parses the exact badge counts.
 fn changed_file(verb: &str, root: &Path, path: &Path, old: &str, new: &str) -> ToolOutcome {
-    let (diff, complete) = diff_strings(&rel_display(root, path), old, new);
-    let mut summary = format!("{verb} {} (+{} −{})", diff.path, diff.added, diff.removed);
+    let (diff, complete, anchor) = diff_strings(&rel_display(root, path), old, new, verb == "edited");
+    let mut summary = format!("{verb} {} (+{} −{}){anchor}", diff.path, diff.added, diff.removed);
     if !complete {
         summary.push_str(" · counts are an upper bound");
     }
     ToolOutcome { ok: true, output: summary, diff: Some(diff), ..Default::default() }
 }
 
-/// Unified diff between two versions of a file, and whether it finished.
-fn diff_strings(rel: &str, old: &str, new: &str) -> (DiffInfo, bool) {
+fn edit_anchor(diff: &TextDiff<'_, '_, '_, str>) -> String {
+    use std::fmt::Write as _;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let (mut ws, new) = (false, diff.new_slices());
+    let max = new.len().max(1);
+    for op in diff.ops().iter().filter(|o| o.tag() != DiffTag::Equal) {
+        let nr = op.new_range();
+        let (s, e) = (nr.start.min(max - 1) + 1, nr.end.max(nr.start + 1).min(max));
+        match ranges.last_mut().filter(|(_, pe)| s <= *pe + 1) {
+            Some(last) => last.1 = last.1.max(e),
+            None => ranges.push((s, e)),
+        }
+        ws |= new[nr].iter().any(|l| l.trim_end_matches(['\r', '\n']).ends_with([' ', '\t']));
+    }
+    if ranges.is_empty() { return String::new(); }
+    let mut out = String::from(" ");
+    for (i, &(s, e)) in ranges.iter().take(3).enumerate() {
+        let _ = write!(out, "{}L{s}", if i > 0 { ", " } else { "" });
+        if e > s { let _ = write!(out, "-{e}"); }
+    }
+    if ranges.len() > 3 { out.push_str(", ..."); }
+    if ws { out.push_str(", trailing ws"); }
+    out
+}
+
+/// Unified diff between two versions of a file, whether it finished, and an optional edit anchor.
+fn diff_strings(rel: &str, old: &str, new: &str, with_anchor: bool) -> (DiffInfo, bool, String) {
     let deadline = Instant::now() + DIFF_BUDGET;
     let text_diff = TextDiff::configure().deadline(deadline).diff_lines(old, new);
     // Past its deadline the diff stops searching and writes each region left
@@ -2912,14 +2939,14 @@ fn diff_strings(rel: &str, old: &str, new: &str) -> (DiffInfo, bool) {
     // Counted per op, not per line, so a cut-off diff of a huge rewrite is
     // not walked line by line after its deadline. A deletion has an empty
     // new range and an insertion an empty old range.
-    let mut added = 0;
-    let mut removed = 0;
+    let (mut added, mut removed) = (0, 0);
     for op in text_diff.ops() {
         if op.tag() != DiffTag::Equal {
             removed += op.old_range().len();
             added += op.new_range().len();
         }
     }
+    let anchor = if with_anchor && !gave_up { edit_anchor(&text_diff) } else { String::new() };
     let diff = if gave_up {
         format!(
             "--- a/{rel}\n+++ b/{rel}\n(diff not shown: the change was too large to compare in time, so +{added} −{removed} may overcount)\n"
@@ -2931,35 +2958,26 @@ fn diff_strings(rel: &str, old: &str, new: &str) -> (DiffInfo, bool) {
             .header(&format!("a/{rel}"), &format!("b/{rel}"))
             .to_string()
     };
-    (DiffInfo { path: rel.to_string(), diff: truncate(&diff, 40_000), added, removed }, !gave_up)
+    (DiffInfo { path: rel.to_string(), diff: truncate(&diff, 40_000), added, removed }, !gave_up, anchor)
 }
 
 fn write_file(root: &Path, args: &Value) -> ToolOutcome {
-    let Some(rel) = file_path_arg(args) else {
-        return ToolOutcome::err("missing required argument: path");
-    };
-    let Some(content) = args["content"].as_str() else {
-        return ToolOutcome::err("missing required argument: content");
-    };
-    let path = match resolve_scoped_temp(root, rel, true) {
-        Ok(p) => p,
-        Err(e) => return ToolOutcome::err(e),
-    };
-    let old = match open_regular(&path) {
-        Ok((file, _)) => read_all(file).unwrap_or_default(),
-        // Nothing there yet, or nothing readable: the write decides.
-        Err(NotRegular::Io(_)) => String::new(),
-        Err(e) => return ToolOutcome::err(e.message(rel)),
-    };
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            return ToolOutcome::err(format!("cannot create directories: {e}"));
+    let inner = || -> Result<ToolOutcome, String> {
+        let rel = file_path_arg(args).ok_or("missing required argument: path")?;
+        let content = args["content"].as_str().ok_or("missing required argument: content")?;
+        let path = resolve_scoped_temp(root, rel, true)?;
+        let old = match open_regular(&path) {
+            Ok((file, _)) => read_all(file).unwrap_or_default(),
+            Err(NotRegular::Io(_)) => String::new(),
+            Err(e) => return Err(e.message(rel)),
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directories: {e}"))?;
         }
-    }
-    if let Err(e) = write_regular(&path, rel, content.as_bytes()) {
-        return ToolOutcome::err(e);
-    }
-    changed_file("wrote", root, &path, &old, content)
+        write_regular(&path, rel, content.as_bytes())?;
+        Ok(changed_file("wrote", root, &path, &old, content))
+    };
+    inner().unwrap_or_else(ToolOutcome::err)
 }
 
 /// The part of a line the closest-match hint compares: trimmed, and no more
@@ -3380,19 +3398,13 @@ fn reindent_replacement(new_string: &str, want_base: &str, hay_base: &str) -> St
     };
     let mut out = String::with_capacity(new_string.len() + hay_base.len() * 4);
     for chunk in new_string.split_inclusive('\n') {
-        let (body, eol) = match chunk.strip_suffix("\r\n") {
-            Some(b) => (b, "\r\n"),
-            None => match chunk.strip_suffix('\n') {
-                Some(b) => (b, "\n"),
-                None => (chunk, ""),
-            },
-        };
+        let (body, eol) = chunk.strip_suffix("\r\n").map(|b| (b, "\r\n"))
+            .or_else(|| chunk.strip_suffix('\n').map(|b| (b, "\n"))).unwrap_or((chunk, ""));
         if body.trim().is_empty() {
             out.push_str(eol);
         } else {
-            let rest = body.strip_prefix(strip_base).unwrap_or(body);
             out.push_str(hay_base);
-            out.push_str(rest);
+            out.push_str(body.strip_prefix(strip_base).unwrap_or(body));
             out.push_str(eol);
         }
     }
@@ -3422,23 +3434,16 @@ fn replacements(args: &Value) -> Result<Vec<(String, String, bool)>, String> {
         Value::String(text) => serde_json::from_str(text).map_err(|_| not_a_list())?,
         _ => return Err(not_a_list()),
     };
-    fn old_val(v: &Value) -> Option<&Value> {
-        v.get("old_string")
-            .filter(|x| !x.is_null())
-            .or_else(|| v.get("old").filter(|x| !x.is_null()))
+    fn field<'a>(v: &'a Value, a: &str, b: &str) -> Option<&'a Value> {
+        v.get(a).filter(|x| !x.is_null()).or_else(|| v.get(b).filter(|x| !x.is_null()))
     }
-    fn new_val(v: &Value) -> Option<&Value> {
-        v.get("new_string")
-            .filter(|x| !x.is_null())
-            .or_else(|| v.get("new").filter(|x| !x.is_null()))
-    }
-    let pair = |v: &Value| Some((old_val(v)?.as_str()?.to_string(), new_val(v)?.as_str()?.to_string()));
+    let pair = |v: &Value| Some((field(v, "old_string", "old")?.as_str()?.to_string(), field(v, "new_string", "new")?.as_str()?.to_string()));
     let all = |v: &Value| arg(v, "replace_all", Value::as_bool).unwrap_or(false);
     let mut list = Vec::new();
     match pair(args) {
         Some((old, new)) if !edits.is_empty() && old.is_empty() && new.is_empty() => {}
         Some((old, new)) => list.push((old, new, all(args))),
-        None if edits.is_empty() || old_val(args).is_some() || new_val(args).is_some() => {
+        None if edits.is_empty() || field(args, "old_string", "old").is_some() || field(args, "new_string", "new").is_some() => {
             return Err("missing required arguments: old_string and new_string".into())
         }
         None => {}
@@ -3464,9 +3469,7 @@ struct PreparedEdit {
 
 /// Validate and prepare all replacements for one file without touching disk.
 fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Result<PreparedEdit, String> {
-    let Some(rel) = file_path_arg(args) else {
-        return Err("missing required argument: path".into());
-    };
+    let rel = file_path_arg(args).ok_or("missing required argument: path")?;
     let mut list = replacements(args)?;
     // A lone replacement's errors read as they did before a call could carry
     // several; in a list each names its place.
@@ -3478,14 +3481,9 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
         // the ambiguity error would steer the model to replace_all, which
         // splices new_string between every character of the file.
         if old_string.is_empty() {
-            return Err(format!(
-                "{}old_string is empty; give the exact text to replace, or use write_file to create or replace a whole file",
-                label(i)
-            ));
+            return Err(format!("{}old_string is empty; give the exact text to replace, or use write_file to create or replace a whole file", label(i)));
         }
-        if old_string == new_string {
-            noops.push(i + 1);
-        }
+        if old_string == new_string { noops.push(i + 1); }
     }
     if noops.len() == total {
         let every = if total == 1 { "" } else { "in every edit, " };
@@ -3494,10 +3492,7 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
     let path = resolve_scoped_temp(root, rel, false)?;
     let (file, meta) = open_regular(&path).map_err(|e| e.message(rel))?;
     #[cfg(unix)]
-    let file_id = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
+    let file_id = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
     let _ = &meta;
     let old = read_all(file).map_err(|e| NotRegular::Io(e).message(rel))?;
 
@@ -3547,42 +3542,26 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
                 }
             }
         }
-        // Safe strictly-unique fallback when only trailing horizontal whitespace
-        // or CRLF/LF line endings prevented an exact match.
+        // Safe strictly-unique fallback when only trailing horizontal whitespace,
+        // CRLF/LF line endings, or common indentation prevented an exact match.
         if count == 0 && !*replace_all {
-            if let Some((start, end)) = find_unique_normalized_span(&old, old_string) {
-                let replacement = match_dominant_line_endings(new_string, crlf, lf);
-                if replacement != old[start..end] {
-                    *new_string = replacement;
-                    normalized_span = Some((start, end));
-                    normalized_any = true;
-                    count = 1;
-                }
+            let fallback = if let Some((start, end)) = find_unique_normalized_span(&old, old_string) {
+                Some((start, end, match_dominant_line_endings(new_string, crlf, lf)))
             } else {
-                // Strictly-unique common-indent-normalized fallback (modulo relative indent).
                 match find_unique_indent_span(&old, old_string) {
                     IndentMatch::Unique { start, end, hay_base, want_base } => {
-                        let reindented = reindent_replacement(new_string, &want_base, &hay_base);
-                        let replacement = match_dominant_line_endings(&reindented, crlf, lf);
-                        if replacement != old[start..end] {
-                            *new_string = replacement;
-                            normalized_span = Some((start, end));
-                            normalized_any = true;
-                            count = 1;
-                        }
+                        Some((start, end, match_dominant_line_endings(&reindent_replacement(new_string, &want_base, &hay_base), crlf, lf)))
                     }
                     IndentMatch::Ambiguous(lines) => {
                         let nums: Vec<String> = lines.iter().take(8).map(usize::to_string).collect();
                         let more = if lines.len() > 8 { ", ..." } else { "" };
-                        return Err(format!(
-                            "{}old_string matches {} times after indentation normalization (at lines {}{more}); provide a longer unique string with exact indentation",
-                            label(i),
-                            lines.len(),
-                            nums.join(", ")
-                        ));
+                        return Err(format!("{}old_string matches {} times after indentation normalization (at lines {}{more}); provide a longer unique string with exact indentation", label(i), lines.len(), nums.join(", ")));
                     }
-                    IndentMatch::None => {}
+                    IndentMatch::None => None,
                 }
+            };
+            if let Some((start, end, replacement)) = fallback.filter(|(s, e, r)| r != &old[*s..*e]) {
+                (*new_string, normalized_span, normalized_any, count) = (replacement, Some((start, end)), true, 1);
             }
         }
         if count > 1 && !*replace_all {
@@ -3593,30 +3572,20 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
                 nums.push(line.to_string());
             }
             let more = if count > 8 { ", ..." } else { "" };
-            return Err(format!(
-                "{}old_string matches {count} times (at lines {}{more}); provide a longer unique string or set replace_all to true",
-                label(i),
-                nums.join(", ")
-            ));
+            return Err(format!("{}old_string matches {count} times (at lines {}{more}); provide a longer unique string or set replace_all to true", label(i), nums.join(", ")));
         }
         if count == 0 {
             let deadline = Instant::now() + DIFF_BUDGET;
             let mixed_endings = crlf > 0 && crlf < lf && old_string.contains('\n');
-            let anchored = (!mixed_endings)
-                .then(|| anchored_hint(&old, old_string, deadline, cancel))
-                .flatten();
-            let mut hint = if cancel.is_cancelled() {
-                return Err("tool cancelled by user".into());
-            } else {
-                anchored.unwrap_or_else(|| closest_line_hint_until(&old, old_string, deadline, cancel))
+            let anchored = (!mixed_endings).then(|| anchored_hint(&old, old_string, deadline, cancel)).flatten();
+            let mut hint = match anchored {
+                Some(h) if !cancel.is_cancelled() => h,
+                None if !cancel.is_cancelled() => closest_line_hint_until(&old, old_string, deadline, cancel),
+                _ => return Err("tool cancelled by user".into()),
             };
-            if cancel.is_cancelled() {
-                return Err("tool cancelled by user".into());
-            }
+            if cancel.is_cancelled() { return Err("tool cancelled by user".into()); }
             if mixed_endings {
-                hint.push_str(&format!(
-                    " Note: {rel} mixes CRLF and LF line endings, which read_file does not show, so a multi-line old_string must match each line ending exactly; edit one line at a time or rewrite the file with write_file."
-                ));
+                hint.push_str(&format!(" Note: {rel} mixes CRLF and LF line endings, which read_file does not show, so a multi-line old_string must match each line ending exactly; edit one line at a time or rewrite the file with write_file."));
             }
             if total > 1 {
                 hint.push_str(" Each edit matches the file as it was before this call; nothing was written.");
@@ -3639,15 +3608,12 @@ fn prepare_single_edit(root: &Path, args: &Value, cancel: &CancelToken) -> Resul
     }
 
     // Splice every replacement in one pass.
-    let (first, all) = (&list[0].0, list[0].2);
-    let matches: Box<dyn Iterator<Item = (usize, usize, usize)>> = if total == 1 && spans.is_empty() {
-        let lone = old.match_indices(first.as_str()).take(if all { usize::MAX } else { 1 });
-        Box::new(lone.map(|(at, _)| (at, at + first.len(), 0)))
-    } else {
-        Box::new(spans.into_iter())
-    };
+    if total == 1 && spans.is_empty() {
+        let (first, all) = (&list[0].0, list[0].2);
+        spans.extend(old.match_indices(first.as_str()).take(if all { usize::MAX } else { 1 }).map(|(at, _)| (at, at + first.len(), 0)));
+    }
     let (mut new, mut at) = (String::with_capacity(old.len()), 0);
-    for (start, end, i) in matches {
+    for (start, end, i) in spans {
         new.push_str(&old[at..start]);
         new.push_str(&list[i].1);
         at = end;
@@ -3671,20 +3637,15 @@ fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
     let mut outcome = changed_file("edited", root, &edit.path, &edit.old, &edit.new);
     if edit.normalized_any {
         const NOTE: &str = " (matched after normalizing whitespace/CRLF)";
-        if let Some(pos) = outcome.output.find(" · counts are an upper bound") {
-            outcome.output.insert_str(pos, NOTE);
-        } else {
-            outcome.output.push_str(NOTE);
+        match outcome.output.find(" · counts are an upper bound") {
+            Some(pos) => outcome.output.insert_str(pos, NOTE),
+            None => outcome.output.push_str(NOTE),
         }
     }
     if !edit.noops.is_empty() {
         let n: Vec<String> = edit.noops.iter().map(usize::to_string).collect();
-        let s = if n.len() == 1 { "" } else { "s" };
-        outcome.output.push_str(&format!(
-            "\nedit{s} {} of {} changed nothing (old_string and new_string are identical); the others were applied",
-            n.join(", "),
-            edit.total
-        ));
+        let (s, joined) = (if n.len() == 1 { "" } else { "s" }, n.join(", "));
+        outcome.output.push_str(&format!("\nedit{s} {joined} of {} changed nothing (old_string and new_string are identical); the others were applied", edit.total));
     }
     outcome
 }
@@ -3692,103 +3653,68 @@ fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
 /// Replace exact non-overlapping text in one or more files atomically (pre-validating
 /// every file before writing any file so partial failure leaves disk clean).
 fn edit_file(root: &Path, args: &Value, cancel: &CancelToken) -> ToolOutcome {
-    let entries = match parse_edit_file_entries(args) {
-        Ok(entries) => entries,
-        Err(e) => return ToolOutcome::err(e),
-    };
+    edit_file_inner(root, args, cancel).unwrap_or_else(ToolOutcome::err)
+}
+
+fn edit_file_inner(root: &Path, args: &Value, cancel: &CancelToken) -> Result<ToolOutcome, String> {
+    let entries = parse_edit_file_entries(args)?;
     if entries.len() == 1 {
-        let edit = match prepare_single_edit(root, &entries[0], cancel) {
-            Ok(edit) => edit,
-            Err(e) => return ToolOutcome::err(e),
-        };
-        if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes()) {
-            return ToolOutcome::err(e);
-        }
-        return format_prepared_edit(root, &edit);
+        let edit = prepare_single_edit(root, &entries[0], cancel)?;
+        write_regular(&edit.path, &edit.rel, edit.new.as_bytes())?;
+        return Ok(format_prepared_edit(root, &edit));
     }
 
     let mut prepared = Vec::with_capacity(entries.len());
     let mut seen_paths = std::collections::HashSet::with_capacity(entries.len());
     #[cfg(unix)]
-    let mut seen_ids: std::collections::HashMap<(u64, u64), String> =
-        std::collections::HashMap::with_capacity(entries.len());
+    let mut seen_ids: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::with_capacity(entries.len());
     for (idx, entry) in entries.iter().enumerate() {
-        let edit = match prepare_single_edit(root, entry, cancel) {
-            Ok(edit) => edit,
-            Err(e) => {
-                let rel = file_path_arg(entry).unwrap_or("?");
-                let suffix = if e.to_ascii_lowercase().contains("nothing was written") {
-                    ""
-                } else {
-                    " Nothing was written."
-                };
-                return ToolOutcome::err(format!("files[{idx}] ({rel}): {e}{suffix}"));
-            }
-        };
+        let edit = prepare_single_edit(root, entry, cancel).map_err(|e| {
+            let rel = file_path_arg(entry).unwrap_or("?");
+            let suffix = if e.to_ascii_lowercase().contains("nothing was written") { "" } else { " Nothing was written." };
+            format!("files[{idx}] ({rel}): {e}{suffix}")
+        })?;
         if !seen_paths.insert(edit.path.clone()) {
-            return ToolOutcome::err(format!(
-                "duplicate path in files: {}; combine edits for the same file into one entry. Nothing was written.",
-                edit.rel
-            ));
+            return Err(format!("duplicate path in files: {}; combine edits for the same file into one entry. Nothing was written.", edit.rel));
         }
         #[cfg(unix)]
         if let Some(prev_rel) = seen_ids.insert(edit.file_id, edit.rel.clone()) {
-            return ToolOutcome::err(format!(
-                "duplicate target in files: {} and {} refer to the same file; combine edits for the same file into one entry. Nothing was written.",
-                prev_rel, edit.rel
-            ));
+            return Err(format!("duplicate target in files: {prev_rel} and {} refer to the same file; combine edits for the same file into one entry. Nothing was written.", edit.rel));
         }
         prepared.push(edit);
     }
 
     for (written, edit) in prepared.iter().enumerate() {
         if let Err(e) = write_regular(&edit.path, &edit.rel, edit.new.as_bytes()) {
-            let mut rollback_failed = Vec::new();
-            for prev in prepared[..written].iter().rev() {
-                if write_regular(&prev.path, &prev.rel, prev.old.as_bytes()).is_err() {
-                    rollback_failed.push(prev.rel.clone());
-                }
-            }
-            let note = if rollback_failed.is_empty() {
-                " Earlier files in this batch were restored."
+            let failed: Vec<&str> = prepared[..written].iter().rev()
+                .filter(|p| write_regular(&p.path, &p.rel, p.old.as_bytes()).is_err())
+                .map(|p| p.rel.as_str()).collect();
+            return Err(if failed.is_empty() {
+                format!("{e}. Earlier files in this batch were restored.")
             } else {
-                return ToolOutcome::err(format!(
-                    "{e}; rollback failed for: {}",
-                    rollback_failed.join(", ")
-                ));
-            };
-            return ToolOutcome::err(format!("{e}.{note}"));
+                format!("{e}; rollback failed for: {}", failed.join(", "))
+            });
         }
     }
 
-    let mut lines = Vec::with_capacity(prepared.len());
-    let mut combined_diff = String::new();
-    let (mut total_added, mut total_removed) = (0usize, 0usize);
+    let (mut lines, mut combined_diff, mut total_added, mut total_removed) = (Vec::with_capacity(prepared.len()), String::new(), 0, 0);
     for edit in &prepared {
         let single = format_prepared_edit(root, edit);
         lines.push(single.output);
         if let Some(d) = single.diff {
-            total_added += d.added;
-            total_removed += d.removed;
+            (total_added, total_removed) = (total_added + d.added, total_removed + d.removed);
             if combined_diff.len() < 40_000 {
-                if !combined_diff.is_empty() && !combined_diff.ends_with('\n') {
-                    combined_diff.push('\n');
-                }
+                if !combined_diff.is_empty() && !combined_diff.ends_with('\n') { combined_diff.push('\n'); }
                 combined_diff.push_str(&d.diff);
             }
         }
     }
-    ToolOutcome {
+    Ok(ToolOutcome {
         ok: true,
         output: lines.join("\n"),
-        diff: Some(DiffInfo {
-            path: format!("{} files", prepared.len()),
-            diff: truncate(&combined_diff, 40_000),
-            added: total_added,
-            removed: total_removed,
-        }),
+        diff: Some(DiffInfo { path: format!("{} files", prepared.len()), diff: truncate(&combined_diff, 40_000), added: total_added, removed: total_removed }),
         ..Default::default()
-    }
+    })
 }
 
 /// Strip uniform consecutive line-number prefixes (`12 `, `12: `, `12| `) from
@@ -6129,7 +6055,7 @@ mod tests {
             std::fs::read_to_string(root.join("lib.rs")).unwrap(),
             "fn a() {\n    uno();\n}\n\nfn b() {\n    dos();\n    dos();\n}\n\nfn c() {\n    three();\n}\n"
         );
-        assert_eq!(out.output, "edited lib.rs (+6 −4)");
+        assert_eq!(out.output, "edited lib.rs (+6 −4) L2, L6-7, L10-12");
         let diff = out.diff.as_ref().expect("edit_file emits DiffInfo for the UI");
         assert_eq!((diff.path.as_str(), diff.added, diff.removed), ("lib.rs", 6, 4));
         assert!(diff.diff.contains("+    uno();") && diff.diff.contains("+    three();"), "{}", diff.diff);
@@ -6183,7 +6109,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("n.txt")).unwrap(), "A\nbeta\nG\n");
         assert_eq!(
             out.output,
-            "edited n.txt (+2 −2)\nedits 2, 3 of 4 changed nothing (old_string and new_string are identical); the others were applied"
+            "edited n.txt (+2 −2) L1, L3\nedits 2, 3 of 4 changed nothing (old_string and new_string are identical); the others were applied"
         );
         // Errors of the others keep their place in the list.
         let out = edit_file(&root, &json!({"path": "n.txt", "edits": [
@@ -6232,18 +6158,37 @@ mod tests {
         std::fs::write(root.join("run.txt"), "head\nmarker\ntail\n").unwrap();
         let out = edit_file(&root, &json!({"path": "run.txt", "old_string": "marker\n", "new_string": body}));
         assert!(out.ok, "{}", out.output);
-        assert_eq!(out.output, "edited run.txt (+12 −1)");
+        assert_eq!(out.output, "edited run.txt (+12 −1) L2-13");
         assert!(out.diff.as_ref().is_some_and(|d| d.added == 12 && d.removed == 1 && d.diff.contains("+line 1")));
 
         std::fs::write(root.join("same.txt"), "aaaa\nb\n").unwrap();
         let out = edit_file(&root, &json!({"path": "same.txt", "old_string": "a", "new_string": "x", "replace_all": true}));
-        assert_eq!(out.output, "edited same.txt (+1 −1)");
+        assert_eq!(out.output, "edited same.txt (+1 −1) L1");
 
         let wide = format!("{}\n", "x".repeat(300));
         std::fs::write(root.join("wide.txt"), format!("{wide}keep\nkeep\nkeep\nkeep\nkeep\n").repeat(40)).unwrap();
         let out = edit_file(&root, &json!({"path": "wide.txt", "old_string": "x\n", "new_string": "y\n", "replace_all": true}));
         assert!(out.ok, "{}", out.output);
-        assert_eq!(out.output, "edited wide.txt (+40 −40)");
+        assert_eq!(out.output, "edited wide.txt (+40 −40) L1, L7, L13, ...");
+
+        // Trailing whitespace is reported ONLY when newly added lines introduce it (ignoring untouched lines & clean CRLF).
+        std::fs::write(root.join("ws.txt"), "untouched   \nclean\nend\n").unwrap();
+        let clean = edit_file(&root, &json!({"path": "ws.txt", "old_string": "clean", "new_string": "updated"}));
+        assert_eq!(clean.output, "edited ws.txt (+1 −1) L2");
+        let dirty = edit_file(&root, &json!({"path": "ws.txt", "old_string": "updated", "new_string": "updated  "}));
+        assert_eq!(dirty.output, "edited ws.txt (+1 −1) L2, trailing ws");
+        let del = edit_file(&root, &json!({"path": "ws.txt", "old_string": "updated  \n", "new_string": ""}));
+        assert_eq!(del.output, "edited ws.txt (+0 −1) L2");
+
+        // edit_file schema hints batching/verify and types files.items while bash keeps lean schema with commands compat.
+        let schemas = tool_schemas().as_array().unwrap();
+        let ef = schemas.iter().find(|t| t["function"]["name"] == "edit_file").unwrap();
+        let ef_desc = ef["function"]["description"].as_str().unwrap();
+        assert!(ef_desc.contains("files[]") && ef_desc.contains("verify"), "{ef_desc}");
+        let fi_props = &ef["function"]["parameters"]["properties"]["files"]["items"]["properties"];
+        for k in ["path", "old_string", "new_string", "edits"] {
+            assert!(fi_props.get(k).is_some(), "edit_file.files.items must type {k}: {fi_props}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6257,7 +6202,7 @@ mod tests {
         std::fs::write(root.join("s.txt"), "a\nb\nc\n").unwrap();
         let out = edit_file(&root, &json!({"path": "s.txt", "old_string": "b", "new_string": "B"}));
         assert!(out.ok, "{}", out.output);
-        assert_eq!(out.output, "edited s.txt (+1 −1)");
+        assert_eq!(out.output, "edited s.txt (+1 −1) L2");
         let out = edit_file(&root, &json!({"path": "s.txt", "old_string": "zzz", "new_string": "y"}));
         assert!(out.output.starts_with("old_string not found."), "{}", out.output);
         let out = edit_file(&root, &json!({"path": "s.txt"}));
@@ -6277,7 +6222,7 @@ mod tests {
         let out = edit_file(&root, &json!({"path": "w.txt", "edits": [
             {"old_string": "a", "new_string": "A"}, {"old_string": "c", "new_string": "C\nD"}]}));
         assert!(out.ok, "{:?}", out.output);
-        assert_eq!(out.output, "edited w.txt (+3 −2)", "the summary line alone, with no \\r");
+        assert_eq!(out.output, "edited w.txt (+3 −2) L1, L3-4", "the summary line alone, with no \\r");
         assert_eq!(std::fs::read_to_string(root.join("w.txt")).unwrap(), "A\r\nb\r\nC\r\nD\r\n");
         let _ = std::fs::remove_dir_all(root);
     }
