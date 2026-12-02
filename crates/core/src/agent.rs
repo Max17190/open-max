@@ -62,24 +62,6 @@ const MAX_CUT_CONTINUATIONS: usize = 4;
 /// Cap evicted pure-thought retries at the 2x ceiling so a stuck loop stops after 2 retries instead of 4.
 const MAX_THOUGHT_LOOP_STALLS: usize = 2;
 
-/// Action-oriented steering note emitted when consecutive pure-thought cuts trigger circular-thought eviction.
-fn thought_eviction_note(limit: usize, room: Option<usize>) -> String {
-    let next = room.map_or_else(
-        || {
-            "Immediately run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now."
-                .into()
-        },
-        |r| {
-            format!(
-                "The next reply may be up to {r} tokens: immediately run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now."
-            )
-        },
-    );
-    format!(
-        "[reply cut: reasoning hit max_tokens ({limit}) repeatedly without emitting a tool call, so the circular thought was not retained. {next}]"
-    )
-}
-
 /// Persisted without `Error: ` prefix; callers match exact equality so tool output is not misread.
 pub const APPROVAL_TIMEOUT_MESSAGE: &str =
     "Approval request timed out with no response. Stop and summarize what you were about to do.";
@@ -187,7 +169,20 @@ pub(crate) fn count_usage(
         return;
     }
     if ok {
-        for rel in tools::edit_target_paths(args) {
+        let mut paths = tools::edit_target_paths(args);
+        if name == "read_file" {
+            let items: Option<Vec<Value>> = match &args["files"] {
+                Value::Array(a) => Some(a.clone()),
+                Value::String(t) => serde_json::from_str(t).ok(),
+                _ => None,
+            };
+            paths.extend(items.into_iter().flatten().filter_map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            }));
+        }
+        for rel in paths {
             if name == "read_file" {
                 let absolute = project_root.join(&rel);
                 if let Some(skill) = registry
@@ -334,6 +329,7 @@ async fn accept_steers(
     hooks: &Hooks,
     cancelled: &Arc<CancelToken>,
     messages: &mut Vec<ChatMessage>,
+    closing: &mut ClosingCheck<'_>,
 ) -> bool {
     let queued = std::mem::take(
         core.steers
@@ -365,6 +361,7 @@ async fn accept_steers(
     messages.extend(accepted.iter().cloned().map(ChatMessage::user));
     save_messages(core, session_id, messages, false).await;
     for text in accepted {
+        closing.observe_prompt(&text);
         core.send_agent(session_id, AgentEvent::SteerAccepted { text });
     }
     true
@@ -863,6 +860,7 @@ async fn run_loop(
             &hooks,
             &cancelled,
             guard.messages(),
+            &mut closing,
         )
         .await;
         narrate_approval_policy(core, session_id, policy_mode, guard.messages()).await;
@@ -1327,19 +1325,15 @@ async fn run_loop(
                     .into_iter()
                     .chain(up.map(|_| endpoint.raised_limit(next, cs.raise)))
                     .max();
-                let note = if capped && thought_loop && thought {
-                    thought_eviction_note(limit, ask)
-                } else {
-                    crate::notes::continuation_note(
-                        capped,
-                        &mut asked,
-                        limit,
-                        kind,
-                        ask,
-                        kept,
-                        thought_loop,
-                    )
-                };
+                let note = crate::notes::continuation_note(
+                    capped,
+                    &mut asked,
+                    limit,
+                    kind,
+                    ask,
+                    kept,
+                    thought_loop,
+                );
                 save_note(core, session_id, guard.messages(), note).await;
                 continue 'turns;
             }
@@ -1362,6 +1356,7 @@ async fn run_loop(
                     &hooks,
                     &cancelled,
                     guard.messages(),
+                    &mut closing,
                 )
                 .await
             {
@@ -9918,7 +9913,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forced_compaction_keeps_calibration_until_usage_is_missing() {
+    async fn forced_compaction_keeps_calibration_across_missing_usage() {
         let mut session = SoftCompactionSession::new(300_000, None, None).await;
         let (stop, budgets) = session.turn("new context ".repeat(4_000)).await;
         assert_eq!(stop, "stop");
@@ -9968,15 +9963,15 @@ mod tests {
         assert_eq!(session.request_count(), 4);
         assert_eq!(
             session.ratio().await,
-            None,
-            "the completion reported no usage"
+            Some(ratio),
+            "a usage-less completion preserves the learned downward calibration"
         );
 
         let (stop, budgets) = session.turn("continue again".into()).await;
         assert_eq!(stop, "stop");
         assert!(
             budgets[0] <= 105_000,
-            "missing usage restores the plain target"
+            "calibrated budget remains bounded after the cut"
         );
         assert_eq!(
             session.request_count(),
@@ -12709,6 +12704,119 @@ echo run >> {}
             ],
             "one read and one successful write; the failed write and the source file do not count"
         );
+    }
+
+    #[test]
+    fn count_usage_tracks_read_file_batch_files_strings_and_objects() {
+        let dir = std::env::temp_dir().join(format!("omx-count-batch-{}", uuid::Uuid::new_v4()));
+        for name in ["alpha", "beta"] {
+            let skill_dir = dir.join(".agents/skills").join(name);
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name} skill\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let registry = Registry::build(&data_dir, &dir);
+        let usage = std::sync::Mutex::new(TurnUsage::default());
+        count_usage(
+            &usage,
+            &registry,
+            &dir,
+            "read_file",
+            &serde_json::json!({
+                "files": [
+                    ".agents/skills/alpha/SKILL.md",
+                    {"path": ".agents/skills/beta/SKILL.md"},
+                    ".openmax/memory/notes-a.md",
+                    {"path": ".openmax/memory/notes-b.md"},
+                    {"file": ".openmax/memory/notes-c.md"}
+                ]
+            }),
+            true,
+        );
+        count_usage(
+            &usage,
+            &registry,
+            &dir,
+            "read_file",
+            &serde_json::json!({
+                "files": r#"[".openmax/memory/notes-d.md"]"#
+            }),
+            true,
+        );
+        let delta = usage.lock().unwrap();
+        assert_eq!(
+            delta.ledger.skills,
+            vec!["beta".to_string(), "alpha".to_string()]
+        );
+        assert_eq!(
+            delta.memory,
+            vec![
+                ("notes-b".to_string(), "read".to_string()),
+                ("notes-c".to_string(), "read".to_string()),
+                ("notes-a".to_string(), "read".to_string()),
+                ("notes-d".to_string(), "read".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn accept_steers_observes_deliverables_for_closing_check() {
+        let dir =
+            std::env::temp_dir().join(format!("omx-steer-deliv-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (core, _rx) = Core::new(dir.join("data")).unwrap();
+        let sid = sessions::create(&core, project.display().to_string())
+            .unwrap()
+            .id;
+        core.steers.lock().unwrap().insert(
+            sid.clone(),
+            vec!["Also save the final report to reports/steer_summary.md.".into()],
+        );
+        let hooks = Hooks::discover(&project, &core.data_dir);
+        let cancelled = Arc::new(CancelToken::default());
+        let mut messages = vec![ChatMessage::user("start")];
+        let mut closing = ClosingCheck::new(&project);
+
+        let accepted = accept_steers(
+            &core,
+            &sid,
+            &project,
+            &hooks,
+            &cancelled,
+            &mut messages,
+            &mut closing,
+        )
+        .await;
+        assert!(accepted, "queued steer should be accepted");
+
+        let pre = closing.before_bash("bash", &serde_json::json!({"command": "true"}));
+        closing.record(
+            "bash",
+            &serde_json::json!({"command": "true"}),
+            true,
+            true,
+            "",
+            pre,
+        );
+        for _ in 0..3 {
+            closing.end_round(true);
+        }
+        let note = closing
+            .note_if_due(3, 20, false)
+            .expect("mid-turn steer deliverable must be observed by ClosingCheck");
+        assert!(
+            note.contains("reports/steer_summary.md"),
+            "expected steer deliverable in note: {note}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Measured: with two fat replies in the protected tail

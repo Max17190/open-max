@@ -271,7 +271,7 @@ pub(crate) fn edit_target_paths(args: &Value) -> Vec<String> {
     paths
 }
 
-fn read_target_paths(args: &Value) -> Vec<String> {
+pub(crate) fn read_target_paths(args: &Value) -> Vec<String> {
     let mut paths: Vec<String> = file_path_arg(args).map(str::to_string).into_iter().collect();
     let items: Option<Vec<Value>> = match &args["files"] {
         Value::Array(a) => Some(a.clone()),
@@ -1661,6 +1661,12 @@ pub(crate) struct SessionBackground {
     pub(crate) bash_cwd: Mutex<Option<PathBuf>>,
 }
 
+impl SessionBackground {
+    fn cwd_or(&self, fallback: &Path) -> PathBuf {
+        self.bash_cwd.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| fallback.to_path_buf())
+    }
+}
+
 /// Run one built-in tool as the only call of a session of its own, which no
 /// result has yet told about background processes. A session's calls go
 /// through [`execute_in_session`] instead.
@@ -2545,7 +2551,7 @@ fn read_single_file(root: &Path, args: &Value, caps: OutputCaps, max_bytes: usiz
             shown_spans: if shown_end == 0 { Vec::new() } else { vec![(window.offset, shown_end)] },
             total_lines: total,
             hit_eof,
-            byte_capped,
+            byte_capped: byte_capped && max_bytes >= caps.read_bytes(),
             is_empty: total == 0,
             outlined_unranged: outlined,
             is_ranged: false,
@@ -3927,6 +3933,11 @@ fn clean_unified_pair(old_raw: &str, new_raw: &str, is_git: bool) -> (String, St
     }
 }
 
+fn mark_no_trailing_nl(h: &mut PatchHunk, last_line_kind: Option<u8>) {
+    h.old_no_trailing_nl |= matches!(last_line_kind, Some(b'-' | b' '));
+    h.new_no_trailing_nl |= matches!(last_line_kind, Some(b'+' | b' '));
+}
+
 fn parse_codex_patch(text: &str) -> Result<Vec<PatchFileOp>, String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut idx = 0usize;
@@ -4030,17 +4041,7 @@ fn parse_codex_patch(text: &str) -> Result<Vec<PatchFileOp>, String> {
                     continue;
                 }
                 if l == "\\ No newline at end of file" {
-                    if let Some(h) = cur.as_mut() {
-                        match last_line_kind {
-                            Some(b'-') => h.old_no_trailing_nl = true,
-                            Some(b'+') => h.new_no_trailing_nl = true,
-                            Some(b' ') => {
-                                h.old_no_trailing_nl = true;
-                                h.new_no_trailing_nl = true;
-                            }
-                            _ => {}
-                        }
-                    }
+                    if let Some(h) = cur.as_mut() { mark_no_trailing_nl(h, last_line_kind); }
                     idx += 1;
                     continue;
                 }
@@ -4202,15 +4203,7 @@ fn parse_unified_patch(text: &str) -> Result<Vec<PatchFileOp>, String> {
                     break;
                 }
                 if hl == "\\ No newline at end of file" {
-                    match last_line_kind {
-                        Some(b'-') => hunk.old_no_trailing_nl = true,
-                        Some(b'+') => hunk.new_no_trailing_nl = true,
-                        Some(b' ') => {
-                            hunk.old_no_trailing_nl = true;
-                            hunk.new_no_trailing_nl = true;
-                        }
-                        _ => {}
-                    }
+                    mark_no_trailing_nl(&mut hunk, last_line_kind);
                     idx += 1;
                     continue;
                 }
@@ -4302,7 +4295,7 @@ fn parse_patch(raw: &str) -> Result<Vec<PatchFileOp>, String> {
     if cleaned.trim().is_empty() {
         return Err("patch must be a non-empty unified diff or apply_patch string".into());
     }
-    let is_codex = cleaned.lines().any(|l| {
+    let is_codex = cleaned.lines().find(|l| !l.trim().is_empty()).is_some_and(|l| {
         let t = l.trim();
         t == "*** Begin Patch"
             || l.starts_with("*** Update File:")
@@ -4361,6 +4354,9 @@ fn find_hunk_line_matches(file_lines: &[&str], needle: &[&str], start_at: usize,
 }
 
 fn disambiguate_hunk_hits(hits: &[usize], old_start_hint: Option<usize>) -> Option<usize> {
+    if hits.is_empty() {
+        return None;
+    }
     if hits.len() == 1 {
         return Some(hits[0]);
     }
@@ -4381,7 +4377,7 @@ fn disambiguate_hunk_hits(hits: &[usize], old_start_hint: Option<usize>) -> Opti
             _ => {}
         }
     }
-    (!tied).then(|| best.expect("non-empty hits").1)
+    (!tied).then_some(best?.1)
 }
 
 fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelToken) -> Result<(String, bool), String> {
@@ -4437,6 +4433,16 @@ fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelT
                 0
             } else if hunk.end_of_file {
                 old.len()
+            } else if let Some(start) = hunk.old_start {
+                if start == 0 {
+                    0
+                } else if start <= total_lines {
+                    cursor_line = start;
+                    line_spans[start - 1].1
+                } else {
+                    cursor_line = total_lines;
+                    old.len()
+                }
             } else if let Some(ctx) = hunk.header_context.as_deref() {
                 let ctx_t = ctx.trim();
                 let matches: Vec<usize> = (cursor_line..total_lines)
@@ -4448,19 +4454,11 @@ fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelT
                     let all: Vec<usize> = (0..total_lines)
                         .filter(|&i| file_lines[i].trim() == ctx_t || file_lines[i].contains(ctx_t))
                         .collect();
-                    disambiguate_hunk_hits(&all, hunk.old_start)
+                    disambiguate_hunk_hits(&all, None)
                 };
                 let line_idx = chosen.ok_or_else(|| format!("{h_label}could not anchor pure-addition hunk to header context {ctx:?}"))?;
                 cursor_line = line_idx + 1;
                 line_spans[line_idx].1
-            } else if let Some(start) = hunk.old_start {
-                if start == 0 || start <= 1 {
-                    0
-                } else if start <= total_lines {
-                    line_spans[start - 1].0
-                } else {
-                    old.len()
-                }
             } else {
                 return Err(format!("{h_label}pure-addition hunk has no line anchor or context"));
             };
@@ -4616,6 +4614,12 @@ fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelT
     Ok((new, normalized_any))
 }
 
+#[cfg(unix)]
+fn inode_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
 fn prepare_patch_edits(root: &Path, patch_text: &str, allow_outside_root: bool, cancel: &CancelToken) -> Result<Vec<PreparedEdit>, String> {
     let ops = parse_patch(patch_text)?;
     let mut prepared = Vec::with_capacity(ops.len());
@@ -4624,110 +4628,69 @@ fn prepare_patch_edits(root: &Path, patch_text: &str, allow_outside_root: bool, 
     let mut seen_ids: std::collections::HashMap<(u64, u64), String> = std::collections::HashMap::with_capacity(ops.len());
 
     for (idx, op) in ops.into_iter().enumerate() {
+        let p_err = |p: &str, e: String| format!("patch[{idx}] ({p}): {e}. Nothing was written.");
+        #[cfg(unix)]
+        let mut move_dest_id: Option<(u64, u64)> = None;
         let edit = match op {
             PatchFileOp::Add { path: rel, content } => {
-                let path = resolve_write_path(root, &rel, false, allow_outside_root)
-                    .map_err(|e| format!("patch[{idx}] ({rel}): {e}. Nothing was written."))?;
+                let path = resolve_write_path(root, &rel, false, allow_outside_root).map_err(|e| p_err(&rel, e))?;
                 let (existed, old, old_bytes, file_id) = match open_regular(&path) {
                     Ok((file, meta)) => {
                         #[cfg(unix)]
-                        let id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+                        let id = inode_id(&meta);
                         #[cfg(not(unix))]
                         let id = { let _ = &meta; None::<(u64, u64)> };
                         let raw = read_all_bytes(file).map_err(|e| NotRegular::Io(e).message(&rel))?;
-                        let text = String::from_utf8_lossy(&raw).into_owned();
-                        (true, text, Some(raw), id)
+                        (true, String::from_utf8_lossy(&raw).into_owned(), Some(raw), id)
                     }
                     Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new(), None, None),
-                    Err(other) => return Err(format!("patch[{idx}] ({rel}): {}. Nothing was written.", other.message(&rel))),
+                    Err(other) => return Err(p_err(&rel, other.message(&rel))),
                 };
                 #[cfg(not(unix))]
                 let _ = file_id;
-                PreparedEdit {
-                    path,
-                    rel,
-                    #[cfg(unix)]
-                    file_id,
-                    kind: PreparedKind::Write,
-                    existed,
-                    old,
-                    old_bytes,
-                    new: content,
-                    normalized_any: false,
-                    noops: Vec::new(),
-                    total: 1,
-                }
+                PreparedEdit { path, rel, #[cfg(unix)] file_id, kind: PreparedKind::Write, existed, old, old_bytes, new: content, normalized_any: false, noops: Vec::new(), total: 1 }
             }
             PatchFileOp::Delete { path: rel } => {
-                let path = resolve_write_path(root, &rel, false, allow_outside_root)
-                    .map_err(|e| format!("patch[{idx}] ({rel}): {e}. Nothing was written."))?;
-                let (file, meta) = open_regular(&path)
-                    .map_err(|e| format!("patch[{idx}] ({rel}): {}. Nothing was written.", e.message(&rel)))?;
+                let path = resolve_write_path(root, &rel, false, allow_outside_root).map_err(|e| p_err(&rel, e))?;
+                let (file, meta) = open_regular(&path).map_err(|e| p_err(&rel, e.message(&rel)))?;
                 #[cfg(unix)]
-                let file_id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+                let file_id = inode_id(&meta);
                 let _ = &meta;
-                let raw = read_all_bytes(file)
-                    .map_err(|e| format!("patch[{idx}] ({rel}): {}. Nothing was written.", NotRegular::Io(e).message(&rel)))?;
+                let raw = read_all_bytes(file).map_err(|e| p_err(&rel, NotRegular::Io(e).message(&rel)))?;
                 let old = String::from_utf8_lossy(&raw).into_owned();
-                PreparedEdit {
-                    path,
-                    rel,
-                    #[cfg(unix)]
-                    file_id,
-                    kind: PreparedKind::Delete,
-                    existed: true,
-                    old,
-                    old_bytes: Some(raw),
-                    new: String::new(),
-                    normalized_any: false,
-                    noops: Vec::new(),
-                    total: 1,
-                }
+                PreparedEdit { path, rel, #[cfg(unix)] file_id, kind: PreparedKind::Delete, existed: true, old, old_bytes: Some(raw), new: String::new(), normalized_any: false, noops: Vec::new(), total: 1 }
             }
             PatchFileOp::Update { path: rel, move_to, hunks } => {
-                let path = resolve_write_path(root, &rel, false, allow_outside_root)
-                    .map_err(|e| format!("patch[{idx}] ({rel}): {e}. Nothing was written."))?;
-                let (file, meta) = open_regular(&path)
-                    .map_err(|e| format!("patch[{idx}] ({rel}): {}. Nothing was written.", e.message(&rel)))?;
+                let path = resolve_write_path(root, &rel, false, allow_outside_root).map_err(|e| p_err(&rel, e))?;
+                let (file, meta) = open_regular(&path).map_err(|e| p_err(&rel, e.message(&rel)))?;
                 #[cfg(unix)]
-                let file_id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+                let file_id = inode_id(&meta);
                 let _ = &meta;
-                let raw = read_all_bytes(file)
-                    .map_err(|e| format!("patch[{idx}] ({rel}): {}. Nothing was written.", NotRegular::Io(e).message(&rel)))?;
-                let old = String::from_utf8(raw.clone())
-                    .map_err(|_| format!("patch[{idx}] ({rel}): file is not valid UTF-8. Nothing was written."))?;
+                let raw = read_all_bytes(file).map_err(|e| p_err(&rel, NotRegular::Io(e).message(&rel)))?;
+                let old = String::from_utf8(raw.clone()).map_err(|_| p_err(&rel, "file is not valid UTF-8".into()))?;
                 let hunk_total = hunks.len().max(1);
                 let (new, normalized_any) = apply_patch_hunks(&rel, &old, &hunks, cancel)?;
                 let kind = if let Some(dest_rel) = move_to {
-                    let dest = resolve_write_path(root, &dest_rel, false, allow_outside_root)
-                        .map_err(|e| format!("patch[{idx}] ({dest_rel}): {e}. Nothing was written."))?;
+                    let dest = resolve_write_path(root, &dest_rel, false, allow_outside_root).map_err(|e| p_err(&dest_rel, e))?;
                     if dest == path {
                         PreparedKind::Edit
                     } else {
                         let (dest_existed, dest_old_bytes) = match open_regular(&dest) {
-                            Ok((df, _)) => (true, Some(read_all_bytes(df).map_err(|e| NotRegular::Io(e).message(&dest_rel))?)),
+                            Ok((df, dmeta)) => {
+                                #[cfg(unix)]
+                                { move_dest_id = inode_id(&dmeta); }
+                                let _ = &dmeta;
+                                (true, Some(read_all_bytes(df).map_err(|e| NotRegular::Io(e).message(&dest_rel))?))
+                            }
                             Err(NotRegular::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
-                            Err(other) => return Err(format!("patch[{idx}] ({dest_rel}): {}. Nothing was written.", other.message(&dest_rel))),
+                            Err(other) => return Err(p_err(&dest_rel, other.message(&dest_rel))),
                         };
                         PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes }
                     }
                 } else {
                     PreparedKind::Edit
                 };
-                PreparedEdit {
-                    path,
-                    rel,
-                    #[cfg(unix)]
-                    file_id,
-                    kind,
-                    existed: true,
-                    old,
-                    old_bytes: Some(raw),
-                    new,
-                    normalized_any,
-                    noops: Vec::new(),
-                    total: hunk_total,
-                }
+                PreparedEdit { path, rel, #[cfg(unix)] file_id, kind, existed: true, old, old_bytes: Some(raw), new, normalized_any, noops: Vec::new(), total: hunk_total }
             }
         };
 
@@ -4743,6 +4706,12 @@ fn prepare_patch_edits(root: &Path, patch_text: &str, allow_outside_root: bool, 
         if let Some(id) = edit.file_id {
             if let Some(prev_rel) = seen_ids.insert(id, edit.rel.clone()) {
                 return Err(format!("duplicate target in patch: {prev_rel} and {} refer to the same file. Nothing was written.", edit.rel));
+            }
+        }
+        #[cfg(unix)]
+        if let (PreparedKind::Move { dest_rel, .. }, Some(id)) = (&edit.kind, move_dest_id) {
+            if let Some(prev_rel) = seen_ids.insert(id, dest_rel.clone()) {
+                return Err(format!("duplicate target in patch: {prev_rel} and {dest_rel} refer to the same file. Nothing was written."));
             }
         }
         prepared.push(edit);
@@ -4768,7 +4737,7 @@ fn prepare_single_edit(root: &Path, args: &Value, allow_outside_root: bool, canc
         let (existed, old, old_bytes, file_id) = match open_regular(&path) {
             Ok((file, meta)) => {
                 #[cfg(unix)]
-                let id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+                let id = inode_id(&meta);
                 #[cfg(not(unix))]
                 let id = { let _ = &meta; None::<(u64, u64)> };
                 let raw = read_all_bytes(file).map_err(|e| NotRegular::Io(e).message(rel))?;
@@ -4824,7 +4793,7 @@ fn prepare_single_edit(root: &Path, args: &Value, allow_outside_root: bool, canc
     let path = resolve_write_path(root, rel, false, allow_outside_root)?;
     let (file, meta) = open_regular(&path).map_err(|e| e.message(rel))?;
     #[cfg(unix)]
-    let file_id = { use std::os::unix::fs::MetadataExt; Some((meta.dev(), meta.ino())) };
+    let file_id = inode_id(&meta);
     let _ = &meta;
     let old = read_all(file).map_err(|e| NotRegular::Io(e).message(rel))?;
     let actual_rev = rev_of_bytes(old.as_bytes());
@@ -5037,6 +5006,14 @@ fn format_prepared_edit(root: &Path, edit: &PreparedEdit) -> ToolOutcome {
     outcome
 }
 
+fn restore_move_dest(dest: &Path, dest_rel: &str, existed: bool, old_bytes: Option<&[u8]>) -> bool {
+    if existed {
+        old_bytes.is_some_and(|b| write_regular(dest, dest_rel, b).is_ok())
+    } else {
+        std::fs::remove_file(dest).is_ok()
+    }
+}
+
 fn apply_prepared_edit(root: &Path, edit: &PreparedEdit, allow_outside_root: bool) -> Result<Vec<PathBuf>, String> {
     match &edit.kind {
         PreparedKind::Edit => {
@@ -5055,14 +5032,14 @@ fn apply_prepared_edit(root: &Path, edit: &PreparedEdit, allow_outside_root: boo
             std::fs::remove_file(&edit.path).map_err(|e| format!("cannot delete {}: {e}", edit.rel))?;
             Ok(Vec::new())
         }
-        PreparedKind::Move { dest, dest_rel, .. } => {
+        PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes } => {
             let dirs = ensure_parent_dir_for_write(root, dest, allow_outside_root)?;
             if let Err(e) = write_regular(dest, dest_rel, edit.new.as_bytes()) {
                 for dir in &dirs { let _ = std::fs::remove_dir(dir); }
                 return Err(e);
             }
             if let Err(e) = std::fs::remove_file(&edit.path) {
-                let _ = std::fs::remove_file(dest);
+                let _ = restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref());
                 for dir in &dirs { let _ = std::fs::remove_dir(dir); }
                 return Err(format!("cannot remove {} after moving to {dest_rel}: {e}", edit.rel));
             }
@@ -5179,13 +5156,8 @@ fn rollback_prepared_edits(written: &[PreparedEdit], created_dirs: &[Vec<PathBuf
             }
             PreparedKind::Move { dest, dest_rel, dest_existed, dest_old_bytes } => {
                 let src_bytes = p.old_bytes.as_deref().unwrap_or(p.old.as_bytes());
-                let src_ok = write_regular(&p.path, &p.rel, src_bytes).is_ok();
-                let dest_ok = if *dest_existed {
-                    dest_old_bytes.as_deref().is_some_and(|b| write_regular(dest, dest_rel, b).is_ok())
-                } else {
-                    std::fs::remove_file(dest).is_ok()
-                };
-                src_ok && dest_ok
+                write_regular(&p.path, &p.rel, src_bytes).is_ok()
+                    && restore_move_dest(dest, dest_rel, *dest_existed, dest_old_bytes.as_deref())
             }
         };
         for dir in dirs { let _ = std::fs::remove_dir(dir); }
@@ -5730,6 +5702,23 @@ fn clean_line_piece(line: &str, ansi: bool, cr: bool) -> Cow<'_, str> {
     }
 }
 
+fn is_pkg_progress(t: &str) -> bool {
+    if t.starts_with("Requirement already satisfied:") {
+        return true;
+    }
+    if let Some(r) = t.strip_prefix("Downloading ") {
+        let w = r.split_whitespace().next().unwrap_or("");
+        return r.starts_with("http://")
+            || r.starts_with("https://")
+            || [".whl", ".tar.gz", ".tgz", ".zip", ".tar.bz2", ".tar.xz"].iter().any(|s| w.ends_with(s))
+            || (r.contains(" (") && [" B)", " kB)", " MB)", " GB)"].iter().any(|s| r.ends_with(s)));
+    }
+    if let Some(r) = t.strip_prefix("Using cached ") {
+        return r.split_whitespace().next().is_some_and(|w| w.contains(['.', '-', '/']));
+    }
+    (t.starts_with("Unpacking ") || t.starts_with("Setting up ")) && t.contains(" (") && t.contains(')')
+}
+
 fn is_passing_or_progress_line(line: &str) -> bool {
     let trimmed = strip_line_ending(line).trim_end_matches('\r').trim();
     const KEEP: &[&str] = &["FAIL", "ERROR", "Error", "Traceback", "panic", "assert", "warning", "diff"];
@@ -5741,9 +5730,10 @@ fn is_passing_or_progress_line(line: &str) -> bool {
             return true;
         }
     }
-    ["✔ ", "✓ ", "PASS ", "--- PASS:", "Requirement already satisfied:", "Downloading ", "Using cached ", "Unpacking ", "Setting up "].iter().any(|p| trimmed.starts_with(p))
-        || (trimmed.starts_with("test ") && trimmed.ends_with(" ok"))
-        || (trimmed.contains("::") && (trimmed.ends_with(" PASSED") || trimmed.contains(" PASSED ")))
+    ["✔ ", "✓ ", "PASS ", "--- PASS:"].iter().any(|p| trimmed.starts_with(p))
+        || is_pkg_progress(trimmed)
+        || (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok"))
+        || (trimmed.contains("::") && (trimmed.starts_with("PASSED ") || trimmed.ends_with(" PASSED") || trimmed.contains(" PASSED ")))
 }
 
 fn condense_passing_runs<'a>(text: Cow<'a, str>, prev_spans: Vec<[usize; 4]>, map: bool) -> (Cow<'a, str>, Vec<[usize; 4]>) {
@@ -5888,12 +5878,35 @@ fn parse_collapsed_passing_count(trimmed: &str) -> Option<usize> {
     inner.parse::<usize>().ok()
 }
 
-fn is_distill_boilerplate_line(line: &str) -> Option<usize> {
-    let trimmed = strip_line_ending(line).trim_end_matches('\r').trim();
-    if trimmed.is_empty() {
+fn is_cargo_line(raw: &str, t: &str) -> bool {
+    let Some((verb, rest)) = raw.starts_with(' ').then(|| t.split_once(' ')).flatten() else {
+        return false;
+    };
+    let r = rest.trim_start();
+    let mut ws = r.split_whitespace();
+    let (w0, w1) = (ws.next().unwrap_or(""), ws.next().unwrap_or(""));
+    let ver = w1.starts_with('v') && w1.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+    let num = !w0.is_empty() && w0.bytes().all(|b| b.is_ascii_digit());
+    match verb {
+        "Compiling" | "Checking" | "Fresh" => ver,
+        "Downloading" => ver || r == "crates ...",
+        "Downloaded" => ver || (num && w1.starts_with("crate")),
+        "Locking" => num && w1.starts_with("package"),
+        "Updating" => ver || r.contains(" index") || r.contains(" repository") || r.contains(" registry"),
+        "Building" => ver || r.starts_with('['),
+        "Fetching" => ver || r.starts_with("crates"),
+        "Finished" => r.contains("target(s) in "),
+        _ => false,
+    }
+}
+
+fn is_distill_boilerplate_line(lines: &[&str], idx: usize) -> Option<usize> {
+    let line = lines[idx];
+    let t = strip_line_ending(line).trim_end_matches('\r').trim();
+    if t.is_empty() {
         return None;
     }
-    if let Some(n) = parse_collapsed_passing_count(trimmed) {
+    if let Some(n) = parse_collapsed_passing_count(t) {
         return Some(n);
     }
     const KEEP: &[&str] = &[
@@ -5901,117 +5914,95 @@ fn is_distill_boilerplate_line(line: &str) -> Option<usize> {
         "Traceback", "Exception", "panic", "assert", "AssertionError", "diff", "fatal:",
         "--- FAIL:", "FAILED",
     ];
-    if KEEP.iter().any(|kw| trimmed.contains(kw)) {
+    if KEEP.iter().any(|kw| t.contains(kw)) {
         return None;
     }
-    if is_passing_or_progress_line(line) {
-        return Some(1);
+    if let Some(name) = t.strip_prefix("=== RUN").map(str::trim_start).filter(|s| !s.is_empty()) {
+        let next = lines.get(idx + 1).map(|n| strip_line_ending(n).trim_end_matches('\r').trim());
+        let pass = next.and_then(|n| n.strip_prefix("--- PASS:")?.split_whitespace().next());
+        return (pass == Some(name)).then_some(1);
     }
-    const PREFIXES: &[&str] = &[
-        "Compiling ",
-        "Downloading ",
-        "Downloaded ",
-        "Fresh ",
-        "Locking ",
-        "Updating ",
-        "Checking ",
-        "Building ",
-        "Fetching ",
-        "=== RUN",
-        "=== PAUSE",
-        "=== CONT",
-        "ok  \t",
-        "ok   ",
-        "collecting ",
-        "Collecting ",
-        "npm http fetch ",
-        "npm info ",
-        "Get:",
-        "Hit:",
-    ];
-    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
-        return Some(1);
-    }
-    None
+    let apt = ["Get:", "Hit:", "Ign:"].iter().find_map(|p| t.strip_prefix(p)).is_some_and(|r| {
+        let n = r.bytes().take_while(u8::is_ascii_digit).count();
+        n > 0 && r.as_bytes().get(n) == Some(&b' ')
+    });
+    let pip_col = t.strip_prefix("Collecting ").is_some_and(|r| {
+        r.contains(" (from ")
+            || r.starts_with("http://")
+            || r.starts_with("https://")
+            || r.split_whitespace().next().is_some_and(|w| w.contains(['=', '<', '>', '~', '[']))
+    });
+    let matched = is_passing_or_progress_line(line)
+        || is_cargo_line(line, t)
+        || apt
+        || pip_col
+        || ["ok  \t", "collecting ... ", "npm http fetch ", "npm info "].iter().any(|p| t.starts_with(p));
+    matched.then_some(1)
 }
 
 /// At-birth structured distiller for high-volume test runner and compiler output.
-///
-/// - When `exit_ok == true`: if `text.len() > 2_048` and at least 10 boilerplate
-///   lines account for at least 50% of non-empty lines, collapses consecutive
-///   boilerplate runs into `[... N passing/build lines collapsed]` while keeping
-///   all summaries, warnings, and non-boilerplate lines.
-/// - When `exit_ok == false`: strips boilerplate passing/compiling lines whenever
-///   at least 6 boilerplate lines exist so 100% of the output budget goes to
-///   compiler errors, failing test names, assertion diffs, and tracebacks.
+/// Collapses consecutive structured tool boilerplate runs with explicit markers
+/// (`collapsed` on pass, `omitted` on fail) while preserving errors and Go `=== RUN`
+/// headers for non-passing tests.
 fn distill_process_text(text: &str, exit_ok: bool) -> Cow<'_, str> {
     if exit_ok && text.len() <= 2_048 {
         return Cow::Borrowed(text);
     }
-    let mut non_empty = 0usize;
-    let mut boilerplate = 0usize;
-    for line in text.split_inclusive('\n') {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (mut non_empty, mut boilerplate, mut cur_run, mut max_run) = (0usize, 0usize, 0usize, 0usize);
+    for (idx, &line) in lines.iter().enumerate() {
         let trimmed = strip_line_ending(line).trim_end_matches('\r').trim();
         if trimmed.is_empty() {
+            cur_run = 0;
             continue;
         }
-        if let Some(weight) = is_distill_boilerplate_line(line) {
+        if let Some(weight) = is_distill_boilerplate_line(&lines, idx) {
             boilerplate += weight;
             non_empty += weight;
+            cur_run += weight;
+            max_run = max_run.max(cur_run);
         } else {
             non_empty += 1;
+            cur_run = 0;
         }
     }
-    if exit_ok {
-        if boilerplate < 10 || boilerplate.saturating_mul(2) < non_empty {
-            return Cow::Borrowed(text);
-        }
-        use std::fmt::Write;
-        let mut out = String::with_capacity(text.len() / 2);
-        let mut run_count = 0usize;
-        let mut run_raw: Option<&str> = None;
-        let flush_run = |out: &mut String, run_count: &mut usize, run_raw: &mut Option<&str>| {
-            if *run_count >= 2 {
-                let _ = writeln!(out, "[... {} passing/build lines collapsed]", *run_count);
-            } else if let Some(single) = run_raw.take() {
-                out.push_str(single);
-            }
-            *run_count = 0;
-            *run_raw = None;
-        };
-        for line in text.split_inclusive('\n') {
-            if let Some(weight) = is_distill_boilerplate_line(line) {
-                if run_count == 0 {
-                    run_raw = Some(line);
-                } else {
-                    run_raw = None;
-                }
-                run_count += weight;
-            } else {
-                flush_run(&mut out, &mut run_count, &mut run_raw);
-                out.push_str(line);
-            }
-        }
-        flush_run(&mut out, &mut run_count, &mut run_raw);
-        if out.len() < text.len() {
-            Cow::Owned(out)
-        } else {
-            Cow::Borrowed(text)
-        }
+    let should_distill = if exit_ok {
+        boilerplate >= 10 && boilerplate.saturating_mul(2) >= non_empty
     } else {
-        if boilerplate < 6 {
-            return Cow::Borrowed(text);
+        boilerplate >= 6
+            && boilerplate < non_empty
+            && (max_run >= 6 || (max_run >= 4 && boilerplate.saturating_mul(3) >= non_empty))
+    };
+    if !should_distill {
+        return Cow::Borrowed(text);
+    }
+    use std::fmt::Write;
+    let marker = if exit_ok { "collapsed" } else { "omitted" };
+    let mut out = String::with_capacity(text.len() / 2);
+    let (mut run_count, mut run_raw) = (0usize, None::<&str>);
+    let flush_run = |out: &mut String, run_count: &mut usize, run_raw: &mut Option<&str>| {
+        if *run_count >= 2 {
+            let _ = writeln!(out, "[... {} passing/build lines {marker}]", *run_count);
+        } else if let Some(single) = run_raw.take() {
+            out.push_str(single);
         }
-        let mut out = String::with_capacity(text.len() / 2);
-        for line in text.split_inclusive('\n') {
-            if is_distill_boilerplate_line(line).is_none() {
-                out.push_str(line);
-            }
+        *run_count = 0;
+        *run_raw = None;
+    };
+    for (idx, &line) in lines.iter().enumerate() {
+        if let Some(weight) = is_distill_boilerplate_line(&lines, idx) {
+            run_raw = if run_count == 0 { Some(line) } else { None };
+            run_count += weight;
+        } else {
+            flush_run(&mut out, &mut run_count, &mut run_raw);
+            out.push_str(line);
         }
-        if out.trim().is_empty() {
-            return Cow::Borrowed(text);
-        }
+    }
+    flush_run(&mut out, &mut run_count, &mut run_raw);
+    if out.len() < text.len() && !out.trim().is_empty() {
         Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -6391,7 +6382,7 @@ async fn run_bash_process(
     let mut env = vec![(COMMAND_VAR.into(), command.into())];
     let cwd_guard = if persist_cwd {
         let path = std::env::temp_dir().join(format!("openmax-cwd-{}.txt", uuid::Uuid::new_v4().simple()));
-        let trap = format!("rc=$?; pwd -P > {} 2>/dev/null || true; exit $rc", shell_single_quote(&path.to_string_lossy()));
+        let trap = format!("__omx_rc=$?; command pwd -P >| {} 2>/dev/null || true; exit $__omx_rc", shell_single_quote(&path.to_string_lossy()));
         env.push((CWD_TRAP_VAR.into(), trap.into()));
         Some(TempCwdGuard(path))
     } else {
@@ -6414,7 +6405,7 @@ async fn run_bash_process(
     let result = execution::run_process_watching(request, cancel, wake, progress).await;
     if let Some(guard) = cwd_guard {
         if let Ok(raw) = std::fs::read_to_string(&guard.0) {
-            let trimmed = raw.trim();
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
             if !trimmed.is_empty() {
                 let cand = PathBuf::from(trimmed);
                 let mut slot = background.bash_cwd.lock().unwrap_or_else(|e| e.into_inner());
@@ -6643,6 +6634,8 @@ async fn append_verify_outcome(
 async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, cancel: Arc<CancelToken>, background: &SessionBackground) -> ToolOutcome {
     let Some(command) = args["command"].as_str() else { return ToolOutcome::err("missing required argument: command") };
     let deadline = bash_deadline(args);
+    let root_canon = crate::state::canonical_root(root);
+    let before_cwd = background.cwd_or(&root_canon);
     let (result, allow_wake, oom_delta) = run_bash_process(
         data_dir,
         root,
@@ -6665,6 +6658,11 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
     };
     if !already_oom {
         outcome.output.push_str(&oom_note_suffix(oom_delta));
+    }
+    let after_cwd = background.cwd_or(&root_canon);
+    if after_cwd != before_cwd {
+        let d = after_cwd.strip_prefix(&root_canon).ok().filter(|p| !p.as_os_str().is_empty()).unwrap_or(&after_cwd);
+        outcome.output.push_str(&format!("\n[bash cwd: {}; file tools resolve relative to project root]", d.display()));
     }
     outcome
 }
@@ -13426,10 +13424,11 @@ tests/test_e.py::test_e PASSED [100%]\n";
             )
             .await;
             assert!(scratch_check.ok && scratch_check.output.contains("scratch_ok"), "{}", scratch_check.output);
+            assert!(!scratch_check.output.contains("[bash cwd:"), "unchanged cwd must pay 0 bytes: {}", scratch_check.output);
         }
         assert!(std::env::temp_dir().join("openmax-scratch").is_dir());
 
-        // 2. `cd` persists across bash calls in the same session, and neither OPENMAX_COMMAND nor OPENMAX_CWD_TRAP leaks.
+        // 2. `cd` persists across bash calls, appends `[bash cwd: ...]` ONLY when cwd changes, and never leaks env vars.
         let cd1 = execute_in_session(
             "bash",
             &json!({"command": "cd sub/nested && env | grep -c '^OPENMAX_CWD_TRAP=' || true"}),
@@ -13440,9 +13439,14 @@ tests/test_e.py::test_e PASSED [100%]\n";
             &bg,
         )
         .await;
-        assert!(cd1.ok && cd1.output.trim() == "0", "{}", cd1.output);
+        assert!(cd1.ok && cd1.output.starts_with("0\n"), "{}", cd1.output);
+        assert!(
+            cd1.output.ends_with("\n[bash cwd: sub/nested; file tools resolve relative to project root]"),
+            "cwd change must emit visible note: {}",
+            cd1.output
+        );
         let pwd1 = execute_in_session("bash", &json!({"command": "pwd -P"}), &data, &root, caps, cancel.clone(), &bg).await;
-        assert!(pwd1.ok, "{}", pwd1.output);
+        assert!(pwd1.ok && !pwd1.output.contains("[bash cwd:"), "{}", pwd1.output);
         let expected_nested = root.join("sub/nested").canonicalize().unwrap();
         assert_eq!(PathBuf::from(pwd1.output.trim()), expected_nested);
 
@@ -13458,10 +13462,12 @@ tests/test_e.py::test_e PASSED [100%]\n";
         )
         .await;
         assert!(!fail_cd.ok && fail_cd.output.contains("exit code 42"), "{}", fail_cd.output);
+        assert!(fail_cd.output.contains("[bash cwd: sub; file tools resolve relative to project root]"), "{}", fail_cd.output);
         let pwd2 = execute_in_session("bash", &json!({"command": "pwd -P"}), &data, &root, caps, cancel.clone(), &bg).await;
+        assert!(!pwd2.output.contains("[bash cwd:"), "{}", pwd2.output);
         assert_eq!(PathBuf::from(pwd2.output.trim()), root.join("sub").canonicalize().unwrap());
 
-        // 4. Subshell `(cd ...)` does NOT change persistent cwd.
+        // 4. Subshell `(cd ...)` does NOT change persistent cwd and emits no cwd note.
         let sub_cd = execute_in_session(
             "bash",
             &json!({"command": "(cd nested); pwd -P"}),
@@ -13472,9 +13478,28 @@ tests/test_e.py::test_e PASSED [100%]\n";
             &bg,
         )
         .await;
-        assert!(sub_cd.ok && Path::new(sub_cd.output.trim()) == root.join("sub").canonicalize().unwrap(), "{}", sub_cd.output);
+        assert!(sub_cd.ok && !sub_cd.output.contains("[bash cwd:") && Path::new(sub_cd.output.trim()) == root.join("sub").canonicalize().unwrap(), "{}", sub_cd.output);
 
-        // 5. If the persisted directory is later deleted on disk, the next bash call cleanly falls back to project_root.
+        // 5. EXIT trap hardening: survives `set -o noclobber`, `readonly rc=...`, `pwd()` function shadow, and dirs with spaces!
+        let spaced = root.join(" dir with spaces ");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let hardened = execute_in_session(
+            "bash",
+            &json!({"command": format!("set -o noclobber; readonly rc=99; pwd() {{ echo fake; }}; cd {}; exit 17", shell_single_quote(&spaced.to_string_lossy()))}),
+            &data,
+            &root,
+            caps,
+            cancel.clone(),
+            &bg,
+        )
+        .await;
+        assert!(!hardened.ok && hardened.output.contains("exit code 17"), "{}", hardened.output);
+        assert!(hardened.output.contains("[bash cwd:  dir with spaces ; file tools resolve relative to project root]"), "{}", hardened.output);
+        let pwd_spaced = execute_in_session("bash", &json!({"command": "command pwd -P"}), &data, &root, caps, cancel.clone(), &bg).await;
+        assert!(pwd_spaced.ok && !pwd_spaced.output.contains("[bash cwd:"), "{}", pwd_spaced.output);
+        assert_eq!(PathBuf::from(pwd_spaced.output.trim_end_matches(['\r', '\n'])), spaced.canonicalize().unwrap());
+
+        // 6. If the persisted directory is later deleted on disk, the next bash call cleanly falls back to project_root and reports it.
         let ephem = root.join("ephem_dir");
         std::fs::create_dir_all(&ephem).unwrap();
         let into_ephem = execute_in_session(
@@ -13491,7 +13516,13 @@ tests/test_e.py::test_e PASSED [100%]\n";
         std::fs::remove_dir_all(&ephem).unwrap();
         let fallback = execute_in_session("bash", &json!({"command": "pwd -P"}), &data, &root, caps, cancel, &bg).await;
         assert!(fallback.ok, "{}", fallback.output);
-        assert_eq!(PathBuf::from(fallback.output.trim()), root.canonicalize().unwrap());
+        let root_canon = root.canonicalize().unwrap();
+        assert_eq!(PathBuf::from(fallback.output.lines().next().unwrap_or("")), root_canon);
+        assert!(
+            fallback.output.ends_with(&format!("\n[bash cwd: {}; file tools resolve relative to project root]", root_canon.display())),
+            "deleted-dir fallback must notify model: {}",
+            fallback.output
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -13823,7 +13854,7 @@ tests/test_e.py::test_e PASSED [100%]\n";
         assert!(d_ok.contains("80 passed, 1 warning in 2.41s"), "{d_ok}");
         assert!(d_ok.len() < pytest_ok.len() / 5);
 
-        // 2. Failing cargo build+test (>=6 boilerplate lines) strips all Compiling/Fresh/ok lines so errors get 100% budget!
+        // 2. Failing cargo build+test collapses Compiling/Fresh/Locking with explicit omitted marker (never silent deletion).
         let mut cargo_fail = String::new();
         for i in 0..25 {
             cargo_fail.push_str(&format!("   Compiling dep_crate_{i:02} v0.1.0\n"));
@@ -13832,6 +13863,7 @@ tests/test_e.py::test_e PASSED [100%]\n";
         cargo_fail.push_str("error[E0308]: mismatched types\n  --> src/lib.rs:42:9\n   |\n42 |     let n: u32 = \"oops\";\n   |                  ^^^^^^ expected `u32`, found `&str`\n");
         let d_fail = distill_process_text(&cargo_fail, false);
         assert!(matches!(d_fail, Cow::Owned(_)));
+        assert!(d_fail.contains("[... 28 passing/build lines omitted]"), "{d_fail}");
         assert!(!d_fail.contains("Compiling dep_crate_"), "{d_fail}");
         assert!(!d_fail.contains("Downloading extra"), "{d_fail}");
         assert!(!d_fail.contains("Fresh core"), "{d_fail}");
@@ -13839,7 +13871,7 @@ tests/test_e.py::test_e PASSED [100%]\n";
         assert!(d_fail.contains("error[E0308]: mismatched types"), "{d_fail}");
         assert!(d_fail.contains("expected `u32`, found `&str`"), "{d_fail}");
 
-        // 3. Failing go test strips === RUN / --- PASS / ok packages while preserving --- FAIL and assertion details.
+        // 3. Failing go test collapses passing pairs with omitted marker while preserving === RUN for failing/panicking/timed-out tests.
         let mut go_fail = String::new();
         for i in 0..10 {
             go_fail.push_str(&format!("=== RUN   TestOk{i}\n--- PASS: TestOk{i} (0.00s)\n"));
@@ -13847,19 +13879,282 @@ tests/test_e.py::test_e PASSED [100%]\n";
         go_fail.push_str("ok  \tgithub.com/acme/pkg/a\t0.123s\n");
         go_fail.push_str("=== RUN   TestBroken\n    broken_test.go:19: expected 5, got 4\n--- FAIL: TestBroken (0.01s)\nFAIL\tgithub.com/acme/pkg/b\t0.020s\n");
         let d_go = distill_process_text(&go_fail, false);
+        assert!(d_go.contains("[... 21 passing/build lines omitted]"), "{d_go}");
         assert!(!d_go.contains("--- PASS:"), "{d_go}");
         assert!(!d_go.contains("ok  \tgithub.com/acme/pkg/a"), "{d_go}");
+        assert!(d_go.contains("=== RUN   TestBroken"), "must keep === RUN for failing test: {d_go}");
         assert!(d_go.contains("broken_test.go:19: expected 5, got 4"), "{d_go}");
         assert!(d_go.contains("--- FAIL: TestBroken"), "{d_go}");
 
-        // 4. Non-boilerplate text (logs, JSON, code) stays untouched (`Cow::Borrowed`) on both pass & fail.
+        // 3b. Go test panic and timeout MUST preserve the `=== RUN` test name right before the panic / EOF!
+        let mut go_panic = String::new();
+        for i in 0..10 {
+            go_panic.push_str(&format!("=== RUN   TestPass{i}\n--- PASS: TestPass{i} (0.00s)\n"));
+        }
+        go_panic.push_str("=== RUN   TestPanicsHere\npanic: runtime error: nil pointer dereference\ngoroutine 7 [running]:\n");
+        let d_panic = distill_process_text(&go_panic, false);
+        assert!(d_panic.contains("[... 20 passing/build lines omitted]"), "{d_panic}");
+        assert!(d_panic.contains("=== RUN   TestPanicsHere\npanic: runtime error"), "{d_panic}");
+
+        let mut go_timeout = String::new();
+        for i in 0..10 {
+            go_timeout.push_str(&format!("=== RUN   TestPass{i}\n--- PASS: TestPass{i} (0.00s)\n"));
+        }
+        go_timeout.push_str("=== RUN   TestHangsForever\n");
+        let d_timeout = distill_process_text(&go_timeout, false);
+        assert!(d_timeout.contains("=== RUN   TestHangsForever"), "{d_timeout}");
+
+        // 4. Bare English lines from python3/grep/cat/diff are NEVER stripped on pass or fail.
+        let mut english = String::new();
+        for i in 0..5 {
+            english.push_str(&format!(
+                "Checking input file {i}\nUpdating cache entry {i}\nBuilding report {i}\nFetching user {i}\nDownloading attachment {i}\nCollecting metrics {i}\nFresh data {i}\nGet: user {i}\nHit: route {i}\nok   row {i}\n"
+            ));
+        }
+        english.push_str("exit status 1\n");
+        assert!(english.len() > 2_048 || english.lines().count() >= 50);
+        assert!(matches!(distill_process_text(&english, false), Cow::Borrowed(_)), "bare English must never be stripped on failure");
+        let long_english = english.repeat(4);
+        assert!(long_english.len() > 2_048);
+        assert!(matches!(distill_process_text(&long_english, true), Cow::Borrowed(_)), "bare English must never be stripped on pass");
+
+        // 4b. Short failing scripts or scattered boilerplate runs stay untouched (`Cow::Borrowed`).
+        let short_fail = "   Compiling a v0.1.0\n   Compiling b v0.1.0\n   Compiling c v0.1.0\nerror: boom\n";
+        assert!(matches!(distill_process_text(short_fail, false), Cow::Borrowed(_)));
+        let scattered: String = (0..8).map(|i| format!("   Compiling c{i} v0.1.0\napp log line {i}\n")).collect();
+        assert!(matches!(distill_process_text(&scattered, false), Cow::Borrowed(_)));
+        let only_boiler: String = (0..10).map(|i| format!("   Compiling c{i} v0.1.0\n")).collect();
+        assert!(matches!(distill_process_text(&only_boiler, false), Cow::Borrowed(_)));
+
+        // 4c. Structured apt/pip output IS recognized on failure with an explicit omitted marker.
+        let apt_pip = "\
+Get:1 http://archive.ubuntu.com/ubuntu noble InRelease [256 kB]\n\
+Hit:2 http://security.ubuntu.com/ubuntu noble-security InRelease\n\
+Collecting requests>=2.28.0\n\
+Collecting urllib3<3 (from requests)\n\
+Downloading urllib3-2.0.whl (120 kB)\n\
+Using cached certifi-2026.whl\n\
+Requirement already satisfied: idna in /usr/lib\n\
+E: Unable to locate package nonexistent\n";
+        let d_apt = distill_process_text(apt_pip, false);
+        assert!(matches!(d_apt, Cow::Owned(_)));
+        assert!(d_apt.contains("[... 7 passing/build lines omitted]"), "{d_apt}");
+        assert!(d_apt.contains("E: Unable to locate package nonexistent"), "{d_apt}");
+
+        // 5. Non-boilerplate text (logs, JSON, code) stays untouched (`Cow::Borrowed`) on both pass & fail.
         let non_boiler = (0..100).map(|i| format!("{{\"id\": {i}, \"msg\": \"normal application log entry\"}}\n")).collect::<String>();
         assert!(matches!(distill_process_text(&non_boiler, true), Cow::Borrowed(_)));
         assert!(matches!(distill_process_text(&non_boiler, false), Cow::Borrowed(_)));
 
-        // 5. Passing output <= 2 KiB stays untouched (`Cow::Borrowed`).
+        // 6. Passing output <= 2 KiB stays untouched (`Cow::Borrowed`).
         let small_pass = (0..12).map(|i| format!("test t_{i} ... ok\n")).collect::<String>();
         assert!(small_pass.len() <= 2_048);
         assert!(matches!(distill_process_text(&small_pass, true), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn patch_pure_addition_anchors_by_old_start_without_panicking_and_codex_uses_header_context() {
+        assert_eq!(disambiguate_hunk_hits(&[], Some(5)), None);
+        assert_eq!(disambiguate_hunk_hits(&[], None), None);
+
+        let root = temp_project();
+        let base = "L1\nL2\nL3\nL4\nL5\nL6\n";
+        std::fs::write(root.join("src/lines.txt"), base).unwrap();
+
+        // 1. Unified diff `@@ -5,0 +6,1 @@ nonexistent_fn` does NOT panic and inserts AFTER line 5.
+        let p_after_5 = "--- a/src/lines.txt\n+++ b/src/lines.txt\n@@ -5,0 +6,1 @@ nonexistent_fn\n+INSERTED_AFTER_5\n";
+        let r5 = edit_file(&root, &json!({"patch": p_after_5}));
+        assert!(r5.ok, "{}", r5.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/lines.txt")).unwrap(), "L1\nL2\nL3\nL4\nL5\nINSERTED_AFTER_5\nL6\n");
+
+        // 2. Unified diff `@@ -0,0 +1,1 @@` inserts at top vs `@@ -1,0 +2,1 @@` inserts AFTER line 1.
+        std::fs::write(root.join("src/lines.txt"), base).unwrap();
+        let p_top = "--- a/src/lines.txt\n+++ b/src/lines.txt\n@@ -0,0 +1,1 @@\n+TOP\n";
+        let r0 = edit_file(&root, &json!({"patch": p_top}));
+        assert!(r0.ok, "{}", r0.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/lines.txt")).unwrap(), "TOP\nL1\nL2\nL3\nL4\nL5\nL6\n");
+
+        std::fs::write(root.join("src/lines.txt"), base).unwrap();
+        let p_after_1 = "--- a/src/lines.txt\n+++ b/src/lines.txt\n@@ -1,0 +2,1 @@\n+AFTER_1\n";
+        let r1 = edit_file(&root, &json!({"patch": p_after_1}));
+        assert!(r1.ok, "{}", r1.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/lines.txt")).unwrap(), "L1\nAFTER_1\nL2\nL3\nL4\nL5\nL6\n");
+
+        // 3. Codex `apply_patch` (`old_start` is None) uses `header_context` and returns Err (never panics) when missing.
+        std::fs::write(root.join("src/lines.txt"), "fn target() {\n}\n").unwrap();
+        let codex_ok = "*** Begin Patch\n*** Update File: src/lines.txt\n@@ fn target()\n+    let x = 1;\n*** End Patch\n";
+        let rc_ok = edit_file(&root, &json!({"patch": codex_ok}));
+        assert!(rc_ok.ok, "{}", rc_ok.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/lines.txt")).unwrap(), "fn target() {\n    let x = 1;\n}\n");
+
+        let codex_miss = "*** Begin Patch\n*** Update File: src/lines.txt\n@@ nonexistent_fn\n+    let y = 2;\n*** End Patch\n";
+        let rc_miss = edit_file(&root, &json!({"patch": codex_miss}));
+        assert!(!rc_miss.ok && rc_miss.output.contains("could not anchor"), "{}", rc_miss.output);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn move_remove_source_failure_restores_existing_dest_and_deletes_new_dest() {
+        let root = temp_project();
+        let missing_src = root.join("src/already_gone.rs");
+
+        // 1. Pre-existing destination MUST be restored to `dest_old_bytes` (never deleted!) if removing source fails.
+        let existing_dest = root.join("src/existing_dest.rs");
+        std::fs::write(&existing_dest, "original dest\n").unwrap();
+        let edit_overwrite = PreparedEdit {
+            path: missing_src.clone(),
+            rel: "src/already_gone.rs".into(),
+            #[cfg(unix)]
+            file_id: None,
+            kind: PreparedKind::Move {
+                dest: existing_dest.clone(),
+                dest_rel: "src/existing_dest.rs".into(),
+                dest_existed: true,
+                dest_old_bytes: Some(b"original dest\n".to_vec()),
+            },
+            existed: true,
+            old: "src\n".into(),
+            old_bytes: Some(b"src\n".to_vec()),
+            new: "new content\n".into(),
+            normalized_any: false,
+            noops: Vec::new(),
+            total: 1,
+        };
+        let err = apply_prepared_edit(&root, &edit_overwrite, false).unwrap_err();
+        assert!(err.contains("cannot remove src/already_gone.rs"), "{err}");
+        assert_eq!(std::fs::read_to_string(&existing_dest).unwrap(), "original dest\n");
+
+        // 2. Newly created destination MUST be removed if removing source fails.
+        let new_dest = root.join("src/new_dest.rs");
+        let edit_new = PreparedEdit {
+            path: missing_src,
+            rel: "src/already_gone.rs".into(),
+            #[cfg(unix)]
+            file_id: None,
+            kind: PreparedKind::Move {
+                dest: new_dest.clone(),
+                dest_rel: "src/new_dest.rs".into(),
+                dest_existed: false,
+                dest_old_bytes: None,
+            },
+            existed: true,
+            old: "src\n".into(),
+            old_bytes: Some(b"src\n".to_vec()),
+            new: "new content\n".into(),
+            normalized_any: false,
+            noops: Vec::new(),
+            total: 1,
+        };
+        let err2 = apply_prepared_edit(&root, &edit_new, false).unwrap_err();
+        assert!(err2.contains("cannot remove src/already_gone.rs"), "{err2}");
+        assert!(!new_dest.exists(), "newly created dest must be cleaned up on remove_file error");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batched_read_file_reduced_byte_cap_does_not_poison_standalone_read_cache() {
+        let root = temp_project();
+        let caps = OutputCaps::default();
+        let big_body: String = (1..=220).map(|i| format!("plain data row {i:03}: {}\n", "x".repeat(32))).collect();
+        assert!(big_body.len() > caps.batch_read_bytes() / 6 && big_body.len() < caps.read_bytes() - 1024);
+        std::fs::write(root.join("big.txt"), &big_body).unwrap();
+        for i in 1..=5 {
+            std::fs::write(root.join(format!("f{i}.txt")), format!("small file {i}\n")).unwrap();
+        }
+        let mut cache = ReadCache::with_caps(&root, caps);
+        let batch_args = json!({"files": [
+            {"path": "big.txt"}, {"path": "f1.txt"}, {"path": "f2.txt"},
+            {"path": "f3.txt"}, {"path": "f4.txt"}, {"path": "f5.txt"}
+        ]});
+        let cancel = CancelToken::default();
+        let mut batch_out = super::read_file(&root, &batch_args, caps, &cancel);
+        assert!(batch_out.ok, "{}", batch_out.output);
+        assert!(batch_out.output.contains("… output limit reached at line "), "batch share must truncate big.txt: {}", batch_out.output);
+        cache.observe("read_file", &batch_args, &mut batch_out, false);
+
+        // Standalone read of big.txt MUST NOT be stubbed by the reduced-budget batch truncation!
+        let solo_args = json!({"path": "big.txt"});
+        assert!(cache.lookup("read_file", &solo_args).is_none(), "reduced-cap batch must not poison standalone ReadCache");
+        assert!(cache.lookup("read_file", &json!({"path": "big.txt", "offset": 1, "limit": caps.default_read_lines()})).is_none());
+        let mut solo_out = super::read_file(&root, &solo_args, caps, &cancel);
+        assert!(solo_out.ok && solo_out.output.contains("220 plain data row 220"), "{}", solo_out.output);
+        cache.observe("read_file", &solo_args, &mut solo_out, false);
+        assert!(cache.lookup("read_file", &solo_args).is_some(), "full standalone read must now hit ReadCache");
+
+        // A full-budget standalone byte-capped read STILL caches repeated identical standalone reads.
+        let huge_body: String = (1..=800).map(|i| format!("huge row {i:03}: {}\n", "y".repeat(48))).collect();
+        std::fs::write(root.join("huge.txt"), &huge_body).unwrap();
+        let huge_args = json!({"path": "huge.txt"});
+        let mut huge_out = super::read_file(&root, &huge_args, caps, &cancel);
+        assert!(huge_out.ok && huge_out.output.contains("… output limit reached at line "), "{}", huge_out.output);
+        cache.observe("read_file", &huge_args, &mut huge_out, false);
+        assert!(cache.lookup("read_file", &huge_args).is_some(), "full-budget byte-capped read must still cache");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parse_patch_unified_diff_mentioning_codex_markers_stays_unified() {
+        let root = temp_project();
+        std::fs::write(root.join("src/doc.txt"), "header\n*** Begin Patch\n*** Add File: demo.rs\nold_line\nfooter\n").unwrap();
+        let diff = "\
+diff --git a/src/doc.txt b/src/doc.txt
+--- a/src/doc.txt
++++ b/src/doc.txt
+@@ -1,5 +1,6 @@
+ header
+ *** Begin Patch
+ *** Add File: demo.rs
+-old_line
++new_line
++*** Begin Patch
+ footer
+";
+        let ops = parse_patch(diff).expect("unified diff mentioning *** Begin Patch must parse as unified");
+        assert_eq!(ops.len(), 1);
+        let out = edit_file(&root, &json!({"patch": diff}));
+        assert!(out.ok, "{}", out.output);
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/doc.txt")).unwrap(),
+            "header\n*** Begin Patch\n*** Add File: demo.rs\nnew_line\n*** Begin Patch\nfooter\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_patch_edits_rejects_hardlink_aliasing_on_move_destination() {
+        let root = temp_project();
+        std::fs::write(root.join("src/a.rs"), "const A: i32 = 1;\n").unwrap();
+        std::fs::hard_link(root.join("src/a.rs"), root.join("src/b.rs")).unwrap();
+        let self_move = "*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@\n-const A: i32 = 1;\n+const A: i32 = 2;\n*** End Patch\n";
+        let r1 = edit_file(&root, &json!({"patch": self_move}));
+        assert!(!r1.ok && r1.output.contains("duplicate target in patch"), "{}", r1.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/a.rs")).unwrap(), "const A: i32 = 1;\n");
+
+        std::fs::write(root.join("src/x.rs"), "const X: i32 = 1;\n").unwrap();
+        std::fs::write(root.join("src/dest.rs"), "const D: i32 = 1;\n").unwrap();
+        std::fs::hard_link(root.join("src/dest.rs"), root.join("src/alias.rs")).unwrap();
+        let cross_move = "\
+*** Begin Patch
+*** Update File: src/x.rs
+*** Move to: src/dest.rs
+@@
+-const X: i32 = 1;
++const X: i32 = 2;
+*** Update File: src/alias.rs
+@@
+-const D: i32 = 1;
++const D: i32 = 9;
+*** End Patch
+";
+        let r2 = edit_file(&root, &json!({"patch": cross_move}));
+        assert!(!r2.ok && r2.output.contains("duplicate target in patch"), "{}", r2.output);
+        assert!(root.join("src/x.rs").exists());
+        assert_eq!(std::fs::read_to_string(root.join("src/dest.rs")).unwrap(), "const D: i32 = 1;\n");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

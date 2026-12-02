@@ -4461,6 +4461,10 @@ fn a_check_rolls_back_handback_on_error() {
         "{}",
         run.stderr
     );
+    let last_event: serde_json::Value =
+        serde_json::from_str(run.stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last_event["type"], "done", "{last_event}");
+    assert_eq!(last_event["stop_reason"], "error", "{last_event}");
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 
@@ -4487,6 +4491,10 @@ fn a_check_rolls_back_handback_on_dead_tree() {
     let rec = run.record();
     assert_eq!(rec["handback_rolled_back"], true, "{rec}");
     assert_eq!(rec["handback_rollback_reason"], "dead_tree", "{rec}");
+    let last_event: serde_json::Value =
+        serde_json::from_str(run.stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last_event["type"], "done", "{last_event}");
+    assert_eq!(last_event["stop_reason"], "stop", "{last_event}");
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 }
 
@@ -4640,6 +4648,143 @@ fn a_check_handback_caps_rounds_and_promotes_passing_cap_exit() {
         "{bad_dones:?}"
     );
     let _ = std::fs::remove_dir_all(bad.project.parent().unwrap());
+}
+
+/// Decoupled `defer_done` hand-back behavior across non-JSON and `--json`
+/// modes for both `max_iterations` and `budget_exhausted`: promoted cap exits
+/// suppress cap stderr and emit `"stop"`, while rolled-back cap exits emit the
+/// authoritative cap `Done` (in `--json`) and the standard `openmax: stopped
+/// (<reason>)` line (in non-JSON).
+#[test]
+fn a_check_handback_defers_cap_stderr_and_done_across_json_and_text() {
+    let run_text = |tag: &str, script: Vec<String>| -> (Option<i32>, String, String, PathBuf) {
+        let (project, home) = fresh_dirs(tag);
+        let tmp = project.parent().unwrap().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (base_url, _requests, _server) =
+            spawn_scripted_server(script.into_iter().map(|s| (s, true)).collect());
+        write_settings_with_mode(&home, &base_url, "auto");
+        let out = cmd(&project, &home)
+            .env("TMPDIR", &tmp)
+            .stdin(Stdio::null())
+            .args(["--trust-project", "--second-look", "-p", CHECKED_TASK])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            project,
+        )
+    };
+    let bash_with_out = |id: &str, command: &str, out_toks: u64| {
+        sse(&[
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"bash","arguments":serde_json::json!({"command":command}).to_string()}}]},"finish_reason":null}]}),
+            serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            serde_json::json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":out_toks}}),
+        ])
+    };
+
+    // 1. Non-JSON `max_iterations` promoted -> exit 0, no `openmax: stopped (...)` on stderr.
+    let mut text_iter_pass = vec![
+        bash_call("printf 'one\n' > out.txt"),
+        sse_text("wrote one"),
+        bash_call("grep -q two out.txt"),
+        sse_text("OBJECTION [CMD_1]: missing two"),
+        bash_call("printf 'two\n' > out.txt"),
+    ];
+    for _ in 0..9 {
+        text_iter_pass.push(bash_call("true"));
+    }
+    let (code, _stdout, stderr, proj) = run_text("check-hb-text-iter-pass", text_iter_pass);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(std::fs::read_to_string(proj.join("out.txt")).unwrap(), "two\n");
+    assert!(
+        !stderr.contains("openmax: stopped ("),
+        "promoted non-JSON cap exit must suppress stopped stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(proj.parent().unwrap());
+
+    // 2. Non-JSON `max_iterations` rolled back -> exit 4, emits standard stopped line for 8 rounds.
+    let mut text_iter_fail = vec![
+        bash_call("printf 'one\n' > out.txt"),
+        sse_text("wrote one"),
+        bash_call("grep -q two out.txt"),
+        sse_text("OBJECTION [CMD_1]: missing two"),
+        bash_call("printf 'still-bad\n' > out.txt"),
+    ];
+    for _ in 0..9 {
+        text_iter_fail.push(bash_call("true"));
+    }
+    let (code, _stdout, stderr, proj) = run_text("check-hb-text-iter-fail", text_iter_fail);
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(std::fs::read_to_string(proj.join("out.txt")).unwrap(), "one\n");
+    assert!(
+        stderr.contains("openmax: stopped (max_iterations): reached the limit of 8 tool-call rounds"),
+        "rolled-back non-JSON cap exit must emit standard max_iterations stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(proj.parent().unwrap());
+
+    // 3. `budget_exhausted` promoted (16,384 output token hand-back cap) in both JSON and non-JSON.
+    let budget_pass_script = || {
+        vec![
+            bash_call("printf 'one\n' > out.txt"),
+            sse_text("wrote one"),
+            bash_call("grep -q two out.txt"),
+            sse_text("OBJECTION [CMD_1]: missing two"),
+            bash_with_out("hb_b1", "printf 'two\n' > out.txt", 16_384),
+            sse_text("should not run past 16k cap"),
+        ]
+    };
+    let json_bp = checked_run("check-hb-json-budget-pass", true, "auto", |_| {}, budget_pass_script());
+    assert_eq!(json_bp.code, Some(0), "{}", json_bp.stderr);
+    assert_eq!(std::fs::read_to_string(json_bp.project.join("out.txt")).unwrap(), "two\n");
+    assert_eq!(json_bp.record()["handback_promoted_cap_exit"], true);
+    let bp_last: serde_json::Value =
+        serde_json::from_str(json_bp.stdout.lines().last().unwrap()).unwrap();
+    assert_eq!((bp_last["type"].as_str(), bp_last["stop_reason"].as_str()), (Some("done"), Some("stop")));
+    let _ = std::fs::remove_dir_all(json_bp.project.parent().unwrap());
+
+    let (code, _stdout, stderr, proj) = run_text("check-hb-text-budget-pass", budget_pass_script());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(std::fs::read_to_string(proj.join("out.txt")).unwrap(), "two\n");
+    assert!(
+        !stderr.contains("openmax: stopped (budget_exhausted)"),
+        "promoted non-JSON budget_exhausted must suppress stopped stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(proj.parent().unwrap());
+
+    // 4. `budget_exhausted` rolled back in both JSON and non-JSON.
+    let budget_fail_script = || {
+        vec![
+            bash_call("printf 'one\n' > out.txt"),
+            sse_text("wrote one"),
+            bash_call("grep -q two out.txt"),
+            sse_text("OBJECTION [CMD_1]: missing two"),
+            bash_with_out("hb_b1", "printf 'still-bad\n' > out.txt", 16_384),
+            sse_text("should not run past 16k cap"),
+        ]
+    };
+    let json_bf = checked_run("check-hb-json-budget-fail", true, "auto", |_| {}, budget_fail_script());
+    assert_eq!(json_bf.code, Some(4), "{}", json_bf.stderr);
+    assert_eq!(std::fs::read_to_string(json_bf.project.join("out.txt")).unwrap(), "one\n");
+    assert_eq!(json_bf.record()["handback_rolled_back"], true);
+    let bf_last: serde_json::Value =
+        serde_json::from_str(json_bf.stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        (bf_last["type"].as_str(), bf_last["stop_reason"].as_str()),
+        (Some("done"), Some("budget_exhausted"))
+    );
+    let _ = std::fs::remove_dir_all(json_bf.project.parent().unwrap());
+
+    let (code, _stdout, stderr, proj) = run_text("check-hb-text-budget-fail", budget_fail_script());
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(std::fs::read_to_string(proj.join("out.txt")).unwrap(), "one\n");
+    assert!(
+        stderr.contains("openmax: stopped (budget_exhausted): the turn reached its output ceiling of 16384 completion tokens"),
+        "rolled-back non-JSON budget_exhausted must emit standard stopped stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(proj.parent().unwrap());
 }
 
 /// `--subagent --readonly` runs in place without requiring a git repository or
