@@ -817,8 +817,11 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // hints, multi-image labels, and single-shot fresh-context ReproCritic with
     // 3-layer OS repro verification while removing persistent `bash_cwd`,
     // `FailureStreak`, and redundant closing-check boilerplate, setting the
-    // baseline to 42,442 (54 lines under the 42,496 ceiling).
-    const BASELINE: usize = 42_442;
+    // Apex v4 purges dead `critic.rs`, adds token-floored EOQ + active diff
+    // projection, multi-file schema/tool fixes, persistent ReadCache diff-collapse,
+    // verification hygiene, bash loop-breaker, and split CutKind recovery,
+    // lowering the baseline to 42,375 (121 lines under the 42,496 ceiling).
+    const BASELINE: usize = 42_375;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
