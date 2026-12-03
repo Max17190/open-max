@@ -155,8 +155,8 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
     (limit, limit.min((context / 8).max(4096)))
 }
 const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 4_096;
-const THOUGHT_LOOP_EVICT_TOKENS: usize = 28_672;
-const THOUGHT_MAX_ASK: usize = 32_768;
+pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 28_672;
+pub(crate) const THOUGHT_MAX_ASK: usize = 32_768;
 fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     use crate::config::ReasoningEffort as E;
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))

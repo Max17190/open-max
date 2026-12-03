@@ -473,7 +473,7 @@ fn update_shell_opts(seg: &str, pf: &mut bool, ee: &mut bool) {
         }
     }
 }
-fn cmd_head(seg: &str) -> (&str, Opt<&str>) {
+pub(crate) fn cmd_head(seg: &str) -> (&str, Opt<&str>) {
     let assign = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
     let mut ws = seg.trim().trim_start_matches(['(', '{', ' ', '\t']).split_whitespace().skip_while(|w| matches!(*w, "builtin" | "command" | "env") || assign(w));
     let w = ws.next().unwrap_or("").trim_end_matches([')', '}']);
@@ -490,7 +490,7 @@ fn discards_stderr(s: &str) -> bool {
         r.is_some_and(|t| err || (out && t.match_indices("2>&1").any(|(j, _)| nd(t.as_bytes(), j.wrapping_sub(1)) && nd(t.as_bytes(), j + 4))))
     })
 }
-fn is_pure_file_write_cmd(cmd: &str) -> bool {
+pub(crate) fn is_pure_file_write_cmd(cmd: &str) -> bool {
     const WR: &str = "cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|dd|tee|truncate|install|echo|printf|cat|sed|cd|export|true|:|perl|patch|awk|sort|uniq|cut|tr|ls|stat|head|tail|wc|pwd|find|nl|grep|egrep|fgrep|rg";
     let segs = split_shell_segments(cmd);
     let mut it = segs.iter().map(|(s, _)| s.trim().trim_matches(['(', '{', ')', '}', ' ', '\t'])).filter(|s| !s.is_empty());
@@ -702,7 +702,7 @@ pub(crate) struct ClosingState {
     single_ro_next: usize,
     slice_target: Opt<(String, u8)>,
     slice_next: usize,
-    cmd_streak: Opt<(String, String, u8)>,
+    pub(crate) cmd_streak: Opt<(String, String, u8)>,
     cmd_streak_next: usize,
     post_verify_ro: u8,
     converge_nudged: Opt<u32>,

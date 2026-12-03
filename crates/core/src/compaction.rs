@@ -520,7 +520,7 @@ pub(crate) fn tier1_end(msgs: &[Msg], head: usize) -> usize {
 fn t1_end(msgs: &[Msg]) -> usize {
     tier1_end(msgs, pinned_head(msgs).min(msgs.len()))
 }
-fn epoch_tail(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
+pub(crate) fn epoch_tail(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
     tier2_tail_start(ms, t1, EPOCH_KEEP_EXCHANGES, EPOCH_KEEP_MIN_TOKENS, f, est)
 }
 pub(crate) fn tier2_tail_start(ms: &[Msg], t1: usize, k: usize, m: usize, f: f64, e: Est<'_>) -> usize {
@@ -1245,7 +1245,7 @@ async fn fold_core(
 pub(crate) fn request_overhead(s: &str) -> usize {
     estimate_tokens(s.len())
 }
-fn pinned_head(msgs: &[Msg]) -> usize {
+pub(crate) fn pinned_head(msgs: &[Msg]) -> usize {
     let plain = |m: &Msg| m.role == "user" && !is_compaction_digest(m);
     let mut h = 1;
     while let Some(m) = msgs.get(h) {
