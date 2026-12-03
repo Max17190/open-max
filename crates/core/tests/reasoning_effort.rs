@@ -444,8 +444,8 @@ async fn soft_checkpoint_4k_jumps_to_16k_on_cut_one_then_32k_and_snaps_back_on_u
 
     // Low, Medium, and High kept pure-thought cuts:
     // Cut #1 (4k) steps 4,096 -> 8,192 keeping reasoning (no numeric token anchor);
-    // Cut #2 (8k, cumulative 12,288 >= 12,288) evicts with action steer and steps 8,192 -> 16,384;
-    // Cut #3 (16k) stays evicted and steps 16,384 -> 32,768;
+    // Cut #2 (8k, cumulative 12,288 < 28,672) steps 8,192 -> 16,384 keeping reasoning;
+    // Cut #3 (16k, cumulative 28,672 >= 28,672) evicts with action steer and steps to 32,768;
     // uncut snaps straight back to 4,096 (non-sticky!).
     for effort in ["low", "medium", "high"] {
         let (thought_limits, thought_events) = run(effort, vec![
@@ -463,7 +463,7 @@ async fn soft_checkpoint_4k_jumps_to_16k_on_cut_one_then_32k_and_snaps_back_on_u
         assert_eq!(notes.len(), 3, "{effort}: {notes:?}");
         assert!(notes[0].contains("max_tokens (4096) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "{effort} cut #1: {}", notes[0]);
         assert!(!notes[0].contains("16384") && !notes[0].contains("8192 tokens"), "{effort} cut #1 must not anchor: {}", notes[0]);
-        assert!(notes[1].contains("circular thought was not retained") && notes[1].contains("short script or tool call"), "{effort} cut #2: {}", notes[1]);
+        assert!(notes[1].contains("max_tokens (8192) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "{effort} cut #2: {}", notes[1]);
         assert!(notes[2].contains("circular thought was not retained") && notes[2].contains("short script or tool call"), "{effort} cut #3: {}", notes[2]);
         assert!(thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 

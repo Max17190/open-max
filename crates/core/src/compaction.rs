@@ -267,7 +267,7 @@ async fn summarize_compaction(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spe
         let body = crate::client::strip_leading_think(&r.content).unwrap_or_else(|| r.content.clone());
         let cap = (lim * 2).min(nc.reply_bounds.0).min(nc.reply_bounds.1.saturating_sub(1024 + est));
         let (room, empty) = (sp.cap_reply(cap), body.trim().is_empty());
-        if r.finish_reason == "length" && empty && again && room > lim && sp.admits(est) {
+        if r.finish_reason == "length" && empty && can && room > lim {
             (lim, again) = (room, false);
             continue;
         }
@@ -641,16 +641,6 @@ impl EpochController {
         };
         (trig, keep, fold)
     }
-    pub(crate) async fn fold_with_summary(
-        &self,
-        ctx: &Ctx<'_>,
-        ms: &mut Vec<Msg>,
-        st: usize,
-        ro: &str,
-        sp: &mut RequestSpend,
-    ) -> Res {
-        fold_epoch_with_summary(ctx, ms, st, self.next_epoch_num(ms), ro, sp).await
-    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn step(
         &mut self,
@@ -670,10 +660,9 @@ impl EpochController {
         let (trig, keep, fold) = self.plan(ep, s, b, st, ctx.factor, r, ed, is_f, ms, ctx.estimate);
         let before = is_f.then(|| st + sum_tok(ms, ctx.estimate));
         let rc = CompactionCtx { keep, waited: self.soft_spent.is_some(), ..*ctx };
-        let res = if fold && self.semantic_handoff {
-            self.fold_with_summary(&rc, ms, st, ro, sp).await
-        } else if fold {
-            fold_epoch(&rc, ms, st, self.next_epoch_num(ms), ro).await
+        let res = if fold {
+            let sp_opt = self.semantic_handoff.then_some(sp);
+            fold_core(&rc, ms, st, self.next_epoch_num(ms), ro, sp_opt, None).await
         } else {
             compact_messages(&rc, ms, trig, b, st, is_f, sp).await
         };
@@ -825,24 +814,32 @@ fn fmt_bytes(n: u64) -> String {
         _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
     }
 }
-fn collect_recent_files(root: &Path, dl: Instant) -> Vec<FileEnt> {
-    const SKIP: [&str; 5] = [".git", "node_modules", "target", "__pycache__", ".venv"];
+fn scratch_ok(m: &std::fs::Metadata, dir: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ok = m.uid() == unsafe { libc::geteuid() };
+        ok && (!dir || (m.file_type().is_dir() && (m.mode() & 0o002) == 0))
+    }
+    #[cfg(not(unix))]
+    { !dir || m.file_type().is_dir() }
+}
+fn collect_recent_files(root: &Path, dl: Instant, only_euid: bool) -> Vec<FileEnt> {
+    const SKIP: &str = ".git|node_modules|target|__pycache__|.venv|venv|build|dist";
     let mut q = VecDeque::from([(root.to_path_buf(), String::new(), 0usize)]);
     let (mut out, mut n) = (Vec::new(), 0usize);
     while let Some((dir, pre, d)) = q.pop_front() {
         let rd = (n < 256 && Instant::now() < dl).then(|| std::fs::read_dir(&dir).ok()).flatten();
         for e in rd.into_iter().flatten().flatten() {
-            if n >= 256 || Instant::now() >= dl {
-                break;
-            }
+            if n >= 256 || Instant::now() >= dl { break; }
             n += 1;
             let p = e.path();
-            if let Ok(m) = std::fs::symlink_metadata(&p) {
+            if let Some(m) = std::fs::symlink_metadata(&p).ok().filter(|m| !only_euid || scratch_ok(m, false)) {
                 let ft = m.file_type();
                 let nm = e.file_name().to_string_lossy().into_owned();
                 let sep = ["", "/"][usize::from(!pre.is_empty())];
                 let rel = format!("{pre}{sep}{nm}");
-                if !ft.is_symlink() && ft.is_dir() && d < 3 && !SKIP.contains(&nm.as_str()) {
+                if !ft.is_symlink() && ft.is_dir() && d < 3 && !SKIP.split('|').any(|s| s == nm) {
                     q.push_back((p, rel, d + 1));
                 } else if !ft.is_symlink() && ft.is_file() {
                     out.push((m.modified().unwrap_or(UNIX_EPOCH), rel, m.len()));
@@ -882,34 +879,32 @@ fn default_scratch_dirs() -> Vec<PathBuf> {
     raw
 }
 fn scan_non_git_workspace(root: &Path) -> Opt<String> {
-    let files = collect_recent_files(root, Instant::now() + Duration::from_millis(250));
+    let files = collect_recent_files(root, Instant::now() + Duration::from_millis(250), false);
     fmt_inventory("", &files, 15, 600)
 }
 fn scan_scratch_dirs(dirs: &[PathBuf]) -> Opt<String> {
     let dl = Instant::now() + Duration::from_millis(250);
     let (mut seen, mut gs) = (Vec::new(), Vec::new());
-    let is_dir = |d: &&PathBuf| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir());
+    let is_dir = |d: &&PathBuf| std::fs::symlink_metadata(d).is_ok_and(|m| scratch_ok(&m, true));
     for d in dirs.iter().filter(is_dir) {
         let c = d.canonicalize().unwrap_or_else(|_| d.clone());
         if !seen.contains(&c) {
             seen.push(c);
-            let fs = collect_recent_files(d, dl);
+            let fs = collect_recent_files(d, dl, true);
             if !fs.is_empty() {
                 gs.push((clip_one_line(&d.display().to_string(), 120), fs));
             }
         }
     }
-    match gs.len() {
-        0 => None,
-        1 => fmt_inventory(&format!("Scratch ({}): ", gs[0].0), &gs[0].1, 12, 400),
-        _ => {
-            let mut all = Vec::new();
-            for (d, fs) in gs {
-                all.extend(fs.into_iter().map(|(t, r, s)| (t, format!("{d}/{r}"), s)));
-            }
-            all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            fmt_inventory("Scratch: ", &all, 12, 400)
-        }
+    let mut all = Vec::new();
+    for (d, fs) in &gs {
+        all.extend(fs.iter().map(|(t, r, s)| (*t, format!("{d}/{r}"), *s)));
+    }
+    all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    match gs.as_slice() {
+        [] => None,
+        [(d, fs)] => fmt_inventory(&format!("Scratch ({d}): "), fs, 12, 400),
+        _ => fmt_inventory("Scratch: ", &all, 12, 400),
     }
 }
 async fn run_scan<F: FnOnce() -> Opt<String> + Send + 'static>(f: F) -> Opt<String> {
@@ -1130,23 +1125,23 @@ impl WorkspaceProjection {
         let mut ps = Vec::new();
         ps.extend((!ed.is_empty()).then(|| format!("edited=[{}]", ed.join(", "))));
         ps.extend((!rd.is_empty()).then(|| format!("read=[{}]", rd.join(", "))));
-        ls.extend((!ps.is_empty()).then(|| format!("Paths: {}", ps.join("; "))));
+        let p_s = (!ps.is_empty()).then(|| clip_one_line(&format!("Paths: {}", ps.join("; ")), 1_000));
+        ls.extend(p_s);
         let ro = self.read_outlines.as_deref();
-        ls.extend(ro.map(|o| format!("Outlines:\n{o}")));
+        ls.extend(ro.map(|o| format!("Outlines:\n{}", cap_notes(o, false, 1_600))));
         ls.extend(self.last_check.as_deref().map(|c| format!("Last check: {c}")));
-        let ui_s = (!ui.is_empty()).then(|| format!("User inputs: {}", ui.join(" | ")));
-        ls.extend(ui_s);
+        ls.extend((!ui.is_empty()).then(|| format!("User inputs: {}", ui.join(" | "))));
         let tail = "files on disk are the truth; use openmax --recall to inspect";
         ls.push(format!("Archive: {arch} ({tail})."));
         let used = |xs: &[String]| xs.iter().map(|s| s.len() + 1).sum::<usize>();
         let sh = self.semantic_handoff.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        if let Some(s) = sh {
-            let room = MAX_MILESTONE_BYTES.saturating_sub(used(&ls) + 16);
-            let cap = room.clamp(512, MAX_EPOCH_SUMMARY_BYTES);
-            ls.insert(1, format!("Summary:\n{}", cap_notes(s, false, cap)));
-            diff_at += 1;
-        } else if let Some(g) = &self.gloss {
-            ls.insert(1, format!("Summary:\n{g}"));
+        let room = MAX_MILESTONE_BYTES.saturating_sub(used(&ls) + 16);
+        let sum = sh
+            .filter(|_| room >= 128)
+            .map(|s| (s, MAX_EPOCH_SUMMARY_BYTES))
+            .or_else(|| self.gloss.as_deref().filter(|_| room >= 64).map(|g| (g, 500)));
+        if let Some((s, hi)) = sum {
+            ls.insert(1, format!("Summary:\n{}", cap_notes(s, false, room.min(hi))));
             diff_at += 1;
         }
         if let Some(diff) = &self.git_diff {
@@ -1177,29 +1172,6 @@ fn rollup_milestones(old: &[Msg], archive: &str) -> Msg {
     let (n, sep) = (old.len(), ["", "\n"][usize::from(!body.is_empty())]);
     let s = format!("{MILESTONE_PREFIX}{a}..{b} | rolled up {n} epochs]{sep}{body}\nArchive: {archive}");
     Msg::note(s)
-}
-pub(crate) async fn fold_epoch(c: &Ctx<'_>, m: &mut Vec<Msg>, st: usize, n: u32, ro: &str) -> Res {
-    fold_epoch_with_handoff(c, m, st, n, ro, None).await
-}
-pub(crate) async fn fold_epoch_with_summary(
-    c: &Ctx<'_>,
-    m: &mut Vec<Msg>,
-    st: usize,
-    n: u32,
-    ro: &str,
-    sp: &mut Spend,
-) -> Res {
-    fold_core(c, m, st, n, ro, Some(sp), None).await
-}
-pub(crate) async fn fold_epoch_with_handoff(
-    c: &Ctx<'_>,
-    m: &mut Vec<Msg>,
-    st: usize,
-    n: u32,
-    ro: &str,
-    handoff: Opt<&str>,
-) -> Res {
-    fold_core(c, m, st, n, ro, None, handoff).await
 }
 async fn fold_core(
     ctx: &Ctx<'_>,
@@ -6237,7 +6209,7 @@ pub(crate) mod tests {
         for i in 0..300 {
             std::fs::write(many.join(format!("file_{i:03}_payload.txt")), "x").unwrap();
         }
-        let collected = collect_recent_files(&many, Instant::now() + Duration::from_secs(2));
+        let collected = collect_recent_files(&many, Instant::now() + Duration::from_secs(2), false);
         assert!(collected.len() <= 256, "walk cap <= 256: {}", collected.len());
         let capped = scan_non_git_workspace(&many).unwrap();
         assert!(capped.len() <= 600, "byte cap <= 600: {} ({capped})", capped.len());
@@ -6353,7 +6325,7 @@ pub(crate) mod tests {
                     waited: false,
                 };
                 let dropped = match handoff.as_deref() {
-                    Some(h) => fold_epoch_with_handoff(&ctx, &mut msgs, 20, 1, &outlines, Some(h)).await.unwrap(),
+                    Some(h) => fold_core(&ctx, &mut msgs, 20, 1, &outlines, None, Some(h)).await.unwrap(),
                     None => fold_epoch(&ctx, &mut msgs, 20, 1, &outlines).await.unwrap(),
                 };
                 (dropped, msgs[2].content.clone().unwrap(), msgs)
@@ -6384,7 +6356,7 @@ pub(crate) mod tests {
             keep: KEEP_RECENT_TOKENS,
             waited: false,
         };
-        let d_none = fold_epoch_with_handoff(&ctx_n, &mut msgs_n, 20, 1, "solver.py L1-10", None).await.unwrap();
+        let d_none = fold_core(&ctx_n, &mut msgs_n, 20, 1, "solver.py L1-10", None, None).await.unwrap();
         assert_eq!(d_none, d_det);
         let strip_arch = |s: &str| s.split("\nArchive:").next().unwrap().to_owned();
         assert_eq!(strip_arch(msgs_n[2].content.as_deref().unwrap()), strip_arch(&m_det));
@@ -6457,7 +6429,10 @@ pub(crate) mod tests {
         };
         let mut spend = RequestSpend::new(None);
         let ctrl = EpochController::default();
-        let dropped = ctrl.fold_with_summary(&ctx, &mut msgs, 20, "main.rs L1", &mut spend).await.unwrap();
+        let n = ctrl.next_epoch_num(&msgs);
+        let dropped = fold_epoch_with_summary(&ctx, &mut msgs, 20, n, "main.rs L1", &mut spend)
+            .await
+            .unwrap();
         assert_eq!(dropped, 8);
         let req = body(&requests);
         let sent_msgs = req["messages"].as_array().unwrap();
@@ -6527,5 +6502,45 @@ pub(crate) mod tests {
         assert_eq!(*served_c.lock().unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn fold_epoch(c: &Ctx<'_>, m: &mut Vec<Msg>, st: usize, n: u32, ro: &str) -> Res {
+        fold_core(c, m, st, n, ro, None, None).await
+    }
+    async fn fold_epoch_with_summary(c: &Ctx<'_>, m: &mut Vec<Msg>, st: usize, n: u32, ro: &str, sp: &mut Spend) -> Res {
+        fold_core(c, m, st, n, ro, Some(sp), None).await
+    }
+
+    #[test]
+    fn milestone_format_preserves_tail_and_rejects_world_writable_scratch() {
+        let big_paths: Vec<String> = (0..16).map(|i| format!("src/deeply/nested/module_{i:02}/component_impl_file_{i:02}.rs")).collect();
+        let proj = WorkspaceProjection {
+            git_state: Some("branch main; dirty: 12 files".into()),
+            edited_paths: big_paths.clone(),
+            read_paths: big_paths,
+            read_outlines: Some("fn foo() {}\n".repeat(200)),
+            last_check: Some("`cargo test` -> exit 0".into()),
+            user_inputs: vec!["preserve tail invariant".into()],
+            semantic_handoff: Some("Changed: a.rs\nDecisions: keep tail\n".repeat(100)),
+            ..Default::default()
+        };
+        let out = proj.format(1, 30, 80_000, "sessions/x.jsonl");
+        assert!(out.len() <= MAX_MILESTONE_BYTES, "milestone overflowed: {}", out.len());
+        assert!(out.contains("Last check: `cargo test` -> exit 0"), "tail chopped: {out}");
+        assert!(out.contains("User inputs: preserve tail invariant"), "user inputs chopped: {out}");
+        assert!(out.contains("Archive: sessions/x.jsonl"), "archive chopped: {out}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = std::env::temp_dir().join(format!("omx-scratch-perm-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(base.join("probe.txt"), "hi").unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(scan_scratch_dirs(std::slice::from_ref(&base)).is_none(), "world-writable scratch dir must be skipped");
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(scan_scratch_dirs(std::slice::from_ref(&base)).is_some_and(|s| s.contains("probe.txt")));
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

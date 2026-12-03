@@ -23,7 +23,6 @@ pub const NOTE_SEPARATOR: &str = "\n\n";
 fn system_prompt(project_root: &Path, registry: &Registry) -> String {
     system_prompt_with_breakdown(project_root, registry, MIN_AGENTS_MD_BYTES).0
 }
-/// Byte breakdown of the frozen prompt prefix and trailing note for `/context`.
 #[derive(Clone, Debug, Default)]
 pub struct PromptBreakdown {
     pub components: Vec<(String, usize)>,
@@ -32,7 +31,6 @@ pub struct PromptBreakdown {
     pub memory: Vec<(String, usize)>,
     pub note: Vec<(String, usize)>,
 }
-/// Persisted SHA-256 baseline of what the frozen prompt indexed for `trailing_note` diffs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PromptIndex {
     pub prompt: u64,
@@ -52,7 +50,6 @@ pub struct IndexedLine {
     pub bytes: usize,
 }
 impl PromptBreakdown {
-    /// Price a resumed persisted prompt from its tools array, `PromptIndex`, and frozen memory rows.
     pub fn from_persisted(prompt: &str, registry: &Registry, project_root: &Path) -> Self {
         let mut bd = Self { components: vec![("system prompt (persisted)".into(), prompt.len())], ..Default::default() };
         bd.add_registry(registry, project_root);
@@ -75,7 +72,6 @@ pub fn system_prompt_with_breakdown(project_root: &Path, registry: &Registry, ag
     let (prompt, breakdown, _) = session_prompt(project_root, registry, agents_md_cap);
     (prompt, breakdown)
 }
-/// Build the frozen session system prompt, its byte breakdown, and its `PromptIndex`.
 pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown, PromptIndex) {
     let root = project_root.to_string_lossy();
     let mut breakdown = PromptBreakdown::default();
@@ -108,7 +104,6 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     };
     (prompt, breakdown, index)
 }
-/// Freeze a new prompt for `registry` (session creation / `/reload`), installing its `PromptIndex`.
 pub fn session_context(project_root: &Path, registry: &mut Registry, agents_md_cap: usize) -> (String, Option<String>, PromptBreakdown) {
     let (prompt, mut breakdown, index) = session_prompt(project_root, registry, agents_md_cap);
     registry.prompt_index = std::sync::Arc::new(index);
@@ -117,11 +112,9 @@ pub fn session_context(project_root: &Path, registry: &mut Registry, agents_md_c
     breakdown.note = components;
     (prompt, note, breakdown)
 }
-/// Trailing change note against the frozen prompt/tools baseline, plus component byte counts.
 pub fn trailing_note(project_root: &Path, registry: &Registry) -> (Option<String>, Vec<(String, usize)>) {
     note_with_memory(project_root, registry, memory_index(project_root, registry).1)
 }
-/// Trailing change note re-scanning memory files from disk after a file-tool memory write.
 pub fn note_after_memory_write(project_root: &Path, registry: &Registry) -> (Option<String>, Vec<(String, usize)>) {
     note_with_memory(project_root, registry, crate::memory::freeze_snapshot(project_root, crate::memory::unix_now()).lines)
 }
@@ -342,14 +335,14 @@ fn test_runner_hint(root: &Path) -> Option<&'static str> {
     head("Makefile").is_some_and(|t| t.lines().any(|l| l.starts_with("test:"))).then_some("make test")
 }
 fn path_bin_hint(path_env: Option<&std::ffi::OsStr>) -> String {
-    const CURATED_BINS: &[&str] = &["node", "go", "cargo", "gcc", "g++", "make", "perl", "rg", "objdump", "file", "gdb", "xxd", "ruff"];
-    let dirs: Vec<std::path::PathBuf> = path_env.map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
+    const CURATED_BINS: &str = "node|go|cargo|gcc|g++|make|perl|rg|objdump|file|gdb|xxd|ruff";
+    let dirs: Vec<_> = path_env.map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
     let has = |bin: &str| dirs.iter().any(|d| std::fs::metadata(d.join(bin)).is_ok_and(|m| {
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; m.is_file() && m.permissions().mode() & 0o111 != 0 }
         #[cfg(not(unix))] { m.is_file() }
     }));
     let mut out = String::from(if has("python3") { "bin:python3" } else { "bin:no-python3" });
-    for &bin in CURATED_BINS {
+    for bin in CURATED_BINS.split('|') {
         if out.len() + 1 + bin.len() <= MAX_BIN_HINT_BYTES && has(bin) { out.push(','); out.push_str(bin); }
     }
     out

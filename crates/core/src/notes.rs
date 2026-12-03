@@ -240,7 +240,9 @@ pub(crate) fn is_bin_ext(p: &Path) -> bool {
 }
 fn is_artifact_path(p: &Path) -> bool {
     const EXTS: &str = "npy|npz|pt|pth|onnx|bin|dat|csv|tsv|parquet|png|jpg|jpeg|gif|webp|bmp|ppm|pgm|pbm|pdf|txt|log|out|o|a|so|dylib|dll|pyc|pyo|gcda|gcno|h5|hdf5|pkl|pickle|wav|mp3|mp4";
-    has_ext(p, EXTS) || p.components().any(|c| c.as_os_str() == "__pycache__")
+    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let man = n.eq_ignore_ascii_case("cmakelists.txt") || n.starts_with("requirements") || n.starts_with("constraints");
+    !man && (has_ext(p, EXTS) || p.components().any(|c| c.as_os_str() == "__pycache__"))
 }
 fn is_shared_meta_dir(c: &str) -> bool {
     const DIRS: &str = ".openmax|.agents|.git|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|.coverage";
@@ -489,12 +491,13 @@ fn discards_stderr(s: &str) -> bool {
     })
 }
 fn is_pure_file_write_cmd(cmd: &str) -> bool {
-    const WR: &str = "cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|dd|tee|truncate|install|echo|printf|cat|sed|cd|export|true|:";
+    const WR: &str = "cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|dd|tee|truncate|install|echo|printf|cat|sed|cd|export|true|:|perl|patch|awk|sort|uniq|cut|tr|ls|stat|head|tail|wc|pwd|find|nl|grep|egrep|fgrep|rg";
     let segs = split_shell_segments(cmd);
     let mut it = segs.iter().map(|(s, _)| s.trim().trim_matches(['(', '{', ')', '}', ' ', '\t'])).filter(|s| !s.is_empty());
     let ok = |s: &str| {
         let w = cmd_head(s).0;
-        w.is_empty() || w.starts_with('>') || WR.split('|').any(|k| k == w)
+        let git_ro = w == "git" && s.split_whitespace().any(|x| "status|diff|log|show|grep".split('|').any(|k| k == x));
+        w.is_empty() || w.starts_with('>') || git_ro || WR.split('|').any(|k| k == w)
     };
     it.next().is_some_and(ok) && it.all(ok)
 }
@@ -517,44 +520,62 @@ fn shell_words(s: &str) -> Vec<&str> {
     }
     out
 }
+fn is_wide_slice(ws: &[&str], w: &str) -> bool {
+    let n = |s: &str| s.trim_start_matches('+').parse::<u64>().ok();
+    if matches!(w, "head" | "tail") {
+        let p = ws.windows(2).any(|x| matches!(x[0], "-n" | "--lines") && n(x[1]) > Some(150));
+        return p || ws.iter().any(|t| t.strip_prefix("-n").or_else(|| t.strip_prefix('-')).and_then(n) > Some(150));
+    }
+    let sed_w = |t: &&str| {
+        let (a, b) = t.trim_matches(['\'', '"']).strip_suffix('p')?.split_once(',')?;
+        Some(n(b)?.saturating_sub(n(a)?) >= 150)
+    };
+    w == "sed" && ws.iter().any(|t| sed_w(t) == Some(true))
+}
 fn bash_slice_target(cmd: &str) -> Opt<String> {
+    const NL_F: &str = "-b|-d|-f|-h|-i|-l|-n|-s|-v|-w";
     if !is_single_chain_ro_bash(cmd) { return None; }
-    let stages: Vec<&str> = split_shell_segments(cmd).into_iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty()).collect();
-    let slicer = |s: &&str| matches!(cmd_head(s).0, "head" | "tail") || (cmd_head(s).0 == "sed" && shell_words(s).iter().any(|t| matches!(*t, "-n" | "--quiet" | "--silent")));
-    if !stages.iter().any(slicer) { return None; }
+    let segs = split_shell_segments(cmd);
+    let stages: Vec<_> = segs.into_iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty()).collect();
+    let sl = |s: &&str| {
+        let w = cmd_head(s).0;
+        matches!(w, "head" | "tail") || (w == "sed" && shell_words(s).iter().any(|t| matches!(*t, "-n" | "--quiet" | "--silent")))
+    };
+    if !stages.iter().any(sl) { return None; }
+    let mut found = None;
     for seg in stages {
         let (ws, w) = (shell_words(seg), cmd_head(seg).0);
-        if !matches!(w, "sed" | "head" | "tail" | "cat" | "nl") { continue; }
+        if is_wide_slice(&ws, w) { return None; }
+        if found.is_some() || !matches!(w, "sed" | "head" | "tail" | "cat" | "nl") { continue; }
         let pos = ws.iter().position(|t| t.rsplit('/').next() == Some(w)).unwrap_or(0);
         let (r, mut i, mut skip, mut has_e) = (&ws[pos + 1..], 0, w == "sed", false);
         while let Some(&t) = r.get(i) {
+            let ht = matches!(w, "head" | "tail") && matches!(t, "-n" | "-c" | "--lines" | "--bytes");
             if w == "sed" && (t.starts_with("-e") || t.starts_with("-f")) {
                 (has_e, i) = (true, i + 1 + usize::from(t.len() == 2));
-            } else if matches!(w, "head" | "tail") && matches!(t, "-n" | "-c" | "--lines" | "--bytes") {
+            } else if ht || (w == "nl" && NL_F.split('|').any(|f| f == t)) {
                 i += 2;
             } else if t.starts_with('-') || (skip && !has_e) {
-                skip &= t.starts_with('-');
-                i += 1;
+                (skip, i) = (skip && t.starts_with('-'), i + 1);
             } else {
                 let f = t.trim_matches(['\'', '"']);
-                return (!f.is_empty() && !f.starts_with('-')).then(|| f.into());
+                found = (!f.is_empty() && !f.starts_with('-')).then(|| f.into());
+                break;
             }
         }
     }
-    None
+    found
 }
 fn read_slice_target(args: &serde_json::Value) -> Opt<String> {
-    let files = args["files"].as_array();
-    if files.is_some_and(|a| a.len() >= 2) { return None; }
+    let fs = args["files"].as_array();
     let paths = crate::tools::read_target_paths(args);
-    if paths.len() != 1 { return None; }
-    let e = files.filter(|a| a.len() == 1).map_or(args, |a| &a[0]);
+    if fs.is_some_and(|a| a.len() >= 2) || paths.len() != 1 { return None; }
+    let e = fs.filter(|a| a.len() == 1).map_or(args, |a| &a[0]);
     let lim = e["limit"].as_u64().is_some_and(|l| l <= 150);
     let rng = e["ranges"].as_array().filter(|a| a.len() == 1).is_some_and(|a| {
-        let (s, end) = match &a[0] {
-            serde_json::Value::Array(p) => (p.first().and_then(|v| v.as_u64()), p.get(1).and_then(|v| v.as_u64())),
-            o => (o["start"].as_u64(), o["end"].as_u64()),
-        };
+        let (s, end) = a[0].as_array().map_or((a[0]["start"].as_u64(), a[0]["end"].as_u64()), |p| {
+            (p.first().and_then(serde_json::Value::as_u64), p.get(1).and_then(serde_json::Value::as_u64))
+        });
         s.zip(end).is_some_and(|(s, end)| end.saturating_sub(s) <= 150)
     });
     (lim || rng).then(|| paths[0].clone())
@@ -756,16 +777,21 @@ impl<'a> ClosingCheck<'a> {
         let all_ro = !mut_flag && !calls.is_empty() && calls.iter().all(ro);
         let one = (all_ro && calls.len() == 1).then(|| (calls[0].function.name.as_str(), arg(&calls[0])));
         let micro = one.as_ref().is_some_and(|(n, a)| match *n {
-            "read_file" => a["files"].as_array().is_none_or(|v| v.len() < 2) && a["ranges"].as_array().is_none_or(|v| v.len() < 2),
+            "read_file" => {
+                let fs = a["files"].as_array();
+                let r = fs.filter(|v| v.len() == 1).map_or(a, |v| &v[0])["ranges"].as_array();
+                fs.is_none_or(|v| v.len() < 2) && r.is_none_or(|v| v.len() < 2)
+            }
             "bash" => is_single_chain_ro_bash(&cmd(a)),
             _ => true,
         });
-        let slice = one.and_then(|(n, a)| match n {
+        let raw = one.and_then(|(n, a)| match n {
             "read_file" => read_slice_target(&a),
             "bash" => bash_slice_target(&cmd(&a)),
             _ => None,
         });
-        let slice = slice.map(|r| normalize_rel(self.project_root, &r).or_else(|| normalize_rel(&self.root_canon, &r)).unwrap_or_else(|| r.trim_start_matches("./").into()));
+        let (pr, rc) = (self.project_root, &self.root_canon);
+        let slice = raw.map(|r| normalize_rel(pr, &r).or_else(|| normalize_rel(rc, &r)).unwrap_or_else(|| r.trim_start_matches("./").into()));
         let s = &mut self.st;
         s.single_ro_streak = u8::from(micro) * s.single_ro_streak.saturating_add(1);
         match (slice, &mut s.slice_target) {
@@ -784,18 +810,12 @@ impl<'a> ClosingCheck<'a> {
             ));
         }
         if self.st.had_streak_failure {
-            let nudged = &self.st.loop_nudged;
-            if let Some((p, &count)) = self
-                .st
-                .edit_counts
-                .iter()
-                .filter(|(p, &c)| c >= 5 && !nudged.contains(*p))
-                .max_by(|(a, ca), (b, cb)| ca.cmp(cb).then_with(|| b.cmp(a)))
-            {
+            let (nudged, ec) = (&self.st.loop_nudged, &self.st.edit_counts);
+            let top = ec.iter().filter(|(p, &c)| c >= 5 && !nudged.contains(*p)).max_by(|(a, ca), (b, cb)| ca.cmp(cb).then_with(|| b.cmp(a)));
+            if let Some((p, &count)) = top {
                 let path = p.clone();
                 self.st.loop_nudged.insert(path.clone());
-                let rel = path.strip_prefix(&self.root_canon).or_else(|_| path.strip_prefix(self.project_root));
-                let name = rel.unwrap_or(&path).display();
+                let name = path.strip_prefix(&self.root_canon).or_else(|_| path.strip_prefix(self.project_root)).unwrap_or(&path).display();
                 return Some(format!("[harness: {name} has been edited {count} times without a passing verification. Step back, re-check your root assumptions, or isolate a minimal reproducer before editing again.]"));
             }
         }
@@ -915,14 +935,17 @@ impl<'a> ClosingCheck<'a> {
             }
             post_ws = Some(after);
         }
+        let was_dirty = self.is_dirty();
         let changed = deleted_tracked || !changed_paths.is_empty();
         let triv = crate::compaction::is_trivial_inspect_bash;
         let clean_pass = ok && !is_masked_verify_cmd(&cmd) && !has_unhandled_crash_output(output);
+        let redir = cmd.contains('>') || cmd.contains("<<");
         let artifact_only = clean_pass
             && !deleted_tracked
             && !changed_paths.is_empty()
             && !triv(&cmd)
             && !is_pure_file_write_cmd(&cmd)
+            && !(was_dirty && redir)
             && changed_paths.iter().all(|p| is_artifact_path(p));
         for p in changed_paths {
             let st = file_stamp(&p, true);
@@ -1277,6 +1300,7 @@ pub(crate) fn continuation_note(cap: bool, ask: &mut bool, lim: usize, k: CutKin
 }
 pub(crate) fn drop_trailing_cut_thoughts(msgs: &mut Msgs) -> bool {
     let is_cut = |m: &ChatMessage| m.harness_note && m.role == "user" && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:"));
+    let is_ev = |m: &ChatMessage| is_cut(m) && m.content.as_deref().is_some_and(|c| c.contains("circular thought"));
     let is_th = |m: &ChatMessage| {
         let empty = m.content.as_deref().is_none_or(|c| c.trim().is_empty());
         m.role == "assistant" && empty && m.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
@@ -1284,7 +1308,7 @@ pub(crate) fn drop_trailing_cut_thoughts(msgs: &mut Msgs) -> bool {
     let (mut i, mut cut) = (msgs.len(), None);
     while i > 0 {
         let m = &msgs[i - 1];
-        if is_th(m) { (i, cut) = (i - 1, Some(i - 1)); }
+        if is_th(m) || is_ev(m) { (i, cut) = (i - 1, Some(i - 1)); }
         else if is_cut(m) || (m.harness_note && m.role == "user") { i -= 1; }
         else { break; }
     }
@@ -1299,10 +1323,14 @@ pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) 
     let end = end.min(msgs.len());
     if start >= end { return false; }
     let (mut drop, mut i) = (vec![false; end - start], start);
-    let cut_tool = |m: &ChatMessage| m.role == "tool" && m.content.as_deref().is_some_and(|c| c.strip_prefix("Error: ").unwrap_or(c).starts_with(ERR));
+    let cut_t = |m: &ChatMessage| {
+        let s = m.content.as_deref().unwrap_or("");
+        m.role == "tool" && s.strip_prefix("Error: ").unwrap_or(s).starts_with(ERR)
+    };
     while i < end {
         let m = &msgs[i];
-        if m.role == "assistant" && m.content.as_deref().is_none_or(|c| c.trim().is_empty()) {
+        let empty = m.content.as_deref().is_none_or(|c| c.trim().is_empty());
+        if m.role == "assistant" && empty {
             let calls = m.tool_calls.as_deref().unwrap_or(&[]);
             let mut j = i + 1;
             if calls.is_empty() {
@@ -1310,8 +1338,10 @@ pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) 
             } else {
                 while j < end && msgs[j].role == "tool" { j += 1; }
                 let run = &msgs[i + 1..j];
-                let ok = !run.is_empty() && run.iter().all(cut_tool) && calls.iter().all(|c| run.iter().any(|r| r.tool_call_id.as_deref() == Some(&c.id)));
-                if ok { drop[i - start..j - start].fill(true); }
+                let hit = |id: &str| run.iter().any(|r| r.tool_call_id.as_deref() == Some(id));
+                if !run.is_empty() && run.iter().all(cut_t) && calls.iter().all(|c| hit(&c.id)) {
+                    drop[i - start..j - start].fill(true);
+                }
             }
             i = j;
         } else {
@@ -1320,14 +1350,17 @@ pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) 
             i += 1;
         }
     }
-    let slen = |o: &Opt<String>| o.as_deref().map_or(0, str::len);
+    let sl = |o: &Opt<String>| o.as_deref().map_or(0, str::len);
     let (mut toks, mut bytes) = (0usize, 0usize);
-    for (o, &d) in drop.iter().enumerate() {
-        if !d { continue; }
+    for (o, _) in drop.iter().enumerate().filter(|(_, d)| **d) {
         let m = &msgs[start + o];
         toks += m.estimated_tokens();
-        bytes += slen(&m.content) + slen(&m.reasoning_content) + slen(&m.reasoning) + m.reasoning_details.as_deref().map_or(0, |r| r.get().len());
-        for c in m.tool_calls.iter().flatten() { bytes += c.function.name.len() + c.function.arguments.len() + c.extra_content.as_deref().map_or(0, |e| e.get().len()); }
+        let rd = m.reasoning_details.as_deref().map_or(0, |r| r.get().len());
+        bytes += sl(&m.content) + sl(&m.reasoning_content) + sl(&m.reasoning) + rd;
+        for c in m.tool_calls.iter().flatten() {
+            let ex = c.extra_content.as_deref().map_or(0, |e| e.get().len());
+            bytes += c.function.name.len() + c.function.arguments.len() + ex;
+        }
     }
     if toks < 1_024 && bytes < 4_000 { return false; }
     let mut kept = Vec::with_capacity(end - start);
@@ -1336,9 +1369,12 @@ pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) 
             kept.push(msg);
         } else if msg.role == "tool" {
             let c = msg.content.as_deref().unwrap_or("");
-            let (head, trail) = c.split_once(crate::prompt::NOTE_HEADER).map_or((c, None), |(h, r)| (h, Some(format!("{}{r}", crate::prompt::NOTE_HEADER))));
-            for l in head.lines().skip(1) { if KEEP.split('|').any(|p| l.starts_with(p)) { kept.push(ChatMessage::note(l)); } }
-            if let Some(t) = trail { kept.push(ChatMessage::note(t)); }
+            let hdr = crate::prompt::NOTE_HEADER;
+            let (head, trail) = c.split_once(hdr).map_or((c, None), |(h, r)| (h, Some(format!("{hdr}{r}"))));
+            for l in head.lines().skip(1).filter(|l| KEEP.split('|').any(|p| l.starts_with(p))) {
+                kept.push(ChatMessage::note(l));
+            }
+            kept.extend(trail.map(ChatMessage::note));
         }
     }
     msgs.splice(start..start, kept);
@@ -3567,5 +3603,27 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_regressions_slice_nl_wide_artifact_and_evicted_cut_dedup() {
+        assert!(!is_artifact_path(Path::new("CMakeLists.txt")));
+        assert!(!is_artifact_path(Path::new("requirements.txt")));
+        assert!(!is_artifact_path(Path::new("constraints-dev.txt")));
+        assert!(is_artifact_path(Path::new("weights.npy")));
+        assert!(is_pure_file_write_cmd("git diff > diff.txt"));
+        assert!(is_pure_file_write_cmd("ls > list.txt"));
+        assert!(is_pure_file_write_cmd("grep foo a.py > hits.txt"));
+        assert!(is_pure_file_write_cmd("perl -pi -e 's/a/b/' out.txt"));
+        assert!(!is_pure_file_write_cmd("python3 steal.py"));
+        assert_eq!(bash_slice_target("nl -b a f1.py | head -n 20").as_deref(), Some("f1.py"));
+        assert_eq!(bash_slice_target("sed -n '1,400p' a.py"), None);
+        assert_eq!(bash_slice_target("head -n 300 a.py"), None);
+        let mut msgs = vec![
+            ChatMessage::user("solve"),
+            ChatMessage::note("[reply cut: circular thought was not retained]"),
+        ];
+        assert!(drop_trailing_cut_thoughts(&mut msgs), "consecutive evicted cut note must be replaced");
+        assert_eq!(msgs.len(), 1);
     }
 }

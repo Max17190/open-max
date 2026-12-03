@@ -339,10 +339,10 @@ async fn xml_tool_call_leak_recovers_and_malformed_json_slices_error_column() {
 
 /// Bounded non-sticky 4,096 split recovery ladder at High and Medium effort:
 /// - `CutKind::Thought`: opens at 4,096; Cut #1 steps 4,096 -> 8,192 keeping reasoning (no token anchor!);
-/// - Cut #2 hits >= 12,288 cumulative (`4k + 8k`), evicts circular thoughts, emits an action-oriented
-///   recovery steer, and steps 8,192 -> 16,384;
-/// - Cut #3 withholds circular thought and steps 16,384 -> 32,768;
-/// - Cut #4 withholds circular thought and stops cleanly at 32,768 (`stop_reason = "length"`);
+/// - Cut #2 (12,288 < 28,672) escalates 8,192 -> 16,384 keeping reasoning;
+/// - Cut #3 hits >= 28,672 cumulative (28,672), evicts circular thoughts, emits an action-oriented
+///   recovery steer, and steps 16,384 -> 32,768;
+/// - Cut #4+ withholds circular thought and stops cleanly at 32,768 (`stop_reason = "length"`);
 /// - Any uncut tool call immediately snaps base ask back to 4,096 (strictly non-sticky).
 #[tokio::test]
 async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
@@ -362,8 +362,9 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
     });
     let (url, bodies) = common::recording_endpoint(vec![
         thought("first-thought-anchor", 4_096),
-        thought("circular-thought-two", 8_192),
+        thought("second-thought-anchor", 8_192),
         thought("circular-thought-three", 16_384),
+        thought("circular-thought-four", 32_768),
         ok_call,
         done,
     ])
@@ -388,9 +389,9 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
     let (core, mut rx) = Core::new(scratch.0.join("data")).unwrap();
     let events = common::drive_turn(&core, &mut rx, "capped-ladder", &scratch.0.join("project"), "solve").await;
     let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
-    assert_eq!(bodies.len(), 5);
+    assert_eq!(bodies.len(), 6);
     let limits: Vec<u64> = bodies.iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect();
-    assert_eq!(limits, vec![4_096, 8_192, 16_384, 32_768, 4_096]);
+    assert_eq!(limits, vec![4_096, 8_192, 16_384, 32_768, 32_768, 4_096]);
 
     // After cut #1: kept reasoning, stepped 4,096 -> 8,192 with non-anchoring steer.
     let req2 = bodies[1].to_string();
@@ -399,24 +400,33 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
     assert!(!req2.contains("16384") && !req2.contains("8192 tokens"), "cut #1 must not anchor numeric token budget: {req2}");
     assert!(!req2.contains("circular thought was not retained"), "cut #1 must not evict: {req2}");
 
-    // After cut #2: reached >= 12,288 cumulative thought tokens (4k+8k = 12,288), evicted circular thoughts,
-    // emitted crisp action-oriented recovery steering note, and stepped 8,192 -> 16,384.
+    // After cut #2: kept reasoning (12,288 < 28,672), stepped 8,192 -> 16,384 without token anchor.
     let req3 = bodies[2].to_string();
-    assert!(
-        !req3.contains("first-thought-anchor") && !req3.contains("circular-thought-two"),
-        "cut #2 must evict circular thoughts: {req3}"
-    );
-    assert!(req3.contains("circular thought was not retained"), "cut #2 emits eviction note: {req3}");
-    assert!(req3.contains("without emitting a tool call") && req3.contains("short script or tool call"), "cut #2 emits crisp action-oriented steer: {req3}");
+    assert!(req3.contains("second-thought-anchor"), "cut #2 must keep reasoning: {req3}");
+    assert!(req3.contains("max_tokens (8192) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "cut #2 steps cleanly to 16k: {req3}");
     assert!(!req3.contains("16384 tokens"), "cut #2 must not anchor 16384 tokens: {req3}");
+    assert!(!req3.contains("circular thought was not retained"), "cut #2 must not evict: {req3}");
 
-    // After cut #3: withholds circular thought and steps to 32,768 (never 65k).
+    // After cut #3: reached >= 28,672 cumulative thought tokens (4k+8k+16k = 28,672), evicted circular thoughts,
+    // emitted crisp action-oriented recovery steering note, and stepped to 32,768.
     let req4 = bodies[3].to_string();
-    assert!(!req4.contains("circular-thought-three"), "cut #3 must withhold circular thought: {req4}");
-    assert!(!req4.contains("32768 tokens") && !req4.contains("65536"), "cut #3 must never advertise >32k: {req4}");
+    assert!(
+        !req4.contains("first-thought-anchor")
+            && !req4.contains("second-thought-anchor")
+            && !req4.contains("circular-thought-three"),
+        "cut #3 must evict circular thoughts: {req4}"
+    );
+    assert!(req4.contains("circular thought was not retained"), "cut #3 emits eviction note: {req4}");
+    assert!(req4.contains("without emitting a tool call") && req4.contains("short script or tool call"), "cut #3 emits crisp action-oriented steer: {req4}");
+    assert!(!req4.contains("32768 tokens") && !req4.contains("65536"), "cut #3 must not anchor token ceilings: {req4}");
+
+    // After cut #4: withholds circular thought and stays capped at 32,768 (never 65k).
+    let req5 = bodies[4].to_string();
+    assert!(!req5.contains("circular-thought-four"), "cut #4 must withhold circular thought: {req5}");
+    assert!(!req5.contains("65536"), "cut #4 must never advertise >32k: {req5}");
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
 
-    // Repeated unrecoverable pure-thought cuts at High & Medium follow [4k, 8k, 16k, 32k] and stop cleanly with stop_reason = "length".
+    // Repeated unrecoverable pure-thought cuts at High & Medium follow [4k, 8k, 16k, 32k, 32k] and stop cleanly with stop_reason = "length".
     for effort in ["high", "medium"] {
         let (stall_url, stall_bodies) = common::recording_endpoint(vec![
             thought("t1", 4_096),
@@ -424,6 +434,7 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
             thought("t3", 16_384),
             thought("t4", 32_768),
             thought("t5", 32_768),
+            thought("t6", 32_768),
         ])
         .await;
         let stall_scratch = Scratch::new(&stall_url, "chat_completions");
@@ -451,7 +462,7 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
             .iter()
             .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
             .collect();
-        assert_eq!(stall_limits, vec![4_096, 8_192, 16_384, 32_768], "{effort}");
+        assert_eq!(stall_limits, vec![4_096, 8_192, 16_384, 32_768, 32_768], "{effort}");
         assert!(matches!(stall_events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "length"), "{effort}: {stall_events:?}");
     }
 }
@@ -514,9 +525,6 @@ async fn split_cut_ladder_thought_uses_8k_while_partial_call_jumps_to_16k_and_sn
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
 }
 
-/// Post-recovery GC keeps dead cut reasoning & notes (and truncated-call stubs) for Turn `t+1`
-/// recovery, then splices them out cleanly for Turn `t+2` and disk persistence while keeping
-/// the pre-cut prefix 100% byte-identical and preserving unrelated harness notes (e.g. budget marks).
 #[tokio::test]
 async fn post_recovery_gc_keeps_cut_for_turn_t_plus_1_and_splices_cleanly_for_turn_t_plus_2() {
     let big_thought = "R".repeat(6_000);

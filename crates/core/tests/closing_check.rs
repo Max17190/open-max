@@ -1274,4 +1274,27 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
     assert_eq!(notes.iter().filter(|&&t| t == CLEAN_PASS_CONVERGE_NOTE).count(), 1, "{notes:?}");
     assert!(!notes.contains(&UNVERIFIED_EDIT_NOTE), "artifact-only execution must not emit UNVERIFIED_EDIT_NOTE: {notes:?}");
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+
+    // Redirected read-only/filter bash (`git diff > diff.txt`) after a source edit MUST NOT clear dirty state!
+    let dir2 = std::env::temp_dir().join(format!("omx-v5-redir-{}", uuid::Uuid::new_v4()));
+    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
+    std::fs::create_dir_all(&proj2).unwrap();
+    let proj2 = proj2.canonicalize().unwrap();
+    let (url2, bodies2) = recording_endpoint(vec![
+        call("l0", "list_dir", json!({ "path": "." })),
+        call("w1", "write_file", json!({ "path": "app.py", "content": "print(1)\n" })),
+        call("b1", "bash", json!({ "command": "ls > list.txt" })),
+        text("done without testing"),
+        call("v2", "bash", json!({ "command": "python3 app.py" })),
+        text("verified"),
+    ])
+    .await;
+    configure(&data2, &proj2, &url2);
+    let (core2, mut rx2) = Core::new(data2).unwrap();
+    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
+    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "edit app.py").await;
+    let reqs2 = bodies2.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir2);
+    assert_eq!(reqs2, 6, "ls > list.txt must NOT bypass UNVERIFIED_EDIT_NOTE");
+    assert!(ev2.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)));
 }

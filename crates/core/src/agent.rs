@@ -1214,13 +1214,16 @@ async fn run_loop(
         if finished_ok && !capped && (!tool_calls.is_empty() || !content.trim().is_empty()) {
             if let Some(start) = cut_gc_start.take() {
                 let end = guard.messages().len();
-                gc_rewrote = crate::notes::gc_recovered_cut_turns(guard.messages(), start, end);
+                let anth = endpoint.wire_api == crate::providers::WireApi::Anthropic;
+                let sig = result.reasoning_details.is_some()
+                    || guard.messages()[start..end].iter().any(|m| m.reasoning_details.is_some());
+                if !(anth && sig) {
+                    gc_rewrote = crate::notes::gc_recovered_cut_turns(guard.messages(), start, end);
+                }
             }
-        } else if finished_ok
-            && capped
-            && ((silent && tool_calls.is_empty()) || (!result.calls_complete && !tool_calls.is_empty()))
-        {
-            cut_gc_start.get_or_insert(guard.messages().len());
+        } else if finished_ok && capped {
+            let cut_empty = (silent && tool_calls.is_empty()) || (!result.calls_complete && !tool_calls.is_empty());
+            if cut_empty { cut_gc_start.get_or_insert(guard.messages().len()); } else { cut_gc_start = None; }
         }
         if kept || !tool_calls.is_empty() {
             // Persist malformed call args as `{}` so re-parsing servers don't reject later requests.
@@ -1256,7 +1259,11 @@ async fn run_loop(
                 reply.reasoning_origin = Some(client.origin());
             }
             guard.messages().push(reply);
-            save_messages(core, session_id, guard.messages(), gc_rewrote).await;
+            if !save_messages(core, session_id, guard.messages(), gc_rewrote).await && gc_rewrote {
+                if let Some(d) = core.sessions.lock().await.get_mut(session_id) {
+                    d.persisted_count = sessions::PERSISTED_STALE;
+                }
+            }
         }
 
         if cancelled.is_cancelled() {

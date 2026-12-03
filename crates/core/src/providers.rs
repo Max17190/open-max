@@ -9,7 +9,6 @@ pub use setup::{edit_catalog, read_catalog};
 fn default_compaction_tokens(context_tokens: usize) -> usize {
     context_tokens.saturating_mul(4) / 5
 }
-/// Wire quirks for picky OpenAI-compatible servers.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompatFlags {
@@ -32,7 +31,6 @@ impl Default for CompatFlags {
         Self { use_max_completion_tokens: false, send_stream_options: true, omit_temperature: false, prefer_reasoning_details: false, reports_cuts: false }
     }
 }
-/// Request protocol; omitted catalogs retain Chat Completions behavior.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WireApi {
@@ -67,9 +65,7 @@ pub struct ProviderModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prices: Option<Prices>,
 }
-/// Universal cache-write/cache-read cost ratio when `prices` is not declared.
 pub(crate) const DEFAULT_CACHE_RATIO: f64 = 10.0;
-/// A model's prices per million tokens, in any one currency.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Prices {
     pub input: f64,
@@ -129,7 +125,6 @@ struct ProvidersFile {
     #[serde(default)]
     providers: BTreeMap<String, ProviderConfig>,
 }
-/// Resolved endpoint used for one completion request.
 #[derive(Clone, Debug)]
 pub struct ActiveEndpoint {
     pub wire_api: WireApi,
@@ -160,8 +155,7 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
     (limit, limit.min((context / 8).max(4096)))
 }
 const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 4_096;
-/// Cumulative pure-thought tokens spent before consecutive pure-thought cuts evict circular reasoning (`4k + 8k`).
-const THOUGHT_LOOP_EVICT_TOKENS: usize = 12_288;
+const THOUGHT_LOOP_EVICT_TOKENS: usize = 28_672;
 const THOUGHT_MAX_ASK: usize = 32_768;
 fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     use crate::config::ReasoningEffort as E;
@@ -195,7 +189,6 @@ impl ActiveEndpoint {
         crate::compaction::turn_ceiling(self.compaction_tokens, self.context_tokens, resets, pre_edit)
     }
 }
-/// Turn-scoped state for reply-limit cuts and adaptive escalation.
 #[derive(Default)]
 pub(crate) struct CutState {
     pub cuts: usize,
@@ -270,7 +263,6 @@ struct ProvidersCache {
     map: BTreeMap<String, ProviderConfig>,
     parse_error: Option<String>,
 }
-/// Summary of the last `providers.json` load for receipts and diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvidersStatus {
     pub count: usize,
@@ -293,7 +285,6 @@ fn parse_providers_file(text: &str) -> Result<BTreeMap<String, ProviderConfig>, 
     for p in map.values_mut() { p.base_url = p.base_url.trim().to_string(); }
     Ok(map)
 }
-/// Diagnose `providers.json` for `openmax --check`, reporting parse errors and unknown keys.
 pub(crate) fn check_file(path: &Path) -> Option<Result<(usize, Vec<String>), String>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -359,7 +350,6 @@ fn unknown_key_warnings(text: &str) -> Vec<String> {
     }
     out
 }
-/// Load named providers (empty map if missing/invalid), cached by `(data_dir, content hash)`.
 pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> { load_snapshot(data_dir).0 }
 fn load_snapshot(data_dir: &Path) -> (BTreeMap<String, ProviderConfig>, Option<String>) {
     let cache = refreshed_cache(data_dir);
@@ -377,7 +367,6 @@ fn refreshed_cache(data_dir: &Path) -> std::sync::MutexGuard<'static, ProvidersC
     (cache.data_dir, cache.content_hash, cache.map, cache.parse_error) = (data_dir.to_path_buf(), hash, map, parse_error);
     cache
 }
-/// Current `providers.json` read outcome, sharing the cache with [`load_providers`].
 pub fn providers_status(data_dir: &Path) -> ProvidersStatus {
     let c = refreshed_cache(data_dir);
     ProvidersStatus { count: c.map.len(), names: c.map.keys().cloned().collect(), parse_error: c.parse_error.clone(), content_hash: c.content_hash }
@@ -425,13 +414,11 @@ fn join_list(items: &[&str], last: &str) -> String {
         [head @ .., tail] => format!("{} {last} {tail}", head.join(", ")),
     }
 }
-/// Resolve the active endpoint from `settings` + `providers.json`.
 pub fn resolve(settings: &Settings, data_dir: &Path) -> Result<ActiveEndpoint, ResolveError> {
     let ep = resolve_endpoint(settings, data_dir)?;
     crate::tools::IMAGE_INPUT.store(ep.image_input, std::sync::atomic::Ordering::Relaxed);
     Ok(ep)
 }
-/// Resolve without changing the tool registry's image-input default.
 pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEndpoint, ResolveError> {
     let (providers, parse_error) = load_snapshot(data_dir);
     let provider = settings.provider.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -496,21 +483,17 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
         prices: me.and_then(|m| m.prices),
     })
 }
-/// Chat Completions cache-affinity routes: `(host, model_prefix, header)`.
 pub const CACHE_ROUTES: &[(&str, &str, &str)] = &[
     ("api.x.ai", "grok-", "x-grok-conv-id"),
     ("", "deepseek-ai/deepseek-", "modal-routing-affinity-key"),
 ];
-/// Chat Completions routes needing `cache_control` markers: `(host, model_prefix)`.
 pub const CACHE_MARKS: &[(&str, &str)] = &[("openrouter.ai", "anthropic/"), ("openrouter.ai", "google/gemini-")];
-/// Responses servers that refuse `additional_tools` in `input`.
 pub const TOOLS_FIELD: &[(&str, &str)] = &[("api.x.ai", "grok-")];
 pub(crate) fn url_host(url: &str) -> Option<String> { reqwest::Url::parse(url.trim()).ok()?.host_str().map(str::to_owned) }
 pub(crate) fn is_loopback_host(host: &str, any: bool) -> bool {
     let h = host.trim_matches(['[', ']']);
     h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|i| i.to_canonical().is_loopback() || (any && i.to_canonical().is_unspecified()))
 }
-/// Models supporting mid-conversation reasoning effort updates.
 pub const EFFORT_UPDATES: &[(WireApi, &str)] = &[
     (WireApi::Responses, "gpt-6"), (WireApi::Anthropic, "claude-opus-5"), (WireApi::Anthropic, "claude-sonnet-5-5"),
     (WireApi::Anthropic, "claude-haiku-5-5"), (WireApi::Anthropic, "claude-fable-5-1"), (WireApi::Anthropic, "claude-mythos-5-1"),
@@ -524,9 +507,7 @@ pub(crate) fn route_supports_text_verbosity(model: &str) -> bool {
     let m = model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
     m.starts_with("gpt-5") || m.starts_with("gpt-6")
 }
-/// Routes that reject unsupported reasoning effort levels with 400.
 pub const EFFORT_LEVELS: &[(&str, &str, &[&str])] = &[("api.x.ai", "grok-4.", &["default", "low", "medium", "high", "xhigh"])];
-/// Supported reasoning effort levels for a route.
 pub fn effort_levels(base: &str, wire: WireApi, model: &str) -> &'static [&'static str] {
     match EFFORT_LEVELS.iter().find(|(h, p, _)| serves(base, model, h, p)) {
         Some((.., levels)) => levels,
@@ -535,7 +516,6 @@ pub fn effort_levels(base: &str, wire: WireApi, model: &str) -> &'static [&'stat
         None => &crate::config::ReasoningEffort::LEVELS,
     }
 }
-/// Refuse a reasoning effort level the route does not accept.
 pub fn validate_reasoning_effort(base: &str, wire: WireApi, model: &str, effort: Option<crate::config::ReasoningEffort>) -> Result<(), String> {
     let levels = effort_levels(base, wire, model);
     match effort.map(crate::config::ReasoningEffort::as_str) {
@@ -561,7 +541,6 @@ fn provider_key(key: Option<&str>, env: &[String]) -> Option<String> {
     })
 }
 fn settings_key(key: Option<&str>) -> Option<String> { provider_key(key, &["OPENMAX_API_KEY".into()]) }
-/// Collect labelled credential values from env, settings, `providers.json`, and ChatGPT tokens.
 pub(crate) fn credentials(settings_api_key: Option<&str>, data_dir: &Path) -> Vec<(String, String)> {
     let mut found: Vec<_> = std::env::vars_os()
         .filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?)))
@@ -584,7 +563,6 @@ fn secret_name(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     "API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD".split('|').any(|e| up.ends_with(e))
 }
-/// Replace exact credential values (>= 12 bytes, longest first) with `[redacted <label>]`.
 pub(crate) fn redact<'a>(text: &'a str, found: &[(String, String)]) -> std::borrow::Cow<'a, str> {
     let mut vals: Vec<_> = found
         .iter()
@@ -619,11 +597,9 @@ pub(crate) fn expand_secret(raw: &str) -> Option<String> {
     }
     Some(s.to_string())
 }
-/// Expand configured headers, skipping any whose secret env var is unset.
 pub fn expand_headers(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
     map.iter().filter(|(k, _)| !k.trim().is_empty()).filter_map(|(k, v)| Some((k.trim().to_string(), expand_secret(v)?))).collect()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1553,8 +1529,9 @@ mod tests {
             assert!(ep.keeps_base_ask(), "{effort:?}");
             // Pure-thought ladder:
             // Cut #1 (4k) steps 4,096 -> 8,192 keeping reasoning (stalled=0);
-            // Cut #2 (8k, cumulative 12,288 >= 12,288) evicts circular thought and steps 8,192 -> 16,384 (stalled=0);
-            // Cut #3 (16k) evicts and steps 16,384 -> 32,768 (stalled=1); Cut #4 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
+            // Cut #2 (8k, cumulative 12,288 < 28,672) steps 8,192 -> 16,384 keeping reasoning (stalled=0);
+            // Cut #3 (16k, cumulative 28,672 >= 28,672) evicts circular thought and steps 16,384 -> 32,768 (stalled=0);
+            // Cut #4 (32k) stays at 32,768 (stalled=1); Cut #5 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
             // any uncut reply immediately snaps raise & base_raise back to 0 (4,096).
             let mut cs = CutState::default();
             assert!(
@@ -1570,39 +1547,51 @@ mod tests {
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (8_192, 0));
             assert!(
-                cs.note_thought_cut(true, 8_192, ep.reply_ceiling),
-                "cut #2 (12,288 >= 12,288) evicts circular thought"
+                !cs.note_thought_cut(true, 8_192, ep.reply_ceiling),
+                "cut #2 (12,288 < 28,672) keeps reasoning"
             );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (12_288, 1));
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (12_288, 0));
             cs.cuts = 2;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 Some(2),
-                "cut #2 steps 8,192 -> 16,384 for evicted retry #1"
+                "cut #2 steps 8,192 -> 16,384"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
             assert!(
                 cs.note_thought_cut(true, 16_384, ep.reply_ceiling),
-                "cut #3 keeps evicting"
+                "cut #3 (28,672 >= 28,672) evicts circular thought"
             );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (28_672, 2));
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (28_672, 1));
             cs.cuts = 3;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 Some(3),
-                "cut #3 steps 16,384 -> 32,768"
+                "cut #3 steps 16,384 -> 32,768 for evicted retry #1"
             );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
             assert!(
                 cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
                 "cut #4 keeps evicting"
             );
-            assert_eq!(cs.thought_evictions, 3);
+            assert_eq!(cs.thought_evictions, 2);
             cs.cuts = 4;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 None,
                 "cut #4 stays capped at 32,768"
+            );
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
+            assert!(
+                cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
+                "cut #5 keeps evicting"
+            );
+            assert_eq!(cs.thought_evictions, 3);
+            cs.cuts = 5;
+            assert_eq!(
+                cs.advance(&ep, 1_000, true, true, false, true),
+                None,
+                "cut #5 stays capped at 32,768"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 2));
             cs.on_uncut(ep.keeps_base_ask());
@@ -1765,7 +1754,7 @@ mod tests {
             );
             assert!(
                 !cs.note_thought_cut(true, 4096, low.reply_ceiling),
-                "4k cut #2 (8,192 < 12,288) keeps reasoning"
+                "4k cut #2 (8,192 < 28,672) keeps reasoning"
             );
             cs.cuts = 2;
             assert_eq!(
@@ -1775,11 +1764,15 @@ mod tests {
             );
             assert_eq!(low.raised_limit(1_000, cs.raise), 16_384);
             assert!(
-                cs.note_thought_cut(true, 16_384, low.reply_ceiling),
-                "4k cut #3 (24,576 >= 12,288) evicts"
+                !cs.note_thought_cut(true, 16_384, low.reply_ceiling),
+                "4k cut #3 (24,576 < 28,672) keeps reasoning"
+            );
+            assert!(
+                cs.note_thought_cut(true, 32_768, low.reply_ceiling),
+                "4k cut #4 (57,344 >= 28,672) evicts"
             );
         }
-        // Tiny ceiling respects min(ceiling, 12,288).max(1) on cut #2+.
+        // Tiny ceiling respects min(ceiling, 28,672).max(1) on cut #2+.
         let mut tiny_cs = CutState::default();
         assert!(
             !tiny_cs.note_thought_cut(true, 1024, 1024),
@@ -1790,7 +1783,7 @@ mod tests {
             "cut #2 evicts once >= tiny ceiling"
         );
         // Without a declared model max_tokens on an unvalidated server, Low..High open at 4,096 with 32,768 ceiling,
-        // step 4k -> 8k on cut #1, evict at 12,288 >= 12,288 on cut #2 (8k -> 16k), step to 32k on cut #3, and snap back to 4,096 on uncut.
+        // jump immediately to 16,384 on cut #1, step to 32,768 on cut #2, evict at 53,248 >= 28,672 on cut #3, and snap back to 4,096 on uncut.
         for effort in [
             crate::config::ReasoningEffort::Low,
             crate::config::ReasoningEffort::Medium,
@@ -1822,22 +1815,19 @@ mod tests {
             ucs.cuts = 1;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(1));
             assert_eq!(unval.raised_limit(1_000, ucs.raise), 8_192);
-            assert!(
-                ucs.note_thought_cut(true, 8_192, unval.reply_ceiling),
-                "12,288 >= 12,288 evicts on cut #2"
-            );
+            assert!(!ucs.note_thought_cut(true, 8_192, unval.reply_ceiling));
             ucs.cuts = 2;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(2));
-            assert_eq!(
-                (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
-                (16_384, 0)
+            assert_eq!(unval.raised_limit(1_000, ucs.raise), 16_384);
+            assert!(
+                ucs.note_thought_cut(true, 16_384, unval.reply_ceiling),
+                "28,672 >= 28,672 evicts"
             );
-            assert!(ucs.note_thought_cut(true, 16_384, unval.reply_ceiling));
             ucs.cuts = 3;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(3));
             assert_eq!(
                 (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
-                (32_768, 1)
+                (32_768, 0)
             );
             ucs.on_uncut(unval.keeps_base_ask());
             assert_eq!(
@@ -2292,19 +2282,19 @@ mod tests {
         assert_eq!((ep.max_tokens, ep.reply_room), (4_096, 16_384));
         assert!(ep.keeps_base_ask());
         let mut cs = CutState::default();
-        // Cut #1 steps 4,096 -> 8,192; Cut #2 evicts at 12,288 >= 12,288 and steps 8,192 -> 16,384; Cut #3 steps -> 32,768.
+        // Cut #1 steps 4,096 -> 8,192; Cut #2 steps 8,192 -> 16,384; Cut #3 evicts at 28,672 >= 28,672 and steps -> 32,768.
         assert!(!cs.note_thought_cut(true, 4_096, ep.reply_ceiling));
         cs.cuts = 1;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(1));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (8_192, 0));
-        assert!(cs.note_thought_cut(true, 8_192, ep.reply_ceiling));
+        assert!(!cs.note_thought_cut(true, 8_192, ep.reply_ceiling));
         cs.cuts = 2;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(2));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
         assert!(cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
         cs.cuts = 3;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(3));
-        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
         // Even if base_raise had been bumped, on_uncut(keeps_base_ask()) always snaps back to 4,096.
         cs.base_raise = 2;
         cs.on_uncut(ep.keeps_base_ask());
