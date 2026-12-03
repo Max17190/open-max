@@ -106,8 +106,8 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "You are Open Max, an expert coding agent working on the project at {root}.\n\
-        Tools: bash (chain steps); read_file (files[]); edit_file; write_file.\n\
-        Rules: parallelize read_file/grep/glob; batch edits+verify; concise, stop verified without repeating file contents."
+        Tools: bash (chain steps); read_file; edit_file; write_file.\n\
+        Rules: batch reads & multi-file edits+verify; concise, stop verified without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, header: &str, body: &str| {
@@ -129,7 +129,7 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
         push("project grounding", "\n\nEnv: ", &ground);
     }
     if let Some(map) = project_map(project_root) {
-        push("project layout map", "\n\nLayout:\n", &map);
+        push("project layout map", "\n\nProject layout (top levels):\n", &map);
     }
     if let Some(skills) = skills_section(project_root, &registry.skills, registry.skills_omitted) {
         push("skills index", SKILLS_SECTION_HEADER, &skills);
@@ -930,7 +930,7 @@ mod tests {
         assert!(prompt.contains("\n\nEnv: cargo, test:cargo test, bin:"), "{prompt}");
         assert!(
             prompt.ends_with(
-                "\n\nLayout:\nCargo.toml\nsrc/: nested/ main.rs\nsrc/nested/: deeper/ mod.rs\nsrc/nested/deeper/: level5/ leaf.rs"
+                "\n\nProject layout (top levels):\nCargo.toml\nsrc/: nested/ main.rs\nsrc/nested/: deeper/ mod.rs\nsrc/nested/deeper/: level5/ leaf.rs"
             ),
             "{prompt}"
         );

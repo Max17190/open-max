@@ -371,12 +371,11 @@ async fn multi_epoch_folds_append_immutable_milestones_preserving_prior_mileston
         ));
     }
     replies.push(text_reply("all done", 70_000));
-    replies.push(text_reply("VERDICT: PASS", 2_000));
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
     assert_eq!(
         reqs.len(),
-        19,
-        "18 author requests (zero extra compaction LLM calls) + 1 fresh-context critic PASS"
+        18,
+        "18 author requests (zero extra compaction LLM calls)"
     );
     assert_eq!(compacted_count(&events), 2, "two deterministic epoch folds");
 
@@ -409,7 +408,6 @@ async fn epoch_cooldown_blocks_consecutive_folds_within_sixteen_turns() {
         ));
     }
     replies.push(text_reply("done", 235_000));
-    replies.push(text_reply("VERDICT: PASS", 2_000));
     let (_, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
     assert_eq!(
         compacted_count(&events),

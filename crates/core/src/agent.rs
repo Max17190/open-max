@@ -1099,8 +1099,7 @@ async fn run_loop(
                                 client.reply_bounds.0,
                                 no_room,
                                 cs.base_raise,
-                                cs.cooldown,
-                            ) = (accepted, accepted, true, 0, 0);
+                            ) = (accepted, accepted, true, 0);
                             continue 'turns;
                         }
                         let usual = endpoint.reply_limit(used_real);
@@ -1266,8 +1265,7 @@ async fn run_loop(
         }
         // Output-capped reply: earlier completed calls run; only the cut last call is refused with next-reply room.
         if !capped {
-            let out = result.usage.map_or(0, |u| u.completion_tokens);
-            cs.on_uncut(&endpoint, no_room, roomy.is_some(), out);
+            cs.on_uncut(no_room || endpoint.keeps_base_ask());
             spent &= !endpoint.keeps_base_ask();
         } else {
             cs.on_cut();
@@ -6320,11 +6318,6 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(root);
-        let (off_all, on_all) = (off, on);
-        // 9 author requests + 1 tool-free fresh-context ReproCritic check after >=8 verified rounds.
-        assert_eq!((off_all.len(), on_all.len()), (10, 10));
-        assert!(off_all[9].get("tools").is_none() && on_all[9].get("tools").is_none());
-        let (off, on) = (&off_all[..9], &on_all[..9]);
         assert_eq!((off.len(), on.len()), (9, 9));
         assert!(
             off.iter().all(|body| budget_notes(body).is_empty()),
