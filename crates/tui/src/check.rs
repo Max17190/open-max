@@ -53,6 +53,8 @@ const VENDOR: &str = ".git node_modules .venv venv __pycache__ target .pnpm-stor
 const MUTATE: &str = "rm mv cp mkdir touch chmod chown ln tee patch";
 const PASSIVE: &str =
     "ls pwd cat head tail echo printf wc stat file which whoami id date true cd tree find";
+const PIPE_FEEDER: &str = "echo printf";
+const LOOKUP_PROBE: &str = "grep egrep fgrep rg pgrep";
 
 fn has_word(list: &str, w: &str) -> bool {
     list.split(' ').any(|x| x == w)
@@ -124,6 +126,23 @@ impl Drop for SnapGuard {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
             remove_path(&p);
+        }
+    }
+}
+
+struct EnvGuard(&'static str, Option<OsString>);
+impl EnvGuard {
+    fn set(k: &'static str, v: &str) -> Self {
+        let prev = std::env::var_os(k);
+        std::env::set_var(k, v);
+        Self(k, prev)
+    }
+}
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.1 {
+            Some(v) => std::env::set_var(self.0, v),
+            None => std::env::remove_var(self.0),
         }
     }
 }
@@ -1010,7 +1029,7 @@ fn is_set_segment(seg: &str) -> bool {
         return false;
     }
     let tokens = stage_command_tokens(stages[0]);
-    stage_cmd_and_args(&tokens).0 == "set"
+    tokens.first().copied() == Some("set")
 }
 
 fn apply_set_options(args: &[&str], errexit: &mut bool, pipefail: &mut bool) {
@@ -1070,10 +1089,9 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
         || stripped.contains("$(")
         || stripped.contains('`');
 
-    // Reject unquoted fallbacks (`||`), unguarded separators (`;`), subshells/substitutions,
-    // and backgrounding (`&`) that can mask an earlier failing verification command's exit status.
+    // Reject unquoted fallbacks (`||`), subshells/substitutions, and backgrounding (`&`)
+    // that can mask an earlier failing verification command's exit status.
     if stripped.contains("||")
-        || stripped.contains(';')
         || stripped.contains("$(")
         || stripped.contains('`')
         || stripped.contains('(')
@@ -1104,7 +1122,26 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
 
     for (line_idx, line) in lines.iter().enumerate() {
         let is_last_line = line_idx + 1 == lines.len();
-        let segs: Vec<&str> = line.split("&&").map(str::trim).collect();
+        // Semicolons are rejected unless every `;`-terminated prefix is a pure, non-mutating
+        // `set` builtin (e.g. `set -o pipefail; cat input.in | python3 solve.py`).
+        let semi_parts: Vec<&str> = line.split(';').map(str::trim).collect();
+        let Some((&tail, leading)) = semi_parts.split_last() else {
+            return BashEffect {
+                mutated,
+                verified_after_last_mutation: false,
+            };
+        };
+        for &part in leading {
+            if part.contains("&&") || !is_set_segment(part) || is_stage_mutating(part) {
+                return BashEffect {
+                    mutated,
+                    verified_after_last_mutation: false,
+                };
+            }
+            let tokens = stage_command_tokens(part);
+            apply_set_options(stage_cmd_and_args(&tokens).1, &mut errexit, &mut pipefail);
+        }
+        let segs: Vec<&str> = tail.split("&&").map(str::trim).collect();
         let all_set = segs.iter().all(|s| is_set_segment(s));
         // Under bash `set -e`, `a && b` on a non-final line suppresses errexit when `a` fails,
         // and any non-final command without `set -e` can fail silently before later lines run.
@@ -1158,10 +1195,34 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
                     verified = true;
                 }
             } else {
-                return BashEffect {
-                    mutated,
-                    verified_after_last_mutation: false,
+                if seg_mut {
+                    return BashEffect {
+                        mutated,
+                        verified_after_last_mutation: false,
+                    };
+                }
+                let Some((last, upstream)) = stages.split_last() else {
+                    return BashEffect {
+                        mutated,
+                        verified_after_last_mutation: false,
+                    };
                 };
+                let feeders_ok = upstream.iter().all(|st| {
+                    if st.contains('<') {
+                        return false;
+                    }
+                    let t = stage_command_tokens(st);
+                    has_word(PIPE_FEEDER, stage_cmd_and_args(&t).0)
+                });
+                let last_active = !is_non_verifying_stage(&stage_command_tokens(last));
+                if feeders_ok && last_active {
+                    verified = true;
+                } else {
+                    return BashEffect {
+                        mutated,
+                        verified_after_last_mutation: false,
+                    };
+                }
             }
         }
     }
@@ -1179,6 +1240,70 @@ fn is_mutating_bash(cmd: &str) -> bool {
 
 fn is_unmasked_verification_bash(cmd: &str) -> bool {
     analyze_bash_command(cmd).verified_after_last_mutation
+}
+
+fn is_assertion_search_args(base: &str, args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let w = args[i];
+        if w == "--" {
+            break;
+        }
+        if base != "pgrep"
+            && matches!(
+                w,
+                "-e" | "-f" | "-m" | "-A" | "-B" | "-C" | "--regexp" | "--file"
+            )
+        {
+            i += 2;
+            continue;
+        }
+        if matches!(
+            w,
+            "--quiet" | "--silent" | "--files-with-matches" | "--files-without-match"
+        ) {
+            return true;
+        }
+        if let Some(short) = w.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            let flags: &[char] = if base == "pgrep" {
+                &['q']
+            } else {
+                &['q', 'l', 'L']
+            };
+            if short.contains(flags) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_passive_lookup_bash(cmd: &str) -> bool {
+    let Some(stripped) = strip_shell_literals(cmd) else {
+        return false;
+    };
+    if stripped.contains("$(") || stripped.contains('`') {
+        return false;
+    }
+    let stages = split_shell_stages(&stripped);
+    if stages.is_empty() || stages.iter().any(|st| is_stage_mutating(st)) {
+        return false;
+    }
+    let mut has_probe = false;
+    for st in stages {
+        let tokens = stage_command_tokens(st);
+        let (base, args) = stage_cmd_and_args(&tokens);
+        if has_word(LOOKUP_PROBE, base) {
+            if is_assertion_search_args(base, args) {
+                return false;
+            }
+            has_probe = true;
+        } else if !is_passive_stage(&tokens) && base != "set" {
+            return false;
+        }
+    }
+    has_probe
 }
 
 fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAudit {
@@ -1218,16 +1343,22 @@ fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAu
                         }
                     }
                     "bash" => {
-                        if !ok {
-                            (ver, unres) = (false, true);
+                        let cmds = if !args["commands"].is_null() {
+                            tools::parse_bash_commands(&args).unwrap_or_default()
                         } else {
-                            let cmds = if !args["commands"].is_null() {
-                                tools::parse_bash_commands(&args).unwrap_or_default()
-                            } else {
-                                args["command"]
-                                    .as_str()
-                                    .map_or_else(Vec::new, |s| vec![s.into()])
-                            };
+                            args["command"]
+                                .as_str()
+                                .map_or_else(Vec::new, |s| vec![s.into()])
+                        };
+                        if !ok {
+                            let passive_probe_miss = ver
+                                && parse_exit_code(false, out) == Some(1)
+                                && !cmds.is_empty()
+                                && cmds.iter().all(|c| is_passive_lookup_bash(c));
+                            if !passive_probe_miss {
+                                (ver, unres) = (false, true);
+                            }
+                        } else {
                             for c in &cmds {
                                 let eff = analyze_bash_command(c);
                                 if eff.mutated {
@@ -1988,7 +2119,6 @@ impl Drop for SettingsGuard<'_> {
 struct RecordedCmd {
     id: usize,
     command: String,
-    cwd: Option<PathBuf>,
     ok: bool,
     exit_code: Option<i32>,
     output_tail: String,
@@ -2005,23 +2135,8 @@ fn parse_exit_code(ok: bool, out: &str) -> Option<i32> {
         .ok()
 }
 
-fn parse_bash_cwd_note(out: &str, root_canon: &Path) -> Option<Option<PathBuf>> {
-    const PREFIX: &str = "[bash cwd: ";
-    const SUFFIX: &str = "; file tools resolve relative to project root]";
-    let last = out.rsplit('\n').next()?;
-    let raw = last.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
-    if raw.is_empty() {
-        return None;
-    }
-    let resolved = root_canon.join(raw);
-    let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
-    Some((canon != root_canon).then_some(canon))
-}
-
-fn collect_checker_commands(events_log: &str, project: &Path) -> Vec<RecordedCmd> {
-    let root_canon = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+fn collect_checker_commands(events_log: &str) -> Vec<RecordedCmd> {
     let (mut pending, mut next_id, mut out) = (HashMap::new(), 1usize, Vec::new());
-    let mut active_cwd: Option<PathBuf> = None;
     for ev in events_log
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -2048,14 +2163,9 @@ fn collect_checker_commands(events_log: &str, project: &Path) -> Vec<RecordedCmd
                     ev["ok"].as_bool().unwrap_or(false),
                     ev["output"].as_str().unwrap_or(""),
                 );
-                let cwd = active_cwd.clone();
-                if let Some(next_cwd) = parse_bash_cwd_note(txt, &root_canon) {
-                    active_cwd = next_cwd;
-                }
                 out.push(RecordedCmd {
                     id,
                     command,
-                    cwd,
                     ok,
                     exit_code: parse_exit_code(ok, txt),
                     output_tail: trim_tail(txt, 1_500),
@@ -2175,7 +2285,6 @@ async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>, cap:
 
 async fn rerun_cmd(
     p: &Path,
-    cwd: Option<&Path>,
     command: &str,
     mark: &ProcMark,
     q: &Notify,
@@ -2188,9 +2297,7 @@ async fn rerun_cmd(
     };
     let held = mark.hold();
     let mut cmd = tokio::process::Command::new(sh);
-    cmd.args(["-c", command])
-        .current_dir(cwd.unwrap_or(p))
-        .kill_on_drop(true);
+    cmd.args(["-c", command]).current_dir(p).kill_on_drop(true);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2269,12 +2376,8 @@ fn format_handback_prompt(objs: &[(RecordedCmd, String)]) -> String {
             .exit_code
             .map_or_else(|| "non-zero".into(), |e| format!("exit {e}"));
         let (n, id, cmd, tail) = (i + 1, c.id, c.command.trim(), c.output_tail.trim_end());
-        let dir_line = c
-            .cwd
-            .as_ref()
-            .map_or_else(String::new, |d| format!("Directory: `{}`\n", d.display()));
         msg.push_str(&format!(
-            "\n{n}. [CMD_{id}] ({st}): {reason}\n{dir_line}Command: `{cmd}`\nOutput:\n```\n{tail}\n```\n"
+            "\n{n}. [CMD_{id}] ({st}): {reason}\nCommand: `{cmd}`\nOutput:\n```\n{tail}\n```\n"
         ));
     }
     msg.push_str("\nFix the root cause directly and re-run each failing command to confirm exit 0 before stopping.");
@@ -2583,7 +2686,7 @@ async fn run_inner(
             .unwrap_or_default();
         verify_objections(
             &parse_cmd_objections(&reply),
-            &collect_checker_commands(&read_events(&core, sid), &project),
+            &collect_checker_commands(&read_events(&core, sid)),
         )
     });
     if !fixed.is_empty() && !verified.is_empty() {
@@ -2591,14 +2694,7 @@ async fn run_inner(
         for (mut cmd, reason) in verified {
             let ok = allowed(&core, &project, &author, &cmd.command, &cmark, &args.quit).await;
             let res = if ok {
-                rerun_cmd(
-                    &project,
-                    cmd.cwd.as_deref(),
-                    &cmd.command,
-                    &cmark,
-                    &args.quit,
-                )
-                .await
+                rerun_cmd(&project, &cmd.command, &cmark, &args.quit).await
             } else {
                 None
             };
@@ -2656,6 +2752,7 @@ async fn run_inner(
         .ok();
     let hb_held = amark.hold();
     let (hb_code, hb_stop_reason, spent, deferred_cap_stderr) = {
+        let _no_critic = EnvGuard::set("OPENMAX_NO_CRITIC", "1");
         let g = SettingsGuard::enter(&core, 8, 16_384, None);
         // Defer hand-back `Done` and cap-exit stderr until recheck decides
         // whether a capped hand-back passed all checks and promotes to exit 0.
@@ -2688,7 +2785,7 @@ async fn run_inner(
     if hb_code == 0 || hb_code == 4 {
         for (c, _) in &verified {
             let ok = allowed(&core, &project, &author, &c.command, &cmark, &args.quit).await
-                && rerun_cmd(&project, c.cwd.as_deref(), &c.command, &cmark, &args.quit)
+                && rerun_cmd(&project, &c.command, &cmark, &args.quit)
                     .await
                     .is_some_and(|(p, _, _)| p);
             let m = cmark.clone();
@@ -3083,7 +3180,7 @@ mod tests {
             json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1\nmissing two"}),
             json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
         ]);
-        let cmds = collect_checker_commands(&log, Path::new("."));
+        let cmds = collect_checker_commands(&log);
         assert_eq!(cmds.len(), 2);
         assert_eq!(
             (cmds[0].id, cmds[0].ok, cmds[0].exit_code),
@@ -3094,32 +3191,6 @@ mod tests {
             (2, false, Some(1))
         );
         assert!(cmds[1].output_tail.contains("missing two"));
-    }
-
-    #[test]
-    fn collect_checker_commands_tracks_persistent_bash_cwd() {
-        let dir = temp_dir("checker-cwd");
-        let sub = dir.join("sub");
-        fs::create_dir_all(&sub).unwrap();
-        let root_canon = fs::canonicalize(&dir).unwrap();
-        let sub_canon = fs::canonicalize(&sub).unwrap();
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "cd sub"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "\n[bash cwd: sub; file tools resolve relative to project root]"}),
-            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "python3 check.py"}}),
-            json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1\nassertion failed"}),
-            json!({"type": "tool_start", "call_id": "b3", "name": "bash", "args": {"command": "cd .."}}),
-            json!({"type": "tool_end", "call_id": "b3", "ok": true, "output": format!("\n[bash cwd: {}; file tools resolve relative to project root]", root_canon.display())}),
-            json!({"type": "tool_start", "call_id": "b4", "name": "bash", "args": {"command": "pwd"}}),
-            json!({"type": "tool_end", "call_id": "b4", "ok": true, "output": root_canon.display().to_string()}),
-        ]);
-        let cmds = collect_checker_commands(&log, &dir);
-        assert_eq!(cmds.len(), 4);
-        assert_eq!(cmds[0].cwd, None);
-        assert_eq!(cmds[1].cwd.as_deref(), Some(sub_canon.as_path()));
-        assert_eq!(cmds[2].cwd.as_deref(), Some(sub_canon.as_path()));
-        assert_eq!(cmds[3].cwd, None);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3155,7 +3226,6 @@ mod tests {
             RecordedCmd {
                 id: 1,
                 command: "true".into(),
-                cwd: None,
                 ok: true,
                 exit_code: Some(0),
                 output_tail: String::new(),
@@ -3163,7 +3233,6 @@ mod tests {
             RecordedCmd {
                 id: 2,
                 command: "false".into(),
-                cwd: None,
                 ok: false,
                 exit_code: Some(1),
                 output_tail: "bad".into(),
@@ -3199,7 +3268,6 @@ mod tests {
             .map(|id| RecordedCmd {
                 id,
                 command: format!("fail-{id}"),
-                cwd: None,
                 ok: false,
                 exit_code: Some(1),
                 output_tail: String::new(),
@@ -3499,7 +3567,6 @@ mod tests {
             RecordedCmd {
                 id: 2,
                 command: "grep -q two out.txt".into(),
-                cwd: None,
                 ok: false,
                 exit_code: Some(1),
                 output_tail: "one".into(),
@@ -3583,7 +3650,6 @@ mod tests {
         let cmds = vec![RecordedCmd {
             id: 1,
             command: "   ".into(),
-            cwd: None,
             ok: false,
             exit_code: Some(1),
             output_tail: String::new(),
@@ -3633,23 +3699,14 @@ mod tests {
     #[tokio::test]
     async fn rerun_cmd_captures_pass_and_fail_exit_codes() {
         let dir = temp_dir("rerun");
-        let sub = dir.join("nested");
-        fs::create_dir_all(&sub).unwrap();
-        fs::write(sub.join("local.txt"), "from_nested\n").unwrap();
         let quit = Notify::new();
         let mark = ProcMark::new("test-rerun".into(), dir.join(".rerun.mark"));
-        let (ok, code, out) = rerun_cmd(&dir, None, "echo hi_ok", &mark, &quit)
-            .await
-            .unwrap();
+        let (ok, code, out) = rerun_cmd(&dir, "echo hi_ok", &mark, &quit).await.unwrap();
         assert!(ok && code == Some(0) && out.contains("hi_ok"));
-        let (ok2, code2, out2) = rerun_cmd(&dir, None, "echo fail_msg >&2; exit 7", &mark, &quit)
+        let (ok2, code2, out2) = rerun_cmd(&dir, "echo fail_msg >&2; exit 7", &mark, &quit)
             .await
             .unwrap();
         assert!(!ok2 && code2 == Some(7) && out2.contains("fail_msg"));
-        let (ok3, code3, out3) = rerun_cmd(&dir, Some(&sub), "cat local.txt", &mark, &quit)
-            .await
-            .unwrap();
-        assert!(ok3 && code3 == Some(0) && out3.contains("from_nested"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3759,11 +3816,15 @@ mod tests {
         assert!(is_unmasked_verification_bash(tmp_script));
         assert!(!is_unmasked_verification_bash("cat > /tmp/check.py <<'EOF'\nassert 1 == 1\nEOF"));
 
-        // 6. Here-strings and `pipefail`-protected pipes into active verification binaries.
+        // 6. Pure literal data-feeding pipes, pipefailed file feeders, & here-strings into active binaries.
         for valid_pipe in [
-            "python3 interp.py <<< '(+ 7 8)'",
-            "set -o pipefail && echo '(+ 7 8)' | python3 interp.py",
+            "echo '(+ 7 8)' | python3 interp.py",
+            "printf '1\\n2\\n' | ./solver",
+            "set -o pipefail; cat input.in | python3 solve.py",
             "set -o pipefail && cat sample.in | python3 solve.py",
+            "set -euo pipefail; head -n 10 data.csv | python3 validate.py",
+            "set -o pipefail && tail -n 5 data.csv | python3 validate.py",
+            "python3 interp.py <<< '(+ 7 8)'",
             "set -o pipefail && echo '(+ 7 8)' | python3 interp.py | grep 15",
             "set -o pipefail && pytest 2>&1 | tee /tmp/test.log",
         ] {
@@ -3787,9 +3848,6 @@ mod tests {
             "echo \"$(cargo test)\"",
             "echo \"`cargo test`\"",
             "cat <<EOF\n$(cargo test)\nEOF",
-            "echo '(+ 7 8)' | python3 interp.py",
-            "cat missing.in | python3 solve.py",
-            "head -n 10 data.csv | python3 validate.py",
             "echo '(+ 7 8)' | python3 interp.py | grep 15",
             "echo hi | cat",
             "cat out.txt | head -n 5",
@@ -3855,15 +3913,12 @@ mod tests {
         ]);
         assert!(evaluate_clean_skip(&with_read_miss, true).can_skip());
 
-        // 8b. Non-zero shell checks (`grep`/`rg`/`pgrep`/`test`/`diff`) after passing verify
-        // stay unresolved so failed assertions cannot skip second-look.
+        // 8b. Non-assertion exit-1 lookup probes (`grep`/`rg`/`pgrep` without `-q`/`-l`) after
+        // passing verify do not wipe `ver` or poison `unres`.
         for probe in [
             "grep -rn \"TODO\" src/",
             "rg \"FIXME\" src/",
             "pgrep -f my_daemon",
-            "test -f /tmp/leftover.pid",
-            "[ -f /tmp/leftover.pid ]",
-            "diff -q a.txt b.txt",
         ] {
             let log = ev_lines(&[
                 json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
@@ -3875,8 +3930,8 @@ mod tests {
                 json!({"type": "done", "stop_reason": "stop"}),
             ]);
             assert!(
-                !evaluate_clean_skip(&log, true).can_skip(),
-                "exit-1 shell check after verify must not skip clean_skip: {probe}"
+                evaluate_clean_skip(&log, true).can_skip(),
+                "exit-1 passive probe after verify must keep clean_skip: {probe}"
             );
         }
 
@@ -3919,6 +3974,97 @@ mod tests {
             json!({"type": "done", "stop_reason": "stop"}),
         ]);
         assert!(!evaluate_clean_skip(&verify_then_mutate, true).can_skip());
+    }
+
+    #[test]
+    fn clean_skip_rejects_unpipefailed_file_feeders_and_failed_assertions() {
+        // File/external feeder pipelines without `pipefail` can silently hide missing inputs.
+        for unpipefailed in [
+            "cat missing.in | python3 solve.py",
+            "head -n 10 data.csv | python3 validate.py",
+            "tail -n 5 data.csv | python3 validate.py",
+            "sed 's/a/b/' data.csv | python3 validate.py",
+            "awk '{print $1}' data.csv | python3 validate.py",
+            "jq '.[]' data.json | python3 validate.py",
+            "echo hi < missing.in | python3 solve.py",
+            "set -o pipefail; cargo test; echo done",
+            "set -o pipefail; set +o pipefail; cat input.in | python3 solve.py",
+            "set -e; cat missing.in | python3 solve.py",
+        ] {
+            assert!(
+                !is_unmasked_verification_bash(unpipefailed),
+                "un-pipefailed feeder / masked command must not verify: {unpipefailed}"
+            );
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "solve.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": unpipefailed}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": ""}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            assert!(
+                !evaluate_clean_skip(&log, true).can_skip(),
+                "un-pipefailed feeder must not allow clean-skip: {unpipefailed}"
+            );
+        }
+
+        // Enabling `pipefail` before file feeders counts as clean verification when exit 0.
+        for pipefailed in [
+            "set -o pipefail; cat input.in | python3 solve.py",
+            "set -euo pipefail; cat input.in | python3 solve.py",
+            "set -o pipefail && cat input.in | python3 solve.py",
+        ] {
+            assert!(
+                is_unmasked_verification_bash(pipefailed),
+                "pipefailed feeder must verify: {pipefailed}"
+            );
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "solve.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": pipefailed}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            assert!(
+                evaluate_clean_skip(&log, true).can_skip(),
+                "pipefailed feeder must allow clean-skip: {pipefailed}"
+            );
+        }
+
+        // Failed assertions exiting 1 after a passing test MUST clear verification and stay unresolved.
+        for failed_assert in [
+            "diff -q a b",
+            "diff -q expected.txt actual.txt",
+            "diff expected.txt actual.txt",
+            "cmp expected.bin actual.bin",
+            "test -f report.csv",
+            "[ -f report.csv ]",
+            "[[ -f report.csv ]]",
+            "grep -q expected report.csv",
+            "grep -iq expected report.csv",
+            "grep --quiet expected report.csv",
+            "grep --silent expected report.csv",
+            "grep -l expected report.csv",
+            "grep -L expected report.csv",
+            "rg -q expected report.csv",
+            "rg -l expected report.csv",
+            "pgrep -q my_daemon",
+        ] {
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
+                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": failed_assert}}),
+                json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1"}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            let audit = evaluate_clean_skip(&log, true);
+            assert!(
+                !audit.can_skip() && !audit.verified_after_last_edit && audit.unresolved_failure,
+                "failed exit-1 assertion must invalidate clean-skip: {failed_assert} -> {audit:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4227,5 +4373,24 @@ mod tests {
                 "valid fd dup / safe redirect must remain verifying: {safe}"
             );
         }
+    }
+
+    #[test]
+    fn env_guard_sets_and_restores_previous_or_absent_value() {
+        const KEY: &str = "OPENMAX_TEST_ENV_GUARD_HAND_BACK";
+        std::env::remove_var(KEY);
+        {
+            let _g = EnvGuard::set(KEY, "1");
+            assert_eq!(std::env::var(KEY).as_deref(), Ok("1"));
+        }
+        assert!(std::env::var_os(KEY).is_none());
+
+        std::env::set_var(KEY, "prior");
+        {
+            let _g = EnvGuard::set(KEY, "1");
+            assert_eq!(std::env::var(KEY).as_deref(), Ok("1"));
+        }
+        assert_eq!(std::env::var(KEY).as_deref(), Ok("prior"));
+        std::env::remove_var(KEY);
     }
 }

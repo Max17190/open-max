@@ -468,12 +468,16 @@ and the run that writes a key already uses it.
 
   Both paths share one step: the type comes from the file's first
   bytes, the size from its header, and one call shows at most 8 images and
-  5 MiB of them in all, counted before base64. An image left out (over that
-  budget, past the eighth, not an image, or with no size in its header) gets
-  a line in the result naming it, its bytes and the reason. Each image counts
-  toward the context estimate as one token per 750 pixels of its header size,
-  which nothing resizes, so a provider that scales it down costs less. Set it only for a model that takes images: one that does not
-  refuses the request. Off, no request changes.
+  5 MiB of them in all, counted before base64. Oversized images are downscaled
+  proportionally (max 1,024 px for 1–3 images, or 768 px when a batched
+  `read_file.files[]` call loads 4 or more images), and multi-image batches
+  label each image with its own path on every wire. An image left out (over
+  that budget, past the eighth, not an image, or with no size in its header)
+  gets a line in the result naming it, its bytes and the reason. Each image
+  counts toward the context estimate as one token per 750 pixels of its sent
+  size, so a provider that scales it down further costs less. Set it only for
+  a model that takes images: one that does not refuses the request. Off, no
+  request changes.
 
 - `image_bytes` (default 16 MiB, 16,777,216): the base64 bytes of images one
   request carries. Every image a tool returned stays in the history and goes

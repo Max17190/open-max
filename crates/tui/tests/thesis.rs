@@ -812,7 +812,13 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // test/build output distillation, `t=0` missing-deliverable disk checks,
     // per-file edit-doom-loop breaker, and warm-cache executable falsification
     // gate, raising the baseline to 42,396 (100 lines under the 42,496 ceiling).
-    const BASELINE: usize = 42_396;
+    // Apex v2 adds non-sticky 4k->16k->32k brake, 112k-160k post-edit EOQ,
+    // self-documenting schemas, patch hardening, Turn-1 env grounding, ENOENT
+    // hints, multi-image labels, and single-shot fresh-context ReproCritic with
+    // 3-layer OS repro verification while removing persistent `bash_cwd`,
+    // `FailureStreak`, and redundant closing-check boilerplate, setting the
+    // baseline to 42,442 (54 lines under the 42,496 ceiling).
+    const BASELINE: usize = 42_442;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
@@ -1007,7 +1013,9 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
     // Apex v2026.12.6 wires `ClosingCheck::observe_prompt`, `take_loop_hint`,
     // and actionable pure-thought cut steering into `agent.rs`, setting the
     // baseline to 2,209.
-    const BASELINE: usize = 2_209;
+    // Apex v2 wires `critic::maybe_repro_critic` and drops dead `FailureStreak`
+    // and `observe_prompt`/`falsify` plumbing, lowering the baseline to 2,208.
+    const BASELINE: usize = 2_208;
     const MARGIN: usize = 27;
     const RATCHET: usize = BASELINE + MARGIN;
     const LOOP: &str = "crates/core/src/agent.rs";

@@ -56,6 +56,8 @@ pub struct Image {
     pub width: u32,
     #[serde(default)]
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl Image {
@@ -452,7 +454,7 @@ mod tests {
     /// and one stored without a size at the flat 1,600.
     #[test]
     fn an_images_estimate_follows_its_dimensions() {
-        let image = |width, height| Image { mime: "image/png".into(), data: "AAAA".into(), width, height };
+        let image = |width, height| Image { mime: "image/png".into(), data: "AAAA".into(), width, height, label: None };
         assert_eq!(image(100, 75).tokens(), 10);
         assert_eq!(image(1_000, 750).tokens(), 1_000);
         assert_eq!(image(2_000, 2_000).tokens(), 5_334);
@@ -463,6 +465,13 @@ mod tests {
         let text = message.estimated_tokens();
         message.images = Some(vec![image(1_000, 750), image(100, 75)]);
         assert_eq!(message.estimated_tokens(), text + 1_010);
+
+        // `label` is backwards-compatible on deserialize and omitted when None.
+        let legacy: Image = serde_json::from_str(r#"{"mime":"image/png","data":"AAAA","width":10,"height":20}"#).unwrap();
+        assert_eq!(legacy.label, None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("label"));
+        let labeled = Image { label: Some("frames/f001.png".into()), ..legacy };
+        assert_eq!(serde_json::from_str::<Image>(&serde_json::to_string(&labeled).unwrap()).unwrap().label.as_deref(), Some("frames/f001.png"));
     }
 
     #[test]

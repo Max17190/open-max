@@ -329,7 +329,6 @@ async fn accept_steers(
     hooks: &Hooks,
     cancelled: &Arc<CancelToken>,
     messages: &mut Vec<ChatMessage>,
-    closing: &mut ClosingCheck<'_>,
 ) -> bool {
     let queued = std::mem::take(
         core.steers
@@ -361,7 +360,6 @@ async fn accept_steers(
     messages.extend(accepted.iter().cloned().map(ChatMessage::user));
     save_messages(core, session_id, messages, false).await;
     for text in accepted {
-        closing.observe_prompt(&text);
         core.send_agent(session_id, AgentEvent::SteerAccepted { text });
     }
     true
@@ -826,9 +824,6 @@ async fn run_loop(
         );
     }
     let mut closing = ClosingCheck::new(project_root);
-    if let Some(p) = guard.messages().iter().rev().find(|m| m.role == "user" && !m.harness_note).and_then(|m| m.content.as_deref()) {
-        closing.observe_prompt(p);
-    }
     // Tracks unchanged text-only `read_file` calls in the active context window;
     // cleared on compaction cuts and invalidated on writes/edits or non-inspect bash.
     let mut read_cache = tools::ReadCache::with_caps(project_root, caps);
@@ -860,7 +855,6 @@ async fn run_loop(
             &hooks,
             &cancelled,
             guard.messages(),
-            &mut closing,
         )
         .await;
         narrate_approval_policy(core, session_id, policy_mode, guard.messages()).await;
@@ -1109,9 +1103,11 @@ async fn run_loop(
                             continue 'turns;
                         }
                         let usual = endpoint.reply_limit(used_real);
-                        at_reserve = !(endpoint.reply_reserve < usual
-                            && usual < limit
-                            && (roomy.is_some() || cs.raise > 0));
+                        let raised = roomy.is_some() || cs.raise > 0;
+                        at_reserve = !(endpoint.reply_reserve < usual && usual < limit && raised);
+                        if accepted > 0 && raised {
+                            client.reply_bounds.0 = client.reply_bounds.0.min(accepted);
+                        }
                         no_room = true;
                         cs.on_refused();
                         continue 'turns;
@@ -1270,6 +1266,7 @@ async fn run_loop(
         // Output-capped reply: earlier completed calls run; only the cut last call is refused with next-reply room.
         if !capped {
             cs.on_uncut(no_room || endpoint.keeps_base_ask());
+            spent &= !endpoint.keeps_base_ask();
         } else {
             cs.on_cut();
             if roomy.is_some() && (!tool_calls.is_empty() || kind != crate::notes::CutKind::Thought)
@@ -1281,9 +1278,17 @@ async fn run_loop(
             (capped && roomy.is_none() && !no_room && !spent && iteration + 1 < max_iterations)
                 .then(|| endpoint.reply_room(used_real + limit))
                 .filter(|&room| room > limit);
+        let mut call_room = grant;
         if !tool_calls.is_empty() {
+            let prev = cs.stalled;
             room = grant;
-            cs.stalled += usize::from(capped && spent);
+            if capped && roomy.is_some() && !no_room && iteration + 1 < max_iterations {
+                let up = cs.advance(&endpoint, used_real + limit, true, false, no_room, false);
+                call_room = up.map(|r| endpoint.raised_limit(used_real + limit, r));
+            } else if capped && spent {
+                cs.raise = cs.base_raise;
+            }
+            cs.stalled = prev + usize::from(capped && spent && call_room.is_none());
         }
         if tool_calls.is_empty() {
             let mut written_call = (!capped
@@ -1356,7 +1361,6 @@ async fn run_loop(
                     &hooks,
                     &cancelled,
                     guard.messages(),
-                    &mut closing,
                 )
                 .await
             {
@@ -1368,11 +1372,8 @@ async fn run_loop(
                 stop_reason = "cancelled".into();
                 break 'turns;
             }
-            if !capped
-                && !silent
-                && spend.admits_output()
-                && written_call.is_none()
-                && maybe_closing_check(
+            if !capped && !silent && spend.admits_output() && written_call.is_none() {
+                if maybe_closing_check(
                     &mut closing,
                     core,
                     session_id,
@@ -1382,8 +1383,24 @@ async fn run_loop(
                     policy_mode == ApprovalMode::Readonly,
                 )
                 .await
-            {
-                continue 'turns;
+                {
+                    continue 'turns;
+                }
+                if crate::critic::maybe_repro_critic(
+                    (core, session_id, project_root, policy_mode),
+                    (&client, &estimate, factor),
+                    (&hooks, &permissions, &cancelled),
+                    (&mut closing, guard.messages()),
+                    (&mut spend, iteration + 1 < max_iterations),
+                )
+                .await
+                {
+                    continue 'turns;
+                }
+                if cancelled.is_cancelled() {
+                    stop_reason = "cancelled".into();
+                    break 'turns;
+                }
             }
             // Only clean stop may be refused by blocking `turn_end` hooks (re-discovered from disk to honor repaired gates).
             if hooks.fail_closed_reason().is_some() {
@@ -1543,7 +1560,6 @@ async fn run_loop(
                     usage: &turn_usage,
                     executed: &mut batch_executed,
                     failed: &mut batch_failed,
-                    failures: &mut closing.failures,
                     read_cache: &mut read_cache,
                 };
                 if execute_readonly_batch(
@@ -1608,7 +1624,7 @@ async fn run_loop(
                             e.as_ref(),
                         );
                         let cause = match e {
-                            None => crate::notes::cut_off_call_error(limit, room),
+                            None => crate::notes::cut_off_call_error(limit, call_room),
                             Some(e) => format!(
                                 "invalid JSON in tool arguments: {e}. The call did not run."
                             ),
@@ -6312,7 +6328,7 @@ mod tests {
             on[..4],
             "a turn sends what it sends without the key until the budget is set"
         );
-        for body in off.iter().chain(&on) {
+        for body in off.iter().chain(on.iter()) {
             assert_eq!(
                 (&body["messages"][0], &body["tools"]),
                 (&off[0]["messages"][0], &off[0]["tools"]),
@@ -7842,6 +7858,7 @@ mod tests {
                     data: "AAAA".repeat(8),
                     width: 9,
                     height: 9,
+                    label: None,
                 }]);
                 data.messages.extend([
                     ChatMessage::user("look at a.png"),
@@ -12767,7 +12784,7 @@ echo run >> {}
     }
 
     #[tokio::test]
-    async fn accept_steers_observes_deliverables_for_closing_check() {
+    async fn accept_steers_appends_queued_steer_to_messages() {
         let dir =
             std::env::temp_dir().join(format!("omx-steer-deliv-{}", uuid::Uuid::new_v4()));
         let project = dir.join("project");
@@ -12783,7 +12800,6 @@ echo run >> {}
         let hooks = Hooks::discover(&project, &core.data_dir);
         let cancelled = Arc::new(CancelToken::default());
         let mut messages = vec![ChatMessage::user("start")];
-        let mut closing = ClosingCheck::new(&project);
 
         let accepted = accept_steers(
             &core,
@@ -12792,29 +12808,13 @@ echo run >> {}
             &hooks,
             &cancelled,
             &mut messages,
-            &mut closing,
         )
         .await;
         assert!(accepted, "queued steer should be accepted");
-
-        let pre = closing.before_bash("bash", &serde_json::json!({"command": "true"}));
-        closing.record(
-            "bash",
-            &serde_json::json!({"command": "true"}),
-            true,
-            true,
-            "",
-            pre,
-        );
-        for _ in 0..3 {
-            closing.end_round(true);
-        }
-        let note = closing
-            .note_if_due(3, 20, false)
-            .expect("mid-turn steer deliverable must be observed by ClosingCheck");
-        assert!(
-            note.contains("reports/steer_summary.md"),
-            "expected steer deliverable in note: {note}"
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[1].content.as_deref(),
+            Some("Also save the final report to reports/steer_summary.md.")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14050,12 +14050,22 @@ echo run >> {}
                 .strip_suffix('.')
                 .unwrap();
             let dir = project.strip_suffix("/project").unwrap();
+            let norm_env_bin = |s: &str| {
+                if let Some((head, rest)) = s.split_once("\n\nEnv: bin:") {
+                    let tail = rest.find('\n').map_or("", |i| &rest[i..]);
+                    format!("{head}\n\nEnv: bin:<host>{tail}")
+                } else {
+                    s.to_string()
+                }
+            };
             assert_eq!(
-                sent["messages"][0]["content"]
-                    .as_str()
-                    .unwrap()
-                    .replace(dir, "<dir>"),
-                before["system"].as_str().unwrap()
+                norm_env_bin(
+                    &sent["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .replace(dir, "<dir>")
+                ),
+                norm_env_bin(before["system"].as_str().unwrap())
             );
             let tools = serde_json::to_string(&sent["tools"]).unwrap();
             assert!(!tools.contains("openmax --recall"), "{tools}");
@@ -14827,5 +14837,41 @@ echo run >> {}
         );
         assert_eq!(spent.load(std::sync::atomic::Ordering::Relaxed), 16_384);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn keeps_base_ask_steps_cut_call_to_32k_and_resets_spent_on_uncut() {
+        let cut = raw_calls_sse(&[("c1", "write_file", r#"{"path":"a.txt","content":"cut"#)], "length", None);
+        let ok1 = raw_calls_sse(&[("c2", "write_file", r#"{"path":"a.txt","content":"ok1\n"}"#)], "tool_calls", None);
+        let ok2 = raw_calls_sse(&[("c3", "write_file", r#"{"path":"b.txt","content":"ok2\n"}"#)], "tool_calls", None);
+        let run = |streams: Vec<String>| async move {
+            let dir = std::env::temp_dir().join(format!("omx-p2-11-{}", uuid::Uuid::new_v4()));
+            let project = dir.join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            let refs: Vec<&str> = streams.iter().map(String::as_str).collect();
+            let (base_url, bodies) = refusing_endpoint(&refs, |_, _| None).await;
+            let providers = serde_json::json!({"providers":{"test":{"base_url":base_url,"api_key":"k","models":[{"id":"m","context_tokens":262_144,"max_tokens":131_072}]}}});
+            std::fs::write(dir.join("providers.json"), providers.to_string()).unwrap();
+            let (core, mut rx) = Core::new(dir.clone()).unwrap();
+            crate::trust::trust_project(&core.data_dir, &project).unwrap();
+            {
+                let mut s = core.settings.lock().unwrap();
+                (s.provider, s.model, s.max_tokens) = (Some("test".into()), "m".into(), 4_096);
+                s.reasoning_effort = Some(crate::config::ReasoningEffort::High);
+                s.approval_mode = ApprovalMode::Auto;
+            }
+            start_turn(core.clone(), "s".into(), project.clone(), "write".into()).unwrap();
+            let (stop, _) = drive_turn(&mut rx).await;
+            let limits: Vec<u64> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap()).collect();
+            let _ = std::fs::remove_dir_all(dir);
+            (stop, limits)
+        };
+        // File 1: cut@4k -> 16k -> cut@16k -> steps once to 32k -> lands uncut -> snaps to 4k & resets spent;
+        // File 2: cut@4k -> gets 16k again (not stuck at 4k) -> lands uncut -> finishes at 4k!
+        let (stop, limits) = run(vec![cut.clone(), cut.clone(), ok1, cut.clone(), ok2, STOP_SSE.into()]).await;
+        assert_eq!((stop.as_str(), limits.as_slice()), ("stop", &[4096, 16384, 32768, 4096, 16384, 4096][..]));
+        // Repeated unrecoverable cuts step once to 32k then drop back to 4k and terminate cleanly.
+        let (stop2, limits2) = run(vec![cut]).await;
+        assert_eq!((stop2.as_str(), limits2.as_slice()), ("length", &[4096, 16384, 32768, 4096, 4096, 4096][..]));
     }
 }
