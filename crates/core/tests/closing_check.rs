@@ -1222,3 +1222,56 @@ async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fe
         "read-only Q&A probes + 4-backtick nested fence must emit zero closing-check notes"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_turns() {
+    const MICRO_STEP_NOTE: &str = "[harness: 4+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
+    const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
+    const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
+
+    let dir = std::env::temp_dir().join(format!("omx-v5-pacing-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("steal.sh"), "#!/bin/sh\necho ok > stolen_A1.npy\n").unwrap();
+    std::fs::write(project.join("a.txt"), "l1\nl2\nl3\nl4\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    // 4 single-call RO turns -> MICRO_STEP_NOTE inline;
+    // 3 same-file slices -> SLICE_SPIN_NOTE inline;
+    // edit steal.sh + run `sh steal.sh` generating `stolen_A1.npy` -> verifies cleanly (no UNVERIFIED_EDIT_NOTE);
+    // 3 post-verify RO turns -> CLEAN_PASS_CONVERGE_NOTE inline -> clean stop (0 extra wakeups!).
+    let (url, bodies) = recording_endpoint(vec![
+        call("m1", "list_dir", json!({ "path": "." })),
+        call("m2", "read_file", json!({ "path": "a.txt" })),
+        call("m3", "grep", json!({ "pattern": "l1" })),
+        call("m4", "bash", json!({ "command": "ls" })),
+        call("s1", "bash", json!({ "command": "sed -n '1,2p' a.txt" })),
+        call("s2", "bash", json!({ "command": "head -n 2 a.txt" })),
+        call("s3", "read_file", json!({ "path": "a.txt", "offset": 3, "limit": 2 })),
+        call("e1", "write_file", json!({ "path": "steal.sh", "content": "#!/bin/sh\nprintf 'BIN' > stolen_A1.npy\n" })),
+        call("v1", "bash", json!({ "command": "sh steal.sh" })),
+        call("p1", "list_dir", json!({ "path": "." })),
+        call("p2", "read_file", json!({ "path": "steal.sh" })),
+        call("p3", "grep", json!({ "pattern": "BIN" })),
+        text("generated stolen_A1.npy and verified"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "inspect, edit, generate artifact").await;
+    let reqs = bodies.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(reqs, 13, "12 tool rounds + 1 clean stop (0 extra wakeup turns)");
+    let notes: Vec<&str> = events.iter().filter_map(|e| match e {
+        AgentEvent::HarnessNote { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(notes.iter().filter(|&&t| t == MICRO_STEP_NOTE).count(), 1, "{notes:?}");
+    assert_eq!(notes.iter().filter(|&&t| t == SLICE_SPIN_NOTE).count(), 1, "{notes:?}");
+    assert_eq!(notes.iter().filter(|&&t| t == CLEAN_PASS_CONVERGE_NOTE).count(), 1, "{notes:?}");
+    assert!(!notes.contains(&UNVERIFIED_EDIT_NOTE), "artifact-only execution must not emit UNVERIFIED_EDIT_NOTE: {notes:?}");
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}

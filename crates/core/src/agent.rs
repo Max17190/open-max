@@ -834,7 +834,7 @@ async fn run_loop(
     // A reply cut inside a call or its text gets room once. A refusal or spent room means asking for the rest in parts.
     let (mut room, mut no_room, mut spent) = (None::<usize>, false, false);
     let mut epoch = EpochController::default();
-    let (mut image_refusal, mut accepted) = (None::<String>, 0); // And the last limit a reply came back at.
+    let (mut image_refusal, mut accepted, mut cut_gc_start) = (None::<String>, 0, None::<usize>);
     let mut size_steps = SizeSteps::default(); // A request refused for its size (413): the steps it has taken.
 
     'turns: for iteration in 0..max_iterations {
@@ -906,7 +906,7 @@ async fn run_loop(
             keep: 0,
             waited: false,
         };
-        let read_outlines = read_cache.outlines_summary(600);
+        let read_outlines = read_cache.outlines_summary(1_600);
         let (dropped, used) = match epoch
             .step(
                 &ctx,
@@ -932,6 +932,7 @@ async fn run_loop(
         };
         if dropped > 0 {
             read_cache.mark_epoch_archived();
+            cut_gc_start = None;
         }
         let used_real = to_real(used, factor);
         // Enforce turn spend ceiling after compaction so a fold/prune gets its chance first.
@@ -1207,6 +1208,19 @@ async fn run_loop(
             endpoint.reply_ceiling,
         );
         let kept = !thought_loop && (cut_thought || !content.is_empty());
+        let mut gc_rewrote = false;
+        let finished_ok = !cancelled.is_cancelled() && result.finish_reason != TRUNCATED;
+        if finished_ok && !capped && (!tool_calls.is_empty() || !content.trim().is_empty()) {
+            if let Some(start) = cut_gc_start.take() {
+                let end = guard.messages().len();
+                gc_rewrote = crate::notes::gc_recovered_cut_turns(guard.messages(), start, end);
+            }
+        } else if finished_ok
+            && capped
+            && ((silent && tool_calls.is_empty()) || (!result.calls_complete && !tool_calls.is_empty()))
+        {
+            cut_gc_start.get_or_insert(guard.messages().len());
+        }
         if kept || !tool_calls.is_empty() {
             // Persist malformed call args as `{}` so re-parsing servers don't reject later requests.
             let mut recorded = tool_calls.clone();
@@ -1241,8 +1255,7 @@ async fn run_loop(
                 reply.reasoning_origin = Some(client.origin());
             }
             guard.messages().push(reply);
-            // Appends the new assistant message (or rewrites automatically if an earlier prune shortened history).
-            save_messages(core, session_id, guard.messages(), false).await;
+            save_messages(core, session_id, guard.messages(), gc_rewrote).await;
         }
 
         if cancelled.is_cancelled() {
@@ -1909,6 +1922,7 @@ async fn run_loop(
         }
 
         if closing.end_round(batch_executed) {
+            closing.observe_round(&tool_calls);
             if let Some(hint) = closing.take_loop_hint() {
                 append_and_emit_note(core, session_id, guard.messages(), &hint);
             }
@@ -2015,8 +2029,7 @@ async fn run_loop(
     stop_reason
 }
 
-/// Runs the `turn_end` hooks for an end no refusal can change, after
-/// the honored refusals in `refused`, and reports the hooks that failed.
+/// Run non-blockable `turn_end` hooks and report any hook failures.
 async fn end_turn_hooks(
     core: &Arc<Core>,
     session_id: &str,
@@ -2039,27 +2052,13 @@ async fn end_turn_hooks(
     );
 }
 
-/// The capability file behind a tool whose exact content no human has
-/// approved: everything a prompt or a refusal needs to name the one action
-/// that unblocks the call.
+/// Unapproved capability metadata used by content-approval cards and refusal notices.
 pub(crate) struct UnapprovedCapability {
-    /// Project-relative where possible, so it reads like the tree and can be
-    /// pasted straight into `openmax --approve` from the project root.
     pub(crate) path: String,
     sha256: String,
-    /// `command args...` as the manifest declares it: what an approval
-    /// actually grants authority to, rendered on the card.
     command_line: String,
-    /// The env var NAMES the manifest forwards to the child (the #206 `env`
-    /// allowlist). An approval grants the tool these secrets, so the card
-    /// must disclose them - approving credential access you cannot see is
-    /// exactly what the content gate exists to prevent.
     env: Vec<String>,
-    /// The manifest as the approval store keys it, for recording the grant.
     source_path: PathBuf,
-    /// Every hash one approval of this capability must record: the manifest's,
-    /// plus the project-local code it runs. Computed with the decision so the
-    /// grant covers exactly what the refusal was about.
     shas: Vec<String>,
 }
 
@@ -2082,8 +2081,6 @@ pub(crate) fn unapproved_capability(
         .source_path
         .strip_prefix(project_root)
         .unwrap_or(&ext.source_path);
-    // The manifest is what a human approves, whichever half went stale:
-    // `openmax --approve <manifest>` blesses the pair.
     let mut shas = vec![ext.source_sha256.clone()];
     shas.extend(code.into_iter().filter_map(|c| c.sha256));
     Some(UnapprovedCapability {
@@ -2096,10 +2093,7 @@ pub(crate) fn unapproved_capability(
     })
 }
 
-/// What the model is told when an approval comes back declined. The content
-/// gate is not a user decision, so saying "the user declined" would be false
-/// and would leave the agent with nothing to relay: name the boundary and the
-/// exact command that lifts it.
+/// Model-facing refusal notice for declined or unapproved tool calls.
 pub(crate) fn declined_message(source: Option<&UnapprovedCapability>) -> String {
     match source {
         Some(source) => format!(
@@ -2122,10 +2116,7 @@ fn nested_session_declined_message(source: &UnapprovedCapability) -> String {
     )
 }
 
-/// True when the harness itself spawned this process: every child it starts
-/// carries the marker (execution.rs), and the marker is what `--approve`,
-/// `--trust-project`, `--forget` refuse on. The same wall applies to the
-/// in-session card: an agent-spawned process has no human to show it to.
+/// True when this process was spawned by the harness (`OPENMAX_SESSION` marker).
 fn agent_spawned() -> bool {
     std::env::var_os("OPENMAX_SESSION").is_some()
 }
