@@ -562,6 +562,10 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                                     );
                                 }
                             }
+                            // A live gate is judged on its own state first:
+                            // the session is refusing every tool call, and
+                            // `reason` already names the file that is missing
+                            // when that is what revoked it.
                             if was_live && was_gate {
                                 Status::Err(format!(
                                     "{reason}; this gate was live, so every tool call fails closed until the approved content is restored or a human re-approves it: `openmax --approve {}`",
@@ -570,11 +574,19 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                             } else if let Some((problem, missing)) =
                                 missing_target_reason(&h.command, &h.args, project_root)
                             {
+                                // Approval is not the next step when the
+                                // command does not resolve: `openmax
+                                // --approve` answers a manifest whose code it
+                                // cannot read with that diagnosis instead.
                                 Status::Err(format!(
                                     "inert because {missing}: {}",
                                     problem.hook_repair(h.command.trim(), &command_path(&path))
                                 ))
                             } else {
+                                // Only `openmax --approve`, from outside a
+                                // session, activates a hook: the in-session
+                                // write card shows a clipped preview, and a
+                                // preview is not shown bytes.
                                 let shape_note = if h.event == crate::hooks::HookEvent::TurnEnd
                                     && !h.blocking
                                 {

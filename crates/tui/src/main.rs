@@ -1238,12 +1238,19 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     }
 
     if cli.ledger_repair {
+        // Repair rewrites the record of what happened, so it is a human
+        // action for the same reason approval is - and guarded the same way
+        // as --forget: the marker is one `unset` away from any shell the
+        // agent already has, so a terminal and a typed word stand behind it.
+        // The same honest ceiling applies; see the --forget comment.
         use open_max_core::ledger::RepairPlan;
         if std::env::var_os("OPENMAX_SESSION").is_some() {
             die(3, "ledger repair is a human action: this process was started from an agent session; ask the user to run `openmax --ledger-repair`");
         }
         let project = cwd();
         let plan = open_max_core::ledger::repair_plan(&data_dir, &project);
+        // The word the human must type is the operation they just read, so a
+        // confirmation proves they saw which repair this is.
         let word = match &plan {
             RepairPlan::Nothing => None,
             RepairPlan::Repin => {
@@ -1294,6 +1301,8 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     }
 
     if let Some(path) = &cli.approve {
+        // Approval is a human action, exactly like trust; see require_human
+        // for the two walls and why the marker alone was not one.
         if let Err(e) = require_human("approval", &approve_command(std::path::Path::new(path))) {
             die(3, e);
         }
@@ -1312,6 +1321,29 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     }
 
     if let Some(path) = &cli.forget {
+        // Retiring an approval REMOVES a gate, which is why it is guarded
+        // harder than granting one. `--approve` and `--trust-project` add
+        // authority and leave an auditable artifact behind: a content hash
+        // pinned to bytes a human can read afterwards. This leaves nothing,
+        // so the session marker alone is too thin a wall - an agent holding
+        // `bash` clears an environment variable with `unset`.
+        //
+        // What the terminal check buys is cost, not impossibility, and the
+        // measured numbers are worth stating rather than implying. It removes
+        // the one-liner: `unset OPENMAX_SESSION; openmax --forget <path>` now
+        // exits 3. It does not stop an attacker who allocates a pty and
+        // answers this prompt - roughly twenty lines of Python, verified to
+        // still retire the approval. What is left for `bash` to do outright
+        // is destroy ledger state, and destruction now fails closed: a
+        // removed or rewritten chain reads as tamper, surrenders every
+        // approval, and waits for `--ledger-repair`. The one memory an
+        // attacker can still erase wholesale is the ledger directory itself,
+        // which forgets that a gate ever existed - documented, detected by
+        // nothing short of an OS sandbox.
+        //
+        // So this is a speed bump on the supported route, not a boundary.
+        // Without an OS sandbox that is the honest ceiling, the same one
+        // trust lives at; the marker check stays as the cheap first line.
         if std::env::var_os("OPENMAX_SESSION").is_some() {
             die(3, format!("approvals are human actions: this process was started from an agent session; ask the user to run `openmax --forget {path}`"));
         }

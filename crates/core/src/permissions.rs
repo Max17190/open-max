@@ -352,7 +352,37 @@ impl Permissions {
     }
 }
 
-/// Strip `allow` rules whose file content hash has not been approved by a human, returning a notice.
+/// Strip `allow` rules a human never approved, returning what was dropped.
+///
+/// `allow` is the only effect that takes a gate away: it sets the force-allow
+/// path, so the call skips the approval prompt outright - even a mutating tool
+/// in ask mode, even an external tool whose content nobody blessed. `deny` and
+/// `ask` only ever add friction, so they need no approval: an agent writing
+/// them costs the session availability, which an agent holding `bash` has
+/// anyway.
+///
+/// The project file is an ordinary project path the agent writes, and
+/// `--spec permissions` tells it exactly how to write one, so an unapproved
+/// `allow` there is the agent handing itself the gate the human was standing
+/// at. Requiring the approval is what makes "rules the agent cannot change"
+/// true of the direction that matters.
+///
+/// The global file follows the same rule. The confined file tools cannot
+/// reach it, but `bash` can from any session, in auto with no card, and the
+/// file is re-read every turn: exempt, one appended line would take the prompt
+/// away from every ask project, live sessions included, with nothing shown.
+/// The approval is recorded for the directory a session starts in, as a
+/// global hook's is, so blessing the file for one project unlocks no other,
+/// and a subdirectory or a worktree under it needs its own: unlike trust and
+/// the approval mode, an approval is not inherited. This closes that one-line
+/// path, not every path: `bash` can also rewrite `trust.json`, or the ledger
+/// and its pin, which is the ceiling `ledger` states for the data dir without
+/// an OS sandbox.
+///
+/// A dropped rule is inert, not fatal: evaluation continues to the next rule,
+/// so what remains is the same policy with its relaxations removed. Losing an
+/// `allow` can only cause a prompt, never an unguarded call, which is why this
+/// needs none of the fail-closed machinery a revoked gate does.
 fn drop_unapproved_allows(
     rules: &mut Vec<Rule>,
     path: &Path,
@@ -360,14 +390,27 @@ fn drop_unapproved_allows(
     project_root: &Path,
     data_dir: &Path,
 ) -> Option<String> {
-    if !rules.iter().any(|r| r.effect == Effect::Allow)
-        || crate::ledger::is_approved(data_dir, project_root, content_hash)
-    {
+    if !rules.iter().any(|r| r.effect == Effect::Allow) {
+        return None;
+    }
+    // `content_hash` is of the exact bytes these rules were parsed from, so the
+    // verdict and the rules in force are one generation of the file, not two
+    // reads a concurrent rewrite could have split. A file that fails to read at
+    // all never reaches here (load_file returned Missing or Invalid), and both
+    // of those fail closed.
+    if crate::ledger::is_approved(data_dir, project_root, content_hash) {
         return None;
     }
     let before = rules.len();
     rules.retain(|r| r.effect != Effect::Allow);
     let dropped = before - rules.len();
+    // The command half is pastable, so it is shell-quoted like every other
+    // printed `openmax --approve` (doctor::shell_quote's own contract): a
+    // project path with a space made the copyable command fail on a path
+    // fragment (reproduced). It carries the `cd` because `--approve` records
+    // for the directory it runs in, and the global file's path names no
+    // project: pasted into a terminal opened elsewhere, the bare command
+    // approved that directory and left this one prompting.
     Some(format!(
         "{}: {dropped} allow rule(s) are inert because they skip the approval prompt and agent processes can write this file; calls fall through to approval_mode until a human approves this exact content for this directory with `cd {} && openmax --approve {}`",
         path.display(),

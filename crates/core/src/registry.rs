@@ -243,11 +243,19 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
     use std::hash::{Hash, Hasher};
     let mut h = DefaultHasher::new();
     let mut read_paths: Vec<(PathBuf, u64)> = Vec::new();
+    // One file's content identity, for the refreeze receipt. The fingerprint
+    // still hashes the bytes itself, so the value persisted sessions recorded
+    // does not move.
     let identity = |bytes: &[u8]| {
         let mut file = DefaultHasher::new();
         bytes.hash(&mut file);
         file.finish()
     };
+    // (path, reason, dir precedence index, declared name if recoverable):
+    // tools are keyed by DECLARED name, not file stem, so a collision between
+    // a broken file and a loaded definition must be judged on the name the
+    // broken file declares (bar.toml can declare name = "foo"); the stem is
+    // only the fallback when the file is too broken to yield a name.
     let mut broken_at: Vec<(PathBuf, String, usize, Option<String>)> = Vec::new();
     let mut external_by_name: HashMap<String, (usize, ToolSpec)> = HashMap::new();
     for (dir_index, dir) in external_tool_dirs(data_dir, project_root).into_iter().enumerate() {
@@ -261,6 +269,9 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
         files.sort();
         for path in files {
             path.hash(&mut h);
+            // A read failure on a file the directory listing named is a broken
+            // entry, not a silent skip; NotFound is the one exception (deleted
+            // between listing and read).
             let bytes = match std::fs::read(&path) {
                 Ok(b) => Some(b),
                 Err(e) => {
@@ -278,11 +289,14 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
                 continue;
             };
             match parse_tool_source(&path, text) {
+                // Global is scanned first, so a project definition wins.
                 Ok(spec) => { external_by_name.insert(spec.name.clone(), (dir_index, spec)); }
                 Err(reason) => broken_at.push((path, reason, dir_index, declared_tool_name(text))),
             }
         }
     }
+    // A broken PROJECT file over a valid global withholds the global fallback;
+    // a broken GLOBAL file under a valid project override notes that the override is active.
     let mut broken: Vec<(PathBuf, String)> = Vec::new();
     let mut broken_tools: Vec<(PathBuf, String)> = Vec::new();
     for (path, mut reason, broken_dir, declared) in broken_at {

@@ -714,21 +714,19 @@ pub async fn save_catalog(
         }
         let entry =
             providers.entry(key).or_insert_with(|| json!({"base_url":API,"wire_api":"responses","chatgpt_account":name}));
-        let previous: Vec<crate::providers::ProviderModel> = entry["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| serde_json::from_value(v.clone()).ok())
-            .collect();
+        // Preserve explicitly configured windows when the service does not report one.
+        let previous = entry["models"].as_array().cloned().unwrap_or_default();
         let models: Vec<_> = models
             .into_iter()
             .map(|mut m| {
-                if let Some(old) = previous.iter().find(|old| old.id == m.id) {
-                    m.context_tokens = m.context_tokens.or(old.context_tokens.filter(|&n| n > 0));
-                    m.max_tokens = old.max_tokens.filter(|&n| n > 0);
-                    m.compaction_tokens = old.compaction_tokens;
-                    m.image_input = old.image_input;
-                    m.prices = old.prices;
+                if let Some(old) = previous.iter().find(|old| old["id"] == m.id) {
+                    m.context_tokens = m.context_tokens.or_else(|| {
+                        old["context_tokens"].as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+                    });
+                    m.max_tokens = old["max_tokens"].as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
+                    m.compaction_tokens = old["compaction_tokens"].as_u64().and_then(|n| usize::try_from(n).ok());
+                    m.image_input = old["image_input"].as_bool().unwrap_or(false);
+                    m.prices = old.get("prices").and_then(|v| serde_json::from_value(v.clone()).ok());
                 }
                 m
             })

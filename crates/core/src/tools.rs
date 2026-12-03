@@ -324,71 +324,80 @@ fn entry_has_content(entry: &Value) -> bool {
     entry.get("content").is_some_and(|v| !v.is_null())
 }
 
-/// Expand a tool call into its `(tool_name, normalized_args, secondary_write)` check targets.
-fn tool_check_targets<'a>(name: &'a str, args: &'a Value) -> Vec<(&'a str, Value, bool)> {
-    let mut out = Vec::new();
+/// Expand a tool call into `(primary_targets, optional_verify_cmd)` where each
+/// primary target is `(tool_name, normalized_args, is_secondary_write)`.
+fn tool_check_targets<'a>(name: &'a str, args: &'a Value) -> (Vec<(&'a str, Value, bool)>, Option<&'a str>) {
+    let mut primary = Vec::new();
+    let mut verify = None;
     match name {
         "read_file" => {
             let entries = parse_read_file_entries(args).unwrap_or_else(|_| vec![args.clone()]);
-            out.extend(entries.into_iter().map(|e| ("read_file", with_canonical_path_key(&e).into_owned(), false)));
+            primary.extend(entries.into_iter().map(|e| ("read_file", with_canonical_path_key(&e).into_owned(), false)));
         }
         "edit_file" => {
+            let push_entry = |out: &mut Vec<(&'a str, Value, bool)>, e: &Value| {
+                let norm = with_canonical_path_key(e).into_owned();
+                out.push(("edit_file", norm.clone(), false));
+                if entry_has_content(e) { out.push(("write_file", norm, true)); }
+            };
             if let Some(patch_text) = args.get("patch").and_then(Value::as_str) {
                 match parse_patch_with_path(patch_text, file_path_arg(args)) {
                     Ok((ops, _)) => {
                         for (p, is_write) in ops.iter().flat_map(|op| op.target_paths_with_write_flag()) {
                             let val = json!({"path": p});
-                            out.push(("edit_file", val.clone(), false));
-                            if is_write { out.push(("write_file", val, true)); }
+                            primary.push(("edit_file", val.clone(), false));
+                            if is_write { primary.push(("write_file", val, true)); }
                         }
                     }
-                    Err(_) => out.push(("edit_file", with_canonical_path_key(args).into_owned(), false)),
+                    Err(_) => push_entry(&mut primary, args),
                 }
             } else {
-                let entries = parse_edit_file_entries(args).unwrap_or_else(|_| vec![args.clone()]);
-                for e in entries {
-                    let has_content = entry_has_content(&e);
-                    let norm = with_canonical_path_key(&e).into_owned();
-                    out.push(("edit_file", norm.clone(), false));
-                    if has_content { out.push(("write_file", norm, true)); }
+                for e in parse_edit_file_entries(args).unwrap_or_else(|_| vec![args.clone()]) {
+                    push_entry(&mut primary, &e);
                 }
             }
-            if let Some(v) = verify_command(args) { out.push(("bash", json!({"command": v}), false)); }
+            verify = verify_command(args);
         }
         "write_file" => {
-            out.push(("write_file", with_canonical_path_key(args).into_owned(), false));
-            if let Some(v) = verify_command(args) { out.push(("bash", json!({"command": v}), false)); }
+            primary.push(("write_file", with_canonical_path_key(args).into_owned(), false));
+            verify = verify_command(args);
         }
-        _ => out.push((name, args.clone(), false)),
+        _ => primary.push((name, args.clone(), false)),
     }
-    out
+    (primary, verify)
 }
 
 pub(crate) fn evaluate_permissions(permissions: &crate::permissions::TurnPermissions, name: &str, args: &Value) -> crate::permissions::PermissionDecision {
     use crate::permissions::PermissionDecision as D;
-    let eval = |tool: &str, val: &Value| {
-        if matches!(tool, "read_file" | "edit_file" | "write_file") {
-            eval_path_permission(permissions, tool, val)
-        } else {
-            permissions.evaluate(tool, val)
-        }
-    };
+    let (primary, verify) = tool_check_targets(name, args);
     let mut dec: Option<D> = None;
-    for (tool, val, secondary_write) in tool_check_targets(name, args) {
-        let d = eval(tool, &val);
+    for (tool, val, secondary_write) in primary {
+        let d = if matches!(tool, "read_file" | "edit_file" | "write_file") {
+            eval_path_permission(permissions, tool, &val)
+        } else {
+            permissions.evaluate(tool, &val)
+        };
         if secondary_write && !matches!(d, D::Deny { .. } | D::Ask) { continue; }
         dec = Some(match dec { Some(cur) => combine_permission(cur, d), None => d });
     }
-    dec.unwrap_or(D::Default)
+    let mut dec = dec.unwrap_or(D::Default);
+    if let Some(v) = verify {
+        dec = combine_permission(dec, permissions.evaluate("bash", &json!({"command": v})));
+    }
+    dec
 }
 
 pub(crate) async fn pre_tool_use_checked(hooks: &crate::hooks::Hooks, session_id: &str, name: &str, args: &Value, cwd: &Path, cancel: &Arc<CancelToken>) -> crate::hooks::PreToolResult {
     use crate::hooks::PreToolResult;
-    for (tool, val, _) in tool_check_targets(name, args) {
+    let (primary, verify) = tool_check_targets(name, args);
+    for (tool, val, _) in primary {
         let res = hooks.pre_tool_use(session_id, tool, &val, cwd, cancel).await;
         if !matches!(res, PreToolResult::Allow) { return res; }
     }
-    PreToolResult::Allow
+    match verify {
+        Some(v) => hooks.pre_tool_use(session_id, "bash", &json!({"command": v}), cwd, cancel).await,
+        None => PreToolResult::Allow,
+    }
 }
 
 /// Run `hooks.post_tool_use` for the outer call and any inline `verify` shell command.

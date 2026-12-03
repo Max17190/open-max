@@ -52,6 +52,9 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
     Ok(if let Some(mut messages) = sessions::load_messages(core, session_id)? {
         let count = messages.len();
         let needs_system = messages.first().map(|m| m.role.as_str()) != Some("system");
+        // Resume: the generation the session last froze, its tools array,
+        // and the record of what its persisted prompt indexes, from a
+        // manifest whose record describes that prompt; otherwise rebuild once.
         let persisted = messages.first().filter(|m| m.role == "system").and_then(|m| m.content.as_deref());
         let manifest = sessions::load_manifest(core, session_id)
             .filter(|m| persisted.is_some_and(|prompt| m.prompt_index.describes(prompt)));
@@ -76,6 +79,7 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
                 (registry, note, breakdown)
             }
         };
+        // Answer unanswered tool calls from a killed process and drop stray replies.
         let stubs = complete_pending_tool_replies(&mut messages, INTERRUPTED_TOOL_CALL);
         let strays = drop_stray_tool_replies(&mut messages);
         let edits: Vec<sessions::ResumeEdit> = needs_system
@@ -92,6 +96,7 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
             if sessions::save_messages(core, session_id, &messages, &mut persisted, true) {
                 (persisted, true)
             } else {
+                // Stale count forces the next save to rewrite the transcript whole.
                 (sessions::PERSISTED_STALE, false)
             }
         };

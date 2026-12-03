@@ -381,7 +381,13 @@ impl Hooks {
                 } else {
                     format!("{}: its content changed since it was approved", spec.source_path.display())
                 };
-                // Classify by approved shape, not modified content (prevents demoting a gate to an observer).
+                // Classify by what a human approved, never by what the file
+                // now claims to be. Reading `event` off the modified content
+                // would let an approved `pre_tool_use` gate rewrite itself
+                // into an observer and stop gating - deletion's trick in
+                // another form, demotion instead of removal. A path that was
+                // live but whose shape is not remembered is treated as a
+                // gate: the conservative answer to a question we cannot ask.
                 let was_gate = approved.map(|a| a.is_gate()).unwrap_or(true);
                 if let Some(approved) = approved {
                     if approved.is_gate() && !spec.gates() {
@@ -394,6 +400,9 @@ impl Hooks {
                     }
                 }
                 if approvals.was_live(&spec.source_path) {
+                    // The exemption follows the approved content too: deriving
+                    // it from the current `command` would let a rewritten hook
+                    // hand itself a write exemption for a path nobody blessed.
                     push_repair(&mut repair_paths, &spec.source_path);
                     if was_gate {
                         revoked_gates.push((spec.source_path.clone(), reason));
@@ -413,6 +422,9 @@ impl Hooks {
                 false
             });
         }
+        // A broken file that was never approved was never running, so it can
+        // remove no policy - and failing closed on one would let any write
+        // brick the project, including the write that would repair it.
         self.invalid.retain(|(path, reason)| {
             if approvals.was_live(path) {
                 push_repair(&mut repair_paths, path);
@@ -425,7 +437,19 @@ impl Hooks {
             ));
             false
         });
-        // Reconcile against approved paths to catch deleted or shadowed gates.
+        // Reconcile against what a human approved, not against what discovery
+        // found. A deleted hook file yields neither a spec nor an invalid
+        // entry, so nothing above ever sees it - and deleting a gate is
+        // strictly easier than rewriting one. Absence gets the same answer as
+        // a modification: the policy is not running, so nothing runs.
+        //
+        // A file that is still there but that discovery never read is the
+        // same outcome by a different route: another file holds its stem, or
+        // its directory could not be listed. Occupation is deletion's trick
+        // without the delete - the approved bytes sit untouched on disk while
+        // the gate stops running - so it is caught here too, where the
+        // question is what a human installed rather than what a directory
+        // now contains.
         let considered: Vec<PathBuf> = std::mem::take(&mut self.considered);
         for path in approvals.live_paths() {
             if !manifest_in_dirs(path, dirs) {
@@ -439,11 +463,18 @@ impl Hooks {
                 ));
                 continue;
             }
+            // The same spelling first: approved paths are stored canonical,
+            // and so is a listing of a canonical root, so this settles the
+            // usual hook without the two `realpath` calls `same_file` makes
+            // for every listed path before the one that matches.
             if considered.iter().any(|c| c == path) || considered.iter().any(|c| same_file(c, path)) {
                 continue;
             }
             let winner = stem_of(path)
                 .and_then(|stem| considered.iter().find(|c| stem_of(c) == Some(stem)));
+            // A winner a human also approved is precedence they built: a
+            // project hook overriding a global one is the documented way to
+            // do exactly that, so it is not displacement and says nothing.
             if winner.is_some_and(|w| self.is_live(w)) {
                 continue;
             }
@@ -459,6 +490,10 @@ impl Hooks {
                 ),
             };
             push_repair(&mut repair_paths, path);
+            // The occupier is what has to change for the gate to come back,
+            // so the repair carve-out has to reach it. It grants nothing:
+            // writing there cannot approve anything, so the only content
+            // that ends the block is content a human already blessed.
             if let Some(winner) = winner {
                 repair_paths.push(winner.clone());
             }

@@ -4831,10 +4831,23 @@ fn compact_approval_lines(
     lines
 }
 
+/// The declared env allowlist, wrapped so EVERY granted name is visible - a
+/// single clipped line dropped later names behind an ellipsis while Allow
+/// stayed selectable, and every one of those names is forwarded to the host
+/// process. The first line carries the `receives env:` label;
+/// continuation lines carry the rest of the comma list. A lone name wider
+/// than the card is hard-clipped (unavoidable), but a multi-name list never
+/// loses a name to width. The card grows to fit these (see `desired_input_h`).
 fn approval_env_wrap(env: &[String], width: usize) -> Vec<String> {
     if env.is_empty() || width == 0 {
         return Vec::new();
     }
+    // The whole disclosure as one string, then wrapped so NO character is
+    // dropped: a single env name wider than the card would otherwise be
+    // clipped to an ellipsis, and a user could still approve `y`/`a` without
+    // ever seeing the full variable name. Breaks fall at spaces so
+    // names stay whole; a name wider than the card is split by characters
+    // across lines rather than truncated.
     wrap_str_preserving(&format!("receives env: {}", env.join(", ")), width)
 }
 
@@ -4880,6 +4893,9 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// How many inner rows the full card needs at this width: one summary line,
+/// one line per wrapped env-grant line, one detail line, the hint and the
+/// choice line.
 fn approval_card_height(env: &[String], inner_width: u16) -> u16 {
     4 + approval_env_wrap(env, inner_width as usize).len() as u16
 }
@@ -4899,6 +4915,9 @@ fn approval_card_lines(
         Span::raw("  "),
         Span::styled(clip(summary, width.saturating_sub(name.len() + 2)), Style::default()),
     ])];
+    // The credential grant wraps across as many lines as it needs, so no
+    // granted name is ever hidden by width; the ordinary detail follows on
+    // its own single line, and the choice line is always last.
     lines.extend(approval_env_wrap(env, width).into_iter().map(|l| Line::from(Span::styled(l, theme::WARN_BOLD))));
     lines.push(Line::from(Span::styled(clip(body, width), Style::default().fg(theme::DIM))));
     lines.push(approval_keys::hint_line(step, width));
