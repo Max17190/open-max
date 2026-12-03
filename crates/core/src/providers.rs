@@ -1,18 +1,13 @@
-//! Named OpenAI-compatible providers (`~/.openmax/providers.json`).
-//! Missing file is free: the flat `base_url` / `api_key` / `model` settings path
-//! continues to work unchanged.
+//! Named OpenAI-compatible providers (`~/.openmax/providers.json`); missing file falls back to flat settings.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
 use serde::{Deserialize, Serialize};
-
 use crate::config::Settings;
 
 mod setup;
 pub use setup::{edit_catalog, read_catalog};
 
-/// Default soft compaction ceiling: four fifths of the context window (override via `compaction_tokens`).
 fn default_compaction_tokens(context_tokens: usize) -> usize {
     context_tokens.saturating_mul(4) / 5
 }
@@ -21,29 +16,22 @@ fn default_compaction_tokens(context_tokens: usize) -> usize {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompatFlags {
-    /// When true, send `max_completion_tokens` instead of `max_tokens`.
     #[serde(deserialize_with = "flag::<false, _>")]
     pub use_max_completion_tokens: bool,
-    /// When false, omit `stream_options` (some local servers reject unknown fields).
     #[serde(deserialize_with = "flag::<true, _>")]
     pub send_stream_options: bool,
-    /// When true, omit temperature for servers that choose it themselves.
     #[serde(deserialize_with = "flag::<false, _>")]
     pub omit_temperature: bool,
-    /// Omit duplicate plaintext reasoning on compatible Chat Completions routes.
     #[serde(deserialize_with = "flag::<false, _>")]
     pub prefer_reasoning_details: bool,
-    /// Declares that this Responses or native Messages server, such as a pass-through proxy, reports every cut like the vendor's own.
     #[serde(deserialize_with = "flag::<false, _>")]
     pub reports_cuts: bool,
 }
 
-/// A flag the file sets to `null` reads as one it leaves out, `OMITTED`.
 fn flag<'de, const OMITTED: bool, D: serde::Deserializer<'de>>(flag: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(flag)?.unwrap_or(OMITTED))
 }
 
-/// An omitted flag is off, except `send_stream_options`, which is on.
 impl Default for CompatFlags {
     fn default() -> Self {
         Self {
@@ -229,14 +217,8 @@ fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
 }
 
-/// First ask, reserve, room after a cut call or text (four times the ask, within the ceiling) and ceiling, each within what a `context`-token window leaves (`reply_limits`). The entry's `max_tokens`, the model's longest reply, is the ceiling, and the first ask only where under settings'; one chosen in settings is both, within the entry's. When `settings.max_tokens` is at its default, Low, Medium, High, XHigh, and Max start at `SOFT_CHECKPOINT_FIRST_ASK_CAP` (4,096) within the ceiling while `reply_reserve` keeps the default fallback floor.
-/// With neither, the ceiling bounds a thought that never ends: four times the default (or at least `THOUGHT_MAX_ASK` for Low..Max effort so cuts escalate `4,096 -> 8,192 -> 16,384 -> 32,768`), or on a vendor's own server a quarter of the window if larger (setup's cap on a maximum a catalog reports).
-fn reply_asks(
-    context: usize,
-    settings: &Settings,
-    entry: Option<usize>,
-    validated: bool,
-) -> (usize, usize, usize, usize) {
+/// First ask, reserve, room after a cut call/text (`4x` ask within ceiling), and ceiling (`reply_limits`). Low..Max default starts at `SOFT_CHECKPOINT_FIRST_ASK_CAP` (4,096) with ceiling `>= THOUGHT_MAX_ASK` (`4k -> 8k -> 16k -> 32k`).
+fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validated: bool) -> (usize, usize, usize, usize) {
     let default = Settings::default().max_tokens;
     let pinned = settings.max_tokens != default;
     let cap = settings.max_tokens.min(entry.unwrap_or(settings.max_tokens));

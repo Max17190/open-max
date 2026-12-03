@@ -4366,7 +4366,8 @@ fn a_check_caps_rounds_and_tokens_downshifts_high_effort_and_keeps_clean_stop() 
     assert_eq!((run.code, run.sent.len()), (Some(0), 6), "{}", run.stderr);
     assert_eq!(run.sent[0]["reasoning_effort"], "high");
     assert_eq!(run.sent[2]["reasoning_effort"], "medium", "rec={}\nsent2={}", run.record(), run.sent[2]);
-    assert_eq!(run.sent[2]["max_tokens"], 3000, "{}", run.sent[2]);
+    // 512 tokens are reserved inside the 3000-token checker budget for a verdict follow-up.
+    assert_eq!(run.sent[2]["max_tokens"], 2488, "{}", run.sent[2]);
     assert_eq!(run.sent[4]["reasoning_effort"], "high");
     let rec = run.record();
     assert_eq!(rec["checker_effort"], "medium", "{rec}");
@@ -4374,7 +4375,7 @@ fn a_check_caps_rounds_and_tokens_downshifts_high_effort_and_keeps_clean_stop() 
     let _ = std::fs::remove_dir_all(run.project.parent().unwrap());
 
     // 2. Explicit `--check-effort high` is honored, and `author_out == 24_576`
-    //    (`24_576 / 6 == 4096`) pins wire `max_tokens` to 4095 (off the 4096 sentinel).
+    //    (`24_576 / 6 == 4096`) reserves 512 tokens for verdict follow-up (3584 on wire).
     let script = vec![
         bash_with_out("p0", "printf 'one\n' > out.txt", 24_526),
         text_with_out("wrote one", 50),
@@ -4391,10 +4392,36 @@ fn a_check_caps_rounds_and_tokens_downshifts_high_effort_and_keeps_clean_stop() 
     );
     assert_eq!((pin.code, pin.sent.len()), (Some(0), 4), "{}", pin.stderr);
     assert_eq!(pin.sent[2]["reasoning_effort"], "high");
-    assert_eq!(pin.sent[2]["max_tokens"], 4096, "{}", pin.sent[2]);
+    assert_eq!(pin.sent[2]["max_tokens"], 3584, "{}", pin.sent[2]);
     assert_eq!(pin.record()["checker_effort"], "high");
     assert_eq!(pin.record()["checker_max_tokens"], 4096);
     let _ = std::fs::remove_dir_all(pin.project.parent().unwrap());
+
+    // 2c. Shared cumulative allowance: when main checker exhausts 3 tool rounds spending
+    //     2,400 of a 3,000 budget, the verdict follow-up receives only the remaining 600 tokens.
+    let shared_script = vec![
+        bash_with_out("s0", "printf 'one\n' > out.txt", 17_950),
+        text_with_out("wrote one", 50),
+        bash_with_out("c1", "true", 800),
+        bash_with_out("c2", "grep -q two out.txt", 800),
+        bash_with_out("c3", "ls out.txt", 800),
+        text_with_out("OBJECTION [CMD_2]: missing two", 50),
+        bash_call("printf 'two\n' > out.txt"),
+        sse_text("fixed"),
+    ];
+    let shared = checked_run_with(
+        "check-budget-shared-verdict",
+        &["--effort", "high", "--second-look"],
+        CHECKED_TASK,
+        "auto",
+        |_| {},
+        shared_script,
+    );
+    assert_eq!((shared.code, shared.sent.len()), (Some(0), 8), "{}", shared.stderr);
+    assert_eq!(shared.sent[2]["max_tokens"], 2488, "{}", shared.sent[2]);
+    assert_eq!(shared.sent[5]["max_tokens"], 600, "verdict follow-up must share original 3000 budget: {}", shared.sent[5]);
+    assert_eq!(shared.record()["checker_verdict_followup"], true);
+    let _ = std::fs::remove_dir_all(shared.project.parent().unwrap());
 
     // 2b. High-output author (`120_000 / 6 == 20_000`) sets the cumulative checker
     //     budget ceiling to `16_384` while preserving the non-sticky `4_096` brake

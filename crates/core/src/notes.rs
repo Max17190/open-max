@@ -487,14 +487,27 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     let triv = crate::compaction::is_trivial_inspect_bash;
     let ex0 = |w, a: Opt<&str>| w == "exit" && a.is_some_and(|x| x.trim_end_matches([')', '}']) == "0");
     let segs = split_shell_segments(cmd);
-    let (mut pf, mut ee, mut work, mut semi) = (false, false, false, false);
+    let (mut pf, mut ee, mut work, mut semi, mut saved_rc) = (false, false, false, false, None::<&str>);
     for (idx, &(raw, op)) in segs.iter().enumerate() {
         let seg = raw.trim();
         update_shell_opts(seg, &mut pf, &mut ee);
-        let core = seg.trim_matches(['(', '{', ')', '}', ' ', '\t']);
-        if (!core.is_empty()).then(|| cmd_head(core).0).is_some_and(|w| !w.is_empty() && !w.starts_with('#') && !KWS.split('|').any(|k| k == w)) {
-            if semi { return true; }
-            work |= !triv(core);
+        let core = seg.trim_start_matches(['(', '{', ' ', '\t']).trim_end_matches([' ', '\t']);
+        if !core.is_empty() {
+            let mut cap = false;
+            if let Some((k, v)) = core.split_once('=').filter(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+                if v.trim() == "$?" && semi && saved_rc.is_none() { (saved_rc, cap) = (Some(k), true); }
+                else if saved_rc == Some(k) { saved_rc = None; }
+            }
+            let (w, a) = cmd_head(core);
+            if !cap && !w.is_empty() && !w.starts_with('#') && !KWS.split('|').any(|k| k == w) {
+                let exit_rc = w == "exit" && saved_rc.is_some_and(|rc| a.is_some_and(|x| {
+                    let x = x.trim_matches(['"', '\'']).trim_end_matches(')');
+                    x == format!("${rc}") || x == format!("${{{rc}}}")
+                }));
+                if semi && exit_rc { (semi, saved_rc, work) = (false, None, false); }
+                else if semi && !(saved_rc.is_some() && triv(core)) { return true; }
+                else if !semi { work |= !triv(core); }
+            }
         }
         match op {
             ShellOp::Bg => return true,
@@ -516,7 +529,7 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
             _ => {}
         }
     }
-    false
+    saved_rc.is_some()
 }
 pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
     let last = output.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -2623,11 +2636,17 @@ mod tests {
             "cargo check\ncargo test",
             "cargo check; cargo test",
             "vim -es -u NONE -c 'q' ; echo \"exit=$?\" ; cmp a b",
+            "pytest; rc=$?; echo done",
+            "pytest; rc=$?; rc=0; exit $rc",
+            "cargo check; rc=$?; cargo test; exit $rc",
         ] {
             assert!(is_masked_verify_cmd(masked), "expected masked: {masked}");
         }
         for clean in [
             "pytest -q",
+            "pytest; rc=$?; exit $rc",
+            "pytest; rc=$?; echo done; exit \"$rc\"",
+            "pytest; status=$?; exit ${status}",
             "cargo test --workspace",
             "set -o pipefail; python3 convert_masks.py | tail -1",
             "set -opipefail; python3 convert_masks.py | tail -1",
