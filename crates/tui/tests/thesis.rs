@@ -822,7 +822,7 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // outline reservation, Python multiline spans, grep overflow rollup,
     // verification/Q&A hygiene, bash loop-breaker, PATH cache, and split CutKind
     // recovery, holding baseline at 42,453 (43 lines under the 42,496 ceiling).
-    const BASELINE: usize = 42_453;
+    const BASELINE: usize = 41_944;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
