@@ -348,11 +348,13 @@ pub(crate) struct CutState {
     pub raise: u32,
     pub base_raise: u32,
     pub floor: usize,
+    pub cooldown: u8,
 }
 
 impl CutState {
     pub fn on_cut(&mut self) {
         self.total_cuts += 1;
+        self.cooldown = 0;
     }
     fn is_thought_loop(&self, ceiling: usize) -> bool {
         self.thought_cuts >= 2 && self.thought_tokens >= ceiling.clamp(1, THOUGHT_LOOP_EVICT_TOKENS)
@@ -375,13 +377,25 @@ impl CutState {
         }
         self.is_thought_loop(ceiling)
     }
-    pub fn on_uncut(&mut self, no_room: bool) {
-        let next = u32::from(self.total_cuts >= 2)
-            .max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2);
-        self.base_raise = if no_room {
+    pub fn on_uncut(&mut self, ep: &ActiveEndpoint, no_room: bool, from_room: bool, out_toks: u64) {
+        let was_cut = self.cuts > 0 || self.floor > 0 || from_room;
+        let next = if no_room {
+            (self.base_raise, self.cooldown) = (0, 0);
             0
+        } else if ep.keeps_base_ask() {
+            (self.base_raise, self.cooldown) = if was_cut && out_toks > ep.max_tokens as u64 {
+                (0, 2)
+            } else if !was_cut && self.cooldown > 0 && out_toks > (ep.max_tokens / 2) as u64 {
+                (0, self.cooldown - 1)
+            } else {
+                (0, 0)
+            };
+            u32::from(self.cooldown > 0)
         } else {
-            self.base_raise.max(next)
+            let up = u32::from(self.total_cuts >= 2)
+                .max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2);
+            (self.base_raise, self.cooldown) = (self.base_raise.max(up), 0);
+            self.base_raise
         };
         (
             self.cuts,
@@ -391,7 +405,7 @@ impl CutState {
             self.stalled,
             self.raise,
             self.floor,
-        ) = (0, 0, 0, 0, 0, self.base_raise, 0);
+        ) = (0, 0, 0, 0, 0, next, 0);
     }
     pub fn advance(
         &mut self,
@@ -447,7 +461,7 @@ impl CutState {
         up
     }
     pub fn on_refused(&mut self) {
-        (self.raise, self.base_raise) = (0, 0);
+        (self.raise, self.base_raise, self.cooldown) = (0, 0, 0);
     }
     /// When a multi-step jump is refused, step down to an untried intermediate
     /// raise before abandoning raised limits for the turn.
@@ -461,7 +475,7 @@ impl CutState {
         let lower = (self.raise > 1).then(|| endpoint.raised_limit(prompt, self.raise - 1))?;
         (lower < limit && lower > accepted.max(endpoint.reply_limit(prompt))).then(|| {
             self.raise -= 1;
-            self.base_raise = self.base_raise.min(self.raise);
+            (self.base_raise, self.cooldown) = (self.base_raise.min(self.raise), 0);
             endpoint.reply_ceiling = endpoint.reply_ceiling.min(lower);
             lower
         })
@@ -2380,7 +2394,7 @@ mod tests {
                 "cut #5 stays capped at 32,768"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 2));
-            cs.on_uncut(ep.keeps_base_ask());
+            cs.on_uncut(&ep, false, false, 0);
             assert_eq!(
                 (
                     cs.raise,
@@ -2469,7 +2483,7 @@ mod tests {
                 Some(4)
             );
             assert_eq!(ep.raised_limit(1_000, text_cs.raise), 65_536);
-            text_cs.on_uncut(ep.keeps_base_ask());
+            text_cs.on_uncut(&ep, false, false, 0);
             assert_eq!(
                 (text_cs.base_raise, ep.raised_limit(1_000, text_cs.raise)),
                 (0, 4_096)
@@ -2608,7 +2622,7 @@ mod tests {
                 (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
                 (32_768, 0)
             );
-            ucs.on_uncut(unval.keeps_base_ask());
+            ucs.on_uncut(&unval, false, false, 0);
             assert_eq!(
                 (ucs.raise, ucs.base_raise, unval.raised_limit(1_000, ucs.raise)),
                 (0, 0, 4_096)
@@ -3074,9 +3088,9 @@ mod tests {
         cs.cuts = 3;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
-        // Even if base_raise had been bumped, on_uncut(keeps_base_ask()) always snaps back to 4,096.
+        // Even if base_raise had been bumped, on_uncut() in soft-checkpoint mode always zeroes base_raise.
         cs.base_raise = 2;
-        cs.on_uncut(ep.keeps_base_ask());
+        cs.on_uncut(&ep, false, false, 0);
         assert_eq!(
             (cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)),
             (0, 0, 4_096)
@@ -3127,11 +3141,112 @@ mod tests {
         assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(4));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (65_536, 0));
         // Uncut turn immediately snaps back to 4,096 without ratcheting base_raise.
-        cs.on_uncut(ep.keeps_base_ask());
+        cs.on_uncut(&ep, false, false, 0);
         assert_eq!(
             (cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)),
             (0, 0, 4_096)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn soft_checkpoint_cut_hysteresis_cooldown_and_guards() {
+        let dir =
+            std::env::temp_dir().join(format!("omx-cut-hysteresis-{}", uuid::Uuid::new_v4()));
+        write_providers(
+            &dir,
+            r#"{"providers":{"p":{"base_url":"http://t/v1","models":[{"id":"m","context_tokens":262144,"max_tokens":131072}]}}}"#,
+        );
+        let ep = resolve(
+            &Settings {
+                provider: Some("p".into()),
+                model: "m".into(),
+                reasoning_effort: Some(crate::config::ReasoningEffort::High),
+                ..Default::default()
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!((ep.max_tokens, ep.reply_room), (4_096, 16_384));
+        assert!(ep.keeps_base_ask());
+
+        // 1. Rambling cut (recovery <= 4,096, including exact boundary 4,096) snaps straight to 4,096.
+        for used in [0, 2_200, 4_096] {
+            let mut cs = CutState { cuts: 1, raise: 2, ..Default::default() };
+            cs.on_uncut(&ep, false, false, used);
+            assert_eq!((cs.cooldown, cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)), (0, 0, 0, 4_096), "used={used}");
+        }
+
+        // 2. Genuine deep-reasoning cut (recovery > 4,096) holds 8,192 for strictly 2 turns then drops to 4,096
+        // even if cooldown turns themselves exceed 4,096 (ZERO sticky latch).
+        for burst_used in [2_049, 3_200, 5_500] {
+            let mut cs = CutState { cuts: 1, raise: 2, ..Default::default() };
+            cs.on_uncut(&ep, false, false, 4_097);
+            assert_eq!((cs.cooldown, cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)), (2, 1, 0, 8_192));
+            cs.on_uncut(&ep, false, false, burst_used);
+            assert_eq!((cs.cooldown, cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)), (1, 1, 0, 8_192));
+            cs.on_uncut(&ep, false, false, burst_used);
+            assert_eq!((cs.cooldown, cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)), (0, 0, 0, 4_096));
+            cs.on_uncut(&ep, false, false, burst_used);
+            assert_eq!((cs.cooldown, cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)), (0, 0, 0, 4_096));
+        }
+
+        // 3. Early exit on quick tool turn (<= 2,048, including exact boundary 2,048).
+        for quick in [0, 800, 2_048] {
+            let mut cs = CutState { cuts: 1, raise: 2, ..Default::default() };
+            cs.on_uncut(&ep, false, false, 5_500);
+            assert_eq!((cs.cooldown, cs.raise), (2, 1));
+            cs.on_uncut(&ep, false, false, quick);
+            assert_eq!((cs.cooldown, cs.raise, ep.raised_limit(1_000, cs.raise)), (0, 0, 4_096), "quick={quick}");
+        }
+
+        // 4. Cut during cooldown clears cooldown so a subsequent rambling recovery snaps to 4,096.
+        let mut cs = CutState { cuts: 1, raise: 2, ..Default::default() };
+        cs.on_uncut(&ep, false, false, 5_500);
+        assert_eq!((cs.cooldown, cs.raise), (2, 1));
+        cs.on_cut();
+        assert_eq!(cs.cooldown, 0);
+        cs.cuts = 1;
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(2));
+        assert_eq!(ep.raised_limit(1_000, cs.raise), 16_384);
+        cs.on_uncut(&ep, false, false, 2_200);
+        assert_eq!((cs.cooldown, cs.raise, ep.raised_limit(1_000, cs.raise)), (0, 0, 4_096));
+
+        // 5. Cut tool-call recovery (from_room=true, cuts=0) also arms cooldown when > 4,096 and snaps back when <= 4,096.
+        let mut room_cs = CutState::default();
+        room_cs.on_cut();
+        room_cs.on_uncut(&ep, false, true, 5_500);
+        assert_eq!((room_cs.cooldown, room_cs.raise, ep.raised_limit(1_000, room_cs.raise)), (2, 1, 8_192));
+        room_cs.on_uncut(&ep, false, true, 2_200);
+        assert_eq!((room_cs.cooldown, room_cs.raise, ep.raised_limit(1_000, room_cs.raise)), (0, 0, 4_096));
+
+        // 6. Provider refusal safety: no_room=true, on_refused(), and step_down() all clear cooldown and never raise.
+        let mut ref_cs = CutState { cuts: 1, raise: 2, cooldown: 2, ..Default::default() };
+        ref_cs.on_uncut(&ep, true, false, 5_500);
+        assert_eq!((ref_cs.cooldown, ref_cs.raise, ref_cs.base_raise), (0, 0, 0));
+        ref_cs = CutState { raise: 2, base_raise: 1, cooldown: 2, ..Default::default() };
+        ref_cs.on_refused();
+        assert_eq!((ref_cs.cooldown, ref_cs.raise, ref_cs.base_raise), (0, 0, 0));
+        let mut ep_step = ep.clone();
+        ref_cs = CutState { raise: 2, base_raise: 2, cooldown: 2, ..Default::default() };
+        assert_eq!(ref_cs.step_down(&mut ep_step, 1_000, 16_384, 4_096), Some(8_192));
+        assert_eq!((ref_cs.cooldown, ref_cs.raise, ep_step.reply_ceiling), (0, 1, 8_192));
+
+        // 7. Non-soft-checkpoint mode preserves existing base_raise logic and keeps cooldown = 0.
+        let non_soft = resolve(
+            &Settings {
+                provider: Some("p".into()),
+                model: "m".into(),
+                ..Default::default()
+            },
+            &dir,
+        )
+        .unwrap();
+        assert!(!non_soft.keeps_base_ask());
+        let mut plain = CutState { cuts: 2, total_cuts: 2, raise: 2, cooldown: 2, ..Default::default() };
+        plain.on_uncut(&non_soft, false, false, 5_500);
+        assert_eq!((plain.cooldown, plain.base_raise, plain.raise), (0, 2, 2));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }
