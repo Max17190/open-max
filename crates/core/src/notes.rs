@@ -354,10 +354,11 @@ enum ShellOp {
     CaseSemi,
     Bg,
 }
-fn ws_digest(s: &str) -> [u8; 32] {
-    let norm: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+fn ws_digest(s: &str, exact: bool) -> [u8; 32] {
+    let norm;
+    let bytes = if exact { s.trim().as_bytes() } else { norm = s.split_whitespace().collect::<Vec<_>>().join(" "); norm.as_bytes() };
     let mut out = [0u8; 32];
-    out.copy_from_slice(digest(&SHA256, norm.as_bytes()).as_ref());
+    out.copy_from_slice(digest(&SHA256, bytes).as_ref());
     out
 }
 fn parse_heredoc_delim(cmd: &str, start: usize) -> (String, bool, usize) {
@@ -482,18 +483,17 @@ fn discards_stderr(s: &str) -> bool {
 }
 pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed";
+    const KWS: &str = "cd|set|shopt|export|unset|local|readonly|if|elif|else|then|fi|for|while|until|do|done|case|esac";
     let triv = crate::compaction::is_trivial_inspect_bash;
     let ex0 = |w, a: Opt<&str>| w == "exit" && a.is_some_and(|x| x.trim_end_matches([')', '}']) == "0");
     let segs = split_shell_segments(cmd);
-    let (mut pf, mut ee, mut work, mut semi, mut sink) = (false, false, false, false, false);
+    let (mut pf, mut ee, mut work, mut semi) = (false, false, false, false);
     for (idx, &(raw, op)) in segs.iter().enumerate() {
         let seg = raw.trim();
         update_shell_opts(seg, &mut pf, &mut ee);
         let core = seg.trim_matches(['(', '{', ')', '}', ' ', '\t']);
-        if !core.is_empty() {
-            let (w, a) = cmd_head(core);
-            sink = semi && (matches!(w, "true" | ":" | "echo" | "printf") || ex0(w, a));
-            semi = sink;
+        if (!core.is_empty()).then(|| cmd_head(core).0).is_some_and(|w| !w.is_empty() && !w.starts_with('#') && !KWS.split('|').any(|k| k == w)) {
+            if semi { return true; }
             work |= !triv(core);
         }
         match op {
@@ -516,7 +516,7 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
             _ => {}
         }
     }
-    sink
+    false
 }
 pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
     let last = output.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -585,6 +585,7 @@ pub(crate) struct ClosingState {
     had_passing_bash: bool,
     had_streak_failure: bool,
     bash_repeat: Opt<(RepeatSig, usize, bool)>,
+    bash_repeat_ws: Opt<Stamps>,
 }
 pub(crate) struct ClosingCheck<'a> {
     project_root: &'a Path,
@@ -641,11 +642,9 @@ impl<'a> ClosingCheck<'a> {
             return None;
         }
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
-        let polling = cmd
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-            .any(|w| w == "sleep");
-        (!cmd.trim().is_empty() && !polling && ws_digest(&cmd) == prev_cmd)
-            .then_some(BASH_LOOP_BLOCK_NOTE)
+        let polling = cmd.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))).any(|w| w == "sleep");
+        let same_ws = || self.st.bash_repeat_ws.as_ref().is_none_or(|ws| snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated) == *ws);
+        (!cmd.trim().is_empty() && !polling && ws_digest(&cmd, true) == prev_cmd && same_ws()).then_some(BASH_LOOP_BLOCK_NOTE)
     }
     pub(crate) fn take_loop_hint(&mut self) -> Opt<String> {
         if let Some((_, n, nudged)) = self.st.bash_repeat.as_mut().filter(|(_, n, d)| *n >= 3 && !*d) {
@@ -710,16 +709,12 @@ impl<'a> ClosingCheck<'a> {
         if !ran { return false; }
         self.st.round_executed = true;
         if matches!(name, "edit_file" | "write_file") && ok {
-            self.st.bash_repeat = None;
+            (self.st.bash_repeat, self.st.bash_repeat_ws) = (None, None);
             let targets = crate::tools::edit_target_paths(args);
             let mut seen = HashSet::new();
             for raw in targets.iter().filter(|p| !is_scratch(p)) {
-                let rel = normalize_rel(self.project_root, raw).or_else(|| normalize_rel(&self.root_canon, raw));
-                let tracked = match rel {
-                    Some(r) if !is_meta(&r) => {
-                        let j = self.root_canon.join(r);
-                        Some(fs::canonicalize(&j).unwrap_or(j))
-                    }
+                let tracked = match normalize_rel(self.project_root, raw).or_else(|| normalize_rel(&self.root_canon, raw)) {
+                    Some(r) if !is_meta(&r) => Some(fs::canonicalize(self.root_canon.join(&r)).unwrap_or_else(|_| self.root_canon.join(r))),
                     None if Path::new(raw).is_absolute() => {
                         let rp = Path::new(raw);
                         let p = fs::canonicalize(rp).unwrap_or_else(|_| rp.to_path_buf());
@@ -729,20 +724,15 @@ impl<'a> ClosingCheck<'a> {
                 };
                 if let Some(p) = tracked.filter(|p| seen.insert(p.clone())) {
                     self.st.tool_edited.insert(p.clone());
-                    let st = file_stamp(&p, true);
-                    self.bump_edit(p, st);
+                    self.bump_edit(p.clone(), file_stamp(&p, true));
                 }
             }
             let mutated = !seen.is_empty();
             if mutated { (self.st.edit_cycle, self.st.edited_after_bash) = (self.st.edit_cycle.saturating_add(1), true); }
             if let Some(vcmd) = crate::tools::verify_command(args) {
                 if let Some((_, rest)) = output.split_once("\n[verify exit 0]") {
-                    if !is_masked_verify_cmd(vcmd) && !has_unhandled_crash_output(rest) {
-                        self.mark_verified();
-                    }
-                } else if output.split_once("\n[verify ").is_some_and(|(_, r)| !r.starts_with("skipped:")) {
-                    self.mark_bash_fail(true);
-                }
+                    if !is_masked_verify_cmd(vcmd) && !has_unhandled_crash_output(rest) { self.mark_verified(); }
+                } else if output.split_once("\n[verify ").is_some_and(|(_, r)| !r.starts_with("skipped:")) { self.mark_bash_fail(true); }
             }
             return mutated || targets.iter().any(|p| !is_scratch(p));
         }
@@ -752,7 +742,7 @@ impl<'a> ClosingCheck<'a> {
             self.add_daemons(proc_watch::new_daemons(before, &self.root_canon));
         }
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
-        let mut changed = false;
+        let (mut changed, mut post_ws) = (false, None);
         if let Some(snap) = pre {
             let after = snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated);
             for (p, st) in &after {
@@ -771,16 +761,17 @@ impl<'a> ClosingCheck<'a> {
                     self.st.edit_counts.remove(p);
                 }
             }
+            post_ws = Some(after);
         }
-        if changed { (self.st.edit_cycle, self.st.edited_after_bash) = (self.st.edit_cycle.saturating_add(1), true); }
         if changed {
-            self.st.bash_repeat = None;
+            (self.st.edit_cycle, self.st.edited_after_bash, self.st.bash_repeat, self.st.bash_repeat_ws) = (self.st.edit_cycle.saturating_add(1), true, None, None);
         } else if !cmd.trim().is_empty() {
-            let sig = (ws_digest(&cmd), ws_digest(output), ok);
+            let sig = (ws_digest(&cmd, true), ws_digest(output, false), ok);
             match &mut self.st.bash_repeat {
                 Some((s, n, _)) if *s == sig => *n = n.saturating_add(1),
                 slot => *slot = Some((sig, 1, false)),
             }
+            self.st.bash_repeat_ws = post_ws;
         }
         let triv = crate::compaction::is_trivial_inspect_bash;
         let trailing_v = cmd.rsplit_once("&&").is_some_and(|(_, t)| {
@@ -845,15 +836,9 @@ impl<'a> ClosingCheck<'a> {
         } else {
             None
         };
-        let note = note.or_else(|| {
-            zero_edit_due.then(|| {
-                s.asked_zero_edit = true;
-                ZERO_EDIT_STOP_NOTE.into()
-            })
-        });
+        let note = note.or_else(|| zero_edit_due.then(|| { s.asked_zero_edit = true; ZERO_EDIT_STOP_NOTE.into() }));
         if note.is_some() {
-            (s.asked_cycle, s.asked_failure, s.asked_daemon) = (Some(s.edit_cycle), true, true);
-            s.emitted_count = s.emitted_count.saturating_add(1);
+            (s.asked_cycle, s.asked_failure, s.asked_daemon, s.emitted_count) = (Some(s.edit_cycle), true, true, s.emitted_count.saturating_add(1));
         }
         note
     }
@@ -862,18 +847,14 @@ pub(crate) async fn save_note(core: &AC, id: &str, m: &mut Msgs, note: String) {
     insert_note(core, id, m, m.len(), note);
     crate::transcript::save_messages(core, id, m, false).await;
 }
-pub(crate) async fn maybe_closing_check(
-    c: &mut ClosingCheck<'_>, core: &AC, sid: &str, m: &mut Msgs, bounds: (usize, usize), ro: bool, reply: &str,
-) -> bool {
+pub(crate) async fn maybe_closing_check(c: &mut ClosingCheck<'_>, core: &AC, sid: &str, m: &mut Msgs, bounds: (usize, usize), ro: bool, reply: &str) -> bool {
     let Some(note) = c.note_if_due(bounds.0, bounds.1, ro, reply) else { return false };
     save_note(core, sid, m, note).await;
     true
 }
 #[inline(never)]
 pub(crate) fn request_budget_start_note(budget: usize, used: usize, noted: &mut usize) -> String {
-    let pace = if used == 0 {
-        ".".into()
-    } else {
+    let pace = if used == 0 { ".".into() } else {
         let extra = budget_used(budget, used, noted).map_or(String::new(), |m| format!(" {m}"));
         format!(", set from your own pace: {used} to your first file change and command.{extra}")
     };
@@ -889,16 +870,11 @@ pub(crate) fn round_budget_note(b: &mut OU, p: Opt<f64>, u: usize, n: &mut usize
     request_budget_note((*b)?, u, n)
 }
 pub(crate) fn request_budget_note(budget: usize, used: usize, noted: &mut usize) -> Option<String> {
-    let u = budget_used(budget, used, noted)?;
-    let msg = format!("{BUDGET_NOTE_MARK} {u} Prioritize finishing and verifying the task.]");
-    Some(msg)
+    Some(format!("{BUDGET_NOTE_MARK} {} Prioritize finishing and verifying the task.]", budget_used(budget, used, noted)?))
 }
 fn budget_used(budget: usize, used: usize, noted: &mut usize) -> Opt<String> {
-    let hit = |&m: &usize| used.saturating_mul(100) >= m.saturating_mul(budget);
-    *noted = BUDGET_MARKS.into_iter().rev().find(hit).filter(|&m| m > *noted)?;
-    let pct = used.saturating_mul(100) / budget.max(1);
-    let left = budget.saturating_sub(used);
-    Some(format!("{used} of {budget} requests used ({pct}%), {left} left."))
+    *noted = BUDGET_MARKS.into_iter().rev().find(|&m| used.saturating_mul(100) >= m.saturating_mul(budget)).filter(|&m| m > *noted)?;
+    Some(format!("{used} of {budget} requests used ({}%), {} left.", used.saturating_mul(100) / budget.max(1), budget.saturating_sub(used)))
 }
 pub(crate) async fn say_owed_budget_mark(
     core: &AC, sid: &str, m: &mut Msgs, budget: Opt<usize>, used: usize, noted: &mut usize, paced: bool,
@@ -958,26 +934,22 @@ impl ChangeWatch {
     pub(crate) fn after_mutation(
         &mut self, core: &AC, sid: &str, root: &Path, canon: &Path, reg: &Registry, msgs: &mut [ChatMessage],
     ) {
+        let mut emit = |n: &str| append_and_emit_note(core, sid, msgs, n);
         let st = crate::providers::providers_status(&core.data_dir);
         if st.content_hash != self.providers {
             self.providers = st.content_hash;
-            let note = match &st.parse_error {
+            emit(&match &st.parse_error {
                 Some(e) => format!("[providers.json changed but is invalid JSON: {e}. The provider catalog is EMPTY until this parses; any turn using settings.provider will fail at its start.]"),
                 None => format!("[providers.json changed: {} provider(s) ({}). Endpoint resolution happens at turn start, so a provider or model switch applies from the next turn; switching this session's model is /model, which the user runs.]", st.count, st.names.join(", ")),
-            };
-            append_and_emit_note(core, sid, msgs, &note);
+            });
         }
         let now = approval_state(core, reg, root, canon);
         let q = |p: &String| crate::doctor::shell_quote(Path::new(p));
-        let mut rev: Vec<_> = now.iter().filter_map(|(n, s)| match (s, self.approvals.get(n)) {
-            (Some(p), Some(None)) => Some(format!("{n} (openmax --approve {})", q(p))),
-            _ => None,
-        }).collect();
+        let mut rev: Vec<_> = now.iter().filter_map(|(n, s)| matches!(self.approvals.get(n), Some(None)).then(|| s.as_ref().map(|p| format!("{n} (openmax --approve {})", q(p)))).flatten()).collect();
         self.approvals = now;
         if !rev.is_empty() {
             rev.sort();
-            let m = format!("[approval revoked: the code these tools run changed since a human approved it, so the next call of each stops for a card: {}. Re-approve the exact bytes, or prove them first with openmax --check --run-examples.]", rev.join(", "));
-            append_and_emit_note(core, sid, msgs, &m);
+            emit(&format!("[approval revoked: the code these tools run changed since a human approved it, so the next call of each stops for a card: {}. Re-approve the exact bytes, or prove them first with openmax --check --run-examples.]", rev.join(", ")));
         }
         let h = crate::hooks::hooks_fingerprint(&core.data_dir, root);
         if h != self.hooks {
@@ -986,15 +958,12 @@ impl ChangeWatch {
             let d = Hooks::discover_for_mode(root, &core.data_dir, mode);
             let inert: Vec<_> = d.notices().iter().map(|f| hook_clause(f, "")).collect();
             let note = if mode == ApprovalMode::Auto {
-                let mut n = match d.fail_closed_reason() {
-                    Some(r) => format!("[hook files changed. Invalid or unavailable hooks block tools from the next turn until repaired: {r}"),
-                    None => "[hook files changed. Valid hooks apply from the next turn (in print mode, the run's next -p prompt) under auto without content approval; a run started now from bash (openmax -p ...) runs them too.".into(),
-                };
+                let mut n = d.fail_closed_reason().map_or_else(
+                    || "[hook files changed. Valid hooks apply from the next turn (in print mode, the run's next -p prompt) under auto without content approval; a run started now from bash (openmax -p ...) runs them too.".into(),
+                    |r| format!("[hook files changed. Invalid or unavailable hooks block tools from the next turn until repaired: {r}"),
+                );
                 let bad = d.cannot_start(root);
-                if !bad.is_empty() {
-                    let dot = if n.ends_with('.') { "" } else { "." };
-                    n.push_str(&format!("{dot} These cannot start as written: {}", bad.join(" | ")));
-                }
+                if !bad.is_empty() { n.push_str(&format!("{} These cannot start as written: {}", if n.ends_with('.') { "" } else { "." }, bad.join(" | "))); }
                 n + "]"
             } else if let Some(b) = d.fail_closed_reason() {
                 format!("[hook files changed. A live gate is now failing closed: {b}. From the next turn every tool call is BLOCKED until the file is restored to its approved bytes or a human re-approves it (openmax --approve <path>, at a terminal outside any session).]")
@@ -1003,21 +972,16 @@ impl ChangeWatch {
             } else {
                 format!("[hook files changed. Not running: {}. Hooks activate only after a human runs openmax --approve <path> at a terminal outside any session; until then the guarantee is NOT in force - say so if asked, do not claim it.]", inert.join(" | "))
             };
-            append_and_emit_note(core, sid, msgs, &note);
+            emit(&note);
         }
-        if let Some(note) = settings_drift_note(core) { append_and_emit_note(core, sid, msgs, &note); }
+        if let Some(note) = settings_drift_note(core) { emit(&note); }
     }
 }
 fn approval_state(c: &Core, r: &Registry, root: &Path, canon: &Path) -> Approvals {
     if c.approval_mode_canonical(canon) == ApprovalMode::Auto { return HashMap::new(); }
-    let mut out = HashMap::new();
-    for s in &r.tools {
-        if matches!(s.kind, crate::registry::ToolKind::External(_)) {
-            let p = unapproved_capability(r, &c.data_dir, root, &s.name).map(|u| u.path);
-            out.insert(s.name.clone(), p);
-        }
-    }
-    out
+    r.tools.iter().filter(|s| matches!(s.kind, crate::registry::ToolKind::External(_)))
+        .map(|s| (s.name.clone(), unapproved_capability(r, &c.data_dir, root, &s.name).map(|u| u.path)))
+        .collect()
 }
 pub(crate) fn cut_off_call_error(max: usize, room: OU) -> String {
     let adv = room.map_or(SPLIT_ADVICE.into(), |r| format!("Your next reply alone may be up to {r} tokens: send this call again now, whole."));
@@ -2656,6 +2620,9 @@ mod tests {
             "pytest & echo done",
             "echo 'hi' < missing.txt | tail -1",
             "echo 'input' | python3 solve.py | tail -1",
+            "cargo check\ncargo test",
+            "cargo check; cargo test",
+            "vim -es -u NONE -c 'q' ; echo \"exit=$?\" ; cmp a b",
         ] {
             assert!(is_masked_verify_cmd(masked), "expected masked: {masked}");
         }
@@ -2667,7 +2634,7 @@ mod tests {
             "set -euo pipefail; python3 convert_masks.py | tail -1; echo done",
             "echo \"=== verify ===\"\npytest",
             "echo check\ncargo test",
-            "vim -es -u NONE -c 'q' ; echo \"exit=$?\" ; cmp a b",
+            "vim -es -u NONE -c 'q' && cmp a b",
             "cd /app; pytest",
             "cd /app; pytest && echo done",
             "curl -s http://localhost:8000 | sort | uniq -c",
@@ -2918,9 +2885,9 @@ mod tests {
         cc.record("bash", &serde_json::json!({"command": "true"}), true, true, "", pre_ok);
 
         let args1 = serde_json::json!({"command": "objdump -d bin | grep foo"});
-        let args_ws = serde_json::json!({"command": "objdump  -d\tbin  |  grep foo"});
+        let args_trim = serde_json::json!({"command": "  objdump -d bin | grep foo \n"});
         for i in 1..=6 {
-            let args = if i % 2 == 0 { &args_ws } else { &args1 };
+            let args = if i % 2 == 0 { &args_trim } else { &args1 };
             assert!(cc.bash_loop_block("bash", args).is_none(), "must not block before 6 failures (at {i})");
             let pre = cc.before_bash("bash", args);
             cc.record("bash", args, true, false, "exit code 1\n(no output)", pre);
@@ -2931,13 +2898,26 @@ mod tests {
                 assert!(hint.is_none(), "hint should fire only at 3x (at {i}): {hint:?}");
             }
         }
-        // After 6 identical failures with unchanged workspace, 7th attempt (even with whitespace variant) is blocked!
+        // After 6 identical failures with unchanged workspace, 7th attempt (even with outer trim whitespace) is blocked!
         assert_eq!(cc.bash_loop_block("bash", &args1), Some(BASH_LOOP_BLOCK_NOTE));
-        assert_eq!(cc.bash_loop_block("bash", &args_ws), Some(BASH_LOOP_BLOCK_NOTE));
-        // Different command is NOT blocked!
+        assert_eq!(cc.bash_loop_block("bash", &args_trim), Some(BASH_LOOP_BLOCK_NOTE));
+        // Different command is NOT blocked, and meaningful whitespace inside quotes or heredocs is preserved!
         assert!(cc.bash_loop_block("bash", &serde_json::json!({"command": "strings bin | head"})).is_none());
+        let quoted_one = serde_json::json!({"command": "grep \"a b\" a.txt"});
+        let quoted_two = serde_json::json!({"command": "grep \"a  b\" a.txt"});
+        for _ in 1..=6 {
+            let pre = cc.before_bash("bash", &quoted_one);
+            cc.record("bash", &quoted_one, true, false, "exit code 1", pre);
+            let _ = cc.take_loop_hint();
+        }
+        assert_eq!(cc.bash_loop_block("bash", &quoted_one), Some(BASH_LOOP_BLOCK_NOTE));
+        assert!(cc.bash_loop_block("bash", &quoted_two).is_none(), "corrected whitespace inside quotes must not be blocked");
 
-        // Workspace edit resets streak and unblocks!
+        // External file change on disk (outside tool calls) unblocks retry immediately!
+        std::fs::write(dir.join("a.txt"), "external fix\n").unwrap();
+        assert!(cc.bash_loop_block("bash", &quoted_one).is_none(), "external workspace change must release bash_loop_block");
+
+        // Workspace edit via tool also resets streak and unblocks!
         std::fs::write(dir.join("a.txt"), "v2\n").unwrap();
         cc.record("edit_file", &serde_json::json!({"path": "a.txt"}), true, true, "ok", None);
         assert!(cc.bash_loop_block("bash", &args1).is_none());

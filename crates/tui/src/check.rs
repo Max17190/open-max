@@ -2667,6 +2667,7 @@ impl WorkspaceSnapshot {
 
 const CHECKER_MIN_TOKENS: usize = 2_048;
 const CHECKER_MAX_TOKENS: usize = 16_384;
+const CHECKER_VERDICT_RESERVE: usize = 512;
 
 fn checker_token_budget(author_out: u64) -> usize {
     (author_out / 6).clamp(CHECKER_MIN_TOKENS as u64, CHECKER_MAX_TOKENS as u64) as usize
@@ -2732,6 +2733,15 @@ impl<'a> SettingsGuard<'a> {
         budget: usize,
         eff: Option<Option<ReasoningEffort>>,
     ) -> Self {
+        Self::enter_shared(core, rounds, budget, eff, Arc::new(AtomicUsize::new(0)))
+    }
+    fn enter_shared(
+        core: &'a Core,
+        rounds: usize,
+        budget: usize,
+        eff: Option<Option<ReasoningEffort>>,
+        spent: Arc<AtomicUsize>,
+    ) -> Self {
         let mut s = core.settings.lock().unwrap();
         let was = (s.max_agent_iterations, s.reasoning_effort, s.max_tokens);
         let cap = s.max_agent_output_tokens.take();
@@ -2740,15 +2750,15 @@ impl<'a> SettingsGuard<'a> {
             s.reasoning_effort = t;
         }
         let default_max = Settings::default().max_tokens;
-        // Preserve `Settings::default().max_tokens` whenever `budget >= 4,096` so the
+        let rem = budget.saturating_sub(spent.load(std::sync::atomic::Ordering::Relaxed)).max(1);
+        // Preserve `Settings::default().max_tokens` whenever remaining budget >= 4,096 so the
         // non-sticky 4,096 cognitive brake stays active on the checker, while
-        // `max_agent_output_tokens` still enforces the hard total output ceiling.
-        s.max_tokens = if was.2 == default_max && budget >= CHECKER_BRAKE_FLOOR {
+        // `max_agent_output_tokens` enforces the shared cumulative output ceiling.
+        s.max_tokens = if was.2 == default_max && rem >= CHECKER_BRAKE_FLOOR {
             default_max
         } else {
-            was.2.min(budget)
+            was.2.min(rem)
         };
-        let spent = Arc::new(AtomicUsize::new(0));
         s.max_agent_output_tokens = Some((budget, spent.clone()));
         Self {
             core,
@@ -3372,8 +3382,10 @@ async fn run_inner(
     let c_held = cmark.hold();
     let mut cid = forked.clone();
     let eff = resolve_checker_effort(&core, args.check_options.effort);
+    let checker_spent = Arc::new(AtomicUsize::new(0));
+    let main_budget = budget.saturating_sub(CHECKER_VERDICT_RESERVE).max(1);
     let effort = {
-        let g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, budget, eff);
+        let g = SettingsGuard::enter_shared(&core, CHECK_MAX_ROUNDS, main_budget, eff, checker_spent.clone());
         let cfg = turn(&args, prompt, forked, true);
         run_session(&core, &mut rx, &cfg, Some(&mut cid)).await;
         g.eff
@@ -3387,11 +3399,12 @@ async fn run_inner(
                 (msgs, cmds)
             }).await;
             if let Some((msgs, cmds)) = loaded.filter(|_| !crate::signalled()) {
-                if needs_checker_verdict_turn(&msgs, &cmds) {
+                if needs_checker_verdict_turn(&msgs, &cmds)
+                    && checker_spent.load(std::sync::atomic::Ordering::Relaxed) < budget
+                {
                     rec["checker_verdict_followup"] = json!(true);
                     let verdict_prompt = format_verdict_followup_prompt(&cmds);
-                    let verdict_budget = budget.clamp(CHECKER_MIN_TOKENS, CHECKER_BRAKE_FLOOR);
-                    let _g = SettingsGuard::enter(&core, CHECK_VERDICT_ROUNDS, verdict_budget, eff);
+                    let _g = SettingsGuard::enter_shared(&core, CHECK_VERDICT_ROUNDS, budget, eff, checker_spent.clone());
                     let cfg = turn(&args, verdict_prompt, Some(sid.to_string()), true);
                     run_session(&core, &mut rx, &cfg, None).await;
                 }

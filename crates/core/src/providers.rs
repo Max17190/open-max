@@ -92,60 +92,37 @@ pub struct ProviderModel {
     pub max_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_tokens: Option<usize>,
-    /// The model takes images: `image_input` is on for it unless settings
-    /// turn it off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_input: bool,
-    /// Declared token prices for this model (optional; EOQ compaction uses
-    /// `new_input / cached_input` when set, otherwise the universal `10.0` ratio).
+    /// Optional token prices (EOQ defaults to `DEFAULT_CACHE_RATIO` when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prices: Option<Prices>,
 }
 
-/// Universal cache-write/cache-read cost ratio when `prices` is not declared.
 pub(crate) const DEFAULT_CACHE_RATIO: f64 = 10.0;
 
-/// A model's prices per million tokens, in any one currency.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Prices {
     pub input: f64,
     pub cached_input: f64,
     pub output: f64,
-    /// A prompt prefix written to the cache; unset bills it as input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<f64>,
-    /// Context size in tokens above which long-context pricing applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_above: Option<usize>,
-    /// Multiplier applied above `long_above` (defaults to 2.0 when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_multiplier: Option<f64>,
 }
 
 impl Prices {
     pub(crate) fn is_valid(&self) -> bool {
-        self.input.is_finite()
-            && self.input >= 0.0
-            && self.cached_input.is_finite()
-            && self.cached_input > 0.0
-            && self.output.is_finite()
-            && self.output >= 0.0
-            && self.cache_write.is_none_or(|c| c.is_finite() && c >= 0.0)
-            && self
-                .long_multiplier
-                .is_none_or(|m| m.is_finite() && m >= 1.0)
+        let fin = |v: f64, lo: f64| v.is_finite() && v >= lo;
+        fin(self.input, 0.0) && self.cached_input.is_finite() && self.cached_input > 0.0 && fin(self.output, 0.0)
+            && self.cache_write.is_none_or(|c| fin(c, 0.0)) && self.long_multiplier.is_none_or(|m| fin(m, 1.0))
     }
-
-    pub(crate) fn new_input(&self) -> f64 {
-        self.cache_write.unwrap_or(self.input)
-    }
-
+    pub(crate) fn new_input(&self) -> f64 { self.cache_write.unwrap_or(self.input) }
     pub(crate) fn cache_ratio(&self) -> f64 {
-        if self.is_valid() {
-            (self.new_input() / self.cached_input).max(1.0)
-        } else {
-            DEFAULT_CACHE_RATIO
-        }
+        if self.is_valid() { (self.new_input() / self.cached_input).max(1.0) } else { DEFAULT_CACHE_RATIO }
     }
 }
 
@@ -434,18 +411,12 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Default)]
 struct ProvidersCache {
     data_dir: PathBuf,
-    /// None when the file was missing or unreadable at last load.
     content_hash: Option<u64>,
     map: BTreeMap<String, ProviderConfig>,
-    /// The parse error when the file existed but was not valid JSON. Kept so
-    /// resolve() and receipts can say "the file is broken" instead of the
-    /// misleading "unknown provider" an empty map produces.
     parse_error: Option<String>,
 }
 
-/// What the last providers.json read actually found, for receipts and
-/// diagnostics: how many providers loaded, whether the file failed to
-/// parse (and why), and the content identity of the bytes read.
+/// Summary of the last `providers.json` load for receipts and diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvidersStatus {
     pub count: usize,
@@ -456,13 +427,8 @@ pub struct ProvidersStatus {
 
 static PROVIDERS_CACHE: OnceLock<Mutex<ProvidersCache>> = OnceLock::new();
 
-/// Drop cached providers so the next load re-reads disk (settings/provider edits).
 pub fn invalidate_providers_cache() {
-    if let Some(lock) = PROVIDERS_CACHE.get() {
-        if let Ok(mut cache) = lock.lock() {
-            *cache = ProvidersCache::default();
-        }
-    }
+    if let Some(Ok(mut cache)) = PROVIDERS_CACHE.get().map(|l| l.lock()) { *cache = ProvidersCache::default(); }
 }
 
 fn content_hash(text: &str) -> u64 {
@@ -473,15 +439,8 @@ fn content_hash(text: &str) -> u64 {
 }
 
 fn parse_providers_file(text: &str) -> Result<BTreeMap<String, ProviderConfig>, String> {
-    // Preserve JSON parse errors so broken `providers.json` isn't misreported as unknown provider.
-    let file = serde_json::from_str::<ProvidersFile>(text).map_err(|e| e.to_string())?;
-    // A provider with an empty base_url is kept, not dropped: it still shows
-    // up in listings and fails loudly at resolve time (MissingEndpoint)
-    // instead of silently vanishing from the picker.
-    let mut map = file.providers;
-    for provider in map.values_mut() {
-        provider.base_url = provider.base_url.trim().to_string();
-    }
+    let mut map = serde_json::from_str::<ProvidersFile>(text).map_err(|e| e.to_string())?.providers;
+    for provider in map.values_mut() { provider.base_url = provider.base_url.trim().to_string(); }
     Ok(map)
 }
 
@@ -492,91 +451,38 @@ pub(crate) fn check_file(path: &Path) -> Option<Result<(usize, Vec<String>), Str
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(format!("cannot read: {e}"))),
     };
-    let file = match serde_json::from_str::<ProvidersFile>(&text) {
-        Ok(file) => file,
-        Err(e) => return Some(Err(format!("invalid JSON: {e}"))),
-    };
-    // Any `api_key_env` the file writes, an empty one too, is a credential to judge here.
-    let raw: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-    for (name, provider) in &file.providers {
-        if name.trim().is_empty() {
-            return Some(Err("provider name cannot be empty".into()));
+    Some(check_providers_text(&text))
+}
+
+fn check_providers_text(text: &str) -> Result<(usize, Vec<String>), String> {
+    let file = serde_json::from_str::<ProvidersFile>(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let raw: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let bail = |cond: bool, msg: String| if cond { Err(msg) } else { Ok(()) };
+    for (n, p) in &file.providers {
+        bail(n.trim().is_empty(), "provider name cannot be empty".into())?;
+        bail(n != n.trim(), format!("provider name '{n}' cannot have surrounding whitespace"))?;
+        if p.chatgpt_account.is_some() {
+            let extra = p.api_key.is_some() || !raw["providers"][n]["api_key_env"].is_null() || !p.headers.is_empty();
+            validate_chatgpt(&p.base_url, p.wire_api, extra)?;
         }
-        if name != name.trim() {
-            return Some(Err(format!(
-                "provider name '{name}' cannot have surrounding whitespace"
-            )));
+        let u = p.base_url.trim();
+        bail(u.is_empty(), format!("provider '{n}' has an empty base_url"))?;
+        let parsed = reqwest::Url::parse(u).map_err(|e| format!("provider '{n}' has an invalid base_url: {e}"))?;
+        bail(!matches!(parsed.scheme(), "http" | "https"), format!("provider '{n}' base_url must use http or https"))?;
+        bail(p.idle_timeout_secs == Some(0), format!("provider '{n}' has zero idle_timeout_secs"))?;
+        for (h, v) in &p.headers {
+            bail(reqwest::header::HeaderName::from_bytes(h.as_bytes()).is_err(), format!("provider '{n}' has an invalid header name '{h}'"))?;
+            bail(reqwest::header::HeaderValue::from_str(v).is_err(), format!("provider '{n}' header '{h}' has an invalid value"))?;
         }
-        if provider.chatgpt_account.is_some() {
-            if let Err(e) = validate_chatgpt(
-                &provider.base_url,
-                provider.wire_api,
-                provider.api_key.is_some()
-                    || !raw["providers"][name]["api_key_env"].is_null()
-                    || !provider.headers.is_empty(),
-            ) {
-                return Some(Err(e));
-            }
-        }
-        let base_url = provider.base_url.trim();
-        if base_url.is_empty() {
-            return Some(Err(format!("provider '{name}' has an empty base_url")));
-        }
-        match reqwest::Url::parse(base_url) {
-            Ok(url) if matches!(url.scheme(), "http" | "https") => {}
-            Ok(_) => {
-                return Some(Err(format!(
-                    "provider '{name}' base_url must use http or https"
-                )))
-            }
-            Err(e) => {
-                return Some(Err(format!(
-                    "provider '{name}' has an invalid base_url: {e}"
-                )))
-            }
-        }
-        if provider.idle_timeout_secs == Some(0) {
-            return Some(Err(format!("provider '{name}' has zero idle_timeout_secs")));
-        }
-        for (header, value) in &provider.headers {
-            if reqwest::header::HeaderName::from_bytes(header.as_bytes()).is_err() {
-                return Some(Err(format!(
-                    "provider '{name}' has an invalid header name '{header}'"
-                )));
-            }
-            if reqwest::header::HeaderValue::from_str(value).is_err() {
-                return Some(Err(format!(
-                    "provider '{name}' header '{header}' has an invalid value"
-                )));
-            }
-        }
-        for model in &provider.models {
-            if model.id.trim().is_empty() {
-                return Some(Err(format!(
-                    "provider '{name}' contains a model with an empty id"
-                )));
-            }
-            if model.id != model.id.trim() {
-                return Some(Err(format!(
-                    "provider '{name}' model id '{}' cannot have surrounding whitespace",
-                    model.id
-                )));
-            }
-            if model.context_tokens == Some(0) {
-                return Some(Err(format!(
-                    "provider '{name}' model '{}' has zero context_tokens",
-                    model.id
-                )));
-            }
-            if model.max_tokens == Some(0) {
-                return Some(Err(format!(
-                    "provider '{name}' model '{}' has zero max_tokens",
-                    model.id
-                )));
-            }
+        for m in &p.models {
+            let id = &m.id;
+            bail(id.trim().is_empty(), format!("provider '{n}' contains a model with an empty id"))?;
+            bail(id != id.trim(), format!("provider '{n}' model id '{id}' cannot have surrounding whitespace"))?;
+            bail(m.context_tokens == Some(0), format!("provider '{n}' model '{id}' has zero context_tokens"))?;
+            bail(m.max_tokens == Some(0), format!("provider '{n}' model '{id}' has zero max_tokens"))?;
         }
     }
-    Some(Ok((file.providers.len(), unknown_key_warnings(&text))))
+    Ok((file.providers.len(), unknown_key_warnings(text)))
 }
 
 /// One warning per key the typed parse silently drops, at every level the
