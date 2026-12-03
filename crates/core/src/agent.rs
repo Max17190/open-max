@@ -1099,7 +1099,8 @@ async fn run_loop(
                                 client.reply_bounds.0,
                                 no_room,
                                 cs.base_raise,
-                            ) = (accepted, accepted, true, 0);
+                                cs.cooldown,
+                            ) = (accepted, accepted, true, 0, 0);
                             continue 'turns;
                         }
                         let usual = endpoint.reply_limit(used_real);
@@ -1263,7 +1264,8 @@ async fn run_loop(
         }
         // Output-capped reply: earlier completed calls run; only the cut last call is refused with next-reply room.
         if !capped {
-            cs.on_uncut(no_room || endpoint.keeps_base_ask());
+            let out = result.usage.map_or(0, |u| u.completion_tokens);
+            cs.on_uncut(&endpoint, no_room, roomy.is_some(), out);
             spent &= !endpoint.keeps_base_ask();
         } else {
             cs.on_cut();
