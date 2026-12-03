@@ -260,7 +260,8 @@ fn drop_stray_tool_replies(messages: &mut Vec<ChatMessage>) -> Vec<usize> {
                 _ => Vec::new(),
             };
             i += 1;
-        } else if m.tool_call_id.as_ref().is_some_and(|id| ids.contains(id)) {
+        } else if let Some(pos) = m.tool_call_id.as_ref().and_then(|id| ids.iter().position(|x| x == id)) {
+            ids.remove(pos);
             i += 1;
         } else {
             messages.remove(i);

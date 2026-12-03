@@ -1518,13 +1518,18 @@ pub(crate) async fn execute_in_session(
 }
 
 fn touches_permissions_toml(root: &Path, data_dir: &Path, args: &Value, allow_outside_root: bool) -> bool {
-    let project_target = root.canonicalize().ok().map(|r| r.join(".openmax/permissions.toml"));
-    let global_target = data_dir.canonicalize().ok().map(|d| d.join("permissions.toml"));
+    let targets = [
+        root.canonicalize().ok().map(|r| r.join(".openmax/permissions.toml")),
+        data_dir.canonicalize().ok().map(|d| d.join("permissions.toml")),
+    ];
+    let hit = |p: &Path, t: &Path| {
+        p == t.canonicalize().unwrap_or_else(|_| t.to_path_buf())
+            || cfg!(unix)
+                && std::fs::metadata(p).ok().zip(std::fs::metadata(t).ok()).is_some_and(|(a, b)| same_file(&a, &b))
+    };
     edit_target_paths(args).into_iter().any(|rel| {
-        resolve_write_path(root, &rel, false, allow_outside_root).is_ok_and(|p| {
-            project_target.as_ref().is_some_and(|t| &p == t)
-                || global_target.as_ref().is_some_and(|t| &p == t)
-        })
+        resolve_write_path(root, &rel, false, allow_outside_root)
+            .is_ok_and(|p| targets.iter().flatten().any(|t| hit(&p, t)))
     })
 }
 
@@ -2204,7 +2209,7 @@ impl ReadImageLimits {
 }
 
 fn base64_decoded_len(data: &str) -> usize {
-    data.len() / 4 * 3 - data.bytes().rev().take_while(|&b| b == b'=').count()
+    (data.len() / 4 * 3).saturating_sub(data.bytes().rev().take_while(|&b| b == b'=').count())
 }
 
 fn entry_is_image(root: &Path, entry: &Value) -> bool {
@@ -5162,7 +5167,7 @@ fn link_stays_in_root(entry: &ignore::DirEntry, root_canon: &Path) -> bool {
     !entry.path_is_symlink() || entry.path().canonicalize().is_ok_and(|p| p.starts_with(root_canon))
 }
 
-fn normalize_pattern(mut p: &str) -> &str {
+pub(crate) fn normalize_pattern(mut p: &str) -> &str {
     loop {
         let t = p.trim_start_matches('/').trim_start_matches("./");
         if t == p { return t; }

@@ -624,7 +624,12 @@ fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
         "write_file" | "edit_file" | "read_file" | "list_dir" => resolved(arg("path")),
         "grep" | "glob" => {
             let mut arguments = resolved(arg("path"));
-            arguments.push(RuleArgument::Text(arg("pattern")));
+            let pat = arg("pattern");
+            if tool == "glob" {
+                let norm = crate::tools::normalize_pattern(&pat);
+                if !norm.is_empty() { arguments.push(RuleArgument::RelativePath(norm.to_string())); }
+            }
+            arguments.push(RuleArgument::Text(pat));
             arguments
         }
         _ => vec![RuleArgument::Text(serde_json::to_string(args).unwrap_or_default())],

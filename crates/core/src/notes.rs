@@ -165,7 +165,7 @@ pub(crate) async fn narrate_approval_policy(c: &AC, s: &str, cur: ApprovalMode, 
     });
     if !changed { return; }
     let text = execution_policy_note(cur);
-    if last == "tool" { append_and_emit_note(c, s, m, &text); } else { insert_note(c, s, m, if saved { len } else { len - 1 }, text); }
+    if last == "tool" && !saved { append_and_emit_note(c, s, m, &text); } else { insert_note(c, s, m, if saved { len } else { len - 1 }, text); }
 }
 
 pub(crate) type Stamp = Option<[u8; 32]>;

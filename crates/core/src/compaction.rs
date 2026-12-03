@@ -1317,7 +1317,7 @@ fn images_as_lines(m: &mut Msg, why: &str) {
     let out = m.content.get_or_insert_with(String::new);
     for (n, img) in m.images.take().into_iter().flatten().enumerate() {
         let pad = img.data.bytes().rev().take_while(|&c| c == b'=').count();
-        let (b, idx) = (img.data.len() / 4 * 3 - pad, n + 1);
+        let (b, idx) = ((img.data.len() / 4 * 3).saturating_sub(pad), n + 1);
         let line = format!("\n[image {idx} of this result ({b} bytes) not shown: {why}]");
         out.push_str(&line);
     }

@@ -414,7 +414,7 @@ impl CompletionResult {
         let Some(n) = self
             .usage
             .map(|u| u.reasoning_tokens.unwrap_or(u.completion_tokens))
-            .filter(|&n| n * 2 >= limit as u64 && n < limit as u64)
+            .filter(|&n| n.saturating_mul(2) >= limit as u64 && n < limit as u64)
         else {
             return false;
         };
@@ -1993,26 +1993,24 @@ fn starts_call(
     }
 }
 
-fn finalize_tool_calls(partials: Vec<PartialToolCall>) -> Vec<ToolCall> {
-    partials
-        .into_iter()
-        .enumerate()
-        .filter(|(_, p)| !p.name.is_empty())
-        .map(|(i, p)| ToolCall {
-            // Some local servers omit ids; synthesize one so tool replies can refer back.
-            id: if p.id.is_empty() {
-                format!("call_{i}")
-            } else {
-                p.id
-            },
+fn finalize_tool_calls(mut partials: Vec<PartialToolCall>) -> Vec<ToolCall> {
+    partials.retain(|p| !p.name.is_empty());
+    let mut taken: std::collections::HashSet<_> = partials.iter().map(|p| p.id.clone()).collect();
+    let mut seen = std::collections::HashSet::with_capacity(partials.len());
+    partials.into_iter().enumerate().map(|(i, p)| {
+        let id = if !p.id.is_empty() && seen.insert(p.id.clone()) {
+            p.id
+        } else {
+            let (pre, start) = if p.id.is_empty() { ("call", i) } else { (p.id.as_str(), 1) };
+            (start..).map(|k| format!("{pre}_{k}")).find(|c| taken.insert(c.clone())).unwrap()
+        };
+        ToolCall {
+            id,
             kind: "function".into(),
-            function: ToolCallFunction {
-                name: p.name,
-                arguments: p.arguments,
-            },
+            function: ToolCallFunction { name: p.name, arguments: p.arguments },
             extra_content: p.extra_content,
-        })
-        .collect()
+        }
+    }).collect()
 }
 
 /// Walk `reqwest::Error`'s source chain to surface actionable transport causes.

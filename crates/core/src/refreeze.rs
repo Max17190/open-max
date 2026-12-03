@@ -105,7 +105,7 @@ fn apply_freeze(
     data.prompt_breakdown = Arc::new(breakdown);
     sessions::save_manifest(core, session_id, &data.registry.to_manifest());
     if rewrite {
-        data.persisted_count = 0;
+        data.persisted_count = sessions::PERSISTED_STALE;
         let saved = sessions::save_messages(core, session_id, &data.messages, &mut data.persisted_count, true);
         land_deferred_resume_edits(core, session_id, data, saved);
     }
