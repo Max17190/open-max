@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
 const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
 const ZERO_EDIT_STOP_NOTE: &str = "[harness: no workspace files were modified yet after extensive exploration and this stop looks incomplete. If the task requires editing or creating files, continue now with tool calls; if this is a read-only question, give your complete final answer.]";
-const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated failing bash command (6x identical failure with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
+const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated bash command (6x identical output with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
 
 fn call(id: &str, name: &str, args: Value) -> Value {
     json!({
@@ -1145,7 +1145,7 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
     assert!(
         events.iter().any(|e| matches!(
             e,
-            AgentEvent::HarnessNote { text, .. } if text.contains("failed 3 times in a row")
+            AgentEvent::HarnessNote { text, .. } if text.contains("repeated 3 times in a row")
         )),
         "3x identical failing bash must emit loop hint"
     );

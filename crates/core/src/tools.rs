@@ -123,6 +123,7 @@ pub(crate) struct ReadSnapshot {
     byte_capped: bool,
     is_empty: bool,
     outlined_unranged: bool,
+    outlined_full: bool,
     is_ranged: bool,
     is_explicit_window: bool,
     req_window: Option<(usize, usize)>,
@@ -1249,18 +1250,18 @@ impl ReadCache {
             if snap.is_empty { bases.clear(); }
             *entry = CachedFile {
                 sha256: Some(stamp), in_context: true, total_lines: snap.total_lines, is_empty: snap.is_empty,
-                hit_eof: snap.hit_eof, outlined_unranged: snap.outlined_unranged,
-                outlined_head_end: if snap.outlined_unranged { end_line } else { 0 },
+                hit_eof: snap.hit_eof, outlined_unranged: snap.outlined_full,
+                outlined_head_end: if snap.outlined_full { end_line } else { 0 },
                 post_edit_bases: bases, ..Default::default()
             };
             entry.set_lines(snap.lines);
-            entry.update_has_outline(snap.outlined_unranged, snap.total_lines, self.default_read_lines, self.read_bytes);
+            entry.update_has_outline(snap.outlined_full, snap.total_lines, self.default_read_lines, self.read_bytes);
         } else {
             entry.in_context = true;
             if entry.lines.is_empty() { entry.set_lines(snap.lines); }
             entry.total_lines = entry.total_lines.max(snap.total_lines);
             entry.hit_eof |= snap.hit_eof;
-            if snap.outlined_unranged {
+            if snap.outlined_full {
                 (entry.outlined_unranged, entry.outlined_head_end, entry.has_outline_symbols) = (true, entry.outlined_head_end.max(end_line), true);
             }
         }
@@ -2457,7 +2458,8 @@ fn read_single_file(root: &Path, args: &Value, caps: OutputCaps, max_bytes: usiz
             path, stamp, lines: bounded_cache_lines(&all_lines, text.len()),
             shown_spans: shown.into_iter().collect(), total_lines: total, hit_eof,
             byte_capped: byte_capped && full_budget, is_empty: total == 0,
-            outlined_unranged: outlined && full_budget, is_explicit_window: offset.is_some() || limit.is_some(),
+            outlined_unranged: outlined, outlined_full: outlined && full_budget,
+            is_explicit_window: offset.is_some() || limit.is_some(),
             req_window: (!outlined).then_some((window.offset, window.limit)), ..Default::default()
         });
         (total, stamp, snap, outlined_tail, eof_clamped_req.map(|req| (req, shown)))
@@ -5184,6 +5186,7 @@ fn glob_tool(root: &Path, args: &Value) -> ToolOutcome {
         None => root.to_path_buf(),
     };
     if base_root.strip_prefix(&root_canon).map(touches_git).unwrap_or(false) { return ToolOutcome::err(".git is excluded from search"); }
+    if let Some(p) = sub.filter(|_| !base_root.is_dir()) { return ToolOutcome::err(format!("not a directory: {p}")); }
     let walk_root = glob_walk_root(&base_root, pattern);
     if walk_root != base_root {
         let canon = walk_root.canonicalize().ok();
@@ -5315,12 +5318,12 @@ fn insert_top_n<V>(map: &mut BTreeMap<String, V>, cap: usize, key: String, val: 
     else if map.last_key_value().is_some_and(|(last, _)| &key < last) { map.pop_last(); map.insert(key, val); }
 }
 
-fn build_grep_overflow_rollup(summary: &BTreeMap<String, usize>, shown: &HashSet<&str>, total_files: usize) -> String {
+fn grep_overflow_rollup(summary: &BTreeMap<String, usize>, shown: &HashSet<&str>, total_files: usize, cap: usize) -> String {
     let unshown_total = total_files.saturating_sub(shown.len());
     let mut unshown: Vec<_> = summary.iter().filter(|(r, _)| !shown.contains(r.as_str())).map(|(r, &n)| (r.as_str(), n)).collect();
-    if unshown_total == 0 || unshown.is_empty() { return String::new(); }
+    if unshown_total == 0 || unshown.is_empty() || cap < 96 { return String::new(); }
     unshown.sort_by_key(|&(r, n)| (std::cmp::Reverse(n), r));
-    let (mut out, cap, pl) = (String::new(), 1_500usize, |n| if n == 1 { "" } else { "s" });
+    let (mut out, pl) = (String::new(), |n| if n == 1 { "" } else { "s" });
     let (unit, rows): (&str, Vec<String>) = if unshown_total <= 30 {
         out.push_str(&format!("--- {unshown_total} more matching file{} ---\n", pl(unshown_total)));
         ("files", unshown.iter().map(|(r, n)| format!("{r} ({n})\n")).collect())
@@ -5381,7 +5384,7 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
         let path = entry.path();
         if !path.is_file() || !link_stays_in_root(&entry, &root_canon) { return WalkState::Continue; }
         if let Some(m) = &file_matcher {
-            if !path.file_name().is_some_and(|n| m.is_match(n.as_ref() as &Path)) && !m.is_match(rel_display(root, path)) {
+            if !path.file_name().is_some_and(|n| m.is_match(n.as_ref() as &Path)) && !m.is_match(rel_display(&root_canon, path)) {
                 return WalkState::Continue;
             }
         }
@@ -5391,7 +5394,7 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
             Err(_) => Err(&unreadable),
         };
         let text = match text { Ok(t) => t, Err(s) => { s.fetch_add(1, Ordering::Relaxed); return WalkState::Continue; } };
-        let (rel, (file_found, mut file_hits)) = (rel_display(root, path), collect_file_hits(&text, &re, context));
+        let (rel, (file_found, mut file_hits)) = (rel_display(&root_canon, path), collect_file_hits(&text, &re, context));
         if file_found > 0 {
             found.fetch_add(file_found, Ordering::Relaxed);
             files.fetch_add(1, Ordering::Relaxed);
@@ -5418,10 +5421,11 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
     }
     let (effective_context, multi_file) = (if found > MAX_GREP_CONTEXT_CLAMP_HITS { context.min(1) } else { context }, files >= 2);
     let (mut out, mut shown_matches, mut byte_truncated, mut shown_files) = (String::new(), 0usize, false, HashSet::<&str>::new());
-    'render: for (rel, (_, file_found, file_hits)) in &file_hits_map {
+    'render: for (file_idx, (rel, (_, file_found, file_hits))) in file_hits_map.iter().enumerate() {
         if shown_matches >= MAX_GREP_RESULTS { break; }
         let rem = MAX_GREP_RESULTS - shown_matches;
         let file_cap = if multi_file { MAX_GREP_PER_FILE.min(rem) } else { rem };
+        let budget = MAX_GREP_BYTES - usize::from(files > file_idx + 1) * (MAX_GREP_BYTES / 6).min(1_200);
         let mut lines: BTreeMap<usize, (bool, &str)> = BTreeMap::new();
         for (line_no, hit) in &file_hits[..file_hits.len().min(file_cap)] {
             for (ln, txt) in &hit.before[hit.before.len().saturating_sub(effective_context)..] { lines.entry(*ln).or_insert((false, txt.as_str())); }
@@ -5433,20 +5437,20 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
             let hdr = if header_emitted { String::new() } else { format!("{rel}:\n") };
             let sep_line = if effective_context > 0 && prev_ln.is_some_and(|p| ln > p + 1) { "--\n" } else { "" };
             let piece = format!("{hdr}{sep_line}{ln}{} {txt}\n", if is_match { ':' } else { '-' });
-            if shown_matches > 0 && out.len() + piece.len() > MAX_GREP_BYTES { byte_truncated = true; break 'render; }
+            if shown_matches > 0 && out.len() + piece.len() > budget { byte_truncated = true; break 'render; }
             out.push_str(&piece);
             (header_emitted, prev_ln) = (true, Some(ln));
-            if is_match { shown_matches += 1; file_shown += 1; }
+            if is_match { shown_matches += 1; file_shown += 1; shown_files.insert(rel.as_str()); }
         }
-        if file_shown > 0 { shown_files.insert(rel.as_str()); }
         if multi_file && *file_found > file_shown {
             let more = format!("[+{} more in {rel}]\n", *file_found - file_shown);
-            if shown_matches > 0 && out.len() + more.len() > MAX_GREP_BYTES { byte_truncated = true; break 'render; }
+            if shown_matches > 0 && out.len() + more.len() > budget { byte_truncated = true; break 'render; }
             out.push_str(&more);
         }
     }
     if byte_truncated || found > MAX_GREP_RESULTS {
-        out.push_str(&build_grep_overflow_rollup(&summary, &shown_files, files));
+        let cap = MAX_GREP_BYTES.saturating_sub(out.len()).min(1_500);
+        out.push_str(&grep_overflow_rollup(&summary, &shown_files, files, cap));
     }
     let s = if files == 1 { "" } else { "s" };
     if byte_truncated { out.push_str(&format!("… output limit reached after {shown_matches} of {found} matches in {files} file{s}; narrow it with path, glob, or a more specific pattern\n")); }
@@ -15084,6 +15088,71 @@ class JsStyle {
         assert!(!git.ok && git.output.contains(".git is excluded"), "{}", git.output);
         let not_dir = glob_tool(&root, &json!({"pattern": "*", "path": "src/a.rs/"}));
         assert!(!not_dir.ok && not_dir.output.contains("not a directory"), "{}", not_dir.output);
+        let reg_file = glob_tool(&root, &json!({"pattern": "*", "path": "src/a.rs"}));
+        assert!(!reg_file.ok && reg_file.output.contains("not a directory: src/a.rs"), "{}", reg_file.output);
+
+        // 4. 1-file MAX_GREP_BYTES truncation emits ZERO "more matching file" rollup, and multi-file
+        // MAX_GREP_BYTES truncation keeps body.len() <= MAX_GREP_BYTES without listing partially shown files!
+        let wide_line = format!("LONG_CAP_HIT {}\n", "x".repeat(270));
+        std::fs::write(root.join("src/solo_wide.txt"), wide_line.repeat(50)).unwrap();
+        let g_solo = grep_tool(&root, &json!({"pattern": "LONG_CAP_HIT", "path": "src/solo_wide.txt"}));
+        assert!(g_solo.ok, "{}", g_solo.output);
+        assert!(!g_solo.output.contains("more matching file"), "1-file truncation must emit zero rollup: {}", g_solo.output);
+        let (solo_body, solo_trailer) = g_solo.output.trim_end_matches('\n').rsplit_once('\n').unwrap();
+        assert!(solo_body.len() <= MAX_GREP_BYTES, "solo body {} > {MAX_GREP_BYTES}", solo_body.len());
+        assert!(solo_trailer.contains("output limit reached after"), "{solo_trailer}");
+
+        for i in 0..12 {
+            let line = format!("MULTI_CAP_HIT file{i:02} {}\n", "y".repeat(260));
+            std::fs::write(root.join(format!("src/mc{i:02}.txt")), line.repeat(10)).unwrap();
+        }
+        let g_multi = grep_tool(&root, &json!({"pattern": "MULTI_CAP_HIT"}));
+        assert!(g_multi.ok, "{}", g_multi.output);
+        let (multi_body, multi_trailer) = g_multi.output.trim_end_matches('\n').rsplit_once('\n').unwrap();
+        assert!(multi_body.len() <= MAX_GREP_BYTES, "multi body {} > {MAX_GREP_BYTES}", multi_body.len());
+        assert!(multi_trailer.contains("output limit reached after"), "{multi_trailer}");
+        assert!(multi_body.contains("more matching file"), "multi-file byte truncation must include rollup: {multi_body}");
+        let (shown_part, rollup_part) = multi_body.split_once("--- ").unwrap();
+        assert!(shown_part.contains("src/mc00.txt:\n"), "{shown_part}");
+        assert!(!rollup_part.contains("src/mc00.txt"), "shown file must not repeat in rollup: {rollup_part}");
+
+        // 5. Symlinked project root (like macOS /var/folders -> /private/var/folders) produces relative paths!
+        #[cfg(unix)]
+        {
+            let link_root = std::env::temp_dir().join(format!("omx-sym-root-{}", uuid::Uuid::new_v4()));
+            std::os::unix::fs::symlink(&root, &link_root).unwrap();
+            let g_sym = grep_tool(&link_root, &json!({"pattern": "WIDE_HIT"}));
+            let _ = std::fs::remove_file(&link_root);
+            assert!(g_sym.ok, "{}", g_sym.output);
+            assert!(g_sym.output.contains("crates/core/ (14 files, 168 hits)\n"), "symlinked root must emit relative dir rollup: {}", g_sym.output);
+            assert!(!g_sym.output.contains("/tmp/"), "must not leak absolute root prefix: {}", g_sym.output);
+        }
+
+        // 6. Reduced-budget batched `files[]` outlined read on a partially-cached file preserves its outline section!
+        let mut outlined_src = (1..=185).map(|i| format!("// header line {i:03} {}\n", "h".repeat(60))).collect::<String>();
+        outlined_src.push_str("pub fn alpha_entry() {\n    let x = 1;\n}\n");
+        for i in 189..=550 {
+            outlined_src.push_str(&format!("// body line {i:03} {}\n", "b".repeat(55)));
+        }
+        outlined_src.push_str("pub fn omega_tail() {\n    let z = 9;\n}\n");
+        std::fs::write(root.join("src/big_out.rs"), &outlined_src).unwrap();
+        std::fs::write(root.join("src/peer.rs"), "pub fn peer() {}\n").unwrap();
+        let mut cache = ReadCache::new(&root);
+        let cancel = CancelToken::default();
+        let caps = OutputCaps::default();
+        // Partially cache lines 1..=100 of big_out.rs first.
+        let partial_args = json!({"path": "src/big_out.rs", "offset": 1, "limit": 100});
+        let mut partial_out = super::read_file(&root, &partial_args, caps, &cancel);
+        assert!(partial_out.ok);
+        cache.observe("read_file", &partial_args, &mut partial_out, false);
+        // Now read both peer.rs and big_out.rs in one batch (reduced budget per file -> big_out.rs outlines!).
+        let batch_args = json!({"files": [{"path": "src/peer.rs"}, {"path": "src/big_out.rs"}]});
+        let mut batch_out = super::read_file(&root, &batch_args, caps, &cancel);
+        assert!(batch_out.ok && batch_out.output.contains("omega_tail"), "raw batch read must outline: {}", batch_out.output);
+        cache.observe("read_file", &batch_args, &mut batch_out, false);
+        assert!(batch_out.output.contains("omega_tail") && batch_out.output.contains("alpha_entry"), "ReadCache::observe must preserve reduced-budget batch outline: {}", batch_out.output);
+        assert!(cache.lookup("read_file", &json!({"path": "src/big_out.rs"})).is_none(), "reduced-budget batch outline must not promote full-budget outlined_unranged");
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

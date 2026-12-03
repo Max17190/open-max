@@ -12,7 +12,7 @@ pub(crate) const EDIT_FAIL_SKIP_BASH: &str = "Skipped: an earlier file edit in t
 pub(crate) const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
 pub(crate) const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
 pub(crate) const ZERO_EDIT_STOP_NOTE: &str = "[harness: no workspace files were modified yet after extensive exploration and this stop looks incomplete. If the task requires editing or creating files, continue now with tool calls; if this is a read-only question, give your complete final answer.]";
-pub(crate) const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated failing bash command (6x identical failure with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
+pub(crate) const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated bash command (6x identical output with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
 pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
@@ -446,70 +446,77 @@ fn split_shell_segments(cmd: &str) -> Vec<(&str, ShellOp)> {
     if start < b.len() { segs.push((&cmd[start..], ShellOp::End)); }
     segs
 }
-fn update_shell_opts(seg: &str, pipefail: &mut bool) {
+fn update_shell_opts(seg: &str, pf: &mut bool, ee: &mut bool) {
     let mut ws = seg.split_whitespace();
     if ws.next() != Some("set") { return; }
-    let mut opt_val: Opt<bool> = None;
+    let mut ov: Opt<bool> = None;
     for w in ws {
-        if let Some(val) = opt_val.take() {
-            if w == "pipefail" { *pipefail = val; }
+        if let Some(v) = ov.take() {
+            *pf = if w == "pipefail" { v } else { *pf };
+            *ee = if w == "errexit" { v } else { *ee };
         } else if matches!(w, "--" | "-") {
             break;
-        } else if let Some((val, fl)) = w.strip_prefix('-').map(|f| (true, f)).or_else(|| w.strip_prefix('+').map(|f| (false, f))) {
-            if let Some((_, opt)) = fl.split_once('o') {
-                match opt { "" => opt_val = Some(val), "pipefail" => *pipefail = val, _ => {} }
-            }
+        } else if let Some((v, fl)) = w.strip_prefix('-').map(|f| (true, f)).or_else(|| w.strip_prefix('+').map(|f| (false, f))) {
+            let (pre, opt) = fl.split_once('o').map_or((fl, None), |(p, o)| (p, Some(o)));
+            if pre.contains('e') { *ee = v; }
+            match opt { Some("") => ov = Some(v), Some("pipefail") => *pf = v, Some("errexit") => *ee = v, _ => {} }
         }
     }
 }
 fn cmd_head(seg: &str) -> (&str, Opt<&str>) {
     let assign = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    let mut ws = seg.trim().trim_start_matches('(').split_whitespace().skip_while(|w| matches!(*w, "builtin" | "command" | "env") || assign(w));
-    let w = ws.next().unwrap_or("").trim_end_matches(')');
+    let mut ws = seg.trim().trim_start_matches(['(', '{', ' ', '\t']).split_whitespace().skip_while(|w| matches!(*w, "builtin" | "command" | "env") || assign(w));
+    let w = ws.next().unwrap_or("").trim_end_matches([')', '}']);
     (w.rsplit('/').next().unwrap_or(w), ws.next())
 }
 fn discards_stderr(s: &str) -> bool {
     let b = s.as_bytes();
+    let nd = |x: &[u8], k: usize| x.get(k).is_none_or(|c| !c.is_ascii_digit());
     s.match_indices('>').any(|(i, _)| {
         let p = b.get(i.wrapping_sub(1));
-        let err = p == Some(&b'&') || (p == Some(&b'2') && b.get(i.wrapping_sub(2)).is_none_or(|c| !c.is_ascii_digit()));
-        err && s[i + 1..].trim_start_matches([' ', '\t', '\'', '"']).starts_with("/dev/null")
+        let r = s[i + 1..].trim_start_matches(['>', ' ', '\t', '\'', '"']).strip_prefix("/dev/null");
+        let err = p == Some(&b'&') || (p == Some(&b'2') && nd(b, i.wrapping_sub(2)));
+        let out = p != Some(&b'>') && (nd(b, i.wrapping_sub(1)) || (p == Some(&b'1') && nd(b, i.wrapping_sub(2))));
+        r.is_some_and(|t| err || (out && t.match_indices("2>&1").any(|(j, _)| nd(t.as_bytes(), j.wrapping_sub(1)) && nd(t.as_bytes(), j + 4))))
     })
 }
 pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed";
+    let triv = crate::compaction::is_trivial_inspect_bash;
+    let ex0 = |w, a: Opt<&str>| w == "exit" && a.is_some_and(|x| x.trim_end_matches([')', '}']) == "0");
     let segs = split_shell_segments(cmd);
-    let mut pipefail = false;
+    let (mut pf, mut ee, mut work, mut semi, mut sink) = (false, false, false, false, false);
     for (idx, &(raw, op)) in segs.iter().enumerate() {
         let seg = raw.trim();
-        update_shell_opts(seg, &mut pipefail);
+        update_shell_opts(seg, &mut pf, &mut ee);
+        let core = seg.trim_matches(['(', '{', ')', '}', ' ', '\t']);
+        if !core.is_empty() {
+            let (w, a) = cmd_head(core);
+            sink = semi && (matches!(w, "true" | ":" | "echo" | "printf") || ex0(w, a));
+            semi = sink;
+            work |= !triv(core);
+        }
         match op {
             ShellOp::Bg => return true,
-            ShellOp::Pipe if !pipefail => {
+            ShellOp::Pipe if !pf => {
                 let (up, _) = cmd_head(seg);
                 if seg.contains('<') || !matches!(up, "echo" | "printf") {
                     let down = segs[idx + 1..].iter().find(|(s, _)| !s.trim().is_empty()).map_or("", |(s, _)| cmd_head(s).0);
                     if discards_stderr(seg) || SINKS.split('|').any(|k| k == down) { return true; }
                 }
             }
+            ShellOp::Semi | ShellOp::Newline if !ee && work => semi = true,
             ShellOp::Or => {
-                if let Some((rhs_raw, rhs_op)) = segs.get(idx + 1) {
-                    let (w, arg) = cmd_head(rhs_raw);
-                    if w == "exit" && arg.map(|a| a.trim_end_matches(')')) == Some("0") { return true; }
-                    if matches!(w, "true" | ":" | "echo" | "printf") {
-                        let followed = *rhs_op == ShellOp::And
-                            && segs[idx + 2..].iter().any(|(s, _)| {
-                                let t = s.trim();
-                                !t.is_empty() && !crate::compaction::is_trivial_inspect_bash(t)
-                            });
-                        if !followed { return true; }
-                    }
+                if let Some((r, rop)) = segs.get(idx + 1) {
+                    let (w, a) = cmd_head(r);
+                    let ok_next = *rop == ShellOp::And && segs[idx + 2..].iter().any(|(s, _)| !s.trim().is_empty() && !triv(s.trim()));
+                    if ex0(w, a) || (matches!(w, "true" | ":" | "echo" | "printf") && !ok_next) { return true; }
                 }
             }
             _ => {}
         }
     }
-    false
+    sink
 }
 pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
     let last = output.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -535,14 +542,15 @@ pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
 }
 fn looks_incomplete_reply(reply: &str) -> bool {
     let t = reply.trim();
-    let mut open = None;
+    let mut open: Opt<(u8, usize)> = None;
     for l in t.lines() {
         let s = l.trim_start();
-        let n = s.bytes().take_while(|&b| b == b'`').count();
+        let ch = s.as_bytes().first().copied().unwrap_or(0);
+        let n = usize::from(matches!(ch, b'`' | b'~')) * s.bytes().take_while(|&b| b == ch).count();
         if n >= 3 {
             match open {
-                None if !s[n..].contains('`') => open = Some(n),
-                Some(m) if n >= m && s[n..].trim().is_empty() => open = None,
+                None if ch == b'~' || !s[n..].contains('`') => open = Some((ch, n)),
+                Some((oc, m)) if ch == oc && n >= m && s[n..].trim().is_empty() => open = None,
                 _ => {}
             }
         }
@@ -554,6 +562,7 @@ pub(crate) struct BashSnapshot {
     files: BTreeMap<PathBuf, Stamp>,
     before_pids: Option<HashSet<u32>>,
 }
+type RepeatSig = ([u8; 32], [u8; 32], bool);
 #[derive(Default)]
 pub(crate) struct ClosingState {
     pub(crate) mutated: BTreeMap<PathBuf, Stamp>,
@@ -575,9 +584,7 @@ pub(crate) struct ClosingState {
     pub(crate) last_bash_failed: bool,
     had_passing_bash: bool,
     had_streak_failure: bool,
-    bash_fail_sig: Option<([u8; 32], [u8; 32])>,
-    bash_fail_streak: usize,
-    bash_fail_nudged: bool,
+    bash_repeat: Opt<(RepeatSig, usize, bool)>,
 }
 pub(crate) struct ClosingCheck<'a> {
     project_root: &'a Path,
@@ -625,19 +632,14 @@ impl<'a> ClosingCheck<'a> {
     pub(crate) fn note_cut_recovery(&mut self) {
         self.st.after_cut_recovery = true;
     }
-    fn clear_bash_fail_streak(&mut self) {
-        self.st.bash_fail_sig = None;
-        self.st.bash_fail_streak = 0;
-        self.st.bash_fail_nudged = false;
-    }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &serde_json::Value) -> Opt<&'static str> {
+        let ((prev_cmd, _, _), streak, _) = self.st.bash_repeat?;
         if name != "bash"
-            || self.st.bash_fail_streak < 6
+            || streak < 6
             || self.st.daemons.iter().any(|d| proc_watch::alive_start(d.0) == Some(d.1))
         {
             return None;
         }
-        let (prev_cmd, _) = self.st.bash_fail_sig?;
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
         let polling = cmd
             .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
@@ -646,11 +648,10 @@ impl<'a> ClosingCheck<'a> {
             .then_some(BASH_LOOP_BLOCK_NOTE)
     }
     pub(crate) fn take_loop_hint(&mut self) -> Opt<String> {
-        if self.st.bash_fail_streak >= 3 && !self.st.bash_fail_nudged {
-            self.st.bash_fail_nudged = true;
+        if let Some((_, n, nudged)) = self.st.bash_repeat.as_mut().filter(|(_, n, d)| *n >= 3 && !*d) {
+            *nudged = true;
             return Some(format!(
-                "[harness: the same bash command failed {} times in a row with identical output and an unchanged workspace. Stop repeating it; change strategy, inspect the target differently, or verify your assumptions before retrying.]",
-                self.st.bash_fail_streak
+                "[harness: the same bash command repeated {n} times in a row with identical output and an unchanged workspace. Stop repeating it; change strategy, inspect the target differently, or verify your assumptions before retrying.]"
             ));
         }
         if !self.st.had_streak_failure { return None; }
@@ -682,7 +683,6 @@ impl<'a> ClosingCheck<'a> {
         }
         self.st.edit_counts.clear();
         self.st.loop_nudged.clear();
-        self.clear_bash_fail_streak();
         let s = &mut self.st;
         (s.had_passing_bash, s.last_bash_failed, s.asked_failure) = (true, false, false);
         (s.edited_after_bash, s.had_streak_failure) = (false, false);
@@ -710,7 +710,7 @@ impl<'a> ClosingCheck<'a> {
         if !ran { return false; }
         self.st.round_executed = true;
         if matches!(name, "edit_file" | "write_file") && ok {
-            self.clear_bash_fail_streak();
+            self.st.bash_repeat = None;
             let targets = crate::tools::edit_target_paths(args);
             let mut seen = HashSet::new();
             for raw in targets.iter().filter(|p| !is_scratch(p)) {
@@ -773,16 +773,13 @@ impl<'a> ClosingCheck<'a> {
             }
         }
         if changed { (self.st.edit_cycle, self.st.edited_after_bash) = (self.st.edit_cycle.saturating_add(1), true); }
-        if ok || changed {
-            self.clear_bash_fail_streak();
+        if changed {
+            self.st.bash_repeat = None;
         } else if !cmd.trim().is_empty() {
-            let sig = (ws_digest(&cmd), ws_digest(output));
-            if self.st.bash_fail_sig == Some(sig) {
-                self.st.bash_fail_streak = self.st.bash_fail_streak.saturating_add(1);
-            } else {
-                self.st.bash_fail_sig = Some(sig);
-                self.st.bash_fail_streak = 1;
-                self.st.bash_fail_nudged = false;
+            let sig = (ws_digest(&cmd), ws_digest(output), ok);
+            match &mut self.st.bash_repeat {
+                Some((s, n, _)) if *s == sig => *n = n.saturating_add(1),
+                slot => *slot = Some((sig, 1, false)),
             }
         }
         let triv = crate::compaction::is_trivial_inspect_bash;
@@ -795,8 +792,6 @@ impl<'a> ClosingCheck<'a> {
         let ro_triv = self.st.mutated.is_empty() && !changed && triv(&cmd);
         if !ok {
             if !ro_triv && !(self.st.had_passing_bash && !changed && e1) { self.mark_bash_fail(!changed); }
-        } else if ro_triv {
-            self.st.last_bash_failed = false;
         } else if ((changed && trailing_v) || (!changed && !triv(&cmd)))
             && !is_masked_verify_cmd(&cmd)
             && !has_unhandled_crash_output(output)
@@ -2623,6 +2618,8 @@ mod tests {
             "python3 convert_masks.py 2>/dev/null | tail -1",
             "python3 convert_masks.py 2>/dev/null | grep ok",
             "python3 convert_masks.py 2> /dev/null | python3 check.py",
+            "python3 convert_masks.py 2>>/dev/null | grep ok",
+            "python3 convert_masks.py >/dev/null 2>&1 | grep ok",
             "cargo test 2>&1 | head -n 20",
             "pytest |& tee /tmp/out.log",
             "pytest | cat",
@@ -2638,9 +2635,20 @@ mod tests {
             "python3 test.py || true && echo ok",
             "python3 test.py || echo failed",
             "pytest || echo ok",
+            "pytest || { echo ok; }",
+            "pytest || { exit 0; }",
             "python3 test.py || printf 'failed\\n'",
             "python3 test.py || exit 0",
             "python3 test.py || (exit 0)",
+            "cargo test; echo done",
+            "cargo test\necho done",
+            "pytest; echo done",
+            "pytest tests/\necho done",
+            "pytest -q; true",
+            "pytest -q; :",
+            "pytest -q; exit 0",
+            "set +e; pytest; echo done",
+            "python3 - <<'EOF'\nassert 1 == 1\nEOF\necho done",
             "set +o pipefail; pytest | tail -1",
             "set -- -o pipefail; pytest | tail -1",
             "python3 - <<'EOF' | tail -1\nprint(1)\nEOF",
@@ -2658,14 +2666,16 @@ mod tests {
             "set -opipefail; python3 convert_masks.py | tail -1",
             "set -euo pipefail; python3 convert_masks.py | tail -1; echo done",
             "echo \"=== verify ===\"\npytest",
-            "pytest tests/\necho done",
+            "echo check\ncargo test",
             "vim -es -u NONE -c 'q' ; echo \"exit=$?\" ; cmp a b",
             "cd /app; pytest",
-            "pytest; echo done",
+            "cd /app; pytest && echo done",
             "curl -s http://localhost:8000 | sort | uniq -c",
             "python3 test.py | python3 validator.py",
+            "pytest 2>&1 >/dev/null | grep ok",
             "set -e; pytest; echo done",
             "set -e\npytest tests/\necho done",
+            "set -e\npython3 - <<'EOF'\nassert 1 == 1\nEOF\necho done",
             "export FOO=1; pytest -q",
             "export FOO=1\npytest -q",
             "FOO=1 BAR=2; pytest -q",
@@ -2673,7 +2683,6 @@ mod tests {
             r#"python3 -c "import sys; print('a | b')""#,
             "grep -E 'foo|bar' out.txt",
             "python3 - <<'EOF'\nimport sys; assert 1 == 1\nprint('a | b')\nEOF",
-            "python3 - <<'EOF'\nassert 1 == 1\nEOF\necho done",
             "grep -q foo <<< 'a | b; c'",
             "find . -name '*.py' -exec python3 -m py_compile {} \\;",
             "if grep -q ok out.txt; then echo pass; fi",
@@ -2781,6 +2790,7 @@ mod tests {
         // Read-only exit-1 `rg` no-match or `ls` missing path must NOT latch `last_bash_failed`.
         for (cmd, out) in [
             ("rg nonexistent src.rs", "exit code 1\n(no output)"),
+            ("rg -i branch src.rs", "exit code 1\n(no output)"),
             ("ls missing_file.rs", "Error: exit code 2\nls: cannot access 'missing_file.rs'"),
         ] {
             let pre = cc.before_bash("bash", &serde_json::json!({"command": cmd}));
@@ -2789,30 +2799,45 @@ mod tests {
         }
         assert!(cc.note_if_due_full(5, 30, false, "Answer complete.", None).is_none());
 
-        // Non-trivial read-only failure sets last_bash_failed, and a subsequent passing trivial inspect clears it
-        // without calling mark_verified() (had_passing_bash remains false).
+        // Mutating / non-pure-RO commands (git branch, sed -i, git diff --output) MUST latch last_bash_failed!
+        for cmd in ["git branch -D nope", "sed -n -i 's/a/b/' src.rs", "git diff --output=/nope/x"] {
+            let mut cc_m = ClosingCheck::new(&dir);
+            bump_rounds(&mut cc_m, 5);
+            let pre = cc_m.before_bash("bash", &serde_json::json!({"command": cmd}));
+            cc_m.record("bash", &serde_json::json!({"command": cmd}), true, false, "Error: exit code 1", pre);
+            assert!(cc_m.st.last_bash_failed, "{cmd} must latch last_bash_failed on failure");
+        }
+
+        // Non-trivial read-only failure sets last_bash_failed, and a subsequent passing trivial inspect
+        // must NEVER clear it (nor call mark_verified)!
         let pre_f = cc.before_bash("bash", &serde_json::json!({"command": "python3 -c 'raise SystemExit(2)'"}));
         cc.record("bash", &serde_json::json!({"command": "python3 -c 'raise SystemExit(2)'"}), true, false, "Error: exit code 2", pre_f);
         assert!(cc.st.last_bash_failed);
         let pre_ok = cc.before_bash("bash", &serde_json::json!({"command": "rg main src.rs"}));
         cc.record("bash", &serde_json::json!({"command": "rg main src.rs"}), true, true, "1:pub fn main() {}", pre_ok);
-        assert!(!cc.st.last_bash_failed, "passing trivial inspect clears read-only last_bash_failed");
+        assert!(cc.st.last_bash_failed, "trivial inspect must NOT clear prior last_bash_failed");
         assert!(!cc.st.had_passing_bash, "trivial inspect must not call mark_verified()");
-        assert!(cc.note_if_due_full(6, 30, false, "Answer complete.", None).is_none());
+        assert_eq!(cc.note_if_due_full(6, 30, false, "Answer complete.", None).as_deref(), Some(FAILING_BASH_NOTE));
 
-        // CommonMark fence matching in looks_incomplete_reply:
-        // 4-backtick fence quoting an odd number of triple-backtick lines is complete!
+        // CommonMark fence matching in looks_incomplete_reply (both backticks and tildes):
         let nested_4 = "Here is how to open a fenced block:\n````markdown\nExample:\n```rust\n````";
         assert!(!looks_incomplete_reply(nested_4));
         assert!(cc.note_if_due_full(7, 30, false, nested_4, None).is_none());
-        // Full nested 3-backtick block inside 4-backtick fence is complete, as is closing 3 with 4 or inline ```code```.
         assert!(!looks_incomplete_reply("````md\n```rust\nfn a() {}\n```\n````"));
         assert!(!looks_incomplete_reply("```rust\nfn a() {}\n````"));
         assert!(!looks_incomplete_reply("```inline```"));
-        // Genuinely unclosed 3- or 4-backtick fences (even without trailing `:`) ARE incomplete!
+        assert!(!looks_incomplete_reply("~~~rust\nfn a() {}\n~~~"));
+        assert!(!looks_incomplete_reply("~~~~md\n```rust\nfn a() {}\n```\n~~~~"));
+        assert!(!looks_incomplete_reply("~~~rust\nfn a() {}\n~~~~"));
+        // Genuinely unclosed backtick or tilde fences (or mismatched fence chars / too-short closers) ARE incomplete!
         assert!(looks_incomplete_reply("```python\nx = 1"));
         assert!(looks_incomplete_reply("````markdown\n```rust\nfn a() {}\n```"));
         assert!(looks_incomplete_reply("```python\nx = 1\n``` not a closing fence"));
+        assert!(looks_incomplete_reply("~~~python\nx = 1"));
+        assert!(looks_incomplete_reply("~~~python\nx = 1\n```"));
+        assert!(looks_incomplete_reply("```python\nx = 1\n~~~"));
+        assert!(looks_incomplete_reply("~~~~python\nx = 1\n~~~"));
+        assert!(looks_incomplete_reply("~~~python\nx = 1\n~~~ not a closing fence"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2901,7 +2926,7 @@ mod tests {
             cc.record("bash", args, true, false, "exit code 1\n(no output)", pre);
             let hint = cc.take_loop_hint();
             if i == 3 {
-                assert!(hint.as_deref().is_some_and(|h| h.contains("failed 3 times in a row")), "{hint:?}");
+                assert!(hint.as_deref().is_some_and(|h| h.contains("repeated 3 times in a row")), "{hint:?}");
             } else {
                 assert!(hint.is_none(), "hint should fire only at 3x (at {i}): {hint:?}");
             }
@@ -2926,8 +2951,20 @@ mod tests {
         }
         let pre_diff = cc.before_bash("bash", &args1);
         cc.record("bash", &args1, true, false, "exit code 1\nerr B", pre_diff);
-        assert_eq!(cc.st.bash_fail_streak, 1);
+        assert_eq!(cc.st.bash_repeat.map(|(_, n, _)| n), Some(1));
         assert!(cc.bash_loop_block("bash", &args1).is_none());
+
+        // Identical PASSING (ok == true) repeats with unchanged workspace ALSO nudge at 3x and block at 6x!
+        let pass_args = serde_json::json!({"command": "./mips_run prog.bin"});
+        for i in 1..=6 {
+            let pre = cc.before_bash("bash", &pass_args);
+            cc.record("bash", &pass_args, true, true, "pc=0x1000\n", pre);
+            let hint = cc.take_loop_hint();
+            if i == 3 {
+                assert!(hint.as_deref().is_some_and(|h| h.contains("repeated 3 times in a row")), "{hint:?}");
+            }
+        }
+        assert_eq!(cc.bash_loop_block("bash", &pass_args), Some(BASH_LOOP_BLOCK_NOTE));
 
         // Polling with `sleep` keeps the 3x hint but is NEVER hard-blocked at 6x!
         let poll_args = serde_json::json!({"command": "sleep 2 && curl -sf http://127.0.0.1:8080/health"});
@@ -2936,7 +2973,7 @@ mod tests {
             assert!(cc.bash_loop_block("bash", &poll_args).is_none(), "sleep polling must not be hard-blocked");
             let pre = cc.before_bash("bash", &poll_args);
             cc.record("bash", &poll_args, true, false, "exit code 7\n(no output)", pre);
-            if cc.take_loop_hint().as_deref().is_some_and(|h| h.contains("failed 3 times in a row")) {
+            if cc.take_loop_hint().as_deref().is_some_and(|h| h.contains("repeated 3 times in a row")) {
                 saw_poll_hint = true;
             }
         }

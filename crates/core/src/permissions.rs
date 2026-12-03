@@ -323,7 +323,7 @@ impl Permissions {
                 if !haystacks.iter().any(|arg| match arg {
                     RuleArgument::Text(text) => re.is_match(text),
                     RuleArgument::RelativePath(path) => {
-                        (tool != "grep" || rule.effect != Effect::Allow) && path_re.is_match(path)
+                        (!matches!(tool, "grep" | "glob") || rule.effect != Effect::Allow) && path_re.is_match(path)
                     }
                     RuleArgument::AbsolutePath(path) => rule.effect == Effect::Deny && path_re.is_match(path),
                     RuleArgument::OriginalPath(path) => rule.effect != Effect::Allow && re.is_match(path),
@@ -544,7 +544,7 @@ fn load_file(path: &Path) -> FileLoad {
             Some(pat) => match Regex::new(pat).and_then(|re| {
                 // A case variant can name the same target on a case-insensitive volume.
                 let deny_path = effect == Effect::Deny
-                    && matches!(tool.as_str(), "read_file" | "write_file" | "edit_file" | "list_dir" | "grep");
+                    && matches!(tool.as_str(), "read_file" | "write_file" | "edit_file" | "list_dir" | "grep" | "glob");
                 let path_re = deny_path.then(|| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?;
                 Ok((Some(re), path_re))
             }) {
@@ -622,12 +622,11 @@ fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
     match tool {
         "bash" => vec![RuleArgument::Text(arg("command"))],
         "write_file" | "edit_file" | "read_file" | "list_dir" => resolved(arg("path")),
-        "grep" => {
+        "grep" | "glob" => {
             let mut arguments = resolved(arg("path"));
             arguments.push(RuleArgument::Text(arg("pattern")));
             arguments
         }
-        "glob" => vec![RuleArgument::Text(arg("pattern"))],
         _ => vec![RuleArgument::Text(serde_json::to_string(args).unwrap_or_default())],
     }
 }
@@ -636,6 +635,37 @@ fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn glob_permission_rules_check_both_path_and_pattern() {
+        let root = tempfile_dir();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let write_policy = |toml: &str| {
+            let f = root.join("rules.toml");
+            std::fs::write(&f, toml).unwrap();
+            let FileLoad::Ok(rules, _) = load_file(&f) else { panic!("rules failed to load") };
+            Permissions { rules, project_root: root.clone(), ..Default::default() }
+        };
+        let deny_pol = write_policy(
+            "[[rules]]\neffect = \"allow\"\ntool = \"glob\"\narg_regex = '^\\.$'\n\
+             [[rules]]\neffect = \"deny\"\ntool = \"glob\"\narg_regex = 'secrets'\n",
+        );
+        for path in ["secrets", "./secrets/", "src/../secrets", "SECRETS"] {
+            assert!(
+                matches!(deny_pol.evaluate("glob", &json!({"pattern": "**/*", "path": path})), PermissionDecision::Deny { .. }),
+                "deny rule on glob must block path={path}"
+            );
+        }
+        assert!(matches!(deny_pol.evaluate("glob", &json!({"pattern": "secrets/**"})), PermissionDecision::Deny { .. }));
+        assert_eq!(deny_pol.evaluate("glob", &json!({"pattern": "**/*.rs", "path": "src"})), PermissionDecision::Default);
+
+        let ask_pol = write_policy("[[rules]]\neffect = \"ask\"\ntool = \"glob\"\narg_regex = 'secrets'\n");
+        assert_eq!(ask_pol.evaluate("glob", &json!({"pattern": "**/*", "path": "secrets"})), PermissionDecision::Ask);
+        assert_eq!(ask_pol.evaluate("glob", &json!({"pattern": "secrets/*"})), PermissionDecision::Ask);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn non_file_permissions_fail_closed() {

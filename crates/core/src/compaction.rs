@@ -871,26 +871,31 @@ fn push_unique(xs: &mut Vec<String>, item: String, cap: usize) {
     }
 }
 pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
-    const INS: &str = "ls|stat|cat|head|tail|wc|pwd|echo|printf|find|nl|less|more";
+    const INS: &str = "ls|stat|cat|head|tail|wc|pwd|echo|printf|find|nl|less|more|file|which";
+    const F_WR: &str = "-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls";
     let t = cmd.trim();
     if t.is_empty() || t.contains("$(") || t.contains('`') || t.contains("<<") || t.contains('>') {
         return false;
     }
     let id = |k: &str| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     let env = |w: &&str| matches!(*w, "env" | "command") || w.split_once('=').is_some_and(|(k, _)| id(k));
-    let segs: Vec<&str> = t.split([';', '\n', '|', '&']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')).collect();
-    !segs.is_empty()
-        && segs.into_iter().all(|seg| {
-            let mut ws = seg.split_whitespace().skip_while(env);
-            match ws.next().map(|x| x.rsplit('/').next().unwrap_or(x)) {
-                Some("git") => ws.find(|w| !w.starts_with('-')).is_some_and(|s| matches!(s, "status" | "diff" | "log" | "show" | "branch")),
-                Some("find") => !ws.any(|w| matches!(w, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")),
-                Some("sed") => ws.any(|w| matches!(w, "-n" | "--quiet" | "--silent")),
-                Some("grep" | "rg") => !ws.any(|w| matches!(w, "-q" | "--quiet" | "--silent")),
-                Some(p) => INS.split('|').any(|i| i == p),
-                None => false,
-            }
-        })
+    let has = |r: &[&str], p: &str| r.iter().any(|w| p.split('|').any(|x| x == *w));
+    let out = |w: &&str| *w == "--output" || w.starts_with("--output=");
+    let ip = |w: &&str| w.strip_prefix('-').is_some_and(|f| f.starts_with("-in-place") || (!f.starts_with('-') && f.contains('i')));
+    let seg_ok = |seg: &str| {
+        let a: Vec<&str> = seg.split_whitespace().skip_while(env).collect();
+        let r = a.get(1..).unwrap_or(&[]);
+        match a.first().map(|x| x.rsplit('/').next().unwrap_or(x)) {
+            Some("git") => !r.iter().any(out) && r.iter().find(|w| !w.starts_with('-')).is_some_and(|s| has(&[*s], "status|diff|log|show|grep")),
+            Some("find") => !has(r, F_WR),
+            Some("sed") => has(r, "-n|--quiet|--silent") && !r.iter().any(ip),
+            Some("grep" | "egrep" | "fgrep" | "rg") => !has(r, "-q|--quiet|--silent"),
+            Some(p) => INS.split('|').any(|i| i == p),
+            None => false,
+        }
+    };
+    let mut segs = t.split([';', '\n', '|', '&']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'));
+    segs.next().is_some_and(seg_ok) && segs.all(seg_ok)
 }
 fn format_bash_outcome(cmd: &str, content: &str) -> String {
     const WRAP: &str = "exit code |killed by signal |[middle of output truncated|[start of output truncated|[output truncated|[… |[openmax:|[note:|[harness:|[checkpoint ";
@@ -5364,9 +5369,12 @@ pub(crate) mod tests {
             "ls -la",
             "cat src/main.rs | head -n 40",
             "git status --short && git diff --stat",
+            "git grep needle",
             "rg foo crates/core/src",
+            "rg -i branch crates/core/src",
             "FOO=1 sed -n '1,20p' a.txt",
             "find src -name '*.rs'",
+            "file a.txt && which sh",
         ] {
             assert!(
                 is_trivial_inspect_bash(trivial),
@@ -5379,8 +5387,15 @@ pub(crate) mod tests {
             "echo hi > out.txt",
             "cat <<EOF\nhi\nEOF",
             "find . -delete",
+            "find . -fprint /tmp/out",
             "sed -i 's/a/b/' a.txt",
+            "sed -n -i 's/a/b/' a.txt",
+            "sed -in 's/a/b/' a.txt",
+            "sed -n --in-place 's/a/b/' a.txt",
             "git commit -m x",
+            "git branch -D feat",
+            "git diff --output=/tmp/x.patch",
+            "git diff --output /tmp/x.patch",
             "echo $(cargo test)",
             "ls && cargo check",
             "grep -q one out.txt && echo '12 passed, 0 failed'",
