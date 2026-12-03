@@ -253,7 +253,7 @@ fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
 }
 
 /// First ask, reserve, room after a cut call or text (four times the ask, within the ceiling) and ceiling, each within what a `context`-token window leaves (`reply_limits`). The entry's `max_tokens`, the model's longest reply, is the ceiling, and the first ask only where under settings'; one chosen in settings is both, within the entry's. When `settings.max_tokens` is at its default, Low, Medium, High, XHigh, and Max start at `SOFT_CHECKPOINT_FIRST_ASK_CAP` (4,096) within the ceiling while `reply_reserve` keeps the default fallback floor.
-/// With neither, the ceiling bounds a thought that never ends: four times the default (or at least `THOUGHT_MAX_ASK` for Low..Max effort so cuts escalate `4,096 -> 16,384 -> 32,768`), or on a vendor's own server a quarter of the window if larger (setup's cap on a maximum a catalog reports).
+/// With neither, the ceiling bounds a thought that never ends: four times the default (or at least `THOUGHT_MAX_ASK` for Low..Max effort so cuts escalate `4,096 -> 8,192 -> 16,384 -> 32,768`), or on a vendor's own server a quarter of the window if larger (setup's cap on a maximum a catalog reports).
 fn reply_asks(
     context: usize,
     settings: &Settings,

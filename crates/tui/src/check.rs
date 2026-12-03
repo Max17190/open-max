@@ -3380,18 +3380,21 @@ async fn run_inner(
     };
     if !crate::signalled() {
         if let Some(sid) = cid.as_deref().filter(|s| !core.is_running(s)) {
-            let msgs = sessions::load_messages(&core, sid)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let cmds = collect_checker_commands(&read_events(&core, sid));
-            if needs_checker_verdict_turn(&msgs, &cmds) {
-                rec["checker_verdict_followup"] = json!(true);
-                let verdict_prompt = format_verdict_followup_prompt(&cmds);
-                let verdict_budget = budget.clamp(CHECKER_MIN_TOKENS, CHECKER_BRAKE_FLOOR);
-                let _g = SettingsGuard::enter(&core, CHECK_VERDICT_ROUNDS, verdict_budget, eff);
-                let cfg = turn(&args, verdict_prompt, Some(sid.to_string()), true);
-                run_session(&core, &mut rx, &cfg, None).await;
+            let (c, s) = (core.clone(), sid.to_string());
+            let loaded = crate::until_stopped(args.quit.notified(), &mut None, move || {
+                let msgs = sessions::load_messages(&c, &s).ok().flatten().unwrap_or_default();
+                let cmds = collect_checker_commands(&read_events(&c, &s));
+                (msgs, cmds)
+            }).await;
+            if let Some((msgs, cmds)) = loaded.filter(|_| !crate::signalled()) {
+                if needs_checker_verdict_turn(&msgs, &cmds) {
+                    rec["checker_verdict_followup"] = json!(true);
+                    let verdict_prompt = format_verdict_followup_prompt(&cmds);
+                    let verdict_budget = budget.clamp(CHECKER_MIN_TOKENS, CHECKER_BRAKE_FLOOR);
+                    let _g = SettingsGuard::enter(&core, CHECK_VERDICT_ROUNDS, verdict_budget, eff);
+                    let cfg = turn(&args, verdict_prompt, Some(sid.to_string()), true);
+                    run_session(&core, &mut rx, &cfg, None).await;
+                }
             }
         }
     }
@@ -3428,17 +3431,20 @@ async fn run_inner(
         return finish(code, Some(&rec));
     }
 
-    let (mut verified, mut verdicts) = cid.as_deref().map_or_else(Default::default, |sid| {
-        let msgs = sessions::load_messages(&core, sid)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let reply = extract_checker_reply(&msgs);
-        verify_objections(
-            &parse_cmd_objections(&reply),
-            &collect_checker_commands(&read_events(&core, sid)),
-        )
-    });
+    let (mut verified, mut verdicts) = match cid.as_deref() {
+        None => Default::default(),
+        Some(sid) => {
+            let (c, s) = (core.clone(), sid.to_string());
+            match crate::until_stopped(args.quit.notified(), &mut None, move || {
+                let msgs = sessions::load_messages(&c, &s).ok().flatten().unwrap_or_default();
+                let reply = extract_checker_reply(&msgs);
+                verify_objections(&parse_cmd_objections(&reply), &collect_checker_commands(&read_events(&c, &s)))
+            }).await {
+                Some(v) if !crate::signalled() => v,
+                _ => return finish(code, Some(&rec)),
+            }
+        }
+    };
     if !fixed.is_empty() && !verified.is_empty() {
         let mut confirmed = Vec::new();
         for (mut cmd, reason) in verified {

@@ -25,13 +25,15 @@ set -eu
 target=$1
 binary=$2
 
+# Measured on CI Release build at v2026.12.8 (after image codecs + Apex core features);
+# Apex v4.2 trims ~50 KB further by purging dead critic.rs while keeping 10% headroom.
 case "$target" in
-  aarch64-apple-darwin)       measured=7513472 ;;
-  x86_64-apple-darwin)        measured=7606280 ;;
-  aarch64-unknown-linux-gnu)  measured=6748552 ;;
-  x86_64-unknown-linux-gnu)   measured=7570512 ;;
-  aarch64-unknown-linux-musl) measured=6530928 ;;
-  x86_64-unknown-linux-musl)  measured=7694768 ;;
+  aarch64-apple-darwin)       measured=8318336 ;;
+  x86_64-apple-darwin)        measured=8876504 ;;
+  aarch64-unknown-linux-gnu)  measured=8480536 ;;
+  x86_64-unknown-linux-gnu)   measured=9487896 ;;
+  aarch64-unknown-linux-musl) measured=8246528 ;;
+  x86_64-unknown-linux-musl)  measured=9623344 ;;
   *)
     echo "error: no size budget for $target; add its measured size to $0" >&2
     exit 1
