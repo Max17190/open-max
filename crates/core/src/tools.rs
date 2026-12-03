@@ -37,6 +37,7 @@ const GREP_BLOCK_MAX_LINES: usize = 35;
 const MAX_READ_BYTES: usize = 16_384;
 const MAX_BATCH_READ_BYTES: usize = 24_576;
 const MAX_LARGE_WINDOW_READ_BYTES: usize = 24_576;
+const LARGE_WINDOW_BATCH_READ_BYTES: usize = 49_152;
 const LARGE_WINDOW_READ_THRESHOLD: usize = 128_000;
 const MAX_DIR_ENTRIES: usize = 200;
 const MAX_LIST_DIR_BYTES: usize = 8 * 1024;
@@ -88,7 +89,8 @@ impl OutputCaps {
     }
 
     pub(crate) fn batch_read_bytes(self) -> usize {
-        self.explicit_output_bytes.map_or(MAX_BATCH_READ_BYTES, |b| b.min(MAX_BATCH_READ_BYTES))
+        let cap = if self.large_window { LARGE_WINDOW_BATCH_READ_BYTES } else { MAX_BATCH_READ_BYTES };
+        self.explicit_output_bytes.map_or(cap, |b| b.min(cap))
     }
 
     pub(crate) fn default_read_lines(self) -> usize {
@@ -491,8 +493,8 @@ pub(crate) const BASH_DESCRIPTION: &str = "Cmd; bg ends with call, tmux keeps on
 /// of every tools array built after says it shows images. Off, the array is
 /// exactly `tool_schemas()`.
 pub static IMAGE_INPUT: AtomicBool = AtomicBool::new(false);
-pub(crate) const READ_FILE_DESCRIPTION: &str = "Read 1-based; ranges, files[].";
-pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read 1-based; ranges, files[]. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
+pub(crate) const READ_FILE_DESCRIPTION: &str = "Read 1-based; batch via files:[{path,ranges}].";
+pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read 1-based; batch via files:[{path,ranges}]. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
 
 /// Keys included in the compact approval card detail preview.
 pub(crate) const APPROVAL_DETAIL_KEYS: &[&str] = &[
@@ -522,7 +524,7 @@ pub fn tool_schemas() -> &'static Value {
                 }}},
             }), &[]),
             t("write_file", "prefer edit_file; verify.", json!({"path": s(), "content": s(), "verify": s()}), &[]),
-            t("edit_file", "Edit (text|rev+lines), patch (unified|*** Begin Patch), files[].content; verify.", json!({
+            t("edit_file", "text|rev+lines, patch (unified|*** Begin Patch), files[].content; verify.", json!({
                 "path": s(), "rev": s(), "patch": s(),
                 "edits": {"type": "array", "items": {"type": "object", "properties": {
                     "old_string": s(), "new_string": s(), "lines": {"type": "array", "items": i()}, "replace_all": b(),
@@ -14399,6 +14401,69 @@ diff --git a/src/doc.txt b/src/doc.txt
         assert!(out_bytes.ok && out_bytes.images.len() == 2, "{}", out_bytes.output);
         assert_eq!(out_bytes.output.matches("shown to you as an image").count(), 2, "{}", out_bytes.output);
         assert_eq!(out_bytes.output.matches("[not shown: batch image limit]").count(), 1, "{}", out_bytes.output);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `OutputCaps::batch_read_bytes` stays at 24 KiB on unknown / `< 128k`
+    /// windows, expands to 48 KiB on `>= 128k` windows so batched multi-file
+    /// reads beat single-file headroom, and honors smaller `max_output_bytes`.
+    #[test]
+    fn batch_read_bytes_scales_on_large_windows_and_honors_explicit_cap() {
+        assert_eq!(MAX_BATCH_READ_BYTES, 24_576);
+        assert_eq!(LARGE_WINDOW_BATCH_READ_BYTES, 49_152);
+        let caps = |window| OutputCaps::from_settings(&crate::config::Settings::default(), window);
+        let (unknown, small32k, edge_below) = (caps(None), caps(Some(32_768)), caps(Some(127_999)));
+        let (large128k, large1m) = (caps(Some(128_000)), caps(Some(1_000_000)));
+        assert_eq!(OutputCaps::default().batch_read_bytes(), 24_576);
+        assert_eq!(unknown.batch_read_bytes(), 24_576);
+        assert_eq!(small32k.batch_read_bytes(), 24_576);
+        assert_eq!(edge_below.batch_read_bytes(), 24_576);
+        assert_eq!(large128k.batch_read_bytes(), 49_152);
+        assert_eq!(large1m.batch_read_bytes(), 49_152);
+
+        let set = |bytes, window| OutputCaps::from_settings(&crate::config::Settings { max_output_bytes: Some(bytes), ..Default::default() }, window);
+        assert_eq!(set(12_000, None).batch_read_bytes(), 12_000);
+        assert_eq!(set(30_000, None).batch_read_bytes(), MAX_BATCH_READ_BYTES);
+        assert_eq!(set(12_000, Some(128_000)).batch_read_bytes(), 12_000);
+        assert_eq!(set(32_000, Some(128_000)).batch_read_bytes(), 32_000);
+        assert_eq!(set(usize::MAX, Some(1_000_000)).batch_read_bytes(), LARGE_WINDOW_BATCH_READ_BYTES);
+
+        // 3 files x ~11 KB (~33 KB total): truncated on 32k window, read whole (>24 KB) on 128k window.
+        let root = temp_project();
+        let mut three = Vec::new();
+        for i in 1..=3 {
+            let rel = format!("docs/batch_{i}.txt");
+            let body: String = (1..=180).map(|n| format!("file{i} line {n:03} {}\n", "x".repeat(45))).collect();
+            std::fs::write(root.join(&rel), &body).unwrap();
+            three.push(json!({"path": rel}));
+        }
+        let args3 = json!({"files": three});
+        let cancel = CancelToken::default();
+        let on_small = super::read_file(&root, &args3, small32k, &cancel);
+        assert!(on_small.ok && on_small.output.len() <= MAX_BATCH_READ_BYTES + 1_024, "{}", on_small.output.len());
+        assert!(on_small.output.contains("output limit reached"), "small window must cap 33 KB batch: {}", on_small.output);
+
+        let on_large = super::read_file(&root, &args3, large128k, &cancel);
+        assert!(on_large.ok && on_large.output.len() > MAX_BATCH_READ_BYTES, "large window must read >24 KB: {}", on_large.output.len());
+        assert!(!on_large.output.contains("output limit reached") && !on_large.output.contains("batch output limit"), "{}", on_large.output);
+        for i in 1..=3 {
+            assert!(on_large.output.contains(&format!("180 file{i} line 180 ")), "missing tail of file {i}");
+        }
+
+        // 4 files x ~16 KB (~64 KB total) stays bounded near 48 KiB on 128k window and honors explicit 12 KB cap.
+        let mut four = Vec::new();
+        for i in 1..=4 {
+            let rel = format!("docs/huge_{i}.txt");
+            let body: String = (1..=260).map(|n| format!("huge{i} line {n:03} {}\n", "y".repeat(45))).collect();
+            std::fs::write(root.join(&rel), &body).unwrap();
+            four.push(json!({"path": rel}));
+        }
+        let args4 = json!({"files": four});
+        let capped48 = super::read_file(&root, &args4, large128k, &cancel);
+        assert!(capped48.ok && capped48.output.len() > MAX_BATCH_READ_BYTES && capped48.output.len() <= LARGE_WINDOW_BATCH_READ_BYTES + 1_024, "{}", capped48.output.len());
+        let capped12 = super::read_file(&root, &args4, set(12_000, Some(128_000)), &cancel);
+        assert!(capped12.ok && capped12.output.len() <= 12_000 + 1_024, "{}", capped12.output.len());
 
         let _ = std::fs::remove_dir_all(root);
     }
