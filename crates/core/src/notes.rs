@@ -2438,8 +2438,8 @@ mod tests {
         let changed = cc.record("bash", &serde_json::json!({"command": "mkdir -p a/b/c && echo ok > a/b/c/out.txt"}), true, true, "", pre);
         assert!(changed, "depth-3 deliverable must be tracked even with >64 existing files");
         assert!(cc.has_nongit_changes());
-        assert!(cc.st.mutated.contains_key(&dir.join("a/b/c/out.txt")));
-        assert!(!cc.st.mutated.contains_key(&dir.join("a/b/c/d/too_deep.txt")), "depth 4 stays outside <4 walk");
+        assert!(cc.st.mutated.contains_key(&cc.root_canon.join("a/b/c/out.txt")));
+        assert!(!cc.st.mutated.contains_key(&cc.root_canon.join("a/b/c/d/too_deep.txt")), "depth 4 stays outside <4 walk");
         let _ = fs::remove_dir_all(&dir);
     }
 
