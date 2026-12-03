@@ -3304,14 +3304,20 @@ async fn run_inner(
         "second_look_ran": false, "second_look_skipped_clean": false, "second_look_handback": false, "second_look_objections": 0,
     });
     let mut clean = evaluate_clean_skip(&read_events(&core, &author), !touched.is_empty());
-    if !clean.compaction_reset
-        && (sessions::last_compaction(&core, &author).is_some()
-            || sessions::load_messages(&core, &author)
-                .ok()
-                .flatten()
-                .is_some_and(|ms| ms.iter().any(has_compaction_milestone)))
-    {
-        clean.compaction_reset = true;
+    if !clean.compaction_reset && args.check_options.effort.is_none() && clean.can_skip() {
+        let (c, a) = (core.clone(), author.clone());
+        let check_compacted = move || {
+            sessions::last_compaction(&c, &a).is_some()
+                || sessions::load_messages(&c, &a)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ms| ms.iter().any(has_compaction_milestone))
+        };
+        match crate::until_stopped(args.quit.notified(), &mut None, check_compacted).await {
+            Some(true) if !crate::signalled() => clean.compaction_reset = true,
+            Some(false) if !crate::signalled() => {}
+            _ => return finish(code, None),
+        }
     }
     if args.check_options.effort.is_none() && clean.can_skip() {
         rec["skipped"] = json!("clean_verified");
