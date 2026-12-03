@@ -53,8 +53,8 @@ const VENDOR: &str = ".git node_modules .venv venv __pycache__ target .pnpm-stor
 const MUTATE: &str = "rm mv cp mkdir touch chmod chown ln tee patch";
 const PASSIVE: &str =
     "ls pwd cat head tail echo printf wc stat file which whoami id date true cd tree find";
-const PIPE_FEEDER: &str = "echo printf cat head tail seq";
-const LOOKUP_PROBE: &str = "grep egrep fgrep rg pgrep test [ diff";
+const PIPE_FEEDER: &str = "echo printf";
+const LOOKUP_PROBE: &str = "grep egrep fgrep rg pgrep";
 
 fn has_word(list: &str, w: &str) -> bool {
     list.split(' ').any(|x| x == w)
@@ -1029,7 +1029,7 @@ fn is_set_segment(seg: &str) -> bool {
         return false;
     }
     let tokens = stage_command_tokens(stages[0]);
-    stage_cmd_and_args(&tokens).0 == "set"
+    tokens.first().copied() == Some("set")
 }
 
 fn apply_set_options(args: &[&str], errexit: &mut bool, pipefail: &mut bool) {
@@ -1089,10 +1089,9 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
         || stripped.contains("$(")
         || stripped.contains('`');
 
-    // Reject unquoted fallbacks (`||`), unguarded separators (`;`), subshells/substitutions,
-    // and backgrounding (`&`) that can mask an earlier failing verification command's exit status.
+    // Reject unquoted fallbacks (`||`), subshells/substitutions, and backgrounding (`&`)
+    // that can mask an earlier failing verification command's exit status.
     if stripped.contains("||")
-        || stripped.contains(';')
         || stripped.contains("$(")
         || stripped.contains('`')
         || stripped.contains('(')
@@ -1123,7 +1122,26 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
 
     for (line_idx, line) in lines.iter().enumerate() {
         let is_last_line = line_idx + 1 == lines.len();
-        let segs: Vec<&str> = line.split("&&").map(str::trim).collect();
+        // Semicolons are rejected unless every `;`-terminated prefix is a pure, non-mutating
+        // `set` builtin (e.g. `set -o pipefail; cat input.in | python3 solve.py`).
+        let semi_parts: Vec<&str> = line.split(';').map(str::trim).collect();
+        let Some((&tail, leading)) = semi_parts.split_last() else {
+            return BashEffect {
+                mutated,
+                verified_after_last_mutation: false,
+            };
+        };
+        for &part in leading {
+            if part.contains("&&") || !is_set_segment(part) || is_stage_mutating(part) {
+                return BashEffect {
+                    mutated,
+                    verified_after_last_mutation: false,
+                };
+            }
+            let tokens = stage_command_tokens(part);
+            apply_set_options(stage_cmd_and_args(&tokens).1, &mut errexit, &mut pipefail);
+        }
+        let segs: Vec<&str> = tail.split("&&").map(str::trim).collect();
         let all_set = segs.iter().all(|s| is_set_segment(s));
         // Under bash `set -e`, `a && b` on a non-final line suppresses errexit when `a` fails,
         // and any non-final command without `set -e` can fail silently before later lines run.
@@ -1190,6 +1208,9 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
                     };
                 };
                 let feeders_ok = upstream.iter().all(|st| {
+                    if st.contains('<') {
+                        return false;
+                    }
                     let t = stage_command_tokens(st);
                     has_word(PIPE_FEEDER, stage_cmd_and_args(&t).0)
                 });
@@ -1221,6 +1242,43 @@ fn is_unmasked_verification_bash(cmd: &str) -> bool {
     analyze_bash_command(cmd).verified_after_last_mutation
 }
 
+fn is_assertion_search_args(base: &str, args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let w = args[i];
+        if w == "--" {
+            break;
+        }
+        if base != "pgrep"
+            && matches!(
+                w,
+                "-e" | "-f" | "-m" | "-A" | "-B" | "-C" | "--regexp" | "--file"
+            )
+        {
+            i += 2;
+            continue;
+        }
+        if matches!(
+            w,
+            "--quiet" | "--silent" | "--files-with-matches" | "--files-without-match"
+        ) {
+            return true;
+        }
+        if let Some(short) = w.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            let flags: &[char] = if base == "pgrep" {
+                &['q']
+            } else {
+                &['q', 'l', 'L']
+            };
+            if short.contains(flags) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_passive_lookup_bash(cmd: &str) -> bool {
     let Some(stripped) = strip_shell_literals(cmd) else {
         return false;
@@ -1235,8 +1293,11 @@ fn is_passive_lookup_bash(cmd: &str) -> bool {
     let mut has_probe = false;
     for st in stages {
         let tokens = stage_command_tokens(st);
-        let (base, _) = stage_cmd_and_args(&tokens);
+        let (base, args) = stage_cmd_and_args(&tokens);
         if has_word(LOOKUP_PROBE, base) {
+            if is_assertion_search_args(base, args) {
+                return false;
+            }
             has_probe = true;
         } else if !is_passive_stage(&tokens) && base != "set" {
             return false;
@@ -3755,13 +3816,14 @@ mod tests {
         assert!(is_unmasked_verification_bash(tmp_script));
         assert!(!is_unmasked_verification_bash("cat > /tmp/check.py <<'EOF'\nassert 1 == 1\nEOF"));
 
-        // 6. Passive data-feeding pipes & here-strings into active verification binaries.
+        // 6. Pure literal data-feeding pipes, pipefailed file feeders, & here-strings into active binaries.
         for valid_pipe in [
             "echo '(+ 7 8)' | python3 interp.py",
             "printf '1\\n2\\n' | ./solver",
-            "cat sample.in | python3 solve.py",
-            "head -n 10 data.csv | python3 validate.py",
-            "tail -n 5 data.csv | python3 validate.py",
+            "set -o pipefail; cat input.in | python3 solve.py",
+            "set -o pipefail && cat sample.in | python3 solve.py",
+            "set -euo pipefail; head -n 10 data.csv | python3 validate.py",
+            "set -o pipefail && tail -n 5 data.csv | python3 validate.py",
             "python3 interp.py <<< '(+ 7 8)'",
             "set -o pipefail && echo '(+ 7 8)' | python3 interp.py | grep 15",
             "set -o pipefail && pytest 2>&1 | tee /tmp/test.log",
@@ -3851,15 +3913,12 @@ mod tests {
         ]);
         assert!(evaluate_clean_skip(&with_read_miss, true).can_skip());
 
-        // 8b. Passive exit-1 lookup probes (`grep`/`rg`/`pgrep`/`test`/`diff`) after passing verify
-        // do not wipe `ver` or poison `unres`.
+        // 8b. Non-assertion exit-1 lookup probes (`grep`/`rg`/`pgrep` without `-q`/`-l`) after
+        // passing verify do not wipe `ver` or poison `unres`.
         for probe in [
             "grep -rn \"TODO\" src/",
             "rg \"FIXME\" src/",
             "pgrep -f my_daemon",
-            "test -f /tmp/leftover.pid",
-            "[ -f /tmp/leftover.pid ]",
-            "diff -q a.txt b.txt",
         ] {
             let log = ev_lines(&[
                 json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
@@ -3915,6 +3974,97 @@ mod tests {
             json!({"type": "done", "stop_reason": "stop"}),
         ]);
         assert!(!evaluate_clean_skip(&verify_then_mutate, true).can_skip());
+    }
+
+    #[test]
+    fn clean_skip_rejects_unpipefailed_file_feeders_and_failed_assertions() {
+        // File/external feeder pipelines without `pipefail` can silently hide missing inputs.
+        for unpipefailed in [
+            "cat missing.in | python3 solve.py",
+            "head -n 10 data.csv | python3 validate.py",
+            "tail -n 5 data.csv | python3 validate.py",
+            "sed 's/a/b/' data.csv | python3 validate.py",
+            "awk '{print $1}' data.csv | python3 validate.py",
+            "jq '.[]' data.json | python3 validate.py",
+            "echo hi < missing.in | python3 solve.py",
+            "set -o pipefail; cargo test; echo done",
+            "set -o pipefail; set +o pipefail; cat input.in | python3 solve.py",
+            "set -e; cat missing.in | python3 solve.py",
+        ] {
+            assert!(
+                !is_unmasked_verification_bash(unpipefailed),
+                "un-pipefailed feeder / masked command must not verify: {unpipefailed}"
+            );
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "solve.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": unpipefailed}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": ""}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            assert!(
+                !evaluate_clean_skip(&log, true).can_skip(),
+                "un-pipefailed feeder must not allow clean-skip: {unpipefailed}"
+            );
+        }
+
+        // Enabling `pipefail` before file feeders counts as clean verification when exit 0.
+        for pipefailed in [
+            "set -o pipefail; cat input.in | python3 solve.py",
+            "set -euo pipefail; cat input.in | python3 solve.py",
+            "set -o pipefail && cat input.in | python3 solve.py",
+        ] {
+            assert!(
+                is_unmasked_verification_bash(pipefailed),
+                "pipefailed feeder must verify: {pipefailed}"
+            );
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "solve.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": pipefailed}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            assert!(
+                evaluate_clean_skip(&log, true).can_skip(),
+                "pipefailed feeder must allow clean-skip: {pipefailed}"
+            );
+        }
+
+        // Failed assertions exiting 1 after a passing test MUST clear verification and stay unresolved.
+        for failed_assert in [
+            "diff -q a b",
+            "diff -q expected.txt actual.txt",
+            "diff expected.txt actual.txt",
+            "cmp expected.bin actual.bin",
+            "test -f report.csv",
+            "[ -f report.csv ]",
+            "[[ -f report.csv ]]",
+            "grep -q expected report.csv",
+            "grep -iq expected report.csv",
+            "grep --quiet expected report.csv",
+            "grep --silent expected report.csv",
+            "grep -l expected report.csv",
+            "grep -L expected report.csv",
+            "rg -q expected report.csv",
+            "rg -l expected report.csv",
+            "pgrep -q my_daemon",
+        ] {
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
+                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": failed_assert}}),
+                json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1"}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            let audit = evaluate_clean_skip(&log, true);
+            assert!(
+                !audit.can_skip() && !audit.verified_after_last_edit && audit.unresolved_failure,
+                "failed exit-1 assertion must invalidate clean-skip: {failed_assert} -> {audit:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

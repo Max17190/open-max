@@ -10,6 +10,63 @@ use serde_json::{json, Value};
 const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
 const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
 
+static CRITIC_ENV_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+enum CriticLock {
+    Read(#[allow(dead_code)] tokio::sync::RwLockReadGuard<'static, ()>),
+    Write(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>),
+}
+
+struct CriticEnvGuard {
+    prev: Option<std::ffi::OsString>,
+    mutated: bool,
+    _lock: CriticLock,
+}
+
+impl CriticEnvGuard {
+    async fn off() -> Self {
+        let r = CRITIC_ENV_LOCK.read().await;
+        if std::env::var_os("OPENMAX_CRITIC").is_none() {
+            return Self {
+                prev: None,
+                mutated: false,
+                _lock: CriticLock::Read(r),
+            };
+        }
+        drop(r);
+        let w = CRITIC_ENV_LOCK.write().await;
+        let prev = std::env::var_os("OPENMAX_CRITIC");
+        std::env::remove_var("OPENMAX_CRITIC");
+        Self {
+            prev,
+            mutated: true,
+            _lock: CriticLock::Write(w),
+        }
+    }
+
+    async fn on() -> Self {
+        let w = CRITIC_ENV_LOCK.write().await;
+        let prev = std::env::var_os("OPENMAX_CRITIC");
+        std::env::set_var("OPENMAX_CRITIC", "1");
+        Self {
+            prev,
+            mutated: true,
+            _lock: CriticLock::Write(w),
+        }
+    }
+}
+
+impl Drop for CriticEnvGuard {
+    fn drop(&mut self) {
+        if self.mutated {
+            match &self.prev {
+                Some(v) => std::env::set_var("OPENMAX_CRITIC", v),
+                None => std::env::remove_var("OPENMAX_CRITIC"),
+            }
+        }
+    }
+}
+
 fn call(id: &str, name: &str, args: Value) -> Value {
     json!({
         "choices": [{
@@ -58,6 +115,7 @@ fn configure(data: &Path, project: &Path, url: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failing_bash_in_long_turn_triggers_closing_check_once() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-bash-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -75,7 +133,6 @@ async fn failing_bash_in_long_turn_triggers_closing_check_once() {
         text("initial stop"),
         call("c4", "bash", json!({ "command": "true" })),
         text("verified and done"),
-        text("VERDICT: PASS"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -91,8 +148,8 @@ async fn failing_bash_in_long_turn_triggers_closing_check_once() {
 
     assert_eq!(
         bodies.len(),
-        7,
-        "3 tool rounds, 1 intercepted stop, 1 fix round, 1 clean stop, 1 critic pass"
+        6,
+        "3 tool rounds, 1 intercepted stop, 1 fix round, 1 clean stop (critic opt-in off by default)"
     );
     let fifth: Value = serde_json::from_str(&bodies[4]).unwrap();
     let last_msg = fifth["messages"].as_array().unwrap().last().unwrap();
@@ -120,6 +177,7 @@ async fn failing_bash_in_long_turn_triggers_closing_check_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unverified_edit_after_bash_triggers_closing_check_once() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-edit-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -184,6 +242,7 @@ async fn unverified_edit_after_bash_triggers_closing_check_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn short_two_round_turn_and_meta_writes_never_trigger_closing_check() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-short-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -237,6 +296,7 @@ async fn short_two_round_turn_and_meta_writes_never_trigger_closing_check() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-probe-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -292,6 +352,7 @@ async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_failure_after_passing_bash_and_edit_after_failure_trigger_expected_notes() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-real-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -349,6 +410,7 @@ async fn real_failure_after_passing_bash_and_edit_after_failure_trigger_expected
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn purged_heuristic_coaching_notes_never_fire_on_repeated_reads_edits_or_failures() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-no-coaching-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -411,6 +473,7 @@ async fn purged_heuristic_coaching_notes_never_fire_on_repeated_reads_edits_or_f
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shallow_inspect_bash_after_edit_still_triggers_closing_check() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-cc-shallow-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -447,6 +510,7 @@ async fn shallow_inspect_bash_after_edit_still_triggers_closing_check() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverting_edit_to_verified_sha256_skips_closing_check() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-cc-revert-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -471,7 +535,6 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
             json!({ "path": "a.txt", "old_string": "v3", "new_string": "v2" }),
         ),
         text("reverted to verified state"),
-        text("VERDICT: PASS"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -484,16 +547,17 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
     let _ = std::fs::remove_dir_all(dir);
 
     assert_eq!(
-        reqs, 6,
-        "SHA-256 match with verified state skips closing check (4 rounds + stop + critic pass)"
+        reqs, 5,
+        "SHA-256 match with verified state skips closing check (4 rounds + stop, critic off by default)"
     );
     assert!(!events.iter().any(
-        |e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)
+        |e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE || text.starts_with("[critic:"))
     ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_verify_clears_it() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-m11-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -519,7 +583,6 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
         text("done without testing"),
         call("t1_4", "bash", json!({ "command": "true" })),
         text("verified t1"),
-        text("VERDICT: PASS"),
         // Turn 2
         call("t2_1", "read_file", json!({ "path": "a.txt" })),
         call(
@@ -563,8 +626,8 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
         )
     };
     assert_eq!(
-        reqs, 16,
-        "turn 1 (6 + 1 critic) + turn 2 (5) + turn 3 (4) = 16 requests"
+        reqs, 15,
+        "turn 1 (6) + turn 2 (5) + turn 3 (4) = 15 requests"
     );
     assert!(
         has_edit_note(&e1),
@@ -582,6 +645,7 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-read-dedup-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -752,6 +816,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_compaction_reread_returns_full_contents_again() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-read-compact-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -850,6 +915,7 @@ async fn post_compaction_reread_returns_full_contents_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn git_repo_bash_mutation_and_second_edit_cycle_trigger_closing_check_once_each() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-cc-git-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -904,6 +970,7 @@ async fn git_repo_bash_mutation_and_second_edit_cycle_trigger_closing_check_once
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dead_detached_background_daemon_triggers_closing_check_once() {
+    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-cc-daemon-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -969,6 +1036,7 @@ fn eight_clean_rounds() -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_critic_pass_runs_once_without_tools_and_zero_wakeups() {
+    let _env = CriticEnvGuard::on().await;
     let dir = std::env::temp_dir().join(format!("omx-critic-pass-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -1006,6 +1074,7 @@ async fn repro_critic_pass_runs_once_without_tools_and_zero_wakeups() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_critic_exit_zero_false_alarm_drops_without_waking_author() {
+    let _env = CriticEnvGuard::on().await;
     let dir = std::env::temp_dir().join(format!("omx-critic-fa-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -1033,6 +1102,7 @@ async fn repro_critic_exit_zero_false_alarm_drops_without_waking_author() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_critic_proven_bug_wakes_warm_author_once_and_never_reruns() {
+    let _env = CriticEnvGuard::on().await;
     let dir = std::env::temp_dir().join(format!("omx-critic-wake-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -1084,6 +1154,7 @@ async fn repro_critic_proven_bug_wakes_warm_author_once_and_never_reruns() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_critic_drops_length_cut_and_respects_permission_deny() {
+    let _env = CriticEnvGuard::on().await;
     // Part 1: critic hits max_tokens (`finish_reason: "length"`) -> immediate drop, 0 retries.
     let dir1 = std::env::temp_dir().join(format!("omx-critic-cut-{}", uuid::Uuid::new_v4()));
     let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
@@ -1134,6 +1205,7 @@ async fn repro_critic_drops_length_cut_and_respects_permission_deny() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_critic_preserves_newlines_in_wakeup_and_keeps_clean_stop_on_budget_exhaustion() {
+    let _env = CriticEnvGuard::on().await;
     // Part 1: multi-line heredoc repro command and output keep `\n` while sanitizing other controls.
     let dir1 = std::env::temp_dir().join(format!("omx-critic-nl-{}", uuid::Uuid::new_v4()));
     let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
@@ -1184,6 +1256,7 @@ async fn repro_critic_preserves_newlines_in_wakeup_and_keeps_clean_stop_on_budge
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_critic_v3_triggers_at_4_rounds_uses_16k_cap_packs_nongit_subdir_claim_and_stays_silent_readonly() {
+    let _env = CriticEnvGuard::on().await;
     // Part 1: 4-round non-git turn with >64 input files, bash subdir deliverable, 16,384 cap, markdown verdict.
     let dir = std::env::temp_dir().join(format!("omx-critic-v3-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
@@ -1256,6 +1329,7 @@ async fn repro_critic_v3_triggers_at_4_rounds_uses_16k_cap_packs_nongit_subdir_c
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_critic_retries_http_400_at_reply_reserve_and_remembers_author_refusal_clamp() {
+    let _env = CriticEnvGuard::on().await;
     let ok = |v: Value| (200u16, "application/json", v.to_string());
     let err400 = || (400u16, "application/json", r#"{"error":{"message":"max_tokens exceeds 8192"}}"#.to_string());
 
