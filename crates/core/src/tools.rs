@@ -222,35 +222,38 @@ fn with_canonical_path_key(args: &Value) -> Cow<'_, Value> {
     Cow::Borrowed(args)
 }
 
-fn parse_edit_file_entries(args: &Value) -> Result<Vec<Value>, String> {
+fn parse_batch_entries(args: &Value, allow_strings: bool, bad_msg: &str, item_msg: &str) -> Result<Vec<Value>, String> {
     if args["files"].is_null() { return Ok(vec![args.clone()]); }
-    let bad = || "files must be a non-empty list of {path, old_string, new_string} or {path, edits|content} objects".to_string();
-    let items = parse_json_array(&args["files"]).ok_or_else(bad)?;
-    let mut entries = Vec::with_capacity(items.len() + 1);
-    if file_path_arg(args).is_some() { entries.push(args.clone()); }
-    for (i, item) in items.into_iter().enumerate() {
-        if !item.is_object() { return Err(format!("files[{i}] must be an object with path and old_string/new_string, edits, or content")); }
-        entries.push(item);
-    }
-    if entries.is_empty() { return Err(bad()); }
-    Ok(entries)
-}
-
-fn parse_read_file_entries(args: &Value) -> Result<Vec<Value>, String> {
-    if args["files"].is_null() { return Ok(vec![args.clone()]); }
-    let bad = || "files must be a non-empty list of {path, offset?, limit?, ranges?} objects".to_string();
-    let items = parse_json_array(&args["files"]).ok_or_else(bad)?;
+    let items = parse_json_array(&args["files"]).ok_or_else(|| bad_msg.to_string())?;
     let mut entries = Vec::with_capacity(items.len() + 1);
     if file_path_arg(args).is_some() { entries.push(args.clone()); }
     for (i, item) in items.into_iter().enumerate() {
         match item {
             Value::Object(_) => entries.push(item),
-            Value::String(s) if !s.trim().is_empty() => entries.push(json!({"path": s})),
-            _ => return Err(format!("files[{i}] must be an object with path")),
+            Value::String(s) if allow_strings && !s.trim().is_empty() => entries.push(json!({"path": s})),
+            _ => return Err(format!("files[{i}] {item_msg}")),
         }
     }
-    if entries.is_empty() { return Err(bad()); }
+    if entries.is_empty() { return Err(bad_msg.to_string()); }
     Ok(entries)
+}
+
+fn parse_edit_file_entries(args: &Value) -> Result<Vec<Value>, String> {
+    parse_batch_entries(
+        args,
+        false,
+        "files must be a non-empty list of {path, old_string, new_string} or {path, edits|content} objects",
+        "must be an object with path and old_string/new_string, edits, or content",
+    )
+}
+
+fn parse_read_file_entries(args: &Value) -> Result<Vec<Value>, String> {
+    parse_batch_entries(
+        args,
+        true,
+        "files must be a non-empty list of {path, offset?, limit?, ranges?} objects",
+        "must be an object with path",
+    )
 }
 
 pub(crate) fn edit_target_paths(args: &Value) -> Vec<String> {
@@ -321,116 +324,71 @@ fn entry_has_content(entry: &Value) -> bool {
     entry.get("content").is_some_and(|v| !v.is_null())
 }
 
-pub(crate) fn evaluate_permissions(permissions: &crate::permissions::TurnPermissions, name: &str, args: &Value) -> crate::permissions::PermissionDecision {
-    use crate::permissions::PermissionDecision as D;
-    match name {
-        "read_file" => match parse_read_file_entries(args) {
-            Ok(entries) => entries.iter().map(|e| eval_path_permission(permissions, "read_file", e))
-                .reduce(combine_permission).unwrap_or(D::Default),
-            Err(_) => eval_path_permission(permissions, "read_file", args),
-        },
-        "edit_file" => {
-            let eval_entry = |e: &Value| {
-                let mut d = eval_path_permission(permissions, "edit_file", e);
-                if entry_has_content(e) {
-                    let wd = eval_path_permission(permissions, "write_file", e);
-                    if matches!(wd, D::Deny { .. } | D::Ask) { d = combine_permission(d, wd); }
-                }
-                d
-            };
-            let mut dec = if let Some(patch_text) = args.get("patch").and_then(Value::as_str) {
-                match parse_patch_with_path(patch_text, file_path_arg(args)) {
-                    Ok((ops, _)) => ops.iter()
-                        .flat_map(|op| op.target_paths_with_write_flag())
-                        .map(|(p, is_write)| {
-                            let val = json!({"path": p});
-                            let mut d = eval_path_permission(permissions, "edit_file", &val);
-                            if is_write {
-                                let wd = eval_path_permission(permissions, "write_file", &val);
-                                if matches!(wd, D::Deny { .. } | D::Ask) { d = combine_permission(d, wd); }
-                            }
-                            d
-                        })
-                        .reduce(combine_permission)
-                        .unwrap_or(D::Default),
-                    Err(_) => eval_entry(args),
-                }
-            } else {
-                match parse_edit_file_entries(args) {
-                    Ok(entries) => entries.iter().map(eval_entry).reduce(combine_permission).unwrap_or(D::Default),
-                    Err(_) => eval_entry(args),
-                }
-            };
-            if let Some(v) = verify_command(args) { dec = combine_permission(dec, permissions.evaluate("bash", &json!({"command": v}))); }
-            dec
-        }
-        "write_file" => {
-            let d = eval_path_permission(permissions, "write_file", args);
-            verify_command(args).map_or(d.clone(), |v| combine_permission(d, permissions.evaluate("bash", &json!({"command": v}))))
-        }
-        _ => permissions.evaluate(name, args),
-    }
-}
-
-pub(crate) async fn pre_tool_use_checked(hooks: &crate::hooks::Hooks, session_id: &str, name: &str, args: &Value, cwd: &Path, cancel: &Arc<CancelToken>) -> crate::hooks::PreToolResult {
-    use crate::hooks::PreToolResult;
+/// Expand a tool call into its `(tool_name, normalized_args, secondary_write)` check targets.
+fn tool_check_targets<'a>(name: &'a str, args: &'a Value) -> Vec<(&'a str, Value, bool)> {
+    let mut out = Vec::new();
     match name {
         "read_file" => {
             let entries = parse_read_file_entries(args).unwrap_or_else(|_| vec![args.clone()]);
-            for e in &entries {
-                let res = hooks.pre_tool_use(session_id, "read_file", &with_canonical_path_key(e), cwd, cancel).await;
-                if !matches!(res, PreToolResult::Allow) { return res; }
-            }
-            PreToolResult::Allow
+            out.extend(entries.into_iter().map(|e| ("read_file", with_canonical_path_key(&e).into_owned(), false)));
         }
         "edit_file" => {
             if let Some(patch_text) = args.get("patch").and_then(Value::as_str) {
                 match parse_patch_with_path(patch_text, file_path_arg(args)) {
                     Ok((ops, _)) => {
-                        for op in &ops {
-                            for (p, is_write) in op.target_paths_with_write_flag() {
-                                let val = json!({"path": p});
-                                let res = hooks.pre_tool_use(session_id, "edit_file", &val, cwd, cancel).await;
-                                if !matches!(res, PreToolResult::Allow) { return res; }
-                                if is_write {
-                                    let wres = hooks.pre_tool_use(session_id, "write_file", &val, cwd, cancel).await;
-                                    if !matches!(wres, PreToolResult::Allow) { return wres; }
-                                }
-                            }
+                        for (p, is_write) in ops.iter().flat_map(|op| op.target_paths_with_write_flag()) {
+                            let val = json!({"path": p});
+                            out.push(("edit_file", val.clone(), false));
+                            if is_write { out.push(("write_file", val, true)); }
                         }
                     }
-                    Err(_) => {
-                        let res = hooks.pre_tool_use(session_id, "edit_file", args, cwd, cancel).await;
-                        if !matches!(res, PreToolResult::Allow) { return res; }
-                    }
+                    Err(_) => out.push(("edit_file", with_canonical_path_key(args).into_owned(), false)),
                 }
             } else {
                 let entries = parse_edit_file_entries(args).unwrap_or_else(|_| vec![args.clone()]);
-                for e in &entries {
-                    let norm = with_canonical_path_key(e);
-                    let res = hooks.pre_tool_use(session_id, "edit_file", &norm, cwd, cancel).await;
-                    if !matches!(res, PreToolResult::Allow) { return res; }
-                    if entry_has_content(e) {
-                        let wres = hooks.pre_tool_use(session_id, "write_file", &norm, cwd, cancel).await;
-                        if !matches!(wres, PreToolResult::Allow) { return wres; }
-                    }
+                for e in entries {
+                    let has_content = entry_has_content(&e);
+                    let norm = with_canonical_path_key(&e).into_owned();
+                    out.push(("edit_file", norm.clone(), false));
+                    if has_content { out.push(("write_file", norm, true)); }
                 }
             }
-            match verify_command(args) {
-                Some(v) => hooks.pre_tool_use(session_id, "bash", &json!({"command": v}), cwd, cancel).await,
-                None => PreToolResult::Allow,
-            }
+            if let Some(v) = verify_command(args) { out.push(("bash", json!({"command": v}), false)); }
         }
         "write_file" => {
-            let res = hooks.pre_tool_use(session_id, "write_file", &with_canonical_path_key(args), cwd, cancel).await;
-            if !matches!(res, PreToolResult::Allow) { return res; }
-            match verify_command(args) {
-                Some(v) => hooks.pre_tool_use(session_id, "bash", &json!({"command": v}), cwd, cancel).await,
-                None => PreToolResult::Allow,
-            }
+            out.push(("write_file", with_canonical_path_key(args).into_owned(), false));
+            if let Some(v) = verify_command(args) { out.push(("bash", json!({"command": v}), false)); }
         }
-        _ => hooks.pre_tool_use(session_id, name, args, cwd, cancel).await,
+        _ => out.push((name, args.clone(), false)),
     }
+    out
+}
+
+pub(crate) fn evaluate_permissions(permissions: &crate::permissions::TurnPermissions, name: &str, args: &Value) -> crate::permissions::PermissionDecision {
+    use crate::permissions::PermissionDecision as D;
+    let eval = |tool: &str, val: &Value| {
+        if matches!(tool, "read_file" | "edit_file" | "write_file") {
+            eval_path_permission(permissions, tool, val)
+        } else {
+            permissions.evaluate(tool, val)
+        }
+    };
+    let mut dec: Option<D> = None;
+    for (tool, val, secondary_write) in tool_check_targets(name, args) {
+        let d = eval(tool, &val);
+        if secondary_write && !matches!(d, D::Deny { .. } | D::Ask) { continue; }
+        dec = Some(match dec { Some(cur) => combine_permission(cur, d), None => d });
+    }
+    dec.unwrap_or(D::Default)
+}
+
+pub(crate) async fn pre_tool_use_checked(hooks: &crate::hooks::Hooks, session_id: &str, name: &str, args: &Value, cwd: &Path, cancel: &Arc<CancelToken>) -> crate::hooks::PreToolResult {
+    use crate::hooks::PreToolResult;
+    for (tool, val, _) in tool_check_targets(name, args) {
+        let res = hooks.pre_tool_use(session_id, tool, &val, cwd, cancel).await;
+        if !matches!(res, PreToolResult::Allow) { return res; }
+    }
+    PreToolResult::Allow
 }
 
 /// Run `hooks.post_tool_use` for the outer call and any inline `verify` shell command.
@@ -1347,16 +1305,9 @@ impl ReadCache {
                     let bases: Vec<_> = entry.post_edit_bases.iter().map(|(l, s)| (l.as_slice(), s.as_slice())).collect();
                     if snap.is_ranged {
                         if !narrow_ranged && !is_eof_clamped {
-                            if snap.is_empty && entry.is_empty { *output = mk_stub("empty"); return true; }
-                            if !snap.shown_spans.is_empty() && snap.shown_spans.iter().all(|&(s, e)| covering_interval(&entry.shown_line_intervals, s, e).is_some()) {
-                                let mut labels = Vec::new();
-                                for &(s, e) in &snap.shown_spans {
-                                    let (a, b) = covering_interval(&entry.shown_line_intervals, s, e).unwrap();
-                                    let lbl = format_line_range(a, b);
-                                    if !labels.contains(&lbl) { labels.push(lbl); }
-                                }
-                                let stub = mk_stub(&labels.join(", "));
-                                return if output.len() > stub.len() { *output = stub; true } else { false };
+                            if let Some(range) = entry.covered_ranges(&snap.shown_spans) {
+                                let stub = mk_stub(&range);
+                                return if (snap.is_empty && range == "empty") || output.len() > stub.len() { *output = stub; true } else { false };
                             }
                             try_collapse(output, Some(&entry.shown_line_intervals), &bases);
                         }
@@ -5960,32 +5911,33 @@ fn slice_head_tail(text: &str, share: usize, failure_anchor: bool) -> (String, b
     (format!("{head}{sep}{marker}{tail}"), anchor_start.is_none())
 }
 
+fn distill_streams(output: &ProcessOutput, exit_ok: bool) -> (String, String, &'static str, bool, bool) {
+    let (rs, re) = (captured_text(&output.stdout), captured_text(&output.stderr));
+    let (ds, de) = (distill_process_text(&rs, exit_ok), distill_process_text(&re, exit_ok));
+    let (sd, ed) = (matches!(ds, Cow::Owned(_)), matches!(de, Cow::Owned(_)));
+    let (so, se) = (ds.into_owned(), de.into_owned());
+    let (label, se) = match (se.trim().is_empty(), so.is_empty()) {
+        (true, _) => ("", String::new()),
+        (false, true) => ("[stderr]\n", se),
+        (false, false) => ("\n[stderr]\n", se),
+    };
+    (so, se, label, sd, ed)
+}
+
 pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) -> (String, bool) {
     render_process_output_for(output, max_bytes, false)
 }
 
 fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_preview: bool) -> (String, bool) {
     let exit_ok = matches!(&output.termination, Termination::Exited(s) if s.success());
-    let (raw_stdout, raw_stderr) = (captured_text(&output.stdout), captured_text(&output.stderr));
-    let (dist_stdout, dist_stderr) = (distill_process_text(&raw_stdout, exit_ok), distill_process_text(&raw_stderr, exit_ok));
-    let (stdout_distilled, stderr_distilled) = (matches!(dist_stdout, Cow::Owned(_)), matches!(dist_stderr, Cow::Owned(_)));
-    let (stdout, stderr) = (dist_stdout.as_ref(), dist_stderr.as_ref());
-    let (label, stderr) = match (stderr.trim().is_empty(), stdout.is_empty()) {
-        (true, _) => ("", ""),
-        (false, true) => ("[stderr]\n", stderr),
-        (false, false) => ("\n[stderr]\n", stderr),
-    };
+    let (stdout, stderr, label, stdout_distilled, stderr_distilled) = distill_streams(output, exit_ok);
     let needs_notice = output.log_truncated || stream_was_truncated(&output.stdout) || stream_was_truncated(&output.stderr) || stdout.len() + label.len() + stderr.len() > max_bytes;
     let spill_preview = needs_notice && !output.log_truncated && output.log_path.is_some();
     let shown = if spill_preview && exit_ok && !full_preview { max_bytes / PREVIEW_DIVISOR } else { max_bytes };
     let budget = shown.saturating_sub(label.len());
     let render_one = |stream: &execution::CapturedStream, text: &str, distilled: bool, share: usize| {
         if distilled {
-            if !stream_was_truncated(stream) && text.len() <= share {
-                (text.to_string(), false)
-            } else {
-                slice_head_tail(text, share, !exit_ok)
-            }
+            if !stream_was_truncated(stream) && text.len() <= share { (text.to_string(), false) } else { slice_head_tail(text, share, !exit_ok) }
         } else {
             kept_stream(stream, text, share)
         }
@@ -5994,9 +5946,9 @@ fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_prev
         let sn = if stream_was_truncated(&output.stdout) && !stdout_distilled { b } else { stdout.len() };
         let en = if stream_was_truncated(&output.stderr) && !stderr_distilled { b } else { stderr.len() };
         let share = sn.min((b / 2).max(b.saturating_sub(en)));
-        let (mut text, mut hk) = render_one(&output.stdout, stdout, stdout_distilled, share);
+        let (mut text, mut hk) = render_one(&output.stdout, &stdout, stdout_distilled, share);
         if !label.is_empty() {
-            let (kept, ehk) = render_one(&output.stderr, stderr, stderr_distilled, b.saturating_sub(share));
+            let (kept, ehk) = render_one(&output.stderr, &stderr, stderr_distilled, b.saturating_sub(share));
             text.push_str(label); text.push_str(&kept); hk |= ehk;
         }
         (text, hk)
@@ -6302,8 +6254,9 @@ fn sleep_wake_policy(command: &str) -> SleepWake {
         {
             return SleepWake::Off;
         }
-        if shell(tok) {
-            let mut nested_trailing = false;
+        let is_sleep_cmd = (tok == "sleep" || tok.ends_with("/sleep")) && prev.is_none_or(prefix);
+        let nested_trailing = if shell(tok) {
+            let mut nt = false;
             let unsafe_shell = args.clone().take_while(|&a| a != "--").enumerate().any(|(o, a)| {
                 errexit_flag(o, a)
                     || (short_flag(a, 'c') && (a != "-c" || {
@@ -6312,24 +6265,18 @@ fn sleep_wake_policy(command: &str) -> SleepWake {
                                 .or_else(|| unquote(s, '"').filter(|i| !i.contains(['"', '$', '`', '\\'])))
                         });
                         match inner.map(|i| (i, sleep_wake_policy(i))) {
-                            Some((_, SleepWake::TrailingSleep)) => { nested_trailing = true; false }
+                            Some((_, SleepWake::TrailingSleep)) => { nt = true; false }
                             Some((i, SleepWake::KeepExit)) => { other_sleep |= i.contains("sleep"); false }
                             _ => true,
                         }
                     }))
             });
-            if unsafe_shell {
-                return SleepWake::Off;
-            }
-            if nested_trailing {
-                let j = k + 1 + args.clone().count();
-                if in_cond || prev.is_some_and(cond) || matches!(next_op(j), Some("&&" | "||" | "|")) {
-                    return SleepWake::Off;
-                }
-                if only_closers(j) { trailing_sleep = true; } else { other_sleep = true; }
-            }
-        }
-        if (tok == "sleep" || tok.ends_with("/sleep")) && prev.is_none_or(prefix) {
+            if unsafe_shell { return SleepWake::Off; }
+            nt
+        } else {
+            false
+        };
+        if nested_trailing || is_sleep_cmd {
             let j = k + 1 + args.count();
             if in_cond || prev.is_some_and(cond) || matches!(next_op(j), Some("&&" | "||" | "|")) {
                 return SleepWake::Off;
@@ -6408,22 +6355,18 @@ fn named_procs(n: &[String]) -> String {
 
 /// Distilled, failure-anchored head+tail output renderer for inline `verify` within `max_bytes`.
 fn render_verify_output(output: &ProcessOutput, max_bytes: usize, exit_ok: bool) -> (String, bool) {
-    let (rs, re) = (captured_text(&output.stdout), captured_text(&output.stderr));
-    let (ds, de) = (distill_process_text(&rs, exit_ok), distill_process_text(&re, exit_ok));
-    let distilled = matches!(ds, Cow::Owned(_)) || matches!(de, Cow::Owned(_));
-    let (stdout, stderr) = (ds.as_ref(), de.as_ref());
-    let (label, stderr) = if stderr.trim().is_empty() { ("", "") } else if stdout.is_empty() { ("[stderr]\n", stderr) } else { ("\n[stderr]\n", stderr) };
+    let (stdout, stderr, label, sd, ed) = distill_streams(output, exit_ok);
     if !(output.log_truncated || stream_was_truncated(&output.stdout) || stream_was_truncated(&output.stderr) || stdout.len() + label.len() + stderr.len() > max_bytes) {
         let combined = format!("{stdout}{label}{stderr}");
-        return if combined.trim().is_empty() { ("(no output)".into(), distilled) } else { (combined, distilled) };
+        return if combined.trim().is_empty() { ("(no output)".into(), sd || ed) } else { (combined, sd || ed) };
     }
     let (n_mid, n_start) = (truncation_notice(output.log_path.as_ref(), true), truncation_notice(output.log_path.as_ref(), false));
     let budget = max_bytes.saturating_sub(n_mid.len().max(n_start.len()) + 1 + label.len());
     let sn = if stream_was_truncated(&output.stdout) { budget } else { stdout.len() };
     let en = if stream_was_truncated(&output.stderr) { budget } else { stderr.len() };
-    let (mut body, mut hk) = slice_head_tail(stdout, sn.min((budget / 2).max(budget.saturating_sub(en))), !exit_ok);
+    let (mut body, mut hk) = slice_head_tail(&stdout, sn.min((budget / 2).max(budget.saturating_sub(en))), !exit_ok);
     if !label.is_empty() {
-        let (ke, ehk) = slice_head_tail(stderr, budget.saturating_sub(body.len()), !exit_ok);
+        let (ke, ehk) = slice_head_tail(&stderr, budget.saturating_sub(body.len()), !exit_ok);
         body.push_str(label); body.push_str(&ke); hk |= ehk;
     }
     (format!("{}\n{body}", if hk { n_mid } else { n_start }), true)

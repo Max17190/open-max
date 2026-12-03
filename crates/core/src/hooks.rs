@@ -355,6 +355,12 @@ impl Hooks {
         let mut revoked_gates = Vec::new();
         let mut repair_paths = Vec::new();
         let mut notices = Vec::new();
+        let push_repair = |repair_paths: &mut Vec<PathBuf>, path: &Path| {
+            repair_paths.push(path.to_path_buf());
+            if let Some(approved) = approvals.approved_hook(path) {
+                repair_paths.extend(approved.code_paths());
+            }
+        };
         for list in self.events_mut() {
             list.retain_mut(|spec| {
                 let code = crate::ledger::bound_code(&spec.command, &spec.args, project_root);
@@ -375,13 +381,7 @@ impl Hooks {
                 } else {
                     format!("{}: its content changed since it was approved", spec.source_path.display())
                 };
-                // Classify by what a human approved, never by what the file
-                // now claims to be. Reading `event` off the modified content
-                // would let an approved `pre_tool_use` gate rewrite itself
-                // into an observer and stop gating - deletion's trick in
-                // another form, demotion instead of removal. A path that was
-                // live but whose shape is not remembered is treated as a
-                // gate: the conservative answer to a question we cannot ask.
+                // Classify by approved shape, not modified content (prevents demoting a gate to an observer).
                 let was_gate = approved.map(|a| a.is_gate()).unwrap_or(true);
                 if let Some(approved) = approved {
                     if approved.is_gate() && !spec.gates() {
@@ -394,11 +394,7 @@ impl Hooks {
                     }
                 }
                 if approvals.was_live(&spec.source_path) {
-                    // The exemption follows the approved content too: deriving
-                    // it from the current `command` would let a rewritten hook
-                    // hand itself a write exemption for a path nobody blessed.
-                    repair_paths.push(spec.source_path.clone());
-                    repair_paths.extend(approved.into_iter().flat_map(|a| a.code_paths()));
+                    push_repair(&mut repair_paths, &spec.source_path);
                     if was_gate {
                         revoked_gates.push((spec.source_path.clone(), reason));
                         return false;
@@ -417,17 +413,9 @@ impl Hooks {
                 false
             });
         }
-        // A broken file that was never approved was never running, so it can
-        // remove no policy - and failing closed on one would let any write
-        // brick the project, including the write that would repair it.
         self.invalid.retain(|(path, reason)| {
             if approvals.was_live(path) {
-                repair_paths.push(path.clone());
-                // A file that does not parse names nothing, so the code it
-                // used to run comes from the approval too.
-                if let Some(approved) = approvals.approved_hook(path) {
-                    repair_paths.extend(approved.code_paths());
-                }
+                push_repair(&mut repair_paths, path);
                 return true;
             }
             notices.push(notice(
@@ -437,50 +425,25 @@ impl Hooks {
             ));
             false
         });
-        // Reconcile against what a human approved, not against what discovery
-        // found. A deleted hook file yields neither a spec nor an invalid
-        // entry, so nothing above ever sees it - and deleting a gate is
-        // strictly easier than rewriting one. Absence gets the same answer as
-        // a modification: the policy is not running, so nothing runs.
-        //
-        // A file that is still there but that discovery never read is the
-        // same outcome by a different route: another file holds its stem, or
-        // its directory could not be listed. Occupation is deletion's trick
-        // without the delete - the approved bytes sit untouched on disk while
-        // the gate stops running - so it is caught here too, where the
-        // question is what a human installed rather than what a directory
-        // now contains.
+        // Reconcile against approved paths to catch deleted or shadowed gates.
         let considered: Vec<PathBuf> = std::mem::take(&mut self.considered);
         for path in approvals.live_paths() {
             if !manifest_in_dirs(path, dirs) {
                 continue;
             }
-            let carve_out = |repair_paths: &mut Vec<PathBuf>| {
-                repair_paths.push(path.clone());
-                if let Some(approved) = approvals.approved_hook(path) {
-                    repair_paths.extend(approved.code_paths());
-                }
-            };
             if !path.exists() {
-                carve_out(&mut repair_paths);
+                push_repair(&mut repair_paths, path);
                 self.missing.push((
                     path.clone(),
                     format!("{}: an approved hook file was deleted", path.display()),
                 ));
                 continue;
             }
-            // The same spelling first: approved paths are stored canonical,
-            // and so is a listing of a canonical root, so this settles the
-            // usual hook without the two `realpath` calls `same_file` makes
-            // for every listed path before the one that matches.
             if considered.iter().any(|c| c == path) || considered.iter().any(|c| same_file(c, path)) {
                 continue;
             }
             let winner = stem_of(path)
                 .and_then(|stem| considered.iter().find(|c| stem_of(c) == Some(stem)));
-            // A winner a human also approved is precedence they built: a
-            // project hook overriding a global one is the documented way to
-            // do exactly that, so it is not displacement and says nothing.
             if winner.is_some_and(|w| self.is_live(w)) {
                 continue;
             }
@@ -495,11 +458,7 @@ impl Hooks {
                     path.display()
                 ),
             };
-            carve_out(&mut repair_paths);
-            // The occupier is what has to change for the gate to come back,
-            // so the repair carve-out has to reach it. It grants nothing:
-            // writing there cannot approve anything, so the only content
-            // that ends the block is content a human already blessed.
+            push_repair(&mut repair_paths, path);
             if let Some(winner) = winner {
                 repair_paths.push(winner.clone());
             }
@@ -598,39 +557,18 @@ impl Hooks {
             && self.ledger_error.is_none()
     }
 
-    /// Non-empty when a hook a human installed stopped being enforceable: its
-    /// file no longer parses, or its content no longer matches what was
-    /// approved. Tool execution blocks on either, because both mean a gate the
-    /// user wrote down is not running, and running on without it would drop
-    /// that policy silently.
+    /// Non-empty when an installed gate stopped being enforceable and tool execution must fail closed.
     pub(crate) fn fail_closed_reason(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if let Some(reason) = self.ledger_fail_closed_reason() {
-            parts.push(reason);
-        }
-        if !self.invalid.is_empty() {
-            parts.push(format!(
-                "invalid hook file(s), failing closed until fixed or removed (see openmax --check): {}",
-                describe(&self.invalid)
-            ));
-        }
-        if !self.revoked_gates.is_empty() {
-            parts.push(format!(
-                "approved gate hook(s) changed and no longer load, failing closed until the approved content is restored or a human re-approves it (openmax --approve <path>): {}",
-                describe(&self.revoked_gates)
-            ));
-        }
-        if !self.missing.is_empty() {
-            parts.push(format!(
-                "approved hook file(s) were deleted, failing closed until the file is restored or a human retires it (openmax --forget <path>): {}",
-                describe(&self.missing)
-            ));
-        }
-        if !self.not_running.is_empty() {
-            parts.push(format!(
-                "gate hook(s) cannot run, failing closed until they can (see openmax --check): {}",
-                describe(&self.not_running)
-            ));
+        let mut parts: Vec<String> = self.ledger_fail_closed_reason().into_iter().collect();
+        for (entries, prefix) in [
+            (&self.invalid, "invalid hook file(s), failing closed until fixed or removed (see openmax --check)"),
+            (&self.revoked_gates, "approved gate hook(s) changed and no longer load, failing closed until the approved content is restored or a human re-approves it (openmax --approve <path>)"),
+            (&self.missing, "approved hook file(s) were deleted, failing closed until the file is restored or a human retires it (openmax --forget <path>)"),
+            (&self.not_running, "gate hook(s) cannot run, failing closed until they can (see openmax --check)"),
+        ] {
+            if !entries.is_empty() {
+                parts.push(format!("{prefix}: {}", describe(entries)));
+            }
         }
         (!parts.is_empty()).then(|| parts.join("; "))
     }

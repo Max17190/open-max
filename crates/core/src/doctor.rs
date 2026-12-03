@@ -231,10 +231,9 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                         crate::registry::ToolKind::External(ext) => Some(ext.clone()),
                         crate::registry::ToolKind::Builtin => None,
                     };
-                    let missing = external.as_ref().and_then(|ext| {
-                        missing_command_reason(&ext.command, project_root)
-                            .or_else(|| missing_script_reason(&ext.command, &ext.args, project_root))
-                    });
+                    let missing = external
+                        .as_ref()
+                        .and_then(|ext| missing_target_reason(&ext.command, &ext.args, project_root));
                     match (missing, external) {
                         (Some((_, reason)), _) => Status::Warn(reason),
                         (None, Some(_)) if auto => Status::Ok(format!("tool '{}' (auto: no content approval required)", spec.name)),
@@ -324,20 +323,9 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     // Indices into `skills_found`.
     let mut skill_notes: Vec<(usize, String)> = Vec::new();
     for dir in crate::skills::skill_dirs(data_dir, project_root) {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        dirs.sort();
-        for entry in dirs {
+        for entry in sorted_dir_entries(&dir) {
             if entry.is_file() {
-                // A dotfile can never be a skill and no loader reads it, and
-                // Finder drops .DS_Store into every directory it opens, so
-                // warning about one would put permanent noise in every report.
-                // Judged through the lossy rendering, not to_str: a hidden
-                // name with invalid UTF-8 after the dot is still hidden.
-                let hidden = entry
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('.'));
-                if hidden {
+                if entry.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
                     continue;
                 }
                 findings.push(Finding {
@@ -452,25 +440,14 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
             }
         }
     }
-    // Last word to the checks above: they decide whether the model ever sees
-    // an index line for this skill, and these notes only describe one it does.
-    for (i, reason) in skill_notes {
-        let (finding, _) = &mut skills_found[i];
-        if matches!(finding.status, Status::Ok(_)) {
-            finding.status = Status::Warn(reason);
-        }
-    }
+    apply_ok_notes(&mut skills_found, skill_notes);
     findings.extend(skills_found.into_iter().map(|(f, _)| f));
 
     let mut templates_found: Vec<Entry> = Vec::new();
-    // Deferred like the skill notes, for the same reason: what the popup line
-    // fails to say only matters for a template whose file the loader keeps.
     let mut template_notes: Vec<(usize, String)> = Vec::new();
     for dir in crate::templates::template_dirs(data_dir, project_root) {
         for path in files_with_extension(&dir, "md") {
             let mut id = None;
-            // One read per file, like the tool and skill loops: the clamp
-            // diagnostic and the parse must describe one generation of bytes.
             let (source, parsed) = read_and_parse(&path, crate::templates::parse_template_source);
             let status = match parsed {
                 Ok(t) => {
@@ -490,14 +467,7 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
         }
     }
     mark_shadowed(&mut templates_found, false, &shown);
-    // Last word to the shadowing above: a note only describes a file whose
-    // line the popup will actually show.
-    for (i, reason) in template_notes {
-        let (finding, _) = &mut templates_found[i];
-        if matches!(finding.status, Status::Ok(_)) {
-            finding.status = Status::Warn(reason);
-        }
-    }
+    apply_ok_notes(&mut templates_found, template_notes);
     findings.extend(templates_found.into_iter().map(|(f, _)| f));
 
     let known_tools = known_tool_names(&external_names);
@@ -592,41 +562,19 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                                     );
                                 }
                             }
-                            // A live gate is judged on its own state first:
-                            // the session is refusing every tool call, and
-                            // `reason` already names the file that is missing
-                            // when that is what revoked it.
                             if was_live && was_gate {
                                 Status::Err(format!(
                                     "{reason}; this gate was live, so every tool call fails closed until the approved content is restored or a human re-approves it: `openmax --approve {}`",
                                     command_path(&path)
                                 ))
                             } else if let Some((problem, missing)) =
-                                missing_command_reason(&h.command, project_root).or_else(|| {
-                                    missing_script_reason(&h.command, &h.args, project_root)
-                                })
+                                missing_target_reason(&h.command, &h.args, project_root)
                             {
-                                // Approval is not the next step when the
-                                // command does not resolve: `openmax
-                                // --approve` answers a manifest whose code it
-                                // cannot read with that diagnosis instead. Each
-                                // resolution failure gets the repair that fits
-                                // it, since "create it" is wrong advice for a
-                                // file that exists.
                                 Status::Err(format!(
                                     "inert because {missing}: {}",
                                     problem.hook_repair(h.command.trim(), &command_path(&path))
                                 ))
                             } else {
-                                // Only `openmax --approve`, from outside a
-                                // session, activates a hook: the in-session
-                                // write card shows a clipped preview, and a
-                                // preview is not shown bytes. For a
-                                // non-blocking turn_end the shape rides
-                                // along: this is the line an author
-                                // read before handing an observer to a human
-                                // as a completion gate, three out of three
-                                // weak-tier runs.
                                 let shape_note = if h.event == crate::hooks::HookEvent::TurnEnd
                                     && !h.blocking
                                 {
@@ -640,18 +588,8 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
                                 ))
                             }
                         }
-                        None => match missing_command_reason(&h.command, project_root)
-                            .or_else(|| missing_script_reason(&h.command, &h.args, project_root))
-                        {
+                        None => match missing_target_reason(&h.command, &h.args, project_root) {
                             Some((_, reason)) => Status::Warn(reason),
-                            // The shape, not just the event: `turn_end` alone
-                            // says nothing about whether this file can end a
-                            // turn, and that is the whole of what it does. For
-                            // the one event with two shapes the ok line says
-                            // which one loaded: all three weak-tier authors in
-                            // an author wrote an observer while stating the
-                            // harness would block on nonzero exit, and this
-                            // line is where they looked.
                             None => {
                                 if h.event == crate::hooks::HookEvent::TurnEnd && !h.blocking {
                                     Status::Ok(
@@ -1730,13 +1668,19 @@ pub(crate) fn missing_command_reason(
     })
 }
 
-/// Why the script an interpreter-style command names will not run, if it
-/// will not: the first positional argument, and only when it is shaped like a
-/// script file, so a module name (`python3 -m pytest`) or a data argument
-/// never draws a warning about a file it never was. The hook runtime asks the
-/// same question before it spawns, so a warning here and a hook that cannot
-/// start there always agree. The repair is `Absent`'s: the file has to exist
-/// before anything else about it can be true.
+fn missing_target_reason(command: &str, args: &[String], project_root: &Path) -> Option<(CommandProblem, String)> {
+    missing_command_reason(command, project_root)
+        .or_else(|| missing_script_reason(command, args, project_root))
+}
+
+fn apply_ok_notes(entries: &mut [Entry], notes: Vec<(usize, String)>) {
+    for (i, reason) in notes {
+        if matches!(entries[i].0.status, Status::Ok(_)) {
+            entries[i].0.status = Status::Warn(reason);
+        }
+    }
+}
+
 fn missing_script_reason(
     command: &str,
     args: &[String],
@@ -2004,20 +1948,12 @@ const GLOBAL_DIRS: &[&str] = &["tools", "hooks", "skills", "prompts"];
 /// runs, and flagging that would be noise.
 const CONFIG_EXTENSIONS: &[&str] = &["yaml", "yml", "json", "ini", "cfg", "conf", "txt"];
 
-/// Extension files sitting where nothing reads them. Without this, a project
-/// whose every extension is misplaced reports a clean bill of health, which is
-/// the most misleading answer `--check` can give.
+/// Extension files sitting where nothing reads them.
 fn unread_paths(project_root: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
     for parent_name in [".openmax", ".agents"] {
-        let parent = project_root.join(parent_name);
-        let Ok(rd) = std::fs::read_dir(&parent) else { continue };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for path in entries {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
-                continue;
-            };
+        for path in sorted_dir_entries(&project_root.join(parent_name)) {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
             let name = name.as_str();
             let canonical = PROJECT_DIRS.iter().any(|(p, c)| *p == parent_name && *c == name);
             if path.is_file() {
@@ -2037,68 +1973,40 @@ fn unread_paths(project_root: &Path) -> Vec<Finding> {
                 continue;
             }
             if canonical {
-                out.extend(wrong_extension_files(&path, parent_name, name));
+                if let Some(want) = expected_surface_ext(name) {
+                    out.extend(wrong_extension_in(&path, want, &format!("{parent_name}/{name}/")));
+                }
                 continue;
             }
-            if dir_is_empty(&path) {
-                continue;
-            }
-            // A real directory of the right name under the wrong parent is the
-            // likeliest mistake, so it gets the exact path instead of a guess.
-            if let Some((other, _)) = PROJECT_DIRS.iter().find(|(p, c)| *c == name && *p != parent_name)
-            {
-                out.push(Finding {
-                    kind: "path",
-                    path,
-                    status: Status::Warn(format!("not read; {name} live in {other}/{name}/")),
-                });
+            if dir_is_empty(&path) { continue; }
+            if let Some((other, _)) = PROJECT_DIRS.iter().find(|(p, c)| *c == name && *p != parent_name) {
+                out.push(Finding { kind: "path", path, status: Status::Warn(format!("not read; {name} live in {other}/{name}/")) });
             } else if let Some((_, c)) = PROJECT_DIRS
                 .iter()
                 .find(|(p, c)| *p == parent_name && (near(c, name) || is_regular_plural(c, name)))
             {
-                out.push(Finding {
-                    kind: "path",
-                    path,
-                    status: Status::Warn(format!("not read; did you mean {parent_name}/{c}/")),
-                });
+                out.push(Finding { kind: "path", path, status: Status::Warn(format!("not read; did you mean {parent_name}/{c}/")) });
             }
         }
     }
     out
 }
 
-/// Files in a directory that is read, but with an extension that is not.
-fn wrong_extension_files(dir: &Path, parent: &str, child: &str) -> Vec<Finding> {
-    let want = match (parent, child) {
-        (".openmax", "tools") | (".openmax", "hooks") => "toml",
-        (".agents", "prompts") => "md",
-        // `.openmax/memory` is canonical but not here: memory_findings already
-        // names a non-.md file in it ("only .md files are memories"), and that
-        // message is more specific than this generic one. Listing it here too
-        // would report the same file twice.
-        _ => return Vec::new(),
-    };
-    wrong_extension_in(dir, want, &format!("{parent}/{child}/"))
+fn expected_surface_ext(child: &str) -> Option<&'static str> {
+    match child {
+        "tools" | "hooks" => Some("toml"),
+        "prompts" => Some("md"),
+        _ => None,
+    }
 }
 
-/// Files in a read directory whose extension is a recognizable config format
-/// other than `want`, or a near-miss of it (.tml, .tomll): meant to be read,
-/// silently never read. The caller names the directory in the message, so the
-/// project and global tiers share one scan.
+/// Files in a read directory whose extension is a config format other than `want` or a near-miss.
 fn wrong_extension_in(dir: &Path, want: &str, dir_label: &str) -> Vec<Finding> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    paths
+    sorted_dir_entries(dir)
         .into_iter()
         .filter(|p| p.is_file())
         .filter(|p| {
             p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                // A config format in the wrong dialect (.yaml where .toml is
-                // read), a near-miss of the right one (.tml), or the harness's
-                // other structured format `.toml` where `.md` is read (a prompt
-                // written as a tool). `.md` where `.toml` is read is left out on
-                // purpose: it is as likely a README as a misplaced surface file.
                 e != want && (CONFIG_EXTENSIONS.contains(&e) || e == "toml" || near(e, want))
             })
         })
@@ -2110,37 +2018,19 @@ fn wrong_extension_in(dir: &Path, want: &str, dir_label: &str) -> Vec<Finding> {
         .collect()
 }
 
-/// The global tier's version of `unread_paths`. The data dir is flat and also
-/// holds legitimate files and dirs, so this flags only two things: a directory
-/// whose name is a near-miss of a canonical surface, and a wrong-extension file
-/// inside a canonical one. A loose file or an unrelated dir (ledger/, sessions/)
-/// is left alone. Every canonical global name is plural, so `near` alone covers
-/// the singular and one-typo misses; there is no singular name to need the
-/// `is_regular_plural` bridge the project tier gives `memory`.
+/// Global-tier version of `unread_paths`: flags near-miss surface dirs and wrong-extension files.
 fn global_unread_paths(data_dir: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(data_dir) else { return out };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for path in entries {
-        if !path.is_dir() {
-            continue;
-        }
+    for path in sorted_dir_entries(data_dir) {
+        if !path.is_dir() { continue; }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
         if let Some(canon) = GLOBAL_DIRS.iter().find(|c| **c == name) {
-            let want = match *canon {
-                "tools" | "hooks" => "toml",
-                "prompts" => "md",
-                // A skill is a directory holding SKILL.md, not a flat file; the
-                // skill loop already validates skills across both tiers.
-                _ => continue,
-            };
-            out.extend(wrong_extension_in(&path, want, &format!("the global {canon}/")));
+            if let Some(want) = expected_surface_ext(canon) {
+                out.extend(wrong_extension_in(&path, want, &format!("the global {canon}/")));
+            }
             continue;
         }
-        if dir_is_empty(&path) {
-            continue;
-        }
+        if dir_is_empty(&path) { continue; }
         if let Some(canon) = GLOBAL_DIRS.iter().find(|c| near(c, name)) {
             out.push(Finding {
                 kind: "path",
@@ -2297,15 +2187,18 @@ fn read_and_parse<T>(path: &Path, parse: fn(&Path, &str) -> Result<T, String>) -
     (source, parsed)
 }
 
-fn files_with_extension(dir: &Path, ext: &str) -> Vec<PathBuf> {
+fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == ext) && p.is_file())
-        .collect();
+    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     paths.sort();
     paths
+}
+
+fn files_with_extension(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    sorted_dir_entries(dir)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == ext) && p.is_file())
+        .collect()
 }
 
 #[cfg(test)]

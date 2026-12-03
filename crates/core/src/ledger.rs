@@ -822,6 +822,25 @@ pub fn approve_capability(
 /// while they are still the approved ones. Nothing new means no record, so
 /// re-approving unchanged content does not grow the log; a shape that moved is
 /// something new, because that is how a human retracts a gate or installs one.
+fn with_verified_append<R>(
+    data_dir: &Path,
+    project_root: &Path,
+    build: impl FnOnce(&Approvals) -> Result<(Option<Record>, R), String>,
+) -> Result<R, String> {
+    let dir = project_dir(data_dir, project_root);
+    with_lock(&dir, || {
+        let verified = read_verified(&dir)?;
+        refuse_unpinned_authority(&verified)?;
+        let known = approvals_from(&verified.records[..verified.pinned]);
+        let (record, out) = build(&known)?;
+        if let Some(record) = record {
+            let (lines, head) = chain(vec![record], &verified.head)?;
+            append_chained(&dir, &lines, &head)?;
+        }
+        Ok(out)
+    })
+}
+
 fn approve(
     data_dir: &Path,
     project_root: &Path,
@@ -829,22 +848,8 @@ fn approve(
     path: Option<&Path>,
     session_id: Option<&str>,
 ) -> Result<(), String> {
-    let dir = project_dir(data_dir, project_root);
-    with_lock(&dir, || {
-        let verified = read_verified(&dir)?;
-        refuse_unpinned_authority(&verified)?;
-        let known = approvals_from(&verified.records[..verified.pinned]);
-        // The caller hashed the manifest, a human vouched for it, and only
-        // now is the record written - an open interval any process with
-        // `bash` can write across, the same interval adoption already
-        // refuses to trust. So the record's shape (the event that decides
-        // gate-or-observer, the code list the repair carve-out honors) is
-        // derived from bytes proven to hash to the vouched manifest, never
-        // from an unchecked read of the path: a manifest swapped inside the
-        // interval would otherwise land a gate's hash on file wearing an
-        // observer's shape. The code hashes in `shas[1..]` need no check -
-        // they only ever bless bytes the caller read, so a swapped script
-        // stays unapproved and fails closed on its own.
+    with_verified_append(data_dir, project_root, |known| {
+        // Re-verify manifest + bound code bytes against vouched hashes before recording.
         let shape = match path {
             None => None,
             Some(p) => {
@@ -861,15 +866,6 @@ fn approve(
                         p.display()
                     ));
                 }
-                // Every code hash this act records in `also` (that is,
-                // `shas[1..]`) must still be the bytes of a file these
-                // vouched manifest bytes name. A bound file changed, deleted,
-                // or made unreadable since the card hashed it would otherwise
-                // land a hash on record for bytes that no longer exist, next
-                // to a manifest the human believes is now covered: reject the
-                // whole approval instead. Code that was already missing AT
-                // card time never entered `shas`, so this does not fire for
-                // it - that tool is simply not covered and asks again.
                 let bound: Vec<String> = std::str::from_utf8(&bytes)
                     .map(|text| {
                         manifest_code_source(p, text, project_root)
@@ -896,24 +892,25 @@ fn approve(
             .as_deref()
             .is_some_and(|p| shape_of(known.approved_hook(p)) != shape_of(shape.as_ref()));
         if !new_hash && !new_path && !new_shape {
-            return Ok(());
+            return Ok((None, ()));
         }
-        let record = Record {
-            v: RECORD_VERSION,
-            ts: crate::sessions::unix_now(),
-            path: path.unwrap_or_default(),
-            sha256: shas.first().cloned(),
-            actor: if session_id.is_some() { Actor::Session } else { Actor::External },
-            session_id: session_id.map(str::to_string),
-            kind: Kind::Approval,
-            also: shas.iter().skip(1).cloned().collect(),
-            event: shape.as_ref().map(|h| h.event.clone()),
-            blocking: shape.as_ref().is_some_and(|h| h.blocking),
-            code: shape.map(|h| h.code).unwrap_or_default(),
-            prev: String::new(),
-        };
-        let (lines, head) = chain(vec![record], &verified.head)?;
-        append_chained(&dir, &lines, &head)
+        Ok((
+            Some(Record {
+                v: RECORD_VERSION,
+                ts: crate::sessions::unix_now(),
+                path: path.unwrap_or_default(),
+                sha256: shas.first().cloned(),
+                actor: if session_id.is_some() { Actor::Session } else { Actor::External },
+                session_id: session_id.map(str::to_string),
+                kind: Kind::Approval,
+                also: shas.iter().skip(1).cloned().collect(),
+                event: shape.as_ref().map(|h| h.event.clone()),
+                blocking: shape.as_ref().is_some_and(|h| h.blocking),
+                code: shape.map(|h| h.code).unwrap_or_default(),
+                prev: String::new(),
+            }),
+            (),
+        ))
     })
 }
 
@@ -1139,32 +1136,28 @@ pub fn forget_capability(
     project_root: &Path,
     path: &Path,
 ) -> Result<bool, String> {
-    let dir = project_dir(data_dir, project_root);
-    with_lock(&dir, || {
-        let verified = read_verified(&dir)?;
-        refuse_unpinned_authority(&verified)?;
-        let known = approvals_from(&verified.records[..verified.pinned]);
+    with_verified_append(data_dir, project_root, |known| {
         let target = canonical_or(path);
         if !known.was_live(&target) {
-            return Ok(false);
+            return Ok((None, false));
         }
-        let record = Record {
-            v: RECORD_VERSION,
-            ts: crate::sessions::unix_now(),
-            path: target,
-            sha256: None,
-            actor: Actor::External,
-            session_id: None,
-            kind: Kind::PathRetired,
-            also: Vec::new(),
-            event: None,
-            code: Vec::new(),
-            blocking: false,
-            prev: String::new(),
-        };
-        let (lines, head) = chain(vec![record], &verified.head)?;
-        append_chained(&dir, &lines, &head)?;
-        Ok(true)
+        Ok((
+            Some(Record {
+                v: RECORD_VERSION,
+                ts: crate::sessions::unix_now(),
+                path: target,
+                sha256: None,
+                actor: Actor::External,
+                session_id: None,
+                kind: Kind::PathRetired,
+                also: Vec::new(),
+                event: None,
+                code: Vec::new(),
+                blocking: false,
+                prev: String::new(),
+            }),
+            true,
+        ))
     })
 }
 

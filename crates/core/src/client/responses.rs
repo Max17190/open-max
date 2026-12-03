@@ -195,42 +195,56 @@ fn visible_matches(items: &[Value], message: &ChatMessage) -> bool {
         })
 }
 
-fn complete(value: &Value) -> Result<CompletionResult, String> {
-    if value["status"] != "completed" {
-        return Err("Responses did not complete successfully".into());
-    }
-    let output = value["output"].as_array().ok_or("Responses completed without output")?;
-    let mut result = cancelled_response();
-    result.finish_reason = "stop".into();
+fn parse_items(items: &[Value], strict: bool, usage: &Value) -> Result<(CompletionResult, Vec<Value>, bool), String> {
+    let mut result = CompletionResult {
+        finish_reason: if strict { "stop" } else { "length" }.into(),
+        usage: parse_usage(usage),
+        ..cancelled_response()
+    };
     let (mut replay, mut ids) = (Vec::new(), std::collections::HashSet::new());
     let (mut has_reasoning, mut has_phase, mut interleaved, mut stage) = (false, false, false, 0u8);
-    for item in output {
-        if item.get("status").is_some_and(|status| !status.is_null() && status != "completed") {
+    for item in items {
+        let unfinished = item.get("status").is_some_and(|s| !s.is_null() && s != "completed");
+        if strict && unfinished {
             return Err("Responses returned an unfinished output item".into());
         }
         match item["type"].as_str() {
             Some("message") => {
-                let (text, refused) = message_text(item["content"].as_array().ok_or("invalid Responses message")?);
+                let Some(parts) = item["content"].as_array() else {
+                    if strict { return Err("invalid Responses message".into()); }
+                    continue;
+                };
+                let (text, refused) = message_text(parts);
                 result.content.push_str(&text);
-                if refused { result.finish_reason = "refusal".into(); }
-                has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
-                if stage >= 1 { interleaved = true; }
-                stage = 1;
-                replay.push(replay_message(item));
+                if strict && refused { result.finish_reason = "refusal".into(); }
+                if strict || !text.is_empty() {
+                    has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
+                    if stage >= 1 { interleaved = true; }
+                    stage = 1;
+                    replay.push(replay_message(item));
+                }
             }
-            Some("reasoning") => {
+            Some("reasoning") if !unfinished => {
                 has_reasoning = true;
                 if stage > 0 { interleaved = true; }
                 replay.push(item.clone());
             }
-            Some("function_call") => {
+            Some("function_call") if !unfinished => {
                 if result.tool_calls.len() >= MAX_TOOL_CALLS {
-                    return Err("Responses exceeded the tool-call limit".into());
+                    if strict { return Err("Responses exceeded the tool-call limit".into()); }
+                    continue;
                 }
-                let field = |key| item[key].as_str().filter(|s| !s.is_empty()).ok_or("invalid Responses function call");
-                let (id, name, arguments) = (field("call_id")?, field("name")?, field("arguments")?);
-                if !ids.insert(id) || item.get("namespace").is_some_and(|n| !n.is_null()) {
-                    return Err("Responses returned a duplicate call or unknown tool namespace".into());
+                let field = |key| item[key].as_str().filter(|s| !s.is_empty());
+                let (Some(id), Some(name), Some(arguments)) = (field("call_id"), field("name"), field("arguments")) else {
+                    if strict { return Err("invalid Responses function call".into()); }
+                    continue;
+                };
+                if item.get("namespace").is_some_and(|n| !n.is_null())
+                    || (!strict && !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object()))
+                    || !ids.insert(id)
+                {
+                    if strict { return Err("Responses returned a duplicate call or unknown tool namespace".into()); }
+                    continue;
                 }
                 stage = 2;
                 replay.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":arguments}));
@@ -241,17 +255,26 @@ fn complete(value: &Value) -> Result<CompletionResult, String> {
                     extra_content: None,
                 });
             }
-            _ => return Err("Responses returned an unsupported output item".into()),
+            _ if strict => return Err("Responses returned an unsupported output item".into()),
+            _ => {}
         }
     }
+    Ok((result, replay, has_reasoning || has_phase || interleaved))
+}
+
+fn complete(value: &Value) -> Result<CompletionResult, String> {
+    if value["status"] != "completed" {
+        return Err("Responses did not complete successfully".into());
+    }
+    let output = value["output"].as_array().ok_or("Responses completed without output")?;
+    let (mut result, replay, keep_replay) = parse_items(output, true, &value["usage"])?;
     if !result.tool_calls.is_empty() {
         result.finish_reason = "tool_calls".into();
     }
-    result.reasoning_details = (has_reasoning || has_phase || interleaved)
+    result.reasoning_details = keep_replay
         .then(|| serde_json::value::to_raw_value(&replay))
         .transpose()
         .map_err(|_| "invalid reasoning")?;
-    result.usage = parse_usage(&value["usage"]);
     Ok(result)
 }
 
@@ -260,58 +283,14 @@ fn complete(value: &Value) -> Result<CompletionResult, String> {
 /// arguments and `status` absent/null/`completed`) are preserved to run; incomplete or truncated calls are dropped.
 /// Completed reasoning and message phase/order are kept for replay.
 fn cut(items: Value, streamed: String, usage: &Value) -> CompletionResult {
-    let mut result = CompletionResult { finish_reason: "length".into(), usage: parse_usage(usage), ..cancelled_response() };
-    let (mut replay, mut ids) = (Vec::new(), std::collections::HashSet::new());
-    let (mut has_reasoning, mut has_phase, mut interleaved, mut stage) = (false, false, false, 0u8);
-    for item in items.as_array().into_iter().flatten() {
-        match item["type"].as_str() {
-            Some("message") => {
-                let Some(parts) = item["content"].as_array() else { continue };
-                let text = message_text(parts).0;
-                result.content.push_str(&text);
-                if !text.is_empty() {
-                    has_phase |= item.get("phase").is_some_and(|v| !v.is_null());
-                    if stage >= 1 { interleaved = true; }
-                    stage = 1;
-                    replay.push(replay_message(item));
-                }
-            }
-            Some("reasoning") if item.get("status").is_none_or(|s| s.is_null() || s == "completed") => {
-                has_reasoning = true;
-                if stage > 0 { interleaved = true; }
-                replay.push(item.clone());
-            }
-            Some("function_call") if item.get("status").is_none_or(|s| s.is_null() || s == "completed") => {
-                if result.tool_calls.len() >= MAX_TOOL_CALLS
-                    || item.get("namespace").is_some_and(|n| !n.is_null())
-                {
-                    continue;
-                }
-                let field = |key| item[key].as_str().filter(|s| !s.is_empty());
-                let (Some(id), Some(name), Some(arguments)) = (field("call_id"), field("name"), field("arguments")) else {
-                    continue;
-                };
-                if !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object()) || !ids.insert(id) {
-                    continue;
-                }
-                stage = 2;
-                replay.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":arguments}));
-                result.tool_calls.push(ToolCall {
-                    id: id.into(),
-                    kind: "function".into(),
-                    function: ToolCallFunction { name: name.into(), arguments: arguments.into() },
-                    extra_content: None,
-                });
-            }
-            _ => {}
-        }
-    }
+    let slice = items.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let (mut result, mut replay, keep_replay) = parse_items(slice, false, usage).expect("non-strict never errors");
     if result.content.len() < streamed.len() {
         result.content = streamed;
         replay.retain(|item| item["type"] == "reasoning");
     }
     result.calls_complete = !result.tool_calls.is_empty();
-    result.reasoning_details = ((has_reasoning || has_phase || interleaved) && !replay.is_empty())
+    result.reasoning_details = (keep_replay && !replay.is_empty())
         .then(|| serde_json::value::to_raw_value(&replay).ok())
         .flatten();
     result

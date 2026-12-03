@@ -655,40 +655,22 @@ fn collect_chunks(
             skipped += 1;
             continue;
         }
-        // An index entry whose files are all gone is listed history that
-        // cannot be read: reported as unreadable, never as scanned, and it
-        // emits no ghost citation pointing at a file that does not exist.
         let stores = [
             sessions::messages_display(core, &meta.id),
             sessions::archive_display(core, &meta.id),
             sessions::compaction_display(core, &meta.id),
         ];
-        // An index entry whose files are all gone is listed history that
-        // cannot be read: reported as unreadable, never as scanned.
         if !stores.iter().any(|p| Path::new(p).exists()) {
             unreadable += 1;
             continue;
         }
         scanned += 1;
-        // The ceiling can cut inside a session's stores; a session both
-        // entered and cut is disclosed as partial, never claimed whole.
         let mut cut = false;
         let age = hours_since(now, meta.updated_at);
-        // No title chunk. A title is the first 48 characters of the first
-        // user message (agent.rs sets it there), and budget enforcement never
-        // drops that message, so anything a title could match the transcript
-        // matches too - with more of it, and with an address that resolves.
-        // Where a title hit did fire it cited a file that does not contain
-        // the title, because the name lives in the session index. The name
-        // still travels on every hit as `title`.
-        // Digests before bulk: they are tiny, and they carry the structured
-        // paths the session-level `path:` hop depends on. Collected last,
-        // a transcript that exhausts the ceiling would silently strip a
-        // scanned session of its path evidence.
-        let io_budget = scan_ceiling.saturating_sub(bytes).saturating_add(MAX_CHUNK_BYTES);
-        let compaction_path = std::path::PathBuf::from(sessions::compaction_display(core, &meta.id));
+        let io_budget = |bytes: usize| scan_ceiling.saturating_sub(bytes).saturating_add(MAX_CHUNK_BYTES);
+        // Digests first: small and carry structured paths needed for session-level `path:` hops.
         let (records, tail_cut) =
-            bounded_jsonl::<sessions::CompactionRecord>(&compaction_path, io_budget);
+            bounded_jsonl::<sessions::CompactionRecord>(Path::new(&stores[2]), io_budget(bytes));
         cut |= tail_cut;
         for (line, record) in records {
             if bytes >= scan_ceiling {
@@ -697,10 +679,10 @@ fn collect_chunks(
             }
             let text = bounded(format!("{} {}", record.digest, record.paths.join(" ")));
             bytes += text.len();
-            let source = sessions::compaction_display(core, &meta.id);
+            let source = stores[2].clone();
             chunks.push(Chunk {
                 kind: "digest",
-                    role: None,
+                role: None,
                 session: Some(meta.id.clone()),
                 title: Some(meta.title.clone()),
                 age_hours: hours_since(now, record.ts),
@@ -712,21 +694,16 @@ fn collect_chunks(
             });
         }
         for (kind, source) in [("message", &stores[0]), ("archive", &stores[1])] {
-            let io_budget = scan_ceiling.saturating_sub(bytes).saturating_add(MAX_CHUNK_BYTES);
-            let (records, tail_cut) = bounded_jsonl::<crate::types::ChatMessage>(Path::new(source), io_budget);
+            let (records, tail_cut) =
+                bounded_jsonl::<crate::types::ChatMessage>(Path::new(source), io_budget(bytes));
             cut |= tail_cut;
             for (line, msg) in records {
                 if bytes >= scan_ceiling {
                     cut = true;
                     break;
                 }
-                if kind == "message" && msg.role == "system" {
-                    continue;
-                }
-                let Some(content) = msg.content else { continue };
-                if content.trim().is_empty() {
-                    continue;
-                }
+                if kind == "message" && msg.role == "system" { continue; }
+                let Some(content) = msg.content.filter(|c| !c.trim().is_empty()) else { continue };
                 let content = bounded(content);
                 bytes += content.len();
                 for page in pages(&content) {
@@ -786,47 +763,31 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
     let collected = collect_chunks(core, project_root, now, MAX_SCAN_BYTES, &query.session_filters);
     let Collected { chunks, scanned, skipped, partial, unreadable, bytes } = collected;
 
-    // `path:` selects sessions, not individual chunks: the transcript around
-    // a file touch rarely repeats the literal path, so a session whose
-    // structured compaction paths (or any chunk text) match contributes all
-    // of its chunks - that is the hop. Session-less chunks (memories) pass on
-    // their own text or stem: the absolute source would admit the store's
-    // directories and every ancestor of the project root as path evidence.
-    // Multiple filters intersect at the session level, each possibly
-    // satisfied by a different chunk.
+    // `path:` selects matching sessions as a whole (or individual session-less memory chunks).
     let path_pass: Vec<bool> = if query.path_filters.is_empty() {
         vec![true; chunks.len()]
     } else {
-        let mut matched: Option<std::collections::HashSet<String>> = None;
+        let matches_filter = |c: &Chunk, f: &str| {
+            c.paths.iter().any(|p| p.to_lowercase().contains(f))
+                || c.text.to_lowercase().contains(f)
+        };
+        let mut matched: Option<HashSet<&str>> = None;
         for filter in &query.path_filters {
-            let mut set = std::collections::HashSet::new();
-            for chunk in &chunks {
-                if let Some(id) = &chunk.session {
-                    // Structured compaction paths and chunk text only: the
-                    // store's own addresses all share ".openmax/sessions/
-                    // <uuid>.messages.json", so matching them would make
-                    // path:json select the entire history.
-                    if chunk.paths.iter().any(|p| p.to_lowercase().contains(filter))
-                        || chunk.text.to_lowercase().contains(filter)
-                    {
-                        set.insert(id.clone());
-                    }
-                }
-            }
+            let set: HashSet<&str> = chunks
+                .iter()
+                .filter_map(|c| c.session.as_deref().filter(|_| matches_filter(c, filter)))
+                .collect();
             matched = Some(match matched {
                 None => set,
-                Some(prev) => prev.intersection(&set).cloned().collect(),
+                Some(prev) => prev.intersection(&set).copied().collect(),
             });
         }
         let matched = matched.unwrap_or_default();
         chunks
             .iter()
-            .map(|chunk| match &chunk.session {
+            .map(|c| match c.session.as_deref() {
                 Some(id) => matched.contains(id),
-                None => query.path_filters.iter().all(|f| {
-                    chunk.paths.iter().any(|p| p.to_lowercase().contains(f))
-                        || chunk.text.to_lowercase().contains(f)
-                }),
+                None => query.path_filters.iter().all(|f| matches_filter(c, f)),
             })
             .collect()
     };
@@ -1074,17 +1035,12 @@ pub fn render(report: &RecallReport) -> String {
             if report.truncated == 1 { "" } else { "es" }
         ));
     }
-    if report.sessions_skipped > 0 {
-        notes.push_str(&format!(", {} older skipped past the scan cap", report.sessions_skipped));
-    }
-    if report.sessions_partial > 0 {
-        notes.push_str(&format!(", {} partly scanned (scan cap)", report.sessions_partial));
-    }
-    if report.sessions_unreadable > 0 {
-        notes.push_str(&format!(
-            ", {} listed but unreadable (files missing)",
-            report.sessions_unreadable
-        ));
+    for (n, suffix) in [
+        (report.sessions_skipped, "older skipped past the scan cap"),
+        (report.sessions_partial, "partly scanned (scan cap)"),
+        (report.sessions_unreadable, "listed but unreadable (files missing)"),
+    ] {
+        if n > 0 { notes.push_str(&format!(", {n} {suffix}")); }
     }
     let mut out = format!(
         "recall: {} result{} for \"{}\" ({} session{} scanned{}, {} KB in {} ms)\n",
@@ -1161,18 +1117,15 @@ pub fn render(report: &RecallReport) -> String {
                  under ~/.openmax/sessions",
             );
         }
-        // Whatever the reason, anything the scan did not reach is disclosed -
-        // the answer may be sitting in it.
-        let mut omitted = Vec::new();
-        if report.sessions_unreadable > 0 {
-            omitted.push(format!("{} listed but unreadable", report.sessions_unreadable));
-        }
-        if report.sessions_skipped > 0 {
-            omitted.push(format!("{} past the scan cap", report.sessions_skipped));
-        }
-        if report.sessions_partial > 0 {
-            omitted.push(format!("{} partly scanned", report.sessions_partial));
-        }
+        let omitted: Vec<String> = [
+            (report.sessions_unreadable, "listed but unreadable"),
+            (report.sessions_skipped, "past the scan cap"),
+            (report.sessions_partial, "partly scanned"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| format!("{n} {label}"))
+        .collect();
         if !omitted.is_empty() {
             out.push_str(&format!(" Not searched: {}.", omitted.join(", ")));
         }
