@@ -862,7 +862,7 @@ impl<'a> ClosingCheck<'a> {
             }
         }
         let (r, s) = (self.st.executed_rounds, &mut self.st);
-        if s.post_verify_ro >= 3 && s.converge_nudged != Some(s.edit_cycle) {
+        if s.post_verify_ro >= 6 && s.converge_nudged != Some(s.edit_cycle) {
             (s.converge_nudged, s.post_verify_ro, s.single_ro_streak) = (Some(s.edit_cycle), 0, 0);
             return Some(CLEAN_PASS_CONVERGE_NOTE.into());
         }
@@ -3641,7 +3641,7 @@ mod tests {
             assert!(pcc.take_loop_hint().is_none());
         }
 
-        // Clean-pass convergence: edit + passing verify + 3 read-only rounds (even batched!) -> fires ONCE per cycle.
+        // Clean-pass convergence: edit + passing verify + 6 read-only rounds (even batched!) -> fires ONCE per cycle.
         fs::write(dir.join("steal.py"), "v = 3\n").unwrap();
         pcc.record("edit_file", &serde_json::json!({"path": "steal.py"}), true, true, "ok", None);
         pcc.end_round(false);
@@ -3651,11 +3651,11 @@ mod tests {
         pcc.end_round(false);
         pcc.observe_round(&[mk_tc("bash", serde_json::json!({"command": "pytest"}))]);
         let batch_ro = vec![mk_tc("read_file", serde_json::json!({"path": "steal.py"})), mk_tc("list_dir", serde_json::json!({"path": "."}))];
-        for i in 1..=6 {
+        for i in 1..=9 {
             pcc.end_round(true);
             pcc.observe_round(&batch_ro);
             let h = pcc.take_loop_hint();
-            if i == 3 {
+            if i == 6 {
                 assert_eq!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
             } else {
                 assert!(h.is_none(), "must fire once per verified edit cycle (at {i}): {h:?}");

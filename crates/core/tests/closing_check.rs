@@ -1218,7 +1218,7 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
     // 3 single-call RO turns -> MICRO_STEP_NOTE inline;
     // 3 same-file slices -> SLICE_SPIN_NOTE inline;
     // edit steal.sh + verify (`sh -n steal.sh`) + run `sh steal.sh` generating `stolen_A1.npy` while clean -> stays clean (no UNVERIFIED_EDIT_NOTE);
-    // 3 post-verify RO turns -> CLEAN_PASS_CONVERGE_NOTE inline -> clean stop (0 extra wakeups!).
+    // 6 post-verify RO turns -> CLEAN_PASS_CONVERGE_NOTE inline -> clean stop (0 extra wakeups!).
     let (url, bodies) = recording_endpoint(vec![
         call("m1", "list_dir", json!({ "path": "." })),
         call("m2", "read_file", json!({ "path": "a.txt" })),
@@ -1232,6 +1232,9 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
         call("p1", "list_dir", json!({ "path": "." })),
         call("p2", "read_file", json!({ "files": [{"path": "steal.sh"}, {"path": "a.txt"}] })),
         call("p3", "grep", json!({ "pattern": "BIN" })),
+        call("p4", "list_dir", json!({ "path": "." })),
+        call("p5", "read_file", json!({ "files": [{"path": "steal.sh"}, {"path": "a.txt"}] })),
+        call("p6", "grep", json!({ "pattern": "BIN" })),
         text("generated stolen_A1.npy and verified"),
     ])
     .await;
@@ -1243,7 +1246,7 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
     let reqs = bodies.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir);
 
-    assert_eq!(reqs, 13, "12 tool rounds + 1 clean stop (0 extra wakeup turns)");
+    assert_eq!(reqs, 16, "15 tool rounds + 1 clean stop (0 extra wakeup turns)");
     let notes: Vec<&str> = events.iter().filter_map(|e| match e {
         AgentEvent::HarnessNote { text, .. } => Some(text.as_str()),
         _ => None,
