@@ -295,10 +295,10 @@ async fn downward_token_factor_calibration_prevents_false_fold_when_estimator_ov
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frontier_window_folds_epoch_deterministically_with_zero_llm_calls() {
-    // 13 exchanges * ~40k chars (~10k tok) = ~130k tok (> 112k, <= 160k), keeps W=5 (~50k), drops 8 (~62% >= 50%).
-    let seeded = seed_exchanges(13, 40_000);
+    // 17 exchanges * ~40k chars (~10k tok) = ~170k tok (> 112k floor), keeps W=5 (~40k >= 10k floor), drops 12 (~75% >= 50%).
+    let seeded = seed_exchanges(17, 40_000);
     let replies = vec![
-        edit_reply("e1", "work.txt", "ok\n", 132_000),
+        edit_reply("e1", "work.txt", "ok\n", 172_000),
         text_reply("done", 55_000),
     ];
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
@@ -335,9 +335,9 @@ async fn frontier_window_folds_epoch_deterministically_with_zero_llm_calls() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frontier_window_works_with_universal_default_ratio_without_declared_prices() {
-    let seeded = seed_exchanges(13, 40_000);
+    let seeded = seed_exchanges(17, 40_000);
     let replies = vec![
-        edit_reply("e1", "work.txt", "ok\n", 132_000),
+        edit_reply("e1", "work.txt", "ok\n", 172_000),
         text_reply("done", 55_000),
     ];
     let (reqs, events, transcript, _) = run_turn(
@@ -357,10 +357,10 @@ async fn frontier_window_works_with_universal_default_ratio_without_declared_pri
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_epoch_folds_append_immutable_milestones_preserving_prior_milestone_bytes() {
-    let seeded = seed_exchanges(13, 40_000);
-    let mut replies = vec![edit_reply("e1", "work.txt", "v1\n", 132_000)];
+    let seeded = seed_exchanges(17, 40_000);
+    let mut replies = vec![edit_reply("e1", "work.txt", "v1\n", 172_000)];
     // Fold 1 happens before request 2. Run 16 tool rounds emitting ~48k chars (~12k tok) each
-    // so Tier 2 regrows past 1.25x backoff (> 200k) AND 16-turn cooldown elapses before Fold 2!
+    // so Tier 2 regrows past 1.25x backoff (> 220k) AND 16-turn cooldown elapses before Fold 2!
     let big_cmd = "python3 -c \"print('y' * 48000)\"";
     for i in 0..16 {
         replies.push(tool_reply(
@@ -395,9 +395,9 @@ async fn multi_epoch_folds_append_immutable_milestones_preserving_prior_mileston
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn epoch_cooldown_blocks_consecutive_folds_within_sixteen_turns() {
-    let seeded = seed_exchanges(13, 40_000);
+    let seeded = seed_exchanges(17, 40_000);
     let big_cmd = "python3 -c \"print('a' * 60000)\"";
-    let mut replies = vec![edit_reply("e1", "work.txt", "v1\n", 132_000)];
+    let mut replies = vec![edit_reply("e1", "work.txt", "v1\n", 172_000)];
     // Only 12 rounds after Fold 1 (< 16 cooldown) even though Tier 2 regrows > 230k.
     for i in 0..12 {
         replies.push(tool_reply(
@@ -726,18 +726,18 @@ async fn workspace_projection_captures_git_status_diff_stat_and_last_failed_bash
         "bf",
         "Error: exit code 101\ntest parser::edge ... FAILED\nassertion failed: left == right",
     ));
-    // Add 4 small tail exchanges so `bf` sits in the dropped zone when W=5 (4 seeded + 1 live).
-    seeded.extend(seed_exchanges(4, 2_000).into_iter().skip(2));
+    // Add 4 tail exchanges totaling ~24k tok (>= 20k token floor) so `bf` sits in the dropped zone (4 seeded + 1 live = 5).
+    seeded.extend(seed_exchanges(4, 24_000).into_iter().skip(2));
 
     let replies = vec![
         tool_reply(
             "e1",
             "edit_file",
             json!({"path": "app.rs", "old_string": "v1", "new_string": "v2"}),
-            182_000,
+            194_000,
         ),
-        tool_reply("ok", "bash", json!({"command": "true"}), 20_000),
-        text_reply("done", 20_000),
+        tool_reply("ok", "bash", json!({"command": "true"}), 26_000),
+        text_reply("done", 26_000),
     ];
     let opts = RunOpts {
         init_git: true,
@@ -755,6 +755,11 @@ async fn workspace_projection_captures_git_status_diff_stat_and_last_failed_bash
     assert!(
         ms[0].contains("app.rs"),
         "git status/diff includes modified file: {}",
+        ms[0]
+    );
+    assert!(
+        ms[0].contains("Active diff:\n+++ b/app.rs") && ms[0].contains("@@ ") && ms[0].contains("+fn main() { /* v2 */ }"),
+        "compact active diff preview included in milestone: {}",
         ms[0]
     );
     assert!(
@@ -790,11 +795,11 @@ async fn workspace_projection_falls_back_to_edited_paths_in_non_git_workspace() 
         }]),
     ));
     seeded.push(ChatMessage::tool("ew", "wrote notes.txt"));
-    seeded.extend(seed_exchanges(5, 2_000).into_iter().skip(2));
+    seeded.extend(seed_exchanges(5, 20_000).into_iter().skip(2));
 
     let replies = vec![
-        edit_reply("e1", "other.txt", "ok\n", 182_000),
-        text_reply("done", 20_000),
+        edit_reply("e1", "other.txt", "ok\n", 194_000),
+        text_reply("done", 26_000),
     ];
     let (_, events, transcript, _) = run_turn(
         RunOpts {
@@ -811,6 +816,11 @@ async fn workspace_projection_falls_back_to_edited_paths_in_non_git_workspace() 
     assert!(
         ms[0].contains("Workspace (modified): notes.txt"),
         "non-git fallback lists edited paths: {}",
+        ms[0]
+    );
+    assert!(
+        !ms[0].contains("Active diff:"),
+        "non-git fallback must omit git diff section: {}",
         ms[0]
     );
 }
@@ -869,5 +879,72 @@ async fn epoch_fold_archives_dropped_exchanges_losslessly_and_names_recall_archi
     assert!(
         archive.contains("seed-thought-0"),
         "dropped reasoning archived losslessly"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lean_eoq_curve_folds_both_r5_and_r10_cleanly_at_130k_without_artificial_lift() {
+    // At ~130k tokens with modest delta, both r=5 and r=10 fold cleanly at EOQ_MIN_TOKENS (112k).
+    let seeded = seed_exchanges(13, 40_000);
+    for (prices, label) in [
+        (json!({"input": 1.0, "cached_input": 0.2, "output": 3.0}), "r=5"),
+        (json!({"input": 2.5, "cached_input": 0.25, "output": 10.0}), "r=10"),
+    ] {
+        let (_, ev, tr, _) = run_turn(
+            RunOpts {
+                prices: Some(prices),
+                ..Default::default()
+            },
+            &[],
+            seeded.clone(),
+            vec![
+                edit_reply("e1", "work.txt", "ok\n", 132_000),
+                text_reply("done", 55_000),
+            ],
+        )
+        .await;
+        assert_eq!(compacted_count(&ev), 1, "{label} folds cleanly at ~130k");
+        assert_eq!(milestones(&tr).len(), 1, "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_floored_tail_retains_working_context_past_five_tiny_edit_exchanges() {
+    // 14 heavy exchanges (~140k) + 8 tiny edit exchanges (~1.25k each = ~10k) + 1 live edit -> ~150k tok.
+    // Folding must extend backward past the 5 tiny edit exchanges until >= 10k tokens are retained!
+    let mut seeded = seed_exchanges(14, 40_000);
+    for i in 0..8 {
+        let id = format!("tiny_{i}");
+        seeded.push(ChatMessage::assistant(
+            None,
+            Some(vec![ToolCall {
+                id: id.clone(),
+                kind: "function".into(),
+                function: ToolCallFunction {
+                    name: "edit_file".into(),
+                    arguments: r#"{"path":"work.txt","old_string":"a","new_string":"b"}"#.into(),
+                },
+                extra_content: None,
+            }]),
+        ));
+        seeded.push(ChatMessage::tool(id, format!("edit-ack-{i}: {}", "e".repeat(5_000))));
+    }
+    let replies = vec![
+        edit_reply("live_e1", "work.txt", "ok\n", 152_000),
+        text_reply("done", 14_000),
+    ];
+    let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
+    assert_eq!(compacted_count(&events), 1);
+    assert_eq!(milestones(&transcript).len(), 1);
+    let post_fold_assistants: Vec<&Value> = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert!(
+        post_fold_assistants.len() > 5,
+        "token floor must retain >5 exchanges when recent edits are small: kept={}",
+        post_fold_assistants.len()
     );
 }

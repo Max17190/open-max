@@ -443,26 +443,27 @@ async fn soft_checkpoint_4k_jumps_to_16k_on_cut_one_then_32k_and_snaps_back_on_u
     };
 
     // Low, Medium, and High kept pure-thought cuts:
-    // Cut #1 (4k) jumps immediately to 16,384 keeping reasoning;
-    // Cut #2 (16k, cumulative 20,480 < 28,672) steps cleanly to 32,768 keeping reasoning;
-    // Cut #3 (32k, cumulative 53,248 >= 28,672) evicts with action steer and stays at 32,768;
+    // Cut #1 (4k) steps 4,096 -> 8,192 keeping reasoning (no numeric token anchor);
+    // Cut #2 (8k, cumulative 12,288 < 28,672) steps 8,192 -> 16,384 keeping reasoning;
+    // Cut #3 (16k, cumulative 28,672 >= 28,672) evicts with action steer and steps to 32,768;
     // uncut snaps straight back to 4,096 (non-sticky!).
     for effort in ["low", "medium", "high"] {
         let (thought_limits, thought_events) = run(effort, vec![
             cut_thought(4_096),
+            cut_thought(8_192),
             cut_thought(16_384),
-            cut_thought(32_768),
             ok_call.clone(),
             done.clone(),
         ]).await;
-        assert_eq!(thought_limits, vec![4_096, 16_384, 32_768, 32_768, 4_096], "{effort}");
+        assert_eq!(thought_limits, vec![4_096, 8_192, 16_384, 32_768, 4_096], "{effort}");
         let notes: Vec<&str> = thought_events.iter().filter_map(|e| match e {
             AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:") => Some(text.as_str()),
             _ => None,
         }).collect();
         assert_eq!(notes.len(), 3, "{effort}: {notes:?}");
-        assert!(notes[0].contains("max_tokens (4096) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped: think briefly, then act."), "{effort} cut #1: {}", notes[0]);
-        assert!(notes[1].contains("max_tokens (16384) before any tool call; the next reply may be up to 32768 tokens: continue from where it stopped: think briefly, then act."), "{effort} cut #2: {}", notes[1]);
+        assert!(notes[0].contains("max_tokens (4096) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "{effort} cut #1: {}", notes[0]);
+        assert!(!notes[0].contains("16384") && !notes[0].contains("8192 tokens"), "{effort} cut #1 must not anchor: {}", notes[0]);
+        assert!(notes[1].contains("max_tokens (8192) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "{effort} cut #2: {}", notes[1]);
         assert!(notes[2].contains("circular thought was not retained") && notes[2].contains("short script or tool call"), "{effort} cut #3: {}", notes[2]);
         assert!(thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
@@ -490,19 +491,20 @@ async fn soft_checkpoint_4k_jumps_to_16k_on_cut_one_then_32k_and_snaps_back_on_u
     assert!(mixed_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
     // Hidden reasoning (>70% reasoning tokens, no returned reasoning field) with a short saved text fragment
-    // jumps immediately 4,096 -> 16,384 on cut #1, steps to 32,768 on cut #2, stays capped at 32,768 on cut #3, and snaps back to 4,096 on uncut.
+    // steps 4,096 -> 8,192 -> 16,384 -> 32,768, stays capped at 32,768, and snaps back to 4,096 on uncut.
     let cut_hidden_thought_with_text = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Checking..."}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": used.saturating_sub(10)}}
     }));
     let (hidden_limits, hidden_events) = run("high", vec![
         cut_hidden_thought_with_text(4_096),
+        cut_hidden_thought_with_text(8_192),
         cut_hidden_thought_with_text(16_384),
         cut_hidden_thought_with_text(32_768),
         ok_call,
         done,
     ]).await;
-    assert_eq!(hidden_limits, vec![4_096, 16_384, 32_768, 32_768, 4_096]);
+    assert_eq!(hidden_limits, vec![4_096, 8_192, 16_384, 32_768, 32_768, 4_096]);
     assert!(hidden_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }
 
@@ -539,6 +541,7 @@ async fn high_effort_unkept_thought_escalates_on_cut_one_with_honest_note_and_sn
 
     let (url, requests) = common::recording_http_script(vec![
         cut_unkept(4_096),
+        cut_unkept(8_192),
         cut_unkept(16_384),
         cut_unkept(32_768),
         ok_call,
@@ -562,15 +565,16 @@ async fn high_effort_unkept_thought_escalates_on_cut_one_with_honest_note_and_sn
     let limits: Vec<u64> = requests.lock().unwrap().iter()
         .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_output_tokens"].as_u64().unwrap())
         .collect();
-    assert_eq!(limits, vec![4_096, 16_384, 32_768, 32_768, 4_096]);
+    assert_eq!(limits, vec![4_096, 8_192, 16_384, 32_768, 32_768, 4_096]);
     let notes: Vec<&str> = events.iter().filter_map(|e| match e {
         AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:") => Some(text.as_str()),
         _ => None,
     }).collect();
     assert_eq!(notes, vec![
-        "[reply cut: it reached max_tokens (4096) before any tool call and was not retained; the next reply may be up to 16384 tokens: skip long deliberation and act now.]",
-        "[reply cut: it reached max_tokens (16384) before any tool call and was not retained; the next reply may be up to 32768 tokens: skip long deliberation and act now.]",
-        "[reply cut: it reached max_tokens (32768) before any tool call and was not retained; skip long deliberation and act now.]",
+        "[reply cut: it reached max_tokens (4096) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
+        "[reply cut: it reached max_tokens (8192) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
+        "[reply cut: it reached max_tokens (16384) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
+        "[reply cut: it reached max_tokens (32768) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
     ]);
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 }

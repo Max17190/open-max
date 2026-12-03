@@ -1,6 +1,7 @@
 //! `--second-look`: OS-grounded clean-skip gate + prefix-forked `CMD_ID` critic.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(unix)]
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write as _;
@@ -47,6 +48,9 @@ impl Default for CheckOptions {
 
 pub(crate) const MAX_FILES: usize = 50_000;
 const CHECK_MAX_ROUNDS: usize = 3;
+const CHECK_VERDICT_ROUNDS: usize = 1;
+const CHECKER_BRAKE_FLOOR: usize = 4_096;
+const HIGH_RISK_REPLY_CUTS: usize = 4;
 const MAX_OBJECTIONS: usize = 5;
 const MARKER: &str = "OPENMAX_CHECK";
 const VENDOR: &str = ".git node_modules .venv venv __pycache__ target .pnpm-store .yarn .mypy_cache .pytest_cache .tox .gradle .next .nuxt";
@@ -126,23 +130,6 @@ impl Drop for SnapGuard {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
             remove_path(&p);
-        }
-    }
-}
-
-struct EnvGuard(&'static str, Option<OsString>);
-impl EnvGuard {
-    fn set(k: &'static str, v: &str) -> Self {
-        let prev = std::env::var_os(k);
-        std::env::set_var(k, v);
-        Self(k, prev)
-    }
-}
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        match &self.1 {
-            Some(v) => std::env::set_var(self.0, v),
-            None => std::env::remove_var(self.0),
         }
     }
 }
@@ -301,15 +288,40 @@ impl ProcMark {
 struct CleanSkipAudit {
     workspace_mutated: bool,
     verified_after_last_edit: bool,
+    substantive_verify_after_last_edit: bool,
     clean_stop: bool,
     unresolved_failure: bool,
+    compaction_reset: bool,
+    reply_cuts: usize,
 }
 impl CleanSkipAudit {
     fn can_skip(&self) -> bool {
         self.workspace_mutated
             && self.verified_after_last_edit
+            && self.substantive_verify_after_last_edit
             && self.clean_stop
             && !self.unresolved_failure
+            && !self.compaction_reset
+            && self.reply_cuts < HIGH_RISK_REPLY_CUTS
+    }
+
+    fn high_risk_bypass_reason(&self) -> Option<&'static str> {
+        if !(self.workspace_mutated
+            && self.verified_after_last_edit
+            && self.clean_stop
+            && !self.unresolved_failure)
+        {
+            return None;
+        }
+        if self.compaction_reset {
+            Some("compaction_reset")
+        } else if self.reply_cuts >= HIGH_RISK_REPLY_CUTS {
+            Some("heavy_reply_cuts")
+        } else if !self.substantive_verify_after_last_edit {
+            Some("tmp_scratch_verify_only")
+        } else {
+            None
+        }
     }
 }
 
@@ -317,6 +329,7 @@ impl CleanSkipAudit {
 struct BashEffect {
     mutated: bool,
     verified_after_last_mutation: bool,
+    substantive_verification: bool,
 }
 
 struct HeredocSpec {
@@ -367,6 +380,45 @@ fn is_safe_temp_path(p: &str) -> bool {
         }
     }
     has_real_component
+}
+
+fn is_safe_temp_root(p: &str) -> bool {
+    matches!(p, "/tmp" | "/tmp/" | "/var/tmp" | "/var/tmp/")
+}
+
+fn is_safe_relative_subpath(p: &str) -> bool {
+    if p.is_empty() || p.starts_with('/') || has_shell_expansion(p) {
+        return false;
+    }
+    let mut has_real_component = false;
+    for comp in p.split('/') {
+        if comp == ".." {
+            return false;
+        }
+        if !comp.is_empty() && comp != "." {
+            has_real_component = true;
+        }
+    }
+    has_real_component
+}
+
+fn is_safe_temp_target(p: &str, in_temp_dir: bool) -> bool {
+    is_safe_temp_path(p) || (in_temp_dir && is_safe_relative_subpath(p))
+}
+
+fn is_temp_path_ref(p: &str, in_temp_dir: bool) -> bool {
+    let trimmed = p.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "/tmp"
+        || trimmed.starts_with("/tmp/")
+        || trimmed == "/var/tmp"
+        || trimmed.starts_with("/var/tmp/")
+    {
+        return true;
+    }
+    in_temp_dir && !trimmed.starts_with('/') && !trimmed.split('/').any(|c| c == "..")
 }
 
 fn is_safe_cache_path(p: &str) -> bool {
@@ -739,7 +791,55 @@ fn split_pipe_stages(seg: &str) -> Vec<&str> {
     stages
 }
 
-fn has_workspace_redirect(stage: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellSep {
+    And,
+    Or,
+    Pipe,
+    Semi,
+    Newline,
+    LParen,
+    RParen,
+    Bg,
+}
+
+fn split_shell_ops(stripped: &str) -> Vec<(&str, Option<ShellSep>)> {
+    let bytes = stripped.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep = match bytes[i] {
+            b'\n' => Some((ShellSep::Newline, 1)),
+            b';' => Some((ShellSep::Semi, 1)),
+            b'(' => Some((ShellSep::LParen, 1)),
+            b')' => Some((ShellSep::RParen, 1)),
+            b'&' if bytes.get(i + 1) == Some(&b'&') => Some((ShellSep::And, 2)),
+            b'&' if !matches!(bytes.get(i.wrapping_sub(1)), Some(b'>' | b'<'))
+                && bytes.get(i + 1) != Some(&b'>') =>
+            {
+                Some((ShellSep::Bg, 1))
+            }
+            b'|' if bytes.get(i + 1) == Some(&b'|') => Some((ShellSep::Or, 2)),
+            b'|' if bytes.get(i.wrapping_sub(1)) != Some(&b'>') => Some((ShellSep::Pipe, 1)),
+            _ => None,
+        };
+        if let Some((kind, width)) = sep {
+            out.push((stripped[start..i].trim(), Some(kind)));
+            i += width;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let tail = stripped[start..].trim();
+    if !tail.is_empty() {
+        out.push((tail, None));
+    }
+    out
+}
+
+fn has_workspace_redirect_in_cwd(stage: &str, in_temp_dir: bool) -> bool {
     let bytes = stage.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -757,7 +857,8 @@ fn has_workspace_redirect(stage: &str) -> bool {
                             || target.strip_suffix('-').is_some_and(|d| {
                                 !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
                             })));
-                if !is_fd_dup && target != "/dev/null" && !is_safe_temp_path(target) {
+                if !is_fd_dup && target != "/dev/null" && !is_safe_temp_target(target, in_temp_dir)
+                {
                     return true;
                 }
                 i += 2;
@@ -775,7 +876,7 @@ fn has_workspace_redirect(stage: &str) -> bool {
                     .split(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>'))
                     .next()
                     .unwrap_or("");
-                if target != "/dev/null" && !is_safe_temp_path(target) {
+                if target != "/dev/null" && !is_safe_temp_target(target, in_temp_dir) {
                     return true;
                 }
                 i += skip;
@@ -920,8 +1021,94 @@ fn find_exec_mutates(args: &[&str]) -> bool {
     })
 }
 
-fn is_stage_mutating(stage: &str) -> bool {
-    if has_workspace_redirect(stage) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CdTarget {
+    SafeTempRoot,
+    SafeTempSubdir,
+    RelativeInTemp,
+    Other,
+}
+
+fn classify_cd_stage(stage: &str) -> Option<CdTarget> {
+    let tokens = stage_command_tokens(stage);
+    let (&first, args) = tokens.split_first()?;
+    if !matches!(first, "cd" | "pushd") {
+        let (sliced, _) = stage_cmd_and_args(&tokens);
+        return (first == "popd" || matches!(sliced, "cd" | "pushd" | "popd"))
+            .then_some(CdTarget::Other);
+    }
+    let mut target: Option<&str> = None;
+    let mut end_opts = false;
+    for &a in args {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if first == "pushd" && a.starts_with('+') {
+            return Some(CdTarget::Other);
+        }
+        if !end_opts && a == "-" {
+            return Some(CdTarget::Other);
+        }
+        if !end_opts && a.starts_with('-') {
+            if first == "pushd"
+                || !a[1..]
+                    .bytes()
+                    .all(|b| matches!(b, b'L' | b'P' | b'e' | b'@'))
+            {
+                return Some(CdTarget::Other);
+            }
+            continue;
+        }
+        if target.is_some() {
+            return Some(CdTarget::Other);
+        }
+        target = Some(a);
+    }
+    let Some(dir) = target else {
+        return Some(CdTarget::Other);
+    };
+    if is_safe_temp_root(dir) {
+        Some(CdTarget::SafeTempRoot)
+    } else if is_safe_temp_path(dir) {
+        Some(CdTarget::SafeTempSubdir)
+    } else if is_safe_relative_subpath(dir) {
+        Some(CdTarget::RelativeInTemp)
+    } else {
+        Some(CdTarget::Other)
+    }
+}
+
+fn apply_cd_target(
+    target: CdTarget,
+    in_temp_dir: &mut bool,
+    temp_unconditional: &mut bool,
+    guarded: bool,
+    unconditional_ok: bool,
+) {
+    match target {
+        CdTarget::SafeTempRoot => {
+            *in_temp_dir = true;
+            *temp_unconditional = unconditional_ok;
+        }
+        CdTarget::SafeTempSubdir => {
+            *in_temp_dir = guarded;
+            *temp_unconditional = guarded && unconditional_ok;
+        }
+        CdTarget::RelativeInTemp => {
+            let next = *in_temp_dir && guarded;
+            *in_temp_dir = next;
+            *temp_unconditional = next && *temp_unconditional && unconditional_ok;
+        }
+        CdTarget::Other => {
+            *in_temp_dir = false;
+            *temp_unconditional = false;
+        }
+    }
+}
+
+fn is_stage_mutating_in_cwd(stage: &str, in_temp_dir: bool) -> bool {
+    if has_workspace_redirect_in_cwd(stage, in_temp_dir) {
         return true;
     }
     let tokens = stage_command_tokens(stage);
@@ -932,20 +1119,20 @@ fn is_stage_mutating(stage: &str) -> bool {
             targets.is_empty()
                 || !targets
                     .iter()
-                    .all(|p| is_safe_temp_path(p) || is_safe_cache_path(p))
+                    .all(|p| is_safe_temp_target(p, in_temp_dir) || is_safe_cache_path(p))
         }
         "mkdir" | "touch" => {
             if args.iter().any(|a| matches!(*a, "-m" | "-t" | "-d" | "-r")) {
                 return true;
             }
             let targets = positional_args(args);
-            targets.is_empty() || !targets.iter().all(|p| is_safe_temp_path(p))
+            targets.is_empty() || !targets.iter().all(|p| is_safe_temp_target(p, in_temp_dir))
         }
         "tee" => {
             let targets = positional_args(args);
             !targets
                 .iter()
-                .all(|p| *p == "/dev/null" || is_safe_temp_path(p))
+                .all(|p| *p == "/dev/null" || is_safe_temp_target(p, in_temp_dir))
         }
         b if has_word(MUTATE, b) => true,
         "sed" => sed_is_in_place(args),
@@ -956,6 +1143,379 @@ fn is_stage_mutating(stage: &str) -> bool {
         "find" => args.contains(&"-delete") || find_exec_mutates(args),
         _ => false,
     }
+}
+
+fn has_workspace_mutation_with_cwd(stripped: &str) -> bool {
+    let mut in_temp_dir = false;
+    let mut temp_unconditional = false;
+    let mut errexit = false;
+    let mut dummy_pipefail = false;
+    let mut cdpath_set = false;
+    let mut control_depth: usize = 0;
+    let mut subshell_stack: Vec<(bool, bool, bool, usize)> = Vec::new();
+    let mut prev_sep: Option<ShellSep> = None;
+
+    for (stage, sep_after) in split_shell_ops(stripped) {
+        if !stage.is_empty() {
+            let tokens = stage_command_tokens(stage);
+            let mut saw_control = false;
+            let mut kw_idx = 0;
+            while kw_idx < tokens.len() {
+                match tokens[kw_idx] {
+                    "!" => kw_idx += 1,
+                    "if" | "for" | "while" | "until" | "case" | "select" | "{" => {
+                        control_depth += 1;
+                        saw_control = true;
+                        kw_idx += 1;
+                    }
+                    "fi" | "done" | "esac" | "}" => {
+                        control_depth = control_depth.saturating_sub(1);
+                        saw_control = true;
+                        kw_idx += 1;
+                    }
+                    "then" | "else" | "elif" | "do" | "function" => {
+                        saw_control = true;
+                        kw_idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let (base, args) = stage_cmd_and_args(&tokens[kw_idx..]);
+            let opaque_builtin = matches!(base, "builtin" | "eval" | "source" | ".");
+            if saw_control || opaque_builtin {
+                in_temp_dir = false;
+                temp_unconditional = false;
+                if opaque_builtin {
+                    errexit = false;
+                }
+            }
+            if tokens.iter().any(|t| t.starts_with("CDPATH=")) {
+                cdpath_set = true;
+            }
+            if is_stage_mutating_in_cwd(stage, in_temp_dir) {
+                return true;
+            }
+            let in_pipe = matches!(prev_sep, Some(ShellSep::Pipe))
+                || matches!(sep_after, Some(ShellSep::Pipe));
+            let prev_cond = matches!(prev_sep, Some(ShellSep::And | ShellSep::Or));
+            let sep_cond = matches!(sep_after, Some(ShellSep::And | ShellSep::Or));
+            let unconditional_stage = control_depth == 0 && !saw_control && !prev_cond;
+            if base == "set" {
+                let mut next_errexit = errexit;
+                apply_set_options(args, &mut next_errexit, &mut dummy_pipefail);
+                if !next_errexit {
+                    errexit = false;
+                } else if !in_pipe && unconditional_stage && tokens.first() == Some(&"set") {
+                    errexit = true;
+                }
+            } else if !in_pipe && !matches!(prev_sep, Some(ShellSep::Or)) {
+                if let Some(mut cd_target) = classify_cd_stage(stage) {
+                    if cdpath_set && cd_target == CdTarget::RelativeInTemp {
+                        cd_target = CdTarget::Other;
+                    }
+                    if control_depth > 0 || saw_control {
+                        in_temp_dir = false;
+                        temp_unconditional = false;
+                    } else {
+                        let guarded = matches!(sep_after, Some(ShellSep::And))
+                            || (errexit
+                                && unconditional_stage
+                                && matches!(sep_after, Some(ShellSep::Semi | ShellSep::Newline)));
+                        let unconditional_ok = unconditional_stage
+                            && !sep_cond
+                            && (errexit || matches!(cd_target, CdTarget::SafeTempRoot));
+                        apply_cd_target(
+                            cd_target,
+                            &mut in_temp_dir,
+                            &mut temp_unconditional,
+                            guarded,
+                            unconditional_ok,
+                        );
+                    }
+                }
+            }
+        }
+        match sep_after {
+            Some(ShellSep::And | ShellSep::Pipe) | None => {}
+            Some(ShellSep::Semi | ShellSep::Newline) => {
+                if !temp_unconditional {
+                    in_temp_dir = false;
+                }
+            }
+            Some(ShellSep::LParen) => {
+                subshell_stack.push((in_temp_dir, temp_unconditional, errexit, control_depth));
+            }
+            Some(ShellSep::RParen) => {
+                if subshell_stack.last().is_some_and(|s| s.3 == control_depth) {
+                    let (t, u, e, _) = subshell_stack.pop().unwrap();
+                    (in_temp_dir, temp_unconditional, errexit) = (t, u, e);
+                } else {
+                    in_temp_dir = false;
+                    temp_unconditional = false;
+                }
+            }
+            Some(ShellSep::Or | ShellSep::Bg) => {
+                in_temp_dir = false;
+                temp_unconditional = false;
+            }
+        }
+        prev_sep = sep_after;
+    }
+    false
+}
+
+fn skip_leading_opts<'a>(args: &'a [&'a str], takes_arg: &[&str]) -> &'a [&'a str] {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            return &args[i + 1..];
+        }
+        if takes_arg.contains(&a) {
+            i += 2;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    &args[i.min(args.len())..]
+}
+
+fn unwrap_exec_wrappers<'a>(mut slice: &'a [&'a str]) -> &'a [&'a str] {
+    loop {
+        slice = command_slice(slice);
+        let Some((&first, rest)) = slice.split_first() else {
+            return slice;
+        };
+        match first.rsplit('/').next().unwrap_or("") {
+            "nohup" => slice = rest,
+            "time" => slice = skip_leading_opts(rest, &["-f", "--format", "-o", "--output"]),
+            "nice" => slice = skip_leading_opts(rest, &["-n", "--adjustment"]),
+            "stdbuf" => slice = skip_leading_opts(rest, &["-i", "-o", "-e"]),
+            "timeout" | "gtimeout" => {
+                let after = skip_leading_opts(rest, &["-k", "--kill-after", "-s", "--signal"]);
+                slice = after.get(1..).unwrap_or(&[]);
+            }
+            "uv" | "poetry" | "pipenv" | "conda" => {
+                let Some(run_pos) = rest.iter().position(|&a| a == "run") else {
+                    return slice;
+                };
+                let next = skip_leading_opts(
+                    &rest[run_pos + 1..],
+                    &[
+                        "-n",
+                        "--name",
+                        "-p",
+                        "--prefix",
+                        "--python",
+                        "--with",
+                        "--directory",
+                        "-C",
+                        "--project",
+                    ],
+                );
+                if next.is_empty() {
+                    return slice;
+                }
+                slice = next;
+            }
+            _ => return slice,
+        }
+    }
+}
+
+fn is_temp_only_pytest_args(args: &[&str], in_temp_dir: bool) -> bool {
+    let mut targets = Vec::new();
+    let mut i = 0;
+    let mut end_opts = false;
+    while i < args.len() {
+        let a = args[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts
+            && matches!(
+                a,
+                "-k" | "-m"
+                    | "-o"
+                    | "-c"
+                    | "-n"
+                    | "-p"
+                    | "-W"
+                    | "-r"
+                    | "--rootdir"
+                    | "--confcutdir"
+                    | "--maxfail"
+                    | "--tb"
+                    | "--junitxml"
+                    | "--cov"
+                    | "--ignore"
+                    | "--ignore-glob"
+                    | "--deselect"
+                    | "--basetemp"
+            )
+        {
+            i += 2;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        targets.push(a);
+        i += 1;
+    }
+    if targets.is_empty() {
+        in_temp_dir
+    } else {
+        targets
+            .iter()
+            .all(|t| is_temp_path_ref(t.split("::").next().unwrap_or(t), in_temp_dir))
+    }
+}
+
+/// True when a verifying bash stage solely invokes a `/tmp/...` (or `/var/tmp/...`,
+/// or relative script while `cd`'d into `/tmp/...`) scratch script/test rather than
+/// a repo test runner or a workspace deliverable.
+fn is_tmp_scratch_script_stage(stage: &str, in_temp_dir: bool) -> bool {
+    let tokens = stage_command_tokens(stage);
+    let slice = unwrap_exec_wrappers(&tokens);
+    let Some((&first, args)) = slice.split_first() else {
+        return false;
+    };
+    if first.contains('/') && is_temp_path_ref(first, in_temp_dir) {
+        return true;
+    }
+    let base = first.rsplit('/').next().unwrap_or("");
+    if base == "python"
+        || base == "pypy"
+        || base == "pypy3"
+        || base
+            .strip_prefix("python")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if a == "--" {
+                return args
+                    .get(i + 1)
+                    .is_some_and(|&s| s != "-" && is_temp_path_ref(s, in_temp_dir));
+            }
+            if a == "-c" || a.starts_with("-c") {
+                return false;
+            }
+            if a == "-m" {
+                let Some(&module) = args.get(i + 1) else {
+                    return false;
+                };
+                let mod_args = &args[i + 2..];
+                if matches!(module, "pytest" | "unittest") {
+                    return is_temp_only_pytest_args(mod_args, in_temp_dir);
+                }
+                let pos = positional_args(mod_args);
+                return !pos.is_empty() && pos.iter().all(|p| is_temp_path_ref(p, in_temp_dir));
+            }
+            if matches!(a, "-W" | "-X" | "--check-hash-based-pycs") {
+                i += 2;
+                continue;
+            }
+            if a == "-" {
+                return false;
+            }
+            if a.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            return is_temp_path_ref(a, in_temp_dir);
+        }
+        return false;
+    }
+    if matches!(base, "pytest" | "py.test") {
+        return is_temp_only_pytest_args(args, in_temp_dir);
+    }
+    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if a == "--" {
+                return args
+                    .get(i + 1)
+                    .is_some_and(|&s| is_temp_path_ref(s, in_temp_dir));
+            }
+            if a == "-c"
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'))
+            {
+                return false;
+            }
+            if matches!(a, "-o" | "+o") {
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') || a.starts_with('+') {
+                i += 1;
+                continue;
+            }
+            return is_temp_path_ref(a, in_temp_dir);
+        }
+        return false;
+    }
+    if matches!(
+        base,
+        "node" | "ruby" | "perl" | "php" | "lua" | "Rscript" | "julia" | "tsx" | "ts-node"
+    ) {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if a == "--" {
+                return args
+                    .get(i + 1)
+                    .is_some_and(|&s| is_temp_path_ref(s, in_temp_dir));
+            }
+            if matches!(a, "-e" | "-E" | "-p" | "--eval" | "--print") {
+                return false;
+            }
+            if matches!(
+                a,
+                "-r" | "--require" | "--import" | "--loader" | "-I" | "--conditions"
+            ) {
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            return is_temp_path_ref(a, in_temp_dir);
+        }
+        return false;
+    }
+    if matches!(base, "deno" | "bun") {
+        if let Some((&sub, sub_args)) = args.split_first() {
+            if sub == "run" {
+                let pos = positional_args(sub_args);
+                return pos
+                    .first()
+                    .is_some_and(|&s| is_temp_path_ref(s, in_temp_dir));
+            }
+            if sub == "test" {
+                let pos = positional_args(sub_args);
+                return if pos.is_empty() {
+                    in_temp_dir
+                } else {
+                    pos.iter().all(|p| is_temp_path_ref(p, in_temp_dir))
+                };
+            }
+            if !sub.starts_with('-') && is_temp_path_ref(sub, in_temp_dir) {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
 }
 
 fn is_passive_stage(tokens: &[&str]) -> bool {
@@ -1081,11 +1641,10 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
         return BashEffect {
             mutated: true,
             verified_after_last_mutation: false,
+            substantive_verification: false,
         };
     };
-    let mutated = split_shell_stages(&stripped)
-        .into_iter()
-        .any(is_stage_mutating)
+    let mutated = has_workspace_mutation_with_cwd(&stripped)
         || stripped.contains("$(")
         || stripped.contains('`');
 
@@ -1101,6 +1660,7 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
         return BashEffect {
             mutated,
             verified_after_last_mutation: false,
+            substantive_verification: false,
         };
     }
 
@@ -1113,14 +1673,21 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
         return BashEffect {
             mutated,
             verified_after_last_mutation: false,
+            substantive_verification: false,
         };
     }
 
     let mut errexit = false;
     let mut pipefail = false;
     let mut verified = false;
+    let mut substantive = false;
+    let mut in_temp_dir = false;
+    let mut temp_unconditional = false;
 
     for (line_idx, line) in lines.iter().enumerate() {
+        if !temp_unconditional {
+            in_temp_dir = false;
+        }
         let is_last_line = line_idx + 1 == lines.len();
         // Semicolons are rejected unless every `;`-terminated prefix is a pure, non-mutating
         // `set` builtin (e.g. `set -o pipefail; cat input.in | python3 solve.py`).
@@ -1129,13 +1696,18 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
             return BashEffect {
                 mutated,
                 verified_after_last_mutation: false,
+                substantive_verification: false,
             };
         };
         for &part in leading {
-            if part.contains("&&") || !is_set_segment(part) || is_stage_mutating(part) {
+            if part.contains("&&")
+                || !is_set_segment(part)
+                || is_stage_mutating_in_cwd(part, in_temp_dir)
+            {
                 return BashEffect {
                     mutated,
                     verified_after_last_mutation: false,
+                    substantive_verification: false,
                 };
             }
             let tokens = stage_command_tokens(part);
@@ -1149,14 +1721,16 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
             return BashEffect {
                 mutated,
                 verified_after_last_mutation: false,
+                substantive_verification: false,
             };
         }
 
-        for seg in segs {
+        for (seg_idx, seg) in segs.iter().enumerate() {
             if seg.is_empty() || seg.starts_with('!') || is_control_keyword(seg) {
                 return BashEffect {
                     mutated,
                     verified_after_last_mutation: false,
+                    substantive_verification: false,
                 };
             }
             let stages = split_pipe_stages(seg);
@@ -1167,44 +1741,77 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
                 return BashEffect {
                     mutated,
                     verified_after_last_mutation: false,
+                    substantive_verification: false,
                 };
             }
-            let seg_mut = stages.iter().any(|st| is_stage_mutating(st));
+            let seg_mut = stages
+                .iter()
+                .any(|st| is_stage_mutating_in_cwd(st, in_temp_dir));
             if stages.len() == 1 {
                 let tokens = stage_command_tokens(stages[0]);
                 let (base, args) = stage_cmd_and_args(&tokens);
                 if base == "set" {
                     if seg_mut {
                         verified = false;
+                        substantive = false;
                     }
                     apply_set_options(args, &mut errexit, &mut pipefail);
                     continue;
                 }
                 if seg_mut {
                     verified = false;
+                    substantive = false;
                 } else if !is_non_verifying_stage(&tokens) {
                     verified = true;
+                    if !is_tmp_scratch_script_stage(stages[0], in_temp_dir) {
+                        substantive = true;
+                    }
+                }
+                if let Some(cd_target) = classify_cd_stage(stages[0]) {
+                    let has_more_and = seg_idx + 1 < segs.len();
+                    let guarded = has_more_and || errexit;
+                    let unconditional_ok = errexit && !has_more_and && seg_idx == 0;
+                    apply_cd_target(
+                        cd_target,
+                        &mut in_temp_dir,
+                        &mut temp_unconditional,
+                        guarded,
+                        unconditional_ok,
+                    );
                 }
             } else if pipefail {
                 if seg_mut {
                     verified = false;
-                } else if stages
-                    .iter()
-                    .any(|st| !is_non_verifying_stage(&stage_command_tokens(st)))
-                {
-                    verified = true;
+                    substantive = false;
+                } else {
+                    let mut saw_ver = false;
+                    let mut saw_sub = false;
+                    for st in &stages {
+                        if !is_non_verifying_stage(&stage_command_tokens(st)) {
+                            saw_ver = true;
+                            if !is_tmp_scratch_script_stage(st, in_temp_dir) {
+                                saw_sub = true;
+                            }
+                        }
+                    }
+                    if saw_ver {
+                        verified = true;
+                        substantive |= saw_sub;
+                    }
                 }
             } else {
                 if seg_mut {
                     return BashEffect {
                         mutated,
                         verified_after_last_mutation: false,
+                        substantive_verification: false,
                     };
                 }
                 let Some((last, upstream)) = stages.split_last() else {
                     return BashEffect {
                         mutated,
                         verified_after_last_mutation: false,
+                        substantive_verification: false,
                     };
                 };
                 let feeders_ok = upstream.iter().all(|st| {
@@ -1217,10 +1824,14 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
                 let last_active = !is_non_verifying_stage(&stage_command_tokens(last));
                 if feeders_ok && last_active {
                     verified = true;
+                    if !is_tmp_scratch_script_stage(last, in_temp_dir) {
+                        substantive = true;
+                    }
                 } else {
                     return BashEffect {
                         mutated,
                         verified_after_last_mutation: false,
+                        substantive_verification: false,
                     };
                 }
             }
@@ -1230,6 +1841,7 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
     BashEffect {
         mutated,
         verified_after_last_mutation: verified,
+        substantive_verification: verified && substantive,
     }
 }
 
@@ -1238,6 +1850,7 @@ fn is_mutating_bash(cmd: &str) -> bool {
     analyze_bash_command(cmd).mutated
 }
 
+#[cfg(test)]
 fn is_unmasked_verification_bash(cmd: &str) -> bool {
     analyze_bash_command(cmd).verified_after_last_mutation
 }
@@ -1283,11 +1896,12 @@ fn is_passive_lookup_bash(cmd: &str) -> bool {
     let Some(stripped) = strip_shell_literals(cmd) else {
         return false;
     };
-    if stripped.contains("$(") || stripped.contains('`') {
+    if stripped.contains("$(") || stripped.contains('`') || has_workspace_mutation_with_cwd(&stripped)
+    {
         return false;
     }
     let stages = split_shell_stages(&stripped);
-    if stages.is_empty() || stages.iter().any(|st| is_stage_mutating(st)) {
+    if stages.is_empty() {
         return false;
     }
     let mut has_probe = false;
@@ -1306,9 +1920,19 @@ fn is_passive_lookup_bash(cmd: &str) -> bool {
     has_probe
 }
 
+fn has_compaction_milestone(m: &ChatMessage) -> bool {
+    open_max_core::is_compaction_digest(m)
+        || (m.harness_note
+            && m.content
+                .as_deref()
+                .and_then(|c| c.get(..7))
+                .is_some_and(|p| p.eq_ignore_ascii_case("[epoch ")))
+}
+
 fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAudit {
     let mut pending: HashMap<String, (String, Value)> = HashMap::new();
-    let (mut mut_, mut ver, mut unres, mut err) = (false, false, false, false);
+    let (mut mut_, mut ver, mut sub_ver, mut unres, mut err) = (false, false, false, false, false);
+    let (mut compacted, mut reply_cuts) = (false, 0usize);
     let mut stop = None;
     for ev in events_log
         .lines()
@@ -1316,6 +1940,20 @@ fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAu
     {
         let cid = ev["call_id"].as_str().unwrap_or("");
         match ev["type"].as_str() {
+            Some("compacted") if ev["compacted_messages"].as_u64().unwrap_or(1) > 0 => {
+                compacted = true;
+            }
+            Some("harness_note") => {
+                let txt = ev["text"].as_str().unwrap_or("");
+                if txt.starts_with("[reply cut:") {
+                    reply_cuts += 1;
+                } else if txt
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("[epoch "))
+                {
+                    compacted = true;
+                }
+            }
             Some("tool_start") => {
                 let nm = ev["name"].as_str().unwrap_or("").into();
                 pending.insert(cid.into(), (nm, ev["args"].clone()));
@@ -1323,20 +1961,29 @@ fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAu
             Some("tool_end") => {
                 let ok = ev["ok"].as_bool().unwrap_or(false);
                 let out = ev["output"].as_str().unwrap_or("");
+                if !ok && out.starts_with("Not run: your reply reached the output limit") {
+                    reply_cuts += 1;
+                }
                 let Some((name, args)) = pending.remove(cid) else {
                     unres |= !ok;
                     continue;
                 };
                 match name.as_str() {
                     "edit_file" | "write_file" => {
-                        (mut_, ver, unres) = (mut_ || ok, false, !ok);
+                        (mut_, ver, sub_ver, unres) = (mut_ || ok, false, false, !ok);
                         let vc = tools::verify_command(&args);
                         if let (true, Some(c), Some((_, r))) =
                             (ok, vc, out.split_once("\n[verify "))
                         {
                             let h = r.lines().next().unwrap_or("");
-                            if h == "exit 0]" && is_unmasked_verification_bash(c) {
-                                ver = true;
+                            if h == "exit 0]" {
+                                let eff = analyze_bash_command(c);
+                                if eff.verified_after_last_mutation {
+                                    ver = true;
+                                    sub_ver = eff.substantive_verification;
+                                } else {
+                                    unres = true;
+                                }
                             } else if !h.starts_with("skipped:") {
                                 unres = true;
                             }
@@ -1356,7 +2003,7 @@ fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAu
                                 && !cmds.is_empty()
                                 && cmds.iter().all(|c| is_passive_lookup_bash(c));
                             if !passive_probe_miss {
-                                (ver, unres) = (false, true);
+                                (ver, sub_ver, unres) = (false, false, true);
                             }
                         } else {
                             for c in &cmds {
@@ -1364,9 +2011,13 @@ fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAu
                                 if eff.mutated {
                                     mut_ = true;
                                     ver = eff.verified_after_last_mutation;
+                                    sub_ver = eff.substantive_verification;
                                     unres = false;
                                 } else if eff.verified_after_last_mutation {
-                                    ver = ver || mut_ || workspace_changed;
+                                    let had_edit = ver || mut_ || workspace_changed;
+                                    ver = had_edit;
+                                    sub_ver =
+                                        sub_ver || (had_edit && eff.substantive_verification);
                                     unres = false;
                                 }
                             }
@@ -1386,8 +2037,11 @@ fn evaluate_clean_skip(events_log: &str, workspace_changed: bool) -> CleanSkipAu
     CleanSkipAudit {
         workspace_mutated: mut_ || workspace_changed,
         verified_after_last_edit: ver,
+        substantive_verify_after_last_edit: ver && sub_ver,
         clean_stop: !err && stop.as_deref() == Some("stop"),
         unresolved_failure: unres || !pending.is_empty(),
+        compaction_reset: compacted,
+        reply_cuts,
     }
 }
 
@@ -2013,12 +2667,10 @@ impl WorkspaceSnapshot {
 
 const CHECKER_MIN_TOKENS: usize = 2_048;
 const CHECKER_MAX_TOKENS: usize = 16_384;
+const CHECKER_VERDICT_RESERVE: usize = 512;
 
 fn checker_token_budget(author_out: u64) -> usize {
     (author_out / 6).clamp(CHECKER_MIN_TOKENS as u64, CHECKER_MAX_TOKENS as u64) as usize
-}
-fn pin_max_tokens(budget: usize) -> usize {
-    budget - usize::from(budget == Settings::default().max_tokens)
 }
 
 /// Fork the author's session (sharing `manifest` + `conversation_root` cache key),
@@ -2081,6 +2733,15 @@ impl<'a> SettingsGuard<'a> {
         budget: usize,
         eff: Option<Option<ReasoningEffort>>,
     ) -> Self {
+        Self::enter_shared(core, rounds, budget, eff, Arc::new(AtomicUsize::new(0)))
+    }
+    fn enter_shared(
+        core: &'a Core,
+        rounds: usize,
+        budget: usize,
+        eff: Option<Option<ReasoningEffort>>,
+        spent: Arc<AtomicUsize>,
+    ) -> Self {
         let mut s = core.settings.lock().unwrap();
         let was = (s.max_agent_iterations, s.reasoning_effort, s.max_tokens);
         let cap = s.max_agent_output_tokens.take();
@@ -2088,13 +2749,16 @@ impl<'a> SettingsGuard<'a> {
         if let Some(t) = eff {
             s.reasoning_effort = t;
         }
-        let pin = pin_max_tokens(budget);
-        s.max_tokens = if was.2 == Settings::default().max_tokens {
-            pin
+        let default_max = Settings::default().max_tokens;
+        let rem = budget.saturating_sub(spent.load(std::sync::atomic::Ordering::Relaxed)).max(1);
+        // Preserve `Settings::default().max_tokens` whenever remaining budget >= 4,096 so the
+        // non-sticky 4,096 cognitive brake stays active on the checker, while
+        // `max_agent_output_tokens` enforces the shared cumulative output ceiling.
+        s.max_tokens = if was.2 == default_max && rem >= CHECKER_BRAKE_FLOOR {
+            default_max
         } else {
-            was.2.min(pin)
+            was.2.min(rem)
         };
-        let spent = Arc::new(AtomicUsize::new(0));
         s.max_agent_output_tokens = Some((budget, spent.clone()));
         Self {
             core,
@@ -2360,12 +3024,82 @@ fn format_checker_prompt(task: Option<&str>, paths: &[String], diff_stat: &str) 
     format!(
         "{head}You are an independent spec-first verifier. Check the finished workspace against the literal request above.\n\
          Rules:\n\
-         - At most 3 turns. Do not edit project files; run targeted read-only `bash` checks.\n\
+         - Up to 3 tool rounds: do not edit project files; run targeted read-only `bash` checks, then emit your final verdict in plain text.\n\
          - Each `bash` call is numbered `CMD_1`, `CMD_2`, ... in call order.\n\
          - Cite observed non-zero failures one per line as: OBJECTION [CMD_N]: <concise defect, expected vs observed>\n\
          - Only cite a `CMD_N` that exited non-zero. If everything passes, reply `LGTM`.\n\n\
          Changed files:\n{list}\n{stat}"
     )
+}
+
+/// Extract the checker's final plain-text verdict emitted AFTER its last tool result
+/// (ignoring pre-tool narration on assistant messages that also carry tool calls).
+fn final_checker_verdict(msgs: &[ChatMessage]) -> Option<String> {
+    let after_last_tool = msgs
+        .iter()
+        .rposition(|m| m.role == "tool")
+        .map_or(0, |idx| idx + 1);
+    msgs[after_last_tool..].iter().rev().find_map(|m| {
+        let no_calls = m.tool_calls.as_deref().is_none_or(<[_]>::is_empty);
+        (m.role == "assistant" && no_calls)
+            .then_some(m.content.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn extract_checker_reply(msgs: &[ChatMessage]) -> String {
+    if let Some(verdict) = final_checker_verdict(msgs) {
+        return verdict;
+    }
+    msgs.iter()
+        .rev()
+        .find_map(|m| {
+            (m.role == "assistant")
+                .then_some(m.content.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// True when the checker ran at least one non-zero `CMD_N` and ended without emitting
+/// a final plain-text verdict after its last tool call (e.g. hit `CHECK_MAX_ROUNDS`
+/// mid-tool-use or exhausted its turn budget before synthesizing a reply).
+fn needs_checker_verdict_turn(msgs: &[ChatMessage], cmds: &[RecordedCmd]) -> bool {
+    final_checker_verdict(msgs).is_none() && cmds.iter().any(|c| !c.ok)
+}
+
+fn format_verdict_followup_prompt(cmds: &[RecordedCmd]) -> String {
+    let mut msg = String::from(
+        "Tool rounds finished. Do NOT call any tools. Emit your final plain-text verdict now.\n\
+         Non-zero command(s) observed in this check:\n",
+    );
+    for c in cmds.iter().filter(|c| !c.ok) {
+        let st = c
+            .exit_code
+            .map_or_else(|| "non-zero".into(), |e| format!("exit {e}"));
+        let preview: String = c
+            .command
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        msg.push_str(&format!("- CMD_{} ({st}): `{preview}`\n", c.id));
+    }
+    msg.push_str(
+        "\nReply ONLY with:\n\
+         - One or more lines of `OBJECTION [CMD_N]: <concise defect, expected vs observed>` citing genuine spec defects from the failing CMD_N list above, OR\n\
+         - `LGTM` if the non-zero exits were benign probes or false alarms.",
+    );
+    msg
 }
 
 fn format_handback_prompt(objs: &[(RecordedCmd, String)]) -> String {
@@ -2579,12 +3313,30 @@ async fn run_inner(
         "author_session": author, "author_requests": reqs, "paths": paths,
         "second_look_ran": false, "second_look_skipped_clean": false, "second_look_handback": false, "second_look_objections": 0,
     });
-    let clean = evaluate_clean_skip(&read_events(&core, &author), !touched.is_empty());
+    let mut clean = evaluate_clean_skip(&read_events(&core, &author), !touched.is_empty());
+    if !clean.compaction_reset && args.check_options.effort.is_none() && clean.can_skip() {
+        let (c, a) = (core.clone(), author.clone());
+        let check_compacted = move || {
+            sessions::last_compaction(&c, &a).is_some()
+                || sessions::load_messages(&c, &a)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ms| ms.iter().any(has_compaction_milestone))
+        };
+        match crate::until_stopped(args.quit.notified(), &mut None, check_compacted).await {
+            Some(true) if !crate::signalled() => clean.compaction_reset = true,
+            Some(false) if !crate::signalled() => {}
+            _ => return finish(code, None),
+        }
+    }
     if args.check_options.effort.is_none() && clean.can_skip() {
         rec["skipped"] = json!("clean_verified");
         rec["second_look_skipped_clean"] = json!(true);
         eprintln!("openmax: check: skipping clean verified run ({reqs} reqs)");
         return finish(code, Some(&rec));
+    }
+    if let Some(reason) = clean.high_risk_bypass_reason() {
+        rec["clean_skip_bypass"] = json!(reason);
     }
 
     let mut snap_guard = SnapGuard(Some(kept.join("checker-snap")));
@@ -2629,13 +3381,36 @@ async fn run_inner(
 
     let c_held = cmark.hold();
     let mut cid = forked.clone();
+    let eff = resolve_checker_effort(&core, args.check_options.effort);
+    let checker_spent = Arc::new(AtomicUsize::new(0));
+    let main_budget = budget.saturating_sub(CHECKER_VERDICT_RESERVE).max(1);
     let effort = {
-        let eff = resolve_checker_effort(&core, args.check_options.effort);
-        let g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, budget, eff);
+        let g = SettingsGuard::enter_shared(&core, CHECK_MAX_ROUNDS, main_budget, eff, checker_spent.clone());
         let cfg = turn(&args, prompt, forked, true);
         run_session(&core, &mut rx, &cfg, Some(&mut cid)).await;
         g.eff
     };
+    if !crate::signalled() {
+        if let Some(sid) = cid.as_deref().filter(|s| !core.is_running(s)) {
+            let (c, s) = (core.clone(), sid.to_string());
+            let loaded = crate::until_stopped(args.quit.notified(), &mut None, move || {
+                let msgs = sessions::load_messages(&c, &s).ok().flatten().unwrap_or_default();
+                let cmds = collect_checker_commands(&read_events(&c, &s));
+                (msgs, cmds)
+            }).await;
+            if let Some((msgs, cmds)) = loaded.filter(|_| !crate::signalled()) {
+                if needs_checker_verdict_turn(&msgs, &cmds)
+                    && checker_spent.load(std::sync::atomic::Ordering::Relaxed) < budget
+                {
+                    rec["checker_verdict_followup"] = json!(true);
+                    let verdict_prompt = format_verdict_followup_prompt(&cmds);
+                    let _g = SettingsGuard::enter_shared(&core, CHECK_VERDICT_ROUNDS, budget, eff, checker_spent.clone());
+                    let cfg = turn(&args, verdict_prompt, Some(sid.to_string()), true);
+                    run_session(&core, &mut rx, &cfg, None).await;
+                }
+            }
+        }
+    }
     ProcMark::release(c_held);
     if let Some(e) = effort {
         rec["checker_effort"] = json!(e.as_str());
@@ -2669,26 +3444,20 @@ async fn run_inner(
         return finish(code, Some(&rec));
     }
 
-    let (mut verified, mut verdicts) = cid.as_deref().map_or_else(Default::default, |sid| {
-        let msgs = sessions::load_messages(&core, sid)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let reply = msgs
-            .into_iter()
-            .rev()
-            .find_map(|m| {
-                (m.role == "assistant")
-                    .then_some(m.content)
-                    .flatten()
-                    .filter(|c| !c.trim().is_empty())
-            })
-            .unwrap_or_default();
-        verify_objections(
-            &parse_cmd_objections(&reply),
-            &collect_checker_commands(&read_events(&core, sid)),
-        )
-    });
+    let (mut verified, mut verdicts) = match cid.as_deref() {
+        None => Default::default(),
+        Some(sid) => {
+            let (c, s) = (core.clone(), sid.to_string());
+            match crate::until_stopped(args.quit.notified(), &mut None, move || {
+                let msgs = sessions::load_messages(&c, &s).ok().flatten().unwrap_or_default();
+                let reply = extract_checker_reply(&msgs);
+                verify_objections(&parse_cmd_objections(&reply), &collect_checker_commands(&read_events(&c, &s)))
+            }).await {
+                Some(v) if !crate::signalled() => v,
+                _ => return finish(code, Some(&rec)),
+            }
+        }
+    };
     if !fixed.is_empty() && !verified.is_empty() {
         let mut confirmed = Vec::new();
         for (mut cmd, reason) in verified {
@@ -2752,7 +3521,6 @@ async fn run_inner(
         .ok();
     let hb_held = amark.hold();
     let (hb_code, hb_stop_reason, spent, deferred_cap_stderr) = {
-        let _no_critic = EnvGuard::set("OPENMAX_NO_CRITIC", "1");
         let g = SettingsGuard::enter(&core, 8, 16_384, None);
         // Defer hand-back `Done` and cap-exit stderr until recheck decides
         // whether a capped hand-back passed all checks and promotes to exit 0.
@@ -3092,24 +3860,17 @@ mod tests {
     }
 
     #[test]
-    fn pin_max_tokens_avoids_default_4096_unpinned_sentinel() {
-        let def = Settings::default().max_tokens;
-        assert_eq!(pin_max_tokens(def), def - 1);
-        assert_eq!(pin_max_tokens(2_048), 2_048);
-        assert_eq!(pin_max_tokens(8_192), 8_192);
-        assert_eq!(pin_max_tokens(16_384), 16_384);
-    }
-
-    #[test]
-    fn settings_guard_clamps_rounds_and_tokens_and_restores_on_drop() {
+    fn settings_guard_preserves_default_cognitive_brake_while_enforcing_output_budget() {
         let dir = temp_dir("settings-guard");
         let (core, _rx) = Core::new(dir.clone()).unwrap();
+        let def = Settings::default().max_tokens;
         {
             let mut s = core.settings.lock().unwrap();
             s.max_agent_iterations = 300;
-            s.max_tokens = 4_096;
+            s.max_tokens = def;
             s.reasoning_effort = Some(ReasoningEffort::High);
         }
+        // Budget == 4,096: keeps default max_tokens (4,096 cognitive brake active) + output cap 4,096.
         {
             let _g = SettingsGuard::enter(
                 &core,
@@ -3120,13 +3881,14 @@ mod tests {
             let s = core.settings.lock().unwrap();
             assert_eq!(
                 (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
-                (3, 4_095, Some(ReasoningEffort::Medium))
+                (3, def, Some(ReasoningEffort::Medium))
             );
             assert_eq!(
                 s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap),
                 Some(4_096)
             );
         }
+        // Budget == 16,384: STILL keeps default max_tokens (does NOT bypass 4,096 brake!) while capping cumulative output at 16,384.
         {
             let _g = SettingsGuard::enter(
                 &core,
@@ -3137,24 +3899,42 @@ mod tests {
             let s = core.settings.lock().unwrap();
             assert_eq!(
                 (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
-                (3, 16_384, Some(ReasoningEffort::Medium))
+                (3, def, Some(ReasoningEffort::Medium))
             );
             assert_eq!(
                 s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap),
                 Some(16_384)
             );
         }
+        // Budget < 4,096: clamps max_tokens down to budget.
+        {
+            let _g = SettingsGuard::enter(
+                &core,
+                CHECK_MAX_ROUNDS,
+                3_000,
+                Some(Some(ReasoningEffort::Medium)),
+            );
+            let s = core.settings.lock().unwrap();
+            assert_eq!(
+                (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
+                (3, 3_000, Some(ReasoningEffort::Medium))
+            );
+            assert_eq!(
+                s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap),
+                Some(3_000)
+            );
+        }
         let s = core.settings.lock().unwrap();
         assert_eq!(
             (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
-            (300, 4_096, Some(ReasoningEffort::High))
+            (300, def, Some(ReasoningEffort::High))
         );
         assert!(s.max_agent_output_tokens.is_none());
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn settings_guard_respects_smaller_user_caps() {
+    fn settings_guard_respects_custom_user_max_tokens_caps() {
         let dir = temp_dir("settings-small-cap");
         let (core, _rx) = Core::new(dir.clone()).unwrap();
         {
@@ -3166,6 +3946,21 @@ mod tests {
             let _g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, 6_000, None);
             let s = core.settings.lock().unwrap();
             assert_eq!((s.max_agent_iterations, s.max_tokens), (2, 1_024));
+        }
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.max_agent_iterations = 10;
+            s.max_tokens = 8_192;
+        }
+        {
+            let _g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, 6_000, None);
+            let s = core.settings.lock().unwrap();
+            assert_eq!((s.max_agent_iterations, s.max_tokens), (3, 6_000));
+        }
+        {
+            let _g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, 16_384, None);
+            let s = core.settings.lock().unwrap();
+            assert_eq!((s.max_agent_iterations, s.max_tokens), (3, 8_192));
         }
         let _ = fs::remove_dir_all(dir);
     }
@@ -4376,21 +5171,516 @@ mod tests {
     }
 
     #[test]
-    fn env_guard_sets_and_restores_previous_or_absent_value() {
-        const KEY: &str = "OPENMAX_TEST_ENV_GUARD_HAND_BACK";
-        std::env::remove_var(KEY);
-        {
-            let _g = EnvGuard::set(KEY, "1");
-            assert_eq!(std::env::var(KEY).as_deref(), Ok("1"));
+    fn cd_temp_dir_tracks_relative_redirects_without_workspace_escape() {
+        // Relative redirects after `cd /tmp/... &&` write into /tmp, NOT the workspace.
+        for non_mut in [
+            "cd /tmp/openmax-scratch && cat > verify_final.py <<'PY'\nassert True\nPY",
+            "cd /tmp/openmax-scratch && cat > verify_final.py <<'PY' && python3 verify_final.py\nassert True\nPY",
+            "cd /tmp && cat > scratch.log",
+            "cd /tmp; cat > a.log; cat > b.log",
+            "mkdir -p /tmp/openmax-scratch && cd /tmp/openmax-scratch && mkdir -p sub && cd sub && cat > run.py <<'PY'\nprint(1)\nPY",
+            "set -e\ncd /tmp/openmax-scratch\ncat > verify.py <<'PY'\nassert 1 == 1\nPY\npython3 verify.py",
+            "cd /var/tmp/openmax-check && touch note.txt && rm -f note.txt",
+        ] {
+            assert!(
+                !is_mutating_bash(non_mut),
+                "temp-cwd redirect/file op must NOT be classified as workspace mutation: {non_mut}"
+            );
         }
-        assert!(std::env::var_os(KEY).is_none());
 
-        std::env::set_var(KEY, "prior");
-        {
-            let _g = EnvGuard::set(KEY, "1");
-            assert_eq!(std::env::var(KEY).as_deref(), Ok("1"));
+        // Any escape (`..`), absolute workspace path, dynamic `$VAR`, unguarded `;`,
+        // subshell exit, pipe-local `cd`, or `cd` back to workspace MUST still be mutating!
+        for mutating in [
+            "cd /tmp && cat > ../workspace/x",
+            "cd /tmp/openmax-scratch && cat > ../../app/out.txt",
+            "cd /tmp/openmax-scratch && cat > /app/out.txt",
+            "cd /tmp/openmax-scratch && cd .. && cat > out.txt",
+            "cd /tmp/openmax-scratch && cd /app && cat > out.txt",
+            "cd /tmp/openmax-scratch && cd - && cat > out.txt",
+            "cd /tmp/openmax-scratch && cd && cat > out.txt",
+            "cd $DIR && cat > out.txt",
+            "cd \"$TMPDIR\" && cat > out.txt",
+            "cd /tmp/nonexistent; cat > out.txt",
+            "cd /tmp/openmax-scratch && cat > a.py; cat > leak.txt",
+            "(cd /tmp && cat > a.py); cat > workspace.txt",
+            "cd /tmp | cat > workspace.txt",
+            "cd /tmp || cat > workspace.txt",
+            "cd /tmp && rm -rf .",
+            "cd /tmp && rm -rf ../app",
+            // All 8+ P0 #2 `cd /tmp` workspace-mutation bypass payloads MUST be detected!
+            "! cd /tmp/nonexistent && cat > evil.txt",
+            "env cd /tmp && cat > evil.txt",
+            "sudo cd /tmp && cat > evil.txt",
+            "cd /tmp && CDPATH=/workspace cd sub && cat > evil.txt",
+            "CDPATH=/workspace; cd /tmp && cd sub && cat > evil.txt",
+            "pushd /tmp && pushd +1 && cat > evil.txt",
+            "pushd -n /tmp && cat > evil.txt",
+            "cd /tmp && builtin cd /workspace && cat > evil.txt",
+            "cd /tmp; { cd /workspace; }; cat > evil.txt",
+            "cd /tmp; eval 'cd /workspace'; cat > evil.txt",
+            "cd /tmp; source /tmp/switch.sh; cat > evil.txt",
+            "cd /tmp; . /tmp/switch.sh; cat > evil.txt",
+            "false && cd /tmp; cat > evil.txt",
+            "if false; then\ncd /tmp\nfi\ncat > evil.txt",
+            "case x in y) cd /tmp;; esac; cat > evil.txt",
+            "false && set -e; cd /tmp/nonexistent; cat > evil.txt",
+            "(set -e); cd /tmp/nonexistent; cat > evil.txt",
+            "set -e\ncd /tmp/nonexistent && true\ncat > evil.txt",
+        ] {
+            assert!(
+                is_mutating_bash(mutating),
+                "unsafe / escaped / unguarded redirect MUST stay mutating: {mutating}"
+            );
         }
-        assert_eq!(std::env::var(KEY).as_deref(), Ok("prior"));
-        std::env::remove_var(KEY);
+
+        // Writing a scratch file via `cd /tmp/openmax-scratch && cat > verify_final.py` AFTER
+        // repo tests already passed must NOT falsely wipe `verified_after_last_edit`.
+        let log = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "app.py"}}),
+            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "5 passed"}),
+            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "cd /tmp/openmax-scratch && cat > verify_final.py <<'PY'\nassert True\nPY"}}),
+            json!({"type": "tool_end", "call_id": "b2", "ok": true, "output": ""}),
+            json!({"type": "done", "stop_reason": "stop"}),
+        ]);
+        let audit = evaluate_clean_skip(&log, true);
+        assert!(
+            audit.can_skip(),
+            "post-pytest temp scratch write must keep clean-skip green: {audit:?}"
+        );
+    }
+
+    #[test]
+    fn clean_skip_high_risk_bypasses_fire_on_compaction_cuts_and_tmp_only_verify() {
+        // 1. Compaction event bypasses clean-skip even when tests passed.
+        let with_compaction = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+            json!({"type": "compacted", "tokens_before": 120000, "tokens_after": 28000, "compacted_messages": 24}),
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
+            json!({"type": "done", "stop_reason": "stop"}),
+        ]);
+        let comp_audit = evaluate_clean_skip(&with_compaction, true);
+        assert!(!comp_audit.can_skip() && comp_audit.compaction_reset);
+        assert_eq!(comp_audit.high_risk_bypass_reason(), Some("compaction_reset"));
+
+        // Zero-message no-op `/compact` does NOT trigger compaction bypass.
+        let noop_compact = ev_lines(&[
+            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+            json!({"type": "compacted", "tokens_before": 4000, "tokens_after": 4000, "compacted_messages": 0}),
+            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
+            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
+            json!({"type": "done", "stop_reason": "stop"}),
+        ]);
+        assert!(evaluate_clean_skip(&noop_compact, true).can_skip());
+
+        // Epoch milestone note in transcript also counts as compaction, while a plain user prompt does not.
+        let note = |s: &str| ChatMessage {
+            harness_note: true,
+            ..ChatMessage::user(s)
+        };
+        assert!(has_compaction_milestone(&note(
+            "[epoch milestone 1 | folded 8 msgs (~40000 tok)]"
+        )));
+        assert!(has_compaction_milestone(&note("[Epoch 1] summary")));
+        assert!(!has_compaction_milestone(&ChatMessage::user(
+            "[Epoch 1] train the model"
+        )));
+
+        // 2. Heavy reply cuts (>= 4) bypass clean-skip; <= 3 still clean-skip.
+        let make_cuts_log = |n_cuts: usize| {
+            let mut evs = vec![
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+            ];
+            for _ in 0..n_cuts {
+                evs.push(json!({
+                    "type": "harness_note",
+                    "call_id": "",
+                    "text": "[reply cut: it reached max_tokens (4096) before any tool call; continue]"
+                }));
+            }
+            evs.push(json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}));
+            evs.push(json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}));
+            evs.push(json!({"type": "done", "stop_reason": "stop"}));
+            ev_lines(&evs)
+        };
+        assert!(evaluate_clean_skip(&make_cuts_log(3), true).can_skip());
+        let cut4 = evaluate_clean_skip(&make_cuts_log(4), true);
+        assert!(!cut4.can_skip() && cut4.reply_cuts == 4);
+        assert_eq!(cut4.high_risk_bypass_reason(), Some("heavy_reply_cuts"));
+
+        // 3. `/tmp/...` scratch-only verification after the last edit bypasses clean-skip.
+        for tmp_only in [
+            "python3 /tmp/openmax-scratch/verify.py",
+            "cd /tmp/openmax-scratch && cat > verify_final.py <<'PY' && python3 verify_final.py\nassert True\nPY",
+            "pytest /tmp/openmax-scratch/test_self.py",
+            "python3 -m pytest /tmp/openmax-scratch/test_self.py::test_ok",
+            "bash /tmp/openmax-scratch/check.sh",
+            "/tmp/openmax-scratch/run_check",
+            "uv run python /tmp/openmax-scratch/verify.py",
+            "timeout 30 python3 /tmp/check.py",
+            "gtimeout 30 python3 /tmp/check.py",
+        ] {
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "app.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": tmp_only}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            let audit = evaluate_clean_skip(&log, true);
+            assert!(
+                !audit.can_skip()
+                    && audit.verified_after_last_edit
+                    && !audit.substantive_verify_after_last_edit
+                    && audit.high_risk_bypass_reason() == Some("tmp_scratch_verify_only"),
+                "tmp-only verify must bypass clean-skip: {tmp_only} -> {audit:?}"
+            );
+        }
+
+        // 4. Direct workspace deliverable execution & repo test runners STILL clean-skip
+        //    (even when passing `/tmp/...` as output paths or redirecting logs to `/tmp/...`).
+        for substantive in [
+            "pytest -q",
+            "cargo test --lib",
+            "make test > /tmp/openmax-scratch/tests.log 2>&1",
+            "python3 /app/foo.py",
+            "python3 /app/cli.py --output /tmp/result.json",
+            "cd /tmp/openmax-scratch && python3 /app/foo.py",
+            "./solver --check",
+            "python3 -m unittest",
+            "uv run pytest -q",
+        ] {
+            let log = ev_lines(&[
+                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "app.py"}}),
+                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
+                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": substantive}}),
+                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
+                json!({"type": "done", "stop_reason": "stop"}),
+            ]);
+            let audit = evaluate_clean_skip(&log, true);
+            assert!(
+                audit.can_skip() && audit.substantive_verify_after_last_edit,
+                "substantive verify must still clean-skip: {substantive} -> {audit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn needs_checker_verdict_turn_detects_missing_post_tool_verdict_only_with_failing_cmd() {
+        let tool_call = open_max_core::types::ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: open_max_core::types::ToolCallFunction {
+                name: "bash".into(),
+                arguments: r#"{"command":"false"}"#.into(),
+            },
+            extra_content: None,
+        };
+        let failing_cmd = RecordedCmd {
+            id: 2,
+            command: "grep -q two out.txt".into(),
+            ok: false,
+            exit_code: Some(1),
+            output_tail: "one".into(),
+        };
+        let passing_cmd = RecordedCmd {
+            id: 1,
+            command: "true".into(),
+            ok: true,
+            exit_code: Some(0),
+            output_tail: String::new(),
+        };
+
+        // Pre-tool narration on an assistant message WITH tool_calls is NOT a final verdict!
+        let mid_tool_msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("check"),
+            ChatMessage::assistant(Some("Let me check out.txt".into()), Some(vec![tool_call])),
+            ChatMessage::tool("c1", "exit code 1"),
+        ];
+        assert!(final_checker_verdict(&mid_tool_msgs).is_none());
+        assert!(needs_checker_verdict_turn(
+            &mid_tool_msgs,
+            &[passing_cmd.clone(), failing_cmd.clone()]
+        ));
+        // All-passing commands never need a verdict-only synthesis turn.
+        assert!(!needs_checker_verdict_turn(
+            &mid_tool_msgs,
+            std::slice::from_ref(&passing_cmd)
+        ));
+
+        // Once a post-tool assistant text verdict is emitted, no follow-up is needed.
+        let mut finished = mid_tool_msgs.clone();
+        finished.push(ChatMessage::assistant(
+            Some("OBJECTION [CMD_2]: out.txt missing two".into()),
+            None,
+        ));
+        assert_eq!(
+            final_checker_verdict(&finished).as_deref(),
+            Some("OBJECTION [CMD_2]: out.txt missing two")
+        );
+        assert!(!needs_checker_verdict_turn(
+            &finished,
+            std::slice::from_ref(&failing_cmd)
+        ));
+
+        let prompt = format_verdict_followup_prompt(&[passing_cmd, failing_cmd]);
+        assert!(prompt.contains("Do NOT call any tools"), "{prompt}");
+        assert!(prompt.contains("CMD_2 (exit 1): `grep -q two out.txt`"), "{prompt}");
+        assert!(!prompt.contains("CMD_1"), "only non-zero commands should be listed: {prompt}");
+    }
+
+    async fn spawn_mock_sse_server(
+        responses: Vec<String>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let rec_clone = recorded.clone();
+        let queue = Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::from(responses),
+        ));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let rec = rec_clone.clone();
+                let q = queue.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    if let Ok(v) = serde_json::from_slice::<Value>(&buf[header_end..]) {
+                        rec.lock().unwrap().push(v);
+                    }
+                    let body = q
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"LGTM\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()
+                        });
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), recorded)
+    }
+
+    fn mock_sse_chunks(chunks: &[Value]) -> String {
+        let mut s = String::new();
+        for c in chunks {
+            s.push_str("data: ");
+            s.push_str(&c.to_string());
+            s.push_str("\n\n");
+        }
+        s.push_str("data: [DONE]\n\n");
+        s
+    }
+
+    fn mock_bash_sse(id: &str, command: &str, out_toks: u64) -> String {
+        mock_sse_chunks(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"bash","arguments":json!({"command":command}).to_string()}}]},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":out_toks}}),
+        ])
+    }
+
+    fn mock_text_sse(text: &str, out_toks: u64) -> String {
+        mock_sse_chunks(&[
+            json!({"choices":[{"delta":{"content":text},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":out_toks}}),
+        ])
+    }
+
+    #[tokio::test]
+    async fn checker_exhausting_tool_rounds_gets_guaranteed_verdict_turn_and_keeps_4096_brake() {
+        let root = temp_dir("verdict-followup-e2e");
+        let data_dir = root.join("data");
+        let project = root.join("proj");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+
+        // Author writes wrong file with large output (120,000 tokens -> budget = 16,384).
+        // Checker exhausts ALL 3 tool rounds (CMD_1 passes, CMD_2 fails, CMD_3 passes) with NO text reply!
+        // Guaranteed verdict follow-up fires on the same checker session -> checker cites CMD_2 ->
+        // verified & handed back -> author fixes out.txt -> recheck passes!
+        let responses = vec![
+            mock_bash_sse("a1", "printf 'one\\n' > out.txt", 119_950),
+            mock_text_sse("wrote out.txt", 50),
+            mock_bash_sse("c1", "true", 100),
+            mock_bash_sse("c2", "grep -q two out.txt", 100),
+            mock_bash_sse("c3", "ls out.txt", 100),
+            mock_text_sse("OBJECTION [CMD_2]: out.txt holds one instead of two", 60),
+            mock_bash_sse("h1", "printf 'two\\n' > out.txt", 80),
+            mock_text_sse("fixed out.txt", 40),
+        ];
+        let (base_url, sent) = spawn_mock_sse_server(responses).await;
+
+        let (core, rx) = Core::new(data_dir.clone()).unwrap();
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.base_url = base_url;
+            s.api_key = Some("test-key".into());
+            s.model = "test-model".into();
+            s.context_tokens = Some(131_072);
+            s.max_tokens = Settings::default().max_tokens;
+            s.reasoning_effort = Some(ReasoningEffort::High);
+        }
+        open_max_core::trust::trust_project(&data_dir, &project).unwrap();
+        core.set_project_approval_mode(&project, ApprovalMode::Auto)
+            .unwrap();
+
+        let args = HeadlessArgs {
+            prompts: vec!["Write 'two' to out.txt".into()],
+            project: project.clone(),
+            continue_session: false,
+            session: None,
+            json: true,
+            second_look: true,
+            check_options: CheckOptions::default(),
+            internal_checker: false,
+            quit: Arc::new(Notify::new()),
+        };
+
+        let code = run(core.clone(), rx, args).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            fs::read_to_string(project.join("out.txt")).unwrap(),
+            "two\n",
+            "author hand-back after guaranteed verdict turn must fix out.txt"
+        );
+
+        let reqs = sent.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 8, "2 author + 3 checker tool rounds + 1 verdict followup + 2 handback");
+        // Bug 2 verification on the wire: even with 16,384 output budget, Turn 1 of the checker
+        // preserves the 4,096 cognitive brake instead of pinning 16,384!
+        assert_eq!(reqs[2]["max_tokens"], 4_096, "checker Turn 1 must keep 4,096 brake: {}", reqs[2]);
+        assert_eq!(reqs[2]["reasoning_effort"], "medium", "checker downshifts High -> Medium");
+        // Bug 1 verification on the wire: request 5 is the verdict-only follow-up listing CMD_2.
+        let followup_msgs = reqs[5]["messages"].to_string();
+        assert!(
+            followup_msgs.contains("Tool rounds finished") && followup_msgs.contains("CMD_2"),
+            "verdict follow-up must prompt for final verdict citing CMD_2: {followup_msgs}"
+        );
+
+        // Verify record.json captured the verdict follow-up, verified objection, and hand-back pass.
+        let checks_dir = data_dir.join("checks");
+        let rec_path = fs::read_dir(&checks_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("record.json"))
+            .find(|p| p.exists())
+            .expect("record.json must be saved");
+        let rec: Value = serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
+        assert_eq!(rec["checker_verdict_followup"], true, "{rec}");
+        assert_eq!(rec["checker_max_tokens"], 16_384, "{rec}");
+        assert_eq!(rec["second_look_objections"], 1, "{rec}");
+        assert_eq!(rec["second_look_handback"], true, "{rec}");
+        assert_eq!(rec["handback_recheck"][0]["passes"], true, "{rec}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn checker_exhausting_tool_rounds_with_all_passing_cmds_skips_verdict_followup() {
+        let root = temp_dir("verdict-skip-allpass-e2e");
+        let data_dir = root.join("data");
+        let project = root.join("proj");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+
+        let responses = vec![
+            mock_bash_sse("a1", "printf 'one\\n' > out.txt", 2_000),
+            mock_text_sse("wrote out.txt", 50),
+            mock_bash_sse("c1", "true", 100),
+            mock_bash_sse("c2", "true", 100),
+            mock_bash_sse("c3", "true", 100),
+        ];
+        let (base_url, sent) = spawn_mock_sse_server(responses).await;
+
+        let (core, rx) = Core::new(data_dir.clone()).unwrap();
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.base_url = base_url;
+            s.api_key = Some("test-key".into());
+            s.model = "test-model".into();
+            s.context_tokens = Some(131_072);
+            s.max_tokens = Settings::default().max_tokens;
+        }
+        open_max_core::trust::trust_project(&data_dir, &project).unwrap();
+        core.set_project_approval_mode(&project, ApprovalMode::Auto)
+            .unwrap();
+
+        let args = HeadlessArgs {
+            prompts: vec!["Write 'one' to out.txt".into()],
+            project: project.clone(),
+            continue_session: false,
+            session: None,
+            json: true,
+            second_look: true,
+            check_options: CheckOptions::default(),
+            internal_checker: false,
+            quit: Arc::new(Notify::new()),
+        };
+
+        let code = run(core, rx, args).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            5,
+            "all-passing checker rounds must not waste an extra verdict follow-up"
+        );
+
+        let rec_path = fs::read_dir(data_dir.join("checks"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("record.json"))
+            .find(|p| p.exists())
+            .expect("record.json must be saved");
+        let rec: Value = serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
+        assert!(rec.get("checker_verdict_followup").is_none(), "{rec}");
+        assert_eq!(rec["second_look_objections"], 0, "{rec}");
+
+        let _ = fs::remove_dir_all(root);
     }
 }
