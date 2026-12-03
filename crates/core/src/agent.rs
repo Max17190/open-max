@@ -1060,13 +1060,8 @@ async fn run_loop(
                         if images {
                             (at_reserve, reserve_refusal, no_room) = (false, None, false);
                         }
-                        // A failed rewrite leaves the file stale, so the next save writes it whole.
-                        if (lone || images || size.as_ref().is_some_and(|(_, changed)| *changed))
-                            && !save_messages(core, session_id, guard.messages(), true).await
-                        {
-                            if let Some(data) = core.sessions.lock().await.get_mut(session_id) {
-                                data.persisted_count = sessions::PERSISTED_STALE;
-                            }
+                        if lone || images || size.as_ref().is_some_and(|(_, changed)| *changed) {
+                            save_messages(core, session_id, guard.messages(), true).await;
                         }
                         if images {
                             core.send_agent(session_id, AgentEvent::Retry { attempt: 2, max_attempts: 2, reason: format!("the provider refused images a tool just returned ({message}); each is now a line saying so") });
@@ -1135,7 +1130,8 @@ async fn run_loop(
             }
         };
 
-        refresh_approval_policy_canonical(
+        // Reload mode/hooks/permissions without mutating the already-sent KV prefix; narration lands after reply.
+        reload_approval_policy(
             core,
             session_id,
             project_root,
@@ -1143,9 +1139,7 @@ async fn run_loop(
             &mut policy_mode,
             &mut hooks,
             &mut permissions,
-            guard.messages(),
-        )
-        .await;
+        );
         // Charged in the units admission used, so a reply without usage pays
         // the calibrated estimate rather than a raw one that undercounts it.
         spend.record(
@@ -1187,11 +1181,13 @@ async fn run_loop(
             && content.trim().len() < 256
             && !matches!(result.finish_reason.as_str(), "cancelled" | TRUNCATED)
             && result.usage.is_some_and(|u| {
-                u.reasoning_tokens.unwrap_or_else(|| {
-                    u.completion_tokens
-                        .saturating_sub(2 * crate::types::estimate_tokens(content.len()) as u64)
-                }) * 10
-                    >= limit as u64 * 7
+                u.reasoning_tokens
+                    .unwrap_or_else(|| {
+                        u.completion_tokens
+                            .saturating_sub(2 * crate::types::estimate_tokens(content.len()) as u64)
+                    })
+                    .saturating_mul(10)
+                    >= (limit as u64).saturating_mul(7)
             });
         let capped = result.finish_reason != "refusal" && (hit || (silent && repeated) || near);
         let kind = if near {
@@ -1262,11 +1258,7 @@ async fn run_loop(
                 reply.reasoning_origin = Some(client.origin());
             }
             guard.messages().push(reply);
-            if !save_messages(core, session_id, guard.messages(), gc_rewrote).await && gc_rewrote {
-                if let Some(d) = core.sessions.lock().await.get_mut(session_id) {
-                    d.persisted_count = sessions::PERSISTED_STALE;
-                }
-            }
+            save_messages(core, session_id, guard.messages(), gc_rewrote).await;
         }
 
         if cancelled.is_cancelled() {

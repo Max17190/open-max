@@ -1813,17 +1813,16 @@ pub const PERSISTED_STALE: usize = usize::MAX;
 /// may ignore it; a caller about to act on the recorded state (a refusal
 /// continuation) must not.
 pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted: &mut usize, rewrite: bool) -> bool {
-    if let Err(message) = ensure_owned(core, id) {
-        core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {message}") });
-        return false;
-    }
+    let fail = |persisted: &mut usize, reason: String| {
+        if rewrite && *persisted > 0 { *persisted = PERSISTED_STALE; }
+        core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {reason}") });
+        false
+    };
+    if let Err(message) = ensure_owned(core, id) { return fail(persisted, message); }
     let path = messages_path(core, id);
     let (mut memo, _flock) = match lock_store(core) {
         Ok(store) => store,
-        Err(reason) => {
-            core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {reason}") });
-            return false;
-        }
+        Err(reason) => return fail(persisted, reason),
     };
     // Same rule as the sidecars, and for the same reason: cancellation is
     // cooperative, so a turn keeps running for a while after `delete` and
@@ -1837,15 +1836,7 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         // A damaged index is a different state: the write is being dropped
         // for a reason the user can fix, so say so instead of losing the
         // transcript quietly.
-        Err(reason) => {
-            core.send_agent(
-                id,
-                AgentEvent::Error {
-                    message: format!("warning: failed to persist session to disk: {reason}"),
-                },
-            );
-            return false;
-        }
+        Err(reason) => return fail(persisted, reason),
     }
     let needs_rewrite = rewrite || messages.len() < *persisted;
     // Validate before replacing existing bytes. A failed append below may
@@ -1857,10 +1848,7 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
                 Err("an existing transcript must be loaded before appending".into())
             } else { Ok(()) }
         });
-        if let Err(message) = checked {
-            core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {message}") });
-            return false;
-        }
+        if let Err(message) = checked { return fail(persisted, message); }
     }
 
     // The first save creates the transcript (the check above refused an
@@ -1901,13 +1889,7 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         }
         Err(e) => {
             memo.transcripts.remove(id);
-            core.send_agent(
-                id,
-                AgentEvent::Error {
-                    message: format!("warning: failed to persist session to disk: {e}"),
-                },
-            );
-            false
+            fail(persisted, e)
         }
     }
 }

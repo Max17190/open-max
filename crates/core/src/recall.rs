@@ -1060,9 +1060,7 @@ pub fn render(report: &RecallReport) -> String {
             format!("{}d", hit.age_hours / 24)
         };
         let who = match (&hit.session, &hit.title) {
-            (Some(id), Some(title)) => {
-                format!("session {} \"{}\"", &id[..8.min(id.len())], title)
-            }
+            (Some(id), Some(title)) => format!("session {} \"{title}\"", &id[..floor_char_boundary(id, 8)]),
             _ => "project memory".to_string(),
         };
         // `path:line` is the address convention every editor, grep and agent
