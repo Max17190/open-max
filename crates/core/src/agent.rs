@@ -1361,9 +1361,6 @@ async fn run_loop(
                     kept,
                     thought_loop,
                 );
-                if capped && kind == crate::notes::CutKind::Thought {
-                    closing.note_cut_recovery();
-                }
                 save_note(core, session_id, guard.messages(), note).await;
                 continue 'turns;
             }
@@ -1930,8 +1927,6 @@ async fn run_loop(
                 append_and_emit_note(core, session_id, guard.messages(), &hint);
             }
             epoch.observe_round(guard.messages(), factor, &estimate);
-        } else if capped && kind == crate::notes::CutKind::Thought {
-            closing.note_cut_recovery();
         }
         let paced = settings
             .request_budget_cycles
@@ -3683,7 +3678,7 @@ mod tests {
                 prompt, bare,
                 "the bare prompt must not survive beside the built-ins"
             );
-            assert!(prompt.contains("Rules:"), "{prompt}");
+            assert!(prompt.contains("Tools: "), "{prompt}");
             assert_eq!(data.registry.tool_names().len(), tools::TOOL_NAMES.len());
         }
         assert_eq!(
@@ -14040,7 +14035,7 @@ echo run >> {}
                 .next()
                 .unwrap();
             let project = line
-                .split_once(" working on the project at ")
+                .split_once(" at ")
                 .unwrap()
                 .1
                 .strip_suffix('.')
@@ -14862,12 +14857,12 @@ echo run >> {}
             let _ = std::fs::remove_dir_all(dir);
             (stop, limits)
         };
-        // File 1: cut@4k -> 16k -> cut@16k -> steps once to 32k -> lands uncut -> snaps to 4k & resets spent;
-        // File 2: cut@4k -> gets 16k again (not stuck at 4k) -> lands uncut -> finishes at 4k!
+        // File 1: cut@8k -> 16k -> cut@16k -> steps once to 32k -> lands uncut -> snaps to 8k & resets spent;
+        // File 2: cut@8k -> gets 16k again (not stuck at 8k) -> lands uncut -> finishes at 8k!
         let (stop, limits) = run(vec![cut.clone(), cut.clone(), ok1, cut.clone(), ok2, STOP_SSE.into()]).await;
-        assert_eq!((stop.as_str(), limits.as_slice()), ("stop", &[4096, 16384, 32768, 4096, 16384, 4096][..]));
-        // Repeated unrecoverable cuts step once to 32k then drop back to 4k and terminate cleanly.
+        assert_eq!((stop.as_str(), limits.as_slice()), ("stop", &[8192, 16384, 32768, 8192, 16384, 8192][..]));
+        // Repeated unrecoverable cuts step once to 32k then drop back to 8k and terminate cleanly.
         let (stop2, limits2) = run(vec![cut]).await;
-        assert_eq!((stop2.as_str(), limits2.as_slice()), ("length", &[4096, 16384, 32768, 4096, 4096, 4096][..]));
+        assert_eq!((stop2.as_str(), limits2.as_slice()), ("length", &[8192, 16384, 32768, 8192, 8192, 8192][..]));
     }
 }

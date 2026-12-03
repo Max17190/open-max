@@ -993,29 +993,21 @@ async fn masked_verification_pipelines_semicolons_and_exit_zero_crashes_keep_clo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn zero_edit_premature_stop_after_reply_cut_intercepts_once_without_false_positives_on_qa() {
-    // Part 1: 5+ rounds with 0 edits followed by a 4096 reply cut and a scratch text stop -> intercepted ONCE.
+async fn zero_edit_premature_stop_strictly_intercepts_unclosed_fence_or_empty_without_blocking_qa() {
+    // Part 1: 5+ rounds with 0 edits ending in an unclosed code fence -> intercepted ONCE.
     let dir1 = std::env::temp_dir().join(format!("omx-cc-zero-cut-{}", uuid::Uuid::new_v4()));
     let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
     std::fs::create_dir_all(&proj1).unwrap();
     std::fs::write(proj1.join("bin.txt"), "0x1000: mov eax, 1\n").unwrap();
     let proj1 = proj1.canonicalize().unwrap();
 
-    let cut = json!({
-        "choices": [{
-            "message": { "role": "assistant", "content": "", "reasoning_content": "long thought..." },
-            "finish_reason": "length"
-        }],
-        "usage": { "prompt_tokens": 100, "completion_tokens": 4096, "completion_tokens_details": { "reasoning_tokens": 4095 } }
-    });
     let (url1, bodies1) = recording_endpoint(vec![
         call("r1", "read_file", json!({ "path": "bin.txt" })),
         call("b1", "bash", json!({ "command": "true" })),
         call("b2", "bash", json!({ "command": "true" })),
         call("b3", "bash", json!({ "command": "true" })),
         call("b4", "bash", json!({ "command": "true" })),
-        cut,
-        text("Looking at the offset table, I should inspect the next branch to derive the formula."),
+        text("```python\ndef derive():"),
         text("Confirmed: no file edits requested."),
     ])
     .await;
@@ -1026,16 +1018,16 @@ async fn zero_edit_premature_stop_after_reply_cut_intercepts_once_without_false_
     let reqs1 = bodies1.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir1);
 
-    assert_eq!(reqs1, 8, "5 rounds + cut + intercepted zero-edit stop + final stop");
+    assert_eq!(reqs1, 7, "5 rounds + intercepted unclosed-fence stop + final stop");
     assert_eq!(
         ev1.iter()
             .filter(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == ZERO_EDIT_STOP_NOTE))
             .count(),
         1,
-        "post-cut zero-edit stop must trigger ZERO_EDIT_STOP_NOTE once"
+        "unclosed-fence zero-edit stop must trigger ZERO_EDIT_STOP_NOTE once"
     );
 
-    // Part 2: 12-round read-only Q&A exploration with 0 edits and complete final answer -> ZERO interceptions!
+    // Part 2: 12-round read-only Q&A exploration with 0 edits and short/colon reply -> ZERO interceptions!
     let dir2 = std::env::temp_dir().join(format!("omx-cc-zero-qa-{}", uuid::Uuid::new_v4()));
     let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
     std::fs::create_dir_all(&proj2).unwrap();
@@ -1045,9 +1037,7 @@ async fn zero_edit_premature_stop_after_reply_cut_intercepts_once_without_false_
     let mut qa_replies: Vec<Value> = (1..=12)
         .map(|i| call(&format!("q{i}"), "bash", json!({ "command": "true" })))
         .collect();
-    qa_replies.push(text(
-        "The module architecture is centered around `run()` in `arch.rs`, which handles initialization and dispatches work cleanly.",
-    ));
+    qa_replies.push(text("Summary in `arch.rs`:"));
     let (url2, bodies2) = recording_endpoint(qa_replies).await;
     configure(&data2, &proj2, &url2);
     let (core2, mut rx2) = Core::new(data2).unwrap();
@@ -1060,43 +1050,32 @@ async fn zero_edit_premature_stop_after_reply_cut_intercepts_once_without_false_
     assert!(
         !ev2.iter()
             .any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == ZERO_EDIT_STOP_NOTE)),
-        "Q&A complete answer must never trigger ZERO_EDIT_STOP_NOTE"
+        "Q&A short or trailing-colon answer must never trigger ZERO_EDIT_STOP_NOTE"
     );
 
-    // Part 3: CutKind::Text cut followed by clean final text OR CutKind::Thought cut followed by
-    // thorough (>= 400 chars) complete Q&A answer must NEVER trigger ZERO_EDIT_STOP_NOTE!
-    let dir3 = std::env::temp_dir().join(format!("omx-cc-zero-textcut-{}", uuid::Uuid::new_v4()));
+    // Part 3: Read-only Q&A where a non-trivial bash command exits 1 (mutated.is_empty()) -> ZERO FAILING_BASH_NOTE!
+    let dir3 = std::env::temp_dir().join(format!("omx-cc-ro-fail-{}", uuid::Uuid::new_v4()));
     let (data3, proj3) = (dir3.join("data"), dir3.join("project"));
     std::fs::create_dir_all(&proj3).unwrap();
     let proj3 = proj3.canonicalize().unwrap();
-    let text_cut = json!({
-        "choices": [{
-            "message": { "role": "assistant", "content": "Section 1: ".to_string() + &"architecture detail ".repeat(140) },
-            "finish_reason": "length"
-        }],
-        "usage": { "prompt_tokens": 100, "completion_tokens": 4096 }
-    });
     let (url3, bodies3) = recording_endpoint(vec![
         call("b1", "bash", json!({ "command": "true" })),
         call("b2", "bash", json!({ "command": "true" })),
-        call("b3", "bash", json!({ "command": "true" })),
-        call("b4", "bash", json!({ "command": "true" })),
-        call("b5", "bash", json!({ "command": "true" })),
-        text_cut,
-        text("Section 2 concludes the report."),
+        call("b3", "bash", json!({ "command": "python3 -c 'import sys; sys.exit(1)'" })),
+        text("Checked and answered."),
     ])
     .await;
     configure(&data3, &proj3, &url3);
     let (core3, mut rx3) = Core::new(data3).unwrap();
     let id3 = sessions::create(&core3, proj3.display().to_string()).unwrap().id;
-    let ev3 = drive_turn(&core3, &mut rx3, &id3, &proj3, "write a detailed architecture report").await;
+    let ev3 = drive_turn(&core3, &mut rx3, &id3, &proj3, "inspect repo").await;
     let reqs3 = bodies3.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir3);
-    assert_eq!(reqs3, 7, "5 rounds + text cut + final continuation with zero ZERO_EDIT_STOP_NOTE");
+    assert_eq!(reqs3, 4, "read-only exit-1 must stop cleanly without FAILING_BASH_NOTE wakeup");
     assert!(
         !ev3.iter()
-            .any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == ZERO_EDIT_STOP_NOTE)),
-        "CutKind::Text continuation must never trigger ZERO_EDIT_STOP_NOTE"
+            .any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == FAILING_BASH_NOTE)),
+        "mutated.is_empty() must never fire FAILING_BASH_NOTE"
     );
 }
 
@@ -1225,7 +1204,7 @@ async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_turns() {
-    const MICRO_STEP_NOTE: &str = "[harness: 4+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
+    const MICRO_STEP_NOTE: &str = "[harness: 3+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
     const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
     const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
 
@@ -1236,25 +1215,23 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
     std::fs::write(project.join("a.txt"), "l1\nl2\nl3\nl4\n").unwrap();
     let project = project.canonicalize().unwrap();
 
-    // 4 single-call RO turns -> MICRO_STEP_NOTE inline;
+    // 3 single-call RO turns -> MICRO_STEP_NOTE inline;
     // 3 same-file slices -> SLICE_SPIN_NOTE inline;
-    // edit steal.sh + run `sh steal.sh` generating `stolen_A1.npy` -> verifies cleanly (no UNVERIFIED_EDIT_NOTE);
+    // edit steal.sh + verify (`sh -n steal.sh`) + run `sh steal.sh` generating `stolen_A1.npy` while clean -> stays clean (no UNVERIFIED_EDIT_NOTE);
     // 3 post-verify RO turns -> CLEAN_PASS_CONVERGE_NOTE inline -> clean stop (0 extra wakeups!).
     let (url, bodies) = recording_endpoint(vec![
         call("m1", "list_dir", json!({ "path": "." })),
         call("m2", "read_file", json!({ "path": "a.txt" })),
         call("m3", "grep", json!({ "pattern": "l1" })),
-        call("m4", "bash", json!({ "command": "ls" })),
         call("s1", "bash", json!({ "command": "sed -n '1,2p' a.txt" })),
         call("s2", "bash", json!({ "command": "head -n 2 a.txt" })),
         call("s3", "read_file", json!({ "path": "a.txt", "offset": 3, "limit": 2 })),
         call("e1", "write_file", json!({ "path": "steal.sh", "content": "#!/bin/sh\nprintf 'BIN' > stolen_A1.npy\n" })),
+        call("v0", "bash", json!({ "command": "sh -n steal.sh" })),
         call("v1", "bash", json!({ "command": "sh steal.sh" })),
         call("p1", "list_dir", json!({ "path": "." })),
         call("p2", "read_file", json!({ "files": [{"path": "steal.sh"}, {"path": "a.txt"}] })),
         call("p3", "grep", json!({ "pattern": "BIN" })),
-        call("p4", "list_dir", json!({ "path": "." })),
-        call("p5", "grep", json!({ "pattern": "steal" })),
         text("generated stolen_A1.npy and verified"),
     ])
     .await;
@@ -1266,7 +1243,7 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
     let reqs = bodies.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir);
 
-    assert_eq!(reqs, 15, "14 tool rounds + 1 clean stop (0 extra wakeup turns)");
+    assert_eq!(reqs, 13, "12 tool rounds + 1 clean stop (0 extra wakeup turns)");
     let notes: Vec<&str> = events.iter().filter_map(|e| match e {
         AgentEvent::HarnessNote { text, .. } => Some(text.as_str()),
         _ => None,

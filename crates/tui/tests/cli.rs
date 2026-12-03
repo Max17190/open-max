@@ -4424,7 +4424,7 @@ fn a_check_caps_rounds_and_tokens_downshifts_high_effort_and_keeps_clean_stop() 
     let _ = std::fs::remove_dir_all(shared.project.parent().unwrap());
 
     // 2b. High-output author (`120_000 / 6 == 20_000`) sets the cumulative checker
-    //     budget ceiling to `16_384` while preserving the non-sticky `4_096` brake
+    //     budget ceiling to `16_384` while preserving the non-sticky `8_192` brake
     //     on the wire for Turn 1.
     let hi_script = vec![
         bash_with_out("h0", "printf 'one\n' > out.txt", 119_950),
@@ -4441,7 +4441,7 @@ fn a_check_caps_rounds_and_tokens_downshifts_high_effort_and_keeps_clean_stop() 
         hi_script,
     );
     assert_eq!((hi.code, hi.sent.len()), (Some(0), 4), "{}", hi.stderr);
-    assert_eq!(hi.sent[2]["max_tokens"], 4096, "{}", hi.sent[2]);
+    assert_eq!(hi.sent[2]["max_tokens"], 8192, "{}", hi.sent[2]);
     assert_eq!(hi.record()["checker_max_tokens"], 16_384);
     let _ = std::fs::remove_dir_all(hi.project.parent().unwrap());
 

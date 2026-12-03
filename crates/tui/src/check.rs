@@ -5375,8 +5375,8 @@ mod tests {
         let reqs = sent.lock().unwrap().clone();
         assert_eq!(reqs.len(), 8, "2 author + 3 checker tool rounds + 1 verdict followup + 2 handback");
         // Bug 2 verification on the wire: even with 16,384 output budget, Turn 1 of the checker
-        // preserves the 4,096 cognitive brake instead of pinning 16,384!
-        assert_eq!(reqs[2]["max_tokens"], 4_096, "checker Turn 1 must keep 4,096 brake: {}", reqs[2]);
+        // preserves the 8,192 soft-checkpoint brake instead of pinning 16,384!
+        assert_eq!(reqs[2]["max_tokens"], 8_192, "checker Turn 1 must keep 8,192 brake: {}", reqs[2]);
         assert_eq!(reqs[2]["reasoning_effort"], "medium", "checker downshifts High -> Medium");
         // Bug 1 verification on the wire: request 5 is the verdict-only follow-up listing CMD_2.
         let followup_msgs = reqs[5]["messages"].to_string();

@@ -1251,7 +1251,7 @@ from bash in one of two ways:
 - `openmax -p "<task>"` runs it as a print-mode turn in this tree.
 
 One command runs one child; nothing queues or schedules them. A bash call
-that outlives its `timeout_secs` (120 unless set, at most 600) is stopped with
+that outlives its `timeout_secs` (60 unless set, at most 600) is stopped with
 signals to its whole process group, which end a sub-agent in it before its
 cleanup (see `kill -9` below). Give the call a timeout that covers the task, or
 start the sub-agent in a tmux session of its own, which is also how several run
