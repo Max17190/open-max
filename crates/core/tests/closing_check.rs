@@ -3,7 +3,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{drive_turn, recording_endpoint};
+use common::{drive_turn, recording_endpoint, recording_http_script};
 use open_max_core::{sessions, state::Core, types::AgentEvent};
 use serde_json::{json, Value};
 
@@ -1251,5 +1251,87 @@ async fn repro_critic_v3_triggers_at_4_rounds_uses_16k_cap_packs_nongit_subdir_c
     assert_eq!(reqs2, 5, "read-only 4-round turn must skip critic");
     assert!(!ev2.iter().any(|e| matches!(
         e, AgentEvent::HarnessNote { text, .. } if text.starts_with("[critic:")
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repro_critic_retries_http_400_at_reply_reserve_and_remembers_author_refusal_clamp() {
+    let ok = |v: Value| (200u16, "application/json", v.to_string());
+    let err400 = || (400u16, "application/json", r#"{"error":{"message":"max_tokens exceeds 8192"}}"#.to_string());
+
+    // Part A: critic asks 16,384, gets HTTP 400, retries ONCE at reply_reserve (4,096) and passes.
+    let dir1 = std::env::temp_dir().join(format!("omx-critic-400-{}", uuid::Uuid::new_v4()));
+    let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
+    std::fs::create_dir_all(&proj1).unwrap();
+    let proj1 = proj1.canonicalize().unwrap();
+    let (url1, bodies1) = recording_http_script(vec![
+        ok(call("w1", "write_file", json!({ "path": "app.py", "content": "x = 1\n" }))),
+        ok(call("b1", "bash", json!({ "command": "true" }))),
+        ok(call("b2", "bash", json!({ "command": "true" }))),
+        ok(call("b3", "bash", json!({ "command": "true" }))),
+        ok(text("done")),
+        err400(),
+        ok(text("VERDICT: PASS")),
+    ])
+    .await;
+    configure(&data1, &proj1, &url1);
+    let (core1, mut rx1) = Core::new(data1).unwrap();
+    let id1 = sessions::create(&core1, proj1.display().to_string()).unwrap().id;
+    let ev1 = drive_turn(&core1, &mut rx1, &id1, &proj1, "create app.py").await;
+    let reqs1: Vec<Value> = bodies1.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(dir1);
+
+    assert_eq!(reqs1.len(), 7, "4 tool rounds + stop + 400 critic + retry critic: {reqs1:?}");
+    assert_eq!(reqs1[5]["max_tokens"], 16_384, "attempt 1 asks 16,384");
+    assert!(
+        reqs1[6]["max_tokens"].as_u64().is_some_and(|n| (64..16_384).contains(&n)),
+        "attempt 2 retries at reply_reserve: {}",
+        reqs1[6]
+    );
+    assert!(ev1.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=pass repro=none woke=false]"
+    )));
+
+    // Part B: author turn hits length-cut -> raises max_tokens -> HTTP 400 -> clamps client.reply_bounds.0
+    // so critic directly asks <= accepted (never sends 16,384!).
+    let dir2 = std::env::temp_dir().join(format!("omx-critic-clamp-{}", uuid::Uuid::new_v4()));
+    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
+    std::fs::create_dir_all(&proj2).unwrap();
+    let proj2 = proj2.canonicalize().unwrap();
+    let cut_reply = json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "x".repeat(4_000) },
+            "finish_reason": "length"
+        }]
+    });
+    let (url2, bodies2) = recording_http_script(vec![
+        ok(call("w1", "write_file", json!({ "path": "app.py", "content": "x = 1\n" }))),
+        ok(cut_reply),
+        err400(),
+        ok(call("b1", "bash", json!({ "command": "true" }))),
+        ok(call("b2", "bash", json!({ "command": "true" }))),
+        ok(call("b3", "bash", json!({ "command": "true" }))),
+        ok(text("done")),
+        ok(text("VERDICT: PASS")),
+    ])
+    .await;
+    configure(&data2, &proj2, &url2);
+    let (core2, mut rx2) = Core::new(data2).unwrap();
+    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
+    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "create app.py").await;
+    let reqs2: Vec<Value> = bodies2.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let _ = std::fs::remove_dir_all(dir2);
+
+    assert_eq!(reqs2.len(), 8, "1st round + cut + 400 retry + 3 bash + stop + 1 clamped critic");
+    let accepted = reqs2[0]["max_tokens"].as_u64().unwrap();
+    let raised = reqs2[2]["max_tokens"].as_u64().unwrap();
+    assert!(raised > accepted, "cut must raise limit before 400: accepted={accepted} raised={raised}");
+    let critic_lim = reqs2[7]["max_tokens"].as_u64().unwrap();
+    assert!(
+        critic_lim <= accepted,
+        "critic must inherit clamped reply_bounds.0 <= {accepted}, got {critic_lim}"
+    );
+    assert!(ev2.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=pass repro=none woke=false]"
     )));
 }

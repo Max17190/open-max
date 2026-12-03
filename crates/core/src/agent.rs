@@ -1104,9 +1104,11 @@ async fn run_loop(
                             continue 'turns;
                         }
                         let usual = endpoint.reply_limit(used_real);
-                        at_reserve = !(endpoint.reply_reserve < usual
-                            && usual < limit
-                            && (roomy.is_some() || cs.raise > 0));
+                        let raised = roomy.is_some() || cs.raise > 0;
+                        at_reserve = !(endpoint.reply_reserve < usual && usual < limit && raised);
+                        if accepted > 0 && raised {
+                            client.reply_bounds.0 = client.reply_bounds.0.min(accepted);
+                        }
                         no_room = true;
                         cs.on_refused();
                         continue 'turns;
