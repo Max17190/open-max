@@ -834,6 +834,7 @@ async fn run_loop(
     // A reply cut inside a call or its text gets room once. A refusal or spent room means asking for the rest in parts.
     let (mut room, mut no_room, mut spent) = (None::<usize>, false, false);
     let mut epoch = EpochController::default();
+    epoch.semantic_handoff = true;
     let (mut image_refusal, mut accepted, mut cut_gc_start) = (None::<String>, 0, None::<usize>);
     let mut size_steps = SizeSteps::default(); // A request refused for its size (413): the steps it has taken.
 
