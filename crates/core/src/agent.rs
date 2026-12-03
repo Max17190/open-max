@@ -1130,8 +1130,8 @@ async fn run_loop(
             }
         };
 
-        // Reload mode/hooks/permissions without mutating the already-sent KV prefix; narration lands after reply.
-        reload_approval_policy(
+        // Refresh mode/hooks/permissions; `narrate_approval_policy` appends after saved/sent messages to preserve KV prefix.
+        refresh_approval_policy_canonical(
             core,
             session_id,
             project_root,
@@ -1139,7 +1139,9 @@ async fn run_loop(
             &mut policy_mode,
             &mut hooks,
             &mut permissions,
-        );
+            guard.messages(),
+        )
+        .await;
         // Charged in the units admission used, so a reply without usage pays
         // the calibrated estimate rather than a raw one that undercounts it.
         spend.record(
