@@ -18,9 +18,9 @@ pub(crate) const DIGEST_PREFIX: &str = "[context note:";
 pub(crate) const MILESTONE_PREFIX: &str = "[epoch milestone ";
 pub(crate) const EPOCH_FRONTIER_WINDOW: usize = 32_768;
 pub(crate) const EOQ_MIN_TOKENS: usize = 112_000;
-pub(crate) const EOQ_MAX_TOKENS: usize = 176_000;
+pub(crate) const EOQ_MAX_TOKENS: usize = 160_000;
 pub(crate) const EPOCH_KEEP_EXCHANGES: usize = 5;
-pub(crate) const EPOCH_KEEP_MIN_TOKENS: usize = 20_000;
+pub(crate) const EPOCH_KEEP_MIN_TOKENS: usize = 10_000;
 pub(crate) const EPOCH_COOLDOWN_TURNS: u32 = 16;
 pub(crate) const MAX_AUTO_FOLDS: u32 = 3;
 pub(crate) const TIER1_TOKEN_CAP: usize = 8_000;
@@ -575,11 +575,10 @@ pub(crate) fn eoq_threshold(
     let fin = |v: f64, lo: f64, d: f64| if v.is_finite() { v.max(lo) } else { d };
     let (r, d) = (fin(r_cw, 1.0, DEFAULT_CACHE_RATIO), fin(ema_delta, 500.0, 2_000.0));
     let (re, rd) = (fin(r_eff, 1_000.0, 1_000.0), fin(reads, 0.0, 0.0));
-    let ws = ((window_budget as f64 - EOQ_MIN_TOKENS as f64) / 88_000.0).clamp(0.0, 1.0);
-    let sq = 2.0 * d * ((r - 1.0) * re + 0.15 * r * rd + 6_000.0 * r) + (51_000.0 * ws).powi(2) * (r - 1.0);
+    let raw = (2.0 * (r - 1.0) * re * d + 2.0 * r * 0.15 * rd * d + 2.0 * 1_500.0 * (r * 4.0) * d).max(0.0).sqrt();
     let hi = eoq_cap(window_budget, long_above, EOQ_MAX_TOKENS);
     let lo = ((window_budget as f64 * 0.65).floor() as usize).clamp(EOQ_SMALL_FLOOR_MIN, EOQ_MIN_TOKENS).min(hi);
-    (sq.max(0.0).sqrt().round() as usize).clamp(lo, hi)
+    (raw.round() as usize).clamp(lo, hi)
 }
 #[derive(Default)]
 pub(crate) struct EpochController {
@@ -4652,21 +4651,24 @@ pub(crate) mod tests {
 
     #[test]
     fn eoq_threshold_formula_and_default_cache_ratio() {
-        assert_eq!((EOQ_MIN_TOKENS, EOQ_MAX_TOKENS), (112_000, 176_000));
-        // On >=200k windows, moderate cache ratio (r <= 5) clamps modest inputs to EOQ_MIN_TOKENS (112_000).
+        assert_eq!((EOQ_MIN_TOKENS, EOQ_MAX_TOKENS), (112_000, 160_000));
+        // On >=256k windows, modest inputs clamp to EOQ_MIN_TOKENS (112_000).
         assert_eq!(
-            eoq_threshold(5.0, 5_000.0, 4_000.0, 0.0, 1_000_000, None),
+            eoq_threshold(DEFAULT_CACHE_RATIO, 5_000.0, 4_000.0, 0.0, 1_000_000, None),
             EOQ_MIN_TOKENS
         );
-        // High cache ratio (r = DEFAULT_CACHE_RATIO = 10) on large windows lifts to ~155k-176k due to re-orientation cost.
-        let default_hi = eoq_threshold(DEFAULT_CACHE_RATIO, 22_000.0, 2_000.0, 30_000.0, 1_000_000, None);
-        assert_eq!(default_hi, 156_911);
-        // Huge inputs clamp to EOQ_MAX_TOKENS (176_000) when long_above is unset.
+        // Includes explicit output-amnesia penalty (2 * 1500 * 4r * delta):
+        // r=10, re=40_000, d=20_000, rd=40_000 => sqrt(14.4e9 + 2.4e9 + 2.4e9) = 138_564.
+        assert_eq!(
+            eoq_threshold(10.0, 40_000.0, 20_000.0, 40_000.0, 1_000_000, None),
+            138_564
+        );
+        // Huge inputs clamp to EOQ_MAX_TOKENS (160_000) when long_above is unset.
         assert_eq!(
             eoq_threshold(10.0, 100_000.0, 30_000.0, 200_000.0, 1_000_000, None),
             EOQ_MAX_TOKENS
         );
-        // On small windows (<=112k), output penalty visibly raises raw C* inside [0.65, 0.85] * win.
+        // On small windows (<256k), output penalty visibly raises raw C* inside [0.65, 0.85] * win.
         // r=10, re=30_000, d=10_000, rd=0 => sqrt(5.4e9 + 1.2e9) = 81_240 (vs 73_485 without output penalty).
         assert_eq!(
             eoq_threshold(10.0, 30_000.0, 10_000.0, 0.0, 100_000, None),
@@ -4676,43 +4678,31 @@ pub(crate) mod tests {
 
     #[test]
     fn eoq_threshold_read_risk_coupling_raises_threshold() {
-        let base = eoq_threshold(10.0, 22_000.0, 4_000.0, 0.0, 1_000_000, None);
-        let with_reads = eoq_threshold(10.0, 22_000.0, 4_000.0, 100_000.0, 1_000_000, None);
+        let base = eoq_threshold(10.0, 35_000.0, 20_000.0, 0.0, 1_000_000, None);
+        let with_reads = eoq_threshold(10.0, 35_000.0, 20_000.0, 100_000.0, 1_000_000, None);
         assert!(
             with_reads > base,
             "active read risk should raise C*: base={base}, with_reads={with_reads}"
         );
-        assert_eq!((base, with_reads), (159_603, 163_319));
+        assert_eq!((base, with_reads), (122_474, 144_914));
     }
 
     #[test]
-    fn eoq_threshold_reorientation_lifts_high_cache_ratio_while_preserving_glm_regime() {
-        // r <= 5 (GLM/DeepSeek-like cache discount) stays cleanly in 112k..=130k across realistic deltas.
-        for (r, d, rd) in [(2.0, 2_000.0, 30_000.0), (5.0, 2_000.0, 30_000.0), (5.0, 10_000.0, 30_000.0), (5.0, 20_000.0, 30_000.0)] {
-            let c = eoq_threshold(r, 22_000.0, d, rd, 1_000_000, None);
-            assert!(
-                (112_000..=130_000).contains(&c),
-                "r={r} d={d} should remain in 112k..=130k: got {c}"
-            );
+    fn eoq_threshold_is_monotonic_in_cache_ratio_and_caps_at_160k() {
+        // Modest delta stays lean at EOQ_MIN_TOKENS (112k) across cache ratios (no artificial lift).
+        for (r, d, rd) in [(2.0, 2_000.0, 30_000.0), (5.0, 2_000.0, 30_000.0), (10.0, 2_000.0, 30_000.0)] {
+            assert_eq!(eoq_threshold(r, 22_000.0, d, rd, 1_000_000, None), EOQ_MIN_TOKENS);
         }
-        // High cache-ratio (r >= 10) large-window sessions (>=200k) lift naturally to ~155k..=176k.
-        let c10_200k = eoq_threshold(10.0, 22_000.0, 2_000.0, 20_000.0, 200_000, None);
-        let c10_400k = eoq_threshold(10.0, 22_000.0, 2_000.0, 40_000.0, 400_000, None);
-        let c125_200k = eoq_threshold(12.5, 22_000.0, 2_000.0, 20_000.0, 200_000, None);
-        let c125_1m = eoq_threshold(12.5, 22_000.0, 2_000.0, 20_000.0, 1_000_000, None);
-        assert!((155_000..=170_000).contains(&c10_200k), "c10_200k={c10_200k}");
-        assert!((155_000..=175_000).contains(&c10_400k), "c10_400k={c10_400k}");
-        assert_eq!(c125_200k, 170_000, "respects hard_cap = 85% * 200k");
-        assert!((170_000..=176_000).contains(&c125_1m), "c125_1m={c125_1m}");
-        // Strictly monotonic in r_cw.
+        // Strictly monotonic in r_cw across realistic heavy growth & read pressure.
         let rs = [1.0, 2.0, 5.0, 6.67, 8.0, 10.0, 11.25, 12.5, 20.0];
-        let cs: Vec<usize> = rs.iter().map(|&r| eoq_threshold(r, 22_000.0, 2_000.0, 30_000.0, 400_000, None)).collect();
+        let cs: Vec<usize> = rs.iter().map(|&r| eoq_threshold(r, 40_000.0, 20_000.0, 40_000.0, 400_000, None)).collect();
         for pair in cs.windows(2) {
             assert!(pair[0] <= pair[1], "EOQ must be monotonic in r_cw: {cs:?}");
         }
-        // Respects long_above - EOQ_TIER_HEADROOM even for high r_cw.
-        assert_eq!(eoq_threshold(12.5, 22_000.0, 2_000.0, 30_000.0, 1_000_000, Some(200_000)), 176_000);
-        assert_eq!(eoq_threshold(12.5, 22_000.0, 2_000.0, 30_000.0, 1_000_000, Some(160_000)), 136_000);
+        assert_eq!(*cs.last().unwrap(), EOQ_MAX_TOKENS);
+        // Respects long_above - EOQ_TIER_HEADROOM even for high r_cw and heavy load.
+        assert_eq!(eoq_threshold(12.5, 80_000.0, 25_000.0, 80_000.0, 1_000_000, Some(200_000)), 176_000);
+        assert_eq!(eoq_threshold(12.5, 80_000.0, 25_000.0, 80_000.0, 1_000_000, Some(160_000)), 136_000);
     }
 
     #[test]
@@ -4788,7 +4778,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tier1_end_and_tier2_tail_start_identify_three_zones() {
-        assert_eq!((EPOCH_KEEP_EXCHANGES, EPOCH_KEEP_MIN_TOKENS), (5, 20_000));
+        assert_eq!((EPOCH_KEEP_EXCHANGES, EPOCH_KEEP_MIN_TOKENS), (5, 10_000));
         let mut msgs = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("task"),
@@ -4821,8 +4811,8 @@ pub(crate) mod tests {
     fn tier2_tail_start_token_floor_extends_over_whole_exchanges_and_caps_at_half_active() {
         let est = &ChatMessage::estimated_tokens;
         // 10 older heavy exchanges (~10k tok each = ~100k tok), then 10 small edit exchanges (~1.5k tok each = ~15k tok).
-        // Total active ~115k tok (active/2 ~57.5k). Last 5 small exchanges are only ~7.5k < 20k floor,
-        // so tier2_tail_start must extend backward over whole exchanges until >= 20k while staying <= active/2.
+        // Total active ~115k tok (active/2 ~57.5k). Last 5 small exchanges are only ~7.5k < 10k floor,
+        // so tier2_tail_start must extend backward over whole exchanges until >= 10k while staying <= active/2.
         let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..10 {
             msgs.extend(tool_exchange(&format!("big{i}"), "read_file", r#"{"path":"a.rs"}"#, &"x".repeat(40_000)));
@@ -4852,7 +4842,7 @@ pub(crate) mod tests {
         let kept_asst = msgs[tail..].iter().filter(|m| m.role == "assistant").count();
         assert_eq!(msgs[tail].role, "assistant", "tail must start on an assistant boundary, never splitting tool calls");
         assert!(kept_asst > EPOCH_KEEP_EXCHANGES, "extended past 5 tiny exchanges: kept={kept_asst}");
-        assert!(tail_tok >= EPOCH_KEEP_MIN_TOKENS, "retained tail meets 20k floor: {tail_tok}");
+        assert!(tail_tok >= EPOCH_KEEP_MIN_TOKENS, "retained tail meets 10k floor: {tail_tok}");
         assert!(tail_tok <= active / 2, "retained tail stays <= active/2 ({}/2): {tail_tok}", active);
 
         // Edge case: giant exchange immediately before the 5 tiny exchanges would push tail > active/2.
@@ -4930,7 +4920,7 @@ pub(crate) mod tests {
             );
         }
 
-        // Push to ~130k tok: r=5 (GLM-like) folds at ~130k, while default r=10 waits until ~160k+.
+        // Push to ~130k tok: both r=5 and default r=10 fold cleanly at ~130k (>= 112k EOQ_MIN_TOKENS).
         let mut msgs_130k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..13 {
             msgs_130k.extend(tool_exchange(
@@ -4955,23 +4945,14 @@ pub(crate) mod tests {
         glm_ctrl.observe_round(&msgs_130k, 1.0, &ChatMessage::estimated_tokens);
         assert!(
             glm_ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_130k, &ChatMessage::estimated_tokens).2,
-            "r=5 session at ~130k still folds cleanly (preserves GLM win)"
+            "r=5 session at ~130k folds cleanly"
         );
         assert!(
-            !glm_ctrl.plan(&mega_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_130k, &ChatMessage::estimated_tokens).2,
-            "r=10 large-window session at ~130k must wait past re-orientation-aware threshold (~160k)"
+            glm_ctrl.plan(&mega_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_130k, &ChatMessage::estimated_tokens).2,
+            "r=10 large-window session at ~130k folds cleanly without artificial lift"
         );
 
-        // Push to ~170k tok (above r=10 threshold ~162k, >= 50% shrinkage with 17 exchanges keeping W=5).
-        let mut msgs = msgs_130k.clone();
-        for i in 13..17 {
-            msgs.extend(tool_exchange(
-                &format!("b{i}"),
-                "bash",
-                r#"{"command":"echo x"}"#,
-                &"z".repeat(40_000),
-            ));
-        }
+        let msgs = msgs_130k;
         let mut small_ctrl = EpochController::default();
         small_ctrl.observe_round(&msgs, 1.0, &ChatMessage::estimated_tokens);
         let small_ep = frontier_endpoint(EPOCH_FRONTIER_WINDOW, None);
@@ -5044,29 +5025,22 @@ pub(crate) mod tests {
                     &ChatMessage::estimated_tokens,
                 )
                 .2,
-            "edited frontier session above r=10 C* (~162k) with >=50% shrinkage must epoch-fold"
+            "edited frontier session above C* (112k) with >=50% shrinkage must epoch-fold"
         );
         // Emergency !edited safety: >85% of window_budget (and <= trig) still folds safely.
-        let mut msgs_180k = msgs.clone();
-        msgs_180k.extend(tool_exchange(
-            "b17",
-            "bash",
-            r#"{"command":"echo x"}"#,
-            &"z".repeat(40_000),
-        ));
-        let med_ep = frontier_endpoint(240_000, None);
+        let med_ep = frontier_endpoint(180_000, None);
         assert!(
             big_ctrl
                 .plan(
                     &med_ep,
                     &settings,
-                    205_000,
+                    150_000,
                     100,
                     1.0,
                     None,
                     false,
                     false,
-                    &msgs_180k,
+                    &msgs,
                     &ChatMessage::estimated_tokens,
                 )
                 .2,
@@ -5140,20 +5114,20 @@ pub(crate) mod tests {
         assert_eq!((EPOCH_COOLDOWN_TURNS, MAX_AUTO_FOLDS), (16, 3));
         let settings = crate::config::Settings::default();
         let ep = frontier_endpoint(1_000_000, None);
-        // 17 exchanges * 10k = ~170k tok (above ~162k Fold 1, below ~202k Fold 2 1.25x backoff!).
-        let mut msgs_170k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
-        for i in 0..17 {
-            msgs_170k.extend(tool_exchange(
+        // 13 exchanges * 10k = ~130k tok (above 112k Fold 1, below 140k Fold 2 1.25x backoff!).
+        let mut msgs_130k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..13 {
+            msgs_130k.extend(tool_exchange(
                 &format!("c{i}"),
                 "bash",
                 r#"{"command":"true"}"#,
                 &"x".repeat(40_000),
             ));
         }
-        // 29 exchanges * 10k = ~290k tok (above both 1.25x and 1.5625x backoff thresholds even at 176k max).
-        let mut msgs_290k = msgs_170k.clone();
-        for i in 17..29 {
-            msgs_290k.extend(tool_exchange(
+        // 28 exchanges * 10k = ~280k tok (above both 1.25x and 1.5625x backoff thresholds).
+        let mut msgs_280k = msgs_130k.clone();
+        for i in 13..28 {
+            msgs_280k.extend(tool_exchange(
                 &format!("c{i}"),
                 "bash",
                 r#"{"command":"true"}"#,
@@ -5161,7 +5135,7 @@ pub(crate) mod tests {
             ));
         }
         let mut ctrl = EpochController::default();
-        ctrl.observe_round(&msgs_170k, 1.0, &ChatMessage::estimated_tokens);
+        ctrl.observe_round(&msgs_130k, 1.0, &ChatMessage::estimated_tokens);
         assert!(
             ctrl.plan(
                 &ep,
@@ -5172,14 +5146,14 @@ pub(crate) mod tests {
                 None,
                 true,
                 false,
-                &msgs_170k,
+                &msgs_130k,
                 &ChatMessage::estimated_tokens,
             )
             .2
         );
-        ctrl.on_cut(false, true, &msgs_170k, 1.0, &ChatMessage::estimated_tokens);
+        ctrl.on_cut(false, true, &msgs_130k, 1.0, &ChatMessage::estimated_tokens);
         for _ in 0..EPOCH_COOLDOWN_TURNS - 1 {
-            ctrl.observe_round(&msgs_290k, 1.0, &ChatMessage::estimated_tokens);
+            ctrl.observe_round(&msgs_280k, 1.0, &ChatMessage::estimated_tokens);
             assert!(
                 !ctrl
                     .plan(
@@ -5191,15 +5165,15 @@ pub(crate) mod tests {
                         None,
                         true,
                         false,
-                        &msgs_290k,
+                        &msgs_280k,
                         &ChatMessage::estimated_tokens,
                     )
                     .2,
                 "cooldown must block folds before 16 rounds"
             );
         }
-        ctrl.observe_round(&msgs_170k, 1.0, &ChatMessage::estimated_tokens);
-        // After 16 rounds, 170k is blocked by 1.25x backoff (>=200k), while 290k folds!
+        ctrl.observe_round(&msgs_130k, 1.0, &ChatMessage::estimated_tokens);
+        // After 16 rounds, 130k is blocked by 1.25x backoff (>=140k), while 280k folds!
         assert!(
             !ctrl
                 .plan(
@@ -5211,11 +5185,11 @@ pub(crate) mod tests {
                     None,
                     true,
                     false,
-                    &msgs_170k,
+                    &msgs_130k,
                     &ChatMessage::estimated_tokens,
                 )
                 .2,
-            "1.25x fold backoff raises second fold threshold above 170k"
+            "1.25x fold backoff raises second fold threshold to >=140k"
         );
         assert!(
             ctrl.plan(
@@ -5227,14 +5201,14 @@ pub(crate) mod tests {
                 None,
                 true,
                 false,
-                &msgs_290k,
+                &msgs_280k,
                 &ChatMessage::estimated_tokens,
             )
             .2,
             "fold #2 allowed once 16-turn cooldown elapses and backoff threshold passed"
         );
         // Fold #2 and Fold #3 exhaust MAX_AUTO_FOLDS = 3; Fold #4 is blocked automatically.
-        ctrl.on_cut(false, true, &msgs_290k, 1.0, &ChatMessage::estimated_tokens);
+        ctrl.on_cut(false, true, &msgs_280k, 1.0, &ChatMessage::estimated_tokens);
         ctrl.turns_since_fold = EPOCH_COOLDOWN_TURNS;
         assert!(
             ctrl.plan(
@@ -5246,13 +5220,13 @@ pub(crate) mod tests {
                 None,
                 true,
                 false,
-                &msgs_290k,
+                &msgs_280k,
                 &ChatMessage::estimated_tokens,
             )
             .2,
             "fold #3 allowed"
         );
-        ctrl.on_cut(false, true, &msgs_290k, 1.0, &ChatMessage::estimated_tokens);
+        ctrl.on_cut(false, true, &msgs_280k, 1.0, &ChatMessage::estimated_tokens);
         ctrl.turns_since_fold = EPOCH_COOLDOWN_TURNS;
         assert!(
             !ctrl
@@ -5265,7 +5239,7 @@ pub(crate) mod tests {
                     None,
                     true,
                     false,
-                    &msgs_290k,
+                    &msgs_280k,
                     &ChatMessage::estimated_tokens,
                 )
                 .2,

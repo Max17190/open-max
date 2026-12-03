@@ -106,8 +106,8 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "You are Open Max, an expert coding agent working on the project at {root}.\n\
-        Tools: bash (chain steps &&); read_file; edit_file; write_file.\n\
-        Rules: parallel reads/greps, multi-file edits+verify; stop without repeating file contents."
+        Tools: bash (chain steps); read_file; edit_file; write_file.\n\
+        Rules: parallel reads/greps+edits; concise, stop verified without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, header: &str, body: &str| {
@@ -410,13 +410,25 @@ fn capped_agents_md(text: &str, cap: usize) -> String {
 
 const MAX_BIN_HINT_BYTES: usize = 32;
 
-/// Zero-subprocess (<1ms) grounding snippet: `.git/HEAD` branch, root manifest,
-/// test-runner hint, and `<= 32 B`-capped `PATH` toolchain probe.
+/// Zero-subprocess (<1ms) grounding snippet: `.git/HEAD`, root manifest, test runner, cached `PATH` probe.
 fn project_grounding(project_root: &Path) -> Option<String> {
-    project_grounding_with_path(project_root, std::env::var_os("PATH").as_deref())
+    type PathBinCache = Option<(Option<std::ffi::OsString>, String)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PathBinCache>> = std::sync::OnceLock::new();
+    let key = std::env::var_os("PATH");
+    let mut g = CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+    let bin = match &*g {
+        Some((k, v)) if *k == key => v.clone(),
+        _ => g.insert((key.clone(), path_bin_hint(key.as_deref()))).1.clone(),
+    };
+    project_grounding_with_bin(project_root, bin)
 }
 
+#[cfg(test)]
 fn project_grounding_with_path(project_root: &Path, path_env: Option<&std::ffi::OsStr>) -> Option<String> {
+    project_grounding_with_bin(project_root, path_bin_hint(path_env))
+}
+
+fn project_grounding_with_bin(project_root: &Path, bin_hint: String) -> Option<String> {
     let mut parts = Vec::with_capacity(4);
     if let Some(branch) = git_head_hint(project_root) { parts.push(branch); }
     const MANIFESTS: &[(&str, &str)] = &[
@@ -430,7 +442,7 @@ fn project_grounding_with_path(project_root: &Path, path_env: Option<&std::ffi::
         parts.push(tag.into());
     }
     if let Some(cmd) = test_runner_hint(project_root) { parts.push(format!("test:{cmd}")); }
-    parts.push(path_bin_hint(path_env));
+    parts.push(bin_hint);
     Some(parts.join(", "))
 }
 
@@ -1618,6 +1630,13 @@ mod tests {
         std::fs::write(dir.join(".git/HEAD"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
         let g2 = project_grounding(&dir).unwrap();
         assert!(g2.contains("git:@0123456"), "{g2}");
+        // Repeated calls reuse the cached PATH probe while project_grounding_with_path stays pure.
+        assert_eq!(project_grounding(&dir).as_deref(), Some(g2.as_str()));
+        assert!(g2.ends_with(&path_bin_hint(std::env::var_os("PATH").as_deref())), "{g2}");
+        assert_eq!(
+            project_grounding_with_path(&dir, None).as_deref(),
+            Some("git:@0123456, cargo, test:cargo test, bin:no-python3")
+        );
 
         // Worktree .git file on a subagent/* branch falls back to commondir/HEAD so subagent matches parent prefix!
         let wt = temp_project();

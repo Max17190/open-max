@@ -295,7 +295,7 @@ async fn downward_token_factor_calibration_prevents_false_fold_when_estimator_ov
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frontier_window_folds_epoch_deterministically_with_zero_llm_calls() {
-    // 17 exchanges * ~40k chars (~10k tok) = ~170k tok (> r=10 C* ~162k), keeps W=5 (~40k >= 20k floor), drops 12 (~75% >= 50%).
+    // 17 exchanges * ~40k chars (~10k tok) = ~170k tok (> 112k floor), keeps W=5 (~40k >= 10k floor), drops 12 (~75% >= 50%).
     let seeded = seed_exchanges(17, 40_000);
     let replies = vec![
         edit_reply("e1", "work.txt", "ok\n", 172_000),
@@ -883,47 +883,36 @@ async fn epoch_fold_archives_dropped_exchanges_losslessly_and_names_recall_archi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reorientation_eoq_defers_high_cache_ratio_fold_at_130k_while_r5_folds() {
-    // At ~130k tokens on a large window, r=5 (GLM-like) folds while r=10 defers past re-orientation threshold.
+async fn lean_eoq_curve_folds_both_r5_and_r10_cleanly_at_130k_without_artificial_lift() {
+    // At ~130k tokens with modest delta, both r=5 and r=10 fold cleanly at EOQ_MIN_TOKENS (112k).
     let seeded = seed_exchanges(13, 40_000);
-    let (_, ev_r5, tr_r5, _) = run_turn(
-        RunOpts {
-            prices: Some(json!({"input": 1.0, "cached_input": 0.2, "output": 3.0})),
-            ..Default::default()
-        },
-        &[],
-        seeded.clone(),
-        vec![
-            edit_reply("e1", "work.txt", "ok\n", 132_000),
-            text_reply("done", 55_000),
-        ],
-    )
-    .await;
-    assert_eq!(compacted_count(&ev_r5), 1, "r=5 folds cleanly at ~130k");
-    assert_eq!(milestones(&tr_r5).len(), 1);
-
-    let (_, ev_r10, tr_r10, _) = run_turn(
-        RunOpts {
-            prices: Some(json!({"input": 2.5, "cached_input": 0.25, "output": 10.0})),
-            ..Default::default()
-        },
-        &[],
-        seeded,
-        vec![
-            edit_reply("e1", "work.txt", "ok\n", 132_000),
-            text_reply("done", 132_500),
-        ],
-    )
-    .await;
-    assert_eq!(compacted_count(&ev_r10), 0, "r=10 avoids premature fold at ~130k");
-    assert!(milestones(&tr_r10).is_empty());
+    for (prices, label) in [
+        (json!({"input": 1.0, "cached_input": 0.2, "output": 3.0}), "r=5"),
+        (json!({"input": 2.5, "cached_input": 0.25, "output": 10.0}), "r=10"),
+    ] {
+        let (_, ev, tr, _) = run_turn(
+            RunOpts {
+                prices: Some(prices),
+                ..Default::default()
+            },
+            &[],
+            seeded.clone(),
+            vec![
+                edit_reply("e1", "work.txt", "ok\n", 132_000),
+                text_reply("done", 55_000),
+            ],
+        )
+        .await;
+        assert_eq!(compacted_count(&ev), 1, "{label} folds cleanly at ~130k");
+        assert_eq!(milestones(&tr).len(), 1, "{label}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn token_floored_tail_retains_working_context_past_five_tiny_edit_exchanges() {
-    // 16 heavy exchanges (~160k) + 8 small edit exchanges (~2.5k each = ~20k) + 1 live edit -> ~180k tok.
-    // Folding must extend backward past the 5 tiny edit exchanges until >= 20k tokens are retained!
-    let mut seeded = seed_exchanges(16, 40_000);
+    // 14 heavy exchanges (~140k) + 8 tiny edit exchanges (~1.25k each = ~10k) + 1 live edit -> ~150k tok.
+    // Folding must extend backward past the 5 tiny edit exchanges until >= 10k tokens are retained!
+    let mut seeded = seed_exchanges(14, 40_000);
     for i in 0..8 {
         let id = format!("tiny_{i}");
         seeded.push(ChatMessage::assistant(
@@ -938,11 +927,11 @@ async fn token_floored_tail_retains_working_context_past_five_tiny_edit_exchange
                 extra_content: None,
             }]),
         ));
-        seeded.push(ChatMessage::tool(id, format!("edit-ack-{i}: {}", "e".repeat(10_000))));
+        seeded.push(ChatMessage::tool(id, format!("edit-ack-{i}: {}", "e".repeat(5_000))));
     }
     let replies = vec![
-        edit_reply("live_e1", "work.txt", "ok\n", 182_000),
-        text_reply("done", 24_000),
+        edit_reply("live_e1", "work.txt", "ok\n", 152_000),
+        text_reply("done", 14_000),
     ];
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
     assert_eq!(compacted_count(&events), 1);

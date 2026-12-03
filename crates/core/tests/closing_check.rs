@@ -960,12 +960,12 @@ async fn masked_verification_pipelines_semicolons_and_exit_zero_crashes_keep_clo
     std::fs::write(project.join("app.py"), "x = 1\n").unwrap();
     let project = project.canonicalize().unwrap();
 
-    // Turn 1: masked pipe (`false | tail -1`) + unguarded `;` (`false; echo ok`) + exit-0 crash marker
+    // Turn 1: masked pipe (`false 2>/dev/null | tail -1`) + masked fallback (`false || echo ok`) + exit-0 crash marker
     // must ALL keep ClosingCheck dirty and trigger UNVERIFIED_EDIT_NOTE; then `set -o pipefail` verifies.
     let (url, bodies) = recording_endpoint(vec![
         call("w1", "write_file", json!({ "path": "app.py", "content": "print('ok')\n" })),
         call("m1", "bash", json!({ "command": "false 2>/dev/null | tail -1" })),
-        call("m2", "bash", json!({ "command": "false; echo ok" })),
+        call("m2", "bash", json!({ "command": "false || echo ok" })),
         call("m3", "bash", json!({ "command": "printf 'Traceback (most recent call last):\\nNameError: bad\\n'" })),
         text("all verified"),
         call("v1", "bash", json!({ "command": "set -o pipefail; true | tail -1" })),
@@ -1158,4 +1158,67 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
         "7th identical failing bash must be refused locally with BASH_LOOP_BLOCK_NOTE"
     );
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fence_stays_quiet() {
+    // Part 1: edit + multi-line `\n` verify script clears ClosingCheck cleanly (no spurious UNVERIFIED_EDIT_NOTE).
+    let dir1 = std::env::temp_dir().join(format!("omx-cc-ml-verify-{}", uuid::Uuid::new_v4()));
+    let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
+    std::fs::create_dir_all(&proj1).unwrap();
+    std::fs::write(proj1.join("app.txt"), "v1\n").unwrap();
+    let proj1 = proj1.canonicalize().unwrap();
+
+    let (url1, bodies1) = recording_endpoint(vec![
+        call("r1", "read_file", json!({ "path": "app.txt" })),
+        call("w1", "write_file", json!({ "path": "app.txt", "content": "v2\n" })),
+        call("v1", "bash", json!({ "command": "echo '=== verify ==='\ntrue" })),
+        text("verified cleanly"),
+    ])
+    .await;
+    configure(&data1, &proj1, &url1);
+    let (core1, mut rx1) = Core::new(data1).unwrap();
+    let id1 = sessions::create(&core1, proj1.display().to_string()).unwrap().id;
+    let ev1 = drive_turn(&core1, &mut rx1, &id1, &proj1, "edit and verify").await;
+    let reqs1 = bodies1.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir1);
+
+    assert_eq!(reqs1, 4, "multi-line verify script must verify without extra wakeup");
+    assert!(
+        !ev1.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)),
+        "no spurious UNVERIFIED_EDIT_NOTE after multi-line verify"
+    );
+
+    // Part 2: read-only Q&A with exit-1 grep no-match probes + 4-backtick nested markdown answer -> ZERO notes!
+    let dir2 = std::env::temp_dir().join(format!("omx-cc-ro-qa-{}", uuid::Uuid::new_v4()));
+    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
+    std::fs::create_dir_all(&proj2).unwrap();
+    std::fs::write(proj2.join("doc.md"), "# Guide\nhello\n").unwrap();
+    let proj2 = proj2.canonicalize().unwrap();
+
+    let (url2, bodies2) = recording_endpoint(vec![
+        call("q1", "bash", json!({ "command": "grep nonexistent doc.md" })),
+        call("q2", "bash", json!({ "command": "grep missing_symbol doc.md" })),
+        call("q3", "read_file", json!({ "path": "doc.md" })),
+        call("q4", "bash", json!({ "command": "ls does_not_exist.txt" })),
+        call("q5", "bash", json!({ "command": "grep hello doc.md" })),
+        text("Use a 4-backtick fence to quote triple backticks:\n````markdown\nExample:\n```rust\n````"),
+    ])
+    .await;
+    configure(&data2, &proj2, &url2);
+    let (core2, mut rx2) = Core::new(data2).unwrap();
+    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
+    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "answer read-only question").await;
+    let reqs2 = bodies2.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir2);
+
+    assert_eq!(reqs2, 6, "5 read-only probes + clean stop with zero false-positive notes");
+    assert!(
+        !ev2.iter().any(|e| matches!(
+            e,
+            AgentEvent::HarnessNote { text, .. }
+                if text == FAILING_BASH_NOTE || text == ZERO_EDIT_STOP_NOTE || text == UNVERIFIED_EDIT_NOTE
+        )),
+        "read-only Q&A probes + 4-backtick nested fence must emit zero closing-check notes"
+    );
 }
