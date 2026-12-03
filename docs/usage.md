@@ -463,7 +463,7 @@ or creating a worktree; both accept `--effort <level>` as a run-only override
 child, and nothing queues or schedules them. The flag adds nothing to any
 request: the prompt and the tool schemas do not mention it, and the child's
 first request is the one `openmax -p "<task>"` sends from the project, its path
-aside. An agent's `bash` call that outlives its `timeout_secs` (120 unless set,
+aside. An agent's `bash` call that outlives its `timeout_secs` (60 unless set,
 at most 600) is stopped with signals to its whole process group, which end a
 sub-agent in it as a second signal does, before its cleanup; the recipe runs
 longer tasks in a tmux session instead.

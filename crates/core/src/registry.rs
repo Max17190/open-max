@@ -260,9 +260,7 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
     let mut external_by_name: HashMap<String, (usize, ToolSpec)> = HashMap::new();
     for (dir_index, dir) in external_tool_dirs(data_dir, project_root).into_iter().enumerate() {
         dir.hash(&mut h);
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut files: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path())
@@ -272,13 +270,8 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
         for path in files {
             path.hash(&mut h);
             // A read failure on a file the directory listing named is a broken
-            // entry, not a silent skip: an approved tool whose manifest turned
-            // unreadable would otherwise vanish from `tools` AND `broken`, so
-            // the refreeze receipt could name it nowhere - no "NOT loaded"
-            // clause, and (because the path is still a file on disk) no removal
-            // clause either. NotFound is the one exception: a file
-            // deleted between the listing and the read is gone, and a removal,
-            // not a broken entry.
+            // entry, not a silent skip; NotFound is the one exception (deleted
+            // between listing and read).
             let bytes = match std::fs::read(&path) {
                 Ok(b) => Some(b),
                 Err(e) => {
@@ -297,32 +290,17 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
             };
             match parse_tool_source(&path, text) {
                 // Global is scanned first, so a project definition wins.
-                Ok(spec) => {
-                    external_by_name.insert(spec.name.clone(), (dir_index, spec));
-                }
-                Err(reason) => {
-                    let declared = declared_tool_name(text);
-                    broken_at.push((path, reason, dir_index, declared));
-                }
+                Ok(spec) => { external_by_name.insert(spec.name.clone(), (dir_index, spec)); }
+                Err(reason) => broken_at.push((path, reason, dir_index, declared_tool_name(text))),
             }
         }
     }
-    // A broken file colliding by stem with a loaded definition must not lie
-    // in either direction. A broken PROJECT file over a valid global: the
-    // user's override is what they meant to run, so the global fallback is
-    // withheld (running different code than intended, silently, is the
-    // failure this whole surface exists to prevent). A broken GLOBAL file
-    // under a valid project override: the override is legitimately active,
-    // and the reason says so instead of claiming the name is not callable.
+    // A broken PROJECT file over a valid global withholds the global fallback;
+    // a broken GLOBAL file under a valid project override notes that the override is active.
     let mut broken: Vec<(PathBuf, String)> = Vec::new();
-    // (path, occupied name) per broken tool file: the unknown-tool error
-    // names the broken file behind a called name with this, never by
-    // re-probing disk after the capture.
     let mut broken_tools: Vec<(PathBuf, String)> = Vec::new();
     for (path, mut reason, broken_dir, declared) in broken_at {
-        let name = declared
-            .or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()));
-        if let Some(name) = name {
+        if let Some(name) = declared.or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string())) {
             if let Some((loaded_dir, _)) = external_by_name.get(&name) {
                 if broken_dir > *loaded_dir {
                     reason.push_str(&format!(
@@ -343,21 +321,10 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
     let external_by_name: HashMap<String, ToolSpec> =
         external_by_name.into_iter().map(|(k, (_, v))| (k, v)).collect();
     let mut skills_by_name: HashMap<String, SkillSpec> = HashMap::new();
-    // (name, displaced paths, winning path, winner indexed): files in the
-    // SAME directory declaring one name. Cross-tier shadowing is precedence
-    // (a project definition wins over a global one, deliberately, silently);
-    // same-tier last-wins is an accident of scan order, so the refreeze
-    // receipt names it the moment it happens, the way --check already does.
-    // Collisions coalesce to ONE record per name (three namesakes must not
-    // report the intermediate winner as cap-dropped while the final one is
-    // indexed), and the indexed flag is settled AFTER the skill cap below:
-    // a winner the cap drops must not be reported as indexed.
     let mut shadowed_skills: Vec<(String, Vec<PathBuf>, PathBuf, bool)> = Vec::new();
     for dir in skills::skill_dirs(data_dir, project_root) {
         dir.hash(&mut h);
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut files: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path().join("SKILL.md"))
@@ -375,28 +342,15 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
                 continue;
             };
             match skills::parse_skill_source(&path, text) {
-                // Global is scanned first, so a project definition wins.
                 Ok(spec) => {
-                    let name = spec.name.clone();
-                    let winner = spec.path.clone();
+                    let (name, winner) = (spec.name.clone(), spec.path.clone());
                     if let Some(prev) = skills_by_name.insert(name.clone(), spec) {
                         if prev.path.starts_with(&dir) {
                             match shadowed_skills.iter_mut().find(|(n, ..)| *n == name) {
-                                Some((_, displaced, current, _)) => {
-                                    displaced.push(std::mem::replace(current, winner));
-                                }
-                                None => {
-                                    shadowed_skills.push((name, vec![prev.path], winner, false));
-                                }
+                                Some((_, displaced, current, _)) => displaced.push(std::mem::replace(current, winner)),
+                                None => shadowed_skills.push((name, vec![prev.path], winner, false)),
                             }
                         } else {
-                            // Cross-tier precedence is deliberate and silent,
-                            // and it MOOTS any collision recorded in the losing
-                            // tier: keeping that record left its winner
-                            // pointing at a path the project definition just
-                            // displaced, and the post-cap settle then called
-                            // the name unindexed while the project skill is
-                            // active.
                             shadowed_skills.retain(|(n, ..)| *n != name);
                         }
                     }
@@ -405,39 +359,17 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
             }
         }
     }
-    // Memory rides the frozen prompt's index but stays OUT of the
-    // fingerprint. The fingerprint decides refreeze, and a refreeze replaces
-    // the system message and rewrites the transcript: hashing memory bytes
-    // turned every saved fact into a full prompt-cache miss and an
-    // O(transcript) rewrite, only to show the model a fact it had just
-    // written. The index is frozen with the prompt instead, so it changes
-    // only when a tool or skill change refreezes, or on /reload, and it is
-    // read when the generation activates (`Registry::from_snapshot`). The
-    // directory path is still hashed so a project without memories keeps the
-    // fingerprint its persisted sessions recorded and resumes without a
-    // refreeze.
+    // Hash memory dir path (not file bytes) to preserve persisted fingerprints without refreezing on memory writes.
     project_root.join(crate::memory::MEMORY_DIR).hash(&mut h);
     let mut external: Vec<ToolSpec> = external_by_name.into_values().collect();
-    // Built-in shadows never load (assemble drops them); excluding them here
-    // keeps them from wasting a cap slot, so --check and the loader agree on
-    // exactly which files are live.
     external.retain(|t| !tools::TOOL_NAMES.contains(&t.name.as_str()));
     external.sort_by(|a, b| a.name.cmp(&b.name));
-    // Caps bound the frozen prompt, but a tool or skill dropped here must not
-    // vanish silently: the counts survive so the prompt trailer can say what
-    // is not loaded and --check can name the files.
     let tools_omitted = external.len().saturating_sub(MAX_EXTERNAL_TOOLS);
     external.truncate(MAX_EXTERNAL_TOOLS);
     let mut discovered_skills: Vec<SkillSpec> = skills_by_name.into_values().collect();
     discovered_skills.sort_by(|a, b| a.name.cmp(&b.name));
     let skills_omitted = discovered_skills.len().saturating_sub(skills::MAX_SKILLS);
     discovered_skills.truncate(skills::MAX_SKILLS);
-    // Settle the collision winners' indexed state against the RENDER's own
-    // inclusion decision, not list membership: the 50-skill cap and the
-    // 3000-byte index budget (first-fit, applied at prompt render) both
-    // drop lines, and a receipt calling a dropped line indexed sends the
-    // author hunting for it. A zero cost is a line the
-    // prompt does not carry.
     let included: std::collections::HashSet<String> =
         crate::prompt::skill_index_costs(project_root, &discovered_skills)
             .into_iter()
@@ -1216,76 +1148,48 @@ const JSON_SCHEMA_TYPES: [&str; 7] =
 /// `path` names the offending key the way the author wrote it, so the reason
 /// points at a line in their file rather than at a JSON pointer.
 fn validate_subschema(schema: &Value, path: &str) -> Result<(), String> {
+    let p = crate::text::one_line(path);
     let Some(map) = schema.as_object() else {
-        return Err(format!(
-            "{} must be a table describing one parameter, not a bare value",
-            crate::text::one_line(path)
-        ));
+        return Err(format!("{p} must be a table describing one parameter, not a bare value"));
     };
     let declared = match map.get("type") {
         Some(Value::String(t)) if JSON_SCHEMA_TYPES.contains(&t.as_str()) => Some(t.as_str()),
         Some(other) => {
             return Err(format!(
-                "{}.type must be one of {}, not {}",
-                crate::text::one_line(path),
+                "{p}.type must be one of {}, not {}",
                 JSON_SCHEMA_TYPES.join(", "),
                 crate::text::one_line(&other.to_string())
             ));
         }
-        // An `enum` alone is a complete, legal schema and a common way to
-        // write a closed set, so it stands without a type. Anything else
-        // without one is not a parameter the model can be asked to fill, and
-        // it is what a dotted TOML header silently produces: writing
-        // `[params.properties.user.name]` creates a `user` table holding a
-        // `name` key and no type at all, which looks like a nested object and
-        // is not one.
         None if map.contains_key("enum") => None,
         None => {
             return Err(format!(
-                "{}.type is required: every parameter says what it holds (one of {}). A \
+                "{p}.type is required: every parameter says what it holds (one of {}). A \
                  dotted header like [params.properties.a.b] makes this shape by accident - \
                  write [params.properties.a] with type = \"object\" and put b under its own \
                  properties table.",
-                crate::text::one_line(path),
                 JSON_SCHEMA_TYPES.join(", ")
             ));
         }
     };
-    if map.get("description").is_some_and(|description| !description.is_string()) {
-        return Err(format!(
-            "{}.description must be a string",
-            crate::text::one_line(path)
-        ));
+    if map.get("description").is_some_and(|d| !d.is_string()) {
+        return Err(format!("{p}.description must be a string"));
     }
     if let Some(values) = map.get("enum") {
-        match values.as_array() {
-            Some(list) if !list.is_empty() => {}
-            _ => {
-                return Err(format!(
-                    "{}.enum must be a non-empty array of the allowed values, written on one \
-                     line as enum = [\"a\", \"b\"]",
-                    crate::text::one_line(path)
-                ));
-            }
+        if !values.as_array().is_some_and(|list| !list.is_empty()) {
+            return Err(format!(
+                "{p}.enum must be a non-empty array of the allowed values, written on one \
+                 line as enum = [\"a\", \"b\"]"
+            ));
         }
     }
-    // An array parameter with no `items` is not a complete schema, and an
-    // endpoint that validates its tool definitions rejects the whole request
-    // rather than the one tool.
     if declared == Some("array") {
         match map.get("items") {
             Some(items) if items.is_object() => validate_subschema(items, &format!("{path}.items"))?,
-            Some(_) => {
-                return Err(format!(
-                    "{}.items must be a table describing the element type",
-                    crate::text::one_line(path)
-                ));
-            }
+            Some(_) => return Err(format!("{p}.items must be a table describing the element type")),
             None => {
                 return Err(format!(
-                    "{} has type = \"array\" but no items: an array parameter must say what it \
-                     holds",
-                    crate::text::one_line(path)
+                    "{p} has type = \"array\" but no items: an array parameter must say what it holds"
                 ));
             }
         }
@@ -1295,14 +1199,12 @@ fn validate_subschema(schema: &Value, path: &str) -> Result<(), String> {
 
 /// The `properties` map and the `required` list of one schema level.
 fn validate_properties(map: &serde_json::Map<String, Value>, path: &str) -> Result<(), String> {
+    let p = crate::text::one_line(path);
     let names = match map.get("properties") {
         None => None,
         Some(properties) => {
             let Some(entries) = properties.as_object() else {
-                return Err(format!(
-                    "{}.properties must be a table of parameters",
-                    crate::text::one_line(path)
-                ));
+                return Err(format!("{p}.properties must be a table of parameters"));
             };
             for (key, schema) in entries {
                 validate_subschema(schema, &format!("{path}.properties.{key}"))?;
@@ -1310,32 +1212,25 @@ fn validate_properties(map: &serde_json::Map<String, Value>, path: &str) -> Resu
             Some(entries)
         }
     };
-    // `required` is the keyword an author is most likely to get wrong, because
-    // TOML makes the wrong form look right: `[params.required]` opens a TABLE,
-    // which serializes to an object, while the wire demands an array of names.
     if let Some(required) = map.get("required") {
         let Some(list) = required.as_array() else {
             return Err(format!(
-                "{}.required must be an array of property names: write it as \
+                "{p}.required must be an array of property names: write it as \
                  required = [\"a\", \"b\"] on one line, not as a table (a table is an object \
-                 on the wire and the endpoint rejects the whole request)",
-                crate::text::one_line(path)
+                 on the wire and the endpoint rejects the whole request)"
             ));
         };
         for name in list {
             let Some(name) = name.as_str() else {
                 return Err(format!(
-                    "{}.required must list property names as strings, not {}",
-                    crate::text::one_line(path),
+                    "{p}.required must list property names as strings, not {}",
                     crate::text::one_line(&name.to_string())
                 ));
             };
             if !names.is_some_and(|n| n.contains_key(name)) {
                 return Err(format!(
-                    "{}.required names '{}', which is not in {}.properties",
-                    crate::text::one_line(path),
-                    crate::text::one_line(name),
-                    crate::text::one_line(path)
+                    "{p}.required names '{}', which is not in {p}.properties",
+                    crate::text::one_line(name)
                 ));
             }
         }

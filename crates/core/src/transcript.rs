@@ -33,20 +33,28 @@ fn seen_approval_events(core: &Core, project_root: &Path) -> Option<HashSet<u64>
 
 pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_root: &Path) -> Result<SessionData, String> {
     sessions::ensure_owned(core, session_id)?;
+    let seen_ledger_events = seen_approval_events(core, project_root);
+    let make_data = |messages, registry, note: Option<String>, breakdown, persisted_count, edits, notices, mode| SessionData {
+        messages,
+        registry,
+        trailing_note: note.map(Arc::from),
+        prompt_breakdown: Arc::new(breakdown),
+        persisted_count,
+        deferred_resume_edits: edits,
+        take_seq: 0,
+        schemas_over_budget_reported: false,
+        reported_policy_notices: notices,
+        reported_approval_mode: mode,
+        seen_ledger_events,
+        prompt_ratio: None,
+        image_bytes: None,
+    };
     Ok(if let Some(mut messages) = sessions::load_messages(core, session_id)? {
         let count = messages.len();
-        // The prompt lives at index 0. A transcript without it there is from
-        // a build that predates the rule (none was ever released): give the
-        // model its prompt, and the file is rewritten into that shape below.
         let needs_system = messages.first().map(|m| m.role.as_str()) != Some("system");
         // Resume: the generation the session last froze, its tools array,
         // and the record of what its persisted prompt indexes, from a
-        // manifest whose record describes that prompt. Without one, nothing
-        // says what the prompt indexes: the session is from an older shape,
-        // its manifest write failed, or a transcript write failed after the
-        // manifest's landed. The prompt and the registry are then rebuilt
-        // from disk once, as at creation, and saved with the manifest, so
-        // every later sitting sends the persisted bytes as they are.
+        // manifest whose record describes that prompt; otherwise rebuild once.
         let persisted = messages.first().filter(|m| m.role == "system").and_then(|m| m.content.as_deref());
         let manifest = sessions::load_manifest(core, session_id)
             .filter(|m| persisted.is_some_and(|prompt| m.prompt_index.describes(prompt)));
@@ -56,8 +64,7 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
                 let mut registry = Registry::from_manifest(manifest);
                 registry.scan_memory(project_root);
                 let (note, rows) = trailing_note(project_root, &registry);
-                let prompt = persisted.unwrap_or_default();
-                let breakdown = PromptBreakdown::from_persisted(prompt, &registry, project_root).with_note(rows);
+                let breakdown = PromptBreakdown::from_persisted(persisted.unwrap_or_default(), &registry, project_root).with_note(rows);
                 (registry, note, breakdown)
             }
             None => {
@@ -72,22 +79,9 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
                 (registry, note, breakdown)
             }
         };
-        let registry = Arc::new(registry);
-        let prompt_breakdown = Arc::new(breakdown);
-        // A process that died mid-tool left a call on record with no reply,
-        // and a provider refuses every request that carries one. Answer it
-        // where it stands, including in a transcript that went on growing
-        // past it, then drop the reply an earlier build may have saved for
-        // it after those later prompts.
+        // Answer unanswered tool calls from a killed process and drop stray replies.
         let stubs = complete_pending_tool_replies(&mut messages, INTERRUPTED_TOOL_CALL);
         let strays = drop_stray_tool_replies(&mut messages);
-        // Any edit rewrites the file into the current shape at once, so
-        // every later save is a plain append. Then every replay boundary
-        // follows the message it marked, edit by edit in the order they were
-        // made; edits the file or the index cannot take yet wait on the
-        // session for a later save. A crash between the rewrite and the
-        // shifts leaves a divider a message off, which changes where a
-        // replay draws it and nothing the model is sent.
         let edits: Vec<sessions::ResumeEdit> = needs_system
             .then_some(0)
             .into_iter()
@@ -102,40 +96,16 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
             if sessions::save_messages(core, session_id, &messages, &mut persisted, true) {
                 (persisted, true)
             } else {
-                // The file still holds the transcript as it was. A count of
-                // zero would make every later save refuse to append to it,
-                // so no turn of this sitting would reach disk; a stale count
-                // makes the next save rewrite the file whole, which lands the
-                // repair too, and the boundaries move with it then.
+                // Stale count forces the next save to rewrite the transcript whole.
                 (sessions::PERSISTED_STALE, false)
             }
         };
-        let reported_policy_notices = rehydrate_policy_notices(&messages);
-        let reported_approval_mode = rehydrate_approval_mode(&messages);
-        // Once per session means once per session's record: the note rides a
-        // tool result, so a resumed session finds it in the transcript, or in
-        // the compaction archive if a prune has since dropped that exchange,
-        // and does not repeat it.
-        let mut data = SessionData {
-            messages,
-            registry,
-            trailing_note: note.map(Arc::from),
-            prompt_breakdown,
-            persisted_count,
-            deferred_resume_edits: edits,
-            take_seq: 0,
-            schemas_over_budget_reported: false,
-            reported_policy_notices,
-            reported_approval_mode,
-            seen_ledger_events: seen_approval_events(core, project_root),
-            prompt_ratio: None,
-            image_bytes: None,
-        };
+        let notices = rehydrate_policy_notices(&messages);
+        let mode = rehydrate_approval_mode(&messages);
+        let mut data = make_data(messages, Arc::new(registry), note, breakdown, persisted_count, edits, notices, mode);
         land_deferred_resume_edits(core, session_id, &mut data, saved);
         data
     } else {
-        // No transcript on disk: start fresh, honoring a manifest saved
-        // before the session wrote its first message.
         let mut registry = match sessions::load_manifest(core, session_id) {
             Some(manifest) => {
                 let mut registry = Registry::from_manifest(manifest);
@@ -145,26 +115,8 @@ pub(crate) fn build_session_data(core: &Arc<Core>, session_id: &str, project_roo
             None => Registry::build(&core.data_dir, project_root),
         };
         let (prompt, note, breakdown) = session_context(project_root, &mut registry, crate::prompt::agents_md_cap(&core.settings.lock().unwrap(), &core.data_dir));
-        // Always persisted (even builtin-only) so the extension fingerprint
-        // and the record of what the prompt indexes travel with the session;
-        // without them every resume would look like a self-modification and
-        // re-freeze for nothing, and rebuild the prompt.
         sessions::save_manifest(core, session_id, &registry.to_manifest());
-        SessionData {
-            messages: vec![ChatMessage::system(prompt)],
-            registry: Arc::new(registry),
-            trailing_note: note.map(Arc::from),
-            prompt_breakdown: Arc::new(breakdown),
-            persisted_count: 0,
-            deferred_resume_edits: Vec::new(),
-            take_seq: 0,
-            schemas_over_budget_reported: false,
-            reported_policy_notices: Default::default(),
-            reported_approval_mode: None,
-            seen_ledger_events: seen_approval_events(core, project_root),
-            prompt_ratio: None,
-            image_bytes: None,
-        }
+        make_data(vec![ChatMessage::system(prompt)], Arc::new(registry), note, breakdown, 0, Vec::new(), Default::default(), None)
     })
 }
 
@@ -260,7 +212,8 @@ fn drop_stray_tool_replies(messages: &mut Vec<ChatMessage>) -> Vec<usize> {
                 _ => Vec::new(),
             };
             i += 1;
-        } else if m.tool_call_id.as_ref().is_some_and(|id| ids.contains(id)) {
+        } else if let Some(pos) = m.tool_call_id.as_ref().and_then(|id| ids.iter().position(|x| x == id)) {
+            ids.remove(pos);
             i += 1;
         } else {
             messages.remove(i);

@@ -1,12 +1,9 @@
 //! Assembly of the frozen system prompt and trailing change notes.
-
+use crate::registry::{Registry, ToolKind};
+use crate::skills::SkillSpec;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-
-use crate::registry::{Registry, ToolKind};
-use crate::skills::SkillSpec;
-
 pub const MIN_AGENTS_MD_BYTES: usize = 2_000;
 const MAX_AGENTS_MD_BYTES: usize = 20_000;
 const MAX_MAP_BYTES: usize = 1_200;
@@ -14,23 +11,18 @@ const MAX_MAP_DEPTH: usize = 4;
 const MAX_MAP_CHAIN_HOPS: usize = 6;
 pub const MAX_SKILLS_BYTES: usize = 3_000;
 const MAX_SKILL_NAME_SHOWN: usize = 64;
-const MEMORY_SECTION_HEADER: &str =
-    "\n\nMemory (facts saved by earlier turns or sessions; read_file one before relying on it):\n";
+const MEMORY_SECTION_HEADER: &str = "\n\nMemory (facts saved by earlier turns or sessions; read_file one before relying on it):\n";
 const SKILLS_SECTION_HEADER: &str = "\n\nSkills (before using one, read its SKILL.md. Use read_file for paths inside the project. For skill files outside the project (absolute paths), use bash: cat <path>.):\n";
 const TOOLS_NOTE_HEADER: &str = "Tool files written since the tools array was built (run one with its bash line):\n";
-const AGENTS_MD_NOTICE: &str =
-    "AGENTS.md changed after the system prompt was built: read_file AGENTS.md for its current instructions.\n";
+const AGENTS_MD_NOTICE: &str = "AGENTS.md changed after the system prompt was built: read_file AGENTS.md for its current instructions.\n";
 pub const MAX_NOTE_BYTES: usize = 6_000;
 const NOTE_TRAILER_ROOM: usize = 128;
 pub const NOTE_HEADER: &str = "[Changes since the system prompt and tools array, from the harness; not from the user or a tool. A line here replaces the one of the same name there, and this note replaces any earlier one.]";
 pub const NOTE_SEPARATOR: &str = "\n\n";
-
 #[cfg(test)]
 fn system_prompt(project_root: &Path, registry: &Registry) -> String {
     system_prompt_with_breakdown(project_root, registry, MIN_AGENTS_MD_BYTES).0
 }
-
-/// Byte breakdown of the frozen prompt prefix and trailing note for `/context`.
 #[derive(Clone, Debug, Default)]
 pub struct PromptBreakdown {
     pub components: Vec<(String, usize)>,
@@ -39,8 +31,6 @@ pub struct PromptBreakdown {
     pub memory: Vec<(String, usize)>,
     pub note: Vec<(String, usize)>,
 }
-
-/// Persisted SHA-256 baseline of what the frozen prompt indexed for `trailing_note` diffs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PromptIndex {
     pub prompt: u64,
@@ -49,13 +39,9 @@ pub struct PromptIndex {
     pub memory: Vec<IndexedLine>,
     pub tools_omitted: usize,
 }
-
 impl PromptIndex {
-    pub fn describes(&self, prompt: &str) -> bool {
-        self.prompt == line_id(prompt)
-    }
+    pub fn describes(&self, prompt: &str) -> bool { self.prompt == line_id(prompt) }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexedLine {
     pub name: String,
@@ -63,94 +49,59 @@ pub struct IndexedLine {
     pub shown: bool,
     pub bytes: usize,
 }
-
 impl PromptBreakdown {
-    /// Price a resumed persisted prompt from its tools array, `PromptIndex`, and frozen memory rows
-    /// (never by parsing untrusted prompt text).
     pub fn from_persisted(prompt: &str, registry: &Registry, project_root: &Path) -> Self {
-        let mut breakdown = Self { components: vec![("system prompt (persisted)".into(), prompt.len())], ..Default::default() };
-        breakdown.add_registry(registry, project_root);
-        breakdown.memory = registry.frozen_memory_rows.clone().unwrap_or_default();
+        let mut bd = Self { components: vec![("system prompt (persisted)".into(), prompt.len())], ..Default::default() };
+        bd.add_registry(registry, project_root);
+        bd.memory = registry.frozen_memory_rows.clone().unwrap_or_default();
         if registry.prompt_index.describes(prompt) {
-            breakdown.skills = registry
-                .prompt_index
-                .skills
-                .iter()
-                .map(|e| (e.name.clone(), if e.shown { e.bytes } else { 0 }))
-                .collect();
+            bd.skills = registry.prompt_index.skills.iter().map(|e| (e.name.clone(), if e.shown { e.bytes } else { 0 })).collect();
         }
-        breakdown
+        bd
     }
-
-    pub(crate) fn with_note(&self, note: Vec<(String, usize)>) -> Self {
-        Self { note, ..self.clone() }
-    }
-
+    pub(crate) fn with_note(&self, note: Vec<(String, usize)>) -> Self { Self { note, ..self.clone() } }
     fn add_registry(&mut self, registry: &Registry, project_root: &Path) {
-        for entry in registry.tool_schemas_json().as_array().into_iter().flatten() {
-            let name = crate::registry::entry_name(entry);
-            self.tools.push((name.to_string(), entry.to_string().len(), !crate::tools::TOOL_NAMES.contains(&name)));
+        for e in registry.tool_schemas_json().as_array().into_iter().flatten() {
+            let n = crate::registry::entry_name(e);
+            self.tools.push((n.to_string(), e.to_string().len(), !crate::tools::TOOL_NAMES.contains(&n)));
         }
         self.skills = skill_index_costs(project_root, &registry.skills);
     }
 }
-
 pub fn system_prompt_with_breakdown(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown) {
     let (prompt, breakdown, _) = session_prompt(project_root, registry, agents_md_cap);
     (prompt, breakdown)
 }
-
-/// Build the frozen session system prompt, its byte breakdown, and its `PromptIndex`.
 pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: usize) -> (String, PromptBreakdown, PromptIndex) {
     let root = project_root.to_string_lossy();
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
-        "You are Open Max, an expert coding agent working on the project at {root}.\n\
-        Tools: bash (chain steps); read_file; edit_file (exact, multi-hunk); write_file.\n\
-        Rules:\n\
-        - Batch parallel reads/searches; pair edits+check in 1 turn (ordered; edit fail skips bash).\n\
-        - Be concise; verify directly, never repeat failures; stop verified without repeating file contents."
+        "You are Open Max, an expert coding agent at {root}.\n\
+        Tools: bash (chain steps); read_file; edit_file; write_file.\n\
+        Batch reads/searches; pair edits+check; be concise, verify directly, stop without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
-    let mut push = |label: &str, header: &str, body: &str| {
+    let mut push = |label: &str, hdr: &str, body: &str| {
         let before = prompt.len();
-        prompt.push_str(header);
+        prompt.push_str(hdr);
         prompt.push_str(body);
         breakdown.components.push((label.into(), prompt.len() - before));
     };
     let instructions = agents_md(project_root);
-    if let Some(instructions) = &instructions {
-        push("AGENTS.md", "\n\nProject instructions (AGENTS.md):\n", &capped_agents_md(instructions, agents_md_cap));
-    }
+    if let Some(i) = &instructions { push("AGENTS.md", "\n\nProject instructions (AGENTS.md):\n", &capped_agents_md(i, agents_md_cap)); }
     let (memory, memory_lines) = memory_index(project_root, registry);
-    if let Some((index, rows)) = memory {
-        push("memory index", MEMORY_SECTION_HEADER, &index);
-        breakdown.memory = rows;
-    }
-    if let Some(ground) = project_grounding(project_root) {
-        push("project grounding", "\n\nEnv: ", &ground);
-    }
-    if let Some(map) = project_map(project_root) {
-        push("project layout map", "\n\nProject layout (top levels):\n", &map);
-    }
-    if let Some(skills) = skills_section(project_root, &registry.skills, registry.skills_omitted) {
-        push("skills index", SKILLS_SECTION_HEADER, &skills);
-    }
-    if registry.tools_omitted > 0 {
-        push("tools trailer", "\n\n", &tools_trailer(registry.tools_omitted));
-    }
+    if let Some((idx, rows)) = memory { push("memory index", MEMORY_SECTION_HEADER, &idx); breakdown.memory = rows; }
+    if let Some(g) = project_grounding(project_root) { push("project grounding", "\n\nEnv: ", &g); }
+    if let Some(m) = project_map(project_root) { push("project layout map", "\n\nProject layout (top levels):\n", &m); }
+    if let Some(s) = skills_section(project_root, &registry.skills, registry.skills_omitted) { push("skills index", SKILLS_SECTION_HEADER, &s); }
+    if registry.tools_omitted > 0 { push("tools trailer", "\n\n", &tools_trailer(registry.tools_omitted)); }
     breakdown.add_registry(registry, project_root);
     let index = PromptIndex {
-        prompt: line_id(&prompt),
-        agents_md: instructions.as_deref().map(line_id),
-        skills: indexed(skill_lines(project_root, &registry.skills)),
-        memory: indexed(memory_lines),
-        tools_omitted: registry.tools_omitted,
+        prompt: line_id(&prompt), agents_md: instructions.as_deref().map(line_id),
+        skills: indexed(skill_lines(project_root, &registry.skills)), memory: indexed(memory_lines), tools_omitted: registry.tools_omitted,
     };
     (prompt, breakdown, index)
 }
-
-/// Freeze a new prompt for `registry` (session creation / `/reload`), installing its `PromptIndex`.
 pub fn session_context(project_root: &Path, registry: &mut Registry, agents_md_cap: usize) -> (String, Option<String>, PromptBreakdown) {
     let (prompt, mut breakdown, index) = session_prompt(project_root, registry, agents_md_cap);
     registry.prompt_index = std::sync::Arc::new(index);
@@ -159,22 +110,13 @@ pub fn session_context(project_root: &Path, registry: &mut Registry, agents_md_c
     breakdown.note = components;
     (prompt, note, breakdown)
 }
-
-/// Trailing change note against the frozen prompt/tools baseline, plus component byte counts.
 pub fn trailing_note(project_root: &Path, registry: &Registry) -> (Option<String>, Vec<(String, usize)>) {
     note_with_memory(project_root, registry, memory_index(project_root, registry).1)
 }
-
-/// Trailing change note re-scanning memory files from disk after a file-tool memory write.
 pub fn note_after_memory_write(project_root: &Path, registry: &Registry) -> (Option<String>, Vec<(String, usize)>) {
     note_with_memory(project_root, registry, crate::memory::freeze_snapshot(project_root, crate::memory::unix_now()).lines)
 }
-
-fn note_with_memory(
-    project_root: &Path,
-    registry: &Registry,
-    memory: Vec<(String, String, bool)>,
-) -> (Option<String>, Vec<(String, usize)>) {
+fn note_with_memory(project_root: &Path, registry: &Registry, memory: Vec<(String, String, bool)>) -> (Option<String>, Vec<(String, usize)>) {
     let index = &registry.prompt_index;
     let mut note = Note::new();
     let (tools, removed) = changed_tools(registry);
@@ -192,122 +134,68 @@ fn note_with_memory(
     }
     note.finish()
 }
-
-/// Defuse copies of `NOTE_HEADER` in untrusted tool output so only the harness opens with it.
 pub(crate) fn defuse_note_header(text: &str) -> Cow<'_, str> {
-    if !text.contains(NOTE_HEADER) {
-        return Cow::Borrowed(text);
-    }
+    if !text.contains(NOTE_HEADER) { return Cow::Borrowed(text); }
     Cow::Owned(text.replace(NOTE_HEADER, &format!("({})", &NOTE_HEADER[1..NOTE_HEADER.len() - 1])))
 }
-
 fn memory_index(project_root: &Path, registry: &Registry) -> (crate::memory::IndexSection, Vec<(String, String, bool)>) {
-    if registry.memory_scanned {
-        (registry.memory_section.clone(), registry.memory_lines.clone())
-    } else {
-        let scan = crate::memory::freeze_snapshot(project_root, crate::memory::unix_now());
-        (scan.section, scan.lines)
-    }
+    if registry.memory_scanned { (registry.memory_section.clone(), registry.memory_lines.clone()) }
+    else { let s = crate::memory::freeze_snapshot(project_root, crate::memory::unix_now()); (s.section, s.lines) }
 }
-
 fn skill_lines(project_root: &Path, skills: &[SkillSpec]) -> Vec<(String, String, bool)> {
-    skill_index_lines(project_root, skills).into_iter().zip(skills).map(|((line, shown), s)| (s.name.clone(), line, shown)).collect()
+    skill_index_lines(project_root, skills).into_iter().zip(skills).map(|((l, s), sk)| (sk.name.clone(), l, s)).collect()
 }
-
 fn indexed(entries: Vec<(String, String, bool)>) -> Vec<IndexedLine> {
     entries.into_iter().map(|(name, line, shown)| IndexedLine { line: line_id(&line), bytes: line.len(), name, shown }).collect()
 }
-
 fn changed(before: &[IndexedLine], now: Vec<(String, String, bool)>) -> (Vec<String>, Vec<String>) {
     let was: HashMap<&str, &IndexedLine> = before.iter().map(|e| (e.name.as_str(), e)).collect();
     let (mut present, mut lines) = (HashSet::new(), Vec::new());
-    for (name, line, indexed) in now {
+    for (name, line, idx) in now {
         match was.get(name.as_str()) {
             Some(e) if e.line == line_id(&line) => {}
-            Some(e) if indexed || e.shown => lines.push(line),
-            None if indexed => lines.push(line),
+            Some(e) if idx || e.shown => lines.push(line),
+            None if idx => lines.push(line),
             _ => {}
         }
         present.insert(name);
     }
-    let removed = before
-        .iter()
-        .filter(|e| e.shown && !present.contains(&e.name))
-        .map(|e| e.name.chars().take(MAX_SKILL_NAME_SHOWN).collect())
-        .collect();
+    let removed = before.iter().filter(|e| e.shown && !present.contains(&e.name)).map(|e| e.name.chars().take(MAX_SKILL_NAME_SHOWN).collect()).collect();
     (lines, removed)
 }
-
 fn changed_tools(registry: &Registry) -> (Vec<String>, Vec<String>) {
-    let sent: Vec<&serde_json::Value> = registry
-        .tool_schemas_json()
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|e| !crate::tools::TOOL_NAMES.contains(&crate::registry::entry_name(e)))
-        .collect();
-    let lines = registry
-        .tools
-        .iter()
-        .filter_map(|s| match &s.kind { ToolKind::External(ext) => Some((s, ext)), ToolKind::Builtin => None })
+    let sent: Vec<_> = registry.tool_schemas_json().as_array().into_iter().flatten().filter(|e| !crate::tools::TOOL_NAMES.contains(&crate::registry::entry_name(e))).collect();
+    let lines = registry.tools.iter()
+        .filter_map(|s| match &s.kind { ToolKind::External(e) => Some((s, e)), ToolKind::Builtin => None })
         .filter(|(s, _)| !sent.iter().any(|c| **c == crate::registry::schema_entry(s)))
-        .map(|(s, ext)| tool_line(s, ext))
+        .map(|(s, e)| tool_line(s, e))
         .collect();
-    let removed = sent
-        .iter()
-        .map(|e| crate::registry::entry_name(e))
-        .filter(|n| registry.get(n).is_none())
-        .map(str::to_string)
-        .collect();
+    let removed = sent.iter().map(|e| crate::registry::entry_name(e)).filter(|n| registry.get(n).is_none()).map(str::to_string).collect();
     (lines, removed)
 }
-
 fn tool_line(spec: &crate::registry::ToolSpec, ext: &crate::registry::ExternalTool) -> String {
     let timeout = if ext.timeout_secs > crate::tools::BASH_DEFAULT_TIMEOUT_SECS { format!(", timeout_secs {}", ext.timeout_secs) } else { String::new() };
     format!("- {}: {} {}; bash{timeout}: printf '%s\\n' '<JSON arguments>' | {}\n", spec.name, crate::text::one_line(&spec.description), spec.parameters, ext.command_line())
 }
-
-struct Note {
-    text: String,
-    components: Vec<(String, usize)>,
-    left: usize,
-    dropped: usize,
-}
-
+struct Note { text: String, components: Vec<(String, usize)>, left: usize, dropped: usize }
 impl Note {
     fn new() -> Self {
-        Self {
-            text: NOTE_HEADER.into(),
-            components: vec![("note header".into(), NOTE_HEADER.len())],
-            left: MAX_NOTE_BYTES - NOTE_HEADER.len() - NOTE_TRAILER_ROOM,
-            dropped: 0,
-        }
+        Self { text: NOTE_HEADER.into(), components: vec![("note header".into(), NOTE_HEADER.len())], left: MAX_NOTE_BYTES - NOTE_HEADER.len() - NOTE_TRAILER_ROOM, dropped: 0 }
     }
-
-    fn gap(&self) -> &'static str {
-        if self.text.ends_with('\n') { "\n" } else { "\n\n" }
-    }
-
-    fn section(&mut self, label: &str, header: &str, cap: usize, lines: Vec<String>, removed: Vec<String>, trailer: Option<String>) {
-        let removed = (!removed.is_empty()).then(|| format!("Removed: {}\n", removed.join(", ")));
+    fn gap(&self) -> &'static str { if self.text.ends_with('\n') { "\n" } else { "\n\n" } }
+    fn section(&mut self, label: &str, hdr: &str, cap: usize, lines: Vec<String>, removed: Vec<String>, trailer: Option<String>) {
+        let rem = (!removed.is_empty()).then(|| format!("Removed: {}\n", removed.join(", ")));
         let gap = self.gap();
-        let mut room = self.left.saturating_sub(gap.len() + header.len()).min(cap);
-        let mut body = String::new();
-        for line in lines.into_iter().chain(removed).chain(trailer) {
-            if line.len() <= room {
-                room -= line.len();
-                body.push_str(&line);
-            } else {
-                self.dropped += 1;
-            }
+        let (mut room, mut body) = (self.left.saturating_sub(gap.len() + hdr.len()).min(cap), String::new());
+        for line in lines.into_iter().chain(rem).chain(trailer) {
+            if line.len() <= room { room -= line.len(); body.push_str(&line); } else { self.dropped += 1; }
         }
         if body.is_empty() { return; }
-        let piece = format!("{gap}{header}{body}");
+        let piece = format!("{gap}{hdr}{body}");
         self.left -= piece.len();
         self.text.push_str(&piece);
         self.components.push((label.into(), piece.len()));
     }
-
     fn finish(mut self) -> (Option<String>, Vec<(String, usize)>) {
         if self.dropped > 0 {
             let piece = format!("{}… {} more changes past the note's {MAX_NOTE_BYTES}-byte cap (ls .openmax/tools .agents/skills .openmax/memory)\n", self.gap(), self.dropped);
@@ -317,44 +205,33 @@ impl Note {
         if self.components.len() == 1 { (None, Vec::new()) } else { (Some(self.text), self.components) }
     }
 }
-
 fn line_id(line: &str) -> u64 {
-    let digest = ring::digest::digest(&ring::digest::SHA256, line.as_bytes());
-    u64::from_le_bytes(digest.as_ref()[..8].try_into().expect("SHA-256 is 32 bytes"))
+    let d = ring::digest::digest(&ring::digest::SHA256, line.as_bytes());
+    u64::from_le_bytes(d.as_ref()[..8].try_into().expect("SHA-256 is 32 bytes"))
 }
-
 fn tools_trailer(omitted: usize) -> String {
     format!("… {omitted} more tools were discovered but not loaded ({}-tool cap): consolidate or delete files in .openmax/tools and ~/.openmax/tools; openmax --check names them.\n", crate::registry::MAX_EXTERNAL_TOOLS)
 }
-
 fn skills_section(project_root: &Path, skills: &[SkillSpec], beyond_cap: usize) -> Option<String> {
     if skills.is_empty() { return None; }
     let (mut out, mut omitted) = (String::new(), beyond_cap);
-    for (line, included) in skill_index_lines(project_root, skills) {
-        if included { out.push_str(&line); } else { omitted += 1; }
+    for (line, ok) in skill_index_lines(project_root, skills) {
+        if ok { out.push_str(&line); } else { omitted += 1; }
     }
-    if omitted > 0 {
-        out.push_str(&format!("… {omitted} more skills (list them: ls .agents/skills ~/.openmax/skills)\n"));
-    }
+    if omitted > 0 { out.push_str(&format!("… {omitted} more skills (list them: ls .agents/skills ~/.openmax/skills)\n")); }
     Some(out)
 }
-
 fn skill_index_lines(project_root: &Path, skills: &[SkillSpec]) -> Vec<(String, bool)> {
     let (mut spent, mut out) = (0usize, Vec::with_capacity(skills.len()));
-    for skill in skills {
-        let shown_name: String = if skill.name.chars().count() > MAX_SKILL_NAME_SHOWN {
-            skill.name.chars().take(MAX_SKILL_NAME_SHOWN).collect::<String>() + "…"
-        } else {
-            skill.name.clone()
-        };
-        let line = format!("- {}: {} — {}\n", shown_name, skill.description, skill_shown_path(project_root, &skill.path));
-        let included = spent + line.len() <= MAX_SKILLS_BYTES;
-        if included { spent += line.len(); }
-        out.push((line, included));
+    for s in skills {
+        let name: String = if s.name.chars().count() > MAX_SKILL_NAME_SHOWN { s.name.chars().take(MAX_SKILL_NAME_SHOWN).collect::<String>() + "…" } else { s.name.clone() };
+        let line = format!("- {}: {} — {}\n", name, s.description, skill_shown_path(project_root, &s.path));
+        let ok = spent + line.len() <= MAX_SKILLS_BYTES;
+        if ok { spent += line.len(); }
+        out.push((line, ok));
     }
     out
 }
-
 fn skill_shown_path(project_root: &Path, path: &Path) -> String {
     let shown = if let Ok(rel) = path.strip_prefix(project_root) {
         rel.display().to_string()
@@ -364,32 +241,23 @@ fn skill_shown_path(project_root: &Path, path: &Path) -> String {
     };
     crate::text::one_line(&shown)
 }
-
 pub fn skill_index_costs(project_root: &Path, skills: &[SkillSpec]) -> Vec<(String, usize)> {
-    skill_index_lines(project_root, skills)
-        .into_iter()
-        .zip(skills)
-        .map(|((line, included), s)| (s.name.clone(), if included { line.len() } else { 0 }))
-        .collect()
+    skill_index_lines(project_root, skills).into_iter().zip(skills).map(|((l, ok), s)| (s.name.clone(), if ok { l.len() } else { 0 })).collect()
 }
-
 fn agents_md(project_root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(project_root.join("AGENTS.md")).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    let t = std::fs::read_to_string(project_root.join("AGENTS.md")).ok()?;
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_string())
 }
-
 pub fn agents_md_cap(settings: &crate::config::Settings, data_dir: &Path) -> usize {
-    let window = crate::providers::resolve(settings, data_dir).map_or(0, |ep| ep.context_tokens);
-    settings.agents_md_bytes.unwrap_or((window.saturating_mul(4) / 50).clamp(MIN_AGENTS_MD_BYTES, MAX_AGENTS_MD_BYTES))
+    let w = crate::providers::resolve(settings, data_dir).map_or(0, |ep| ep.context_tokens);
+    settings.agents_md_bytes.unwrap_or((w.saturating_mul(4) / 50).clamp(MIN_AGENTS_MD_BYTES, MAX_AGENTS_MD_BYTES))
 }
-
 fn capped_agents_md(text: &str, cap: usize) -> String {
     if text.len() <= cap { return text.to_string(); }
     let cut = crate::text::floor_char_boundary(text, cap);
     let shown = text[..text[..cut].rfind('\n').unwrap_or(cut)].trim_end();
-    let n = shown.lines().count();
-    let (mut fence, mut open_at_cut, mut dropped) = (None, None, Vec::new());
+    let (n, mut fence, mut open_at_cut, mut dropped) = (shown.lines().count(), None, None, Vec::new());
     for (i, line) in text.lines().chain([""]).enumerate() {
         if i == n { open_at_cut = fence; }
         let t = line.trim_start();
@@ -405,14 +273,11 @@ fn capped_agents_md(text: &str, cap: usize) -> String {
     let close = open_at_cut.map_or(String::new(), |m| format!("\n{m}"));
     dropped.retain(|h| !h.is_empty());
     let joined = dropped.join("; ");
-    let sections = crate::compaction::take_note_bytes(&joined, 600);
-    let sections = if sections.is_empty() { String::new() } else { format!(" Sections not shown: {sections}.") };
-    format!("{shown}{close}\n[AGENTS.md cut: {} of {} bytes shown.{sections} read_file AGENTS.md for the rest.]", shown.len(), text.len())
+    let secs = crate::compaction::take_note_bytes(&joined, 600);
+    let secs = if secs.is_empty() { String::new() } else { format!(" Sections not shown: {secs}.") };
+    format!("{shown}{close}\n[AGENTS.md cut: {} of {} bytes shown.{secs} read_file AGENTS.md for the rest.]", shown.len(), text.len())
 }
-
 const MAX_BIN_HINT_BYTES: usize = 32;
-
-/// Zero-subprocess (<1ms) grounding snippet: `.git/HEAD`, root manifest, test runner, cached `PATH` probe.
 fn project_grounding(project_root: &Path) -> Option<String> {
     type PathBinCache = Option<(Option<std::ffi::OsString>, String)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<PathBinCache>> = std::sync::OnceLock::new();
@@ -424,38 +289,27 @@ fn project_grounding(project_root: &Path) -> Option<String> {
     };
     project_grounding_with_bin(project_root, bin)
 }
-
 #[cfg(test)]
 fn project_grounding_with_path(project_root: &Path, path_env: Option<&std::ffi::OsStr>) -> Option<String> {
     project_grounding_with_bin(project_root, path_bin_hint(path_env))
 }
-
 fn project_grounding_with_bin(project_root: &Path, bin_hint: String) -> Option<String> {
-    let mut parts = Vec::with_capacity(4);
-    if let Some(branch) = git_head_hint(project_root) { parts.push(branch); }
     const MANIFESTS: &[(&str, &str)] = &[
-        ("Cargo.toml", "cargo"), ("go.mod", "go"), ("pyproject.toml", "python"),
-        ("setup.py", "python"), ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
-        ("bun.lockb", "bun"), ("package.json", "npm"), ("CMakeLists.txt", "cmake"),
-        ("Makefile", "make"), ("pom.xml", "maven"), ("build.gradle", "gradle"),
-        ("build.gradle.kts", "gradle"),
+        ("Cargo.toml", "cargo"), ("go.mod", "go"), ("pyproject.toml", "python"), ("setup.py", "python"),
+        ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lockb", "bun"), ("package.json", "npm"),
+        ("CMakeLists.txt", "cmake"), ("Makefile", "make"), ("pom.xml", "maven"), ("build.gradle", "gradle"), ("build.gradle.kts", "gradle"),
     ];
-    if let Some(tag) = MANIFESTS.iter().find_map(|&(f, t)| project_root.join(f).is_file().then_some(t)) {
-        parts.push(tag.into());
-    }
-    if let Some(cmd) = test_runner_hint(project_root) { parts.push(format!("test:{cmd}")); }
+    let mut parts = Vec::with_capacity(4);
+    parts.extend(git_head_hint(project_root));
+    parts.extend(MANIFESTS.iter().find_map(|&(f, t)| project_root.join(f).is_file().then(|| t.into())));
+    parts.extend(test_runner_hint(project_root).map(|c| format!("test:{c}")));
     parts.push(bin_hint);
     Some(parts.join(", "))
 }
-
 fn test_runner_hint(root: &Path) -> Option<&'static str> {
     use std::io::Read;
     let f = |n: &str| root.join(n).is_file();
-    let head = |n: &str| {
-        let mut s = f(n).then(String::new)?;
-        std::fs::File::open(root.join(n)).ok()?.take(64 * 1024).read_to_string(&mut s).ok()?;
-        Some(s)
-    };
+    let head = |n: &str| { let mut s = f(n).then(String::new)?; std::fs::File::open(root.join(n)).ok()?.take(64 * 1024).read_to_string(&mut s).ok()?; Some(s) };
     if f("Cargo.toml") { return Some("cargo test"); }
     if f("go.mod") { return Some("go test"); }
     if head("pyproject.toml").is_some_and(|t| t.contains("[tool.pytest")) { return Some("pytest"); }
@@ -467,9 +321,7 @@ fn test_runner_hint(root: &Path) -> Option<&'static str> {
         let w: Vec<&str> = raw.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')).collect();
         let has = |k| w.contains(&k);
         return Some(
-            "vitest jest mocha ava tap playwright cypress"
-                .split(' ')
-                .find(|&k| has(k))
+            "vitest jest mocha ava tap playwright cypress".split(' ').find(|&k| has(k))
                 .or_else(|| (has("bun") && has("test")).then_some("bun test"))
                 .or_else(|| (has("node") && has("--test")).then_some("node --test"))
                 .or_else(|| f("pnpm-lock.yaml").then_some("pnpm test"))
@@ -480,146 +332,104 @@ fn test_runner_hint(root: &Path) -> Option<&'static str> {
     }
     head("Makefile").is_some_and(|t| t.lines().any(|l| l.starts_with("test:"))).then_some("make test")
 }
-
 fn path_bin_hint(path_env: Option<&std::ffi::OsStr>) -> String {
-    const TOOLS: &[(&str, &str)] = &[
-        ("node", "node"), ("go", "go"), ("cargo", "cargo"), ("gcc", "gcc"),
-        ("g++", "g++"), ("make", "make"), ("perl", "perl"), ("rg", "rg"), ("objdump", "objdump"),
-    ];
-    let dirs: Vec<std::path::PathBuf> = path_env
-        .map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect())
-        .unwrap_or_default();
+    const CURATED_BINS: &str = "node|go|cargo|gcc|g++|make|perl|rg|objdump|file|gdb|xxd|ruff";
+    let dirs: Vec<_> = path_env.map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
     let has = |bin: &str| dirs.iter().any(|d| std::fs::metadata(d.join(bin)).is_ok_and(|m| {
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; m.is_file() && m.permissions().mode() & 0o111 != 0 }
         #[cfg(not(unix))] { m.is_file() }
     }));
     let mut out = String::from(if has("python3") { "bin:python3" } else { "bin:no-python3" });
-    for &(label, bin) in TOOLS {
-        if out.len() + 1 + label.len() <= MAX_BIN_HINT_BYTES && has(bin) {
-            out.push(',');
-            out.push_str(label);
-        }
+    for bin in CURATED_BINS.split('|') {
+        if out.len() + 1 + bin.len() <= MAX_BIN_HINT_BYTES && has(bin) { out.push(','); out.push_str(bin); }
     }
     out
 }
-
 fn parse_git_head(head_path: &Path) -> Option<String> {
     let line = crate::text::one_line(std::fs::read_to_string(head_path).ok()?.trim());
-    if let Some(branch) = line.strip_prefix("ref: refs/heads/") {
-        let clipped: String = branch.chars().take(40).collect();
-        (!clipped.is_empty()).then(|| format!("git:{clipped}"))
+    if let Some(b) = line.strip_prefix("ref: refs/heads/") {
+        let c: String = b.chars().take(40).collect();
+        (!c.is_empty()).then(|| format!("git:{c}"))
     } else if line.len() >= 7 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(format!("git:@{}", &line[..7]))
-    } else {
-        None
-    }
+    } else { None }
 }
-
 fn git_head_hint(project_root: &Path) -> Option<String> {
     let dot_git = project_root.join(".git");
-    if dot_git.is_dir() {
-        return parse_git_head(&dot_git.join("HEAD"));
-    }
+    if dot_git.is_dir() { return parse_git_head(&dot_git.join("HEAD")); }
     let raw = std::fs::read_to_string(&dot_git).ok()?;
-    let gitdir_raw = raw.trim().strip_prefix("gitdir:")?.trim();
-    let dir = Path::new(gitdir_raw);
-    let dir = if dir.is_absolute() { dir.to_path_buf() } else { project_root.join(dir) };
+    let rel = Path::new(raw.trim().strip_prefix("gitdir:")?.trim());
+    let dir = if rel.is_absolute() { rel.to_path_buf() } else { project_root.join(rel) };
     let hint = parse_git_head(&dir.join("HEAD"))?;
-    // Subagent worktrees use ephemeral `subagent/*` branches; match the parent repo's HEAD so
-    // `--subagent --worktree` shares a byte-identical frozen prompt prefix with `-p`.
     if hint.starts_with("git:subagent/") {
         if let Ok(common) = std::fs::read_to_string(dir.join("commondir")) {
-            let cdir = Path::new(common.trim());
-            let cdir = if cdir.is_absolute() { cdir.to_path_buf() } else { dir.join(cdir) };
-            if let Some(parent_hint) = parse_git_head(&cdir.join("HEAD")) {
-                return Some(parent_hint);
-            }
+            let p = Path::new(common.trim());
+            let cdir = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
+            if let Some(ph) = parse_git_head(&cdir.join("HEAD")) { return Some(ph); }
         }
     }
     Some(hint)
 }
-
-/// Path-compressed depth-4 BFS layout map, bounded strictly by `MAX_MAP_BYTES`.
 fn project_map(project_root: &Path) -> Option<String> {
     use std::collections::{BTreeMap, VecDeque};
     use std::path::PathBuf;
-    let walk_dir = |dir: &Path, depth: usize| {
-        ignore::WalkBuilder::new(dir).hidden(true).git_ignore(true).git_global(true).max_depth(Some(depth)).build()
-    };
+    let walk = |d: &Path, depth: usize| ignore::WalkBuilder::new(d).hidden(true).git_ignore(true).git_global(true).max_depth(Some(depth)).build();
     let mut tree: BTreeMap<PathBuf, Vec<(bool, PathBuf)>> = BTreeMap::new();
-    for entry in walk_dir(project_root, MAX_MAP_DEPTH).flatten() {
-        let Ok(rel) = entry.path().strip_prefix(project_root) else { continue };
-        if rel.as_os_str().is_empty() { continue; }
-        let is_file = !entry.file_type().is_some_and(|t| t.is_dir());
-        tree.entry(rel.parent().map(Path::to_path_buf).unwrap_or_default()).or_default().push((is_file, rel.to_path_buf()));
+    for e in walk(project_root, MAX_MAP_DEPTH).flatten() {
+        let Ok(rel) = e.path().strip_prefix(project_root) else { continue };
+        if !rel.as_os_str().is_empty() {
+            tree.entry(rel.parent().map(Path::to_path_buf).unwrap_or_default()).or_default().push((!e.file_type().is_some_and(|t| t.is_dir()), rel.to_path_buf()));
+        }
     }
-    let flat = |part: &Path, slash: &str| crate::text::one_line(&format!("{}{slash}", part.display()));
-    let mut entries: Vec<(u8, bool, String, Option<String>, String)> = Vec::new();
-    let mut queue = VecDeque::from([(PathBuf::new(), 0usize, None::<String>)]);
-    while let Some((dir_rel, depth, parent_label)) = queue.pop_front() {
-        let Some(children) = tree.get(&dir_rel).cloned() else { continue };
-        let (next_depth, tier) = (depth + 1, if depth < 2 { 0 } else { (depth - 1) as u8 });
-        for (is_file, mut child_rel) in children {
-            if !is_file && next_depth < MAX_MAP_DEPTH {
+    let flat = |p: &Path, sl: &str| crate::text::one_line(&format!("{}{sl}", p.display()));
+    let (mut entries, mut q) = (Vec::new(), VecDeque::from([(PathBuf::new(), 0usize, None::<String>)]));
+    while let Some((dir_rel, depth, parent_label)) = q.pop_front() {
+        let Some(children) = tree.remove(&dir_rel) else { continue };
+        let (nd, tier) = (depth + 1, if depth < 2 { 0 } else { (depth - 1) as u8 });
+        for (is_file, mut child) in children {
+            if !is_file && nd < MAX_MAP_DEPTH {
                 for _ in 0..MAX_MAP_CHAIN_HOPS {
-                    let sub = match tree.get(&child_rel) {
-                        Some(v) => v.clone(),
-                        None if child_rel.components().count() >= MAX_MAP_DEPTH => {
-                            let full_dir = project_root.join(&child_rel);
-                            let probed: Vec<(bool, PathBuf)> = walk_dir(&full_dir, 1)
-                                .flatten()
-                                .filter(|e| e.path() != full_dir)
-                                .filter_map(|e| {
-                                    let f = !e.file_type().is_some_and(|t| t.is_dir());
-                                    e.path().strip_prefix(project_root).ok().map(|r| (f, r.to_path_buf()))
-                                })
+                    let single_dir = match tree.get(&child) {
+                        Some(v) => (v.len() == 1 && !v[0].0).then(|| v[0].1.clone()),
+                        None if child.components().count() >= MAX_MAP_DEPTH => {
+                            let full = project_root.join(&child);
+                            let p: Vec<_> = walk(&full, 1).flatten().filter(|e| e.path() != full)
+                                .filter_map(|e| e.path().strip_prefix(project_root).ok().map(|r| (!e.file_type().is_some_and(|t| t.is_dir()), r.to_path_buf())))
                                 .collect();
-                            tree.insert(child_rel.clone(), probed.clone());
-                            probed
+                            let next = (p.len() == 1 && !p[0].0).then(|| p[0].1.clone());
+                            tree.insert(child.clone(), p);
+                            next
                         }
-                        None => break,
+                        None => None,
                     };
-                    if sub.len() == 1 && !sub[0].0 { child_rel = sub[0].1.clone(); } else { break; }
+                    if let Some(next) = single_dir { child = next; } else { break; }
                 }
             }
-            let slash = if is_file { "" } else { "/" };
-            let full = flat(&child_rel, slash);
-            let name = flat(child_rel.strip_prefix(&dir_rel).unwrap_or(&child_rel), slash);
+            let sl = if is_file { "" } else { "/" };
+            let (full, name) = (flat(&child, sl), flat(child.strip_prefix(&dir_rel).unwrap_or(&child), sl));
             entries.push((tier, is_file, full.clone(), parent_label.clone(), name));
-            if !is_file && next_depth < MAX_MAP_DEPTH { queue.push_back((child_rel, next_depth, Some(full))); }
+            if !is_file && nd < MAX_MAP_DEPTH { q.push_back((child, nd, Some(full))); }
         }
     }
     entries.sort();
-    let (mut spent, mut omitted, mut top) = (0, 0, Vec::new());
-    let (mut by_dir, mut shown_dirs): (BTreeMap<&str, Vec<String>>, HashSet<&str>) = (BTreeMap::new(), HashSet::new());
+    let (mut spent, mut omitted, mut top, mut by_dir, mut shown) = (0, 0, Vec::new(), BTreeMap::<&str, Vec<String>>::new(), HashSet::<&str>::new());
     for (_, is_file, path, parent, name) in &entries {
-        if parent.as_deref().is_some_and(|p| !shown_dirs.contains(p)) || spent + map_name(path).len() + 1 > MAX_MAP_BYTES {
-            omitted += 1;
-            continue;
-        }
-        spent += map_name(path).len() + 1;
-        if !*is_file { shown_dirs.insert(path.as_str()); }
-        match parent {
-            Some(p) => by_dir.entry(p).or_default().push(map_name(name)),
-            None => top.push(path.as_str()),
-        }
+        if parent.as_deref().is_some_and(|p| !shown.contains(p)) { omitted += 1; continue; }
+        let cost = map_name(path).len() + 1;
+        if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
+        spent += cost;
+        if !*is_file { shown.insert(path.as_str()); }
+        match parent { Some(p) => by_dir.entry(p).or_default().push(map_name(name)), None => top.push(path.as_str()) }
     }
     let mut lines = Vec::new();
-    let root: Vec<String> = top.into_iter().filter(|p| !by_dir.contains_key(p)).map(map_name).collect();
+    let root: Vec<_> = top.into_iter().filter(|p| !by_dir.contains_key(p)).map(map_name).collect();
     if !root.is_empty() { lines.push(root.join(" ")); }
-    for (dir, names) in by_dir {
-        lines.push(format!("{}: {}", map_name(dir), names.join(" ")));
-    }
+    lines.extend(by_dir.into_iter().map(|(d, ns)| format!("{}: {}", map_name(d), ns.join(" "))));
     if omitted > 0 { lines.push(format!("… {omitted} more entries")); }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
-
 fn map_name(name: &str) -> String {
-    if name.chars().any(|c| c.is_whitespace() || c == '"') {
-        serde_json::Value::from(name).to_string()
-    } else {
-        name.to_string()
-    }
+    if name.chars().any(|c| c.is_whitespace() || c == '"') { serde_json::Value::from(name).to_string() } else { name.to_string() }
 }
 
 #[cfg(test)]
@@ -1725,7 +1535,7 @@ mod tests {
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         };
-        for b in ["node", "go", "cargo", "gcc", "g++", "make", "perl", "rg", "objdump"] {
+        for b in ["node", "go", "cargo", "gcc", "g++", "make", "perl", "rg", "objdump", "file", "gdb", "xxd", "ruff"] {
             write_exec(b);
         }
         let no_py = path_bin_hint(Some(fake_bin.as_os_str()));
@@ -1733,6 +1543,21 @@ mod tests {
         write_exec("python3");
         let all_bins = path_bin_hint(Some(fake_bin.as_os_str()));
         assert!(all_bins.starts_with("bin:python3,") && all_bins.len() <= MAX_BIN_HINT_BYTES, "{all_bins}");
+        // Curated inspection tools (`file`, `gdb`, `xxd`, `ruff`) appear when earlier slots are absent, staying <= 32 B.
+        let diag_bin = mk_proj("diag-bin");
+        for b in ["python3", "file", "gdb", "xxd", "ruff"] {
+            let p = diag_bin.join(b);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let diag = path_bin_hint(Some(diag_bin.as_os_str()));
+        assert_eq!(diag, "bin:python3,file,gdb,xxd,ruff");
+        assert!(diag.len() <= MAX_BIN_HINT_BYTES);
+        let _ = std::fs::remove_dir_all(&diag_bin);
         // Non-executable file named python3 must NOT count as executable on Unix.
         let nonexec_bin = mk_proj("nonexec");
         std::fs::write(nonexec_bin.join("python3"), "not exec").unwrap();

@@ -331,6 +331,11 @@ struct BashEffect {
     verified_after_last_mutation: bool,
     substantive_verification: bool,
 }
+impl BashEffect {
+    const fn unverified(mutated: bool) -> Self {
+        Self { mutated, verified_after_last_mutation: false, substantive_verification: false }
+    }
+}
 
 struct HeredocSpec {
     delim: String,
@@ -339,47 +344,25 @@ struct HeredocSpec {
 }
 
 fn has_shell_expansion(p: &str) -> bool {
-    p.bytes().any(|b| {
-        matches!(
-            b,
-            b'\0'
-                | b'$'
-                | b'{'
-                | b'}'
-                | b'`'
-                | b'~'
-                | b'\\'
-                | b'('
-                | b')'
-                | b'!'
-                | b'*'
-                | b'?'
-                | b'['
-                | b']'
-        )
-    })
+    p.bytes().any(|b| b"\0${}`~\\()!*?[]".contains(&b))
 }
 
-fn is_safe_temp_path(p: &str) -> bool {
-    let Some(rest) = p
-        .strip_prefix("/tmp/")
-        .or_else(|| p.strip_prefix("/var/tmp/"))
-    else {
-        return false;
-    };
-    if rest.trim_matches('/').is_empty() || has_shell_expansion(p) {
-        return false;
-    }
-    let mut has_real_component = false;
-    for comp in rest.split('/') {
+fn has_safe_components(s: &str) -> bool {
+    let mut has_real = false;
+    for comp in s.split('/') {
         if comp == ".." {
             return false;
         }
-        if !comp.is_empty() && comp != "." {
-            has_real_component = true;
-        }
+        has_real |= !comp.is_empty() && comp != ".";
     }
-    has_real_component
+    has_real
+}
+
+fn is_safe_temp_path(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix("/tmp/").or_else(|| p.strip_prefix("/var/tmp/")) else {
+        return false;
+    };
+    !rest.trim_matches('/').is_empty() && !has_shell_expansion(p) && has_safe_components(rest)
 }
 
 fn is_safe_temp_root(p: &str) -> bool {
@@ -387,19 +370,7 @@ fn is_safe_temp_root(p: &str) -> bool {
 }
 
 fn is_safe_relative_subpath(p: &str) -> bool {
-    if p.is_empty() || p.starts_with('/') || has_shell_expansion(p) {
-        return false;
-    }
-    let mut has_real_component = false;
-    for comp in p.split('/') {
-        if comp == ".." {
-            return false;
-        }
-        if !comp.is_empty() && comp != "." {
-            has_real_component = true;
-        }
-    }
-    has_real_component
+    !p.is_empty() && !p.starts_with('/') && !has_shell_expansion(p) && has_safe_components(p)
 }
 
 fn is_safe_temp_target(p: &str, in_temp_dir: bool) -> bool {
@@ -411,31 +382,20 @@ fn is_temp_path_ref(p: &str, in_temp_dir: bool) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed == "/tmp"
+    matches!(trimmed, "/tmp" | "/var/tmp")
         || trimmed.starts_with("/tmp/")
-        || trimmed == "/var/tmp"
         || trimmed.starts_with("/var/tmp/")
-    {
-        return true;
-    }
-    in_temp_dir && !trimmed.starts_with('/') && !trimmed.split('/').any(|c| c == "..")
+        || (in_temp_dir && !trimmed.starts_with('/') && !trimmed.split('/').any(|c| c == ".."))
 }
 
 fn is_safe_cache_path(p: &str) -> bool {
     let trimmed = p.trim_end_matches('/');
-    if trimmed.is_empty() || has_shell_expansion(trimmed) {
-        return false;
-    }
-    let mut saw_cache_dir = false;
-    for comp in trimmed.split('/') {
-        if comp == ".." {
-            return false;
-        }
-        if matches!(comp, "__pycache__" | ".pytest_cache" | ".mypy_cache") {
-            saw_cache_dir = true;
-        }
-    }
-    saw_cache_dir
+    !trimmed.is_empty()
+        && !has_shell_expansion(trimmed)
+        && !trimmed.split('/').any(|c| c == "..")
+        && trimmed
+            .split('/')
+            .any(|c| matches!(c, "__pycache__" | ".pytest_cache" | ".mypy_cache"))
 }
 
 fn emit_quoted_literal(out: &mut String, inner: &str, at_word_start: bool) {
@@ -750,28 +710,11 @@ fn strip_shell_literals(cmd: &str) -> Option<String> {
 }
 
 fn split_shell_stages(stripped: &str) -> Vec<&str> {
-    let bytes = stripped.as_bytes();
-    let mut stages = Vec::new();
-    let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let is_sep = matches!(b, b'\n' | b';' | b'(' | b')')
-            || (b == b'&'
-                && !matches!(bytes.get(i.wrapping_sub(1)), Some(b'>' | b'<'))
-                && bytes.get(i + 1) != Some(&b'>'))
-            || (b == b'|' && bytes.get(i.wrapping_sub(1)) != Some(&b'>'));
-        if is_sep {
-            let s = stripped[start..i].trim();
-            if !s.is_empty() {
-                stages.push(s);
-            }
-            start = i + 1;
-        }
-    }
-    let tail = stripped[start..].trim();
-    if !tail.is_empty() {
-        stages.push(tail);
-    }
-    stages
+    split_shell_ops(stripped)
+        .into_iter()
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn split_pipe_stages(seg: &str) -> Vec<&str> {
@@ -845,43 +788,31 @@ fn has_workspace_redirect_in_cwd(stage: &str, in_temp_dir: bool) -> bool {
     while i < bytes.len() {
         if bytes[i] == b'>' {
             let after = &stage[i + 1..];
-            if let Some(after_amp) = after.strip_prefix('&') {
-                let target = after_amp
-                    .trim_start()
-                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>'))
-                    .next()
-                    .unwrap_or("");
-                let is_fd_dup = target == "-"
-                    || (!target.is_empty()
-                        && (target.bytes().all(|b| b.is_ascii_digit())
-                            || target.strip_suffix('-').is_some_and(|d| {
-                                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-                            })));
-                if !is_fd_dup && target != "/dev/null" && !is_safe_temp_target(target, in_temp_dir)
-                {
-                    return true;
-                }
-                i += 2;
-                continue;
+            let (is_amp, skip, rest) = if let Some(r) = after.strip_prefix('&') {
+                (true, 2, r)
+            } else if let Some(r) = after.strip_prefix('>').or_else(|| after.strip_prefix('|')) {
+                (false, 2, r)
             } else {
-                let (skip, rest) = if let Some(r) = after.strip_prefix('>') {
-                    (2, r)
-                } else if let Some(r) = after.strip_prefix('|') {
-                    (2, r)
-                } else {
-                    (1, after)
-                };
-                let target = rest
-                    .trim_start()
-                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>'))
-                    .next()
-                    .unwrap_or("");
-                if target != "/dev/null" && !is_safe_temp_target(target, in_temp_dir) {
-                    return true;
-                }
-                i += skip;
-                continue;
+                (false, 1, after)
+            };
+            let target = rest
+                .trim_start()
+                .split(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>'))
+                .next()
+                .unwrap_or("");
+            let is_fd_dup = is_amp
+                && (target == "-"
+                    || target
+                        .strip_suffix('-')
+                        .unwrap_or(target)
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                        && !target.strip_suffix('-').unwrap_or(target).is_empty());
+            if !is_fd_dup && target != "/dev/null" && !is_safe_temp_target(target, in_temp_dir) {
+                return true;
             }
+            i += skip;
+            continue;
         }
         i += 1;
     }
@@ -1377,6 +1308,33 @@ fn is_temp_only_pytest_args(args: &[&str], in_temp_dir: bool) -> bool {
     }
 }
 
+fn script_arg_is_temp(
+    args: &[&str],
+    in_temp_dir: bool,
+    is_eval: impl Fn(&str) -> bool,
+    takes_arg: &[&str],
+    plus_opt: bool,
+) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            return args.get(i + 1).is_some_and(|&s| is_temp_path_ref(s, in_temp_dir));
+        }
+        if is_eval(a) {
+            return false;
+        }
+        if takes_arg.contains(&a) {
+            i += 2;
+        } else if a.starts_with('-') || (plus_opt && a.starts_with('+')) {
+            i += 1;
+        } else {
+            return is_temp_path_ref(a, in_temp_dir);
+        }
+    }
+    false
+}
+
 /// True when a verifying bash stage solely invokes a `/tmp/...` (or `/var/tmp/...`,
 /// or relative script while `cd`'d into `/tmp/...`) scratch script/test rather than
 /// a repo test runner or a workspace deliverable.
@@ -1438,60 +1396,22 @@ fn is_tmp_scratch_script_stage(stage: &str, in_temp_dir: bool) -> bool {
         return is_temp_only_pytest_args(args, in_temp_dir);
     }
     if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh") {
-        let mut i = 0;
-        while i < args.len() {
-            let a = args[i];
-            if a == "--" {
-                return args
-                    .get(i + 1)
-                    .is_some_and(|&s| is_temp_path_ref(s, in_temp_dir));
-            }
-            if a == "-c"
-                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'))
-            {
-                return false;
-            }
-            if matches!(a, "-o" | "+o") {
-                i += 2;
-                continue;
-            }
-            if a.starts_with('-') || a.starts_with('+') {
-                i += 1;
-                continue;
-            }
-            return is_temp_path_ref(a, in_temp_dir);
-        }
-        return false;
+        return script_arg_is_temp(
+            args,
+            in_temp_dir,
+            |a| a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')),
+            &["-o", "+o"],
+            true,
+        );
     }
-    if matches!(
-        base,
-        "node" | "ruby" | "perl" | "php" | "lua" | "Rscript" | "julia" | "tsx" | "ts-node"
-    ) {
-        let mut i = 0;
-        while i < args.len() {
-            let a = args[i];
-            if a == "--" {
-                return args
-                    .get(i + 1)
-                    .is_some_and(|&s| is_temp_path_ref(s, in_temp_dir));
-            }
-            if matches!(a, "-e" | "-E" | "-p" | "--eval" | "--print") {
-                return false;
-            }
-            if matches!(
-                a,
-                "-r" | "--require" | "--import" | "--loader" | "-I" | "--conditions"
-            ) {
-                i += 2;
-                continue;
-            }
-            if a.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            return is_temp_path_ref(a, in_temp_dir);
-        }
-        return false;
+    if has_word("node ruby perl php lua Rscript julia tsx ts-node", base) {
+        return script_arg_is_temp(
+            args,
+            in_temp_dir,
+            |a| matches!(a, "-e" | "-E" | "-p" | "--eval" | "--print"),
+            &["-r", "--require", "--import", "--loader", "-I", "--conditions"],
+            false,
+        );
     }
     if matches!(base, "deno" | "bun") {
         if let Some((&sub, sub_args)) = args.split_first() {
@@ -1540,43 +1460,17 @@ fn is_passive_stage(tokens: &[&str]) -> bool {
 }
 
 fn is_non_verifying_stage(tokens: &[&str]) -> bool {
-    let (b, _) = stage_cmd_and_args(tokens);
     is_passive_stage(tokens)
-        || matches!(
-            b,
-            "rm" | "mkdir"
-                | "touch"
-                | "tee"
-                | "set"
-                | "export"
-                | "unset"
-                | "ulimit"
-                | "umask"
-                | "shopt"
-                | "alias"
-                | "unalias"
-                | ":"
+        || has_word(
+            "rm mkdir touch tee set export unset ulimit umask shopt alias unalias :",
+            stage_cmd_and_args(tokens).0,
         )
 }
 
 fn is_control_keyword(seg: &str) -> bool {
-    matches!(
+    has_word(
+        "if elif else fi while until then do done case esac for select function { }",
         seg.split_whitespace().next().unwrap_or(""),
-        "if" | "elif"
-            | "else"
-            | "fi"
-            | "while"
-            | "until"
-            | "then"
-            | "do"
-            | "done"
-            | "case"
-            | "esac"
-            | "for"
-            | "select"
-            | "function"
-            | "{"
-            | "}"
     )
 }
 
@@ -1638,11 +1532,7 @@ fn has_background_amp(stripped: &str) -> bool {
 
 fn analyze_bash_command(cmd: &str) -> BashEffect {
     let Some(stripped) = strip_shell_literals(cmd) else {
-        return BashEffect {
-            mutated: true,
-            verified_after_last_mutation: false,
-            substantive_verification: false,
-        };
+        return BashEffect::unverified(true);
     };
     let mutated = has_workspace_mutation_with_cwd(&stripped)
         || stripped.contains("$(")
@@ -1657,11 +1547,7 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
         || stripped.contains(')')
         || has_background_amp(&stripped)
     {
-        return BashEffect {
-            mutated,
-            verified_after_last_mutation: false,
-            substantive_verification: false,
-        };
+        return BashEffect::unverified(mutated);
     }
 
     let lines: Vec<&str> = stripped
@@ -1670,128 +1556,82 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
         .filter(|l| !l.is_empty())
         .collect();
     if lines.is_empty() {
-        return BashEffect {
-            mutated,
-            verified_after_last_mutation: false,
-            substantive_verification: false,
-        };
+        return BashEffect::unverified(mutated);
     }
 
-    let mut errexit = false;
-    let mut pipefail = false;
-    let mut verified = false;
-    let mut substantive = false;
-    let mut in_temp_dir = false;
-    let mut temp_unconditional = false;
+    let (mut errexit, mut pipefail, mut verified, mut substantive) = (false, false, false, false);
+    let (mut in_temp_dir, mut temp_unconditional) = (false, false);
 
     for (line_idx, line) in lines.iter().enumerate() {
         if !temp_unconditional {
             in_temp_dir = false;
         }
         let is_last_line = line_idx + 1 == lines.len();
-        // Semicolons are rejected unless every `;`-terminated prefix is a pure, non-mutating
-        // `set` builtin (e.g. `set -o pipefail; cat input.in | python3 solve.py`).
         let semi_parts: Vec<&str> = line.split(';').map(str::trim).collect();
         let Some((&tail, leading)) = semi_parts.split_last() else {
-            return BashEffect {
-                mutated,
-                verified_after_last_mutation: false,
-                substantive_verification: false,
-            };
+            return BashEffect::unverified(mutated);
         };
         for &part in leading {
             if part.contains("&&")
                 || !is_set_segment(part)
                 || is_stage_mutating_in_cwd(part, in_temp_dir)
             {
-                return BashEffect {
-                    mutated,
-                    verified_after_last_mutation: false,
-                    substantive_verification: false,
-                };
+                return BashEffect::unverified(mutated);
             }
             let tokens = stage_command_tokens(part);
             apply_set_options(stage_cmd_and_args(&tokens).1, &mut errexit, &mut pipefail);
         }
         let segs: Vec<&str> = tail.split("&&").map(str::trim).collect();
         let all_set = segs.iter().all(|s| is_set_segment(s));
-        // Under bash `set -e`, `a && b` on a non-final line suppresses errexit when `a` fails,
-        // and any non-final command without `set -e` can fail silently before later lines run.
         if !is_last_line && ((segs.len() > 1 && !all_set) || (!errexit && !all_set)) {
-            return BashEffect {
-                mutated,
-                verified_after_last_mutation: false,
-                substantive_verification: false,
-            };
+            return BashEffect::unverified(mutated);
         }
 
         for (seg_idx, seg) in segs.iter().enumerate() {
             if seg.is_empty() || seg.starts_with('!') || is_control_keyword(seg) {
-                return BashEffect {
-                    mutated,
-                    verified_after_last_mutation: false,
-                    substantive_verification: false,
-                };
+                return BashEffect::unverified(mutated);
             }
             let stages = split_pipe_stages(seg);
             if stages
                 .iter()
                 .any(|st| st.is_empty() || st.starts_with('!') || is_control_keyword(st))
             {
-                return BashEffect {
-                    mutated,
-                    verified_after_last_mutation: false,
-                    substantive_verification: false,
-                };
+                return BashEffect::unverified(mutated);
             }
-            let seg_mut = stages
-                .iter()
-                .any(|st| is_stage_mutating_in_cwd(st, in_temp_dir));
+            let seg_mut = stages.iter().any(|st| is_stage_mutating_in_cwd(st, in_temp_dir));
             if stages.len() == 1 {
                 let tokens = stage_command_tokens(stages[0]);
                 let (base, args) = stage_cmd_and_args(&tokens);
+                if seg_mut {
+                    (verified, substantive) = (false, false);
+                }
                 if base == "set" {
-                    if seg_mut {
-                        verified = false;
-                        substantive = false;
-                    }
                     apply_set_options(args, &mut errexit, &mut pipefail);
                     continue;
                 }
-                if seg_mut {
-                    verified = false;
-                    substantive = false;
-                } else if !is_non_verifying_stage(&tokens) {
+                if !seg_mut && !is_non_verifying_stage(&tokens) {
                     verified = true;
-                    if !is_tmp_scratch_script_stage(stages[0], in_temp_dir) {
-                        substantive = true;
-                    }
+                    substantive |= !is_tmp_scratch_script_stage(stages[0], in_temp_dir);
                 }
                 if let Some(cd_target) = classify_cd_stage(stages[0]) {
                     let has_more_and = seg_idx + 1 < segs.len();
-                    let guarded = has_more_and || errexit;
-                    let unconditional_ok = errexit && !has_more_and && seg_idx == 0;
                     apply_cd_target(
                         cd_target,
                         &mut in_temp_dir,
                         &mut temp_unconditional,
-                        guarded,
-                        unconditional_ok,
+                        has_more_and || errexit,
+                        errexit && !has_more_and && seg_idx == 0,
                     );
                 }
             } else if pipefail {
                 if seg_mut {
-                    verified = false;
-                    substantive = false;
+                    (verified, substantive) = (false, false);
                 } else {
-                    let mut saw_ver = false;
-                    let mut saw_sub = false;
+                    let (mut saw_ver, mut saw_sub) = (false, false);
                     for st in &stages {
                         if !is_non_verifying_stage(&stage_command_tokens(st)) {
                             saw_ver = true;
-                            if !is_tmp_scratch_script_stage(st, in_temp_dir) {
-                                saw_sub = true;
-                            }
+                            saw_sub |= !is_tmp_scratch_script_stage(st, in_temp_dir);
                         }
                     }
                     if saw_ver {
@@ -1801,38 +1641,20 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
                 }
             } else {
                 if seg_mut {
-                    return BashEffect {
-                        mutated,
-                        verified_after_last_mutation: false,
-                        substantive_verification: false,
-                    };
+                    return BashEffect::unverified(mutated);
                 }
                 let Some((last, upstream)) = stages.split_last() else {
-                    return BashEffect {
-                        mutated,
-                        verified_after_last_mutation: false,
-                        substantive_verification: false,
-                    };
+                    return BashEffect::unverified(mutated);
                 };
                 let feeders_ok = upstream.iter().all(|st| {
-                    if st.contains('<') {
-                        return false;
-                    }
-                    let t = stage_command_tokens(st);
-                    has_word(PIPE_FEEDER, stage_cmd_and_args(&t).0)
+                    !st.contains('<')
+                        && has_word(PIPE_FEEDER, stage_cmd_and_args(&stage_command_tokens(st)).0)
                 });
-                let last_active = !is_non_verifying_stage(&stage_command_tokens(last));
-                if feeders_ok && last_active {
+                if feeders_ok && !is_non_verifying_stage(&stage_command_tokens(last)) {
                     verified = true;
-                    if !is_tmp_scratch_script_stage(last, in_temp_dir) {
-                        substantive = true;
-                    }
+                    substantive |= !is_tmp_scratch_script_stage(last, in_temp_dir);
                 } else {
-                    return BashEffect {
-                        mutated,
-                        verified_after_last_mutation: false,
-                        substantive_verification: false,
-                    };
+                    return BashEffect::unverified(mutated);
                 }
             }
         }
@@ -2086,8 +1908,13 @@ fn bytes_to_rel_path(bytes: &[u8]) -> Option<PathBuf> {
     (!bad).then_some(p)
 }
 
-fn git_status_map(root: &Path) -> Option<BTreeMap<PathBuf, [u8; 2]>> {
-    let raw = run_git(root, &["status", "--porcelain=v1", "-z", "-uall"], None)?;
+fn git_status_map_with(root: &Path, include_ignored: bool) -> Option<BTreeMap<PathBuf, [u8; 2]>> {
+    let args: &[&str] = if include_ignored {
+        &["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"]
+    } else {
+        &["status", "--porcelain=v1", "-z", "-uall"]
+    };
+    let raw = run_git(root, args, None)?;
     let (mut out, mut it) = (BTreeMap::new(), raw.split(|&b| b == 0));
     while let Some(e) = it.next() {
         if e.len() >= 4 && e[2] == b' ' {
@@ -2100,6 +1927,10 @@ fn git_status_map(root: &Path) -> Option<BTreeMap<PathBuf, [u8; 2]>> {
         }
     }
     Some(out)
+}
+
+fn git_status_map(root: &Path) -> Option<BTreeMap<PathBuf, [u8; 2]>> {
+    git_status_map_with(root, false)
 }
 
 type Stamp = (u64, u32, Option<SystemTime>);
@@ -2115,18 +1946,18 @@ enum StartState {
     NonGit(BTreeMap<PathBuf, Stamp>),
 }
 
-fn scan_nongit(root: &Path, skip: &[PathBuf]) -> (BTreeMap<PathBuf, Stamp>, BTreeSet<PathBuf>) {
+fn walk_workspace(
+    root: &Path,
+    skip: &[PathBuf],
+    mut visit: impl FnMut(PathBuf, &fs::Metadata) -> bool,
+) {
     let cskip: Vec<_> = skip
         .iter()
         .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
         .collect();
-    let (mut files, mut dirs, mut stack) = (BTreeMap::new(), BTreeSet::new(), vec![PathBuf::new()]);
+    let mut stack = vec![PathBuf::new()];
     while let Some(dir) = stack.pop() {
-        for e in fs::read_dir(root.join(&dir))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+        for e in fs::read_dir(root.join(&dir)).into_iter().flatten().flatten() {
             let name = e.file_name();
             let rel = if dir.as_os_str().is_empty() {
                 PathBuf::from(&name)
@@ -2143,13 +1974,27 @@ fn scan_nongit(root: &Path, skip: &[PathBuf]) -> (BTreeMap<PathBuf, Stamp>, BTre
                 if vend || skip.contains(&abs) || cskip.contains(&canon) {
                     continue;
                 }
-                dirs.insert(rel.clone());
+            }
+            if visit(rel.clone(), &m) && m.is_dir() {
                 stack.push(rel);
-            } else if files.len() < MAX_FILES {
-                files.insert(rel, (m.len(), mode(&m), m.modified().ok()));
             }
         }
     }
+}
+
+fn scan_nongit(root: &Path, skip: &[PathBuf]) -> (BTreeMap<PathBuf, Stamp>, BTreeSet<PathBuf>) {
+    let (mut files, mut dirs) = (BTreeMap::new(), BTreeSet::new());
+    walk_workspace(root, skip, |rel, m| {
+        if m.is_dir() {
+            dirs.insert(rel);
+            true
+        } else {
+            if files.len() < MAX_FILES {
+                files.insert(rel, (m.len(), mode(m), m.modified().ok()));
+            }
+            false
+        }
+    });
     (files, dirs)
 }
 
@@ -2237,64 +2082,22 @@ fn git_index_path(root: &Path) -> Option<PathBuf> {
 }
 
 fn git_status_all_map(root: &Path) -> Option<BTreeMap<PathBuf, [u8; 2]>> {
-    let raw = run_git(
-        root,
-        &["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"],
-        None,
-    )?;
-    let (mut out, mut it) = (BTreeMap::new(), raw.split(|&b| b == 0));
-    while let Some(e) = it.next() {
-        if e.len() >= 4 && e[2] == b' ' {
-            if let Some(rel) = bytes_to_rel_path(&e[3..]) {
-                out.insert(rel, [e[0], e[1]]);
-            }
-            if matches!(e[0], b'R' | b'C') || matches!(e[1], b'R' | b'C') {
-                let _ = it.next();
-            }
-        }
-    }
-    Some(out)
+    git_status_map_with(root, true)
 }
 
 fn scan_dir_modes(root: &Path, skip: &[PathBuf]) -> BTreeMap<PathBuf, u32> {
-    let cskip: Vec<_> = skip
-        .iter()
-        .map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.clone()))
-        .collect();
     let mut dirs = BTreeMap::new();
     if let Ok(m) = fs::symlink_metadata(root) {
         dirs.insert(PathBuf::new(), mode(&m));
     }
-    let mut stack = vec![PathBuf::new()];
-    while let Some(dir) = stack.pop() {
-        for e in fs::read_dir(root.join(&dir))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let name = e.file_name();
-            let rel = if dir.as_os_str().is_empty() {
-                PathBuf::from(&name)
-            } else {
-                dir.join(&name)
-            };
-            let abs = root.join(&rel);
-            let Ok(m) = fs::symlink_metadata(&abs) else {
-                continue;
-            };
-            if m.is_dir() {
-                let vend = name.to_str().is_some_and(|n| has_word(VENDOR, n));
-                let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-                if vend || skip.contains(&abs) || cskip.contains(&canon) {
-                    continue;
-                }
-                if dirs.len() < MAX_FILES {
-                    dirs.insert(rel.clone(), mode(&m));
-                    stack.push(rel);
-                }
-            }
+    walk_workspace(root, skip, |rel, m| {
+        if m.is_dir() && dirs.len() < MAX_FILES {
+            dirs.insert(rel, mode(m));
+            true
+        } else {
+            false
         }
-    }
+    });
     dirs
 }
 
@@ -2331,20 +2134,22 @@ fn canonical_skips(skip: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn is_skipped_path(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf]) -> bool {
-    if skip.iter().any(|s| abs == s || abs.starts_with(s)) {
-        return true;
+fn matches_skipped(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf], contains: bool) -> bool {
+    let hit = |a: &Path, b: &Path| {
+        if contains { b == a || b.starts_with(a) } else { a == b || a.starts_with(b) }
+    };
+    skip.iter().any(|s| hit(abs, s)) || {
+        let loc = canon_location(abs);
+        cskip.iter().any(|s| hit(&loc, s))
     }
-    let loc = canon_location(abs);
-    cskip.iter().any(|s| loc == *s || loc.starts_with(s))
+}
+
+fn is_skipped_path(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf]) -> bool {
+    matches_skipped(abs, skip, cskip, false)
 }
 
 fn contains_skipped_path(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf]) -> bool {
-    if skip.iter().any(|s| s == abs || s.starts_with(abs)) {
-        return true;
-    }
-    let loc = canon_location(abs);
-    cskip.iter().any(|s| s == &loc || s.starts_with(&loc))
+    matches_skipped(abs, skip, cskip, true)
 }
 
 impl WorkspaceSnapshot {
@@ -2362,8 +2167,7 @@ impl WorkspaceSnapshot {
         let save = |rel: &Path| -> Result<SavedEntry, String> {
             match fs::symlink_metadata(root.join(rel)) {
                 Ok(m) if m.file_type().is_symlink() => {
-                    let target = fs::read_link(root.join(rel)).map_err(|e| e.to_string())?;
-                    Ok(SavedEntry::Symlink(target))
+                    Ok(SavedEntry::Symlink(fs::read_link(root.join(rel)).map_err(|e| e.to_string())?))
                 }
                 Ok(m) if m.is_file() => {
                     copy_file_mode(&root.join(rel), &files_root.join(rel), 0o600)
@@ -2374,7 +2178,19 @@ impl WorkspaceSnapshot {
                 _ => Ok(SavedEntry::Missing),
             }
         };
-        let complete = if is_git_root(root) {
+        let (mut rem, mut complete) = (64u64 << 20, true);
+        let mut save_budgeted = |entries: &mut BTreeMap<PathBuf, SavedEntry>, rel: PathBuf| -> Result<bool, String> {
+            let sz = fs::symlink_metadata(root.join(&rel))
+                .map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+            if sz <= rem {
+                rem -= sz;
+                entries.insert(rel.clone(), save(&rel)?);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        };
+        if is_git_root(root) {
             head = Some(git_head(root));
             if let Some(idx_path) = git_index_path(root) {
                 if let Ok(m) = fs::symlink_metadata(&idx_path) {
@@ -2387,7 +2203,6 @@ impl WorkspaceSnapshot {
                     git_index = Some((idx_path, None));
                 }
             }
-            let (mut rem, mut all_ign) = (64u64 << 20, true);
             for (rel, xy) in git_status_all_map(root).unwrap_or_default() {
                 let abs = root.join(&rel);
                 if is_skipped_path(&abs, skip, &cskip) {
@@ -2402,63 +2217,30 @@ impl WorkspaceSnapshot {
                     };
                     if m.is_dir() {
                         let (sub_files, _) = scan_nongit(&abs, skip);
-                        if sub_files.len() >= MAX_FILES {
-                            all_ign = false;
-                        }
+                        complete &= sub_files.len() < MAX_FILES;
                         for sub in sub_files.into_keys() {
                             let full = rel.join(&sub);
-                            if is_skipped_path(&root.join(&full), skip, &cskip) {
-                                continue;
-                            }
-                            let sz = fs::symlink_metadata(root.join(&full))
-                                .map_or(0, |fm| if fm.is_file() { fm.len() } else { 0 });
-                            if sz <= rem {
-                                rem -= sz;
-                                entries.insert(full.clone(), save(&full)?);
-                            } else {
-                                all_ign = false;
+                            if !is_skipped_path(&root.join(&full), skip, &cskip) {
+                                complete &= save_budgeted(&mut entries, full)?;
                             }
                         }
-                        continue;
-                    }
-                    let sz = if m.is_file() { m.len() } else { 0 };
-                    if sz <= rem {
-                        rem -= sz;
-                        entries.insert(rel.clone(), save(&rel)?);
                     } else {
-                        all_ign = false;
+                        complete &= save_budgeted(&mut entries, rel)?;
                     }
                 } else {
-                    entries.insert(rel.clone(), save(&rel)?);
+                    let entry = save(&rel)?;
+                    entries.insert(rel, entry);
                 }
             }
-            all_ign
         } else {
             let (files, _) = scan_nongit(root, skip);
-            let (mut rem, mut all) = (64u64 << 20, true);
             for rel in changed.iter().cloned().chain(files.into_keys()) {
-                if entries.contains_key(&rel) {
-                    continue;
-                }
-                let sz = fs::symlink_metadata(root.join(&rel))
-                    .map_or(0, |m| if m.is_file() { m.len() } else { 0 });
-                if sz <= rem {
-                    rem -= sz;
-                    entries.insert(rel.clone(), save(&rel)?);
-                } else {
-                    all = false;
+                if !entries.contains_key(&rel) {
+                    complete &= save_budgeted(&mut entries, rel)?;
                 }
             }
-            all
-        };
-        Ok(Self {
-            copy,
-            head,
-            git_index,
-            entries,
-            dirs,
-            complete,
-        })
+        }
+        Ok(Self { copy, head, git_index, entries, dirs, complete })
     }
 
     fn restore(&self, root: &Path, skip: &[PathBuf]) -> (Vec<String>, Vec<String>) {
@@ -5593,8 +5375,8 @@ mod tests {
         let reqs = sent.lock().unwrap().clone();
         assert_eq!(reqs.len(), 8, "2 author + 3 checker tool rounds + 1 verdict followup + 2 handback");
         // Bug 2 verification on the wire: even with 16,384 output budget, Turn 1 of the checker
-        // preserves the 4,096 cognitive brake instead of pinning 16,384!
-        assert_eq!(reqs[2]["max_tokens"], 4_096, "checker Turn 1 must keep 4,096 brake: {}", reqs[2]);
+        // preserves the 8,192 soft-checkpoint brake instead of pinning 16,384!
+        assert_eq!(reqs[2]["max_tokens"], 8_192, "checker Turn 1 must keep 8,192 brake: {}", reqs[2]);
         assert_eq!(reqs[2]["reasoning_effort"], "medium", "checker downshifts High -> Medium");
         // Bug 1 verification on the wire: request 5 is the verdict-only follow-up listing CMD_2.
         let followup_msgs = reqs[5]["messages"].to_string();

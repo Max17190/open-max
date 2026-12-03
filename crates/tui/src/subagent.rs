@@ -79,6 +79,20 @@ pub struct Options {
 /// status: the child's, as print mode's, or 128 plus a signal's number. `quit`
 /// is held until cleanup is done, so a signal then is read as the stop it is,
 /// and only a second one exits at once.
+fn headless_args(task: String, project: PathBuf, json: bool, quit: Arc<Notify>) -> crate::headless::HeadlessArgs {
+    crate::headless::HeadlessArgs {
+        prompts: vec![task],
+        project,
+        continue_session: false,
+        session: None,
+        json,
+        second_look: false,
+        check_options: crate::check::CheckOptions::default(),
+        internal_checker: false,
+        quit,
+    }
+}
+
 pub async fn run(
     core: Arc<Core>,
     core_rx: mpsc::UnboundedReceiver<AgentEventEnvelope>,
@@ -88,23 +102,12 @@ pub async fn run(
     quit: Arc<Notify>,
 ) -> i32 {
     if !opts.worktree {
-        // In-place read-only subagent: requires no git repository and creates no worktree.
         core.hold_approval_mode(project, open_max_core::config::ApprovalMode::Readonly);
         eprintln!("openmax: sub-agent working read-only in {}", project.display());
         let code = if crate::signalled() {
             crate::quit_status()
         } else {
-            let args = crate::headless::HeadlessArgs {
-                prompts: vec![task],
-                project: project.to_path_buf(),
-                continue_session: false,
-                session: None,
-                json: opts.json,
-                second_look: false,
-                check_options: crate::check::CheckOptions::default(),
-                internal_checker: false,
-                quit: quit.clone(),
-            };
+            let args = headless_args(task, project.to_path_buf(), opts.json, quit.clone());
             crate::headless::run(core, core_rx, args).await
         };
         open_max_core::execution::kill_process_groups();
@@ -118,34 +121,17 @@ pub async fn run(
             return if crate::signalled() { crate::quit_status() } else { code };
         }
     };
-    eprintln!(
-        "openmax: sub-agent working in {} on branch {}",
-        worktree.root.display(),
-        worktree.branch
-    );
-    // The project's own mode, or stricter (`readonly` if requested): never a
-    // looser choice saved for a path inside the worktree.
+    eprintln!("openmax: sub-agent working in {} on branch {}", worktree.root.display(), worktree.branch);
     let held_mode = if opts.readonly {
         open_max_core::config::ApprovalMode::Readonly
     } else {
         core.approval_mode(project)
     };
     core.hold_approval_mode(&worktree.project, held_mode);
-    // A signal while the worktree was made leaves no turn to run.
     let code = if crate::signalled() {
         crate::quit_status()
     } else {
-        let args = crate::headless::HeadlessArgs {
-            prompts: vec![task.clone()],
-            project: worktree.project.clone(),
-            continue_session: false,
-            session: None,
-            json: opts.json,
-            second_look: false,
-            check_options: crate::check::CheckOptions::default(),
-            internal_checker: false,
-            quit: quit.clone(),
-        };
+        let args = headless_args(task.clone(), worktree.project.clone(), opts.json, quit.clone());
         crate::headless::run(core.clone(), core_rx, args).await
     };
     // A turn that did not settle in time still owns its tool groups, and no

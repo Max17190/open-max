@@ -66,6 +66,13 @@ fn dim(text: String) -> Line<'static> {
     Line::from(Span::styled(text, Style::default().fg(theme::DIM)))
 }
 
+fn totals(files: &[File<'_>]) -> String {
+    let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
+    let noun = if files.len() == 1 { "file" } else { "files" };
+    let bound = if files.iter().any(File::upper_bound) { "at most " } else { "" };
+    format!("{} {noun}, {bound}+{added} −{removed}", files.len())
+}
+
 /// The list `/diff` prints: each file with its added and removed lines,
 /// counts first so a long path wraps alone at a narrow width.
 pub fn summary<'a>(
@@ -97,10 +104,7 @@ pub fn summary<'a>(
         lines.push(Line::from(row));
     }
     lines.extend(unchanged_line(&unchanged, "  "));
-    let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
-    let noun = if files.len() == 1 { "file" } else { "files" };
-    let bound = if files.iter().any(File::upper_bound) { "at most " } else { "" };
-    lines.push(dim(format!("  {} {noun}, {bound}+{added} −{removed} · /diff all opens the combined diff", files.len())));
+    lines.push(dim(format!("  {} · /diff all opens the combined diff", totals(&files))));
     lines.push(dim(format!("  {LIMIT}")));
     if compacted {
         lines.push(dim(format!("  {COMPACTED}")));
@@ -115,23 +119,18 @@ pub fn exit_line<'a>(changes: impl Iterator<Item = (&'a FileChange, Option<&'a s
     if files.is_empty() {
         return None;
     }
-    let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
-    let noun = if files.len() == 1 { "file" } else { "files" };
-    let bound = if files.iter().any(File::upper_bound) { "at most " } else { "" };
     let before = if compacted { "; edits from before its compaction are not counted" } else { "" };
-    Some(format!("the edit and write tools changed {} {noun}, {bound}+{added} −{removed}{before}", files.len()))
+    Some(format!("the edit and write tools changed {}{before}", totals(&files)))
 }
 
-/// Said when the session was compacted before it was resumed: the edits
-/// the compaction dropped left no tool block to read.
 const COMPACTED: &str = "edits from before this session's compaction are not listed";
 
 fn none_yet(compacted: bool) -> Vec<Line<'static>> {
-    let mut lines = vec![dim(format!("no file changes in this session yet. /diff lists {LIMIT}"))];
     if compacted {
-        lines = vec![dim(format!("no file changes listed. /diff lists {LIMIT}")), dim(COMPACTED.to_string())];
+        vec![dim(format!("no file changes listed. /diff lists {LIMIT}")), dim(COMPACTED.to_string())]
+    } else {
+        vec![dim(format!("no file changes in this session yet. /diff lists {LIMIT}"))]
     }
-    lines
 }
 
 /// The combined diff `/diff all` prints: each file's diffs in the order the

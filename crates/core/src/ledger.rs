@@ -881,7 +881,7 @@ fn approve(
                 if let Some(code_sha) = shas.iter().skip(1).find(|sha| !bound.contains(sha)) {
                     return Err(format!(
                         "a bound file changed, was removed, or could not be read since it was shown, so its bytes no longer hash to the vouched {}; nothing was approved - review the files and approve them again",
-                        &code_sha[..code_sha.len().min(12)]
+                        &code_sha[..crate::text::floor_char_boundary(code_sha, 12)]
                     ));
                 }
                 std::str::from_utf8(&bytes)

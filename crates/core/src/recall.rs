@@ -126,6 +126,7 @@ pub struct RecallReport {
 
 /// One scannable unit: a message, an archived message, a digest record, a
 /// session title, or a memory file.
+#[derive(Default)]
 struct Chunk {
     kind: &'static str,
     /// The record's speaker, where the store has one. See `RecallHit::role`.
@@ -210,35 +211,20 @@ fn clamp_reported(
 }
 
 fn parse_query(raw: &str) -> Result<Query, String> {
-    let mut clamped: Vec<Clamp> = Vec::new();
-    let mut terms = Vec::new();
-    let mut path_filters = Vec::new();
-    let mut session_filters = Vec::new();
-    let mut k = DEFAULT_K;
-    let mut budget = DEFAULT_BUDGET_TOKENS;
-    let mut excerpt = EXCERPT_CHARS;
+    let (mut clamped, mut terms, mut path_filters, mut session_filters) = (Vec::<Clamp>::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut k, mut budget, mut excerpt) = (DEFAULT_K, DEFAULT_BUDGET_TOKENS, EXCERPT_CHARS);
     for word in raw.split_whitespace() {
         if let Some(p) = word.strip_prefix("path:") {
-            if !p.is_empty() {
-                path_filters.push(p.to_lowercase());
-            }
+            if !p.is_empty() { path_filters.push(p.to_lowercase()); }
         } else if let Some(s) = word.strip_prefix("session:") {
-            if !s.is_empty() {
-                session_filters.push(s.to_lowercase());
-            }
-        } else if let Some(n) = word.strip_prefix("k:") {
-            k = n.parse::<usize>().map_err(|_| format!("k: wants a number, got '{n}'"))?;
-        } else if let Some(n) = word.strip_prefix("budget:") {
-            budget =
-                n.parse::<usize>().map_err(|_| format!("budget: wants a number, got '{n}'"))?;
-        } else if let Some(n) = word.strip_prefix("excerpt:") {
-            excerpt =
-                n.parse::<usize>().map_err(|_| format!("excerpt: wants a number, got '{n}'"))?;
+            if !s.is_empty() { session_filters.push(s.to_lowercase()); }
+        } else if let Some((tag, n, dst)) = [("k:", &mut k), ("budget:", &mut budget), ("excerpt:", &mut excerpt)]
+            .into_iter().find_map(|(tag, dst)| word.strip_prefix(tag).map(|n| (tag, n, dst)))
+        {
+            *dst = n.parse::<usize>().map_err(|_| format!("{tag} wants a number, got '{n}'"))?;
         } else {
             for token in tokenize(word) {
-                if !terms.contains(&token) {
-                    terms.push(token);
-                }
+                if !terms.contains(&token) { terms.push(token); }
             }
         }
     }
@@ -269,6 +255,14 @@ fn parse_query(raw: &str) -> Result<Query, String> {
 /// after a lowercase or digit (`streamingMarkdown`), and the last capital of
 /// a run of them when a lowercase follows (`HTTPServer` -> `http`, `server`).
 /// A run with no boundary returns nothing, so ordinary prose costs nothing.
+fn lower_chars(slice: &[char]) -> String {
+    if slice.iter().all(|c| c.is_ascii()) {
+        slice.iter().map(|c| c.to_ascii_lowercase()).collect()
+    } else {
+        slice.iter().collect::<String>().to_lowercase()
+    }
+}
+
 fn camel_parts(run: &[char]) -> Vec<String> {
     let mut bounds = Vec::new();
     for i in 1..run.len() {
@@ -283,11 +277,11 @@ fn camel_parts(run: &[char]) -> Vec<String> {
     if bounds.is_empty() {
         return Vec::new();
     }
-    let mut parts = Vec::new();
+    let mut parts = Vec::with_capacity(bounds.len() + 1);
     let mut start = 0usize;
     for &end in bounds.iter().chain(std::iter::once(&run.len())) {
         if end - start >= 2 {
-            parts.push(run[start..end].iter().collect::<String>().to_lowercase());
+            parts.push(lower_chars(&run[start..end]));
         }
         start = end;
     }
@@ -363,7 +357,7 @@ fn emit_run(
         // identifier would find nothing. Keeping it exactly when it is
         // otherwise unreachable satisfies both: every surface form of one
         // occurrence still counts once.
-        let whole = run.iter().collect::<String>().to_lowercase();
+        let whole = lower_chars(run);
         let parts = camel_parts(run);
         let reachable =
             parts.iter().any(|p| p.chars().count() >= 5 && whole.starts_with(p.as_str()));
@@ -416,15 +410,16 @@ fn terms_match(query_term: &str, token: &str) -> bool {
 /// lowering - centering a window with unmapped offsets drifts it off the
 /// match by the accumulated growth.
 fn find_ci(text: &str, needle_lower: &str) -> Option<usize> {
-    let mut lowered = String::with_capacity(text.len());
-    let mut back: Vec<usize> = Vec::with_capacity(text.len() + 8);
+    if needle_lower.is_empty() { return Some(0); }
+    if text.is_ascii() && needle_lower.is_ascii() {
+        return text.as_bytes().windows(needle_lower.len()).position(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+    let (mut lowered, mut back) = (String::with_capacity(text.len()), Vec::with_capacity(text.len() + 8));
     for (orig_idx, ch) in text.char_indices() {
         for lc in ch.to_lowercase() {
             let start = lowered.len();
             lowered.push(lc);
-            for _ in start..lowered.len() {
-                back.push(orig_idx);
-            }
+            back.resize(back.len() + lowered.len() - start, orig_idx);
         }
     }
     lowered.find(needle_lower).map(|i| back[i])
@@ -618,16 +613,13 @@ fn collect_chunks(
             for page in pages(&text) {
                 chunks.push(Chunk {
                     kind: "memory",
-                    role: None,
-                    session: None,
-                    title: None,
                     age_hours: hours_since(now, ts),
                     // One memory file is one record: its pages are siblings.
                     doc: source.clone(),
                     source: source.clone(),
-                    line: None,
                     text: page.to_string(),
                     paths: vec![stem.clone()],
+                    ..Default::default()
                 });
             }
         }
@@ -641,10 +633,7 @@ fn collect_chunks(
     let mut seen_ids = std::collections::HashSet::new();
     metas.retain(|m| seen_ids.insert(m.id.clone()));
 
-    let mut scanned = 0usize;
-    let mut skipped = 0usize;
-    let mut partial = 0usize;
-    let mut unreadable = 0usize;
+    let (mut scanned, mut skipped, mut partial, mut unreadable) = (0usize, 0usize, 0usize, 0usize);
     for meta in &metas {
         if !session_filters.is_empty()
             && !session_filters.iter().any(|f| meta.id.to_lowercase().starts_with(f.as_str()))
@@ -655,40 +644,22 @@ fn collect_chunks(
             skipped += 1;
             continue;
         }
-        // An index entry whose files are all gone is listed history that
-        // cannot be read: reported as unreadable, never as scanned, and it
-        // emits no ghost citation pointing at a file that does not exist.
         let stores = [
             sessions::messages_display(core, &meta.id),
             sessions::archive_display(core, &meta.id),
             sessions::compaction_display(core, &meta.id),
         ];
-        // An index entry whose files are all gone is listed history that
-        // cannot be read: reported as unreadable, never as scanned.
         if !stores.iter().any(|p| Path::new(p).exists()) {
             unreadable += 1;
             continue;
         }
         scanned += 1;
-        // The ceiling can cut inside a session's stores; a session both
-        // entered and cut is disclosed as partial, never claimed whole.
         let mut cut = false;
         let age = hours_since(now, meta.updated_at);
-        // No title chunk. A title is the first 48 characters of the first
-        // user message (agent.rs sets it there), and budget enforcement never
-        // drops that message, so anything a title could match the transcript
-        // matches too - with more of it, and with an address that resolves.
-        // Where a title hit did fire it cited a file that does not contain
-        // the title, because the name lives in the session index. The name
-        // still travels on every hit as `title`.
-        // Digests before bulk: they are tiny, and they carry the structured
-        // paths the session-level `path:` hop depends on. Collected last,
-        // a transcript that exhausts the ceiling would silently strip a
-        // scanned session of its path evidence.
-        let io_budget = scan_ceiling.saturating_sub(bytes).saturating_add(MAX_CHUNK_BYTES);
-        let compaction_path = std::path::PathBuf::from(sessions::compaction_display(core, &meta.id));
+        let io_budget = |bytes: usize| scan_ceiling.saturating_sub(bytes).saturating_add(MAX_CHUNK_BYTES);
+        // Digests first: small and carry structured paths needed for session-level `path:` hops.
         let (records, tail_cut) =
-            bounded_jsonl::<sessions::CompactionRecord>(&compaction_path, io_budget);
+            bounded_jsonl::<sessions::CompactionRecord>(Path::new(&stores[2]), io_budget(bytes));
         cut |= tail_cut;
         for (line, record) in records {
             if bytes >= scan_ceiling {
@@ -697,10 +668,9 @@ fn collect_chunks(
             }
             let text = bounded(format!("{} {}", record.digest, record.paths.join(" ")));
             bytes += text.len();
-            let source = sessions::compaction_display(core, &meta.id);
+            let source = stores[2].clone();
             chunks.push(Chunk {
                 kind: "digest",
-                    role: None,
                 session: Some(meta.id.clone()),
                 title: Some(meta.title.clone()),
                 age_hours: hours_since(now, record.ts),
@@ -709,24 +679,20 @@ fn collect_chunks(
                 line: Some(line),
                 text,
                 paths: record.paths,
+                ..Default::default()
             });
         }
         for (kind, source) in [("message", &stores[0]), ("archive", &stores[1])] {
-            let io_budget = scan_ceiling.saturating_sub(bytes).saturating_add(MAX_CHUNK_BYTES);
-            let (records, tail_cut) = bounded_jsonl::<crate::types::ChatMessage>(Path::new(source), io_budget);
+            let (records, tail_cut) =
+                bounded_jsonl::<crate::types::ChatMessage>(Path::new(source), io_budget(bytes));
             cut |= tail_cut;
             for (line, msg) in records {
                 if bytes >= scan_ceiling {
                     cut = true;
                     break;
                 }
-                if kind == "message" && msg.role == "system" {
-                    continue;
-                }
-                let Some(content) = msg.content else { continue };
-                if content.trim().is_empty() {
-                    continue;
-                }
+                if kind == "message" && msg.role == "system" { continue; }
+                let Some(content) = msg.content.filter(|c| !c.trim().is_empty()) else { continue };
                 let content = bounded(content);
                 bytes += content.len();
                 for page in pages(&content) {
@@ -740,7 +706,7 @@ fn collect_chunks(
                         source: source.clone(),
                         line: Some(line),
                         text: page.to_string(),
-                        paths: Vec::new(),
+                        ..Default::default()
                     });
                 }
             }
@@ -759,18 +725,11 @@ fn collect_chunks(
 /// document's least informative 480 chars - the needle found, then hidden.
 fn excerpt_around(text: &str, terms_by_rarity: &[&str], width: usize) -> String {
     let hit = terms_by_rarity.iter().find_map(|t| find_ci(text, t)).unwrap_or(0);
-    let start_target = hit.saturating_sub(width / 4);
-    let start = floor_char_boundary(text, start_target);
+    let start = floor_char_boundary(text, hit.saturating_sub(width / 4));
     let end = ceil_char_boundary(text, start + width);
-    let mut out = String::with_capacity(end - start + 2);
-    if start > 0 {
-        out.push('…');
-    }
-    out.push_str(&text[start..end].split_whitespace().collect::<Vec<_>>().join(" "));
-    if end < text.len() {
-        out.push('…');
-    }
-    out
+    let (pre, suf) = (if start > 0 { "…" } else { "" }, if end < text.len() { "…" } else { "" });
+    let body = text[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{pre}{body}{suf}")
 }
 
 pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<RecallReport, String> {
@@ -786,90 +745,55 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
     let collected = collect_chunks(core, project_root, now, MAX_SCAN_BYTES, &query.session_filters);
     let Collected { chunks, scanned, skipped, partial, unreadable, bytes } = collected;
 
-    // `path:` selects sessions, not individual chunks: the transcript around
-    // a file touch rarely repeats the literal path, so a session whose
-    // structured compaction paths (or any chunk text) match contributes all
-    // of its chunks - that is the hop. Session-less chunks (memories) pass on
-    // their own text or stem: the absolute source would admit the store's
-    // directories and every ancestor of the project root as path evidence.
-    // Multiple filters intersect at the session level, each possibly
-    // satisfied by a different chunk.
+    // `path:` selects matching sessions as a whole (or individual session-less memory chunks).
     let path_pass: Vec<bool> = if query.path_filters.is_empty() {
         vec![true; chunks.len()]
     } else {
-        let mut matched: Option<std::collections::HashSet<String>> = None;
+        // Structured compaction paths and chunk text only: the store's own
+        // addresses all share ".openmax/sessions/<uuid>.messages.json", so
+        // matching them would make path:json select the entire history.
+        let hit = |c: &Chunk, f: &str| c.paths.iter().any(|p| find_ci(p, f).is_some()) || find_ci(&c.text, f).is_some();
+        let mut matched: Option<HashSet<&str>> = None;
         for filter in &query.path_filters {
-            let mut set = std::collections::HashSet::new();
-            for chunk in &chunks {
-                if let Some(id) = &chunk.session {
-                    // Structured compaction paths and chunk text only: the
-                    // store's own addresses all share ".openmax/sessions/
-                    // <uuid>.messages.json", so matching them would make
-                    // path:json select the entire history.
-                    if chunk.paths.iter().any(|p| p.to_lowercase().contains(filter))
-                        || chunk.text.to_lowercase().contains(filter)
-                    {
-                        set.insert(id.clone());
-                    }
-                }
-            }
-            matched = Some(match matched {
-                None => set,
-                Some(prev) => prev.intersection(&set).cloned().collect(),
-            });
+            let set: HashSet<&str> = chunks.iter().filter(|c| hit(c, filter)).filter_map(|c| c.session.as_deref()).collect();
+            matched = Some(match matched { None => set, Some(prev) => prev.intersection(&set).copied().collect() });
         }
         let matched = matched.unwrap_or_default();
-        chunks
-            .iter()
-            .map(|chunk| match &chunk.session {
-                Some(id) => matched.contains(id),
-                None => query.path_filters.iter().all(|f| {
-                    chunk.paths.iter().any(|p| p.to_lowercase().contains(f))
-                        || chunk.text.to_lowercase().contains(f)
-                }),
-            })
-            .collect()
+        chunks.iter().map(|c| match c.session.as_deref() {
+            Some(id) => matched.contains(id),
+            None => query.path_filters.iter().all(|f| hit(c, f)),
+        }).collect()
     };
 
     // Pass 1 statistics, query terms only, over the filtered corpus: BM25's
     // N, document frequencies, and average length must all describe the same
     // universe or idf and length normalization skew against each other.
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    let mut doc_tfs: Vec<Option<(HashMap<usize, usize>, usize)>> = Vec::with_capacity(chunks.len());
-    let mut total_len = 0usize;
-    let mut candidates = 0usize;
+    let n_terms = query.terms.len();
+    let mut df = vec![0usize; n_terms];
+    let mut tf_buf = vec![0usize; n_terms];
+    let mut doc_tfs = Vec::with_capacity(chunks.len());
+    let (mut total_len, mut candidates) = (0usize, 0usize);
     // Which query terms each episode satisfies anywhere in its records. A
     // session is one working episode and a memory file is one curated fact;
     // both answer as a whole, and an answer split across four messages is
     // still one answer.
     let mut episode_terms: HashMap<&str, std::collections::HashSet<usize>> = HashMap::new();
     for (idx, chunk) in chunks.iter().enumerate() {
-        if !path_pass[idx] {
-            doc_tfs.push(None);
-            continue;
-        }
+        if !path_pass[idx] { doc_tfs.push(None); continue; }
         candidates += 1;
         let tokens = tokenize(&chunk.text);
         total_len += tokens.len();
-        let mut tf: HashMap<usize, usize> = HashMap::new();
+        tf_buf.fill(0);
         for token in &tokens {
-            if let Some(i) = query.terms.iter().position(|t| terms_match(t, token)) {
-                *tf.entry(i).or_insert(0) += 1;
-            }
+            if let Some(i) = query.terms.iter().position(|t| terms_match(t, token)) { tf_buf[i] += 1; }
         }
-        for &i in tf.keys() {
-            *df.entry(query.terms[i].as_str()).or_insert(0) += 1;
-        }
+        let tf: Vec<(usize, usize)> = tf_buf.iter().enumerate().filter(|&(_, &c)| c > 0).map(|(i, &c)| (i, c)).collect();
+        for &(i, _) in &tf { df[i] += 1; }
         if !tf.is_empty() {
-            let episode = episode_key(chunk);
-            episode_terms.entry(episode).or_default().extend(tf.keys().copied());
+            episode_terms.entry(episode_key(chunk)).or_default().extend(tf.iter().map(|&(i, _)| i));
         }
         // Pure path: queries (no terms) treat every passing chunk as a hit.
-        if tf.is_empty() && !query.terms.is_empty() {
-            doc_tfs.push(None);
-        } else {
-            doc_tfs.push(Some((tf, tokens.len())));
-        }
+        doc_tfs.push((!tf.is_empty() || query.terms.is_empty()).then_some((tf, tokens.len())));
     }
     let n_docs = candidates.max(1) as f64;
     let avg_len = (total_len as f64 / n_docs).max(1.0);
@@ -879,18 +803,7 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
     // Per-term idf, shared by scoring and the coverage factor. Terms nothing
     // in the corpus satisfies (df = 0) discriminate nothing and drop out of
     // the coverage denominator.
-    let term_idf: Vec<f64> = query
-        .terms
-        .iter()
-        .map(|t| {
-            let term_df = df.get(t.as_str()).copied().unwrap_or(0) as f64;
-            if term_df == 0.0 {
-                0.0
-            } else {
-                (1.0 + (n_docs - term_df + 0.5) / (term_df + 0.5)).ln()
-            }
-        })
-        .collect();
+    let term_idf: Vec<f64> = df.iter().map(|&d| if d == 0 { 0.0 } else { (1.0 + (n_docs - d as f64 + 0.5) / (d as f64 + 0.5)).ln() }).collect();
     let idf_total: f64 = term_idf.iter().sum();
 
     // Episode coverage: the same idf-weighted ratio as the per-page factor,
@@ -905,22 +818,19 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
         .iter()
         .map(|(episode, matched)| {
             let idf_matched: f64 = matched.iter().map(|&i| term_idf[i]).sum();
-            let cov =
-                if idf_total > 0.0 { (idf_matched / idf_total).powf(EPISODE_COV_P) } else { 1.0 };
-            (*episode, cov)
+            (*episode, if idf_total > 0.0 { (idf_matched / idf_total).powf(EPISODE_COV_P) } else { 1.0 })
         })
         .collect();
 
     let mut raw: Vec<(usize, f64)> = Vec::new();
     for (i, entry) in doc_tfs.iter().enumerate() {
         let Some((tf, len)) = entry else { continue };
-        let mut lex = 0.0;
-        let mut idf_matched = 0.0;
-        for (&term_i, &count) in tf {
+        let (mut lex, mut idf_matched) = (0.0, 0.0);
+        let norm = 1.0 - BM25_B + BM25_B * (*len as f64 / avg_len);
+        for &(term_i, count) in tf {
             let idf = term_idf[term_i];
             idf_matched += idf;
             let tf_f = count as f64;
-            let norm = 1.0 - BM25_B + BM25_B * (*len as f64 / avg_len);
             lex += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * norm);
         }
         // Idf-weighted coverage: a page matching the query's informative
@@ -956,8 +866,9 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
     });
 
     // Excerpts center on the rarest matched term: rarity carries the signal.
-    let mut terms_by_rarity: Vec<&str> = query.terms.iter().map(String::as_str).collect();
-    terms_by_rarity.sort_by_key(|t| df.get(t).copied().unwrap_or(usize::MAX));
+    let mut order: Vec<usize> = (0..n_terms).collect();
+    order.sort_by_key(|&i| if df[i] == 0 { usize::MAX } else { df[i] });
+    let terms_by_rarity: Vec<&str> = order.into_iter().map(|i| query.terms[i].as_str()).collect();
 
     // Emit under the k and token budgets, deduplicating identical excerpts
     // (a message often exists in both the live transcript and the archive).
@@ -1074,54 +985,33 @@ pub fn render(report: &RecallReport) -> String {
             if report.truncated == 1 { "" } else { "es" }
         ));
     }
-    if report.sessions_skipped > 0 {
-        notes.push_str(&format!(", {} older skipped past the scan cap", report.sessions_skipped));
+    for (n, label) in [
+        (report.sessions_skipped, "older skipped past the scan cap"),
+        (report.sessions_partial, "partly scanned (scan cap)"),
+        (report.sessions_unreadable, "listed but unreadable (files missing)"),
+    ] {
+        if n > 0 { notes.push_str(&format!(", {n} {label}")); }
     }
-    if report.sessions_partial > 0 {
-        notes.push_str(&format!(", {} partly scanned (scan cap)", report.sessions_partial));
-    }
-    if report.sessions_unreadable > 0 {
-        notes.push_str(&format!(
-            ", {} listed but unreadable (files missing)",
-            report.sessions_unreadable
-        ));
-    }
+    let pl = |n: usize| if n == 1 { "" } else { "s" };
     let mut out = format!(
         "recall: {} result{} for \"{}\" ({} session{} scanned{}, {} KB in {} ms)\n",
-        report.hits.len(),
-        if report.hits.len() == 1 { "" } else { "s" },
-        report.query,
-        report.sessions_scanned,
-        if report.sessions_scanned == 1 { "" } else { "s" },
-        notes,
-        report.bytes_scanned / 1024,
-        report.elapsed_ms,
+        report.hits.len(), pl(report.hits.len()), report.query,
+        report.sessions_scanned, pl(report.sessions_scanned), notes,
+        report.bytes_scanned / 1024, report.elapsed_ms,
     );
     for (i, hit) in report.hits.iter().enumerate() {
-        let age = if hit.age_hours < 48 {
-            format!("{}h", hit.age_hours)
-        } else {
-            format!("{}d", hit.age_hours / 24)
-        };
+        let age = if hit.age_hours < 48 { format!("{}h", hit.age_hours) } else { format!("{}d", hit.age_hours / 24) };
         let who = match (&hit.session, &hit.title) {
-            (Some(id), Some(title)) => {
-                format!("session {} \"{}\"", &id[..8.min(id.len())], title)
-            }
+            (Some(id), Some(title)) => format!("session {} \"{title}\"", &id[..floor_char_boundary(id, 8)]),
             _ => "project memory".to_string(),
         };
         // `path:line` is the address convention every editor, grep and agent
         // already understands, so the citation needs no explaining.
-        let address = match hit.line {
-            Some(line) => format!("{}:{line}", hit.source),
-            None => hit.source.clone(),
-        };
+        let address = hit.line.map_or_else(|| hit.source.clone(), |l| format!("{}:{l}", hit.source));
         // `message/user` rather than `message`: the reader decides whether a
         // hit is the question or the answer to it before spending a read on
         // the address.
-        let what = match &hit.role {
-            Some(role) => format!("{}/{role}", hit.kind),
-            None => hit.kind.to_string(),
-        };
+        let what = hit.role.as_deref().map_or_else(|| hit.kind.to_string(), |r| format!("{}/{r}", hit.kind));
         // The citation header is the harness's own claim about where this
         // content lives, and every field in it is authored somewhere: the
         // address is a memory note's file stem, the title is the session's
@@ -1129,14 +1019,7 @@ pub fn render(report: &RecallReport) -> String {
         // as a unit. The excerpt below it does NOT: it is quoted content, and
         // `--recall` exists so a record reads back exactly.
         out.push('\n');
-        out.push_str(&crate::text::one_line(&format!(
-            "[{}] {} {} ({} ago) - {}",
-            i + 1,
-            what,
-            who,
-            age,
-            address
-        )));
+        out.push_str(&crate::text::one_line(&format!("[{}] {what} {who} ({age} ago) - {address}", i + 1)));
         out.push_str(&format!("\n    {}\n", hit.excerpt));
     }
     if report.hits.is_empty() {
@@ -1163,16 +1046,11 @@ pub fn render(report: &RecallReport) -> String {
         }
         // Whatever the reason, anything the scan did not reach is disclosed -
         // the answer may be sitting in it.
-        let mut omitted = Vec::new();
-        if report.sessions_unreadable > 0 {
-            omitted.push(format!("{} listed but unreadable", report.sessions_unreadable));
-        }
-        if report.sessions_skipped > 0 {
-            omitted.push(format!("{} past the scan cap", report.sessions_skipped));
-        }
-        if report.sessions_partial > 0 {
-            omitted.push(format!("{} partly scanned", report.sessions_partial));
-        }
+        let omitted: Vec<String> = [
+            (report.sessions_unreadable, "listed but unreadable"),
+            (report.sessions_skipped, "past the scan cap"),
+            (report.sessions_partial, "partly scanned"),
+        ].into_iter().filter(|&(n, _)| n > 0).map(|(n, l)| format!("{n} {l}")).collect();
         if !omitted.is_empty() {
             out.push_str(&format!(" Not searched: {}.", omitted.join(", ")));
         }
@@ -2386,5 +2264,12 @@ mod tests {
         deduped.dedup();
         assert_eq!(texts.len(), deduped.len(), "identical excerpts must collapse");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tokenize_preserves_greek_final_sigma_lowercasing() {
+        assert_eq!(tokenize("ΟΣ"), vec!["ος"]);
+        assert_eq!(tokenize("ος"), vec!["ος"]);
+        assert_eq!(tokenize("ΑλφαΟΣ"), vec!["αλφαος", "αλφα", "ος"]);
     }
 }

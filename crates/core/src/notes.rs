@@ -13,6 +13,9 @@ pub(crate) const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after
 pub(crate) const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
 pub(crate) const ZERO_EDIT_STOP_NOTE: &str = "[harness: no workspace files were modified yet after extensive exploration and this stop looks incomplete. If the task requires editing or creating files, continue now with tool calls; if this is a read-only question, give your complete final answer.]";
 pub(crate) const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated bash command (6x identical output with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
+pub(crate) const MICRO_STEP_NOTE: &str = "[harness: 3+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
+pub(crate) const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
+pub(crate) const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
 pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
@@ -162,7 +165,7 @@ pub(crate) async fn narrate_approval_policy(c: &AC, s: &str, cur: ApprovalMode, 
     });
     if !changed { return; }
     let text = execution_policy_note(cur);
-    if last == "tool" { append_and_emit_note(c, s, m, &text); } else { insert_note(c, s, m, if saved { len } else { len - 1 }, text); }
+    if last == "tool" && !saved { append_and_emit_note(c, s, m, &text); } else { insert_note(c, s, m, if saved { len } else { len - 1 }, text); }
 }
 
 pub(crate) type Stamp = Option<[u8; 32]>;
@@ -234,6 +237,12 @@ fn is_ephemeral_ext(p: &Path) -> bool {
 }
 pub(crate) fn is_bin_ext(p: &Path) -> bool {
     has_ext(p, "png|jpg|jpeg|gif|webp|bmp|ico|pdf|zip|tar|gz|tgz|bz2|xz|7z|so|dylib|dll|exe|o|a|wasm|bin|db|sqlite|sqlite3|parquet|npy|npz|pt|pth|onnx|h5|hdf5|pkl|pickle|woff|woff2|ttf|otf|mp3|mp4|wav")
+}
+fn is_artifact_path(p: &Path) -> bool {
+    const EXTS: &str = "npy|npz|pt|pth|onnx|bin|dat|csv|tsv|parquet|png|jpg|jpeg|gif|webp|bmp|ppm|pgm|pbm|pdf|txt|log|out|o|a|so|dylib|dll|pyc|pyo|gcda|gcno|h5|hdf5|pkl|pickle|wav|mp3|mp4|fasta|comp";
+    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let man = n.eq_ignore_ascii_case("cmakelists.txt") || n.starts_with("requirements") || n.starts_with("constraints");
+    !man && (has_ext(p, EXTS) || p.components().any(|c| c.as_os_str() == "__pycache__"))
 }
 fn is_shared_meta_dir(c: &str) -> bool {
     const DIRS: &str = ".openmax|.agents|.git|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|.coverage";
@@ -328,6 +337,23 @@ mod proc_watch {
     pub(super) fn alive_start(_: u32) -> Option<u64> { None }
     pub(super) fn pids() -> HashSet<u32> { HashSet::new() }
     pub(super) fn new_daemons(_: &HashSet<u32>, _: &Path) -> Vec<Daemon> { Vec::new() }
+}
+fn is_oneshot_build_name(name: &str) -> bool {
+    const B: &str = "make|cmake|cargo|ninja|configure|apt|apt-get|pip|npm|yarn|pnpm|go|gcc|g++|rustc|opam|dune|tar|git|curl|wget";
+    let base = name.rsplit('/').next().unwrap_or(name).trim_matches(['\'', '"']);
+    B.split('|').any(|b| base.eq_ignore_ascii_case(b))
+}
+fn shell_wraps_oneshot_build(cmd: &str) -> bool {
+    let mut s = cmd.split_once("-c").map_or(cmd, |(_, r)| r).trim();
+    if let Some(q) = s.bytes().next().filter(|&b| b == b'\'' || b == b'"') {
+        s = s[1..].split(q as char).next().unwrap_or(s);
+    }
+    let last = split_shell_segments(s).into_iter().rev().find_map(|(x, _)| {
+        let (w, a) = cmd_head(x);
+        let w = if matches!(w, "setsid" | "nohup") { a.unwrap_or("") } else { w };
+        (!w.is_empty() && !matches!(w, "echo" | "printf" | "true")).then_some(w)
+    });
+    last.is_some_and(is_oneshot_build_name)
 }
 fn detached_from_output(output: &str) -> Vec<Daemon> {
     let Some((_, rest)) = output.rsplit_once("outside the group are still running: ") else {
@@ -464,7 +490,7 @@ fn update_shell_opts(seg: &str, pf: &mut bool, ee: &mut bool) {
         }
     }
 }
-fn cmd_head(seg: &str) -> (&str, Opt<&str>) {
+pub(crate) fn cmd_head(seg: &str) -> (&str, Opt<&str>) {
     let assign = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
     let mut ws = seg.trim().trim_start_matches(['(', '{', ' ', '\t']).split_whitespace().skip_while(|w| matches!(*w, "builtin" | "command" | "env") || assign(w));
     let w = ws.next().unwrap_or("").trim_end_matches([')', '}']);
@@ -480,6 +506,96 @@ fn discards_stderr(s: &str) -> bool {
         let out = p != Some(&b'>') && (nd(b, i.wrapping_sub(1)) || (p == Some(&b'1') && nd(b, i.wrapping_sub(2))));
         r.is_some_and(|t| err || (out && t.match_indices("2>&1").any(|(j, _)| nd(t.as_bytes(), j.wrapping_sub(1)) && nd(t.as_bytes(), j + 4))))
     })
+}
+pub(crate) fn is_pure_file_write_cmd(cmd: &str) -> bool {
+    const WR: &str = "cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|dd|tee|truncate|install|echo|printf|cat|sed|cd|export|true|:|perl|patch|awk|sort|uniq|cut|tr|ls|stat|head|tail|wc|pwd|find|nl|grep|egrep|fgrep|rg";
+    let segs = split_shell_segments(cmd);
+    let mut it = segs.iter().map(|(s, _)| s.trim().trim_matches(['(', '{', ')', '}', ' ', '\t'])).filter(|s| !s.is_empty());
+    let ok = |s: &str| {
+        let w = cmd_head(s).0;
+        let git_ro = w == "git" && s.split_whitespace().any(|x| "status|diff|log|show|grep".split('|').any(|k| k == x));
+        w.is_empty() || w.starts_with('>') || git_ro || WR.split('|').any(|k| k == w)
+    };
+    it.next().is_some_and(ok) && it.all(ok)
+}
+fn is_single_chain_ro_bash(cmd: &str) -> bool {
+    crate::compaction::is_trivial_inspect_bash(cmd)
+        && split_shell_segments(cmd).into_iter().filter(|(s, _)| !s.trim().is_empty()).all(|(_, op)| matches!(op, ShellOp::End | ShellOp::Pipe))
+}
+fn shell_words(s: &str) -> Vec<&str> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while let Some(off) = b[i..].iter().position(|c| !c.is_ascii_whitespace()) {
+        let (start, mut q) = (i + off, 0u8);
+        i = start;
+        while i < b.len() && (q != 0 || !b[i].is_ascii_whitespace()) {
+            let c = b[i];
+            if matches!(q, 0 | b'"') && c == b'\\' && i + 1 < b.len() { i += 2; continue; }
+            q = if q == 0 && matches!(c, b'\'' | b'"') { c } else if q == c { 0 } else { q };
+            i += 1;
+        }
+        out.push(&s[start..i]);
+    }
+    out
+}
+fn is_wide_slice(ws: &[&str], w: &str) -> bool {
+    let n = |s: &str| s.trim_start_matches('+').parse::<u64>().ok();
+    if matches!(w, "head" | "tail") {
+        let p = ws.windows(2).any(|x| matches!(x[0], "-n" | "--lines") && n(x[1]) > Some(150));
+        return p || ws.iter().any(|t| t.strip_prefix("-n").or_else(|| t.strip_prefix('-')).and_then(n) > Some(150));
+    }
+    let sed_w = |t: &&str| {
+        let (a, b) = t.trim_matches(['\'', '"']).strip_suffix('p')?.split_once(',')?;
+        Some(n(b)?.saturating_sub(n(a)?) >= 150)
+    };
+    w == "sed" && ws.iter().any(|t| sed_w(t) == Some(true))
+}
+fn bash_slice_target(cmd: &str) -> Opt<String> {
+    const NL_F: &str = "-b|-d|-f|-h|-i|-l|-n|-s|-v|-w";
+    if !is_single_chain_ro_bash(cmd) { return None; }
+    let segs = split_shell_segments(cmd);
+    let stages: Vec<_> = segs.into_iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty()).collect();
+    let sl = |s: &&str| {
+        let w = cmd_head(s).0;
+        matches!(w, "head" | "tail") || (w == "sed" && shell_words(s).iter().any(|t| matches!(*t, "-n" | "--quiet" | "--silent")))
+    };
+    if !stages.iter().any(sl) { return None; }
+    let mut found = None;
+    for seg in stages {
+        let (ws, w) = (shell_words(seg), cmd_head(seg).0);
+        if is_wide_slice(&ws, w) { return None; }
+        if found.is_some() || !matches!(w, "sed" | "head" | "tail" | "cat" | "nl") { continue; }
+        let pos = ws.iter().position(|t| t.rsplit('/').next() == Some(w)).unwrap_or(0);
+        let (r, mut i, mut skip, mut has_e) = (&ws[pos + 1..], 0, w == "sed", false);
+        while let Some(&t) = r.get(i) {
+            let ht = matches!(w, "head" | "tail") && matches!(t, "-n" | "-c" | "--lines" | "--bytes");
+            if w == "sed" && (t.starts_with("-e") || t.starts_with("-f")) {
+                (has_e, i) = (true, i + 1 + usize::from(t.len() == 2));
+            } else if ht || (w == "nl" && NL_F.split('|').any(|f| f == t)) {
+                i += 2;
+            } else if t.starts_with('-') || (skip && !has_e) {
+                (skip, i) = (skip && t.starts_with('-'), i + 1);
+            } else {
+                let f = t.trim_matches(['\'', '"']);
+                found = (!f.is_empty() && !f.starts_with('-')).then(|| f.into());
+                break;
+            }
+        }
+    }
+    found
+}
+fn read_slice_target(args: &serde_json::Value) -> Opt<String> {
+    let fs = args["files"].as_array();
+    let paths = crate::tools::read_target_paths(args);
+    if fs.is_some_and(|a| a.len() >= 2) || paths.len() != 1 { return None; }
+    let e = fs.filter(|a| a.len() == 1).map_or(args, |a| &a[0]);
+    let lim = e["limit"].as_u64().is_some_and(|l| l <= 150);
+    let rng = e["ranges"].as_array().filter(|a| a.len() == 1).is_some_and(|a| {
+        let (s, end) = a[0].as_array().map_or((a[0]["start"].as_u64(), a[0]["end"].as_u64()), |p| {
+            (p.first().and_then(serde_json::Value::as_u64), p.get(1).and_then(serde_json::Value::as_u64))
+        });
+        s.zip(end).is_some_and(|(s, end)| end.saturating_sub(s) <= 150)
+    });
+    (lim || rng).then(|| paths[0].clone())
 }
 pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed";
@@ -568,7 +684,7 @@ fn looks_incomplete_reply(reply: &str) -> bool {
             }
         }
     }
-    t.ends_with(':') || t.ends_with("...") || t.ends_with('\u{2026}') || open.is_some()
+    t.is_empty() || open.is_some()
 }
 
 pub(crate) struct BashSnapshot {
@@ -591,7 +707,6 @@ pub(crate) struct ClosingState {
     asked_failure: bool,
     asked_daemon: bool,
     asked_zero_edit: bool,
-    after_cut_recovery: bool,
     emitted_count: u8,
     edited_after_bash: bool,
     pub(crate) last_bash_failed: bool,
@@ -599,6 +714,15 @@ pub(crate) struct ClosingState {
     had_streak_failure: bool,
     bash_repeat: Opt<(RepeatSig, usize, bool)>,
     bash_repeat_ws: Opt<Stamps>,
+    single_ro_streak: u8,
+    single_ro_next: usize,
+    slice_target: Opt<(String, u8)>,
+    slice_next: usize,
+    pub(crate) cmd_streak: Opt<(String, String, u8)>,
+    cmd_streak_next: usize,
+    post_verify_ro: u8,
+    converge_nudged: Opt<u32>,
+    round_mutated: bool,
 }
 pub(crate) struct ClosingCheck<'a> {
     project_root: &'a Path,
@@ -643,9 +767,6 @@ impl<'a> ClosingCheck<'a> {
             v.map_or(cur.is_some() || rec.is_none(), |v| cur != v)
         })
     }
-    pub(crate) fn note_cut_recovery(&mut self) {
-        self.st.after_cut_recovery = true;
-    }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &serde_json::Value) -> Opt<&'static str> {
         let ((prev_cmd, _, _), streak, _) = self.st.bash_repeat?;
         if name != "bash"
@@ -659,6 +780,51 @@ impl<'a> ClosingCheck<'a> {
         let same_ws = || self.st.bash_repeat_ws.as_ref().is_none_or(|ws| snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated) == *ws);
         (!cmd.trim().is_empty() && !polling && ws_digest(&cmd, true) == prev_cmd && same_ws()).then_some(BASH_LOOP_BLOCK_NOTE)
     }
+    pub(crate) fn observe_round(&mut self, calls: &[ToolCall]) {
+        let mut_flag = std::mem::take(&mut self.st.round_mutated);
+        let arg = |c: &ToolCall| serde_json::from_str::<serde_json::Value>(&c.function.arguments).unwrap_or_default();
+        let cmd = |a: &serde_json::Value| crate::tools::bash_commands_for_notes(a).join(" && ");
+        let ro = |c: &ToolCall| match c.function.name.as_str() {
+            "read_file" | "grep" | "glob" | "list_dir" => true,
+            "bash" => crate::compaction::is_trivial_inspect_bash(&cmd(&arg(c))),
+            _ => false,
+        };
+        let all_ro = !mut_flag && !calls.is_empty() && calls.iter().all(ro);
+        let one = (all_ro && calls.len() == 1).then(|| (calls[0].function.name.as_str(), arg(&calls[0])));
+        let micro = one.as_ref().is_some_and(|(n, a)| match *n {
+            "read_file" => {
+                let fs = a["files"].as_array();
+                let r = fs.filter(|v| v.len() == 1).map_or(a, |v| &v[0])["ranges"].as_array();
+                fs.is_none_or(|v| v.len() < 2) && r.is_none_or(|v| v.len() < 2)
+            }
+            "bash" => is_single_chain_ro_bash(&cmd(a)),
+            _ => true,
+        });
+        let raw = one.and_then(|(n, a)| match n {
+            "read_file" => read_slice_target(&a),
+            "bash" => bash_slice_target(&cmd(&a)),
+            _ => None,
+        });
+        let (pr, rc) = (self.project_root, &self.root_canon);
+        let slice = raw.map(|r| normalize_rel(pr, &r).or_else(|| normalize_rel(rc, &r)).unwrap_or_else(|| r.trim_start_matches("./").into()));
+        let skip = |w: &str| w.is_empty() || matches!(w, "cd" | "export" | "set" | "unset" | "sleep");
+        let bcmd = (!mut_flag && calls.len() == 1 && calls[0].function.name == "bash").then(|| cmd(&arg(&calls[0])));
+        let bhd = bcmd.as_deref().and_then(|c| split_shell_segments(c).into_iter().find_map(|(x, _)| { let w = cmd_head(x).0; (!skip(w)).then(|| (w.to_owned(), c.trim().to_owned())) }));
+        let s = &mut self.st;
+        s.single_ro_streak = u8::from(micro) * s.single_ro_streak.saturating_add(1);
+        match (slice, &mut s.slice_target) {
+            (Some(p), Some((prev, n))) if *prev == p => *n = n.saturating_add(1),
+            (Some(p), slot) => *slot = Some((p, 1)),
+            (None, slot) => *slot = None,
+        }
+        match (bhd, &mut s.cmd_streak) {
+            (Some((h, c)), Some((ph, pc, n))) if *ph == h && *pc != c => (*pc, *n) = (c, n.saturating_add(1)),
+            (Some((h, c)), slot) => *slot = Some((h, c, 1)),
+            (None, slot) => *slot = None,
+        }
+        let post = all_ro && s.edit_cycle > 0 && s.had_passing_bash && !s.last_bash_failed && !self.is_dirty();
+        self.st.post_verify_ro = u8::from(post) * self.st.post_verify_ro.saturating_add(1);
+    }
     pub(crate) fn take_loop_hint(&mut self) -> Opt<String> {
         if let Some((_, n, nudged)) = self.st.bash_repeat.as_mut().filter(|(_, n, d)| *n >= 3 && !*d) {
             *nudged = true;
@@ -666,15 +832,36 @@ impl<'a> ClosingCheck<'a> {
                 "[harness: the same bash command repeated {n} times in a row with identical output and an unchanged workspace. Stop repeating it; change strategy, inspect the target differently, or verify your assumptions before retrying.]"
             ));
         }
-        if !self.st.had_streak_failure { return None; }
-        let nudged = &self.st.loop_nudged;
-        let pick = self.st.edit_counts.iter().filter(|(p, &c)| c >= 5 && !nudged.contains(*p));
-        let (p, &count) = pick.max_by(|(a, ca), (b, cb)| ca.cmp(cb).then_with(|| b.cmp(a)))?;
-        let path = p.clone();
-        self.st.loop_nudged.insert(path.clone());
-        let rel = path.strip_prefix(&self.root_canon).or_else(|_| path.strip_prefix(self.project_root));
-        let name = rel.unwrap_or(&path).display();
-        Some(format!("[harness: {name} has been edited {count} times without a passing verification. Step back, re-check your root assumptions, or isolate a minimal reproducer before editing again.]"))
+        if self.st.had_streak_failure {
+            let (nudged, ec) = (&self.st.loop_nudged, &self.st.edit_counts);
+            let top = ec.iter().filter(|(p, &c)| c >= 5 && !nudged.contains(*p)).max_by(|(a, ca), (b, cb)| ca.cmp(cb).then_with(|| b.cmp(a)));
+            if let Some((p, &count)) = top {
+                let path = p.clone();
+                self.st.loop_nudged.insert(path.clone());
+                let name = path.strip_prefix(&self.root_canon).or_else(|_| path.strip_prefix(self.project_root)).unwrap_or(&path).display();
+                return Some(format!("[harness: {name} has been edited {count} times without a passing verification. Step back, re-check your root assumptions, or isolate a minimal reproducer before editing again.]"));
+            }
+        }
+        let (r, s) = (self.st.executed_rounds, &mut self.st);
+        if s.post_verify_ro >= 6 && s.converge_nudged != Some(s.edit_cycle) {
+            (s.converge_nudged, s.post_verify_ro, s.single_ro_streak) = (Some(s.edit_cycle), 0, 0);
+            return Some(CLEAN_PASS_CONVERGE_NOTE.into());
+        }
+        if s.slice_target.as_ref().is_some_and(|(_, n)| *n >= 3) && r >= s.slice_next {
+            (s.slice_target, s.slice_next, s.single_ro_streak) = (None, r + 5, 0);
+            s.single_ro_next = s.single_ro_next.max(r + 5);
+            return Some(SLICE_SPIN_NOTE.into());
+        }
+        if r >= s.cmd_streak_next && s.cmd_streak.as_ref().is_some_and(|(_, _, n)| *n >= 5) {
+            let (h, _, n) = s.cmd_streak.take().unwrap();
+            (s.cmd_streak_next, s.single_ro_streak) = (r + 6, 0);
+            return Some(format!("[harness: {n} consecutive single-command `{h}` calls. Batch or script the full inspection/check in one shell command instead of stepping one call per turn.]"));
+        }
+        if s.single_ro_streak >= 3 && r >= s.single_ro_next {
+            (s.single_ro_streak, s.single_ro_next) = (0, r + 6);
+            return Some(MICRO_STEP_NOTE.into());
+        }
+        None
     }
     pub(crate) fn before_bash(&self, name: &str, args: &serde_json::Value) -> Opt<BashSnapshot> {
         if name != "bash" { return None; }
@@ -697,15 +884,17 @@ impl<'a> ClosingCheck<'a> {
         self.st.loop_nudged.clear();
         let s = &mut self.st;
         (s.had_passing_bash, s.last_bash_failed, s.asked_failure) = (true, false, false);
-        (s.edited_after_bash, s.had_streak_failure) = (false, false);
+        (s.edited_after_bash, s.had_streak_failure, s.post_verify_ro) = (false, false, 0);
     }
     fn mark_bash_fail(&mut self, clear_edited: bool) {
         let s = &mut self.st;
-        (s.had_streak_failure, s.last_bash_failed, s.asked_failure) = (true, true, false);
+        (s.had_streak_failure, s.last_bash_failed, s.asked_failure, s.post_verify_ro) = (true, true, false, 0);
         s.edited_after_bash &= !clear_edited;
     }
-    fn add_daemons(&mut self, found: Vec<Daemon>) {
-        for d in found {
+    fn add_daemons(&mut self, found: Vec<Daemon>, cmd: &str) {
+        let sh = shell_wraps_oneshot_build(cmd);
+        let skip = |n: &str| is_oneshot_build_name(n) || (sh && matches!(n, "sh" | "bash" | "dash" | "zsh"));
+        for d in found.into_iter().filter(|d| !skip(&d.2)) {
             if !self.st.daemons.iter().any(|x| x.0 == d.0 && x.1 == d.1) {
                 self.st.daemons.push(d);
                 self.st.asked_daemon = false;
@@ -741,7 +930,10 @@ impl<'a> ClosingCheck<'a> {
                 }
             }
             let mutated = !seen.is_empty();
-            if mutated { (self.st.edit_cycle, self.st.edited_after_bash) = (self.st.edit_cycle.saturating_add(1), true); }
+            if mutated {
+                (self.st.edit_cycle, self.st.edited_after_bash, self.st.post_verify_ro, self.st.round_mutated) =
+                    (self.st.edit_cycle.saturating_add(1), true, 0, true);
+            }
             if let Some(vcmd) = crate::tools::verify_command(args) {
                 if let Some((_, rest)) = output.split_once("\n[verify exit 0]") {
                     if !is_masked_verify_cmd(vcmd) && !has_unhandled_crash_output(rest) { self.mark_verified(); }
@@ -750,24 +942,21 @@ impl<'a> ClosingCheck<'a> {
             return mutated || targets.iter().any(|p| !is_scratch(p));
         }
         if name != "bash" { return false; }
-        self.add_daemons(detached_from_output(output));
-        if let Some(before) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) {
-            self.add_daemons(proc_watch::new_daemons(before, &self.root_canon));
-        }
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
-        let (mut changed, mut post_ws) = (false, None);
+        self.add_daemons(detached_from_output(output), &cmd);
+        if let Some(before) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) {
+            self.add_daemons(proc_watch::new_daemons(before, &self.root_canon), &cmd);
+        }
+        let (mut changed_paths, mut deleted_tracked, mut post_ws) = (Vec::new(), false, None);
         if let Some(snap) = pre {
             let after = snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated);
             for (p, st) in &after {
-                if snap.files.get(p) != Some(st) {
-                    self.bump_edit(p.clone(), file_stamp(p, true));
-                    changed = true;
-                }
+                if snap.files.get(p) != Some(st) { changed_paths.push(p.clone()); }
             }
             for p in snap.files.keys().filter(|p| !after.contains_key(*p) && !p.exists()) {
                 if self.st.tool_edited.contains(p) {
                     self.bump_edit(p.clone(), None);
-                    changed = true;
+                    deleted_tracked = true;
                 } else {
                     self.st.mutated.remove(p);
                     self.st.verified.remove(p);
@@ -776,8 +965,29 @@ impl<'a> ClosingCheck<'a> {
             }
             post_ws = Some(after);
         }
+        let was_dirty = self.is_dirty();
+        let changed = deleted_tracked || !changed_paths.is_empty();
+        let triv = crate::compaction::is_trivial_inspect_bash;
+        let clean_pass = ok && !is_masked_verify_cmd(&cmd) && !has_unhandled_crash_output(output);
+        let redir = cmd.contains('>') || cmd.contains("<<");
+        let artifact_only = clean_pass
+            && !deleted_tracked
+            && !changed_paths.is_empty()
+            && !triv(&cmd)
+            && !is_pure_file_write_cmd(&cmd)
+            && !(was_dirty && redir)
+            && changed_paths.iter().all(|p| is_artifact_path(p));
+        for p in changed_paths {
+            let st = file_stamp(&p, true);
+            if artifact_only { self.st.mutated.insert(p, st); } else { self.bump_edit(p, st); }
+        }
         if changed {
-            (self.st.edit_cycle, self.st.edited_after_bash, self.st.bash_repeat, self.st.bash_repeat_ws) = (self.st.edit_cycle.saturating_add(1), true, None, None);
+            self.st.round_mutated = true;
+            if !artifact_only {
+                (self.st.edit_cycle, self.st.edited_after_bash, self.st.post_verify_ro) =
+                    (self.st.edit_cycle.saturating_add(1), true, 0);
+            }
+            (self.st.bash_repeat, self.st.bash_repeat_ws) = (None, None);
         } else if !cmd.trim().is_empty() {
             let sig = (ws_digest(&cmd, true), ws_digest(output, false), ok);
             match &mut self.st.bash_repeat {
@@ -786,7 +996,6 @@ impl<'a> ClosingCheck<'a> {
             }
             self.st.bash_repeat_ws = post_ws;
         }
-        let triv = crate::compaction::is_trivial_inspect_bash;
         let trailing_v = cmd.rsplit_once("&&").is_some_and(|(_, t)| {
             let t = t.trim();
             !t.is_empty() && !t.contains('>') && !t.contains("<<") && !triv(t)
@@ -796,20 +1005,14 @@ impl<'a> ClosingCheck<'a> {
         let ro_triv = self.st.mutated.is_empty() && !changed && triv(&cmd);
         if !ok {
             if !ro_triv && !(self.st.had_passing_bash && !changed && e1) { self.mark_bash_fail(!changed); }
-        } else if ((changed && trailing_v) || (!changed && !triv(&cmd)))
-            && !is_masked_verify_cmd(&cmd)
-            && !has_unhandled_crash_output(output)
-        {
+        } else if clean_pass && ((artifact_only && !was_dirty) || (changed && trailing_v) || (!changed && !triv(&cmd))) {
             self.mark_verified();
         }
         changed
     }
     pub(crate) fn end_round(&mut self, batch_executed: bool) -> bool {
         let ran = batch_executed || std::mem::take(&mut self.st.round_executed);
-        if ran {
-            self.st.executed_rounds += 1;
-            self.st.after_cut_recovery = false;
-        }
+        if ran { self.st.executed_rounds += 1; }
         ran
     }
     pub(crate) fn note_if_due(&mut self, i: usize, max: usize, ro: bool, reply: &str) -> Opt<String> {
@@ -822,21 +1025,18 @@ impl<'a> ClosingCheck<'a> {
     }
     fn note_if_due_full(&mut self, i: usize, n: usize, ro: bool, reply: &str, e: Opt<&str>) -> Opt<String> {
         let chk = e.is_some_and(|v| !v.is_empty() && !v.ends_with("-author"));
-        let cut_rec = std::mem::take(&mut self.st.after_cut_recovery);
         if ro || chk || self.st.executed_rounds < 3 || i + 1 >= n || self.st.emitted_count >= 2 {
             return None;
         }
         let dirty = self.is_dirty();
-        // 1-shot zero-edit premature-stop guard: catches post-cut scratch stops or mid-thought
-        // cutoffs after >=5 rounds with 0 workspace edits while leaving read-only Q&A untouched.
         let zero_edit_due = !self.st.asked_zero_edit
             && self.st.executed_rounds >= 5
             && self.st.mutated.is_empty()
-            && ((cut_rec && reply.trim().len() < 400) || looks_incomplete_reply(reply))
+            && looks_incomplete_reply(reply)
             && !self.has_workspace_changes();
         let s = &mut self.st;
         let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
-        let failed_bash = s.last_bash_failed && !s.asked_failure;
+        let failed_bash = !s.mutated.is_empty() && s.last_bash_failed && !s.asked_failure;
         let note = if unverified && (s.edited_after_bash || !failed_bash) {
             Some(UNVERIFIED_EDIT_NOTE.into())
         } else if failed_bash {
@@ -1110,7 +1310,7 @@ pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: OU, kept: bool) ->
 }
 pub(crate) fn thought_loop_note(max: usize) -> String {
     const ACT: &str = "run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now.";
-    format!("[reply cut: reasoning hit max_tokens ({max}) repeatedly without emitting a tool call, so the circular thought was not retained. Immediately {ACT}]")
+    format!("[reply cut: it reached max_tokens ({max}) in reasoning repeatedly without emitting a tool call, so the circular thought was not retained. Immediately {ACT}]")
 }
 pub(crate) fn continuation_note(cap: bool, ask: &mut bool, lim: usize, k: CutKind, r: OU, kept: bool, lp: bool) -> String {
     if cap && lp && k == CutKind::Thought {
@@ -1124,6 +1324,7 @@ pub(crate) fn continuation_note(cap: bool, ask: &mut bool, lim: usize, k: CutKin
 }
 pub(crate) fn drop_trailing_cut_thoughts(msgs: &mut Msgs) -> bool {
     let is_cut = |m: &ChatMessage| m.harness_note && m.role == "user" && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:"));
+    let is_ev = |m: &ChatMessage| is_cut(m) && m.content.as_deref().is_some_and(|c| c.contains("circular thought"));
     let is_th = |m: &ChatMessage| {
         let empty = m.content.as_deref().is_none_or(|c| c.trim().is_empty());
         m.role == "assistant" && empty && m.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
@@ -1131,13 +1332,72 @@ pub(crate) fn drop_trailing_cut_thoughts(msgs: &mut Msgs) -> bool {
     let (mut i, mut cut) = (msgs.len(), None);
     while i > 0 {
         let m = &msgs[i - 1];
-        if is_th(m) { (i, cut) = (i - 1, Some(i - 1)); }
+        if is_th(m) || is_ev(m) { (i, cut) = (i - 1, Some(i - 1)); }
         else if is_cut(m) || (m.harness_note && m.role == "user") { i -= 1; }
         else { break; }
     }
     let Some(start) = cut else { return false };
     let tail = msgs.split_off(start);
     msgs.extend(tail.into_iter().filter(|m| !is_th(m) && !is_cut(m)));
+    true
+}
+pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) -> bool {
+    const ERR: &str = "Not run: your reply reached the output limit";
+    const KEEP: &str = "[harness: |[execution policy: |[policy notice: |[permission notice: |[settings.json |[providers.json |[hook files |[approval ";
+    let end = end.min(msgs.len());
+    if start >= end { return false; }
+    let (mut drop, mut i) = (vec![false; end - start], start);
+    let cut_t = |m: &ChatMessage| {
+        let s = m.content.as_deref().unwrap_or("");
+        m.role == "tool" && s.strip_prefix("Error: ").unwrap_or(s).starts_with(ERR)
+    };
+    while i < end {
+        let m = &msgs[i];
+        let empty = m.content.as_deref().is_none_or(|c| c.trim().is_empty());
+        let calls = m.tool_calls.as_deref().unwrap_or(&[]);
+        if m.role == "assistant" && empty && !calls.is_empty() {
+            let mut j = i + 1;
+            while j < end && msgs[j].role == "tool" { j += 1; }
+            let run = &msgs[i + 1..j];
+            let hit = |id: &str| run.iter().any(|r| r.tool_call_id.as_deref() == Some(id));
+            if !run.is_empty() && run.iter().all(cut_t) && calls.iter().all(|c| hit(&c.id)) {
+                drop[i - start..j - start].fill(true);
+            }
+            i = j;
+        } else {
+            let c = m.content.as_deref().unwrap_or("");
+            drop[i - start] = m.harness_note && m.role == "user" && c.starts_with("[reply cut:") && c.contains("did not arrive");
+            i += 1;
+        }
+    }
+    let sl = |o: &Opt<String>| o.as_deref().map_or(0, str::len);
+    let (mut toks, mut bytes) = (0usize, 0usize);
+    for (o, _) in drop.iter().enumerate().filter(|(_, d)| **d) {
+        let m = &msgs[start + o];
+        toks += m.estimated_tokens();
+        let rd = m.reasoning_details.as_deref().map_or(0, |r| r.get().len());
+        bytes += sl(&m.content) + sl(&m.reasoning_content) + sl(&m.reasoning) + rd;
+        for c in m.tool_calls.iter().flatten() {
+            let ex = c.extra_content.as_deref().map_or(0, |e| e.get().len());
+            bytes += c.function.name.len() + c.function.arguments.len() + ex;
+        }
+    }
+    if toks < 1_024 && bytes < 4_000 { return false; }
+    let mut kept = Vec::with_capacity(end - start);
+    for (off, msg) in msgs.drain(start..end).enumerate() {
+        if !drop[off] {
+            kept.push(msg);
+        } else if msg.role == "tool" {
+            let c = msg.content.as_deref().unwrap_or("");
+            let hdr = crate::prompt::NOTE_HEADER;
+            let (head, trail) = c.split_once(hdr).map_or((c, None), |(h, r)| (h, Some(format!("{hdr}{r}"))));
+            for l in head.lines().skip(1).filter(|l| KEEP.split('|').any(|p| l.starts_with(p))) {
+                kept.push(ChatMessage::note(l));
+            }
+            kept.extend(trail.map(ChatMessage::note));
+        }
+    }
+    msgs.splice(start..start, kept);
     true
 }
 
@@ -2139,7 +2399,7 @@ mod tests {
             "dead daemon note fires at most once"
         );
 
-        // PID reuse protection: live process with mismatched start_time is treated as dead.
+        // PID reuse protection: live process with mismatched start_time is ALWAYS caught regardless of poll delay.
         let mut cc2 = ClosingCheck::new(&dir);
         bump_rounds(&mut cc2, 3);
         cc2.st.daemons.push((
@@ -2149,8 +2409,30 @@ mod tests {
         ));
         let reused_note = cc2
             .note_if_due_with_env(3, 20, false, None)
-            .expect("mismatched start_time must detect dead original");
+            .expect("mismatched start_time must always detect dead original");
         assert!(reused_note.contains("reused"), "{reused_note}");
+
+        // One-shot background builds (`make`, `cargo`, `setsid sh -c 'cargo build' &`) are NEVER tracked as persistent daemons!
+        let mut cc3 = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc3, 3);
+        let mut build_child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let bpid = build_child.id();
+        for (cmd, label) in [
+            ("setsid make -j4 &", "make"),
+            ("nohup cargo build --release &", "cargo"),
+            ("setsid sh -c 'cd /app && cargo build' >/dev/null 2>&1 &", "sh"),
+        ] {
+            let b_out = format!("ok\n[Processes they started outside the group are still running: {label} ({bpid})]");
+            let pre_b = cc3.before_bash("bash", &serde_json::json!({"command": cmd}));
+            cc3.record("bash", &serde_json::json!({"command": cmd}), true, true, &b_out, pre_b);
+        }
+        assert!(cc3.st.daemons.is_empty(), "one-shot builds must not be tracked as daemons: {:?}", cc3.st.daemons);
+        let _ = build_child.kill();
+        let _ = build_child.wait();
+        assert!(
+            cc3.note_if_due_with_env(4, 20, false, None).is_none(),
+            "finished background build must never false-alarm daemon_gone"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2756,8 +3038,19 @@ mod tests {
         cc.record("bash", &serde_json::json!({"command": "echo '=== verify ==='\npython3 app.py"}), true, true, "=== verify ===\nok", pre_ml);
         assert!(!cc.is_dirty(), "normal multi-line verification script must verify edits");
 
-        // Clean `set -o pipefail` pipeline with clean output -> verifies!
+        // Neither `| head` nor `| tail` without `pipefail` preserves upstream exit status, so both stay masked even on passing tail lines.
         std::fs::write(dir.join("app.py"), "x = 3\n").unwrap();
+        cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
+        assert!(cc.is_dirty());
+        let pre_head = cc.before_bash("bash", &serde_json::json!({"command": "pytest | head -n 5"}));
+        cc.record("bash", &serde_json::json!({"command": "pytest | head -n 5"}), true, true, "3 passed in 0.1s", pre_head);
+        assert!(cc.is_dirty(), "| head must ALWAYS stay masked even with pass text");
+        let pre_tail_ok = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -n 5"}));
+        cc.record("bash", &serde_json::json!({"command": "pytest | tail -n 5"}), true, true, "3 passed in 0.42s\nok", pre_tail_ok);
+        assert!(cc.is_dirty(), "| tail without pipefail must stay masked even when tail lines say ok/passed");
+
+        // Clean `set -o pipefail` pipeline with clean output -> verifies!
+        std::fs::write(dir.join("app.py"), "x = 4\n").unwrap();
         cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
         assert!(cc.is_dirty());
         let pre3 = cc.before_bash("bash", &serde_json::json!({"command": "set -o pipefail; python3 app.py | tail -1"}));
@@ -2795,7 +3088,7 @@ mod tests {
         }
 
         // Non-trivial read-only failure sets last_bash_failed, and a subsequent passing trivial inspect
-        // must NEVER clear it (nor call mark_verified)!
+        // must NEVER clear it (nor call mark_verified), BUT read-only Q&A (mutated.is_empty()) NEVER fires FAILING_BASH_NOTE!
         let pre_f = cc.before_bash("bash", &serde_json::json!({"command": "python3 -c 'raise SystemExit(2)'"}));
         cc.record("bash", &serde_json::json!({"command": "python3 -c 'raise SystemExit(2)'"}), true, false, "Error: exit code 2", pre_f);
         assert!(cc.st.last_bash_failed);
@@ -2803,7 +3096,7 @@ mod tests {
         cc.record("bash", &serde_json::json!({"command": "rg main src.rs"}), true, true, "1:pub fn main() {}", pre_ok);
         assert!(cc.st.last_bash_failed, "trivial inspect must NOT clear prior last_bash_failed");
         assert!(!cc.st.had_passing_bash, "trivial inspect must not call mark_verified()");
-        assert_eq!(cc.note_if_due_full(6, 30, false, "Answer complete.", None).as_deref(), Some(FAILING_BASH_NOTE));
+        assert!(cc.note_if_due_full(6, 30, false, "Answer complete.", None).is_none(), "mutated.is_empty() must never fire FAILING_BASH_NOTE on read-only Q&A");
 
         // CommonMark fence matching in looks_incomplete_reply (both backticks and tildes):
         let nested_4 = "Here is how to open a fenced block:\n````markdown\nExample:\n```rust\n````";
@@ -2829,67 +3122,48 @@ mod tests {
     }
 
     #[test]
-    fn zero_edit_premature_stop_guard_catches_cut_and_incomplete_stops_without_blocking_qa() {
+    fn zero_edit_premature_stop_guard_strictly_catches_empty_and_unclosed_fences_only() {
         let dir = temp_ws("zero-edit-guard");
         std::fs::write(dir.join("src.rs"), "fn main() {}\n").unwrap();
         let mut cc = ClosingCheck::new(&dir);
         bump_rounds(&mut cc, 12);
 
-        // Read-only Q&A style complete answer after 12 rounds with 0 edits -> NEVER intercepted!
-        let qa_reply = "The entry point is `main()` in `src.rs`, which initializes the loop and exits cleanly.";
-        assert!(cc.note_if_due_full(12, 50, false, qa_reply, None).is_none());
+        // Read-only Q&A answers — short, thorough, or ending in `:` / `...` — are NEVER intercepted!
+        for ok_reply in [
+            "done",
+            "The entry point is `main()` in `src.rs`, which initializes the loop and exits cleanly.",
+            "Looking at the disassembly, the next offset is 0x400:",
+            "Wait...",
+        ] {
+            assert!(cc.note_if_due_full(12, 50, false, ok_reply, None).is_none(), "must not false-fire on {ok_reply:?}");
+        }
 
-        // Read-only mode (ro == true) -> NEVER intercepted even after cut recovery!
-        cc.note_cut_recovery();
-        assert!(cc.note_if_due_full(12, 50, true, "Wait...", None).is_none());
+        // Read-only mode (ro == true) -> NEVER intercepted even on empty/unclosed fence!
+        assert!(cc.note_if_due_full(12, 50, true, "   ", None).is_none());
+        assert!(cc.note_if_due_full(12, 50, true, "```python\nx = 1", None).is_none());
 
-        // Thorough complete Q&A answer (>= 400 chars, cleanly finished) right after a thought cut -> NEVER intercepted!
-        let thorough_qa = format!(
-            "The architecture centers on `main()` in `src.rs`, which loads settings, initializes providers, validates workspace permissions, dispatches requests through the event loop, records transcripts, and flushes session state before exit. {}",
-            "Each module owns a distinct responsibility with explicit error handling and clean boundaries. ".repeat(3)
-        );
-        assert!(thorough_qa.len() >= 400);
-        cc.note_cut_recovery();
-        assert!(cc.note_if_due_full(12, 50, false, &thorough_qa, None).is_none());
-
-        // Stopping right after a thought cut with a short scratch reply (< 400 chars) and 0 edits after >=5 rounds -> fires ZERO_EDIT_STOP_NOTE ONCE!
-        cc.note_cut_recovery();
+        // Empty / whitespace-only stop after >=5 rounds with 0 edits -> fires ZERO_EDIT_STOP_NOTE ONCE!
         assert_eq!(
-            cc.note_if_due_full(12, 50, false, "Looking at the disassembly, let me think about the next offset.", None).as_deref(),
+            cc.note_if_due_full(12, 50, false, "   \n\t ", None).as_deref(),
             Some(ZERO_EDIT_STOP_NOTE)
         );
-        // Strictly 1-shot: second post-cut attempt does NOT re-fire.
-        cc.note_cut_recovery();
-        assert!(cc.note_if_due_full(13, 50, false, "Still thinking:", None).is_none());
+        // Strictly 1-shot: second empty attempt does NOT re-fire.
+        assert!(cc.note_if_due_full(13, 50, false, "", None).is_none());
 
-        // Incomplete mid-thought reply ending with `:` or `...` after >=5 rounds fires once.
-        let mut cc2 = ClosingCheck::new(&dir);
-        bump_rounds(&mut cc2, 5);
-        assert_eq!(
-            cc2.note_if_due_full(5, 50, false, "Let me check the next function:", None).as_deref(),
-            Some(ZERO_EDIT_STOP_NOTE)
-        );
-        // Unclosed code fence after >=5 rounds with 0 edits fires once, while short clean answers ("done") never false-trigger!
+        // Unclosed code fence after >=5 rounds with 0 edits fires ONCE.
         let mut cc3 = ClosingCheck::new(&dir);
         bump_rounds(&mut cc3, 12);
-        assert!(cc3.note_if_due_full(12, 50, false, "done", None).is_none());
         assert_eq!(
             cc3.note_if_due_full(12, 50, false, "```python\ndef solve():", None).as_deref(),
             Some(ZERO_EDIT_STOP_NOTE)
         );
-        // Tool execution clears after_cut_recovery so later clean Q&A stop is untouched.
-        let mut cc4 = ClosingCheck::new(&dir);
-        bump_rounds(&mut cc4, 6);
-        cc4.note_cut_recovery();
-        cc4.end_round(true);
-        assert!(cc4.note_if_due_full(7, 50, false, qa_reply, None).is_none());
+        assert!(cc3.note_if_due_full(13, 50, false, "```python\ndef solve():", None).is_none());
 
-        // Non-git workspace file change suppresses zero-edit guard.
+        // Non-git workspace file change suppresses zero-edit guard even on empty reply.
         let mut cc5 = ClosingCheck::new(&dir);
         bump_rounds(&mut cc5, 6);
         std::fs::write(dir.join("deliverable.txt"), "done\n").unwrap();
-        cc5.note_cut_recovery();
-        assert!(cc5.note_if_due_full(6, 50, false, "Done:", None).is_none());
+        assert!(cc5.note_if_due_full(6, 50, false, "", None).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3144,5 +3418,268 @@ mod tests {
         fs::write(big.join("out/deliverable.csv"), "k,v\n1,2\n").unwrap();
         assert!(cc.has_nongit_changes(), "new file in non-saturated sibling dir must be detected");
         let _ = fs::remove_dir_all(&big);
+    }
+
+    #[test]
+    fn gc_recovered_cut_turns_splices_large_ballast_and_preserves_prefix_steers_and_notes() {
+        let mk_thought = |n: usize| {
+            let mut m = ChatMessage::assistant(None, None);
+            m.reasoning_content = Some("t".repeat(n));
+            m
+        };
+        let mk_cut_call = |id: &str, rlen: usize| {
+            let mut m = ChatMessage::assistant(
+                None,
+                Some(vec![ToolCall {
+                    id: id.into(),
+                    kind: "function".into(),
+                    function: crate::types::ToolCallFunction { name: "write_file".into(), arguments: "{}".into() },
+                    extra_content: None,
+                }]),
+            );
+            m.reasoning_content = Some("r".repeat(rlen));
+            m
+        };
+        let cut_note = ChatMessage::note(reply_cut_note(4096, CutKind::Thought, None, true));
+
+        // 1. Tiny cut (< 4000 bytes and < 1024 tokens) stays untouched.
+        let mut tiny = vec![ChatMessage::system("sys"), ChatMessage::user("go"), mk_thought(64), cut_note.clone()];
+        let tiny_end = tiny.len();
+        assert!(!gc_recovered_cut_turns(&mut tiny, 2, tiny_end));
+        assert_eq!(tiny.len(), 4);
+
+        // 2. Active pure-thought cuts are NEVER spliced on Turn t+2 (preserving working plan & avoiding re-thinking cuts).
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("go"),
+            mk_thought(5_000),
+            cut_note.clone(),
+            ChatMessage::note("[harness: request budget: 50% used.]"),
+            ChatMessage::user("steer mid-cut"),
+        ];
+        let end = msgs.len();
+        assert!(!gc_recovered_cut_turns(&mut msgs, 2, end), "active pure-thought cut must stay intact");
+        assert_eq!(msgs.len(), 6);
+
+        // 3. Large truncated-call pair with appended budget note & trailing NOTE_HEADER: splices pair, preserves appended notices.
+        let err_with_notes = format!(
+            "Error: {} Arguments sent: {{...\n[harness: request budget: 75% used.]{NOTE_SEPARATOR}{NOTE_HEADER}\n\n- tool: ok",
+            cut_off_call_error(4096, Some(16384))
+        );
+        let mut cut_call_msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("go"),
+            mk_cut_call("c_cut", 4_500),
+            ChatMessage::tool("c_cut", err_with_notes),
+        ];
+        let end = cut_call_msgs.len();
+        assert!(gc_recovered_cut_turns(&mut cut_call_msgs, 2, end));
+        assert_eq!(cut_call_msgs.len(), 4, "prefix(2) + 2 preserved notes: {cut_call_msgs:?}");
+        assert!(cut_call_msgs[2].harness_note && cut_call_msgs[2].content.as_deref() == Some("[harness: request budget: 75% used.]"));
+        assert!(cut_call_msgs[3].harness_note && cut_call_msgs[3].content.as_deref().is_some_and(|c| c.starts_with(NOTE_HEADER)));
+
+        // 4. Multi-call assistant where call #1 succeeded and call #2 was cut: NEVER drops the executed call!
+        let mut mixed = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("go"),
+            {
+                let mut m = ChatMessage::assistant(
+                    None,
+                    Some(vec![
+                        ToolCall { id: "c_ok".into(), kind: "function".into(), function: crate::types::ToolCallFunction { name: "list_dir".into(), arguments: "{}".into() }, extra_content: None },
+                        ToolCall { id: "c_cut".into(), kind: "function".into(), function: crate::types::ToolCallFunction { name: "write_file".into(), arguments: "{}".into() }, extra_content: None },
+                    ]),
+                );
+                m.reasoning_content = Some("x".repeat(6_000));
+                m
+            },
+            ChatMessage::tool("c_ok", "a.txt\n"),
+            ChatMessage::tool("c_cut", format!("Error: {}", cut_off_call_error(4096, None))),
+        ];
+        let end = mixed.len();
+        assert!(!gc_recovered_cut_turns(&mut mixed, 2, end), "mixed reply with executed sibling must stay intact");
+        assert_eq!(mixed.len(), 5);
+
+        // 5. CutKind::Text partial visible answer + text-cut note is NEVER dropped even if > 4000 bytes.
+        let mut text_cut = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("go"),
+            ChatMessage::assistant(Some("A".repeat(6_000)), None),
+            ChatMessage::note(reply_cut_note(4096, CutKind::Text, None, true)),
+        ];
+        let end = text_cut.len();
+        assert!(!gc_recovered_cut_turns(&mut text_cut, 2, end));
+        assert_eq!(text_cut.len(), 4);
+    }
+
+    #[test]
+    fn closing_check_artifact_aware_bash_and_inline_pacing_nudges() {
+        let dir = temp_ws("v5-artifact-pacing");
+        fs::write(dir.join("steal.py"), "v = 1\n").unwrap();
+        fs::write(dir.join("other.py"), "x = 1\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc, 3);
+
+        // 1. Edit steal.py -> dirty; writing an artifact `.npy`/`.csv` while prior source edits are unverified MUST NOT clear dirty!
+        fs::write(dir.join("steal.py"), "v = 2\n").unwrap();
+        cc.record("edit_file", &serde_json::json!({"path": "steal.py"}), true, true, "ok", None);
+        assert!(cc.is_dirty());
+        let pre = cc.before_bash("bash", &serde_json::json!({"command": "python3 steal.py"}));
+        fs::write(dir.join("stolen_A1.npy"), b"\x93NUMPY\x01\x00").unwrap();
+        cc.record("bash", &serde_json::json!({"command": "python3 steal.py"}), true, true, "saved", pre);
+        assert!(cc.is_dirty(), "artifact write while prior source edit is dirty must NOT clear dirty");
+        // Clean verification clears dirty!
+        let pre_chk = cc.before_bash("bash", &serde_json::json!({"command": "python3 -m py_compile steal.py"}));
+        cc.record("bash", &serde_json::json!({"command": "python3 -m py_compile steal.py"}), true, true, "ok", pre_chk);
+        assert!(!cc.is_dirty());
+        assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
+
+        // 2. Already clean: `./cli_tool` writing `.png` / `.csv` / `.txt` stays clean and does NOT bump edit_cycle.
+        let cycle_before = cc.st.edit_cycle;
+        let pre_cli = cc.before_bash("bash", &serde_json::json!({"command": "./cli_tool"}));
+        fs::write(dir.join("plot.png"), b"\x89PNG").unwrap();
+        fs::write(dir.join("metrics.csv"), "a,b\n1,2\n").unwrap();
+        fs::write(dir.join("summary.txt"), "ok\n").unwrap();
+        cc.record("bash", &serde_json::json!({"command": "./cli_tool"}), true, true, "ok", pre_cli);
+        assert!(!cc.is_dirty());
+        assert_eq!(cc.st.edit_cycle, cycle_before);
+
+        // 3. Pure file-write commands (`cp`, `echo >`, `cat >`) STILL dirty ClosingCheck even for artifact extensions.
+        let pre_cp = cc.before_bash("bash", &serde_json::json!({"command": "cp stolen_A1.npy stolen_A2.npy"}));
+        fs::write(dir.join("stolen_A2.npy"), b"\x93NUMPY\x01\x00").unwrap();
+        cc.record("bash", &serde_json::json!({"command": "cp stolen_A1.npy stolen_A2.npy"}), true, true, "", pre_cp);
+        assert!(cc.is_dirty(), "pure cp of artifact must still require verification");
+
+        // Re-verify cleanly, then test codegen modifying a `.py` file -> STILL dirty!
+        let pre_v = cc.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        cc.record("bash", &serde_json::json!({"command": "pytest"}), true, true, "1 passed", pre_v);
+        assert!(!cc.is_dirty());
+        let pre_gen = cc.before_bash("bash", &serde_json::json!({"command": "python3 codegen.py"}));
+        fs::write(dir.join("other.py"), "x = 2\n").unwrap();
+        cc.record("bash", &serde_json::json!({"command": "python3 codegen.py"}), true, true, "ok", pre_gen);
+        assert!(cc.is_dirty(), "modifying code file during bash must flip dirty");
+
+        // 4. Pacing nudges: micro-step (3x, cooldown 6), slice-spin (3x, cooldown 5), clean-pass convergence (3x post-verify, 1x/cycle).
+        let mk_tc = |name: &str, args: serde_json::Value| ToolCall {
+            id: "c".into(),
+            kind: "function".into(),
+            function: crate::types::ToolCallFunction { name: name.into(), arguments: args.to_string() },
+            extra_content: None,
+        };
+        let mut pcc = ClosingCheck::new(&dir);
+        let ro_rounds = [
+            vec![mk_tc("list_dir", serde_json::json!({"path": "."}))],
+            vec![mk_tc("read_file", serde_json::json!({"path": "steal.py"}))],
+            vec![mk_tc("grep", serde_json::json!({"pattern": "v"}))],
+            vec![mk_tc("bash", serde_json::json!({"command": "ls -la"}))],
+        ];
+        let mut got = Vec::new();
+        for calls in &ro_rounds[..3] {
+            pcc.end_round(true);
+            pcc.observe_round(calls);
+            got.push(pcc.take_loop_hint());
+        }
+        assert_eq!(got, vec![None, None, Some(MICRO_STEP_NOTE.into())]);
+        // Cooldown 6: rounds 4..8 stay quiet; round 9 can fire again.
+        for r in 4..=8 {
+            pcc.end_round(true);
+            pcc.observe_round(&ro_rounds[r % 4]);
+            assert!(pcc.take_loop_hint().is_none(), "cooldown must suppress at round {r}");
+        }
+        pcc.end_round(true);
+        pcc.observe_round(&ro_rounds[0]);
+        assert_eq!(pcc.take_loop_hint().as_deref(), Some(MICRO_STEP_NOTE));
+
+        // Multi-call parallel turn resets single-call streak.
+        pcc.end_round(true);
+        pcc.observe_round(&[mk_tc("read_file", serde_json::json!({"path": "steal.py"})), mk_tc("read_file", serde_json::json!({"path": "other.py"}))]);
+        assert_eq!(pcc.st.single_ro_streak, 0);
+
+        // Slice-pagination spin: mixing sed -n (with space in quotes), head, and narrow read_file on same file -> fires on 3rd!
+        let slices = [
+            vec![mk_tc("bash", serde_json::json!({"command": "nl -ba steal.py | sed -n '1, 20p'"}))],
+            vec![mk_tc("bash", serde_json::json!({"command": "head -n 20 ./steal.py"}))],
+            vec![mk_tc("read_file", serde_json::json!({"path": "steal.py", "offset": 21, "limit": 20}))],
+        ];
+        let mut sgot = Vec::new();
+        for calls in &slices {
+            pcc.end_round(true);
+            pcc.observe_round(calls);
+            sgot.push(pcc.take_loop_hint());
+        }
+        assert_eq!(sgot, vec![None, None, Some(SLICE_SPIN_NOTE.into())]);
+        // Cooldown 5 suppresses immediate re-trigger.
+        for calls in &slices {
+            pcc.end_round(true);
+            pcc.observe_round(calls);
+            assert!(pcc.take_loop_hint().is_none());
+        }
+
+        // Clean-pass convergence: edit + passing verify + 6 read-only rounds (even batched!) -> fires ONCE per cycle.
+        fs::write(dir.join("steal.py"), "v = 3\n").unwrap();
+        pcc.record("edit_file", &serde_json::json!({"path": "steal.py"}), true, true, "ok", None);
+        pcc.end_round(false);
+        pcc.observe_round(&[mk_tc("edit_file", serde_json::json!({"path": "steal.py"}))]);
+        let pre_ok = pcc.before_bash("bash", &serde_json::json!({"command": "pytest"}));
+        pcc.record("bash", &serde_json::json!({"command": "pytest"}), true, true, "1 passed", pre_ok);
+        pcc.end_round(false);
+        pcc.observe_round(&[mk_tc("bash", serde_json::json!({"command": "pytest"}))]);
+        let batch_ro = vec![mk_tc("read_file", serde_json::json!({"path": "steal.py"})), mk_tc("list_dir", serde_json::json!({"path": "."}))];
+        for i in 1..=9 {
+            pcc.end_round(true);
+            pcc.observe_round(&batch_ro);
+            let h = pcc.take_loop_hint();
+            if i == 6 {
+                assert_eq!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
+            } else {
+                assert!(h.is_none(), "must fire once per verified edit cycle (at {i}): {h:?}");
+            }
+        }
+
+        // Same-command non-mutating bash streak: 5 consecutive `objdump` calls fire edit-agnostic batch/script nudge, then cooldown suppresses.
+        for i in 1..=7 {
+            let cmd = format!("cd /app && mips-linux-gnu-objdump -d --start-address=0x{i:x}");
+            pcc.end_round(true);
+            pcc.observe_round(&[mk_tc("bash", serde_json::json!({"command": cmd}))]);
+            let h = pcc.take_loop_hint();
+            if i == 5 {
+                assert!(
+                    h.as_deref().is_some_and(|s| s.contains("5 consecutive single-command `mips-linux-gnu-objdump`") && !s.contains("without editing files")),
+                    "{h:?}"
+                );
+            } else {
+                assert!(h.is_none(), "unexpected hint at objdump #{i}: {h:?}");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_regressions_slice_nl_wide_artifact_and_evicted_cut_dedup() {
+        assert!(!is_artifact_path(Path::new("CMakeLists.txt")));
+        assert!(!is_artifact_path(Path::new("requirements.txt")));
+        assert!(!is_artifact_path(Path::new("constraints-dev.txt")));
+        for cfg in ["Cargo.toml", "package.json", "pyproject.toml", ".github/workflows/ci.yml", "ci.yaml", "README.md"] {
+            assert!(!is_artifact_path(Path::new(cfg)), "config/doc file must NOT be treated as artifact: {cfg}");
+        }
+        assert!(is_artifact_path(Path::new("weights.npy")));
+        for ext in ["seq.fasta", "trace.comp", "plot.png", "metrics.csv"] {
+            assert!(is_artifact_path(Path::new(ext)), "expected artifact: {ext}");
+        }
+        assert!(is_pure_file_write_cmd("git diff > diff.txt"));
+        assert!(is_pure_file_write_cmd("ls > list.txt"));
+        assert!(is_pure_file_write_cmd("grep foo a.py > hits.txt"));
+        assert!(is_pure_file_write_cmd("perl -pi -e 's/a/b/' out.txt"));
+        assert!(!is_pure_file_write_cmd("python3 steal.py"));
+        assert_eq!(bash_slice_target("nl -b a f1.py | head -n 20").as_deref(), Some("f1.py"));
+        assert_eq!(bash_slice_target("sed -n '1,400p' a.py"), None);
+        assert_eq!(bash_slice_target("head -n 300 a.py"), None);
+        let mut msgs = vec![
+            ChatMessage::user("solve"),
+            ChatMessage::note("[reply cut: circular thought was not retained]"),
+        ];
+        assert!(drop_trailing_cut_thoughts(&mut msgs), "consecutive evicted cut note must be replaced");
+        assert_eq!(msgs.len(), 1);
     }
 }

@@ -10,6 +10,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::theme;
+use crate::ui::text::clip;
 
 /// Popup height cap: enough choices without hiding the conversation.
 pub const MAX_VISIBLE: usize = 6;
@@ -448,10 +449,6 @@ pub fn render_lines(popup: &Popup, width: u16, indexing: bool) -> Vec<Line<'stat
         )));
     }
     lines
-}
-
-fn clip(s: &str, max: usize) -> String {
-    crate::ui::text::clip(s, max)
 }
 
 #[cfg(test)]

@@ -1,18 +1,14 @@
 //! Named OpenAI-compatible providers (`~/.openmax/providers.json`); missing file falls back to flat settings.
-
+use crate::config::Settings;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
-use crate::config::Settings;
-
 mod setup;
 pub use setup::{edit_catalog, read_catalog};
 
 fn default_compaction_tokens(context_tokens: usize) -> usize {
     context_tokens.saturating_mul(4) / 5
 }
-
-/// Wire quirks for picky OpenAI-compatible servers.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompatFlags {
@@ -27,24 +23,14 @@ pub struct CompatFlags {
     #[serde(deserialize_with = "flag::<false, _>")]
     pub reports_cuts: bool,
 }
-
 fn flag<'de, const OMITTED: bool, D: serde::Deserializer<'de>>(flag: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(flag)?.unwrap_or(OMITTED))
 }
-
 impl Default for CompatFlags {
     fn default() -> Self {
-        Self {
-            use_max_completion_tokens: false,
-            send_stream_options: true,
-            omit_temperature: false,
-            prefer_reasoning_details: false,
-            reports_cuts: false,
-        }
+        Self { use_max_completion_tokens: false, send_stream_options: true, omit_temperature: false, prefer_reasoning_details: false, reports_cuts: false }
     }
 }
-
-/// Request protocol; omitted catalogs retain the original Chat Completions behavior.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WireApi {
@@ -53,22 +39,16 @@ pub enum WireApi {
     Responses,
     Anthropic,
 }
-
 impl WireApi {
-    /// Whether `base` is this wire's vendor's own server, which reports every reply it cuts and refuses a limit over the model's, or one `declared` to behave so; never on Chat Completions, where some servers stop at the limit silently.
     fn reports_cuts(self, base: &str, declared: bool) -> bool {
         (declared && self != Self::ChatCompletions)
-            || same_server(
-                base,
-                match self {
-                    Self::Responses => crate::chatgpt::API,
-                    Self::Anthropic => "https://api.anthropic.com",
-                    Self::ChatCompletions => return false,
-                },
-            )
+            || same_server(base, match self {
+                Self::Responses => crate::chatgpt::API,
+                Self::Anthropic => "https://api.anthropic.com",
+                Self::ChatCompletions => return false,
+            })
     }
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderModel {
     pub id: String,
@@ -82,13 +62,10 @@ pub struct ProviderModel {
     pub compaction_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_input: bool,
-    /// Optional token prices (EOQ defaults to `DEFAULT_CACHE_RATIO` when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prices: Option<Prices>,
 }
-
 pub(crate) const DEFAULT_CACHE_RATIO: f64 = 10.0;
-
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Prices {
     pub input: f64,
@@ -101,7 +78,6 @@ pub struct Prices {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_multiplier: Option<f64>,
 }
-
 impl Prices {
     pub(crate) fn is_valid(&self) -> bool {
         let fin = |v: f64, lo: f64| v.is_finite() && v >= lo;
@@ -113,28 +89,17 @@ impl Prices {
         if self.is_valid() { (self.new_input() / self.cached_input).max(1.0) } else { DEFAULT_CACHE_RATIO }
     }
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
-enum ApiKeyEnv {
-    One(String),
-    Many(Vec<String>),
-}
-
-/// `api_key_env` as the file writes it, an env var name or a list of names, trimmed, with the empty ones dropped.
+enum ApiKeyEnv { One(String), Many(Vec<String>) }
 fn api_key_env<'de, D: serde::Deserializer<'de>>(names: D) -> Result<Vec<String>, D::Error> {
     let names = match Option::<ApiKeyEnv>::deserialize(names)? {
         Some(ApiKeyEnv::One(s)) => vec![s],
         Some(ApiKeyEnv::Many(v)) => v,
         None => Vec::new(),
     };
-    Ok(names
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect())
+    Ok(names.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
 }
-
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProviderConfig {
     pub base_url: String,
@@ -144,7 +109,6 @@ pub struct ProviderConfig {
     pub chatgpt_account: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
-    /// Env var names; the first non-empty one wins.
     #[serde(default, deserialize_with = "api_key_env")]
     pub api_key_env: Vec<String>,
     #[serde(default)]
@@ -153,19 +117,14 @@ pub struct ProviderConfig {
     pub models: Vec<ProviderModel>,
     #[serde(default)]
     pub compat: CompatFlags,
-    /// Seconds the endpoint may send nothing before an attempt is given up;
-    /// unset means the client's default.
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
 }
-
 #[derive(Clone, Debug, Default, Deserialize)]
 struct ProvidersFile {
     #[serde(default)]
     providers: BTreeMap<String, ProviderConfig>,
 }
-
-/// Resolved endpoint used for one completion request.
 #[derive(Clone, Debug)]
 pub struct ActiveEndpoint {
     pub wire_api: WireApi,
@@ -178,102 +137,58 @@ pub struct ActiveEndpoint {
     pub context_tokens: usize,
     pub max_tokens: usize,
     pub reply_reserve: usize,
-    /// The limit of the one request after a reply the limit cut inside a tool call or its text (see `reply_room`).
     pub reply_room: usize,
-    /// The longest reply a request may ask for: the most that replies cut in a row raise the limit to (see `reply_asks`).
     pub reply_ceiling: usize,
-    pub(crate) reports_cuts: bool, // Set off the subscription route by `WireApi::reports_cuts`.
-    /// Compaction ceiling in real tokens, before the window cap and calibration.
+    pub(crate) reports_cuts: bool,
     pub compaction_tokens: usize,
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<crate::config::ReasoningEffort>,
     pub compat: CompatFlags,
-    /// The provider's `idle_timeout_secs`, when it sets one.
     pub idle_timeout_secs: Option<u64>,
-    /// Hint for 401 responses when a settings API key was withheld from this named provider.
     pub key_hint: Option<String>,
-    /// Whether tool results show this model images: settings' `image_input`
-    /// when set, else what the model entry declares, else off.
     pub image_input: bool,
-    /// Declared token prices (optional; EOQ defaults to `DEFAULT_CACHE_RATIO` when unset).
     pub prices: Option<Prices>,
 }
 
-/// The reply limit (leaving 2048 tokens of window) and the input budget's reserve: it, at most max(4096, window/8).
 pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) {
     let limit = max_tokens.max(1).min(context.saturating_sub(2048).max(1));
     (limit, limit.min((context / 8).max(4096)))
 }
-
-/// Non-sticky soft-checkpoint first reply ask for Low..Max reasoning effort when `settings.max_tokens` is at its default.
-const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 4_096;
-/// Cumulative pure-thought tokens spent before consecutive pure-thought cuts evict circular reasoning (`4k + 8k + 16k`).
-const THOUGHT_LOOP_EVICT_TOKENS: usize = 28_672;
-/// Maximum single-request limit for pure-thought continuations and evicted recovery retries.
-const THOUGHT_MAX_ASK: usize = 32_768;
-
+const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 8_192;
+pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 24_576;
+pub(crate) const THOUGHT_MAX_ASK: usize = 32_768;
 fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     use crate::config::ReasoningEffort as E;
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
 }
-
-/// First ask, reserve, room after a cut call/text (`4x` ask within ceiling), and ceiling (`reply_limits`). Low..Max default starts at `SOFT_CHECKPOINT_FIRST_ASK_CAP` (4,096) with ceiling `>= THOUGHT_MAX_ASK` (`4k -> 8k -> 16k -> 32k`).
 fn reply_asks(context: usize, settings: &Settings, entry: Option<usize>, validated: bool) -> (usize, usize, usize, usize) {
     let default = Settings::default().max_tokens;
     let pinned = settings.max_tokens != default;
-    let cap = settings.max_tokens.min(entry.unwrap_or(settings.max_tokens));
-    let (base_ask, reserve) = reply_limits(context, cap);
+    let (base_ask, reserve) = reply_limits(context, settings.max_tokens.min(entry.unwrap_or(settings.max_tokens)));
     let soft = is_soft_effort(settings.reasoning_effort);
     let default_ceiling = if soft { (default * 8).max(THOUGHT_MAX_ASK) } else { default * 4 };
     let ceiling = if pinned {
         base_ask
     } else {
-        let raw = entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling });
-        reply_limits(context, raw).0
+        reply_limits(context, entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling })).0
     };
-    let ask = if !pinned && soft { ceiling.min(SOFT_CHECKPOINT_FIRST_ASK_CAP) } else { base_ask };
-    (ask, reserve, ceiling.min(ask.saturating_mul(4)), ceiling)
+    let (ask, mult) = if !pinned && soft { (ceiling.min(SOFT_CHECKPOINT_FIRST_ASK_CAP), 2) } else { (base_ask, 4) };
+    (ask, reserve, ceiling.min(ask.saturating_mul(mult)), ceiling)
 }
-
 impl ActiveEndpoint {
-    /// The limit a request with a `prompt`-token prompt carries: the room it leaves, within the reserve and max_tokens.
-    pub(crate) fn reply_limit(&self, prompt: usize) -> usize {
-        self.raised_limit(prompt, 0)
-    }
-    /// [`Self::reply_limit`] with max_tokens doubled `raise` times, within the ceiling: the limit after replies cut in a row.
+    pub(crate) fn reply_limit(&self, prompt: usize) -> usize { self.raised_limit(prompt, 0) }
     pub(crate) fn raised_limit(&self, prompt: usize, raise: u32) -> usize {
-        let ask = self
-            .max_tokens
-            .saturating_mul(1usize.checked_shl(raise).unwrap_or(usize::MAX))
-            .min(self.reply_ceiling)
-            .max(self.max_tokens);
-        self.context_tokens
-            .saturating_sub(1024 + prompt)
-            .clamp(self.reply_reserve, ask)
+        let ask = self.max_tokens.saturating_mul(1usize.checked_shl(raise).unwrap_or(usize::MAX)).min(self.reply_ceiling).max(self.max_tokens);
+        self.context_tokens.saturating_sub(1024 + prompt).clamp(self.reply_reserve, ask)
     }
-    /// The limit of the one request after a reply the limit cut inside a tool call or its text: the room, within what a `prompt`-token prompt leaves.
     pub(crate) fn reply_room(&self, prompt: usize) -> usize {
-        self.context_tokens.saturating_sub(1024 + prompt).clamp(
-            self.reply_limit(prompt),
-            self.reply_room.max(self.max_tokens),
-        )
+        self.context_tokens.saturating_sub(1024 + prompt).clamp(self.reply_limit(prompt), self.reply_room.max(self.max_tokens))
     }
-    /// True when Low or higher effort holds its base ask across uncut turns.
-    pub(crate) fn keeps_base_ask(&self) -> bool {
-        is_soft_effort(self.reasoning_effort) && self.reply_ceiling > self.max_tokens
-    }
-    /// Turn-scoped compaction ceiling (doubles per automatic cut; waits up to 2x before the first edit on a fresh turn).
+    pub(crate) fn keeps_base_ask(&self) -> bool { is_soft_effort(self.reasoning_effort) && self.reply_ceiling > self.max_tokens }
     pub(crate) fn turn_ceiling(&self, resets: u32, pre_edit: bool) -> usize {
-        crate::compaction::turn_ceiling(
-            self.compaction_tokens,
-            self.context_tokens,
-            resets,
-            pre_edit,
-        )
+        crate::compaction::turn_ceiling(self.compaction_tokens, self.context_tokens, resets, pre_edit)
     }
 }
-
-/// Turn-scoped state for reply-limit cuts and adaptive escalation.
 #[derive(Default)]
 pub(crate) struct CutState {
     pub cuts: usize,
@@ -286,16 +201,11 @@ pub(crate) struct CutState {
     pub base_raise: u32,
     pub floor: usize,
 }
-
 impl CutState {
-    pub fn on_cut(&mut self) {
-        self.total_cuts += 1;
-    }
+    pub fn on_cut(&mut self) { self.total_cuts += 1; }
     fn is_thought_loop(&self, ceiling: usize) -> bool {
         self.thought_cuts >= 2 && self.thought_tokens >= ceiling.clamp(1, THOUGHT_LOOP_EVICT_TOKENS)
     }
-    /// Track consecutive pure-thought cuts and cumulative token spend; returns
-    /// true once >= 2 consecutive cuts spend `min(ceiling, THOUGHT_LOOP_EVICT_TOKENS)`.
     pub fn note_thought_cut(&mut self, pure_thought: bool, limit: usize, ceiling: usize) -> bool {
         if pure_thought {
             self.thought_cuts += 1;
@@ -307,53 +217,22 @@ impl CutState {
         self.is_thought_loop(ceiling)
     }
     pub fn on_uncut(&mut self, no_room: bool) {
-        let next = u32::from(self.total_cuts >= 2)
-            .max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2);
+        let next = u32::from(self.total_cuts >= 2).max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2);
         let base_raise = if no_room { 0 } else { self.base_raise.max(next) };
         *self = Self { total_cuts: self.total_cuts, base_raise, raise: base_raise, ..Self::default() };
     }
-    pub fn advance(
-        &mut self,
-        ep: &ActiveEndpoint,
-        prompt: usize,
-        capped: bool,
-        thought: bool,
-        no_room: bool,
-        kept_thought: bool,
-    ) -> Option<u32> {
-        let keeps = ep.keeps_base_ask();
+    pub fn advance(&mut self, ep: &ActiveEndpoint, prompt: usize, capped: bool, thought: bool, no_room: bool, kept_thought: bool) -> Option<u32> {
+        let (keeps, evicted) = (ep.keeps_base_ask(), self.is_thought_loop(ep.reply_ceiling));
         let cap = thought && keeps;
-        let evicted = self.is_thought_loop(ep.reply_ceiling);
-        let limit = if cap {
-            ep.max_tokens.saturating_mul(8).min(THOUGHT_MAX_ASK).min(ep.reply_ceiling)
-        } else {
-            usize::MAX
-        };
+        let limit = if cap { ep.max_tokens.saturating_mul(8).min(THOUGHT_MAX_ASK).min(ep.reply_ceiling) } else { usize::MAX };
         if capped && cap {
-            let max_raise = (0..=3u32)
-                .rfind(|&r| ep.max_tokens.saturating_mul(1 << r).min(ep.reply_ceiling) <= limit)
-                .unwrap_or(0);
-            self.raise = self.raise.min(max_raise);
+            self.raise = self.raise.min((0..=3u32).rfind(|&r| ep.max_tokens.saturating_mul(1 << r).min(ep.reply_ceiling) <= limit).unwrap_or(0));
         }
-        let first_jump =
-            self.raise == 0 && if keeps { !thought && self.cuts >= 1 } else { self.cuts > 1 };
+        let first_jump = self.raise == 0 && if keeps { self.cuts >= 1 } else { self.cuts > 1 };
         let jump = usize::from(first_jump) * ep.reply_room(prompt).min(limit).saturating_sub(1);
-        let min = ep
-            .raised_limit(prompt, self.raise)
-            .max(if thought { 0 } else { self.floor })
-            .max(jump);
-        let allow = capped
-            && !no_room
-            && (self.cuts > 1
-                || (self.cuts >= 1 && keeps)
-                || self.base_raise > 0
-                || self.floor > 0 && !thought);
-        let up = allow
-            .then(|| {
-                (self.raise + 1..self.raise + 32)
-                    .find(|&r| (min + 1..=limit).contains(&ep.raised_limit(prompt, r)))
-            })
-            .flatten();
+        let min = ep.raised_limit(prompt, self.raise).max(if thought { 0 } else { self.floor }).max(jump);
+        let allow = capped && !no_room && (self.cuts > 1 || (self.cuts >= 1 && keeps) || self.base_raise > 0 || (self.floor > 0 && !thought));
+        let up = allow.then(|| (self.raise + 1..self.raise + 32).find(|&r| (min + 1..=limit).contains(&ep.raised_limit(prompt, r)))).flatten();
         self.raise = up.unwrap_or(self.raise);
         let stalled = if cap && kept_thought && self.thought_cuts > 0 {
             self.thought_evictions > 1 || (!evicted && up.is_none() && self.cuts > 3)
@@ -363,18 +242,8 @@ impl CutState {
         self.stalled += usize::from(capped && stalled);
         up
     }
-    pub fn on_refused(&mut self) {
-        (self.raise, self.base_raise) = (0, 0);
-    }
-    /// When a multi-step jump is refused, step down to an untried intermediate
-    /// raise before abandoning raised limits for the turn.
-    pub fn step_down(
-        &mut self,
-        endpoint: &mut ActiveEndpoint,
-        prompt: usize,
-        limit: usize,
-        accepted: usize,
-    ) -> Option<usize> {
+    pub fn on_refused(&mut self) { (self.raise, self.base_raise) = (0, 0); }
+    pub fn step_down(&mut self, endpoint: &mut ActiveEndpoint, prompt: usize, limit: usize, accepted: usize) -> Option<usize> {
         let lower = (self.raise > 1).then(|| endpoint.raised_limit(prompt, self.raise - 1))?;
         (lower < limit && lower > accepted.max(endpoint.reply_limit(prompt))).then(|| {
             self.raise -= 1;
@@ -385,10 +254,7 @@ impl CutState {
     }
 }
 
-pub fn providers_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("providers.json")
-}
-
+pub fn providers_path(data_dir: &Path) -> PathBuf { data_dir.join("providers.json") }
 use std::sync::{Mutex, OnceLock};
 #[derive(Default)]
 struct ProvidersCache {
@@ -397,8 +263,6 @@ struct ProvidersCache {
     map: BTreeMap<String, ProviderConfig>,
     parse_error: Option<String>,
 }
-
-/// Summary of the last `providers.json` load for receipts and diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvidersStatus {
     pub count: usize,
@@ -406,36 +270,29 @@ pub struct ProvidersStatus {
     pub parse_error: Option<String>,
     pub content_hash: Option<u64>,
 }
-
 static PROVIDERS_CACHE: OnceLock<Mutex<ProvidersCache>> = OnceLock::new();
-
 pub fn invalidate_providers_cache() {
     if let Some(Ok(mut cache)) = PROVIDERS_CACHE.get().map(|l| l.lock()) { *cache = ProvidersCache::default(); }
 }
-
 fn content_hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
 }
-
 fn parse_providers_file(text: &str) -> Result<BTreeMap<String, ProviderConfig>, String> {
     let mut map = serde_json::from_str::<ProvidersFile>(text).map_err(|e| e.to_string())?.providers;
-    for provider in map.values_mut() { provider.base_url = provider.base_url.trim().to_string(); }
+    for p in map.values_mut() { p.base_url = p.base_url.trim().to_string(); }
     Ok(map)
 }
-
-/// Diagnose `providers.json` for `openmax --check`, reporting parse errors and unknown keys.
 pub(crate) fn check_file(path: &Path) -> Option<Result<(usize, Vec<String>), String>> {
     let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+        Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(format!("cannot read: {e}"))),
     };
     Some(check_providers_text(&text))
 }
-
 fn check_providers_text(text: &str) -> Result<(usize, Vec<String>), String> {
     let file = serde_json::from_str::<ProvidersFile>(text).map_err(|e| format!("invalid JSON: {e}"))?;
     let raw: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
@@ -466,214 +323,90 @@ fn check_providers_text(text: &str) -> Result<(usize, Vec<String>), String> {
     }
     Ok((file.providers.len(), unknown_key_warnings(text)))
 }
-
-/// One warning per key the typed parse silently drops, at every level the
-/// file has: top level, provider, model, and compat. Walked from the raw
-/// JSON because serde discards the unknown keys it skips.
 fn unknown_key_warnings(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return out; };
-    let Some(top) = value.as_object() else { return out; };
-    unknown_keys(top, "providers", "at the top level", &mut out);
-    let Some(providers) = top.get("providers").and_then(|v| v.as_object()) else { return out; };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else { return out };
+    let Some(top) = val.as_object() else { return out };
+    let mut chk = |obj: &serde_json::Map<String, serde_json::Value>, known: &str, place: &str| {
+        for key in obj.keys().filter(|k| !known.split('|').any(|n| n == *k)) {
+            let hint = known.split('|').find(|k| crate::doctor::near(k, key)).map_or(String::new(), |k| format!(", did you mean '{k}'"));
+            out.push(format!("unknown key '{key}' {place} configures nothing{hint}"));
+        }
+    };
+    chk(top, "providers", "at the top level");
     const PROV: &str = "base_url|api_key|api_key_env|headers|models|compat|idle_timeout_secs|wire_api|chatgpt_account";
     const COMPAT: &str = "use_max_completion_tokens|send_stream_options|omit_temperature|prefer_reasoning_details|reports_cuts";
     const MODEL: &str = "id|name|context_tokens|max_tokens|compaction_tokens|image_input|prices";
     const PRICES: &str = "input|cached_input|output|cache_write|long_above|long_multiplier";
-    for (name, provider) in providers {
-        let Some(provider) = provider.as_object() else { continue; };
-        unknown_keys(provider, PROV, &format!("in provider '{name}'"), &mut out);
-        if let Some(compat) = provider.get("compat").and_then(|v| v.as_object()) {
-            unknown_keys(compat, COMPAT, &format!("in provider '{name}' compat"), &mut out);
-        }
-        for model in provider.get("models").and_then(|v| v.as_array()).into_iter().flatten() {
-            let Some(model) = model.as_object() else { continue; };
-            let id = model.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-            unknown_keys(model, MODEL, &format!("in provider '{name}' model '{id}'"), &mut out);
-            if let Some(prices) = model.get("prices").and_then(|v| v.as_object()) {
-                unknown_keys(prices, PRICES, &format!("in provider '{name}' model '{id}' prices"), &mut out);
-            }
+    for (name, p) in top.get("providers").and_then(|v| v.as_object()).into_iter().flatten() {
+        let Some(p) = p.as_object() else { continue };
+        chk(p, PROV, &format!("in provider '{name}'"));
+        if let Some(c) = p.get("compat").and_then(|v| v.as_object()) { chk(c, COMPAT, &format!("in provider '{name}' compat")); }
+        for m in p.get("models").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_object()) {
+            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            chk(m, MODEL, &format!("in provider '{name}' model '{id}'"));
+            if let Some(pr) = m.get("prices").and_then(|v| v.as_object()) { chk(pr, PRICES, &format!("in provider '{name}' model '{id}' prices")); }
         }
     }
     out
 }
-
-fn unknown_keys(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    known: &str,
-    place: &str,
-    out: &mut Vec<String>,
-) {
-    for key in obj.keys() {
-        if known.split('|').any(|k| k == key) {
-            continue;
-        }
-        let hint = known
-            .split('|')
-            .find(|k| crate::doctor::near(k, key))
-            .map(|k| format!(", did you mean '{k}'"))
-            .unwrap_or_default();
-        out.push(format!("unknown key '{key}' {place} configures nothing{hint}"));
-    }
-}
-
-/// Load named providers (empty map if missing/invalid), cached by `(data_dir, content hash)` under the cache mutex.
-pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> {
-    load_snapshot(data_dir).0
-}
-
-/// Read catalog and parse status from one consistent cache generation under a single lock hold.
+pub fn load_providers(data_dir: &Path) -> BTreeMap<String, ProviderConfig> { load_snapshot(data_dir).0 }
 fn load_snapshot(data_dir: &Path) -> (BTreeMap<String, ProviderConfig>, Option<String>) {
     let cache = refreshed_cache(data_dir);
     (cache.map.clone(), cache.parse_error.clone())
 }
-
-/// The locked cache, re-read from disk when the content moved. The read runs
-/// under the cache mutex; both `load_providers` and `providers_status` go
-/// through here so the catalog and its status can never disagree.
 fn refreshed_cache(data_dir: &Path) -> std::sync::MutexGuard<'static, ProvidersCache> {
-    let path = providers_path(data_dir);
-    let mut cache = PROVIDERS_CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let text = std::fs::read_to_string(path).ok();
+    let mut cache = PROVIDERS_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let text = std::fs::read_to_string(providers_path(data_dir)).ok();
     let hash = text.as_deref().map(content_hash);
-    if cache.data_dir == data_dir && cache.content_hash == hash {
-        return cache;
-    }
+    if cache.data_dir == data_dir && cache.content_hash == hash { return cache; }
     let (map, parse_error) = match text {
         None => (BTreeMap::new(), None),
-        Some(t) => match parse_providers_file(&t) {
-            Ok(map) => (map, None),
-            Err(e) => (BTreeMap::new(), Some(e)),
-        },
+        Some(t) => match parse_providers_file(&t) { Ok(m) => (m, None), Err(e) => (BTreeMap::new(), Some(e)) },
     };
-    cache.data_dir = data_dir.to_path_buf();
-    cache.content_hash = hash;
-    cache.map = map;
-    cache.parse_error = parse_error;
+    (cache.data_dir, cache.content_hash, cache.map, cache.parse_error) = (data_dir.to_path_buf(), hash, map, parse_error);
     cache
 }
-
-/// The current read's outcome, through the same cache (and mutex) as
-/// [`load_providers`].
 pub fn providers_status(data_dir: &Path) -> ProvidersStatus {
-    let cache = refreshed_cache(data_dir);
-    ProvidersStatus {
-        count: cache.map.len(),
-        names: cache.map.keys().cloned().collect(),
-        parse_error: cache.parse_error.clone(),
-        content_hash: cache.content_hash,
-    }
+    let c = refreshed_cache(data_dir);
+    ProvidersStatus { count: c.map.len(), names: c.map.keys().cloned().collect(), parse_error: c.parse_error.clone(), content_hash: c.content_hash }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
-    /// No endpoint configured anywhere; there is no default to fall back to.
     MissingEndpoint,
-    /// No model id configured for the resolved endpoint.
     MissingModel,
-    /// No context window configured for the resolved model: neither the
-    /// provider's model entry nor settings.json says how large it is, and the
-    /// harness never guesses one.
     MissingContextTokens,
-    /// Fresh-install error naming all missing setup fields (endpoint, model, context window) at once.
-    Unconfigured {
-        endpoint: bool,
-        model: bool,
-        context_tokens: bool,
-        provider: bool,
-    },
-    /// Settings named a provider that is not in providers.json.
+    Unconfigured { endpoint: bool, model: bool, context_tokens: bool, provider: bool },
     UnknownProvider(String),
-    /// `providers.json` exists but is invalid JSON (distinct from `UnknownProvider`).
     InvalidProvidersFile(String),
     Authentication(String),
     ReasoningEffort(String),
 }
-
-/// How a session or a shell connects a model: what a refusal for a missing
-/// endpoint names first.
 const CONNECT: &str = "connect a provider with /login in a session or openmax --login from a shell, or choose a connected one with /model";
-
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResolveError::Authentication(message) | ResolveError::ReasoningEffort(message) => f.write_str(message),
-            ResolveError::MissingEndpoint => write!(
-                f,
-                "no model endpoint configured: {CONNECT}; or pass --base-url or set base_url in ~/.openmax/settings.json"
-            ),
-            ResolveError::MissingModel => write!(
-                f,
-                "no model configured: pass --model or set model in ~/.openmax/settings.json"
-            ),
-            ResolveError::MissingContextTokens => write!(
-                f,
-                "no context window configured: pass --context-tokens or set context_tokens in ~/.openmax/settings.json (read at launch; restart after editing) or in the model's entry in ~/.openmax/providers.json (hot) to what the endpoint actually serves; nothing is queried from the server"
-            ),
-            ResolveError::Unconfigured { endpoint, model, context_tokens, provider } => {
-                let mut what = Vec::new();
-                let mut command = vec!["openmax"];
-                if *endpoint {
-                    what.push("endpoint");
-                    command.push("--base-url URL");
-                }
-                if *model {
-                    what.push("model");
-                    command.push("--model MODEL");
-                }
-                if *endpoint {
-                    command.push("--api-key '$MY_API_KEY'");
-                }
-                if *context_tokens {
-                    what.push("context window");
-                    command.push("--context-tokens TOKENS");
-                }
-                // First line stands alone for one-line `/status` and `--check`; examples use placeholder values rejected by the parser.
+            Self::Authentication(m) | Self::ReasoningEffort(m) => f.write_str(m),
+            Self::MissingEndpoint => write!(f, "no model endpoint configured: {CONNECT}; or pass --base-url or set base_url in ~/.openmax/settings.json"),
+            Self::MissingModel => write!(f, "no model configured: pass --model or set model in ~/.openmax/settings.json"),
+            Self::MissingContextTokens => write!(f, "no context window configured: pass --context-tokens or set context_tokens in ~/.openmax/settings.json (read at launch; restart after editing) or in the model's entry in ~/.openmax/providers.json (hot) to what the endpoint actually serves; nothing is queried from the server"),
+            Self::Unconfigured { endpoint, model, context_tokens, provider } => {
+                let (mut what, mut cmd) = (Vec::new(), vec!["openmax"]);
+                if *endpoint { what.push("endpoint"); cmd.push("--base-url URL"); }
+                if *model { what.push("model"); cmd.push("--model MODEL"); }
+                if *endpoint { cmd.push("--api-key '$MY_API_KEY'"); }
+                if *context_tokens { what.push("context window"); cmd.push("--context-tokens TOKENS"); }
                 writeln!(f, "no {} configured: {CONNECT}.", join_list(&what, "or"))?;
-                write!(f, "To set it by hand, start openmax with your server's values for the capitals, which are written to ~/.openmax/settings.json where it leaves them unset:\n  {}", command.join(" "))?;
-                if *endpoint {
-                    write!(f, "\nPass --api-key only for a server that checks one; '$NAME' reads that environment variable when a request is sent.")?;
-                }
-                if *provider {
-                    write!(f, "\nA model's context_tokens can instead go in its entry in ~/.openmax/providers.json, which is read hot.")?;
-                }
+                write!(f, "To set it by hand, start openmax with your server's values for the capitals, which are written to ~/.openmax/settings.json where it leaves them unset:\n  {}", cmd.join(" "))?;
+                if *endpoint { write!(f, "\nPass --api-key only for a server that checks one; '$NAME' reads that environment variable when a request is sent.")?; }
+                if *provider { write!(f, "\nA model's context_tokens can instead go in its entry in ~/.openmax/providers.json, which is read hot.")?; }
                 Ok(())
             }
-            ResolveError::UnknownProvider(name) => write!(
-                f,
-                "unknown provider '{name}': add it to ~/.openmax/providers.json or clear settings.provider"
-            ),
-            ResolveError::InvalidProvidersFile(err) => write!(
-                f,
-                "~/.openmax/providers.json is invalid JSON: {err} — every provider is unavailable until it parses; fix the file (openmax --check names problems) or clear settings.provider"
-            ),
+            Self::UnknownProvider(n) => write!(f, "unknown provider '{n}': add it to ~/.openmax/providers.json or clear settings.provider"),
+            Self::InvalidProvidersFile(e) => write!(f, "~/.openmax/providers.json is invalid JSON: {e} — every provider is unavailable until it parses; fix the file (openmax --check names problems) or clear settings.provider"),
         }
     }
 }
-
-/// The multi-missing error. A single missing field has its own variant with
-/// its own guidance, so this refuses to stand in for one.
-fn unconfigured(endpoint: bool, model: bool, context_tokens: bool, provider: bool) -> ResolveError {
-    debug_assert!(
-        [endpoint, model, context_tokens]
-            .iter()
-            .filter(|m| **m)
-            .count()
-            > 1,
-        "one missing field has its own variant"
-    );
-    ResolveError::Unconfigured {
-        endpoint,
-        model,
-        context_tokens,
-        provider,
-    }
-}
-
-/// "a", "a or b", "a, b or c": the missing settings as a sentence reads them.
 fn join_list(items: &[&str], last: &str) -> String {
     match items {
         [] => String::new(),
@@ -681,484 +414,192 @@ fn join_list(items: &[&str], last: &str) -> String {
         [head @ .., tail] => format!("{} {last} {tail}", head.join(", ")),
     }
 }
-
-/// Resolve the active endpoint from `settings` + `providers.json` (never silently falls back from a named provider).
 pub fn resolve(settings: &Settings, data_dir: &Path) -> Result<ActiveEndpoint, ResolveError> {
-    let endpoint = resolve_endpoint(settings, data_dir)?;
-    // Registries built from here on tell the model read_file shows images
-    // (`tools::IMAGE_INPUT`): a run's first resolve comes before its session's.
-    crate::tools::IMAGE_INPUT.store(endpoint.image_input, std::sync::atomic::Ordering::Relaxed);
-    Ok(endpoint)
+    let ep = resolve_endpoint(settings, data_dir)?;
+    crate::tools::IMAGE_INPUT.store(ep.image_input, std::sync::atomic::Ordering::Relaxed);
+    Ok(ep)
 }
-
-/// Resolve without changing the tool registry's image-input default.
-pub fn resolve_endpoint(
-    settings: &Settings,
-    data_dir: &Path,
-) -> Result<ActiveEndpoint, ResolveError> {
+pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEndpoint, ResolveError> {
     let (providers, parse_error) = load_snapshot(data_dir);
-    let provider_name = settings
-        .provider
-        .as_ref()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    if let Some(ref name) = provider_name {
-        let Some(p) = providers.get(name) else {
-            // An empty catalog because the file failed to parse is the
-            // file's fault, not the name's: say so - from the same snapshot
-            // the lookup used.
-            if let Some(err) = parse_error {
-                return Err(ResolveError::InvalidProvidersFile(err));
+    let provider = settings.provider.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let model = settings.model.trim();
+    let (wire_api, chatgpt, base_url, api_key, key_hint, headers, compat, idle_timeout_secs, me) =
+        if let Some(ref name) = provider {
+            let p = providers.get(name).ok_or_else(|| {
+                parse_error.map_or_else(|| ResolveError::UnknownProvider(name.clone()), ResolveError::InvalidProvidersFile)
+            })?;
+            let chatgpt = match &p.chatgpt_account {
+                Some(acct) => {
+                    validate_chatgpt(&p.base_url, p.wire_api, p.api_key.is_some() || !p.api_key_env.is_empty() || !p.headers.is_empty()).map_err(ResolveError::Authentication)?;
+                    Some(crate::chatgpt::connection(data_dir, acct).map_err(ResolveError::Authentication)?)
+                }
+                None => None,
+            };
+            let base = p.base_url.trim();
+            if base.is_empty() { return Err(ResolveError::MissingEndpoint); }
+            validate_reasoning_effort(base, p.wire_api, model, settings.reasoning_effort).map_err(ResolveError::ReasoningEffort)?;
+            if model.is_empty() {
+                return Err(if settings.context_tokens.is_none() && p.models.iter().all(|m| m.context_tokens.is_none()) {
+                    ResolveError::Unconfigured { endpoint: false, model: true, context_tokens: true, provider: true }
+                } else {
+                    ResolveError::MissingModel
+                });
             }
-            return Err(ResolveError::UnknownProvider(name.clone()));
-        };
-        let chatgpt = match &p.chatgpt_account {
-            Some(account) => {
-                validate_chatgpt(
-                    &p.base_url,
-                    p.wire_api,
-                    p.api_key.is_some() || !p.api_key_env.is_empty() || !p.headers.is_empty(),
-                )
-                .map_err(ResolveError::Authentication)?;
-                Some(
-                    crate::chatgpt::connection(data_dir, account)
-                        .map_err(ResolveError::Authentication)?,
-                )
-            }
-            None => None,
-        };
-        let base_url = p.base_url.trim();
-        if base_url.is_empty() {
-            return Err(ResolveError::MissingEndpoint);
-        }
-        validate_reasoning_effort(
-            base_url,
-            p.wire_api,
-            settings.model.trim(),
-            settings.reasoning_effort,
-        )
-        .map_err(ResolveError::ReasoningEffort)?;
-        let model = settings.model.trim();
-        if model.is_empty() {
-            // A catalog that sizes its models only lacks the choice; when
-            // nothing sizes any model, the window is missing as well.
-            let nothing_sized = settings.context_tokens.is_none()
-                && p.models.iter().all(|m| m.context_tokens.is_none());
-            if nothing_sized {
-                return Err(unconfigured(false, true, true, true));
-            }
-            return Err(ResolveError::MissingModel);
-        }
-        let model_entry = p.models.iter().find(|m| m.id == model);
-        let context_tokens = model_entry
-            .and_then(|m| m.context_tokens)
-            .or(settings.context_tokens)
-            .ok_or(ResolveError::MissingContextTokens)?
-            .max(1);
-        let reports_cuts =
-            chatgpt.is_none() && p.wire_api.reports_cuts(base_url, p.compat.reports_cuts);
-        let (max_tokens, reply_reserve, reply_room, reply_ceiling) = reply_asks(
-            context_tokens,
-            settings,
-            model_entry.and_then(|m| m.max_tokens),
-            reports_cuts,
-        );
-        // The settings key was configured for settings.base_url: a provider
-        // with no key of its own inherits it only when it is that server.
-        // Sent anywhere else, it hands one server's credential to another.
-        let (api_key, key_hint) = if chatgpt.is_some() {
-            (None, None)
-        } else {
-            match provider_key(p.api_key.as_deref(), &p.api_key_env) {
-                Some(key) => (Some(key), None),
-                None => match settings_key(settings.api_key.as_deref()) {
-                    Some(key) if same_server(base_url, &settings.base_url) => (Some(key), None),
+            let (key, hint) = if chatgpt.is_some() {
+                (None, None)
+            } else if let Some(k) = provider_key(p.api_key.as_deref(), &p.api_key_env) {
+                (Some(k), None)
+            } else {
+                match settings_key(settings.api_key.as_deref()) {
+                    Some(k) if same_server(base, &settings.base_url) => (Some(k), None),
                     Some(_) => (None, Some(withheld_key_hint(name, p))),
                     None => (None, None),
-                },
+                }
+            };
+            let me = p.models.iter().find(|m| m.id == model).cloned();
+            (p.wire_api, chatgpt, base.to_string(), key, hint, expand_headers(&p.headers), p.compat.clone(), p.idle_timeout_secs, me)
+        } else {
+            let base = settings.base_url.trim();
+            validate_reasoning_effort(base, WireApi::ChatCompletions, model, settings.reasoning_effort).map_err(ResolveError::ReasoningEffort)?;
+            let missing = [base.is_empty(), model.is_empty(), settings.context_tokens.is_none()];
+            if missing.iter().filter(|m| **m).count() > 1 {
+                return Err(ResolveError::Unconfigured { endpoint: missing[0], model: missing[1], context_tokens: missing[2], provider: false });
             }
+            if base.is_empty() { return Err(ResolveError::MissingEndpoint); }
+            if model.is_empty() { return Err(ResolveError::MissingModel); }
+            (WireApi::ChatCompletions, None, base.to_string(), settings_key(settings.api_key.as_deref()), None, Vec::new(), CompatFlags::default(), None, None)
         };
-        let headers = expand_headers(&p.headers);
-        return Ok(ActiveEndpoint {
-            wire_api: p.wire_api,
-            chatgpt,
-            provider: Some(name.clone()),
-            base_url: base_url.to_string(),
-            api_key,
-            headers,
-            model: model.to_string(),
-            context_tokens,
-            max_tokens,
-            reply_reserve,
-            reply_room,
-            reply_ceiling,
-            reports_cuts,
-            compaction_tokens: settings
-                .compaction_tokens
-                .or_else(|| model_entry.and_then(|m| m.compaction_tokens))
-                .unwrap_or_else(|| default_compaction_tokens(context_tokens)),
-            temperature: if p.compat.omit_temperature {
-                None
-            } else {
-                settings.temperature
-            },
-            reasoning_effort: settings.reasoning_effort,
-            compat: p.compat.clone(),
-            idle_timeout_secs: p.idle_timeout_secs,
-            key_hint,
-            image_input: settings
-                .image_input
-                .unwrap_or(model_entry.is_some_and(|m| m.image_input)),
-            prices: model_entry.and_then(|m| m.prices),
-        });
-    }
-
-    // Flat settings path when no provider is selected. No endpoint or model
-    // means no request: there is no default server to guess at.
-    let base_url = settings.base_url.trim();
-    validate_reasoning_effort(
-        base_url,
-        WireApi::ChatCompletions,
-        settings.model.trim(),
-        settings.reasoning_effort,
-    )
-    .map_err(ResolveError::ReasoningEffort)?;
-    let model = settings.model.trim();
-    let missing = [
-        base_url.is_empty(),
-        model.is_empty(),
-        settings.context_tokens.is_none(),
-    ];
-    if missing.iter().filter(|m| **m).count() > 1 {
-        return Err(unconfigured(missing[0], missing[1], missing[2], false));
-    }
-    if base_url.is_empty() {
-        return Err(ResolveError::MissingEndpoint);
-    }
-    if model.is_empty() {
-        return Err(ResolveError::MissingModel);
-    }
-    let context_tokens = settings
-        .context_tokens
-        .ok_or(ResolveError::MissingContextTokens)?
-        .max(1);
-    let (max_tokens, reply_reserve, reply_room, reply_ceiling) =
-        reply_asks(context_tokens, settings, None, false);
+    let me = me.as_ref();
+    let context_tokens = me.and_then(|m| m.context_tokens).or(settings.context_tokens).ok_or(ResolveError::MissingContextTokens)?.max(1);
+    let reports_cuts = provider.is_some() && chatgpt.is_none() && wire_api.reports_cuts(&base_url, compat.reports_cuts);
+    let (max_tokens, reply_reserve, reply_room, reply_ceiling) = reply_asks(context_tokens, settings, me.and_then(|m| m.max_tokens), reports_cuts);
     Ok(ActiveEndpoint {
-        wire_api: WireApi::ChatCompletions,
-        chatgpt: None,
-        provider: None,
-        base_url: base_url.to_string(),
-        api_key: settings_key(settings.api_key.as_deref()),
-        headers: Vec::new(),
-        model: model.to_string(),
-        context_tokens,
-        max_tokens,
-        reply_reserve,
-        reply_room,
-        reply_ceiling,
-        reports_cuts: false,
-        compaction_tokens: settings
-            .compaction_tokens
-            .unwrap_or_else(|| default_compaction_tokens(context_tokens)),
-        temperature: settings.temperature,
-        reasoning_effort: settings.reasoning_effort,
-        compat: CompatFlags::default(),
-        idle_timeout_secs: None,
-        key_hint: None,
-        image_input: settings.image_input.unwrap_or(false),
-        prices: None,
+        wire_api, chatgpt, provider, base_url, api_key, headers, model: model.to_string(),
+        context_tokens, max_tokens, reply_reserve, reply_room, reply_ceiling, reports_cuts,
+        compaction_tokens: settings.compaction_tokens.or_else(|| me.and_then(|m| m.compaction_tokens)).unwrap_or_else(|| default_compaction_tokens(context_tokens)),
+        temperature: (!compat.omit_temperature).then_some(settings.temperature).flatten(),
+        reasoning_effort: settings.reasoning_effort, compat, idle_timeout_secs, key_hint,
+        image_input: settings.image_input.unwrap_or(me.is_some_and(|m| m.image_input)),
+        prices: me.and_then(|m| m.prices),
     })
 }
-
-/// Chat Completions providers that keep a prompt cache per server and send a
-/// conversation's requests to one server by a header: host ("" for none), model
-/// id prefix (see `serves`), header. Modal's GLM NVFP4 caches without its key.
 pub const CACHE_ROUTES: &[(&str, &str, &str)] = &[
     ("api.x.ai", "grok-", "x-grok-conv-id"),
     ("", "deepseek-ai/deepseek-", "modal-routing-affinity-key"),
 ];
-
-/// Chat Completions routes needing `cache_control` markers: host, model prefix.
-pub const CACHE_MARKS: &[(&str, &str)] = &[
-    ("openrouter.ai", "anthropic/"),
-    ("openrouter.ai", "google/gemini-"),
-];
-
-/// Responses servers that refuse `additional_tools` in `input`: host, model prefix.
+pub const CACHE_MARKS: &[(&str, &str)] = &[("openrouter.ai", "anthropic/"), ("openrouter.ai", "google/gemini-")];
 pub const TOOLS_FIELD: &[(&str, &str)] = &[("api.x.ai", "grok-")];
-
-pub(crate) fn url_host(url: &str) -> Option<String> {
-    reqwest::Url::parse(url.trim())
-        .ok()?
-        .host_str()
-        .map(str::to_owned)
-}
-
+pub(crate) fn url_host(url: &str) -> Option<String> { reqwest::Url::parse(url.trim()).ok()?.host_str().map(str::to_owned) }
 pub(crate) fn is_loopback_host(host: &str, any: bool) -> bool {
     let h = host.trim_matches(['[', ']']);
-    h.eq_ignore_ascii_case("localhost")
-        || h.parse::<std::net::IpAddr>().is_ok_and(|i| {
-            i.to_canonical().is_loopback() || (any && i.to_canonical().is_unspecified())
-        })
+    h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|i| i.to_canonical().is_loopback() || (any && i.to_canonical().is_unspecified()))
 }
-
-/// Models supporting mid-conversation reasoning effort updates (GPT-6+ via `configuration_update`; Claude via `EFFORT_BETA`).
 pub const EFFORT_UPDATES: &[(WireApi, &str)] = &[
-    (WireApi::Responses, "gpt-6"),
-    (WireApi::Anthropic, "claude-opus-5"),
-    (WireApi::Anthropic, "claude-sonnet-5-5"),
-    (WireApi::Anthropic, "claude-haiku-5-5"),
-    (WireApi::Anthropic, "claude-fable-5-1"),
-    (WireApi::Anthropic, "claude-mythos-5-1"),
+    (WireApi::Responses, "gpt-6"), (WireApi::Anthropic, "claude-opus-5"), (WireApi::Anthropic, "claude-sonnet-5-5"),
+    (WireApi::Anthropic, "claude-haiku-5-5"), (WireApi::Anthropic, "claude-fable-5-1"), (WireApi::Anthropic, "claude-mythos-5-1"),
 ];
 pub const EFFORT_BETA: &str = "mid-conversation-output-config-2026-07-01";
-
-/// Whether a wire/model route supports mid-conversation effort updates without changing top-level effort.
 pub(crate) fn route_supports_effort_updates(wire: WireApi, model: &str, chatgpt: bool) -> bool {
-    let model = model
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    !chatgpt
-        && EFFORT_UPDATES
-            .iter()
-            .any(|(w, prefix)| *w == wire && model.starts_with(prefix))
+    let m = model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    !chatgpt && EFFORT_UPDATES.iter().any(|(w, p)| *w == wire && m.starts_with(p))
 }
-
-/// Whether a Responses API model accepts OpenAI's `text.verbosity` control.
 pub(crate) fn route_supports_text_verbosity(model: &str) -> bool {
-    let model = model
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    model.starts_with("gpt-5") || model.starts_with("gpt-6")
+    let m = model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    m.starts_with("gpt-5") || m.starts_with("gpt-6")
 }
-
-/// Routes that reject unsupported reasoning effort levels with 400 (e.g. xAI grok-4.5+: low..xhigh).
-pub const EFFORT_LEVELS: &[(&str, &str, &[&str])] = &[(
-    "api.x.ai",
-    "grok-4.",
-    &["default", "low", "medium", "high", "xhigh"],
-)];
-
-/// Supported reasoning effort levels for a route (`"default"` first; empty on Anthropic's compat route).
+pub const EFFORT_LEVELS: &[(&str, &str, &[&str])] = &[("api.x.ai", "grok-4.", &["default", "low", "medium", "high", "xhigh"])];
 pub fn effort_levels(base: &str, wire: WireApi, model: &str) -> &'static [&'static str] {
-    match EFFORT_LEVELS
-        .iter()
-        .find(|(host, prefix, _)| serves(base, model, host, prefix))
-    {
+    match EFFORT_LEVELS.iter().find(|(h, p, _)| serves(base, model, h, p)) {
         Some((.., levels)) => levels,
         None if wire == WireApi::Anthropic => &["default", "low", "medium", "high", "xhigh", "max"],
         None if url_host(base).as_deref() == Some("api.anthropic.com") => &["default"],
         None => &crate::config::ReasoningEffort::LEVELS,
     }
 }
-
-/// Refuse a level the route does not take before a request is spent on it.
-pub fn validate_reasoning_effort(
-    base: &str,
-    wire: WireApi,
-    model: &str,
-    effort: Option<crate::config::ReasoningEffort>,
-) -> Result<(), String> {
+pub fn validate_reasoning_effort(base: &str, wire: WireApi, model: &str, effort: Option<crate::config::ReasoningEffort>) -> Result<(), String> {
     let levels = effort_levels(base, wire, model);
     match effort.map(crate::config::ReasoningEffort::as_str) {
-        Some(_) if levels == ["default"] => Err(
-            "this endpoint ignores reasoning effort; choose /effort default or --effort default"
-                .into(),
-        ),
-        Some(level) if !levels.contains(&level) => Err(format!(
-            "this endpoint does not take reasoning effort {level}; choose {}",
-            join_list(levels, "or")
-        )),
+        Some(_) if levels == ["default"] => Err("this endpoint ignores reasoning effort; choose /effort default or --effort default".into()),
+        Some(level) if !levels.contains(&level) => Err(format!("this endpoint does not take reasoning effort {level}; choose {}", join_list(levels, "or"))),
         _ => Ok(()),
     }
 }
-
-/// Whether a request to `base` for `model` reaches the provider known by
-/// `host` (unless empty), or by a model id `prefix` (so behind a proxy or
-/// gateway too): over the whole id if it names a vendor, else after any `vendor/`.
 pub(crate) fn serves(base: &str, model: &str, host: &str, prefix: &str) -> bool {
-    let (model, whole) = (model.to_ascii_lowercase(), prefix.contains('/'));
+    let (m, whole) = (model.to_ascii_lowercase(), prefix.contains('/'));
     (!host.is_empty() && url_host(base).as_deref() == Some(host))
-        || (if whole {
-            model.as_str()
-        } else {
-            model.rsplit('/').next().unwrap_or_default()
-        })
-        .starts_with(prefix)
+        || (if whole { m.as_str() } else { m.rsplit('/').next().unwrap_or_default() }).starts_with(prefix)
 }
-
-fn validate_chatgpt(base: &str, wire: WireApi, extra_credentials: bool) -> Result<(), String> {
-    if base != crate::chatgpt::API || wire != WireApi::Responses || extra_credentials {
+fn validate_chatgpt(base: &str, wire: WireApi, extra: bool) -> Result<(), String> {
+    if base != crate::chatgpt::API || wire != WireApi::Responses || extra {
         return Err("ChatGPT requires wire_api responses, base_url https://api.openai.com/v1, and no api_key, api_key_env or headers".into());
     }
     Ok(())
 }
-
-/// A provider's own key: its `api_key`, else the first non-empty variable
-/// its `api_key_env` names.
 fn provider_key(key: Option<&str>, env: &[String]) -> Option<String> {
-    if let Some(v) = key.and_then(expand_secret).filter(|v| !v.is_empty()) {
-        return Some(v);
-    }
-    for name in env {
-        if let Ok(v) = std::env::var(name) {
-            let v = v.trim().to_string();
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
+    key.and_then(expand_secret).filter(|v| !v.is_empty()).or_else(|| {
+        env.iter().find_map(|n| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+    })
 }
-
-/// The key configured for settings.base_url: settings.api_key, else
-/// `OPENMAX_API_KEY`.
-fn settings_key(key: Option<&str>) -> Option<String> {
-    provider_key(key, &["OPENMAX_API_KEY".into()])
-}
-
-/// Collect labelled credential values from env, settings, `providers.json` keys/headers, and ChatGPT tokens.
-pub(crate) fn credentials(
-    settings_api_key: Option<&str>,
-    data_dir: &Path,
-) -> Vec<(String, String)> {
-    let env = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
-    let mut found: Vec<_> = env.filter(|(name, _)| secret_name(name)).collect();
-    found.extend(settings_key(settings_api_key).map(|key| ("settings api_key".into(), key)));
+fn settings_key(key: Option<&str>) -> Option<String> { provider_key(key, &["OPENMAX_API_KEY".into()]) }
+pub(crate) fn credentials(settings_api_key: Option<&str>, data_dir: &Path) -> Vec<(String, String)> {
+    let mut found: Vec<_> = std::env::vars_os()
+        .filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(n, _)| secret_name(n))
+        .collect();
+    found.extend(settings_key(settings_api_key).map(|k| ("settings api_key".into(), k)));
     found.extend(crate::chatgpt::stored_tokens(data_dir));
     for (name, p) in load_snapshot(data_dir).0 {
-        found.extend(
-            p.api_key
-                .as_deref()
-                .and_then(expand_secret)
-                .map(|key| (format!("provider {name} api_key"), key)),
-        );
-        found.extend(
-            p.api_key_env
-                .iter()
-                .filter_map(|var| Some((var.clone(), std::env::var(var).ok()?))),
-        );
-        for (header, value) in expand_headers(&p.headers) {
-            found.extend(
-                value
-                    .split_once(' ')
-                    .map(|(_, token)| (format!("provider {name} header {header}"), token.into())),
-            );
-            found.push((format!("provider {name} header {header}"), value));
+        found.extend(p.api_key.as_deref().and_then(expand_secret).map(|k| (format!("provider {name} api_key"), k)));
+        found.extend(p.api_key_env.iter().filter_map(|v| Some((v.clone(), std::env::var(v).ok()?))));
+        for (h, v) in expand_headers(&p.headers) {
+            let lbl = format!("provider {name} header {h}");
+            if let Some((_, tok)) = v.split_once(' ') { found.push((lbl.clone(), tok.into())); }
+            found.push((lbl, v));
         }
     }
     found
 }
-
-/// Whether a variable's name marks its value as a credential, by its end
-/// only: `GITHUB_TOKEN` does, `GITHUB_TOKEN_PATH` and `CONTEXT_TOKENS` do not.
 fn secret_name(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    "API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD"
-        .split('|')
-        .any(|end| name.ends_with(end))
+    let up = name.to_ascii_uppercase();
+    "API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD".split('|').any(|e| up.ends_with(e))
 }
-
-/// Replace exact credential values (>= 12 bytes, longest first) with `[redacted <label>]`.
 pub(crate) fn redact<'a>(text: &'a str, found: &[(String, String)]) -> std::borrow::Cow<'a, str> {
-    let values = found.iter().flat_map(|(label, value)| {
-        value
-            .split(['\n', '\r'])
-            .chain([value.as_str()])
-            .map(move |v| (label, v))
-    });
-    let mut found: Vec<_> = values
-        .map(|(label, value)| (label, value.trim()))
+    let mut vals: Vec<_> = found
+        .iter()
+        .flat_map(|(l, v)| v.split(['\n', '\r']).chain([v.as_str()]).map(move |x| (l, x.trim())))
         .filter(|(_, v)| v.len() >= 12)
         .collect();
-    found.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
-    let mut text = std::borrow::Cow::Borrowed(text);
-    for (label, value) in found {
-        if text.contains(value) {
-            text = text
-                .replace(
-                    value,
-                    &format!("[redacted {}]", crate::text::one_line(label)),
-                )
-                .into();
-        }
+    vals.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for (label, value) in vals {
+        if out.contains(value) { out = out.replace(value, &format!("[redacted {}]", crate::text::one_line(label))).into(); }
     }
-    text
+    out
 }
-
-/// Whether two base URLs name the same server: scheme, host, and port
-/// (explicit or the scheme's default) all match. The path does not count.
-/// A URL that does not parse matches nothing.
 pub(crate) fn same_server(a: &str, b: &str) -> bool {
-    let server = |url: &str| {
-        let url = reqwest::Url::parse(url.trim()).ok()?;
-        Some((
-            url.scheme().to_string(),
-            url.host_str()?.to_string(),
-            url.port_or_known_default()?,
-        ))
-    };
-    server(a).is_some_and(|a| server(b) == Some(a))
+    let srv = |u: &str| { let u = reqwest::Url::parse(u.trim()).ok()?; Some((u.scheme().to_string(), u.host_str()?.to_string(), u.port_or_known_default()?)) };
+    srv(a).is_some_and(|x| srv(b) == Some(x))
 }
-
-/// What a 401 from provider `name` adds when the settings key was withheld
-/// from it: that the settings key was not sent, and how to give the provider
-/// its own. It must hold however the provider authenticates, since one that
-/// sends a credential through its own `headers` gets this hint too.
 fn withheld_key_hint(name: &str, p: &ProviderConfig) -> String {
     let fix = match p.api_key_env.first() {
-        Some(var) => format!("export {var}, which provider '{name}' reads its key from"),
-        None => format!(
-            "give provider '{name}' its own key with api_key_env in ~/.openmax/providers.json"
-        ),
+        Some(v) => format!("export {v}, which provider '{name}' reads its key from"),
+        None => format!("give provider '{name}' its own key with api_key_env in ~/.openmax/providers.json"),
     };
-    format!(
-        " (the key in settings.json or OPENMAX_API_KEY was not sent: it goes only to the server settings.base_url names, by scheme, host, and port; {fix})"
-    )
+    format!(" (the key in settings.json or OPENMAX_API_KEY was not sent: it goes only to the server settings.base_url names, by scheme, host, and port; {fix})")
 }
-
-/// Expand secrets:
-/// - `$$...` → literal starting with `$` (escape)
-/// - `$ENV_VAR` → environment value
-/// - otherwise literal (trimmed). Empty → None.
 pub(crate) fn expand_secret(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(rest) = s.strip_prefix("$$") {
-        return Some(format!("${rest}"));
-    }
+    if s.is_empty() { return None; }
+    if let Some(rest) = s.strip_prefix("$$") { return Some(format!("${rest}")); }
     if let Some(rest) = s.strip_prefix('$') {
-        let name = rest.trim();
-        if name.is_empty() {
-            return None;
-        }
-        return std::env::var(name)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+        let n = rest.trim();
+        return (!n.is_empty()).then(|| std::env::var(n).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())).flatten();
     }
     Some(s.to_string())
 }
-
-/// The headers to send: each named one whose value expands (`expand_secret`
-/// never yields an empty one), so a header whose secret env is unset is
-/// skipped rather than sent empty.
 pub fn expand_headers(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    map.iter()
-        .filter(|(k, _)| !k.trim().is_empty())
-        .filter_map(|(k, v)| Some((k.trim().to_string(), expand_secret(v)?)))
-        .collect()
+    map.iter().filter(|(k, _)| !k.trim().is_empty()).filter_map(|(k, v)| Some((k.trim().to_string(), expand_secret(v)?))).collect()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2055,9 +1496,9 @@ mod tests {
             (8000, 8000),
             "a limit chosen in settings is its own ceiling"
         );
-        // Low, Medium, High, XHigh, and Max all start at the non-sticky 4,096 soft checkpoint
-        // within the ceiling (4x reply_room = 16,384 on Cut #1) with reply_reserve = 4,096
-        // and keeps_base_ask() == true so every uncut turn snaps back to 4,096.
+        // Low, Medium, High, XHigh, and Max all start at the non-sticky 8,192 soft checkpoint
+        // within the ceiling (2x reply_room = 16,384 on Cut #1) with reply_reserve = 4,096
+        // and keeps_base_ask() == true so every uncut turn snaps back to 8,192.
         for effort in [
             crate::config::ReasoningEffort::Low,
             crate::config::ReasoningEffort::Medium,
@@ -2082,75 +1523,62 @@ mod tests {
                     ep.reply_room,
                     ep.reply_ceiling
                 ),
-                (4_096, 4_096, 16_384, 393_216),
+                (8_192, 4_096, 16_384, 393_216),
                 "{effort:?}"
             );
             assert!(ep.keeps_base_ask(), "{effort:?}");
             // Pure-thought ladder:
-            // Cut #1 (4k) steps 4,096 -> 8,192 keeping reasoning (stalled=0);
-            // Cut #2 (8k, cumulative 12,288 < 28,672) steps 8,192 -> 16,384 keeping reasoning (stalled=0);
-            // Cut #3 (16k, cumulative 28,672 >= 28,672) evicts circular thought and steps 16,384 -> 32,768 (stalled=0);
-            // Cut #4 (32k) stays at 32,768 (stalled=1); Cut #5 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
-            // any uncut reply immediately snaps raise & base_raise back to 0 (4,096).
+            // Cut #1 (8k) steps cleanly to 16,384 keeping reasoning (stalled=0);
+            // Cut #2 (16k, cumulative 24,576 >= 24,576) evicts circular thought and escalates to 32,768 for evicted retry #1 (stalled=0);
+            // Cut #3 (32k) stays at 32,768 (stalled=1, evicted retry #2); Cut #4 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
+            // any uncut reply immediately snaps raise & base_raise back to 0 (8,192).
             let mut cs = CutState::default();
             assert!(
-                !cs.note_thought_cut(true, 4_096, ep.reply_ceiling),
+                !cs.note_thought_cut(true, 8_192, ep.reply_ceiling),
                 "cut #1 keeps reasoning"
             );
-            assert_eq!(cs.thought_tokens, 4_096);
+            assert_eq!(cs.thought_tokens, 8_192);
             cs.cuts = 1;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 Some(1),
-                "cut #1 steps 4,096 -> 8,192"
-            );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (8_192, 0));
-            assert!(
-                !cs.note_thought_cut(true, 8_192, ep.reply_ceiling),
-                "cut #2 (12,288 < 28,672) keeps reasoning"
-            );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (12_288, 0));
-            cs.cuts = 2;
-            assert_eq!(
-                cs.advance(&ep, 1_000, true, true, false, true),
-                Some(2),
-                "cut #2 steps 8,192 -> 16,384"
+                "cut #1 steps cleanly 8,192 -> 16,384"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
             assert!(
                 cs.note_thought_cut(true, 16_384, ep.reply_ceiling),
-                "cut #3 (28,672 >= 28,672) evicts circular thought"
+                "cut #2 (24,576 >= 24,576) evicts circular thought before wasting a 32k call"
             );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (28_672, 1));
-            cs.cuts = 3;
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (24_576, 1));
+            cs.cuts = 2;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
-                Some(3),
-                "cut #3 steps 16,384 -> 32,768 for evicted retry #1"
+                Some(2),
+                "cut #2 escalates 16,384 -> 32,768 for evicted retry #1"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
             assert!(
                 cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
+                "cut #3 (57,344 >= 24,576) keeps evicting"
+            );
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (57_344, 2));
+            cs.cuts = 3;
+            assert_eq!(
+                cs.advance(&ep, 1_000, true, true, false, true),
+                None,
+                "cut #3 stays capped at 32,768 for evicted retry #2"
+            );
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
+            assert!(
+                cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
                 "cut #4 keeps evicting"
             );
-            assert_eq!(cs.thought_evictions, 2);
+            assert_eq!(cs.thought_evictions, 3);
             cs.cuts = 4;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 None,
                 "cut #4 stays capped at 32,768"
-            );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
-            assert!(
-                cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
-                "cut #5 keeps evicting"
-            );
-            assert_eq!(cs.thought_evictions, 3);
-            cs.cuts = 5;
-            assert_eq!(
-                cs.advance(&ep, 1_000, true, true, false, true),
-                None,
-                "cut #5 stays capped at 32,768"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 2));
             cs.on_uncut(ep.keeps_base_ask());
@@ -2167,12 +1595,12 @@ mod tests {
             );
             assert_eq!(
                 ep.raised_limit(1_000, cs.raise),
-                4_096,
-                "uncut reply snaps back to 4,096"
+                8_192,
+                "uncut reply snaps back to 8,192"
             );
             // Non-pure-thought cut resets thought_cuts, thought_tokens, and thought_evictions.
-            assert!(!cs.note_thought_cut(true, 4_096, ep.reply_ceiling));
-            assert!(!cs.note_thought_cut(false, 4_096, ep.reply_ceiling));
+            assert!(!cs.note_thought_cut(true, 8_192, ep.reply_ceiling));
+            assert!(!cs.note_thought_cut(false, 8_192, ep.reply_ceiling));
             assert_eq!(
                 (cs.thought_cuts, cs.thought_tokens, cs.thought_evictions),
                 (0, 0, 0)
@@ -2180,16 +1608,16 @@ mod tests {
             // Switching from a higher escalated raise (65k) back to pure-thought cut clamps to 32,768 (never 65k).
             let mut clamp_cs = CutState {
                 cuts: 3,
-                raise: 4,
+                raise: 3,
                 ..Default::default()
             };
             assert!(!clamp_cs.note_thought_cut(true, 65_536, ep.reply_ceiling));
             assert_eq!(clamp_cs.advance(&ep, 1_000, true, true, false, true), None);
             assert_eq!(
-                clamp_cs.raise, 3,
+                clamp_cs.raise, 2,
                 "switching to kept pure thought clamps saved raise to 32,768"
             );
-            // Unkept pure-thought cuts step 4k -> 8k -> 16k -> 32k and stay capped at 32k.
+            // Unkept pure-thought cuts step 8k -> 16k on cut #1, 16k -> 32k on cut #2, and stay capped at 32k.
             let mut unkept = CutState {
                 cuts: 1,
                 ..Default::default()
@@ -2197,62 +1625,55 @@ mod tests {
             assert_eq!(
                 unkept.advance(&ep, 1_000, true, true, false, false),
                 Some(1),
-                "unkept cut #1 steps 4,096 -> 8,192"
+                "unkept cut #1 steps 8,192 -> 16,384"
             );
-            assert_eq!(ep.raised_limit(1_000, unkept.raise), 8_192);
+            assert_eq!(ep.raised_limit(1_000, unkept.raise), 16_384);
             unkept.cuts = 2;
             assert_eq!(
                 unkept.advance(&ep, 1_000, true, true, false, false),
                 Some(2),
-                "unkept cut #2 steps 8,192 -> 16,384"
-            );
-            assert_eq!(ep.raised_limit(1_000, unkept.raise), 16_384);
-            unkept.cuts = 3;
-            assert_eq!(
-                unkept.advance(&ep, 1_000, true, true, false, false),
-                Some(3),
-                "unkept cut #3 steps 16,384 -> 32,768"
+                "unkept cut #2 steps 16,384 -> 32,768"
             );
             assert_eq!(ep.raised_limit(1_000, unkept.raise), 32_768);
-            unkept.cuts = 4;
+            unkept.cuts = 3;
             assert_eq!(
                 unkept.advance(&ep, 1_000, true, true, false, false),
                 None,
                 "unkept stays capped at 32,768"
             );
-            unkept.raise = 4;
+            unkept.raise = 3;
             assert_eq!(unkept.advance(&ep, 1_000, true, true, false, false), None);
             assert_eq!(
-                unkept.raise, 3,
+                unkept.raise, 2,
                 "switching to unkept pure thought clamps higher saved raise to 32,768"
             );
-            // Non-thought cuts jump directly 4k -> 16k on cut #1, then 32k -> 64k, and snap back to 4,096 on uncut.
+            // Non-thought cuts step 8k -> 16k on cut #1, then 32k -> 64k, and snap back to 8,192 on uncut.
             let mut text_cs = CutState {
                 cuts: 1,
                 ..Default::default()
             };
             assert_eq!(
                 text_cs.advance(&ep, 1_000, true, false, false, false),
-                Some(2)
+                Some(1)
             );
             assert_eq!(ep.raised_limit(1_000, text_cs.raise), 16_384);
             text_cs.cuts = 2;
             text_cs.floor = 16_384;
             assert_eq!(
                 text_cs.advance(&ep, 1_000, true, false, false, false),
-                Some(3)
+                Some(2)
             );
             assert_eq!(ep.raised_limit(1_000, text_cs.raise), 32_768);
             text_cs.cuts = 3;
             assert_eq!(
                 text_cs.advance(&ep, 1_000, true, false, false, false),
-                Some(4)
+                Some(3)
             );
             assert_eq!(ep.raised_limit(1_000, text_cs.raise), 65_536);
             text_cs.on_uncut(ep.keeps_base_ask());
             assert_eq!(
                 (text_cs.base_raise, ep.raised_limit(1_000, text_cs.raise)),
-                (0, 4_096)
+                (0, 8_192)
             );
             // Explicit user-pinned max_tokens != 4,096 is still respected and keeps_base_ask() == false.
             let pinned = resolve(
@@ -2313,7 +1734,7 @@ mod tests {
             );
             assert!(
                 !cs.note_thought_cut(true, 4096, low.reply_ceiling),
-                "4k cut #2 (8,192 < 28,672) keeps reasoning"
+                "4k cut #2 (8,192 < 24,576) keeps reasoning"
             );
             cs.cuts = 2;
             assert_eq!(
@@ -2323,15 +1744,11 @@ mod tests {
             );
             assert_eq!(low.raised_limit(1_000, cs.raise), 16_384);
             assert!(
-                !cs.note_thought_cut(true, 16_384, low.reply_ceiling),
-                "4k cut #3 (24,576 < 28,672) keeps reasoning"
-            );
-            assert!(
-                cs.note_thought_cut(true, 32_768, low.reply_ceiling),
-                "4k cut #4 (57,344 >= 28,672) evicts"
+                cs.note_thought_cut(true, 16_384, low.reply_ceiling),
+                "4k cut #3 (24,576 >= 24,576) evicts"
             );
         }
-        // Tiny ceiling respects min(ceiling, 28,672).max(1) on cut #2+.
+        // Tiny ceiling respects min(ceiling, 24,576).max(1) on cut #2+.
         let mut tiny_cs = CutState::default();
         assert!(
             !tiny_cs.note_thought_cut(true, 1024, 1024),
@@ -2341,8 +1758,8 @@ mod tests {
             tiny_cs.note_thought_cut(true, 1024, 1024),
             "cut #2 evicts once >= tiny ceiling"
         );
-        // Without a declared model max_tokens on an unvalidated server, Low..High open at 4,096 with 32,768 ceiling,
-        // jump immediately to 16,384 on cut #1, step to 32,768 on cut #2, evict at 53,248 >= 28,672 on cut #3, and snap back to 4,096 on uncut.
+        // Without a declared model max_tokens on an unvalidated server, Low..High open at 8,192 with 32,768 ceiling,
+        // step cleanly to 16,384 on cut #1, evict at 24,576 >= 24,576 and step to 32,768 on cut #2, and snap back to 8,192 on uncut.
         for effort in [
             crate::config::ReasoningEffort::Low,
             crate::config::ReasoningEffort::Medium,
@@ -2366,32 +1783,35 @@ mod tests {
                     unval.reply_room,
                     unval.reply_ceiling
                 ),
-                (4_096, 4_096, 16_384, 32_768)
+                (8_192, 4_096, 16_384, 32_768)
             );
             assert!(unval.keeps_base_ask());
             let mut ucs = CutState::default();
-            assert!(!ucs.note_thought_cut(true, 4_096, unval.reply_ceiling));
+            assert!(!ucs.note_thought_cut(true, 8_192, unval.reply_ceiling));
             ucs.cuts = 1;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(1));
-            assert_eq!(unval.raised_limit(1_000, ucs.raise), 8_192);
-            assert!(!ucs.note_thought_cut(true, 8_192, unval.reply_ceiling));
-            ucs.cuts = 2;
-            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(2));
             assert_eq!(unval.raised_limit(1_000, ucs.raise), 16_384);
             assert!(
                 ucs.note_thought_cut(true, 16_384, unval.reply_ceiling),
-                "28,672 >= 28,672 evicts"
+                "24,576 >= 24,576 evicts"
             );
-            ucs.cuts = 3;
-            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(3));
+            ucs.cuts = 2;
+            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(2));
             assert_eq!(
                 (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
                 (32_768, 0)
             );
+            assert!(ucs.note_thought_cut(true, 32_768, unval.reply_ceiling));
+            ucs.cuts = 3;
+            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), None);
+            assert_eq!(
+                (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
+                (32_768, 1)
+            );
             ucs.on_uncut(unval.keeps_base_ask());
             assert_eq!(
                 (ucs.raise, ucs.base_raise, unval.raised_limit(1_000, ucs.raise)),
-                (0, 0, 4_096)
+                (0, 0, 8_192)
             );
         }
         let flat = |context_tokens: usize, max_tokens: usize| {
@@ -2822,7 +2242,7 @@ mod tests {
     }
 
     #[test]
-    fn soft_checkpoint_4k_pure_thought_steps_8k_16k_32k_evicts_and_snaps_back() {
+    fn soft_checkpoint_4k_pure_thought_jumps_to_16k_then_32k_evicts_and_snaps_back() {
         let dir = std::env::temp_dir().join(format!("omx-cut-escalate-{}", uuid::Uuid::new_v4()));
         write_providers(
             &dir,
@@ -2838,34 +2258,48 @@ mod tests {
             &dir,
         )
         .unwrap();
-        assert_eq!((ep.max_tokens, ep.reply_room), (4_096, 16_384));
+        assert_eq!((ep.max_tokens, ep.reply_room), (8_192, 16_384));
         assert!(ep.keeps_base_ask());
         let mut cs = CutState::default();
-        // Cut #1 steps 4,096 -> 8,192; Cut #2 steps 8,192 -> 16,384; Cut #3 evicts at 28,672 >= 28,672 and steps -> 32,768.
-        assert!(!cs.note_thought_cut(true, 4_096, ep.reply_ceiling));
+        // Cut #1 steps cleanly 8,192 -> 16,384 keeping reasoning;
+        // Cut #2 (24,576 >= 24,576) evicts circular thought and steps 16,384 -> 32,768 (stalled=0);
+        // Cut #3 (57,344) keeps evicting at 32,768 (stalled=1).
+        assert!(!cs.note_thought_cut(true, 8_192, ep.reply_ceiling));
         cs.cuts = 1;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(1));
-        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (8_192, 0));
-        assert!(!cs.note_thought_cut(true, 8_192, ep.reply_ceiling));
-        cs.cuts = 2;
-        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(2));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
         assert!(cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
-        cs.cuts = 3;
-        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(3));
+        cs.cuts = 2;
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(2));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
-        // Even if base_raise had been bumped, on_uncut(keeps_base_ask()) always snaps back to 4,096.
+        assert!(cs.note_thought_cut(true, 32_768, ep.reply_ceiling));
+        cs.cuts = 3;
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
+        // Even if base_raise had been bumped, on_uncut(keeps_base_ask()) always snaps back to 8,192.
         cs.base_raise = 2;
         cs.on_uncut(ep.keeps_base_ask());
         assert_eq!(
             (cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)),
-            (0, 0, 4_096)
+            (0, 0, 8_192)
         );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn non_thought_cuts_jump_to_16k_on_cut_one_double_cleanly_and_snap_back_to_4k() {
+    fn thought_loop_eviction_keeps_single_8k_cut_and_evicts_after_8k_plus_16k() {
+        let mut cs = CutState::default();
+        assert!(!cs.note_thought_cut(true, 8_192, 131_072), "8k cut #1 keeps reasoning");
+        assert_eq!((cs.thought_tokens, cs.thought_evictions), (8_192, 0));
+        assert!(
+            cs.note_thought_cut(true, 16_384, 131_072),
+            "8k -> 16k consecutive pure-thought cuts (24,576 >= 24,576) MUST evict before wasting a 32k call"
+        );
+        assert_eq!((cs.thought_tokens, cs.thought_evictions), (24_576, 1));
+    }
+
+    #[test]
+    fn non_thought_cuts_step_to_16k_on_cut_one_double_cleanly_and_snap_back_to_8k() {
         let dir =
             std::env::temp_dir().join(format!("omx-non-thought-cut-{}", uuid::Uuid::new_v4()));
         write_providers(
@@ -2884,33 +2318,33 @@ mod tests {
         .unwrap();
         assert_eq!(
             (ep.max_tokens, ep.reply_room, ep.reply_ceiling),
-            (4_096, 16_384, 131_072)
+            (8_192, 16_384, 131_072)
         );
         let mut cs = CutState::default();
-        // Cut #1 (Lost/Unseen/Text): jumps directly 4,096 -> 16,384 (raise = 2) with stalled = 0.
+        // Cut #1 (Lost/Unseen/Text): steps cleanly 8,192 -> 16,384 (raise = 1) with stalled = 0.
         cs.on_cut();
         cs.cuts = 1;
-        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(2));
+        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(1));
         assert_eq!(
             (ep.raised_limit(1_000, cs.raise), ep.reply_room(1_000), cs.stalled),
             (16_384, 16_384, 0)
         );
-        // Cut #2 (at 16,384 room): floor=16,384 -> doubles cleanly to 32,768 (raise = 3).
+        // Cut #2 (at 16,384 room): floor=16,384 -> doubles cleanly to 32,768 (raise = 2).
         cs.on_cut();
         cs.floor = 16_384;
         cs.cuts = 2;
-        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(3));
+        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(2));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
-        // Cut #3: doubles cleanly to 65,536 (raise = 4), uncapped by THOUGHT_MAX_ASK.
+        // Cut #3: doubles cleanly to 65,536 (raise = 3), uncapped by THOUGHT_MAX_ASK.
         cs.on_cut();
         cs.cuts = 3;
-        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(4));
+        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(3));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (65_536, 0));
-        // Uncut turn immediately snaps back to 4,096 without ratcheting base_raise.
+        // Uncut turn immediately snaps back to 8,192 without ratcheting base_raise.
         cs.on_uncut(ep.keeps_base_ask());
         assert_eq!(
             (cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)),
-            (0, 0, 4_096)
+            (0, 0, 8_192)
         );
         let _ = std::fs::remove_dir_all(dir);
     }

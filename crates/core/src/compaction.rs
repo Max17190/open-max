@@ -1,12 +1,12 @@
 //! Context-window compaction and Monotonic Two-Tier EOQ Epoch Ledger.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering::Relaxed, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
-use crate::client::{ChatClient, CompletionResult, TRUNCATED};
+use crate::client::{ChatClient, CompletionResult, StreamDelta, Usage, TRUNCATED};
 use crate::hooks::Hooks;
 use crate::notes::report_hook_failures;
 use crate::providers::{ActiveEndpoint, DEFAULT_CACHE_RATIO};
@@ -27,11 +27,10 @@ pub(crate) const TIER1_TOKEN_CAP: usize = 8_000;
 pub(crate) const MAX_DIGEST_SNIPPET_BYTES: usize = 120;
 pub(crate) const KEEP_RECENT_TOKENS: usize = 20_000;
 pub const IMAGE_BYTES: usize = 16 << 20;
-const EOQ_SMALL_FLOOR_MIN: usize = 16_384;
 const EOQ_TIER_HEADROOM: usize = 24_000;
 const PROJECTION_TIMEOUT: Duration = Duration::from_millis(400);
-const MAX_MILESTONE_BYTES: usize = 4_096;
-const MAX_DIGEST_PATHS_FRESH: usize = 8;
+const MAX_MILESTONE_BYTES: usize = 6_144;
+const MAX_EPOCH_SUMMARY_BYTES: usize = 3_000;
 const MAX_DIGEST_PATHS: usize = 12;
 const MAX_DIGEST_TOOLS: usize = 16;
 const MAX_DIGEST_PATH_BYTES: usize = 256;
@@ -44,34 +43,39 @@ const PRUNE_TARGET_PCT: usize = 70;
 const COMPACTION_TOKENS_FLOOR: usize = 20_000;
 const COMPACTION_KEEP_FLOOR: usize = 4_000;
 const DIGEST_NOTE_ALLOWANCE_TOKENS: usize = 2_000;
-const MIN_TOKEN_FACTOR: f64 = 0.5;
 const MAX_TOKEN_FACTOR: f64 = 4.0;
 pub(crate) const NOTES_ASK: &str = "[context note: everything above this message except the original request and the newest exchanges is about to be removed from the conversation to keep requests small. The newest exchanges stay as they are and every edit you made stays on disk, so write the notes you will continue from with only what neither of them shows. Reply with the notes alone: plain text, no tool call (a call in this reply does not run), under 4,000 bytes in all: anything past 4,000 bytes is cut off and lost, so keep every part short. Use five labeled parts. Changed: each file you changed, with one line on what is already done in it. Decisions: what you decided and why. Failed: what you tried that did not work, and why. Check: the exact command that checks the work, and its last result. Open: what the task still requires that is not done yet, with any instruction the user gave after the original request. Copy paths, file/line anchors, exact numbers, memory addresses, byte offsets, coordinates, formulas, verification commands, and error text verbatim. If a context note appears above, carry forward what still holds.]";
 const NOTES_ONLY: &str = "[Your reply made a tool call, which did not run: no tool runs for this reply. Reply with the notes alone, in plain text.]";
-type Est<'a> = &'a dyn Fn(&ChatMessage) -> usize;
-fn sum_tok(ms: &[ChatMessage], est: Est<'_>) -> usize {
+type Msg = ChatMessage;
+type Ctx<'a> = CompactionCtx<'a>;
+type Spend = RequestSpend;
+type Res<T = usize> = Result<T, String>;
+type Opt<T> = Option<T>;
+type Est<'a> = &'a dyn Fn(&Msg) -> usize;
+type Notes = (String, bool);
+type FileEnt = (SystemTime, String, u64);
+type Metrics = (usize, usize, usize, usize, usize);
+fn sum_tok(ms: &[Msg], est: Est<'_>) -> usize {
     ms.iter().map(est).sum()
 }
-fn real_tok(ms: &[ChatMessage], f: f64, est: Est<'_>) -> usize {
+fn real_tok(ms: &[Msg], f: f64, est: Est<'_>) -> usize {
     to_real(sum_tok(ms, est), f)
 }
 pub(crate) fn git_cmd(root: &Path, args: &[&str]) -> std::process::Command {
-    let mut c = std::process::Command::new("git");
+    use std::process::{Command, Stdio};
+    let mut c = Command::new("git");
     c.current_dir(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "core.fsmonitor=false", "-c", "gc.auto=0"])
-        .args(["-c", "core.quotepath=false"])
+        .envs([("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")])
+        .args(["-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "core.quotepath=false"])
         .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
     c
 }
 fn omitted_clause(n: usize) -> String {
-    if n == 0 {
-        String::new()
-    } else {
-        format!("(earlier requests not shown: {n}; the archive has every one) ")
+    match n {
+        0 => String::new(),
+        _ => format!("(earlier requests not shown: {n}; the archive has every one) "),
     }
 }
 pub(crate) fn take_note_bytes(s: &str, max: usize) -> &str {
@@ -94,28 +98,16 @@ impl CompactionDigest {
         if msg.role == "user" {
             let Some(c) = msg.content.as_deref() else { return };
             let t = c.trim();
-            if t.is_empty() || is_compaction_digest(msg) {
-                return;
-            }
-            if msg.effort.is_some() {
-                self.prompts.push(c.into());
-            }
+            if t.is_empty() || is_compaction_digest(msg) { return; }
+            if msg.effort.is_some() { self.prompts.push(c.into()); }
             let s = take_note_bytes(t, MAX_DIGEST_SNIPPET_BYTES);
-            if self.user_snippets.len() < 4 && !self.user_snippets.iter().any(|x| x == s) {
-                self.user_snippets.push(s.into());
-            }
+            if self.user_snippets.len() < 4 && !self.user_snippets.iter().any(|x| x == s) { self.user_snippets.push(s.into()); }
         } else if msg.role == "assistant" {
             for c in msg.tool_calls.iter().flatten() {
                 let n = &c.function.name;
-                if !n.is_empty() && n.len() <= MAX_DIGEST_TOOL_BYTES {
-                    self.tools.insert(n.clone());
-                }
-                let ok = serde_json::from_str::<Value>(&c.function.arguments).ok();
-                let p = ok.as_ref().and_then(|v| v["path"].as_str());
-                if let Some(p) = p.filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES) {
-                    if self.paths.len() < MAX_DIGEST_PATHS_FRESH && !self.paths.iter().any(|x| x == p) {
-                        self.paths.push(p.into());
-                    }
+                if !n.is_empty() && n.len() <= MAX_DIGEST_TOOL_BYTES { self.tools.insert(n.clone()); }
+                if let Some(p) = serde_json::from_str::<Value>(&c.function.arguments).ok().as_ref().and_then(|v| v["path"].as_str()).filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES) {
+                    if self.paths.len() < 8 && !self.paths.iter().any(|x| x == p) { self.paths.push(p.into()); }
                 }
             }
         }
@@ -123,38 +115,29 @@ impl CompactionDigest {
     fn absorb_prior(&mut self, prior: &CompactionRecord) {
         self.prompts.splice(0..0, prior.prompts.iter().cloned());
         self.prompts_omitted = prior.prompts_omitted;
-        for t in &prior.tools {
-            if t.len() <= MAX_DIGEST_TOOL_BYTES && self.tools.len() < MAX_DIGEST_TOOLS {
-                self.tools.insert(t.clone());
-            }
+        for t in prior.tools.iter().filter(|t| t.len() <= MAX_DIGEST_TOOL_BYTES) {
+            if self.tools.len() < MAX_DIGEST_TOOLS { self.tools.insert(t.clone()); }
         }
-        for p in &prior.paths {
-            let ok = p.len() <= MAX_DIGEST_PATH_BYTES && self.paths.len() < MAX_DIGEST_PATHS;
-            if ok && !self.paths.iter().any(|x| x == p) {
-                self.paths.push(p.clone());
-            }
+        for p in prior.paths.iter().filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES) {
+            if self.paths.len() < MAX_DIGEST_PATHS && !self.paths.iter().any(|x| x == p) { self.paths.push(p.clone()); }
         }
     }
     fn shown_prompts(&self) -> (Vec<String>, usize) {
-        let total: usize = self.prompts.iter().map(|p| p.len() + 3).sum();
-        let om_len = if self.prompts_omitted == 0 && total <= MAX_DIGEST_PROMPT_BYTES {
-            0
-        } else {
-            omitted_clause(usize::MAX).len()
-        };
-        let cap = MAX_DIGEST_PROMPT_BYTES - om_len;
+        let tot: usize = self.prompts.iter().map(|p| p.len() + 3).sum();
+        let fit = self.prompts_omitted == 0 && tot <= MAX_DIGEST_PROMPT_BYTES;
+        let cap = MAX_DIGEST_PROMPT_BYTES - usize::from(!fit) * omitted_clause(usize::MAX).len();
         let (mut room, mut shown) = (cap, Vec::new());
         for p in self.prompts.iter().rev() {
             if p.len() + 3 <= room {
                 room -= p.len() + 3;
                 shown.push(p.clone());
-            } else {
-                if shown.is_empty() {
-                    let mk = " [cut short; the archive has it whole]";
-                    shown.push(format!("{}{mk}", take_note_bytes(p, cap - 3 - mk.len())));
-                }
-                break;
+                continue;
             }
+            if shown.is_empty() {
+                let mk = " [cut short; the archive has it whole]";
+                shown.push(format!("{}{mk}", take_note_bytes(p, cap - 3 - mk.len())));
+            }
+            break;
         }
         let om = self.prompts_omitted + self.prompts.len() - shown.len();
         shown.reverse();
@@ -165,11 +148,12 @@ impl CompactionDigest {
         if s.is_empty() {
             return 0;
         }
-        PROMPTS_LABEL.len() + omitted_clause(om).len() + s.iter().map(|p| p.len() + 3).sum::<usize>()
+        let n: usize = s.iter().map(|p| p.len() + 3).sum();
+        PROMPTS_LABEL.len() + omitted_clause(om).len() + n
     }
-    fn format(&self, summary: Option<&str>, archive: Option<&str>) -> String {
-        let n = self.message_count;
-        let mut p = vec![format!("{DIGEST_PREFIX} {n} earlier messages were compacted.")];
+    fn format(&self, summary: Opt<&str>, archive: Opt<&str>) -> String {
+        let (n, pre) = (self.message_count, DIGEST_PREFIX);
+        let mut p = vec![format!("{pre} {n} earlier messages were compacted.")];
         if let Some(s) = summary {
             p.push(format!("Summary: {s}"));
         } else if !self.tools.is_empty() {
@@ -181,14 +165,16 @@ impl CompactionDigest {
         }
         let (pr, om) = self.shown_prompts();
         if !pr.is_empty() {
-            let om = omitted_clause(om);
-            p.push(format!("{PROMPTS_LABEL}{om}{}.", pr.join(" | ")));
+            let (lbl, om, j) = (PROMPTS_LABEL, omitted_clause(om), pr.join(" | "));
+            p.push(format!("{lbl}{om}{j}."));
         }
         if summary.is_none() && !self.user_snippets.is_empty() {
-            p.push(format!("Earlier goals: {}.", self.user_snippets.join(" | ")));
+            let g = self.user_snippets.join(" | ");
+            p.push(format!("Earlier goals: {g}."));
         }
         if let Some(a) = archive {
-            p.push(format!("Full dropped messages: {a} (use openmax --recall or targeted bash to inspect)."));
+            let h = "use openmax --recall or targeted bash to inspect";
+            p.push(format!("Full dropped messages: {a} ({h})."));
         }
         p.push("The messages after this note are unchanged and continue from it. The removed messages are out of the conversation, but every edit you made is on disk as you left it: the files are the truth. Before you edit a file, look at its current state (in a project under version control, its status and its diff against where the work began show every change so far; otherwise open the file again), and do not redo work already there.".into());
         p.join(" ")
@@ -207,50 +193,52 @@ impl CompactionDigest {
         }
     }
 }
-pub(crate) fn notes_messages(client: &ChatClient, sent: &[ChatMessage]) -> Vec<ChatMessage> {
+pub(crate) fn notes_messages(client: &ChatClient, sent: &[Msg]) -> Vec<Msg> {
     let mut m = sent.to_vec();
-    m.push(ChatMessage { effort: Some(client.effort_stamp()), ..ChatMessage::user(NOTES_ASK) });
+    let effort = Some(client.effort_stamp());
+    m.push(Msg { effort, ..Msg::user(NOTES_ASK) });
     m
 }
-async fn summarize_compaction(
-    ctx: &CompactionCtx<'_>,
-    sent: &[ChatMessage],
-    first: &mut bool,
-    spend: &mut RequestSpend,
-) -> Result<(String, bool), String> {
-    let (low, mut msgs) = ctx
-        .client
-        .low_effort_notes(sent)
-        .map_or_else(|| (None, notes_messages(ctx.client, sent)), |(c, m)| (Some(c), m));
-    let nc = low.as_ref().unwrap_or(ctx.client);
-    let est = to_real(sum_tok(&msgs, ctx.estimate) + request_overhead(ctx.schemas), ctx.factor);
-    if !spend.admits(est) {
+async fn ask_notes(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spend) -> Opt<Notes> {
+    match summarize_compaction(c, s, f, sp).await {
+        Ok(notes) => Some(notes),
+        Err(reason) => {
+            if !c.cancelled.is_cancelled() {
+                c.core.send_agent(c.session_id, AgentEvent::CompactionSkipped { reason });
+            }
+            None
+        }
+    }
+}
+async fn summarize_compaction(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spend) -> Res<Notes> {
+    let (low, mut msgs) = match c.client.low_effort_notes(s) {
+        Some((cl, m)) => (Some(cl), m),
+        None => (None, notes_messages(c.client, s)),
+    };
+    let (nc, core, sid) = (low.as_ref().unwrap_or(c.client), c.core, c.session_id);
+    let tok = sum_tok(&msgs, c.estimate) + request_overhead(c.schemas);
+    let est = to_real(tok, c.factor);
+    if !sp.admits(est) {
         return Err("the notes request would pass the turn's token ceiling".into());
     }
-    let (mut lim, mut again) = (spend.cap_reply(nc.reply_reserve), true);
+    let (mut lim, mut again) = (sp.cap_reply(nc.reply_reserve), true);
     let (res, body) = loop {
         let mut us = Vec::new();
-        let out = nc
-            .stream_chat(&msgs, lim, ctx.schemas, ctx.cancelled.clone(), |d| {
-                if let crate::client::StreamDelta::Usage(u) = d {
-                    us.push(u);
-                }
-            })
-            .await;
-        for u in us {
-            spend.charge(ctx.core, ctx.session_id, u);
-        }
-        let r = match out {
-            Ok(r) => r,
-            Err(e) => {
-                spend.tokens = spend.tokens.saturating_add(est + lim);
-                return Err(format!("the notes request failed: {}", crate::text::one_line(&e)));
+        let on = |d| {
+            if let StreamDelta::Usage(u) = d {
+                us.push(u);
             }
         };
-        spend.record(ctx.core, ctx.session_id, est, &r);
-        let can = again && !ctx.cancelled.is_cancelled() && spend.admits(est);
-        if !r.tool_calls.is_empty() && can && *first {
-            (lim, again, *first) = (spend.cap_reply(lim), false, false);
+        let out = nc.stream_chat(&msgs, lim, c.schemas, c.cancelled.clone(), on).await;
+        us.into_iter().for_each(|u| sp.charge(core, sid, u));
+        let r = out.map_err(|e| {
+            sp.tokens = sp.tokens.saturating_add(est + lim);
+            format!("the notes request failed: {}", crate::text::one_line(&e))
+        })?;
+        sp.record(core, sid, est, &r);
+        let can = again && !c.cancelled.is_cancelled() && sp.admits(est);
+        if !r.tool_calls.is_empty() && can && *f {
+            (lim, again, *f) = (sp.cap_reply(lim), false, false);
             if let Some(a) = msgs.last_mut() {
                 a.content = Some(format!("{NOTES_ASK}\n\n{NOTES_ONLY}"));
             }
@@ -258,75 +246,79 @@ async fn summarize_compaction(
         }
         let body = crate::client::strip_leading_think(&r.content).unwrap_or_else(|| r.content.clone());
         let cap = (lim * 2).min(nc.reply_bounds.0).min(nc.reply_bounds.1.saturating_sub(1024 + est));
-        let room = spend.cap_reply(cap);
-        if r.finish_reason == "length" && body.trim().is_empty() && again && room > lim && spend.admits(est) {
+        let (room, empty) = (sp.cap_reply(cap), body.trim().is_empty());
+        if r.finish_reason == "length" && empty && can && room > lim {
             (lim, again) = (room, false);
             continue;
         }
         break (r, body);
     };
-    if matches!(res.finish_reason.as_str(), TRUNCATED | "cancelled") {
-        return Err(format!("the notes reply ended {}", res.finish_reason));
+    let fr = &res.finish_reason;
+    if matches!(fr.as_str(), TRUNCATED | "cancelled") {
+        return Err(format!("the notes reply ended {fr}"));
     }
-    let cut = res.finish_reason == "length";
+    let (cut, no_calls) = (fr == "length", res.tool_calls.is_empty());
     let mut sum = body;
-    if sum.trim().is_empty() && !cut && res.tool_calls.is_empty() {
+    if sum.trim().is_empty() && !cut && no_calls {
         sum = res.reasoning_content.or(res.reasoning).unwrap_or_default();
     }
     let sum = sum.trim().replace('\r', "");
-    if sum.is_empty() || !res.tool_calls.is_empty() {
-        let why = if res.tool_calls.is_empty() { "had no text" } else { "made a call" };
-        return Err(format!("the notes reply {why} (finish_reason {})", res.finish_reason));
+    if sum.is_empty() || !no_calls {
+        let why = ["made a call", "had no text"][usize::from(no_calls)];
+        return Err(format!("the notes reply {why} (finish_reason {fr})"));
     }
     Ok((sum, cut))
 }
 fn cap_notes(summary: &str, cut: bool, cap: usize) -> String {
-    let room = cap.saturating_sub(if cut { NOTES_CUT_MARK.len() } else { 0 });
-    let mut out = if summary.len() > room {
-        let tail = summary
-            .match_indices('\n')
-            .map(|(i, _)| &summary[i + 1..])
-            .rfind(|s| opens_open_part(s))
-            .filter(|t| t.len() <= room / 4)
-            .unwrap_or("");
-        let r = room - tail.len() - if tail.is_empty() { 0 } else { "…\n".len() };
-        let head = take_note_bytes(summary, r);
-        let end = head.rfind('\n').filter(|&i| i >= r / 2).unwrap_or(head.len());
-        let hs = format!("{}…", head[..end].trim_end());
-        if tail.is_empty() { hs } else { format!("{hs}\n{tail}") }
-    } else {
-        summary.into()
-    };
-    if cut {
-        out.push_str(NOTES_CUT_MARK);
+    let room = cap.saturating_sub(usize::from(cut) * NOTES_CUT_MARK.len());
+    let suf = ["", NOTES_CUT_MARK][usize::from(cut)];
+    if summary.len() <= room {
+        return format!("{summary}{suf}");
     }
-    out
+    let mut nl = summary.match_indices('\n').map(|(i, _)| &summary[i + 1..]);
+    let tail = nl.rfind(|s| opens_open_part(s)).filter(|t| t.len() <= room / 4).unwrap_or("");
+    let r = room - tail.len() - usize::from(!tail.is_empty()) * "…\n".len();
+    let head = take_note_bytes(summary, r);
+    let end = head.rfind('\n').filter(|&i| i >= r / 2).unwrap_or(head.len());
+    let sep = ["", "\n"][usize::from(!tail.is_empty())];
+    format!("{}…{sep}{tail}{suf}", head[..end].trim_end())
 }
 fn opens_open_part(line: &str) -> bool {
     let l = line.trim_start_matches(|c: char| !c.is_alphanumeric());
-    ["open", "unresolved"]
-        .iter()
-        .any(|k| l.get(..k.len()).is_some_and(|w| w.eq_ignore_ascii_case(k)) && !l[k.len()..].starts_with(char::is_alphanumeric))
+    let hit = |k: &&str| {
+        let eq = l.get(..k.len()).is_some_and(|w| w.eq_ignore_ascii_case(k));
+        eq && !l[k.len()..].starts_with(char::is_alphanumeric)
+    };
+    ["open", "unresolved"].iter().any(hit)
+}
+fn user_has(m: &ChatMessage, p: &str) -> bool {
+    m.role == "user" && m.content.as_deref().is_some_and(|c| c.starts_with(p))
 }
 pub(crate) fn is_digest_message(m: &ChatMessage) -> bool {
-    m.role == "user" && m.content.as_deref().is_some_and(|c| c.starts_with(DIGEST_PREFIX))
+    user_has(m, DIGEST_PREFIX)
 }
 pub(crate) fn is_milestone_message(m: &ChatMessage) -> bool {
-    m.role == "user" && m.content.as_deref().is_some_and(|c| c.starts_with(MILESTONE_PREFIX))
+    user_has(m, MILESTONE_PREFIX)
 }
 pub fn is_compaction_digest(m: &ChatMessage) -> bool {
     is_digest_message(m) || is_milestone_message(m)
 }
 pub fn is_obs_prune_stub(m: &ChatMessage) -> bool {
     let f = |c: &str| {
-        (c.starts_with('[') && c.contains(" output elided (~") && c.ends_with(" to save context; re-run if needed]"))
-            || (c.starts_with("[read_file ") && c.contains(" elided (~") && c.ends_with("; re-read if needed]"))
+        let a = c.starts_with('[') && c.contains(" output elided (~");
+        let b = c.starts_with("[read_file ") && c.contains(" elided (~");
+        (a && c.ends_with(" to save context; re-run if needed]"))
+            || (b && c.ends_with("; re-read if needed]"))
     };
     m.role == "tool" && m.content.as_deref().is_some_and(f)
 }
 fn is_truncation_only_note(m: &ChatMessage) -> bool {
-    let tail = |r: &str| r.trim_start_matches(|c: char| c == ' ' || c.is_ascii_digit()).starts_with("older tool outputs were shortened in place");
-    is_digest_message(m) && m.content.as_deref().and_then(|c| c.strip_prefix(DIGEST_PREFIX)).is_some_and(tail)
+    let tail = |r: &str| {
+        let s = r.trim_start_matches(|c: char| c == ' ' || c.is_ascii_digit());
+        s.starts_with("older tool outputs were shortened in place")
+    };
+    let rest = m.content.as_deref().and_then(|c| c.strip_prefix(DIGEST_PREFIX));
+    is_digest_message(m) && rest.is_some_and(tail)
 }
 pub(crate) struct RequestSpend {
     tokens: usize,
@@ -338,7 +330,8 @@ impl RequestSpend {
         Self { tokens: 0, limit, output_limit: None }
     }
     pub(crate) fn for_settings(s: &crate::config::Settings) -> Self {
-        Self { tokens: 0, limit: s.max_agent_tokens, output_limit: s.max_agent_output_tokens.clone() }
+        let output_limit = s.max_agent_output_tokens.clone();
+        Self { tokens: 0, limit: s.max_agent_tokens, output_limit }
     }
     pub(crate) fn admits_output(&self) -> bool {
         self.output_limit.as_ref().is_none_or(|(c, s)| s.load(Relaxed) < *c)
@@ -359,29 +352,25 @@ impl RequestSpend {
             return self.charge(core, sid, u);
         }
         let args = r.tool_calls.iter().fold(0, |a, c| a + c.function.arguments.len());
-        let rn = r.reasoning_content.as_ref().map_or(0, String::len) + r.reasoning.as_ref().map_or(0, String::len);
-        let out = estimate_tokens(r.content.len() + rn + args);
+        let len = |o: &Opt<String>| o.as_ref().map_or(0, String::len);
+        let out = estimate_tokens(r.content.len() + len(&r.reasoning_content) + len(&r.reasoning) + args);
         self.tokens = self.tokens.saturating_add(est.saturating_add(out));
         self.add_out(out);
     }
-    pub(crate) fn charge(&mut self, core: &Core, sid: &str, u: crate::client::Usage) {
+    pub(crate) fn charge(&mut self, core: &Core, sid: &str, u: Usage) {
+        let (pt, ct, cc) = (u.prompt_tokens, u.output_tokens, u.cached_tokens);
         let tu = sessions::TokenUsage {
             ts: sessions::unix_now(),
-            prompt_tokens: u.prompt_tokens,
-            completion_tokens: u.output_tokens,
-            cached_tokens: u.cached_tokens,
+            prompt_tokens: pt,
+            completion_tokens: ct,
+            cached_tokens: cc,
             cache_write_tokens: u.cache_write_tokens,
         };
         sessions::append_usage(core, sid, &tu);
-        let ev = AgentEvent::Usage {
-            prompt_tokens: u.prompt_tokens,
-            completion_tokens: u.output_tokens,
-            cached_tokens: u.cached_tokens,
-        };
+        let ev = AgentEvent::Usage { prompt_tokens: pt, completion_tokens: ct, cached_tokens: cc };
         core.send_agent(sid, ev);
-        let tot = u.prompt_tokens.saturating_add(u.output_tokens) as usize;
-        self.tokens = self.tokens.saturating_add(tot);
-        self.add_out(u.output_tokens as usize);
+        self.tokens = self.tokens.saturating_add(pt.saturating_add(ct) as usize);
+        self.add_out(ct as usize);
     }
 }
 
@@ -400,145 +389,131 @@ pub(crate) struct CompactionCtx<'a> {
     pub(crate) waited: bool,
 }
 
-async fn trailing_note(ctx: &CompactionCtx<'_>) -> Option<Arc<str>> {
-    let ss = ctx.core.sessions.lock().await;
-    ss.get(ctx.session_id).and_then(|d| d.trailing_note.clone())
+async fn trailing_note(ctx: &Ctx<'_>) -> Opt<Arc<str>> {
+    ctx.core.sessions.lock().await.get(ctx.session_id).and_then(|d| d.trailing_note.clone())
 }
 async fn commit_compacted(
-    ctx: &CompactionCtx<'_>,
-    msgs: &mut Vec<ChatMessage>,
-    cand: Vec<ChatMessage>,
-    arch: &[ChatMessage],
+    ctx: &Ctx<'_>,
+    msgs: &mut Vec<Msg>,
+    cand: Vec<Msg>,
+    arch: &[Msg],
     rec: &CompactionRecord,
     head: usize,
-    emit: Option<(usize, usize)>,
-) -> Result<usize, String> {
-    sessions::commit_compaction(ctx.core, ctx.session_id, &cand, arch, Some(rec), msgs.len(), head)?;
-    if let Some(d) = ctx.core.sessions.lock().await.get_mut(ctx.session_id) {
+    emit: Opt<(usize, usize)>,
+) -> Res {
+    let (core, sid) = (ctx.core, ctx.session_id);
+    sessions::commit_compaction(core, sid, &cand, arch, Some(rec), msgs.len(), head)?;
+    if let Some(d) = core.sessions.lock().await.get_mut(sid) {
         d.persisted_count = cand.len();
     }
     *msgs = cand;
     if let Some((before, st)) = emit {
-        let ev = AgentEvent::Compacted {
-            tokens_before: to_real(before, ctx.factor),
-            tokens_after: to_real(st + sum_tok(msgs, ctx.estimate), ctx.factor),
-            compacted_messages: rec.message_count,
-        };
-        ctx.core.send_agent(ctx.session_id, ev);
+        let tokens_before = to_real(before, ctx.factor);
+        let tokens_after = to_real(st + sum_tok(msgs, ctx.estimate), ctx.factor);
+        let ev = AgentEvent::Compacted { tokens_before, tokens_after, compacted_messages: rec.message_count };
+        core.send_agent(sid, ev);
     }
     if let Ok(v) = serde_json::to_value(rec) {
-        let fs = ctx.hooks.compaction(ctx.session_id, ctx.project_root, &v, ctx.cancelled).await;
-        report_hook_failures(ctx.core, ctx.session_id, fs);
+        let fs = ctx.hooks.compaction(sid, ctx.project_root, &v, ctx.cancelled).await;
+        report_hook_failures(core, sid, fs);
     }
     Ok(rec.message_count)
 }
-async fn flush_resume(ctx: &CompactionCtx<'_>, msgs: &[ChatMessage]) -> Result<(), String> {
-    let dirty = async || {
-        let ss = ctx.core.sessions.lock().await;
-        ss.get(ctx.session_id).is_some_and(|d| !d.deferred_resume_edits.is_empty())
-    };
-    if dirty().await && (!save_messages(ctx.core, ctx.session_id, msgs, true).await || dirty().await) {
-        return Err("compaction refused: the session transcript or its replay boundaries could not be saved".into());
+async fn flush_resume(ctx: &Ctx<'_>, msgs: &[Msg]) -> Res<()> {
+    let (core, sid) = (ctx.core, ctx.session_id);
+    let dirty = async || core.sessions.lock().await.get(sid).is_some_and(|d| !d.deferred_resume_edits.is_empty());
+    if dirty().await && (!save_messages(core, sid, msgs, true).await || dirty().await) {
+        let msg = "compaction refused: the session transcript or its replay boundaries could not be saved";
+        return Err(msg.into());
     }
     Ok(())
 }
 pub(crate) async fn compact_messages(
-    ctx: &CompactionCtx<'_>,
-    msgs: &mut Vec<ChatMessage>,
-    trigger: usize,
+    ctx: &Ctx<'_>,
+    msgs: &mut Vec<Msg>,
+    trig: usize,
     budget: usize,
-    schema_tok: usize,
+    st: usize,
     force: bool,
     spend: &mut RequestSpend,
-) -> Result<usize, String> {
-    let total = schema_tok + sum_tok(msgs, ctx.estimate);
-    if (!force && total <= trigger) || schemas_exceed_budget(trigger, schema_tok) {
+) -> Res {
+    let (core, sid, est) = (ctx.core, ctx.session_id, ctx.estimate);
+    let total = st + sum_tok(msgs, est);
+    if (!force && total <= trig) || schemas_exceed_budget(trig, st) {
         return Ok(0);
     }
-    if let Some(r) = sessions::index_diagnostic(ctx.core) {
+    if let Some(r) = sessions::index_diagnostic(core) {
         return Err(format!("compaction refused: {r}"));
     }
     let (slot, note) = (pinned_head(msgs), trailing_note(ctx).await);
-    let room = note.as_deref().map_or(0, |n| estimate_tokens(crate::prompt::NOTE_SEPARATOR.len() + n.len()));
-    if !force && schemas_exceed_budget(trigger, schema_tok + room) {
+    let sep = crate::prompt::NOTE_SEPARATOR.len();
+    let room = note.as_deref().map_or(0, |n| estimate_tokens(sep + n.len()));
+    if !force && schemas_exceed_budget(trig, st + room) {
         return Ok(0);
     }
-    let prior = sessions::last_compaction(ctx.core, ctx.session_id);
+    let prior = sessions::last_compaction(core, sid);
+    let cap = |xs: &[String], n, c| {
+        xs.iter().filter(|f| f.len() <= c).map(|f| f.len() + 2).sum::<usize>().min(n * (c + 2))
+    };
     let prior_b = prior.as_ref().map_or(MAX_SUMMARY_BYTES, |p| {
-        let cap = |xs: &[String], n, c| {
-            xs.iter().filter(|f| f.len() <= c).map(|f| f.len() + 2).sum::<usize>().min(n * (c + 2))
-        };
-        let pr = if p.prompts.is_empty() {
-            0
-        } else {
-            p.prompts.iter().map(|s| s.len() + 3).sum::<usize>().min(MAX_DIGEST_PROMPT_BYTES) + PROMPTS_LABEL.len()
-        };
+        let pr_sum: usize = p.prompts.iter().map(|s| s.len() + 3).sum();
+        let pr_len = pr_sum.min(MAX_DIGEST_PROMPT_BYTES) + PROMPTS_LABEL.len();
+        let pr = usize::from(!p.prompts.is_empty()) * pr_len;
         cap(&p.paths, MAX_DIGEST_PATHS, MAX_DIGEST_PATH_BYTES)
             + cap(&p.tools, MAX_DIGEST_TOOLS, MAX_DIGEST_TOOL_BYTES).max(MAX_SUMMARY_BYTES)
             + pr
     });
-    let arch_disp = sessions::archive_display(ctx.core, ctx.session_id);
-    let growth = estimate_tokens(arch_disp.len() + prior_b + 100);
+    let arch_disp = sessions::archive_display(core, sid);
+    let g = estimate_tokens(arch_disp.len() + prior_b + 100);
     let mut cand = msgs.clone();
-    let Some(mut d) = prune_transcript(&mut cand, trigger, ctx.keep, schema_tok + room, total + room, growth, ctx.estimate) else {
+    let Some(mut d) = prune_transcript(&mut cand, trig, ctx.keep, st + room, total + room, g, est) else {
         return Ok(0);
     };
     flush_resume(ctx, msgs).await?;
     let mut first = !ctx.waited && total <= budget;
-    let sent = if total <= budget { &msgs[..] } else { &msgs[..slot + d.message_count] };
-    let sum = match summarize_compaction(ctx, sent, &mut first, spend).await {
-        Ok(notes) => Some(notes),
-        Err(reason) => {
-            if !ctx.cancelled.is_cancelled() {
-                ctx.core.send_agent(ctx.session_id, AgentEvent::CompactionSkipped { reason });
-            }
-            if !force && (first || (ctx.cancelled.is_cancelled() && total <= budget)) {
-                return Ok(0);
-            }
-            None
-        }
-    };
-    if let Some(p) = &prior {
-        d.absorb_prior(p);
+    let end = [slot + d.message_count, msgs.len()][usize::from(total <= budget)];
+    let sum = ask_notes(ctx, &msgs[..end], &mut first, spend).await;
+    if sum.is_none() && !force && (first || (ctx.cancelled.is_cancelled() && total <= budget)) {
+        return Ok(0);
     }
+    prior.as_ref().into_iter().for_each(|p| d.absorb_prior(p));
     let cap = MAX_SUMMARY_BYTES.saturating_sub(d.prompts_room());
     let sum = sum.map(|(n, cut)| cap_notes(&n, cut, cap));
     let text = d.format(sum.as_deref(), Some(&arch_disp));
-    if cand.get(slot).is_some_and(is_digest_message) {
-        cand[slot] = ChatMessage::note(text.clone());
+    if let Some(m) = cand.get_mut(slot).filter(|m| is_digest_message(m)) {
+        *m = Msg::note(text.clone());
     }
     crate::notes::store_note(&mut cand, note.as_deref());
-    let rec = d.to_record(text);
-    let emit = (!force).then_some((total, schema_tok));
-    commit_compacted(ctx, msgs, cand, &d.dropped, &rec, slot, emit).await
+    let (rec, em) = (d.to_record(text), (!force).then_some((total, st)));
+    commit_compacted(ctx, msgs, cand, &d.dropped, &rec, slot, em).await
 }
 
 // === Bet 1: Monotonic Two-Tier EOQ Epoch Ledger & Deterministic WorkspaceProjection ===
 
-pub(crate) fn tier1_end(msgs: &[ChatMessage], head: usize) -> usize {
+pub(crate) fn tier1_end(msgs: &[Msg], head: usize) -> usize {
     let mut i = head.min(msgs.len());
     while msgs.get(i).is_some_and(is_milestone_message) {
         i += 1;
     }
     i
 }
-fn t1_end(msgs: &[ChatMessage]) -> usize {
+fn t1_end(msgs: &[Msg]) -> usize {
     tier1_end(msgs, pinned_head(msgs).min(msgs.len()))
 }
-fn epoch_tail(ms: &[ChatMessage], t1: usize, f: f64, est: Est<'_>) -> usize {
+pub(crate) fn epoch_tail(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
     tier2_tail_start(ms, t1, EPOCH_KEEP_EXCHANGES, EPOCH_KEEP_MIN_TOKENS, f, est)
 }
-pub(crate) fn tier2_tail_start(ms: &[ChatMessage], t1: usize, keep: usize, min: usize, f: f64, est: Est<'_>) -> usize {
-    if keep == 0 {
+pub(crate) fn tier2_tail_start(ms: &[Msg], t1: usize, k: usize, m: usize, f: f64, e: Est<'_>) -> usize {
+    if k == 0 {
         return ms.len();
     }
     let t1 = t1.min(ms.len());
     let mut idx = (t1..ms.len()).rev().filter(|&i| ms[i].role == "assistant");
-    let Some(mut at) = idx.nth(keep - 1) else { return t1 };
-    let max_t = real_tok(&ms[t1..], f, est) / 2;
-    let (floor, mut tail) = (min.min(max_t), sum_tok(&ms[at..], est));
+    let Some(mut at) = idx.nth(k - 1) else { return t1 };
+    let max_t = real_tok(&ms[t1..], f, e) / 2;
+    let (floor, mut tail) = (m.min(max_t), sum_tok(&ms[at..], e));
     while let Some(p) = idx.next().filter(|&p| p > t1 && to_real(tail, f) < floor) {
-        let next = tail + sum_tok(&ms[p..at], est);
+        let next = tail + sum_tok(&ms[p..at], e);
         if to_real(next, f) > max_t {
             break;
         }
@@ -546,107 +521,101 @@ pub(crate) fn tier2_tail_start(ms: &[ChatMessage], t1: usize, keep: usize, min: 
     }
     at
 }
-pub(crate) fn tier2_read_tokens(msgs: &[ChatMessage], t1: usize, f: f64, est: Est<'_>) -> usize {
-    let t2 = &msgs[t1.min(msgs.len())..];
+pub(crate) fn tier2_read_tokens(ms: &[Msg], t1: usize, f: f64, est: Est<'_>) -> usize {
+    let t2 = &ms[t1.min(ms.len())..];
     let mut ids = BTreeSet::new();
     for m in t2.iter().filter(|m| m.role == "assistant") {
-        for c in m.tool_calls.iter().flatten().filter(|c| c.function.name == "read_file") {
-            ids.insert(c.id.as_str());
-        }
+        let calls = m.tool_calls.iter().flatten().filter(|c| c.function.name == "read_file");
+        ids.extend(calls.map(|c| c.id.as_str()));
     }
     if ids.is_empty() {
         return 0;
     }
-    let hit = |m: &&ChatMessage| m.role == "tool" && m.tool_call_id.as_deref().is_some_and(|i| ids.contains(i));
+    let hit = |m: &&Msg| m.role == "tool" && m.tool_call_id.as_deref().is_some_and(|i| ids.contains(i));
     to_real(t2.iter().filter(hit).map(est).sum(), f)
 }
-fn eoq_cap(win: usize, la: Option<usize>, def: usize) -> usize {
+fn eoq_cap(win: usize, la: Opt<usize>, def: usize) -> usize {
     let hc = win.saturating_mul(85) / 100;
     la.filter(|&t| t > EOQ_TIER_HEADROOM).map_or(def, |t| t - EOQ_TIER_HEADROOM).min(hc)
 }
-pub(crate) fn eoq_threshold(
-    r_cw: f64,
-    r_eff: f64,
-    ema_delta: f64,
-    reads: f64,
-    window_budget: usize,
-    long_above: Option<usize>,
-) -> usize {
+pub(crate) fn eoq_threshold(r: f64, re: f64, em: f64, rd: f64, w: usize, la: Opt<usize>) -> usize {
     let fin = |v: f64, lo: f64, d: f64| if v.is_finite() { v.max(lo) } else { d };
-    let (r, d) = (fin(r_cw, 1.0, DEFAULT_CACHE_RATIO), fin(ema_delta, 500.0, 2_000.0));
-    let (re, rd) = (fin(r_eff, 1_000.0, 1_000.0), fin(reads, 0.0, 0.0));
+    let (r, d) = (fin(r, 1.0, DEFAULT_CACHE_RATIO), fin(em, 500.0, 2_000.0));
+    let (re, rd) = (fin(re, 1_000.0, 1_000.0), fin(rd, 0.0, 0.0));
     let raw = (2.0 * (r - 1.0) * re * d + 2.0 * r * 0.15 * rd * d + 2.0 * 1_500.0 * (r * 4.0) * d).max(0.0).sqrt();
-    let hi = eoq_cap(window_budget, long_above, EOQ_MAX_TOKENS);
-    let lo = ((window_budget as f64 * 0.65).floor() as usize).clamp(EOQ_SMALL_FLOOR_MIN, EOQ_MIN_TOKENS).min(hi);
+    let hi = eoq_cap(w, la, EOQ_MAX_TOKENS);
+    let lo = ((w as f64 * 0.65).floor() as usize).clamp(16_384, EOQ_MIN_TOKENS).min(hi);
     (raw.round() as usize).clamp(lo, hi)
 }
 #[derive(Default)]
 pub(crate) struct EpochController {
-    pub(crate) soft_spent: Option<usize>,
+    pub(crate) soft_spent: Opt<usize>,
     pub(crate) resets: u32,
-    pub(crate) pre_edit_room: Option<bool>,
+    pub(crate) pre_edit_room: Opt<bool>,
     pub(crate) folds: u32,
     pub(crate) turns_since_fold: u32,
     pub(crate) ema_delta: f64,
-    prev_tier2_tok: Option<usize>,
+    pub(crate) semantic_handoff: bool,
+    prev_tier2_tok: Opt<usize>,
 }
 impl EpochController {
-    fn metrics(&self, ep: &ActiveEndpoint, win: usize, ms: &[ChatMessage], f: f64, est: Est<'_>) -> (usize, usize, usize, usize, usize) {
+    fn metrics(&self, ep: &ActiveEndpoint, w: usize, ms: &[Msg], f: f64, e: Est<'_>) -> Metrics {
         let t1 = t1_end(ms);
-        let tail = epoch_tail(ms, t1, f, est);
-        let (act, t_tok) = (real_tok(&ms[t1..], f, est), real_tok(&ms[tail..], f, est));
+        let tail = epoch_tail(ms, t1, f, e);
+        let (act, t_tok) = (real_tok(&ms[t1..], f, e), real_tok(&ms[tail..], f, e));
         let r = ep.prices.map_or(DEFAULT_CACHE_RATIO, |p| p.cache_ratio());
-        let ema = if self.ema_delta > 0.0 { self.ema_delta } else { 2_000.0 };
-        let rd = tier2_read_tokens(ms, t1, f, est) as f64;
+        let ema = [2_000.0, self.ema_delta][usize::from(self.ema_delta > 0.0)];
+        let rd = tier2_read_tokens(ms, t1, f, e) as f64;
         let la = ep.prices.and_then(|p| p.long_above);
-        let base = eoq_threshold(r, 1_000.0 + t_tok as f64, ema, rd, win, la);
+        let base = eoq_threshold(r, 1_000.0 + t_tok as f64, ema, rd, w, la);
         let scale = 1.25_f64.powi(self.folds.min(32) as i32);
-        let c = ((base as f64 * scale).round() as usize).min(eoq_cap(win, la, usize::MAX));
+        let c = ((base as f64 * scale).round() as usize).min(eoq_cap(w, la, usize::MAX));
         (t1, tail, act, t_tok, c)
     }
-    pub(crate) fn next_epoch_num(&self, msgs: &[ChatMessage]) -> u32 {
+    pub(crate) fn next_epoch_num(&self, msgs: &[Msg]) -> u32 {
         let h = pinned_head(msgs).min(msgs.len());
-        let parse = |m: &ChatMessage| {
+        let parse = |m: &Msg| {
             let s = m.content.as_deref()?.strip_prefix(MILESTONE_PREFIX)?;
             s.split([' ', '|', ']']).next()?.rsplit("..").next()?.parse::<u32>().ok()
         };
-        let t1 = tier1_end(msgs, h);
-        let seen = msgs[h..t1].iter().filter_map(parse).max().unwrap_or(0);
+        let seen = msgs[h..tier1_end(msgs, h)].iter().filter_map(parse).max().unwrap_or(0);
         seen.max(self.folds).saturating_add(1)
     }
     fn eligible(&self, ep: &ActiveEndpoint, s: &crate::config::Settings) -> bool {
         let cap = s.compaction_max_resets.unwrap_or(MAX_AUTO_FOLDS);
         let ok = ep.context_tokens > EPOCH_FRONTIER_WINDOW && s.compaction_tokens.is_none();
-        ok && self.soft_spent.is_none() && self.folds < cap && (self.folds == 0 || self.turns_since_fold >= EPOCH_COOLDOWN_TURNS)
+        let cool = self.folds == 0 || self.turns_since_fold >= EPOCH_COOLDOWN_TURNS;
+        ok && self.soft_spent.is_none() && self.folds < cap && cool
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan(
         &mut self,
         ep: &ActiveEndpoint,
         s: &crate::config::Settings,
-        budget: usize,
+        b: usize,
         st: usize,
         f: f64,
-        ratio: Option<f64>,
-        edited: bool,
+        r: Opt<f64>,
+        ed: bool,
         forced: bool,
-        msgs: &[ChatMessage],
+        ms: &[Msg],
         est: Est<'_>,
     ) -> (usize, usize, bool) {
-        let keep = requested_keep(s.compaction_keep_tokens, ratio);
-        let total = st + sum_tok(msgs, est);
-        let pre = *self.pre_edit_room.get_or_insert_with(|| to_real(total, f) <= ep.turn_ceiling(0, false)) && !edited;
-        let base = compaction_trigger(budget, st, ep.turn_ceiling(self.resets, pre), keep, ratio, msgs, est);
-        let trig = self.soft_spent.map_or(base, |at| at.saturating_add((base / 4).min(keep)).max(base).min(budget));
+        let keep = requested_keep(s.compaction_keep_tokens, r);
+        let total = st + sum_tok(ms, est);
+        let pre = *self.pre_edit_room.get_or_insert_with(|| to_real(total, f) <= ep.turn_ceiling(0, false)) && !ed;
+        let ceil = ep.turn_ceiling(self.resets, pre);
+        let base = compaction_trigger(b, st, ceil, keep, r, ms, est);
+        let trig = self.soft_spent.map_or(base, |at| at.saturating_add((base / 4).min(keep)).max(base).min(b));
         if forced {
-            return (trig, size_keep(keep, msgs, est), false);
+            return (trig, size_keep(keep, ms, est), false);
         }
         let is_cut = |c: &str| c.starts_with("[reply cut:") || c.starts_with("[empty reply:");
-        let cut = msgs.last().is_some_and(|m| m.harness_note && m.content.as_deref().is_some_and(is_cut));
-        let win_budget = to_real(budget, f);
-        let allow = edited || to_real(total, f) > win_budget.saturating_mul(85) / 100;
-        let fold = total <= trig && allow && self.turns_since_fold > 0 && !cut && self.eligible(ep, s) && {
-            let (t1, tail, act, tail_tok, c) = self.metrics(ep, win_budget, msgs, f, est);
+        let cut = ms.last().is_some_and(|m| m.harness_note && m.content.as_deref().is_some_and(is_cut));
+        let win = to_real(b, f);
+        let ready = total <= trig && self.turns_since_fold > 0 && !cut && self.eligible(ep, s);
+        let fold = ready && {
+            let (t1, tail, act, tail_tok, c) = self.metrics(ep, win, ms, f, est);
             act >= c && tail > t1 && act > 0 && act.saturating_sub(tail_tok) * 2 >= act
         };
         (trig, keep, fold)
@@ -654,41 +623,39 @@ impl EpochController {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn step(
         &mut self,
-        ctx: &CompactionCtx<'_>,
+        ctx: &Ctx<'_>,
         ep: &ActiveEndpoint,
         s: &crate::config::Settings,
-        budget: usize,
+        b: usize,
         st: usize,
-        ratio: Option<f64>,
-        edited: bool,
-        forced: Option<String>,
-        msgs: &mut Vec<ChatMessage>,
-        spend: &mut RequestSpend,
-        read_outlines: &str,
-    ) -> Result<(usize, usize), String> {
+        r: Opt<f64>,
+        ed: bool,
+        forced: Opt<String>,
+        ms: &mut Vec<Msg>,
+        sp: &mut RequestSpend,
+        ro: &str,
+    ) -> Res<(usize, usize)> {
         let is_f = forced.is_some();
-        let (trig, keep, fold) = self.plan(ep, s, budget, st, ctx.factor, ratio, edited, is_f, msgs, ctx.estimate);
-        let before = is_f.then(|| st + sum_tok(msgs, ctx.estimate));
+        let (trig, keep, fold) = self.plan(ep, s, b, st, ctx.factor, r, ed, is_f, ms, ctx.estimate);
+        let before = is_f.then(|| st + sum_tok(ms, ctx.estimate));
         let rc = CompactionCtx { keep, waited: self.soft_spent.is_some(), ..*ctx };
         let res = if fold {
-            fold_epoch(&rc, msgs, st, self.next_epoch_num(msgs), read_outlines).await
+            let sp_opt = self.semantic_handoff.then_some(sp);
+            fold_core(&rc, ms, st, self.next_epoch_num(ms), ro, sp_opt, None).await
         } else {
-            compact_messages(&rc, msgs, trig, budget, st, is_f, spend).await
+            compact_messages(&rc, ms, trig, b, st, is_f, sp).await
         };
         let dropped = match res {
             Ok(d) if d > 0 || !is_f => d,
             r => return Err(forced.or(r.err()).unwrap_or_default()),
         };
         if dropped > 0 {
-            self.on_cut(is_f, fold, msgs, ctx.factor, ctx.estimate);
+            self.on_cut(is_f, fold, ms, ctx.factor, ctx.estimate);
         }
-        let used = st + sum_tok(msgs, ctx.estimate);
+        let used = st + sum_tok(ms, ctx.estimate);
         if let Some(b) = before.filter(|_| dropped > 0) {
-            let ev = AgentEvent::Compacted {
-                tokens_before: to_real(b, ctx.factor),
-                tokens_after: to_real(used, ctx.factor),
-                compacted_messages: dropped,
-            };
+            let (tb, ta) = (to_real(b, ctx.factor), to_real(used, ctx.factor));
+            let ev = AgentEvent::Compacted { tokens_before: tb, tokens_after: ta, compacted_messages: dropped };
             ctx.core.send_agent(ctx.session_id, ev);
         }
         if !fold && used > trig {
@@ -696,36 +663,39 @@ impl EpochController {
         }
         Ok((dropped, used))
     }
-    pub(crate) fn observe_round(&mut self, msgs: &[ChatMessage], f: f64, est: Est<'_>) {
+    pub(crate) fn observe_round(&mut self, ms: &[Msg], f: f64, est: Est<'_>) {
         self.turns_since_fold = self.turns_since_fold.saturating_add(1);
-        let act = real_tok(&msgs[t1_end(msgs)..], f, est);
+        let act = real_tok(&ms[t1_end(ms)..], f, est);
         if let Some(prev) = self.prev_tier2_tok.filter(|&p| act > p) {
             let d = (act - prev).clamp(500, 32_000) as f64;
-            self.ema_delta = if self.ema_delta > 0.0 { 0.3 * d + 0.7 * self.ema_delta } else { d };
+            let e = self.ema_delta;
+            self.ema_delta = if e > 0.0 { 0.3 * d + 0.7 * e } else { d };
         }
         self.prev_tier2_tok = Some(act);
     }
-    pub(crate) fn on_cut(&mut self, forced: bool, fold: bool, msgs: &[ChatMessage], f: f64, est: Est<'_>) {
+    pub(crate) fn on_cut(&mut self, forced: bool, fold: bool, ms: &[Msg], f: f64, est: Est<'_>) {
         self.soft_spent = None;
         if fold {
             (self.folds, self.turns_since_fold) = (self.folds.saturating_add(1), 0);
-            self.prev_tier2_tok = Some(real_tok(&msgs[t1_end(msgs)..], f, est));
+            self.prev_tier2_tok = Some(real_tok(&ms[t1_end(ms)..], f, est));
         } else {
             self.prev_tier2_tok = None;
-            if !forced {
-                self.resets = self.resets.saturating_add(1);
-            }
+            self.resets = self.resets.saturating_add(u32::from(!forced));
         }
     }
 }
+#[derive(Default)]
 pub(crate) struct WorkspaceProjection {
     pub(crate) git_state: Option<String>,
     pub(crate) git_diff: Option<String>,
+    pub(crate) workspace_files: Option<String>,
+    pub(crate) scratch_files: Option<String>,
     pub(crate) edited_paths: Vec<String>,
     pub(crate) read_paths: Vec<String>,
     pub(crate) read_outlines: Option<String>,
     pub(crate) last_check: Option<String>,
     pub(crate) gloss: Option<String>,
+    pub(crate) semantic_handoff: Option<String>,
     pub(crate) user_inputs: Vec<String>,
 }
 fn clip_one_line(s: &str, max: usize) -> String {
@@ -777,32 +747,32 @@ fn compact_diff_preview(patch: &str) -> String {
     }
     cap_lines_and_bytes(&ls.join("\n"), 48, 1_800)
 }
-async fn git_workspace_summary(root: &Path) -> Option<(String, Option<String>)> {
-    async fn run(root: &Path, args: &str, cap: u64, dur: Duration) -> Option<String> {
-        use tokio::io::AsyncReadExt as _;
-        let a: Vec<&str> = args.split(' ').collect();
-        let mut cmd = tokio::process::Command::from(git_cmd(root, &a));
-        let mut child = cmd.stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().ok()?;
-        let mut out = child.stdout.take()?.take(cap);
-        let buf = tokio::time::timeout(dur, async move {
-            let mut buf = Vec::new();
-            out.read_to_end(&mut buf).await.ok()?;
-            drop(out);
-            if buf.len() as u64 >= cap {
-                let _ = child.kill().await;
-                return Some(buf);
-            }
-            child.wait().await.ok()?.success().then_some(buf)
-        })
-        .await
-        .ok()??;
-        Some(String::from_utf8_lossy(&buf).into_owned())
-    }
-    let (st, stat, patch) = tokio::join!(
-        run(root, "status --short --untracked-files=normal", 65_536, PROJECTION_TIMEOUT),
-        run(root, "diff --no-color --no-ext-diff --ignore-submodules --stat", 65_536, PROJECTION_TIMEOUT),
-        run(root, "diff --no-color --no-ext-diff --ignore-submodules -p -U0", 262_144, Duration::from_millis(300)),
-    );
+async fn git_run(root: &Path, args: &str, cap: u64, dur: Duration) -> Opt<String> {
+    use tokio::io::AsyncReadExt as _;
+    let a: Vec<&str> = args.split(' ').collect();
+    let mut cmd = tokio::process::Command::from(git_cmd(root, &a));
+    let mut ch = cmd.stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().ok()?;
+    let mut out = ch.stdout.take()?.take(cap);
+    let read = async move {
+        let mut buf = Vec::new();
+        out.read_to_end(&mut buf).await.ok()?;
+        drop(out);
+        if buf.len() as u64 >= cap {
+            let _ = ch.kill().await;
+            return Some(buf);
+        }
+        ch.wait().await.ok()?.success().then_some(buf)
+    };
+    let buf = tokio::time::timeout(dur, read).await.ok()??;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+async fn git_workspace_summary(root: &Path) -> Opt<(String, Opt<String>)> {
+    let (t, pt) = (PROJECTION_TIMEOUT, Duration::from_millis(300));
+    let g = |a, c, d| git_run(root, a, c, d);
+    let a1 = "status --short --untracked-files=normal";
+    let a2 = "diff --no-color --no-ext-diff --ignore-submodules --stat";
+    let a3 = "diff --no-color --no-ext-diff --ignore-submodules -p -U0";
+    let (st, stat, patch) = tokio::join!(g(a1, 65_536, t), g(a2, 65_536, t), g(a3, 262_144, pt));
     let s = cap_lines_and_bytes(&st?, 14, 450);
     let d = cap_lines_and_bytes(stat.as_deref().unwrap_or(""), 14, 550);
     let p = compact_diff_preview(patch.as_deref().unwrap_or(""));
@@ -815,7 +785,113 @@ async fn git_workspace_summary(root: &Path) -> Option<(String, Option<String>)> 
     Some((state, (!p.is_empty()).then_some(p)))
 }
 
-fn read_file_path_label(v: &Value) -> Option<String> {
+fn fmt_bytes(n: u64) -> String {
+    match n {
+        0..=1023 => format!("{n} B"),
+        1024..=102_399 => format!("{:.1} KB", n as f64 / 1024.0),
+        102_400..=1_048_575 => format!("{} KB", n / 1024),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+fn scratch_ok(m: &std::fs::Metadata, dir: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ok = m.uid() == unsafe { libc::geteuid() };
+        ok && (!dir || (m.file_type().is_dir() && (m.mode() & 0o002) == 0))
+    }
+    #[cfg(not(unix))]
+    { !dir || m.file_type().is_dir() }
+}
+fn collect_recent_files(root: &Path, dl: Instant, only_euid: bool) -> Vec<FileEnt> {
+    const SKIP: &str = ".git|node_modules|target|__pycache__|.venv|venv|build|dist";
+    let mut q = VecDeque::from([(root.to_path_buf(), String::new(), 0usize)]);
+    let (mut out, mut n) = (Vec::new(), 0usize);
+    while let Some((dir, pre, d)) = q.pop_front() {
+        let rd = (n < 256 && Instant::now() < dl).then(|| std::fs::read_dir(&dir).ok()).flatten();
+        for e in rd.into_iter().flatten().flatten() {
+            if n >= 256 || (n & 15 == 0 && Instant::now() >= dl) { break; }
+            n += 1;
+            let ft = e.file_type().ok();
+            if ft.is_some_and(|t| t.is_symlink() || (!t.is_dir() && !t.is_file())) { continue; }
+            let nm = e.file_name().to_string_lossy().into_owned();
+            let dir_ok = d < 3 && !SKIP.split('|').any(|s| s == nm);
+            if ft.is_some_and(|t| t.is_dir()) && !dir_ok { continue; }
+            let (p, sep) = (e.path(), ["", "/"][usize::from(!pre.is_empty())]);
+            let rel = format!("{pre}{sep}{nm}");
+            if !only_euid && ft.is_some_and(|t| t.is_dir()) { q.push_back((p, rel, d + 1)); continue; }
+            if let Some(m) = std::fs::symlink_metadata(&p).ok().filter(|m| !only_euid || scratch_ok(m, false)) {
+                let t = m.file_type();
+                if !t.is_symlink() && t.is_dir() && dir_ok { q.push_back((p, rel, d + 1)); }
+                else if !t.is_symlink() && t.is_file() { out.push((m.modified().unwrap_or(UNIX_EPOCH), rel, m.len())); }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out
+}
+fn fmt_inventory(pre: &str, items: &[FileEnt], max_f: usize, max_b: usize) -> Opt<String> {
+    if items.is_empty() || pre.len() >= max_b {
+        return None;
+    }
+    let (mut out, mut k) = (pre.to_string(), 0usize);
+    for (_, rel, sz) in items.iter().take(max_f) {
+        let lbl = clip_one_line(rel, 80);
+        let ent = format!("{} ({})", take_note_bytes(&lbl, 80), fmt_bytes(*sz));
+        let sep = ["", ", "][usize::from(k > 0)];
+        if out.len() + sep.len() + ent.len() > max_b {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&ent);
+        k += 1;
+    }
+    let suf = (items.len() > k).then(|| format!(" (+{} more)", items.len() - k));
+    if let Some(s) = suf.filter(|s| k > 0 && out.len() + s.len() <= max_b) {
+        out.push_str(&s);
+    }
+    (k > 0).then_some(out)
+}
+fn default_scratch_dirs() -> Vec<PathBuf> {
+    let mut raw = vec![std::env::temp_dir().join("openmax-scratch")];
+    #[cfg(unix)]
+    raw.push(PathBuf::from("/tmp/openmax-scratch"));
+    raw
+}
+fn scan_non_git_workspace(root: &Path) -> Opt<String> {
+    let files = collect_recent_files(root, Instant::now() + Duration::from_millis(250), false);
+    fmt_inventory("", &files, 15, 600)
+}
+fn scan_scratch_dirs(dirs: &[PathBuf]) -> Opt<String> {
+    let dl = Instant::now() + Duration::from_millis(250);
+    let (mut seen, mut gs) = (Vec::new(), Vec::new());
+    let is_dir = |d: &&PathBuf| std::fs::symlink_metadata(d).is_ok_and(|m| scratch_ok(&m, true));
+    for d in dirs.iter().filter(is_dir) {
+        let c = d.canonicalize().unwrap_or_else(|_| d.clone());
+        if !seen.contains(&c) {
+            seen.push(c);
+            let fs = collect_recent_files(d, dl, true);
+            if !fs.is_empty() {
+                gs.push((clip_one_line(&d.display().to_string(), 120), fs));
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for (d, fs) in &gs {
+        all.extend(fs.iter().map(|(t, r, s)| (*t, format!("{d}/{r}"), *s)));
+    }
+    all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    match gs.as_slice() {
+        [] => None,
+        [(d, fs)] => fmt_inventory(&format!("Scratch ({d}): "), fs, 12, 400),
+        _ => fmt_inventory("Scratch: ", &all, 12, 400),
+    }
+}
+async fn run_scan<F: FnOnce() -> Opt<String> + Send + 'static>(f: F) -> Opt<String> {
+    let task = tokio::task::spawn_blocking(f);
+    tokio::time::timeout(PROJECTION_TIMEOUT, task).await.ok()?.ok()?
+}
+fn read_file_path_label(v: &Value) -> Opt<String> {
     let mut out = clip_one_line(v["path"].as_str().or_else(|| v["file"].as_str())?, 100);
     if out.is_empty() {
         return None;
@@ -842,21 +918,19 @@ fn read_file_path_label(v: &Value) -> Option<String> {
     }
     Some(out)
 }
-
 fn read_file_path_labels(v: &Value) -> Vec<String> {
     let mut ls: Vec<String> = read_file_path_label(v).into_iter().collect();
-    let items: Option<Vec<Value>> = match &v["files"] {
+    let items: Opt<Vec<Value>> = match &v["files"] {
         Value::Array(a) => Some(a.clone()),
         Value::String(t) => serde_json::from_str(t).ok(),
         _ => None,
     };
     for item in items.into_iter().flatten() {
-        let label = match &item {
+        ls.extend(match &item {
             Value::String(s) => Some(clip_one_line(s, 100)).filter(|c| !c.is_empty()),
             Value::Object(_) => read_file_path_label(&item),
             _ => None,
-        };
-        ls.extend(label);
+        });
     }
     ls
 }
@@ -878,15 +952,22 @@ pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
         return false;
     }
     let id = |k: &str| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let env = |w: &&str| matches!(*w, "env" | "command") || w.split_once('=').is_some_and(|(k, _)| id(k));
+    let is_kv = |w: &str| w.split_once('=').is_some_and(|(k, _)| id(k));
+    let env = |w: &&str| matches!(*w, "env" | "command") || is_kv(w);
     let has = |r: &[&str], p: &str| r.iter().any(|w| p.split('|').any(|x| x == *w));
     let out = |w: &&str| *w == "--output" || w.starts_with("--output=");
-    let ip = |w: &&str| w.strip_prefix('-').is_some_and(|f| f.starts_with("-in-place") || (!f.starts_with('-') && f.contains('i')));
+    let ip = |w: &&str| {
+        w.strip_prefix('-')
+            .is_some_and(|f| f.starts_with("-in-place") || (!f.starts_with('-') && f.contains('i')))
+    };
     let seg_ok = |seg: &str| {
         let a: Vec<&str> = seg.split_whitespace().skip_while(env).collect();
         let r = a.get(1..).unwrap_or(&[]);
         match a.first().map(|x| x.rsplit('/').next().unwrap_or(x)) {
-            Some("git") => !r.iter().any(out) && r.iter().find(|w| !w.starts_with('-')).is_some_and(|s| has(&[*s], "status|diff|log|show|grep")),
+            Some("git") => {
+                let sub = r.iter().find(|w| !w.starts_with('-'));
+                !r.iter().any(out) && sub.is_some_and(|s| has(&[*s], "status|diff|log|show|grep"))
+            }
             Some("find") => !has(r, F_WR),
             Some("sed") => has(r, "-n|--quiet|--silent") && !r.iter().any(ip),
             Some("grep" | "egrep" | "fgrep" | "rg") => !has(r, "-q|--quiet|--silent"),
@@ -894,166 +975,193 @@ pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
             None => false,
         }
     };
-    let mut segs = t.split([';', '\n', '|', '&']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'));
+    let segs = t.split([';', '\n', '|', '&']).map(str::trim);
+    let mut segs = segs.filter(|s| !s.is_empty() && !s.starts_with('#'));
     segs.next().is_some_and(seg_ok) && segs.all(seg_ok)
 }
 fn format_bash_outcome(cmd: &str, content: &str) -> String {
     const WRAP: &str = "exit code |killed by signal |[middle of output truncated|[start of output truncated|[output truncated|[… |[openmax:|[note:|[harness:|[checkpoint ";
-    let is_hdr = |l: &str| l.starts_with("exit code ") || l.starts_with("killed by signal ") || l.starts_with("command timed out");
+    let is_hdr = |l: &str| ["exit code ", "killed by signal ", "command timed out"].iter().any(|p| l.starts_with(p));
     let s = content.strip_prefix("Error: ").unwrap_or(content);
     let fail = content.starts_with("Error: ") || (is_hdr(s) && !s.starts_with("exit code 0"));
     let c = clip_one_line(cmd, 120);
     if !fail {
         return format!("`{c}` -> exit 0");
     }
-    let mut ls = s.lines().map(str::trim);
-    let st = ls.next().filter(|l| is_hdr(l)).unwrap_or("failed");
-    let keep = |l: &&str| !l.is_empty() && !matches!(*l, "[stderr]" | "(no output)") && !WRAP.split('|').any(|p| l.starts_with(p));
-    let mut tail: Vec<&str> = s.lines().map(str::trim).filter(keep).rev().take(3).collect();
+    let st = s.lines().next().map(str::trim).filter(|l| is_hdr(l)).unwrap_or("failed");
+    let skip = |l: &str| l.is_empty() || matches!(l, "[stderr]" | "(no output)");
+    let keep = |l: &&str| !skip(l) && !WRAP.split('|').any(|p| l.starts_with(p));
+    let mut tail: Vec<_> = s.lines().map(str::trim).filter(keep).rev().take(3).collect();
     if tail.is_empty() {
         return format!("`{c}` -> {st}");
     }
     tail.reverse();
     format!("`{c}` -> {st}: {}", clip_one_line(&tail.join(" | "), 260))
 }
-fn extract_model_gloss(dropped: &[ChatMessage]) -> Option<String> {
-    let clean = |m: &ChatMessage| -> Option<String> {
+fn extract_model_gloss(dropped: &[Msg]) -> Opt<String> {
+    let clean = |m: &Msg| -> Opt<String> {
         let raw = (m.role == "assistant").then_some(m.content.as_deref()?)?;
         let body = crate::client::strip_leading_think(raw).unwrap_or_else(|| raw.into());
-        let ls: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).take(4).collect();
+        let ls: Vec<_> = body.lines().map(str::trim).filter(|l| !l.is_empty()).take(4).collect();
         (!ls.is_empty()).then(|| take_note_bytes(&ls.join("\n"), 500).into())
     };
     dropped.iter().rev().find_map(clean)
 }
 impl WorkspaceProjection {
-    pub(crate) async fn build(root: &Path, dropped: &[ChatMessage], read_outlines: &str) -> Self {
+    pub(crate) async fn build(root: &Path, dropped: &[Msg], outlines: &str) -> Self {
         const UNRUN: &str = "Not run:|Skipped:|The user cancelled|This session is read-only|blocked|denied";
-        let (git_state, git_diff) = git_workspace_summary(root).await.map_or((None, None), |(s, d)| (Some(s), d));
-        let (mut edited_paths, mut read_paths, mut user_inputs) = (Vec::new(), Vec::new(), Vec::new());
+        let scratch = run_scan(|| scan_scratch_dirs(&default_scratch_dirs()));
+        let (git, scratch_files) = tokio::join!(git_workspace_summary(root), scratch);
+        let (git_state, git_diff) = git.map_or((None, None), |(s, d)| (Some(s), d));
+        let r = root.to_path_buf();
+        let workspace_files = match git_state {
+            None => run_scan(move || scan_non_git_workspace(&r)).await,
+            Some(_) => None,
+        };
+        let ro = outlines.trim();
+        let mut p = Self {
+            git_state,
+            git_diff,
+            workspace_files,
+            scratch_files,
+            read_outlines: (!ro.is_empty()).then(|| ro.into()),
+            gloss: extract_model_gloss(dropped),
+            ..Self::default()
+        };
         let (mut pend, mut last_v, mut last_any) = (HashMap::<&str, (String, bool)>::new(), None, None);
         for msg in dropped {
-            match msg.role.as_str() {
-                "user" if !msg.harness_note => {
-                    let t = msg.content.as_deref().map(str::trim).unwrap_or("");
-                    if !t.is_empty() {
-                        push_unique(&mut user_inputs, clip_one_line(t, 180), 4);
-                    }
+            if msg.role == "user" && !msg.harness_note {
+                let t = msg.content.as_deref().map_or("", str::trim);
+                if !t.is_empty() {
+                    push_unique(&mut p.user_inputs, clip_one_line(t, 180), 4);
                 }
-                "assistant" => {
-                    for call in msg.tool_calls.iter().flatten() {
-                        let Ok(v) = serde_json::from_str::<Value>(&call.function.arguments) else { continue };
-                        match call.function.name.as_str() {
-                            "edit_file" | "write_file" => {
-                                for p in crate::tools::edit_target_paths(&v) {
-                                    push_unique(&mut edited_paths, clip_one_line(&p, 120), 16);
-                                }
-                                if let Some(vc) = crate::tools::verify_command(&v) {
-                                    pend.insert(&call.id, (vc.into(), true));
-                                }
+            } else if msg.role == "assistant" {
+                for c in msg.tool_calls.iter().flatten() {
+                    let Ok(v) = serde_json::from_str::<Value>(&c.function.arguments) else { continue };
+                    match c.function.name.as_str() {
+                        "edit_file" | "write_file" => {
+                            for ep in crate::tools::edit_target_paths(&v) {
+                                push_unique(&mut p.edited_paths, clip_one_line(&ep, 120), 16);
                             }
-                            "read_file" => read_file_path_labels(&v).into_iter().for_each(|l| push_unique(&mut read_paths, l, 16)),
-                            "bash" => {
-                                let cs = crate::tools::bash_commands_for_notes(&v);
-                                if !cs.is_empty() {
-                                    pend.insert(&call.id, (cs.join(" && "), false));
-                                }
+                            if let Some(vc) = crate::tools::verify_command(&v) {
+                                pend.insert(&c.id, (vc.into(), true));
                             }
-                            _ => {}
                         }
+                        "read_file" => {
+                            for l in read_file_path_labels(&v) {
+                                push_unique(&mut p.read_paths, l, 16);
+                            }
+                        }
+                        "bash" => {
+                            let cs = crate::tools::bash_commands_for_notes(&v);
+                            if !cs.is_empty() {
+                                pend.insert(&c.id, (cs.join(" && "), false));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                "tool" => {
-                    let Some((cmd, is_v)) = msg.tool_call_id.as_deref().and_then(|id| pend.remove(id)) else {
-                        continue;
-                    };
-                    let body = msg.content.as_deref().unwrap_or("");
-                    if UNRUN.split('|').any(|p| body.trim_start().starts_with(p)) {
-                        continue;
-                    }
-                    if is_v {
-                        if let Some((_, out)) = body.split_once("\n[verify exit 0]\n") {
-                            last_v = Some(format_bash_outcome(&cmd, out));
-                        } else if let Some((_, r)) = body.split_once("\n[verify ").filter(|(_, r)| !r.starts_with("skipped:")) {
+            } else if msg.role == "tool" {
+                let id = msg.tool_call_id.as_deref();
+                let Some((cmd, is_v)) = id.and_then(|id| pend.remove(id)) else { continue };
+                let body = msg.content.as_deref().unwrap_or("");
+                if UNRUN.split('|').any(|k| body.trim_start().starts_with(k)) {
+                    continue;
+                }
+                if is_v {
+                    if let Some((_, out)) = body.split_once("\n[verify exit 0]\n") {
+                        last_v = Some(format_bash_outcome(&cmd, out));
+                    } else if let Some((_, r)) = body.split_once("\n[verify ") {
+                        if !r.starts_with("skipped:") {
                             last_v = Some(format_bash_outcome(&cmd, &format!("Error: {r}")));
                         }
-                    } else {
-                        let f = format_bash_outcome(&cmd, body);
-                        if !is_trivial_inspect_bash(&cmd) {
-                            last_v = Some(f.clone());
-                        }
-                        last_any = Some(f);
                     }
+                } else {
+                    let f = format_bash_outcome(&cmd, body);
+                    if !is_trivial_inspect_bash(&cmd) {
+                        last_v = Some(f.clone());
+                    }
+                    last_any = Some(f);
                 }
-                _ => {}
             }
         }
-        let read_outlines = (!read_outlines.trim().is_empty()).then(|| read_outlines.trim().into());
-        let (last_check, gloss) = (last_v.or(last_any), extract_model_gloss(dropped));
-        Self { git_state, git_diff, edited_paths, read_paths, read_outlines, last_check, gloss, user_inputs }
+        p.last_check = last_v.or(last_any);
+        p
     }
     pub(crate) fn format(&self, num: u32, msgs: usize, tok: usize, arch: &str) -> String {
-        let mut ls = vec![format!("{MILESTONE_PREFIX}{num} | folded {msgs} msgs (~{tok} tok)]")];
-        ls.extend(self.gloss.as_ref().map(|g| format!("Summary:\n{g}")));
+        let hdr = format!("{MILESTONE_PREFIX}{num} | folded {msgs} msgs (~{tok} tok)]");
+        let mut ls = vec![hdr];
+        let (ed, rd, ui) = (&self.edited_paths, &self.read_paths, &self.user_inputs);
         if let Some(g) = &self.git_state {
             ls.push(format!("Workspace ({g})"));
-        } else if !self.edited_paths.is_empty() {
-            ls.push(format!("Workspace (modified): {}", self.edited_paths.join(", ")));
+        } else {
+            let m = (!ed.is_empty()).then(|| format!("Workspace (modified): {}", ed.join(", ")));
+            ls.extend(m);
+            let wf = self.workspace_files.as_deref();
+            ls.extend(wf.map(|w| format!("Workspace files: {w}")));
         }
-        let diff_at = ls.len();
-        let ps: Vec<_> = [("edited", &self.edited_paths), ("read", &self.read_paths)]
-            .into_iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(k, v)| format!("{k}=[{}]", v.join(", ")))
-            .collect();
-        if !ps.is_empty() {
-            ls.push(format!("Paths: {}", ps.join("; ")));
+        ls.extend(self.scratch_files.iter().cloned());
+        let mut diff_at = ls.len();
+        let mut ps = Vec::new();
+        ps.extend((!ed.is_empty()).then(|| format!("edited=[{}]", ed.join(", "))));
+        ps.extend((!rd.is_empty()).then(|| format!("read=[{}]", rd.join(", "))));
+        let p_s = (!ps.is_empty()).then(|| clip_one_line(&format!("Paths: {}", ps.join("; ")), 1_000));
+        ls.extend(p_s);
+        let ro = self.read_outlines.as_deref();
+        ls.extend(ro.map(|o| format!("Outlines:\n{}", cap_notes(o, false, 1_600))));
+        ls.extend(self.last_check.as_deref().map(|c| format!("Last check: {c}")));
+        ls.extend((!ui.is_empty()).then(|| format!("User inputs: {}", ui.join(" | "))));
+        let tail = "files on disk are the truth; use openmax --recall to inspect";
+        ls.push(format!("Archive: {arch} ({tail})."));
+        let used = |xs: &[String]| xs.iter().map(|s| s.len() + 1).sum::<usize>();
+        let sh = self.semantic_handoff.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let room = MAX_MILESTONE_BYTES.saturating_sub(used(&ls) + 16);
+        let sum = sh
+            .filter(|_| room >= 128)
+            .map(|s| (s, MAX_EPOCH_SUMMARY_BYTES))
+            .or_else(|| self.gloss.as_deref().filter(|_| room >= 64).map(|g| (g, 500)));
+        if let Some((s, hi)) = sum {
+            ls.insert(1, format!("Summary:\n{}", cap_notes(s, false, room.min(hi))));
+            diff_at += 1;
         }
-        if let Some(o) = &self.read_outlines {
-            ls.push(format!("Outlines:\n{o}"));
-        }
-        ls.extend(self.last_check.as_ref().map(|c| format!("Last check: {c}")));
-        if !self.user_inputs.is_empty() {
-            ls.push(format!("User inputs: {}", self.user_inputs.join(" | ")));
-        }
-        ls.push(format!("Archive: {arch} (files on disk are the truth; use openmax --recall to inspect)."));
         if let Some(diff) = &self.git_diff {
-            let used: usize = ls.iter().map(|s| s.len() + 1).sum();
-            let room = MAX_MILESTONE_BYTES.saturating_sub(used + 38).min(1_800);
+            let room = MAX_MILESTONE_BYTES.saturating_sub(used(&ls) + 38).min(1_800);
             if room >= 64 {
                 let body = cap_lines_and_bytes(diff, 48, room);
                 ls.insert(diff_at, format!("Active diff:\n{body}"));
             }
         }
         let j = crate::prompt::defuse_note_header(&ls.join("\n")).into_owned();
-        if j.len() <= MAX_MILESTONE_BYTES {
-            j
-        } else {
-            format!("{}…", take_note_bytes(&j, MAX_MILESTONE_BYTES - 3))
+        if j.len() > MAX_MILESTONE_BYTES {
+            return format!("{}…", take_note_bytes(&j, MAX_MILESTONE_BYTES - 3));
         }
+        j
     }
 }
-fn rollup_milestones(old: &[ChatMessage], archive: &str) -> ChatMessage {
-    fn tag(m: Option<&ChatMessage>) -> Option<&str> {
-        m?.content.as_deref()?.strip_prefix(MILESTONE_PREFIX)?.split([' ', '|']).next()
+fn rollup_milestones(old: &[Msg], archive: &str) -> Msg {
+    fn tag(m: Opt<&Msg>) -> Opt<&str> {
+        let s = m?.content.as_deref()?.strip_prefix(MILESTONE_PREFIX)?;
+        s.split([' ', '|']).next()
     }
     let a = tag(old.first()).and_then(|t| t.split("..").next()).unwrap_or("1");
     let b = tag(old.last()).and_then(|t| t.rsplit("..").next()).unwrap_or("?");
-    let want = |l: &&str| l.starts_with("Paths:") || l.starts_with("Last check:") || l.starts_with("User inputs:");
+    let want = |l: &&str| ["Paths:", "Last check:", "User inputs:"].iter().any(|p| l.starts_with(p));
     let ls = old.iter().filter_map(|m| m.content.as_deref()).flat_map(str::lines);
     let kept: Vec<String> = ls.filter(want).map(|l| clip_one_line(l, 180)).collect();
     let body = cap_lines_and_bytes(&kept.join("\n"), 12, 1_400);
-    let hdr = format!("{MILESTONE_PREFIX}{a}..{b} | rolled up {} epochs]", old.len());
-    let sep = if body.is_empty() { "" } else { "\n" };
-    ChatMessage::note(format!("{hdr}{sep}{body}\nArchive: {archive}"))
+    let (n, sep) = (old.len(), ["", "\n"][usize::from(!body.is_empty())]);
+    let s = format!("{MILESTONE_PREFIX}{a}..{b} | rolled up {n} epochs]{sep}{body}\nArchive: {archive}");
+    Msg::note(s)
 }
-
-pub(crate) async fn fold_epoch(
-    ctx: &CompactionCtx<'_>,
-    msgs: &mut Vec<ChatMessage>,
+async fn fold_core(
+    ctx: &Ctx<'_>,
+    msgs: &mut Vec<Msg>,
     st: usize,
-    epoch_num: u32,
-    read_outlines: &str,
-) -> Result<usize, String> {
+    num: u32,
+    outlines: &str,
+    spend: Opt<&mut Spend>,
+    handoff: Opt<&str>,
+) -> Res {
     if ctx.cancelled.is_cancelled() {
         return Ok(0);
     }
@@ -1067,20 +1175,31 @@ pub(crate) async fn fold_epoch(
         return Ok(0);
     }
     flush_resume(ctx, msgs).await?;
+    let mut owned = handoff.map(str::to_owned);
+    if let Some(sp) = spend {
+        let got = ask_notes(ctx, msgs, &mut false, sp).await;
+        owned = got.map(|(n, c)| cap_notes(&n, c, MAX_EPOCH_SUMMARY_BYTES));
+        if ctx.cancelled.is_cancelled() {
+            return Ok(0);
+        }
+    }
     let before = st + sum_tok(msgs, ctx.estimate);
     let (dropped, tail) = (&msgs[t1_at..tail_at], &msgs[tail_at..]);
     let arch_path = sessions::archive_display(ctx.core, ctx.session_id);
     let drop_tok = to_real(sum_tok(dropped, ctx.estimate), ctx.factor);
-    let proj = WorkspaceProjection::build(ctx.project_root, dropped, read_outlines).await;
-    let text = proj.format(epoch_num, dropped.len(), drop_tok, &arch_path);
-    let ms = ChatMessage::note(text.clone());
+    let mut proj = WorkspaceProjection::build(ctx.project_root, dropped, outlines).await;
+    proj.semantic_handoff = owned;
+    let text = proj.format(num, dropped.len(), drop_tok, &arch_path);
+    let ms = Msg::note(text.clone());
     let mut d = CompactionDigest::default();
     dropped.iter().for_each(|m| d.record_message(m));
     let t1 = &msgs[head..t1_at];
-    let (mut cand, mut arch) = (Vec::with_capacity(head + t1.len() + 2 + tail.len()), Vec::new());
+    let (mut cand, mut arch) = (Vec::new(), Vec::new());
     cand.extend_from_slice(&msgs[..head]);
     let ms_tok = (ctx.estimate)(&ms);
-    let over = |s: &[ChatMessage], extra: usize| to_real(sum_tok(s, ctx.estimate) + extra, ctx.factor) > TIER1_TOKEN_CAP;
+    let over = |s: &[Msg], ex: usize| {
+        to_real(sum_tok(s, ctx.estimate) + ex, ctx.factor) > TIER1_TOKEN_CAP
+    };
     let commit_head = if t1.len() >= 2 && over(t1, ms_tok) {
         let (mut n, mut roll) = (2usize, rollup_milestones(&t1[..2], &arch_path));
         while n < t1.len() && over(&t1[n..], (ctx.estimate)(&roll) + ms_tok) {
@@ -1090,27 +1209,24 @@ pub(crate) async fn fold_epoch(
         arch.extend_from_slice(&t1[..n]);
         cand.push(roll);
         cand.extend_from_slice(&t1[n..]);
-        cand.push(ms);
         head
     } else {
         cand.extend_from_slice(t1);
-        cand.push(ms);
         t1_at
     };
+    cand.push(ms);
     arch.extend_from_slice(dropped);
-    if let Some(p) = restored_prompt(tail, dropped) {
-        cand.push(p.clone());
-    }
+    cand.extend(restored_prompt(tail, dropped).cloned());
     cand.extend_from_slice(tail);
     crate::notes::store_note(&mut cand, trailing_note(ctx).await.as_deref());
-    let rec = d.to_record(text);
-    commit_compacted(ctx, msgs, cand, &arch, &rec, commit_head, Some((before, st))).await
+    let (rec, em) = (d.to_record(text), Some((before, st)));
+    commit_compacted(ctx, msgs, cand, &arch, &rec, commit_head, em).await
 }
 pub(crate) fn request_overhead(s: &str) -> usize {
     estimate_tokens(s.len())
 }
-fn pinned_head(msgs: &[ChatMessage]) -> usize {
-    let plain = |m: &ChatMessage| m.role == "user" && !is_compaction_digest(m);
+pub(crate) fn pinned_head(msgs: &[Msg]) -> usize {
+    let plain = |m: &Msg| m.role == "user" && !is_compaction_digest(m);
     let mut h = 1;
     while let Some(m) = msgs.get(h) {
         if !plain(m) && !(is_truncation_only_note(m) && msgs.get(h + 1).is_some_and(plain)) {
@@ -1120,7 +1236,7 @@ fn pinned_head(msgs: &[ChatMessage]) -> usize {
     }
     h.max(2)
 }
-fn protected_tail_start(msgs: &[ChatMessage], head: usize) -> usize {
+fn protected_tail_start(msgs: &[Msg], head: usize) -> usize {
     let t = msgs.len().saturating_sub(3).max(head);
     if msgs.get(t).is_none_or(|m| m.role != "tool") {
         return t;
@@ -1128,23 +1244,23 @@ fn protected_tail_start(msgs: &[ChatMessage], head: usize) -> usize {
     let call = |&i: &usize| msgs[i].role == "assistant" && msgs[i].tool_calls.is_some();
     (head..t).rev().find(|&i| msgs[i].role != "tool").filter(call).unwrap_or(t)
 }
-pub(crate) fn cut_target(b: usize, k: usize, st: usize, msgs: &[ChatMessage], est: Est<'_>) -> usize {
-    (st + sum_tok(&msgs[..pinned_head(msgs).min(msgs.len())], est) + (b / 4).min(k)).min(b)
+pub(crate) fn cut_target(b: usize, k: usize, st: usize, ms: &[Msg], e: Est<'_>) -> usize {
+    (st + sum_tok(&ms[..pinned_head(ms).min(ms.len())], e) + (b / 4).min(k)).min(b)
 }
-pub(crate) fn size_keep(k: usize, msgs: &[ChatMessage], est: Est<'_>) -> usize {
-    k.min(sum_tok(&msgs[pinned_head(msgs).min(msgs.len())..], est) / 2)
+pub(crate) fn size_keep(k: usize, ms: &[Msg], est: Est<'_>) -> usize {
+    k.min(sum_tok(&ms[pinned_head(ms).min(ms.len())..], est) / 2)
 }
 #[derive(Default)]
 pub(crate) struct SizeSteps {
     step: u8,
     resends: u32,
-    pub(crate) cut: Option<String>,
+    pub(crate) cut: Opt<String>,
 }
 impl SizeSteps {
-    pub(crate) fn next(&mut self, msgs: &mut [ChatMessage], refusal: &str) -> Option<(AgentEvent, bool)> {
-        let (step, done) = if self.step < 1 && drop_images(msgs, refusal, true) {
+    pub(crate) fn next(&mut self, ms: &mut [Msg], r: &str) -> Opt<(AgentEvent, bool)> {
+        let (step, done) = if self.step < 1 && drop_images(ms, r, true) {
             (1, "each image from before the latest reply is now a line")
-        } else if self.step < 2 && drop_images(msgs, refusal, false) {
+        } else if self.step < 2 && drop_images(ms, r, false) {
             (2, "each image a tool just returned is now a line")
         } else if self.resends < 5 {
             (3, "the history is cut")
@@ -1153,48 +1269,50 @@ impl SizeSteps {
         };
         (self.step, self.resends) = (step, self.resends + 1);
         if step == 3 {
-            self.cut = Some(refusal.into());
+            self.cut = Some(r.into());
         }
-        let reason = format!("the provider refused the request for its size ({refusal}); {done}");
-        Some((AgentEvent::Retry { attempt: self.resends + 1, max_attempts: 6, reason }, step < 3))
+        let reason = format!("the provider refused the request for its size ({r}); {done}");
+        let ev = AgentEvent::Retry { attempt: self.resends + 1, max_attempts: 6, reason };
+        Some((ev, step < 3))
     }
 }
-fn after_last_assistant(msgs: &[ChatMessage]) -> usize {
+fn after_last_assistant(msgs: &[Msg]) -> usize {
     msgs.iter().rposition(|m| m.role == "assistant").map_or(0, |i| i + 1)
 }
-pub(crate) fn drop_images(msgs: &mut [ChatMessage], refusal: &str, older: bool) -> bool {
+pub(crate) fn drop_images(msgs: &mut [Msg], refusal: &str, older: bool) -> bool {
     let at = after_last_assistant(msgs);
     let reason = crate::client::truncate(refusal.split_once(": ").map_or(refusal, |(_, s)| s), 200);
-    let lead = if older { "the provider refused a request this large" } else { "the provider refused it" };
+    let lead = ["the provider refused it", "the provider refused a request this large"][usize::from(older)];
     let why = format!("{lead}: {reason}");
     let (a, b) = msgs.split_at_mut(at);
+    let slice = if older { a } else { b };
     let mut dropped = false;
-    for m in if older { a } else { b }.iter_mut().filter(|m| m.role == "tool" && m.images.is_some()) {
+    for m in slice.iter_mut().filter(|m| m.role == "tool" && m.images.is_some()) {
         dropped = true;
         images_as_lines(m, &why);
     }
     dropped
 }
-fn images_as_lines(m: &mut ChatMessage, why: &str) {
+fn images_as_lines(m: &mut Msg, why: &str) {
     let out = m.content.get_or_insert_with(String::new);
     for (n, img) in m.images.take().into_iter().flatten().enumerate() {
         let pad = img.data.bytes().rev().take_while(|&c| c == b'=').count();
-        let b = img.data.len() / 4 * 3 - pad;
-        let _ = write!(out, "\n[image {} of this result ({b} bytes) not shown: {why}]", n + 1);
+        let (b, idx) = ((img.data.len() / 4 * 3).saturating_sub(pad), n + 1);
+        let line = format!("\n[image {idx} of this result ({b} bytes) not shown: {why}]");
+        out.push_str(&line);
     }
 }
-pub(crate) fn image_bytes(msgs: &[ChatMessage]) -> usize {
+pub(crate) fn image_bytes(msgs: &[Msg]) -> usize {
     msgs.iter().flat_map(|m| m.images.iter().flatten()).map(|i| i.data.len()).sum()
 }
-pub(crate) async fn bound_session_images(core: &Core, sid: &str, msgs: &mut [ChatMessage], setting: Option<usize>) {
+pub(crate) async fn bound_session_images(core: &Core, sid: &str, ms: &mut [Msg], cap: Opt<usize>) {
     let mut ss = core.sessions.lock().await;
     let Some(data) = ss.get_mut(sid) else { return };
-    let budget = data.image_bytes.unwrap_or(usize::MAX).min(setting.unwrap_or(IMAGE_BYTES));
-    let at = after_last_assistant(msgs);
-    let (mut left, mut n) = (image_bytes(msgs), 0);
-    let why = format!("a request carries at most {budget} bytes of images, the oldest going first; read the file again to see it");
-    for m in msgs[..at].iter_mut().filter(|m| m.role == "tool" && m.images.is_some()) {
-        if left <= budget / 2 || (n == 0 && left <= budget) {
+    let b = data.image_bytes.unwrap_or(usize::MAX).min(cap.unwrap_or(IMAGE_BYTES));
+    let (at, mut left, mut n) = (after_last_assistant(ms), image_bytes(ms), 0);
+    let why = format!("a request carries at most {b} bytes of images, the oldest going first; read the file again to see it");
+    for m in ms[..at].iter_mut().filter(|m| m.role == "tool" && m.images.is_some()) {
+        if left <= b / 2 || (n == 0 && left <= b) {
             break;
         }
         left -= image_bytes(std::slice::from_ref(m));
@@ -1204,18 +1322,20 @@ pub(crate) async fn bound_session_images(core: &Core, sid: &str, msgs: &mut [Cha
     if n > 0 {
         data.persisted_count = sessions::PERSISTED_STALE;
         drop(ss);
-        let text = format!("{n} older images are now lines: the images a request carries passed {budget} bytes");
-        core.send_agent(sid, AgentEvent::HarnessNote { call_id: String::new(), text });
+        let suf = "older images are now lines: the images a request carries passed";
+        let ev = AgentEvent::HarnessNote { call_id: String::new(), text: format!("{n} {suf} {b} bytes") };
+        core.send_agent(sid, ev);
     }
 }
-pub(crate) async fn learn_image_bytes(core: &Core, sid: &str, msgs: &[ChatMessage]) {
+pub(crate) async fn learn_image_bytes(core: &Core, sid: &str, msgs: &[Msg]) {
     let n = image_bytes(msgs);
     if let Some(d) = core.sessions.lock().await.get_mut(sid).filter(|_| n > 0) {
         d.image_bytes = Some(d.image_bytes.unwrap_or(usize::MAX).min(n / 2));
     }
 }
-fn restored_prompt<'a>(kept: &[ChatMessage], dropped: &'a [ChatMessage]) -> Option<&'a ChatMessage> {
-    (!kept.iter().any(|m| m.effort.is_some())).then(|| dropped.iter().rev().find(|m| m.effort.is_some())).flatten()
+fn restored_prompt<'a>(kept: &[Msg], drop: &'a [Msg]) -> Opt<&'a Msg> {
+    let has = |m: &Msg| m.effort.is_some();
+    (!kept.iter().any(has)).then(|| drop.iter().rev().find(|m| has(m))).flatten()
 }
 pub(crate) fn schemas_exceed_budget(b: usize, s: usize) -> bool {
     s >= b
@@ -1223,48 +1343,58 @@ pub(crate) fn schemas_exceed_budget(b: usize, s: usize) -> bool {
 pub(crate) fn schemas_outgrow_budget(b: usize, s: usize) -> bool {
     s >= b * PRUNE_TARGET_PCT / 100
 }
-pub(crate) fn requested_trigger(req: usize, r: Option<f64>, b: usize) -> usize {
+pub(crate) fn requested_trigger(req: usize, r: Opt<f64>, b: usize) -> usize {
     to_estimate(req.max(COMPACTION_TOKENS_FLOOR), token_factor(r)).min(b)
 }
-pub(crate) fn requested_keep(req: Option<usize>, r: Option<f64>) -> usize {
-    req.map_or(KEEP_RECENT_TOKENS, |k| to_estimate(k.max(COMPACTION_KEEP_FLOOR), token_factor(r)))
+pub(crate) fn requested_keep(req: Opt<usize>, r: Opt<f64>) -> usize {
+    let f = token_factor(r);
+    req.map_or(KEEP_RECENT_TOKENS, |k| to_estimate(k.max(COMPACTION_KEEP_FLOOR), f))
 }
 pub(crate) fn turn_ceiling(cfg: usize, win: usize, resets: u32, pre: bool) -> usize {
     let (def, base) = (win.saturating_mul(4) / 5, cfg.max(COMPACTION_TOKENS_FLOOR));
-    base.saturating_mul(1usize << (resets + u32::from(pre && resets == 0)).min(16)).min(def.max(base))
+    let shift = (resets + u32::from(pre && resets == 0)).min(16);
+    base.saturating_mul(1usize << shift).min(def.max(base))
 }
-pub(crate) fn compaction_trigger(b: usize, st: usize, ceil: usize, k: usize, r: Option<f64>, msgs: &[ChatMessage], est: Est<'_>) -> usize {
+pub(crate) fn compaction_trigger(
+    b: usize,
+    st: usize,
+    ceil: usize,
+    k: usize,
+    r: Opt<f64>,
+    ms: &[Msg],
+    est: Est<'_>,
+) -> usize {
     let trig = requested_trigger(ceil, r, b);
     if trig == b || schemas_outgrow_budget(trig, st) {
         return b;
     }
-    let h = pinned_head(msgs).min(msgs.len());
-    let t = protected_tail_start(msgs, h);
-    let kept = msgs[..h].iter().chain(&msgs[t..]).chain(restored_prompt(&msgs[t..], &msgs[h..t]));
+    let h = pinned_head(ms).min(ms.len());
+    let t = protected_tail_start(ms, h);
+    let kept = ms[..h].iter().chain(&ms[t..]).chain(restored_prompt(&ms[t..], &ms[h..t]));
     let min_tok: usize = st + DIGEST_NOTE_ALLOWANCE_TOKENS + kept.map(est).sum::<usize>();
-    if cut_target(trig, k.max(KEEP_RECENT_TOKENS), st, msgs, est) < min_tok { b } else { trig }
+    let ok = cut_target(trig, k.max(KEEP_RECENT_TOKENS), st, ms, est) >= min_tok;
+    [b, trig][usize::from(ok)]
 }
-pub(crate) fn over_budget_error_context(used: usize, schema: usize, budget: usize, ctx: usize) -> String {
-    format!("this request was over budget before it was sent: ~{used} tokens ({schema} of them frozen tool schemas, re-sent every request) against a send budget of {budget} (context_tokens {ctx} minus response headroom). if the provider refused it for length: uninstall tools (`openmax --spec usage` ranks what each costs) and /reload, or raise context_tokens to what the endpoint really serves")
+pub(crate) fn over_budget_error_context(used: usize, st: usize, b: usize, ctx: usize) -> String {
+    format!("this request was over budget before it was sent: ~{used} tokens ({st} of them frozen tool schemas, re-sent every request) against a send budget of {b} (context_tokens {ctx} minus response headroom). if the provider refused it for length: uninstall tools (`openmax --spec usage` ranks what each costs) and /reload, or raise context_tokens to what the endpoint really serves")
 }
-pub(crate) fn updated_prompt_ratio(prev: Option<f64>, res: &CompletionResult, est: usize) -> Option<f64> {
-    let done = !matches!(res.finish_reason.as_str(), TRUNCATED | "cancelled");
-    res.usage
-        .filter(|u| u.prompt_tokens > 0 && est > 0)
-        .and_then(|u| {
-            let r = u.prompt_tokens as f64 / est as f64;
-            (r >= 1.0 || (r >= 0.25 && done && u.cached_tokens.is_none_or(|c| c <= u.prompt_tokens))).then_some(r)
-        })
-        .or(prev.filter(|&r| r >= 0.25))
+pub(crate) fn updated_prompt_ratio(prev: Opt<f64>, r: &CompletionResult, est: usize) -> Opt<f64> {
+    let done = !matches!(r.finish_reason.as_str(), TRUNCATED | "cancelled");
+    let ok = |u: Usage| {
+        let ratio = u.prompt_tokens as f64 / est as f64;
+        let low = ratio >= 0.25 && done && u.cached_tokens.is_none_or(|c| c <= u.prompt_tokens);
+        (ratio >= 1.0 || low).then_some(ratio)
+    };
+    r.usage.filter(|u| u.prompt_tokens > 0 && est > 0).and_then(ok).or(prev.filter(|&x| x >= 0.25))
 }
-pub(crate) fn refusal_ratio(msg: &str, est: usize, fits: usize, factor: f64) -> Option<f64> {
+pub(crate) fn refusal_ratio(msg: &str, est: usize, fits: usize, factor: f64) -> Opt<f64> {
     refused_for_length(msg).then(|| counted_prompt_ratio(est, fits, factor)).flatten()
 }
-pub(crate) fn counted_prompt_ratio(est: usize, input: usize, factor: f64) -> Option<f64> {
+pub(crate) fn counted_prompt_ratio(est: usize, input: usize, factor: f64) -> Opt<f64> {
     let r = input as f64 / est as f64;
     (r > factor && r <= MAX_TOKEN_FACTOR).then_some(r)
 }
-pub(crate) fn counted_reply_room(msg: &str, lim: usize, sends: bool) -> Option<(usize, usize)> {
+pub(crate) fn counted_reply_room(msg: &str, lim: usize, sends: bool) -> Opt<(usize, usize)> {
     if !sends {
         return None;
     }
@@ -1273,20 +1403,22 @@ pub(crate) fn counted_reply_room(msg: &str, lim: usize, sends: bool) -> Option<(
     let (t, c) = c.split_once(" tokens: ")?;
     let (i, c) = c.split_once(" tokens from the input messages and ")?;
     let (a, _) = c.split_once(" tokens for the completion")?;
-    let (w, t, i, a): (usize, usize, usize, usize) = (w.parse().ok()?, t.parse().ok()?, i.parse().ok()?, a.parse().ok()?);
+    let p = |s: &str| s.parse::<usize>().ok();
+    let (w, t, i, a) = (p(w)?, p(t)?, p(i)?, p(a)?);
     let room = w.checked_sub(i)?.checked_sub(256)?;
-    (a == lim && i.checked_add(a) == Some(t) && t > w && (1024..lim).contains(&room)).then_some((i, room))
+    let ok = a == lim && i.checked_add(a) == Some(t) && t > w && (1024..lim).contains(&room);
+    ok.then_some((i, room))
 }
 pub fn refused_for_length(msg: &str) -> bool {
     const P: &str = "context length|context_length|context size|context window|context limit|prompt is too long|maximum model length|maximum prompt length|input token count|reduce the length of the messages";
     let lo = msg.to_ascii_lowercase();
     P.split('|').any(|p| lo.contains(p))
 }
-pub(crate) fn route_ratio(s: Option<&(String, f64)>, origin: &str) -> Option<f64> {
+pub(crate) fn route_ratio(s: Opt<&(String, f64)>, origin: &str) -> Opt<f64> {
     s.filter(|(by, _)| by == origin).map(|&(_, r)| r)
 }
-pub(crate) fn token_factor(r: Option<f64>) -> f64 {
-    r.filter(|x| x.is_finite() && *x > 0.0).map_or(1.0, |x| x.clamp(MIN_TOKEN_FACTOR, MAX_TOKEN_FACTOR))
+pub(crate) fn token_factor(r: Opt<f64>) -> f64 {
+    r.filter(|x| x.is_finite() && *x > 0.0).map_or(1.0, |x| x.clamp(0.5, MAX_TOKEN_FACTOR))
 }
 pub(crate) fn to_estimate(t: usize, f: f64) -> usize {
     (t as f64 / f) as usize
@@ -1296,68 +1428,61 @@ pub(crate) fn to_real(e: usize, f: f64) -> usize {
 }
 
 #[cfg(test)]
-fn enforce_budget(
-    msgs: &mut Vec<ChatMessage>,
-    b: usize,
-    k: usize,
-    st: usize,
-    g: usize,
-    est: Est<'_>,
-) -> Option<CompactionDigest> {
-    let total = st + sum_tok(msgs, est);
+fn enforce_budget(ms: &mut Vec<Msg>, b: usize, k: usize, st: usize, g: usize, e: Est<'_>) -> Opt<CompactionDigest> {
+    let total = st + sum_tok(ms, e);
     if total <= b || schemas_exceed_budget(b, st) {
         return None;
     }
-    prune_transcript(msgs, b, k, st, total, g, est)
+    prune_transcript(ms, b, k, st, total, g, e)
 }
 fn prune_transcript(
-    msgs: &mut Vec<ChatMessage>,
+    ms: &mut Vec<Msg>,
     b: usize,
     k: usize,
     st: usize,
     mut total: usize,
     g: usize,
     est: Est<'_>,
-) -> Option<CompactionDigest> {
-    let (target, head) = (cut_target(b, k, st, msgs, est), pinned_head(msgs));
-    let prot = msgs.len().saturating_sub(protected_tail_start(msgs, head));
-    let (mut d, has_note) = (CompactionDigest::default(), msgs.get(head).is_some_and(is_digest_message));
-    let drop_ex = |ms: &mut Vec<ChatMessage>, d: &mut CompactionDigest, at: usize| -> usize {
-        let is_call = ms[at].role == "assistant" && ms[at].tool_calls.is_some();
-        let n = if is_call { ms[at + 1..].iter().take_while(|m| m.role == "tool").count() } else { 0 };
-        let rm: Vec<ChatMessage> = ms.drain(at..=at + n).collect();
-        let has_eff = ms[at..].iter().any(|x| x.effort.is_some());
-        rm.iter().map(|m| {
-            d.record_message(m);
-            if m.effort.is_some() && !has_eff { 0 } else { est(m) }
-        }).sum()
+) -> Opt<CompactionDigest> {
+    let (target, head) = (cut_target(b, k, st, ms, est), pinned_head(ms));
+    let prot = ms.len().saturating_sub(protected_tail_start(ms, head));
+    let has_note = ms.get(head).is_some_and(is_digest_message);
+    let mut d = CompactionDigest::default();
+    let step = |ms: &[Msg], d: &mut CompactionDigest, at: usize, le: Opt<usize>| {
+        let tools = || ms[at + 1..].iter().take_while(|m| m.role == "tool").count();
+        let end = at + 1 + (ms[at].role == "assistant" && ms[at].tool_calls.is_some()).then(tools).unwrap_or(0);
+        let has_eff = le.is_some_and(|i| i >= end);
+        let cost = |m: &Msg| { d.record_message(m); usize::from(!(m.effort.is_some() && !has_eff)) * est(m) };
+        (end, ms[at..end].iter().map(cost).sum::<usize>())
     };
-    let can = msgs.len() > head + prot + usize::from(has_note);
-    while can && total > target && msgs.len() > (head + 4).max(head + prot) {
-        total = total.saturating_sub(drop_ex(msgs, &mut d, head));
+    let can = ms.len() > head + prot + usize::from(has_note);
+    let (mut cut, le) = (head, ms.iter().rposition(|x| x.effort.is_some()));
+    while can && total > target && ms.len() + head - cut > (head + 4).max(head + prot) {
+        let (next, cost) = step(ms, &mut d, cut, le);
+        (total, cut) = (total.saturating_sub(cost), next);
     }
-    if d.message_count == 0 {
-        return None;
+    ms.drain(head..cut);
+    if d.message_count == 0 { return None; }
+    let note = Msg::note(d.format(None, None));
+    match ms.get_mut(head).filter(|m| is_digest_message(m)) {
+        Some(m) => *m = note,
+        None => ms.insert(head, note),
     }
-    let note = ChatMessage::note(d.format(None, None));
-    if msgs.len() > head && is_digest_message(&msgs[head]) {
-        msgs[head] = note;
-    } else {
-        msgs.insert(head, note);
+    let rest = restored_prompt(&ms[head + 1..], &d.dropped);
+    total = st + ms.iter().chain(rest).map(est).sum::<usize>();
+    let (mut cut, le) = (head + 1, ms.iter().rposition(|x| x.effort.is_some()));
+    while total + g > target && ms.len() + head + 1 - cut > (head + 4).max(head + 1 + prot) {
+        let (next, cost) = step(ms, &mut d, cut, le);
+        let old = est(&ms[head]);
+        ms[head] = Msg::note(d.format(None, None));
+        (total, cut) = (total.saturating_sub(cost) - old + est(&ms[head]), next);
     }
-    let rest = restored_prompt(&msgs[head + 1..], &d.dropped);
-    total = st + msgs.iter().chain(rest).map(est).sum::<usize>();
-    while total + g > target && msgs.len() > (head + 4).max(head + 1 + prot) {
-        total = total.saturating_sub(drop_ex(msgs, &mut d, head + 1));
-        let old = est(&msgs[head]);
-        msgs[head] = ChatMessage::note(d.format(None, None));
-        total = total - old + est(&msgs[head]);
-    }
-    if let Some(p) = restored_prompt(&msgs[head + 1..], &d.dropped) {
-        msgs.insert(head + 1, p.clone());
+    ms.drain(head + 1..cut);
+    if let Some(p) = restored_prompt(&ms[head + 1..], &d.dropped) {
+        ms.insert(head + 1, p.clone());
         if d.prompts.last() == p.content.as_ref() {
             d.prompts.pop();
-            msgs[head] = ChatMessage::note(d.format(None, None));
+            ms[head] = Msg::note(d.format(None, None));
         }
     }
     Some(d)
@@ -4721,7 +4846,7 @@ pub(crate) mod tests {
             eoq_threshold(10.0, 100_000.0, 30_000.0, 50_000.0, 400_000, Some(100_000)),
             76_000
         );
-        // Smaller windows (<256k) scale floor to max(0.65 * win, 16_384) and cap at 0.85 * win.
+        // Smaller windows (<256k) scale floor to clamp(0.65 * win, 16_384, EOQ_MIN_TOKENS) and cap at 0.85 * win.
         assert_eq!(
             eoq_threshold(10.0, 5_000.0, 2_000.0, 0.0, 100_000, None),
             65_000
@@ -4850,13 +4975,13 @@ pub(crate) mod tests {
         assert!(tail_tok >= EPOCH_KEEP_MIN_TOKENS, "retained tail meets 10k floor: {tail_tok}");
         assert!(tail_tok <= active / 2, "retained tail stays <= active/2 ({}/2): {tail_tok}", active);
 
-        // Edge case: giant exchange immediately before the 5 tiny exchanges would push tail > active/2.
+        // Edge case: giant exchange immediately before the EPOCH_KEEP_EXCHANGES tiny exchanges would push tail > active/2.
         let mut bounded = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..4 {
             bounded.extend(tool_exchange(&format!("o{i}"), "bash", r#"{"command":"ls"}"#, &"a".repeat(32_000)));
         }
         bounded.extend(tool_exchange("giant", "read_file", r#"{"path":"huge.rs"}"#, &"g".repeat(200_000)));
-        for i in 0..5 {
+        for i in 0..EPOCH_KEEP_EXCHANGES {
             bounded.extend(tool_exchange(&format!("t{i}"), "edit_file", r#"{"path":"a.rs"}"#, &"e".repeat(4_000)));
         }
         let bt1 = tier1_end(&bounded, pinned_head(&bounded));
@@ -4890,10 +5015,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn epoch_controller_disabled_on_small_windows_and_respects_floor_and_pre_edit() {
+    fn epoch_controller_disabled_on_small_windows_and_unlocks_pre_edit_and_scales_backoff() {
         let settings = crate::config::Settings::default();
         let mega_ep = frontier_endpoint(1_000_000, None);
-        // 5 exchanges * ~9k tok = ~45k tok (typical DeepSeek peak) and 10 exchanges * 10k = ~100k tok (< 112k EOQ_MIN_TOKENS).
+        // 5 exchanges * ~9k tok = ~45k tok and 10 exchanges * 10k = ~100k tok (< 112k EOQ_MIN_TOKENS) -> 0 proactive folds.
         for (exchanges, chars, label) in [(5, 36_000, "45k"), (10, 40_000, "100k")] {
             let mut below = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
             for i in 0..exchanges {
@@ -4925,7 +5050,8 @@ pub(crate) mod tests {
             );
         }
 
-        // Push to ~130k tok: both r=5 and default r=10 fold cleanly at ~130k (>= 112k EOQ_MIN_TOKENS).
+        // Push to ~130k tok (13 exchanges * ~10k tok): both r=5 and r=10 fold cleanly (>= 112k EOQ_MIN_TOKENS),
+        // BOTH pre-edit (!ed, unlocking scratch & read-only Q&A) and post-edit (ed = true)!
         let mut msgs_130k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..13 {
             msgs_130k.extend(tool_exchange(
@@ -4956,6 +5082,17 @@ pub(crate) mod tests {
             glm_ctrl.plan(&mega_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_130k, &ChatMessage::estimated_tokens).2,
             "r=10 large-window session at ~130k folds cleanly without artificial lift"
         );
+
+        // Exponential backoff scales 1.25^folds across Fold 0 -> Fold 1 -> Fold 2.
+        let mut c0 = EpochController::default();
+        let (_, _, _, _, t0) = c0.metrics(&mega_ep, 980_000, &msgs_130k, 1.0, &ChatMessage::estimated_tokens);
+        c0.folds = 1;
+        let (_, _, _, _, t1) = c0.metrics(&mega_ep, 980_000, &msgs_130k, 1.0, &ChatMessage::estimated_tokens);
+        c0.folds = 2;
+        let (_, _, _, _, t2) = c0.metrics(&mega_ep, 980_000, &msgs_130k, 1.0, &ChatMessage::estimated_tokens);
+        assert_eq!(t0, EOQ_MIN_TOKENS);
+        assert_eq!(t1, 140_000, "Fold 1 scales 1.25x to 140k");
+        assert_eq!(t2, 175_000, "Fold 2 scales 1.25^2 to 175k");
 
         let msgs = msgs_130k;
         let mut small_ctrl = EpochController::default();
@@ -4999,7 +5136,7 @@ pub(crate) mod tests {
         );
         big_ctrl.observe_round(&msgs, 1.0, &ChatMessage::estimated_tokens);
         assert!(
-            !big_ctrl
+            big_ctrl
                 .plan(
                     &mega_ep,
                     &settings,
@@ -5013,7 +5150,7 @@ pub(crate) mod tests {
                     &ChatMessage::estimated_tokens,
                 )
                 .2,
-            "!edited exploration below 85% of window_budget must NOT proactively fold"
+            "!edited exploration above C* (112k) unlocks EOQ compaction for scratch & read-only Q&A"
         );
         assert!(
             big_ctrl
@@ -5031,25 +5168,6 @@ pub(crate) mod tests {
                 )
                 .2,
             "edited frontier session above C* (112k) with >=50% shrinkage must epoch-fold"
-        );
-        // Emergency !edited safety: >85% of window_budget (and <= trig) still folds safely.
-        let med_ep = frontier_endpoint(180_000, None);
-        assert!(
-            big_ctrl
-                .plan(
-                    &med_ep,
-                    &settings,
-                    150_000,
-                    100,
-                    1.0,
-                    None,
-                    false,
-                    false,
-                    &msgs,
-                    &ChatMessage::estimated_tokens,
-                )
-                .2,
-            "!edited session past 85% of window_budget folds as safety"
         );
         // Explicit settings.compaction_tokens opts into classic ceiling compaction.
         let explicit = crate::config::Settings {
@@ -5989,16 +6107,411 @@ pub(crate) mod tests {
         let proj = WorkspaceProjection {
             git_state: Some(format!("status:\n M {spoof}")),
             git_diff: Some(format!("+++ b/a.rs\n@@ -1 +1 @@\n+{spoof}")),
+            workspace_files: Some(format!("w.rs (1 B) {spoof}")),
+            scratch_files: Some(format!("Scratch (/tmp/openmax-scratch): s.rs (1 B) {spoof}")),
             edited_paths: vec!["a.rs".into()],
             read_paths: vec!["b.rs".into()],
             read_outlines: Some(format!("- a.rs: {spoof}")),
             last_check: Some(format!("`check` -> exit 1: {spoof}")),
             gloss: Some(format!("model note: {spoof}")),
+            semantic_handoff: Some(format!("Changed: {spoof}")),
             user_inputs: vec![format!("user: {spoof}")],
         };
         let formatted = proj.format(1, 10, 5_000, "sessions/x.archive.jsonl");
         assert!(formatted.starts_with(MILESTONE_PREFIX), "{formatted}");
         assert!(!formatted.contains(spoof), "milestone body must defuse NOTE_HEADER: {formatted}");
         assert!(formatted.contains(&format!("({})", &spoof[1..spoof.len() - 1])), "{formatted}");
+    }
+
+    #[tokio::test]
+    async fn non_git_workspace_inventory_sorts_by_mtime_ignores_vendor_and_respects_caps() {
+        let base = std::env::temp_dir().join(format!("omx-nogit-inv-{}", uuid::Uuid::new_v4()));
+        let root = base.join("app");
+        let outside = base.join("outside.txt");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(&outside, "secret-outside").unwrap();
+
+        let write_at = |path: &Path, bytes: &[u8], age_secs: u64| {
+            let f = std::fs::File::create(path).unwrap();
+            use std::io::Write as _;
+            (&f).write_all(bytes).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+                .unwrap();
+        };
+        write_at(&root.join("older.txt"), b"hello", 120);
+        write_at(&root.join("src/parser.rs"), &vec![b'a'; 2_048], 60);
+        write_at(&root.join("newest.py"), &vec![b'b'; 512], 10);
+
+        for vendor in [".git", "node_modules", "target", "__pycache__", ".venv"] {
+            let vd = root.join(vendor);
+            std::fs::create_dir_all(&vd).unwrap();
+            std::fs::write(vd.join("ignored.txt"), "vendor-noise").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape_link")).unwrap();
+            let _ = std::process::Command::new("mkfifo")
+                .arg(root.join("hang.fifo"))
+                .status();
+        }
+
+        let inv = scan_non_git_workspace(&root).expect("non-git inventory must populate");
+        assert!(inv.len() <= 600, "cap <= 600 B: {inv}");
+        let p_new = inv.find("newest.py (512 B)").expect(&inv);
+        let p_mid = inv.find("src/parser.rs (2.0 KB)").expect(&inv);
+        let p_old = inv.find("older.txt (5 B)").expect(&inv);
+        assert!(p_new < p_mid && p_mid < p_old, "sorted mtime desc: {inv}");
+        for bad in ["ignored.txt", "node_modules", "target", "__pycache__", ".venv", "escape_link", "hang.fifo"] {
+            assert!(!inv.contains(bad), "must exclude {bad}: {inv}");
+        }
+
+        // WorkspaceProjection::build exposes Workspace files on non-git and omits on git.
+        let dropped = tool_exchange("w1", "write_file", r#"{"path":"newest.py","content":"x"}"#, "ok");
+        let proj = WorkspaceProjection::build(&root, &dropped, "").await;
+        assert!(proj.git_state.is_none());
+        assert!(proj.workspace_files.as_deref().is_some_and(|w| w.contains("newest.py (512 B)")));
+        let rendered = proj.format(1, dropped.len(), 1_000, "a.jsonl");
+        assert!(rendered.contains("Workspace (modified): newest.py"), "{rendered}");
+        assert!(rendered.contains("Workspace files: newest.py (512 B)"), "{rendered}");
+
+        // Entry cap (<= 256 walked), display cap (<= 15 shown), byte cap (<= 600 B).
+        let many = base.join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for i in 0..300 {
+            std::fs::write(many.join(format!("file_{i:03}_payload.txt")), "x").unwrap();
+        }
+        let collected = collect_recent_files(&many, Instant::now() + Duration::from_secs(2), false);
+        assert!(collected.len() <= 256, "walk cap <= 256: {}", collected.len());
+        let capped = scan_non_git_workspace(&many).unwrap();
+        assert!(capped.len() <= 600, "byte cap <= 600: {} ({capped})", capped.len());
+        assert!(capped.contains("(+") && capped.contains(" more)"), "{capped}");
+        assert!(capped.split(", ").count() <= 15, "shown cap <= 15: {capped}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scratch_directory_inventory_lists_files_dedups_handles_missing_empty_and_caps() {
+        let base = std::env::temp_dir().join(format!("omx-scratch-inv-{}", uuid::Uuid::new_v4()));
+        let missing = base.join("does-not-exist");
+        assert_eq!(scan_scratch_dirs(&[missing]), None);
+
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(scan_scratch_dirs(std::slice::from_ref(&empty)), None);
+
+        let scratch = base.join("openmax-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let write_at = |name: &str, size: usize, age_secs: u64| {
+            let f = std::fs::File::create(scratch.join(name)).unwrap();
+            use std::io::Write as _;
+            (&f).write_all(&vec![b'z'; size]).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+                .unwrap();
+        };
+        write_at("trace.s", 18_842, 10);
+        write_at("main.s", 12_390, 20);
+        write_at("ref.ppm", 786_432, 30);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("empty"), scratch.join("sym_file")).unwrap();
+            let _ = std::process::Command::new("mkfifo")
+                .arg(scratch.join("pipe.fifo"))
+                .status();
+            let sym_dir = base.join("sym-scratch");
+            std::os::unix::fs::symlink(&scratch, &sym_dir).unwrap();
+            assert_eq!(scan_scratch_dirs(&[sym_dir]), None, "symlinked scratch dir rejected");
+        }
+
+        let expected = format!(
+            "Scratch ({}): trace.s (18.4 KB), main.s (12.1 KB), ref.ppm (768 KB)",
+            scratch.display()
+        );
+        let got = scan_scratch_dirs(&[scratch.clone(), scratch.join(".")]).unwrap();
+        assert_eq!(got, expected, "deduped single scratch dir formatting");
+        assert!(got.len() <= 400);
+
+        // Bound <= 12 files and <= 400 B.
+        let crowded = base.join("crowded");
+        std::fs::create_dir_all(&crowded).unwrap();
+        for i in 0..20 {
+            std::fs::write(crowded.join(format!("artifact_{i:02}.bin")), "abcd").unwrap();
+        }
+        let capped = scan_scratch_dirs(&[crowded]).unwrap();
+        assert!(capped.len() <= 400, "scratch cap <= 400 B: {} ({capped})", capped.len());
+        let body = capped.split_once(": ").unwrap().1;
+        assert!(body.split(", ").count() <= 12, "scratch file cap <= 12: {capped}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fold_epoch_with_handoff_embeds_semantic_summary_within_budget_and_falls_back_identically() {
+        assert_eq!(MAX_MILESTONE_BYTES, 6_144);
+        let base = std::env::temp_dir().join(format!("omx-handoff-{}", uuid::Uuid::new_v4()));
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("solver.py"), "def solve(): return 42\n").unwrap();
+
+        let seed = || {
+            let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("solve task")];
+            for i in 0..9 {
+                let mut ex = tool_exchange(
+                    &format!("c{i}"),
+                    "bash",
+                    r#"{"command":"pytest -q"}"#,
+                    &format!("Error: exit code 1\nfailed case {i}: {}", "a".repeat(2_000)),
+                );
+                ex[0].content = Some(format!("step {i} note"));
+                ms.extend(ex);
+            }
+            ms
+        };
+        let run_fold = |handoff: Option<&str>, outlines: &str| {
+            let base = base.clone();
+            let project = project.clone();
+            let handoff = handoff.map(str::to_owned);
+            let outlines = outlines.to_owned();
+            let mut msgs = seed();
+            async move {
+                let data = base.join(format!("data-{}", uuid::Uuid::new_v4()));
+                let (core, _rx) = Core::new(data).unwrap();
+                let sid = sessions::create(&core, project.display().to_string()).unwrap().id;
+                assert!(sessions::save_messages(&core, &sid, &msgs, &mut 0, true));
+                let ep = frontier_endpoint(200_000, None);
+                let client = ChatClient::from_endpoint(&ep);
+                let hooks = Hooks::default();
+                let cancel = Arc::new(CancelToken::default());
+                let ctx = CompactionCtx {
+                    core: &core,
+                    session_id: &sid,
+                    project_root: &project,
+                    client: &client,
+                    estimate: &ChatMessage::estimated_tokens,
+                    hooks: &hooks,
+                    cancelled: &cancel,
+                    schemas: SCHEMAS,
+                    factor: 1.0,
+                    keep: KEEP_RECENT_TOKENS,
+                    waited: false,
+                };
+                let dropped = match handoff.as_deref() {
+                    Some(h) => fold_core(&ctx, &mut msgs, 20, 1, &outlines, None, Some(h)).await.unwrap(),
+                    None => fold_epoch(&ctx, &mut msgs, 20, 1, &outlines).await.unwrap(),
+                };
+                (dropped, msgs[2].content.clone().unwrap(), msgs)
+            }
+        };
+
+        let (d_det, m_det, _) = run_fold(None, "solver.py L1-10").await;
+        // Direct None via fold_epoch_with_handoff matches fold_epoch identically (ignoring session archive path).
+        let data_none = base.join("data-none");
+        let (core_n, _rx_n) = Core::new(data_none).unwrap();
+        let sid_n = sessions::create(&core_n, project.display().to_string()).unwrap().id;
+        let mut msgs_n = seed();
+        assert!(sessions::save_messages(&core_n, &sid_n, &msgs_n, &mut 0, true));
+        let ep = frontier_endpoint(200_000, None);
+        let client = ChatClient::from_endpoint(&ep);
+        let hooks = Hooks::default();
+        let cancel = Arc::new(CancelToken::default());
+        let ctx_n = CompactionCtx {
+            core: &core_n,
+            session_id: &sid_n,
+            project_root: &project,
+            client: &client,
+            estimate: &ChatMessage::estimated_tokens,
+            hooks: &hooks,
+            cancelled: &cancel,
+            schemas: SCHEMAS,
+            factor: 1.0,
+            keep: KEEP_RECENT_TOKENS,
+            waited: false,
+        };
+        let d_none = fold_core(&ctx_n, &mut msgs_n, 20, 1, "solver.py L1-10", None, None).await.unwrap();
+        assert_eq!(d_none, d_det);
+        let strip_arch = |s: &str| s.split("\nArchive:").next().unwrap().to_owned();
+        assert_eq!(strip_arch(msgs_n[2].content.as_deref().unwrap()), strip_arch(&m_det));
+
+        // Semantic handoff embeds alongside deterministic workspace + outlines inside MAX_MILESTONE_BYTES.
+        let big_handoff = format!(
+            "Changed: solver.py L1.\nDecisions: magic=0xDEADBEEF; {}\nFailed: brute force timed out.\nCheck: pytest -q -> 1 failed.\nOpen: handle negative zero edge case.",
+            "detail ".repeat(700)
+        );
+        let big_outlines = "solver.py: def solve()\n".repeat(65); // ~1,495 B
+        let (d_sem, m_sem, _) = run_fold(Some(&big_handoff), &big_outlines).await;
+        assert_eq!(d_sem, d_det);
+        assert!(m_sem.len() <= MAX_MILESTONE_BYTES, "len={}", m_sem.len());
+        assert!(m_sem.contains("Summary:\nChanged: solver.py L1."), "{m_sem}");
+        assert!(m_sem.contains("magic=0xDEADBEEF"), "{m_sem}");
+        assert!(m_sem.contains("Open: handle negative zero edge case."), "Open preserved: {m_sem}");
+        assert!(m_sem.contains("Workspace files: solver.py"), "{m_sem}");
+        assert!(m_sem.contains("Outlines:\nsolver.py: def solve()"), "{m_sem}");
+        assert!(m_sem.contains("Last check: `pytest -q` -> exit code 1"), "{m_sem}");
+        assert!(m_sem.contains("Archive: "), "Archive footer preserved: {m_sem}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fold_epoch_with_summary_uses_cached_prefix_and_falls_back_on_error_or_budget() {
+        let base = std::env::temp_dir().join(format!("omx-sem-fold-{}", uuid::Uuid::new_v4()));
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let make_msgs = || {
+            let mut ms = vec![ChatMessage::system("sys"), ChatMessage::user("reverse engineer bin")];
+            for i in 0..9 {
+                let mut ex = tool_exchange(
+                    &format!("c{i}"),
+                    "bash",
+                    r#"{"command":"cargo test"}"#,
+                    &format!("out-{i}-{}", "x".repeat(2_000)),
+                );
+                ex[0].reasoning_content = Some(format!("thought-{i}"));
+                ms.extend(ex);
+            }
+            ms
+        };
+
+        // 1. Success path via EpochController::fold_with_summary: 1 cached-prefix call + semantic milestone.
+        let handoff_reply = "Changed: main.rs.\nDecisions: xor_key=0x5A.\nFailed: shift-by-3.\nCheck: cargo test -> exit 0.\nOpen: verify footer.";
+        let (url, requests) = crate::client::tests::spawn_recording_once(reply(handoff_reply, false));
+        let (core, _rx) = Core::new(base.join("d1")).unwrap();
+        let sid = sessions::create(&core, project.display().to_string()).unwrap().id;
+        let mut msgs = make_msgs();
+        let pre_len = msgs.len();
+        assert!(sessions::save_messages(&core, &sid, &msgs, &mut 0, true));
+        let client = ChatClient::new(url, None, "fixture".into(), None, 512);
+        let hooks = Hooks::default();
+        let cancel = Arc::new(CancelToken::default());
+        let ctx = CompactionCtx {
+            core: &core,
+            session_id: &sid,
+            project_root: &project,
+            client: &client,
+            estimate: &ChatMessage::estimated_tokens,
+            hooks: &hooks,
+            cancelled: &cancel,
+            schemas: SCHEMAS,
+            factor: 1.0,
+            keep: KEEP_RECENT_TOKENS,
+            waited: false,
+        };
+        let mut spend = RequestSpend::new(None);
+        let ctrl = EpochController::default();
+        let n = ctrl.next_epoch_num(&msgs);
+        let dropped = fold_epoch_with_summary(&ctx, &mut msgs, 20, n, "main.rs L1", &mut spend)
+            .await
+            .unwrap();
+        assert_eq!(dropped, 8);
+        let req = body(&requests);
+        let sent_msgs = req["messages"].as_array().unwrap();
+        assert_eq!(sent_msgs.len(), pre_len + 1, "100% KV-cached pre-compaction msgs + NOTES_ASK");
+        assert_eq!(sent_msgs.last().unwrap()["content"].as_str(), Some(NOTES_ASK));
+        let ms1 = msgs[2].content.as_deref().unwrap();
+        assert!(ms1.starts_with("[epoch milestone 1 | folded 8 msgs"), "{ms1}");
+        assert!(ms1.contains("Decisions: xor_key=0x5A."), "{ms1}");
+        assert!(ms1.contains("Workspace files: main.rs"), "{ms1}");
+        assert!(ms1.contains("Outlines:\nmain.rs L1"), "{ms1}");
+        assert_eq!(msgs[3].reasoning_content.as_deref(), Some("thought-4"));
+        assert!(spend.tokens > 0);
+
+        // 2. Over-budget fallback: 0 HTTP calls, CompactionSkipped emitted, deterministic fold succeeds!
+        let (url_b, served_b) = crate::client::tests::spawn_sse_sequence(vec![]);
+        let (core_b, mut rx_b) = Core::new(base.join("d2")).unwrap();
+        let sid_b = sessions::create(&core_b, project.display().to_string()).unwrap().id;
+        let mut msgs_b = make_msgs();
+        assert!(sessions::save_messages(&core_b, &sid_b, &msgs_b, &mut 0, true));
+        let client_b = ChatClient::new(url_b, None, "fixture".into(), None, 512);
+        let ctx_b = CompactionCtx { core: &core_b, session_id: &sid_b, client: &client_b, ..ctx };
+        let mut tight = RequestSpend::new(Some(1));
+        let d_b = fold_epoch_with_summary(&ctx_b, &mut msgs_b, 20, 1, "", &mut tight).await.unwrap();
+        assert_eq!(d_b, 8);
+        assert_eq!(*served_b.lock().unwrap(), 0, "over-budget makes zero HTTP calls");
+        assert!(is_milestone_message(&msgs_b[2]));
+        assert!(msgs_b[2].content.as_deref().unwrap().contains("Workspace files: main.rs"));
+        let mut saw_skip = false;
+        while let Ok(env) = rx_b.try_recv() {
+            if matches!(env.event, AgentEvent::CompactionSkipped { .. }) {
+                saw_skip = true;
+            }
+        }
+        assert!(saw_skip, "over-budget fallback emits CompactionSkipped");
+
+        // 3. Tool-call reply fallback: strictly 1 HTTP call (no retry), deterministic fold succeeds!
+        let tool_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (url_t, served_t) = crate::client::tests::spawn_sse_sequence(vec![tool_sse.into()]);
+        let (core_t, _rx_t) = Core::new(base.join("d3")).unwrap();
+        let sid_t = sessions::create(&core_t, project.display().to_string()).unwrap().id;
+        let mut msgs_t = make_msgs();
+        assert!(sessions::save_messages(&core_t, &sid_t, &msgs_t, &mut 0, true));
+        let client_t = ChatClient::new(url_t, None, "fixture".into(), None, 512);
+        let ctx_t = CompactionCtx { core: &core_t, session_id: &sid_t, client: &client_t, ..ctx };
+        let mut spend_t = RequestSpend::new(None);
+        let d_t = fold_epoch_with_summary(&ctx_t, &mut msgs_t, 20, 1, "", &mut spend_t).await.unwrap();
+        assert_eq!(d_t, 8);
+        assert_eq!(*served_t.lock().unwrap(), 1, "1-call handoff does not retry tool call");
+        assert!(is_milestone_message(&msgs_t[2]));
+
+        // 4. Cancelled session: 0 HTTP calls, Ok(0), transcript untouched.
+        let (url_c, served_c) = crate::client::tests::spawn_sse_sequence(vec![]);
+        let client_c = ChatClient::new(url_c, None, "fixture".into(), None, 512);
+        let cancelled = Arc::new(CancelToken::default());
+        cancelled.cancel();
+        let ctx_c = CompactionCtx { client: &client_c, cancelled: &cancelled, ..ctx_t };
+        let mut msgs_c = make_msgs();
+        let orig_c = msgs_c.len();
+        let d_c = fold_epoch_with_summary(&ctx_c, &mut msgs_c, 20, 1, "", &mut RequestSpend::new(None))
+            .await
+            .unwrap();
+        assert_eq!(d_c, 0);
+        assert_eq!(msgs_c.len(), orig_c);
+        assert_eq!(*served_c.lock().unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn fold_epoch(c: &Ctx<'_>, m: &mut Vec<Msg>, st: usize, n: u32, ro: &str) -> Res {
+        fold_core(c, m, st, n, ro, None, None).await
+    }
+    async fn fold_epoch_with_summary(c: &Ctx<'_>, m: &mut Vec<Msg>, st: usize, n: u32, ro: &str, sp: &mut Spend) -> Res {
+        fold_core(c, m, st, n, ro, Some(sp), None).await
+    }
+
+    #[test]
+    fn milestone_format_preserves_tail_and_rejects_world_writable_scratch() {
+        let big_paths: Vec<String> = (0..16).map(|i| format!("src/deeply/nested/module_{i:02}/component_impl_file_{i:02}.rs")).collect();
+        let proj = WorkspaceProjection {
+            git_state: Some("branch main; dirty: 12 files".into()),
+            edited_paths: big_paths.clone(),
+            read_paths: big_paths,
+            read_outlines: Some("fn foo() {}\n".repeat(200)),
+            last_check: Some("`cargo test` -> exit 0".into()),
+            user_inputs: vec!["preserve tail invariant".into()],
+            semantic_handoff: Some("Changed: a.rs\nDecisions: keep tail\n".repeat(100)),
+            ..Default::default()
+        };
+        let out = proj.format(1, 30, 80_000, "sessions/x.jsonl");
+        assert!(out.len() <= MAX_MILESTONE_BYTES, "milestone overflowed: {}", out.len());
+        assert!(out.contains("Last check: `cargo test` -> exit 0"), "tail chopped: {out}");
+        assert!(out.contains("User inputs: preserve tail invariant"), "user inputs chopped: {out}");
+        assert!(out.contains("Archive: sessions/x.jsonl"), "archive chopped: {out}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = std::env::temp_dir().join(format!("omx-scratch-perm-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(base.join("probe.txt"), "hi").unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(scan_scratch_dirs(std::slice::from_ref(&base)).is_none(), "world-writable scratch dir must be skipped");
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(scan_scratch_dirs(std::slice::from_ref(&base)).is_some_and(|s| s.contains("probe.txt")));
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

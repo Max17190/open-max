@@ -268,7 +268,7 @@ fn push_event(lines: &mut String, envelope: &AgentEventEnvelope) {
 /// entries say this process may write the log.
 fn write_events(core: &Core, id: &str, lines: &mut String) {
     if !lines.is_empty() {
-        let _ = append_records(&events_path(core, id), EVENTS_HEADER, &std::mem::take(lines), false);
+        let _ = append_records(&events_path(core, id), EVENTS_HEADER, std::mem::take(lines).as_bytes(), false);
     }
 }
 
@@ -305,8 +305,8 @@ pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
             break;
         }
         let record = record.unwrap_or(&line);
-        let object = serde_json::from_slice::<serde_json::Value>(record).is_ok_and(|record| record.is_object());
-        if !object {
+        let trimmed = record.trim_ascii_start();
+        if trimmed.first() != Some(&b'{') || serde_json::from_slice::<serde::de::IgnoredAny>(trimmed).is_err() {
             return Err(format!("{} is damaged at line {number}", path.display()));
         }
         out.write_all(record).and_then(|()| out.write_all(b"\n")).map_err(|e| format!("cannot write the replay: {e}"))?;
@@ -1189,25 +1189,24 @@ fn dir_sync_unsupported(e: &std::io::Error) -> bool {
     e.raw_os_error().is_some_and(|code| unsupported.contains(&code))
 }
 
-fn write_jsonl(path: &Path, messages: &[ChatMessage]) -> Result<(), String> {
-    let mut out = String::new();
+fn serialize_jsonl(messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(messages.len() * 256);
     for msg in messages {
-        out.push_str(&serde_json::to_string(msg).map_err(|e| e.to_string())?);
-        out.push('\n');
+        serde_json::to_writer(&mut out, msg).map_err(|e| e.to_string())?;
+        out.push(b'\n');
     }
-    write_atomic(path, out)
+    Ok(out)
+}
+
+fn write_jsonl(path: &Path, messages: &[ChatMessage]) -> Result<(), String> {
+    write_atomic(path, serialize_jsonl(messages)?)
 }
 
 fn append_jsonl(path: &Path, messages: &[ChatMessage], ordered: bool) -> Result<(), String> {
     // Serialize the whole tail first, then one write. Callers must heal on
     // failure (rewrite the full file) so a partial write cannot be re-appended
     // and duplicate complete lines when `persisted` is left unchanged.
-    let mut buf = String::new();
-    for msg in messages {
-        buf.push_str(&serde_json::to_string(msg).map_err(|e| e.to_string())?);
-        buf.push('\n');
-    }
-    append_text(path, &buf, ordered)
+    append_records(path, "", &serialize_jsonl(messages)?, ordered)
 }
 
 /// Append whole lines to a JSONL file, starting on a fresh line after its
@@ -1234,12 +1233,12 @@ fn append_jsonl(path: &Path, messages: &[ChatMessage], ordered: bool) -> Result<
 /// in a complete record or a torn one the loader drops, and a sync per save
 /// would cost every model request one.
 fn append_text(path: &Path, text: &str, ordered: bool) -> Result<(), String> {
-    append_records(path, "", text, ordered)
+    append_records(path, "", text.as_bytes(), ordered)
 }
 
 /// `append_text`, with `opening` written ahead of `text` when the file holds
 /// no record: it is new, empty, or holds only a torn one, which is cut.
-fn append_records(path: &Path, opening: &str, text: &str, ordered: bool) -> Result<(), String> {
+fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -1250,7 +1249,7 @@ fn append_records(path: &Path, opening: &str, text: &str, ordered: bool) -> Resu
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     let start = final_line_start(&mut file, len).map_err(|e| e.to_string())?;
     let mut keep = len;
-    let mut buf = String::with_capacity(text.len() + 1);
+    let mut need_nl = false;
     if start < len {
         let mut line = Vec::new();
         file.seek(SeekFrom::Start(start))
@@ -1261,14 +1260,20 @@ fn append_records(path: &Path, opening: &str, text: &str, ordered: bool) -> Resu
             file.set_len(start).map_err(|e| e.to_string())?;
             keep = start;
         } else {
-            buf.push('\n');
+            need_nl = true;
         }
     }
-    if keep == 0 {
-        buf.push_str(opening);
-    }
-    buf.push_str(text);
-    if let Err(e) = file.write_all(buf.as_bytes()) {
+    let prefix = if keep == 0 { opening.as_bytes() } else { b"" };
+    let write_res = if !need_nl && prefix.is_empty() {
+        file.write_all(text)
+    } else {
+        let mut buf = Vec::with_capacity(usize::from(need_nl) + prefix.len() + text.len());
+        if need_nl { buf.push(b'\n'); }
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(text);
+        file.write_all(&buf)
+    };
+    if let Err(e) = write_res {
         #[expect(clippy::disallowed_methods, reason = "rolls a failed append back to the bytes before it")]
         let _ = file.set_len(keep);
         return Err(e.to_string());
@@ -1313,7 +1318,7 @@ fn final_line_start(file: &mut std::fs::File, len: u64) -> std::io::Result<u64> 
 /// refuses with the bytes preserved.
 fn is_torn(line: &[u8]) -> bool {
     let end = line.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    serde_json::from_slice::<serde_json::Value>(&line[..end]).is_err_and(|e| e.is_eof())
+    serde_json::from_slice::<serde::de::IgnoredAny>(&line[..end]).is_err_and(|e| e.is_eof())
 }
 
 /// How many leading bytes of a JSONL file hold its records: all of them,
@@ -1813,17 +1818,16 @@ pub const PERSISTED_STALE: usize = usize::MAX;
 /// may ignore it; a caller about to act on the recorded state (a refusal
 /// continuation) must not.
 pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted: &mut usize, rewrite: bool) -> bool {
-    if let Err(message) = ensure_owned(core, id) {
-        core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {message}") });
-        return false;
-    }
+    let fail = |persisted: &mut usize, reason: String| {
+        if rewrite && *persisted > 0 { *persisted = PERSISTED_STALE; }
+        core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {reason}") });
+        false
+    };
+    if let Err(message) = ensure_owned(core, id) { return fail(persisted, message); }
     let path = messages_path(core, id);
     let (mut memo, _flock) = match lock_store(core) {
         Ok(store) => store,
-        Err(reason) => {
-            core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {reason}") });
-            return false;
-        }
+        Err(reason) => return fail(persisted, reason),
     };
     // Same rule as the sidecars, and for the same reason: cancellation is
     // cooperative, so a turn keeps running for a while after `delete` and
@@ -1837,15 +1841,7 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         // A damaged index is a different state: the write is being dropped
         // for a reason the user can fix, so say so instead of losing the
         // transcript quietly.
-        Err(reason) => {
-            core.send_agent(
-                id,
-                AgentEvent::Error {
-                    message: format!("warning: failed to persist session to disk: {reason}"),
-                },
-            );
-            return false;
-        }
+        Err(reason) => return fail(persisted, reason),
     }
     let needs_rewrite = rewrite || messages.len() < *persisted;
     // Validate before replacing existing bytes. A failed append below may
@@ -1857,10 +1853,7 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
                 Err("an existing transcript must be loaded before appending".into())
             } else { Ok(()) }
         });
-        if let Err(message) = checked {
-            core.send_agent(id, AgentEvent::Error { message: format!("warning: failed to persist session to disk: {message}") });
-            return false;
-        }
+        if let Err(message) = checked { return fail(persisted, message); }
     }
 
     // The first save creates the transcript (the check above refused an
@@ -1901,13 +1894,7 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         }
         Err(e) => {
             memo.transcripts.remove(id);
-            core.send_agent(
-                id,
-                AgentEvent::Error {
-                    message: format!("warning: failed to persist session to disk: {e}"),
-                },
-            );
-            false
+            fail(persisted, e)
         }
     }
 }

@@ -822,7 +822,10 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // outline reservation, Python multiline spans, grep overflow rollup,
     // verification/Q&A hygiene, bash loop-breaker, PATH cache, and split CutKind
     // recovery, holding baseline at 42,453 (43 lines under the 42,496 ceiling).
-    const BASELINE: usize = 42_453;
+    // Apex v6.1 restores the 112k-160k EOQ floor with unlocked pre-edit EOQ,
+    // removes post-compaction `compact_archived` outline interception, and
+    // tightens `THOUGHT_LOOP_EVICT_TOKENS` to 24,576, lowering baseline to 42,124.
+    const BASELINE: usize = 42_124;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is

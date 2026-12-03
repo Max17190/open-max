@@ -337,15 +337,14 @@ async fn xml_tool_call_leak_recovers_and_malformed_json_slices_error_column() {
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
 }
 
-/// Bounded non-sticky 4,096 split recovery ladder at High and Medium effort:
-/// - `CutKind::Thought`: opens at 4,096; Cut #1 steps 4,096 -> 8,192 keeping reasoning (no token anchor!);
-/// - Cut #2 (12,288 < 28,672) escalates 8,192 -> 16,384 keeping reasoning;
-/// - Cut #3 hits >= 28,672 cumulative (28,672), evicts circular thoughts, emits an action-oriented
-///   recovery steer, and steps 16,384 -> 32,768;
-/// - Cut #4+ withholds circular thought and stops cleanly at 32,768 (`stop_reason = "length"`);
-/// - Any uncut tool call immediately snaps base ask back to 4,096 (strictly non-sticky).
+/// Bounded non-sticky 8,192 soft-checkpoint recovery ladder at High and Medium effort:
+/// - `CutKind::Thought`: opens at 8,192; Cut #1 steps 8,192 -> 16,384 keeping reasoning (no token anchor!);
+/// - Cut #2 hits >= 24,576 cumulative (8,192 + 16,384), evicts circular thoughts before wasting a 32k call,
+///   emits an action-oriented recovery steer, and escalates 16,384 -> 32,768;
+/// - Cut #3+ withholds circular thought and stops cleanly at 32,768 (`stop_reason = "length"`);
+/// - Any uncut tool call immediately snaps base ask back to 8,192 (strictly non-sticky).
 #[tokio::test]
-async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
+async fn soft_checkpoint_8k_thought_cuts_step_16k_32k_evict_at_24k_and_snap_back() {
     let thought = |text: &str, used: u64| {
         json!({
             "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": text}}],
@@ -361,10 +360,9 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
         "usage": {"prompt_tokens": 100, "completion_tokens": 12}
     });
     let (url, bodies) = common::recording_endpoint(vec![
-        thought("first-thought-anchor", 4_096),
-        thought("second-thought-anchor", 8_192),
-        thought("circular-thought-three", 16_384),
-        thought("circular-thought-four", 32_768),
+        thought("first-thought-anchor", 8_192),
+        thought("second-thought-anchor", 16_384),
+        thought("circular-thought-three", 32_768),
         ok_call,
         done,
     ])
@@ -389,52 +387,42 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
     let (core, mut rx) = Core::new(scratch.0.join("data")).unwrap();
     let events = common::drive_turn(&core, &mut rx, "capped-ladder", &scratch.0.join("project"), "solve").await;
     let bodies: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
-    assert_eq!(bodies.len(), 6);
+    assert_eq!(bodies.len(), 5);
     let limits: Vec<u64> = bodies.iter().map(|b| b["max_tokens"].as_u64().unwrap()).collect();
-    assert_eq!(limits, vec![4_096, 8_192, 16_384, 32_768, 32_768, 4_096]);
+    assert_eq!(limits, vec![8_192, 16_384, 32_768, 32_768, 8_192]);
 
-    // After cut #1: kept reasoning, stepped 4,096 -> 8,192 with non-anchoring steer.
+    // After cut #1: kept reasoning, stepped 8,192 -> 16,384 with non-anchoring steer.
     let req2 = bodies[1].to_string();
     assert!(req2.contains("first-thought-anchor"), "cut #1 must keep reasoning: {req2}");
-    assert!(req2.contains("max_tokens (4096) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "cut #1 emits non-anchoring steer: {req2}");
-    assert!(!req2.contains("16384") && !req2.contains("8192 tokens"), "cut #1 must not anchor numeric token budget: {req2}");
+    assert!(req2.contains("max_tokens (8192) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "cut #1 emits non-anchoring steer: {req2}");
+    assert!(!req2.contains("16384 tokens") && !req2.contains("8192 tokens"), "cut #1 must not anchor numeric token budget: {req2}");
     assert!(!req2.contains("circular thought was not retained"), "cut #1 must not evict: {req2}");
 
-    // After cut #2: kept reasoning (12,288 < 28,672), stepped 8,192 -> 16,384 without token anchor.
+    // After cut #2: reached >= 24,576 cumulative thought tokens (8k + 16k), evicted circular thoughts,
+    // emitted crisp action-oriented recovery steering note, and stepped 16,384 -> 32,768.
     let req3 = bodies[2].to_string();
-    assert!(req3.contains("second-thought-anchor"), "cut #2 must keep reasoning: {req3}");
-    assert!(req3.contains("max_tokens (8192) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "cut #2 steps cleanly to 16k: {req3}");
-    assert!(!req3.contains("16384 tokens"), "cut #2 must not anchor 16384 tokens: {req3}");
-    assert!(!req3.contains("circular thought was not retained"), "cut #2 must not evict: {req3}");
-
-    // After cut #3: reached >= 28,672 cumulative thought tokens (4k+8k+16k = 28,672), evicted circular thoughts,
-    // emitted crisp action-oriented recovery steering note, and stepped to 32,768.
-    let req4 = bodies[3].to_string();
     assert!(
-        !req4.contains("first-thought-anchor")
-            && !req4.contains("second-thought-anchor")
-            && !req4.contains("circular-thought-three"),
-        "cut #3 must evict circular thoughts: {req4}"
+        !req3.contains("first-thought-anchor") && !req3.contains("second-thought-anchor"),
+        "cut #2 (24,576 >= 24,576) must evict circular thoughts: {req3}"
     );
-    assert!(req4.contains("circular thought was not retained"), "cut #3 emits eviction note: {req4}");
-    assert!(req4.contains("without emitting a tool call") && req4.contains("short script or tool call"), "cut #3 emits crisp action-oriented steer: {req4}");
-    assert!(!req4.contains("32768 tokens") && !req4.contains("65536"), "cut #3 must not anchor token ceilings: {req4}");
+    assert!(req3.contains("circular thought was not retained"), "cut #2 emits eviction note: {req3}");
+    assert!(req3.contains("without emitting a tool call") && req3.contains("short script or tool call"), "cut #2 emits crisp action-oriented steer: {req3}");
+    assert!(!req3.contains("32768 tokens") && !req3.contains("65536"), "cut #2 must not anchor token ceilings: {req3}");
 
-    // After cut #4: withholds circular thought and stays capped at 32,768 (never 65k).
-    let req5 = bodies[4].to_string();
-    assert!(!req5.contains("circular-thought-four"), "cut #4 must withhold circular thought: {req5}");
-    assert!(!req5.contains("65536"), "cut #4 must never advertise >32k: {req5}");
+    // After cut #3: withholds circular thought and stays capped at 32,768 (never 65k).
+    let req4 = bodies[3].to_string();
+    assert!(!req4.contains("circular-thought-three"), "cut #3 must withhold circular thought: {req4}");
+    assert!(!req4.contains("65536"), "cut #3 must never advertise >32k: {req4}");
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
 
-    // Repeated unrecoverable pure-thought cuts at High & Medium follow [4k, 8k, 16k, 32k, 32k] and stop cleanly with stop_reason = "length".
+    // Repeated unrecoverable pure-thought cuts at High & Medium follow [8k, 16k, 32k, 32k] and stop cleanly with stop_reason = "length".
     for effort in ["high", "medium"] {
         let (stall_url, stall_bodies) = common::recording_endpoint(vec![
-            thought("t1", 4_096),
-            thought("t2", 8_192),
-            thought("t3", 16_384),
+            thought("t1", 8_192),
+            thought("t2", 16_384),
+            thought("t3", 32_768),
             thought("t4", 32_768),
             thought("t5", 32_768),
-            thought("t6", 32_768),
         ])
         .await;
         let stall_scratch = Scratch::new(&stall_url, "chat_completions");
@@ -462,22 +450,21 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
             .iter()
             .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
             .collect();
-        assert_eq!(stall_limits, vec![4_096, 8_192, 16_384, 32_768, 32_768], "{effort}");
+        assert_eq!(stall_limits, vec![8_192, 16_384, 32_768, 32_768], "{effort}");
         assert!(matches!(stall_events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "length"), "{effort}: {stall_events:?}");
     }
 }
 
-/// Split recovery ladder differentiates `CutKind::Thought` (4k -> 8k -> snap back to 4k)
-/// from partial-call cuts (4k -> 16k -> 32k -> snap back to 4k) with strictly non-sticky base ask.
+/// Recovery ladder steps 8k -> 16k -> 32k -> snap back to 8k for both thought and partial-call cuts.
 #[tokio::test]
-async fn split_cut_ladder_thought_uses_8k_while_partial_call_jumps_to_16k_and_snaps_back() {
+async fn split_cut_ladder_thought_and_partial_call_step_8k_16k_32k_and_snap_back() {
     let thought = json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": "thinking..."}}],
-        "usage": {"prompt_tokens": 100, "completion_tokens": 4_096, "completion_tokens_details": {"reasoning_tokens": 4_095}}
+        "usage": {"prompt_tokens": 100, "completion_tokens": 8_192, "completion_tokens_details": {"reasoning_tokens": 8_191}}
     });
     let partial_call = json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c_cut", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"big.txt\",\"content\":\"half"}}]}}],
-        "usage": {"prompt_tokens": 100, "completion_tokens": 4_096}
+        "usage": {"prompt_tokens": 100, "completion_tokens": 8_192}
     });
     let ok_call = |id: &str| json!({
         "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"}}]}}],
@@ -521,6 +508,82 @@ async fn split_cut_ladder_thought_uses_8k_while_partial_call_jumps_to_16k_and_sn
         .iter()
         .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
         .collect();
-    assert_eq!(limits, vec![4_096, 8_192, 4_096, 16_384, 32_768, 4_096]);
+    assert_eq!(limits, vec![8_192, 16_384, 8_192, 16_384, 32_768, 8_192]);
     assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
+}
+
+#[tokio::test]
+async fn post_recovery_gc_keeps_cut_for_turn_t_plus_1_and_splices_cleanly_for_turn_t_plus_2() {
+    let big_thought = "R".repeat(6_000);
+    let cut_thought = json!({
+        "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": big_thought}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 4_096, "completion_tokens_details": {"reasoning_tokens": 4_095}}
+    });
+    let ok_call = |id: &str| json!({
+        "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"}}]}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 40}
+    });
+    let done = json!({
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "all done"}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 12}
+    });
+
+    // Part 1: Active pure-thought cut (6,000 B) stays INTACT on Turn t+2 (preserving active working plan!).
+    let (url, bodies) = common::recording_endpoint(vec![cut_thought, ok_call("c1"), done.clone()]).await;
+    let scratch = Scratch::new(&url, "chat_completions");
+    std::fs::write(
+        scratch.0.join("data/settings.json"),
+        json!({"provider": "test", "model": "thinker", "context_tokens": 131_072, "max_tokens": 4096, "reasoning_effort": "high"}).to_string(),
+    )
+    .unwrap();
+    let (core, mut rx) = Core::new(scratch.0.join("data")).unwrap();
+    let project = scratch.0.join("project");
+    let sid = open_max_core::sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = common::drive_turn(&core, &mut rx, &sid, &project, "solve").await;
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{events:?}");
+    let reqs: Vec<Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    assert_eq!(reqs.len(), 3);
+    let r1 = reqs[1].to_string();
+    assert!(r1.contains(&big_thought) && r1.contains("[reply cut:"), "Turn t+1 must carry cut thought + note: {r1}");
+    let r2 = reqs[2].to_string();
+    assert!(r2.contains(&big_thought), "Turn t+2 must preserve active pure-thought reasoning: {r2}");
+    let p0 = reqs[0]["messages"].as_array().unwrap();
+    let p2 = reqs[2]["messages"].as_array().unwrap();
+    assert_eq!(&p2[..p0.len()], p0.as_slice(), "pre-cut prefix must be 100% byte-identical for KV cache");
+    assert!(p2.iter().any(|m| m["role"] == "tool" && m["tool_call_id"] == "c1"));
+    let saved = open_max_core::sessions::load_messages(&core, &sid).unwrap().unwrap();
+    assert!(serde_json::to_string(&saved).unwrap().contains(&big_thought));
+
+    // Part 2: Cut truncated tool call (>= 4,000 B reasoning + refused `{}` call) with request_budget=2 so budget note lands during cut!
+    let big_call_thought = "C".repeat(5_000);
+    let cut_call = json!({
+        "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": big_call_thought, "tool_calls": [{"id": "c_cut", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"big.txt\",\"content\":\"half"}}]}}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 4_096}
+    });
+    let (url2, bodies2) = common::recording_endpoint(vec![cut_call, ok_call("c2"), done]).await;
+    let scratch2 = Scratch::new(&url2, "chat_completions");
+    std::fs::write(
+        scratch2.0.join("data/settings.json"),
+        json!({"provider": "test", "model": "thinker", "context_tokens": 131_072, "max_tokens": 4096, "reasoning_effort": "high", "request_budget": 2}).to_string(),
+    )
+    .unwrap();
+    let (core2, mut rx2) = Core::new(scratch2.0.join("data")).unwrap();
+    let project2 = scratch2.0.join("project");
+    let sid2 = open_max_core::sessions::create(&core2, project2.display().to_string()).unwrap().id;
+    let ev2 = common::drive_turn(&core2, &mut rx2, &sid2, &project2, "write file").await;
+    assert!(matches!(ev2.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{ev2:?}");
+    let reqs2: Vec<Value> = bodies2.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    assert_eq!(reqs2.len(), 3);
+    // Turn t+1 sees the cut call stub + refusal error + budget note.
+    let c1 = reqs2[1].to_string();
+    assert!(c1.contains("Not run: your reply reached the output limit") && c1.contains(&big_call_thought), "{c1}");
+    // Turn t+2 has dead cut call + cut error + cut reasoning spliced out while keeping exact pre-cut prefix & budget mark!
+    let c2 = reqs2[2].to_string();
+    assert!(!c2.contains(&big_call_thought) && !c2.contains("Not run: your reply reached the output limit") && !c2.contains("c_cut"), "{c2}");
+    assert!(c2.contains("[harness: request budget: 1 of 2 requests used (50%)"), "unrelated budget note must survive GC: {c2}");
+    let pre0 = reqs2[0]["messages"].as_array().unwrap();
+    let pre2 = reqs2[2]["messages"].as_array().unwrap();
+    assert_eq!(&pre2[..pre0.len()], pre0.as_slice(), "pre-cut prefix must stay byte-identical");
+    let saved2 = open_max_core::sessions::load_messages(&core2, &sid2).unwrap().unwrap();
+    assert!(!serde_json::to_string(&saved2).unwrap().contains(&big_call_thought));
 }

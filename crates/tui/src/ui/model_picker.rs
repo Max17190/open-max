@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
+use super::text::{clip, pad_right};
 use crate::{completion, theme};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,40 +161,23 @@ pub fn render(frame: &mut Frame, area: Rect, state: &ModelPickerState) {
         let provider = item.provider.as_deref().unwrap_or("direct");
         let marker = if selected { "▸" } else { " " };
         let active = if item.active { "●" } else { " " };
-        let base = if selected {
-            theme::ACCENT_BOLD
-        } else {
-            Style::default()
-        };
+        let base = if selected { theme::ACCENT_BOLD } else { Style::default() };
         let row_width = inner.width as usize;
-        let name_width = if row_width >= 72 {
-            24
-        } else if row_width >= 48 {
-            18
-        } else {
-            10
+        let name_width = match row_width {
+            72.. => 24,
+            48.. => 18,
+            _ => 10,
         };
-        let provider_width = if row_width >= 72 {
-            14
-        } else if row_width >= 40 {
-            10
-        } else {
-            8
+        let provider_width = match row_width {
+            72.. => 14,
+            40.. => 10,
+            _ => 8,
         };
         let id_width = row_width.saturating_sub(4 + name_width + provider_width);
         lines.push(Line::from(vec![
             Span::styled(format!("{marker} {active} "), base),
-            Span::styled(
-                super::text::pad_right(&clip(&item.name, name_width.saturating_sub(1)), name_width),
-                base,
-            ),
-            Span::styled(
-                super::text::pad_right(
-                    &clip(provider, provider_width.saturating_sub(1)),
-                    provider_width,
-                ),
-                base.fg(theme::DIM),
-            ),
+            Span::styled(pad_right(&clip(&item.name, name_width.saturating_sub(1)), name_width), base),
+            Span::styled(pad_right(&clip(provider, provider_width.saturating_sub(1)), provider_width), base.fg(theme::DIM)),
             Span::styled(clip(&item.id, id_width), base.fg(theme::DIM)),
         ]));
     }
@@ -213,10 +197,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &ModelPickerState) {
             .min(inner.right().saturating_sub(1));
         frame.set_cursor_position(Position::new(cursor_x, inner.y));
     }
-}
-
-fn clip(s: &str, max: usize) -> String {
-    super::text::clip(s, max)
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use std::time::Duration;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
+use super::text::clip_inline;
 use crate::theme;
 
 /// Lines for a finished tool call: status glyph, name, summary, and an
@@ -43,14 +44,14 @@ pub fn tool_block_timed(
         // For edits the path plus change counts say it all; the summary would
         // repeat the path.
         Some(d) => header.extend([
-            Span::styled(clip(&d.path, 90), Style::default().fg(theme::DIM)),
+            Span::styled(clip_inline(&d.path, 90), Style::default().fg(theme::DIM)),
             Span::raw("  "),
             Span::styled(format!("+{}", d.added), Style::default().fg(theme::OK)),
             Span::raw(" "),
             Span::styled(format!("−{}", d.removed), Style::default().fg(theme::ERR)),
         ]),
         None => header.push(Span::styled(
-            clip(summary, 90),
+            clip_inline(summary, 90),
             Style::default().fg(theme::DIM),
         )),
     }
@@ -71,7 +72,7 @@ pub fn tool_block_timed(
         {
             lines.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(clip(&reason, 110), Style::default().fg(theme::ERR)),
+                Span::styled(clip_inline(&reason, 110), Style::default().fg(theme::ERR)),
             ]));
         }
     }
@@ -84,7 +85,7 @@ pub fn running_line(name: &str, summary: &str) -> Line<'static> {
         Span::styled("⚙ ", Style::default().fg(theme::WARN)),
         Span::styled(human_name(name), Style::default().fg(theme::ACCENT)),
         Span::raw(" "),
-        Span::styled(clip(summary, 90), Style::default().fg(theme::DIM)),
+        Span::styled(clip_inline(summary, 90), Style::default().fg(theme::DIM)),
     ])
 }
 
@@ -95,7 +96,7 @@ pub fn progress_line(line: &str, lines: u64, width: usize) -> Line<'static> {
     let count = if lines == 1 { "1 line".to_string() } else { format!("{lines} lines") };
     let line: String = super::text::strip_escapes(line).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let text = if line.trim().is_empty() { count } else { format!("{count} · {}", line.trim()) };
-    Line::from(Span::styled(format!("  └ {}", clip(&text, width.saturating_sub(4))), Style::default().fg(theme::DIM)))
+    Line::from(Span::styled(format!("  └ {}", clip_inline(&text, width.saturating_sub(4))), Style::default().fg(theme::DIM)))
 }
 
 pub fn human_name(name: &str) -> String {
@@ -130,11 +131,6 @@ pub struct DiffText {
     pub diff: String,
     pub added: usize,
     pub removed: usize,
-}
-
-fn clip(s: &str, max: usize) -> String {
-    let clean = s.replace(['\n', '\r'], " ");
-    super::text::clip(&clean, max)
 }
 
 #[cfg(test)]

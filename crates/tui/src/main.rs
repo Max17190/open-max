@@ -180,6 +180,7 @@ examples:
   openmax --subagent \"make the flaky test deterministic\" --worktree
   openmax --subagent \"summarize the test failures\" --readonly";
 
+#[derive(Default)]
 struct CliArgs {
     login: Option<Option<String>>,
     logout: Option<Option<String>>,
@@ -257,50 +258,7 @@ where
     T: Into<OsString>,
 {
     use lexopt::prelude::*;
-    let mut out = CliArgs {
-        login: None,
-        logout: None,
-        chatgpt: None,
-        account: None,
-        continue_session: false,
-        session: None,
-        model: None,
-        reasoning_effort: None,
-        provider: None,
-        base_url: None,
-        api_key: None,
-        context_tokens: None,
-        max_agent_tokens: None,
-        max_agent_iterations: None,
-        print: false,
-        second_look: false,
-        check_effort: None,
-        no_recovery: false,
-        json: false,
-        stdio: false,
-        check: false,
-        run_examples: false,
-        all: false,
-        approve: None,
-        forget: None,
-        ledger: false,
-        recall: None,
-        replay: None,
-        ledger_repair: false,
-        spec: None,
-        mcp_list: false,
-        mcp_call: false,
-        mcp_server: None,
-        mcp_timeout: None,
-        trust_project: false,
-        permissions: None,
-        subagent: None,
-        update: false,
-        worktree: false,
-        readonly: false,
-        prompts: Vec::new(),
-        prompt_words: Vec::new(),
-    };
+    let mut out = CliArgs::default();
     // Tokens for the current -p group; flushed into prompts on the next -p or end.
     let mut current: Vec<String> = Vec::new();
     let mut parser = lexopt::Parser::from_args(args);
@@ -432,17 +390,10 @@ fn flush_prompt_tokens(
     prompts: &mut Vec<String>,
     current: &mut Vec<String>,
 ) -> Result<(), lexopt::Error> {
-    if current.is_empty() {
-        return Err(lexopt::Error::from(
-            "each --print requires a non-empty prompt".to_string(),
-        ));
-    }
     let joined = current.join(" ");
     current.clear();
     if joined.trim().is_empty() {
-        return Err(lexopt::Error::from(
-            "each --print requires a non-empty prompt".to_string(),
-        ));
+        return Err(lexopt::Error::from("each --print requires a non-empty prompt"));
     }
     prompts.push(joined);
     Ok(())
@@ -1183,6 +1134,15 @@ fn data_dir() -> std::path::PathBuf {
     default_data_dir().unwrap_or_else(|reason| refuse(2, reason, None))
 }
 
+fn cwd() -> std::path::PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+fn die(code: i32, msg: impl std::fmt::Display) -> ! {
+    eprintln!("openmax: {msg}");
+    std::process::exit(code);
+}
+
 /// The run of everything but a session painted first (see `main`).
 async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     let request = cli.login.as_ref().map(|target| (setup::Action::Login, target.as_deref(), "--login"))
@@ -1234,55 +1194,26 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
                 println!("{text}");
                 std::process::exit(0);
             }
-            None => {
-                eprintln!(
-                    "openmax: unknown spec surface '{surface}'; available: {}",
-                    open_max_core::spec::SURFACES.join(", ")
-                );
-                std::process::exit(2);
-            }
+            None => die(2, format!("unknown spec surface '{surface}'; available: {}", open_max_core::spec::SURFACES.join(", "))),
         }
     }
 
     if cli.mcp_list || cli.mcp_call {
-        // A one-shot protocol client, outside the agent loop: no session, no
-        // endpoint, no state dir, no trust. What it starts is the command the
-        // caller named, run exactly as the caller could run it.
         let server = cli.mcp_server.as_deref().unwrap_or_default();
-        let timeout = std::time::Duration::from_secs(
-            cli.mcp_timeout.unwrap_or(mcp::DEFAULT_TIMEOUT_SECS),
-        );
-        let code = match cli.mcp_list {
-            true => mcp::list(server, timeout, cli.json),
-            false => mcp::call(server, timeout),
-        };
-        std::process::exit(code);
+        let timeout = std::time::Duration::from_secs(cli.mcp_timeout.unwrap_or(mcp::DEFAULT_TIMEOUT_SECS));
+        std::process::exit(if cli.mcp_list { mcp::list(server, timeout, cli.json) } else { mcp::call(server, timeout) });
     }
 
     if cli.check && cli.stdio {
-        // Protocol conformance reads stdin, not project or user files.
         std::process::exit(stdio::run_conformance());
     }
 
     let data_dir = data_dir();
     if let Some(query) = &cli.recall {
-        // Read-only introspection: no session, no endpoint, no trust gate.
-        // Recall only ever surfaces this project's own history (the session
-        // index is keyed by project), and the index matches this path, as
-        // given or resolved, against the resolved path each session was
-        // recorded in.
-        let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        // Settings are how a turn reaches a provider and what it may spend;
-        // recall reads neither, so a settings file this process will never act
-        // on must not be able to hide the project's own history. Reported on
-        // stderr, so a `--json` consumer still gets clean output on stdout.
-        let (core, _rx, unreadable_settings) =
-            open_max_core::state::Core::read_only(data_dir);
+        let project = cwd();
+        let (core, _rx, unreadable_settings) = open_max_core::state::Core::read_only(data_dir);
         if let Some(reason) = unreadable_settings {
-            eprintln!(
-                "openmax: {reason}\n  searching history anyway: recall never reads settings, \
-                 but every other command will refuse until this is fixed"
-            );
+            eprintln!("openmax: {reason}\n  searching history anyway: recall never reads settings, but every other command will refuse until this is fixed");
         }
         match open_max_core::recall::recall(&core, &project, query) {
             Ok(report) => {
@@ -1293,20 +1224,12 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
                 }
                 std::process::exit(0);
             }
-            Err(e) => {
-                eprintln!("openmax: {e}");
-                std::process::exit(2);
-            }
+            Err(e) => die(2, e),
         }
     }
 
     if cli.ledger {
-        // Capability-file history is no longer recorded, so there is nothing
-        // to print. The flag stays accepted so a script that calls it keeps
-        // working, and says where this project's records and the object
-        // copies earlier builds made are kept: as they are, never deleted.
-        let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let dir = open_max_core::ledger::project_dir(&data_dir, &project);
+        let dir = open_max_core::ledger::project_dir(&data_dir, &cwd());
         println!(
             "--ledger is deprecated: capability-file history is no longer recorded; this project's existing records and objects are kept, unchanged, in {}",
             dir.display()
@@ -1315,105 +1238,65 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     }
 
     if cli.ledger_repair {
-        use open_max_core::ledger::RepairPlan;
         // Repair rewrites the record of what happened, so it is a human
         // action for the same reason approval is - and guarded the same way
         // as --forget: the marker is one `unset` away from any shell the
         // agent already has, so a terminal and a typed word stand behind it.
         // The same honest ceiling applies; see the --forget comment.
+        use open_max_core::ledger::RepairPlan;
         if std::env::var_os("OPENMAX_SESSION").is_some() {
-            eprintln!(
-                "openmax: ledger repair is a human action: this process was started from an agent session; ask the user to run `openmax --ledger-repair`"
-            );
-            std::process::exit(3);
+            die(3, "ledger repair is a human action: this process was started from an agent session; ask the user to run `openmax --ledger-repair`");
         }
-        let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let project = cwd();
         let plan = open_max_core::ledger::repair_plan(&data_dir, &project);
         // The word the human must type is the operation they just read, so a
         // confirmation proves they saw which repair this is.
         let word = match &plan {
             RepairPlan::Nothing => None,
             RepairPlan::Repin => {
-                println!(
-                    "the last append landed but its chain-head pin did not (an interrupted write)."
-                );
-                println!("re-pinning keeps every record; nothing gains authority.");
+                println!("the last append landed but its chain-head pin did not (an interrupted write).\nre-pinning keeps every record; nothing gains authority.");
                 Some("repin")
             }
             RepairPlan::QuarantineTail { tail } => {
-                println!(
-                    "{} record(s) sit past the pinned chain head, and some grant or retire authority:",
-                    tail.len()
-                );
+                println!("{} record(s) sit past the pinned chain head, and some grant or retire authority:", tail.len());
                 for r in tail {
                     let sha = r.sha256.as_deref().unwrap_or("-");
-                    println!(
-                        "  {}  {:<16} {}  {}",
-                        open_max_core::ledger::format_ts(r.ts),
-                        r.kind.as_str(),
-                        &sha[..12.min(sha.len())],
-                        r.path.display(),
-                    );
+                    println!("  {}  {:<16} {}  {}", open_max_core::ledger::format_ts(r.ts), r.kind.as_str(), &sha[..12.min(sha.len())], r.path.display());
                 }
-                println!(
-                    "nobody's pin vouches for these lines, so repair sets them aside (nothing is deleted)."
-                );
-                println!(
-                    "if an approval above is one you performed, re-run `openmax --approve <path>` afterwards."
-                );
+                println!("nobody's pin vouches for these lines, so repair sets them aside (nothing is deleted).\nif an approval above is one you performed, re-run `openmax --approve <path>` afterwards.");
                 Some("quarantine")
             }
             RepairPlan::Quarantine { records, approvals } => {
-                println!(
-                    "the ledger does not verify: {records} record(s), {approvals} of them approval-grade, will be set aside (nothing is deleted)."
-                );
-                println!("a new chain starts at the next approval; every approval must be granted again.");
+                println!("the ledger does not verify: {records} record(s), {approvals} of them approval-grade, will be set aside (nothing is deleted).\na new chain starts at the next approval; every approval must be granted again.");
                 Some("quarantine")
             }
         };
         if let Some(word) = word {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-                eprintln!(
-                    "openmax: --ledger-repair changes what this project's history vouches for, so it only runs at an interactive terminal"
-                );
-                std::process::exit(3);
+                die(3, "--ledger-repair changes what this project's history vouches for, so it only runs at an interactive terminal");
             }
             print!("type `{word}` to confirm: ");
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
             if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != word {
-                eprintln!("openmax: confirmation did not match; nothing was changed");
-                std::process::exit(1);
+                die(1, "confirmation did not match; nothing was changed");
             }
         }
         match open_max_core::ledger::repair(&data_dir, &project) {
             Ok(outcome) => {
                 match outcome.quarantined {
                     Some(path) => {
-                        println!(
-                            "quarantined {} unverifiable record(s) to {}",
-                            outcome.records,
-                            path.display()
-                        );
-                        println!("a new chain starts at the next approval; nothing was deleted, and stored objects are untouched");
+                        println!("quarantined {} unverifiable record(s) to {}\na new chain starts at the next approval; nothing was deleted, and stored objects are untouched", outcome.records, path.display());
                         if outcome.approvals > 0 {
-                            println!(
-                                "{} approval(s) went with it: re-approve each file you still trust with `openmax --approve <path>`",
-                                outcome.approvals
-                            );
+                            println!("{} approval(s) went with it: re-approve each file you still trust with `openmax --approve <path>`", outcome.approvals);
                         }
                     }
-                    None if outcome.repinned => {
-                        println!("re-pinned the chain head after an interrupted write; no records were lost")
-                    }
+                    None if outcome.repinned => println!("re-pinned the chain head after an interrupted write; no records were lost"),
                     None => println!("ledger verifies; nothing to repair"),
                 }
                 std::process::exit(0);
             }
-            Err(e) => {
-                eprintln!("openmax: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => die(1, e),
         }
     }
 
@@ -1421,18 +1304,11 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
         // Approval is a human action, exactly like trust; see require_human
         // for the two walls and why the marker alone was not one.
         if let Err(e) = require_human("approval", &approve_command(std::path::Path::new(path))) {
-            eprintln!("openmax: {e}");
-            std::process::exit(3);
+            die(3, e);
         }
-        let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let project = cwd();
         let file = std::path::Path::new(path);
-        let bytes = match std::fs::read(file) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                eprintln!("openmax: cannot read {path}: {e}");
-                std::process::exit(1);
-            }
-        };
+        let bytes = std::fs::read(file).unwrap_or_else(|e| die(1, format!("cannot read {path}: {e}")));
         match approve_file(&data_dir, &project, file, &bytes, None, None) {
             Ok(lines) => {
                 for line in lines {
@@ -1440,10 +1316,7 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
                 }
                 std::process::exit(0);
             }
-            Err(e) => {
-                eprintln!("openmax: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => die(1, e),
         }
     }
 
@@ -1472,106 +1345,73 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
         // Without an OS sandbox that is the honest ceiling, the same one
         // trust lives at; the marker check stays as the cheap first line.
         if std::env::var_os("OPENMAX_SESSION").is_some() {
-            eprintln!(
-                "openmax: approvals are human actions: this process was started from an agent session; ask the user to run `openmax --forget {path}`"
-            );
-            std::process::exit(3);
+            die(3, format!("approvals are human actions: this process was started from an agent session; ask the user to run `openmax --forget {path}`"));
         }
-        let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let project = cwd();
         let file = std::path::Path::new(path);
         let target = if file.is_absolute() { file.to_path_buf() } else { project.join(file) };
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-            eprintln!(
-                "openmax: --forget retires a human-installed policy, so it only runs at an interactive terminal.\n\
-                 without one, restore the file to its approved bytes instead"
-            );
-            std::process::exit(3);
+            die(3, "--forget retires a human-installed policy, so it only runs at an interactive terminal.\nwithout one, restore the file to its approved bytes instead");
         }
-        println!("about to retire the approval recorded at {}", target.display());
-        println!(
-            "if that file was a gate, the policy it enforced stops being expected and stops being enforced."
-        );
+        println!("about to retire the approval recorded at {}\nif that file was a gate, the policy it enforced stops being expected and stops being enforced.", target.display());
         print!("type the path exactly as given to confirm: ");
         let _ = std::io::stdout().flush();
         let mut answer = String::new();
         if std::io::stdin().read_line(&mut answer).is_err() {
-            eprintln!("openmax: could not read a confirmation; nothing was changed");
-            std::process::exit(1);
+            die(1, "could not read a confirmation; nothing was changed");
         }
         if !forget_confirmed(&answer, path, &target) {
-            eprintln!("openmax: confirmation did not match; nothing was changed");
-            std::process::exit(1);
+            die(1, "confirmation did not match; nothing was changed");
         }
         match open_max_core::ledger::forget_capability(&data_dir, &project, &target) {
             Ok(true) => {
                 println!("forgot {path}; the harness no longer expects a capability file there");
                 if target.exists() {
-                    println!(
-                        "note: the file is still on disk and its content approval still stands"
-                    );
+                    println!("note: the file is still on disk and its content approval still stands");
                 }
                 std::process::exit(0);
             }
-            Ok(false) => {
-                eprintln!("openmax: no approved capability is recorded at {path}");
-                std::process::exit(1);
-            }
-            Err(e) => {
-                eprintln!("openmax: {e}");
-                std::process::exit(1);
-            }
+            Ok(false) => die(1, format!("no approved capability is recorded at {path}")),
+            Err(e) => die(1, e),
         }
     }
 
-    // Every launch that can start a turn or a tool first stops the groups a
-    // harness killed outright left running, then records its own for a watcher.
     open_max_core::execution::reap_left_behind_groups(&data_dir, true);
+    let project = cwd();
 
     if cli.check {
-        // Pure filesystem validation: no session, no endpoint.
-        let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        // The text face's repair commands name files relative to the project.
-        let findings = match cli.json {
-            true => open_max_core::doctor::check(&project, &data_dir),
-            false => open_max_core::doctor::check_for_report(&project, &data_dir),
+        let findings = if cli.json {
+            open_max_core::doctor::check(&project, &data_dir)
+        } else {
+            open_max_core::doctor::check_for_report(&project, &data_dir)
         };
         if cli.json {
-            // Machine face of the full report (every finding, as --all
-            // prints it): the agent parses this in-turn.
             let mut array: Vec<serde_json::Value> = findings
                 .iter()
-                .map(|f| {
-                    serde_json::json!({
-                        "surface": f.kind,
-                        "path": f.path.display().to_string(),
-                        "status": f.status.as_str(),
-                        "message": f.status.summary(),
-                    })
-                })
+                .map(|f| serde_json::json!({
+                    "surface": f.kind,
+                    "path": f.path.display().to_string(),
+                    "status": f.status.as_str(),
+                    "message": f.status.summary(),
+                }))
                 .collect();
             let mut failed = open_max_core::doctor::has_errors(&findings);
             if cli.run_examples {
-                // Examples belong in the machine report too: the consumer most
-                // likely to gate on it is an agent verifying a tool it just
-                // wrote, and all-green for a proof that never ran is a lie.
                 let (rows, failures) = tool_example_rows(&project, &data_dir).await;
                 array.extend(rows);
-                failed = failed || failures > 0;
+                failed |= failures > 0;
             }
             println!("{}", serde_json::Value::Array(array));
-            std::process::exit(if failed { 1 } else { 0 });
+            std::process::exit(i32::from(failed));
         }
-        // With --run-examples there is still a verdict to report (or a refusal
-        // to explain), and both faces have to agree on the exit code.
         if findings.is_empty() && !cli.run_examples {
-            println!(
-                "no extension files found (tools, skills, templates, hooks, permissions, providers, settings)"
-            );
+            println!("no extension files found (tools, skills, templates, hooks, permissions, providers, settings)");
             std::process::exit(0);
         }
-        let (rows, summary) = match cli.all {
-            true => (findings.iter().collect(), None),
-            false => open_max_core::doctor::default_report(&findings),
+        let (rows, summary) = if cli.all {
+            (findings.iter().collect(), None)
+        } else {
+            open_max_core::doctor::default_report(&findings)
         };
         for f in rows {
             println!("{}", check_row(f, &project));
@@ -1579,87 +1419,41 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
         if let Some(summary) = summary {
             println!("{summary}");
         }
-        let mut example_failures = 0usize;
-        if cli.run_examples {
-            example_failures = run_tool_examples(&project, &data_dir, &findings).await;
-        }
-        // Warnings do not fail the run: a shadowed global default and a rule
-        // written before its tool are both normal.
+        let example_failures = if cli.run_examples { run_tool_examples(&project, &data_dir, &findings).await } else { 0 };
         if open_max_core::doctor::has_warnings(&findings) {
-            println!(
-                "\nwarn lines are files the agent loop never reads, or reads but cannot act on \
-                 as written. They do not fail this check."
-            );
+            println!("\nwarn lines are files the agent loop never reads, or reads but cannot act on as written. They do not fail this check.");
         }
-        let failed = open_max_core::doctor::has_errors(&findings) || example_failures > 0;
-        std::process::exit(if failed { 1 } else { 0 });
+        std::process::exit(i32::from(open_max_core::doctor::has_errors(&findings) || example_failures > 0));
     }
 
-    let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    // Refused before the trust grant, like a usage error, so a refused flag
-    // writes nothing.
     if let Some(reason) = settings_conflict(&cli, &data_dir) {
-        eprintln!("openmax: {reason}");
-        std::process::exit(2);
+        die(2, reason);
     }
     let ask = || prompt_trust(&mut std::io::stdin().lock(), &mut std::io::stderr(), &data_dir, &project);
     match ensure_project_trust(&cli, &data_dir, &project, ask) {
         Ok(Some(granted)) => eprintln!("{granted}"),
         Ok(None) => {}
-        Err(e) => {
-            eprintln!("openmax: {e}");
-            std::process::exit(3);
-        }
+        Err(e) => die(3, e),
     }
     if let Some(code) = exit_after_grant(&cli, std::io::stdout().is_terminal()) {
-        if !std::io::stdout().is_terminal() { eprintln!("openmax: stdout is not a terminal, so no session was started") }
+        if !std::io::stdout().is_terminal() {
+            eprintln!("openmax: stdout is not a terminal, so no session was started");
+        }
         std::process::exit(code);
     }
 
-    let (core, core_rx) = match Core::new(data_dir) {
-        Ok(pair) => pair,
-        // Fail closed: a malformed settings file is a configuration error,
-        // not a silent reset to defaults.
-        Err(e) => {
-            eprintln!("openmax: {e}");
-            std::process::exit(2);
-        }
-    };
+    let (core, core_rx) = Core::new(data_dir).unwrap_or_else(|e| die(2, e));
     match apply_endpoint_flags(&core, &cli) {
-        Ok(lines) => {
-            for line in lines {
-                eprintln!("{line}");
-            }
-        }
-        Err(e) => {
-            eprintln!("openmax: {e}");
-            std::process::exit(1);
-        }
+        Ok(lines) => for line in lines { eprintln!("{line}"); },
+        Err(e) => die(1, e),
     }
-    // Headless and stdio runs fail fast on an unresolvable endpoint: there is
-    // no interface behind them to fix it in, and a sub-agent's fails before
-    // its worktree is made. The interactive TUI starts anyway: every turn
-    // names every missing setting; /provider switches among endpoints
-    // already in providers.json and /model sets the model id, but neither
-    // adds an endpoint or a window.
     let unattended = cli.stdio || cli.print || cli.subagent.is_some();
     if unattended {
-        let endpoint = match open_max_core::providers::resolve(&core.settings.lock().unwrap(), &core.data_dir) {
-            Ok(endpoint) => endpoint,
-            Err(e) => {
-                eprintln!("openmax: {e}");
-                std::process::exit(2);
-            }
-        };
+        let endpoint = open_max_core::providers::resolve(&core.settings.lock().unwrap(), &core.data_dir)
+            .unwrap_or_else(|e| die(2, e));
         if let Some(effort) = cli.check_effort {
-            if let Err(e) = open_max_core::providers::validate_reasoning_effort(
-                &endpoint.base_url,
-                endpoint.wire_api,
-                &endpoint.model,
-                effort,
-            ) {
-                eprintln!("openmax: --check-effort: {e}");
-                std::process::exit(2);
+            if let Err(e) = open_max_core::providers::validate_reasoning_effort(&endpoint.base_url, endpoint.wire_api, &endpoint.model, effort) {
+                die(2, format!("--check-effort: {e}"));
             }
         }
     }
@@ -2613,23 +2407,22 @@ fn forget_confirmed(answer: &str, given: &str, resolved: &std::path::Path) -> bo
 /// usage and approval state. Read-only; requires no trust or endpoint.
 fn print_usage_economics(data_dir: &std::path::Path) {
     use open_max_core::registry::ToolKind;
-    let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let project = cwd();
     let registry = open_max_core::registry::Registry::build(data_dir, &project);
     let usage = open_max_core::ledger::load_usage(data_dir, &project).unwrap_or_default();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let ago = |ts: u64| -> String {
         if ts == 0 {
-            return "never".into();
-        }
-        match (now.saturating_sub(ts)) / 86_400 {
-            0 => "today".into(),
-            d => format!("{d}d ago"),
+            "never".into()
+        } else {
+            match now.saturating_sub(ts) / 86_400 {
+                0 => "today".into(),
+                d => format!("{d}d ago"),
+            }
         }
     };
-
     let externals: Vec<_> = registry
         .tools
         .iter()
@@ -2638,116 +2431,53 @@ fn print_usage_economics(data_dir: &std::path::Path) {
             ToolKind::Builtin => None,
         })
         .collect();
-    // The frozen prompt prefix is paid on every request whether or not any
-    // tool or skill is installed: the base rules, AGENTS.md, the memory
-    // index, the layout map, and the builtin schemas (the bash one carries
-    // the extension pointer) all ride it. Report the
-    // real breakdown here so "what does my prompt cost" is answered truthfully
-    // and never as a false zero - a project with only an AGENTS.md or a memory
-    // note pays real bytes the old "zero extension cost" line hid.
     let cap = open_max_core::config::load(data_dir).map_or(open_max_core::prompt::MIN_AGENTS_MD_BYTES, |s| open_max_core::prompt::agents_md_cap(&s, data_dir));
     let (_, breakdown) = open_max_core::prompt::system_prompt_with_breakdown(&project, &registry, cap);
-    // The whole serialized array is what rides every request, including the
-    // brackets and commas between schemas, so measure the wire bytes rather
-    // than summing each schema alone (that undercounts the array overhead).
     let schema_chars = registry.tool_schemas_wire().len();
-    let component_chars: usize = breakdown.components.iter().map(|(_, c)| *c).sum();
-    let frozen_chars = component_chars + schema_chars;
+    let frozen_chars = breakdown.components.iter().map(|(_, c)| *c).sum::<usize>() + schema_chars;
     println!("frozen prompt prefix (paid on every request):");
     for (name, chars) in &breakdown.components {
         println!("  {name:<26} {chars:>7} chars  ~{} tok", chars / 4);
     }
     println!("  {:<26} {schema_chars:>7} chars  ~{} tok", "tool schemas", schema_chars / 4);
-    println!("  {:<26} {frozen_chars:>7} chars  ~{} tok  total", "", frozen_chars / 4);
-    println!();
+    println!("  {:<26} {frozen_chars:>7} chars  ~{} tok  total\n", "", frozen_chars / 4);
 
     if externals.is_empty() && registry.skills.is_empty() && breakdown.memory.is_empty() {
-        // `breakdown.memory` is what the frozen index currently carries, not
-        // what exists on disk: a note that faded past the 21-day index floor,
-        // or one dropped by the byte cap, is still a file. So report the index
-        // state, not an absolute "nothing installed".
-        println!(
-            "no tool or skill extensions installed, and no memory note is in the frozen index; the frozen prefix above is the harness base plus any AGENTS.md and layout map (faded or byte-capped memory notes may still be on disk: openmax --recall searches them)."
-        );
+        println!("no tool or skill extensions installed, and no memory note is in the frozen index; the frozen prefix above is the harness base plus any AGENTS.md and layout map (faded or byte-capped memory notes may still be on disk: openmax --recall searches them).");
         return;
     }
-    println!(
-        "{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  approved",
-        "extension", "kind", "prompt_chars", "calls", "ok", "err", "last_used"
-    );
+    println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  approved", "extension", "kind", "prompt_chars", "calls", "ok", "err", "last_used");
+    let approvals = open_max_core::ledger::approvals(data_dir, &project).unwrap_or_default();
     for (spec, ext) in &externals {
         let chars = serde_json::json!({
             "type": "function",
-            "function": {
-                "name": spec.name,
-                "description": spec.description,
-                "parameters": spec.parameters,
-            }
-        })
-        .to_string()
-        .len();
+            "function": { "name": spec.name, "description": spec.description, "parameters": spec.parameters }
+        }).to_string().len();
         let entry = usage.tools.get(&spec.name).cloned().unwrap_or_default();
-        // Approved means the whole definition: the manifest and the code it
-        // runs. A tool whose script was rewritten after approval is not
-        // approved, and must not read as if it were.
-        let approvals =
-            open_max_core::ledger::approvals(data_dir, &project).unwrap_or_default();
         let approved = if approvals.contains(&ext.source_sha256)
-            && approvals.covers_code(&open_max_core::ledger::bound_code(
-                &ext.command,
-                &ext.args,
-                &project,
-            )) {
+            && approvals.covers_code(&open_max_core::ledger::bound_code(&ext.command, &ext.args, &project))
+        {
             "yes"
         } else {
             "no"
         };
-        println!(
-            "{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  {approved}",
-            spec.name, "tool", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used)
-        );
+        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  {approved}", spec.name, "tool", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used));
     }
-    // The same accounting the frozen prompt uses: a skill the index byte cap
-    // dropped costs zero, and pricing it as carried would aim pruning at
-    // tokens nobody is paying.
     let mut capped_out = 0usize;
-    for (skill, (_, chars)) in
-        registry.skills.iter().zip(open_max_core::prompt::skill_index_costs(&project, &registry.skills))
-    {
-        if chars == 0 {
-            capped_out += 1;
-        }
+    for (skill, (_, chars)) in registry.skills.iter().zip(open_max_core::prompt::skill_index_costs(&project, &registry.skills)) {
+        capped_out += usize::from(chars == 0);
         let entry = usage.skills.get(&skill.name).cloned().unwrap_or_default();
-        println!(
-            "{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  -",
-            skill.name, "skill", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used)
-        );
+        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  -", skill.name, "skill", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used));
     }
-    // Memory notes ride the same frozen index as skills, so a human pricing
-    // the prompt should see each one's index-line cost beside the skills.
-    // Access counts live in the activation log (openmax --recall), not the
-    // call counters, so the call columns stay blank.
     for (name, chars) in &breakdown.memory {
-        println!(
-            "{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  -",
-            name, "memory", chars, "-", "-", "-", "-"
-        );
+        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}  -", name, "memory", chars, "-", "-", "-", "-");
     }
-    println!(
-        "\nprompt_chars are paid on every request while the extension is installed.\n{} recorded calls total. Delete what you do not use.",
-        usage.total_calls
-    );
+    println!("\nprompt_chars are paid on every request while the extension is installed.\n{} recorded calls total. Delete what you do not use.", usage.total_calls);
     if capped_out > 0 {
-        println!(
-            "{capped_out} skill(s) show 0 prompt_chars: past the index byte cap, so not in the frozen prompt and free until others shrink; the agent cannot see them either (openmax --check names them)."
-        );
+        println!("{capped_out} skill(s) show 0 prompt_chars: past the index byte cap, so not in the frozen prompt and free until others shrink; the agent cannot see them either (openmax --check names them).");
     }
     if registry.skills_omitted > 0 {
-        println!(
-            "{} more skill(s) were discovered beyond the {}-skill index cap: not listed, not indexed, and costing nothing.",
-            registry.skills_omitted,
-            open_max_core::skills::MAX_SKILLS
-        );
+        println!("{} more skill(s) were discovered beyond the {}-skill index cap: not listed, not indexed, and costing nothing.", registry.skills_omitted, open_max_core::skills::MAX_SKILLS);
     }
 }
 

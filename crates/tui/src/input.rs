@@ -385,18 +385,12 @@ impl Composer {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Whether a key only moves the cursor. Erring toward invalidation is
-    /// safe, so this lists what is known harmless rather than trying to
-    /// enumerate every edit; `set_text` covers the history keys, which do
-    /// replace the draft from row 0.
     fn is_cursor_only(key: &KeyEvent) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => true,
-            KeyCode::Home | KeyCode::End => true,
-            KeyCode::Char('a') | KeyCode::Char('e') if ctrl => true,
-            _ => false,
-        }
+        matches!(
+            key.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End
+        ) || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('a' | 'e')))
     }
 
     fn insert_char(&mut self, c: char) {
@@ -560,16 +554,8 @@ impl Composer {
     fn delete_word(&mut self) {
         let line = &mut self.lines[self.row];
         let graphemes: Vec<&str> = line.graphemes(true).collect();
-        let boundaries = grapheme_boundaries(line);
-        let mut i = boundaries
-            .iter()
-            .position(|boundary| *boundary == self.col)
-            .unwrap_or_else(|| {
-                boundaries
-                    .iter()
-                    .rposition(|boundary| *boundary < self.col)
-                    .unwrap_or(0)
-            });
+        let boundaries: Vec<usize> = boundary_iter(line).collect();
+        let mut i = boundaries.partition_point(|&b| b <= self.col).saturating_sub(1);
         while i > 0 && graphemes[i - 1].chars().all(char::is_whitespace) {
             i -= 1;
         }
@@ -577,8 +563,7 @@ impl Composer {
             i -= 1;
         }
         let start_col = boundaries[i];
-        let start = char_to_byte(line, start_col);
-        let end = char_to_byte(line, self.col);
+        let (start, end) = (char_to_byte(line, start_col), char_to_byte(line, self.col));
         line.replace_range(start..end, "");
         self.col = start_col;
     }
@@ -997,27 +982,15 @@ fn row_selection(lo: Point, hi: Point, row: &Row) -> Option<(usize, usize)> {
 }
 
 fn char_to_byte(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(b, _)| b)
-        .unwrap_or(s.len())
+    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
 }
 
+#[cfg(test)]
 fn grapheme_boundaries(s: &str) -> Vec<usize> {
-    // Vec::new, not with_capacity(graphemes().count()): sizing the Vec by
-    // segmenting the whole string first costs a second full pass per call.
-    let mut boundaries = vec![0];
-    let mut chars = 0usize;
-    for grapheme in s.graphemes(true) {
-        chars += grapheme.chars().count();
-        boundaries.push(chars);
-    }
-    boundaries
+    boundary_iter(s).collect()
 }
 
-/// Char-index grapheme boundaries of `s`, lazily: 0, then one entry per
-/// grapheme. The cursor helpers below walk this only as far as the cursor,
-/// so a keystroke costs O(cursor), never a whole-line table allocation.
+/// Char-index grapheme boundaries of `s`, lazily: 0, then one entry per grapheme.
 fn boundary_iter(s: &str) -> impl Iterator<Item = usize> + '_ {
     std::iter::once(0).chain(s.graphemes(true).scan(0usize, |chars, grapheme| {
         *chars += grapheme.chars().count();
