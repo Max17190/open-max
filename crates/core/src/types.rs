@@ -174,9 +174,13 @@ impl ChatMessage {
                 chars += reasoning.len();
             }
         }
-        let embedded = replay && self.reasoning_details.as_deref().is_some_and(details_embed_visible);
+        let mut embedded = false;
         if replay {
-            chars += self.reasoning_details.as_deref().map_or(0, reasoning_details_chars);
+            if let Some(raw) = self.reasoning_details.as_deref() {
+                let (has_vis, eff) = inspect_reasoning_details(raw);
+                embedded = has_vis;
+                chars += eff;
+            }
             if let Some(calls) = &self.tool_calls {
                 for c in calls {
                     chars += c.extra_content.as_deref().map_or(0, |e| e.get().len());
@@ -193,37 +197,79 @@ impl ChatMessage {
     }
 }
 
-fn details_embed_visible(raw: &RawValue) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return false };
-    let items = v.as_array().or_else(|| v.get("content").and_then(serde_json::Value::as_array));
-    items.is_some_and(|a| a.iter().any(|b| matches!(b["type"].as_str(), Some("message" | "function_call" | "text" | "tool_use"))))
-}
-
-/// Effective character length of `reasoning_details`, discounting opaque base64
-/// `encrypted_content` blobs by 4/5 (~20 bytes/token instead of 4 bytes/token)
-/// while keeping non-encrypted fields (and plain-text fixtures) at full length.
-fn reasoning_details_chars(raw: &RawValue) -> usize {
-    let total = raw.get().len();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return total };
-    let is_b64 = |s: &str| {
-        !s.is_empty()
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+/// Single-pass SWAR-`memchr` JSON byte scanner for `reasoning_details`:
+/// reports whether any item embeds visible text/calls and the effective char
+/// length after discounting opaque base64 `encrypted_content` blobs by 4/5.
+fn inspect_reasoning_details(raw: &RawValue) -> (bool, usize) {
+    const B64: [u8; 256] = {
+        let (mut t, mut i) = ([0; 256], 0);
+        while i < 256 {
+            t[i] = matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' | b'-' | b'_') as u8;
+            i += 1;
+        }
+        t
     };
-    let items = v.as_array().or_else(|| v.get("content").and_then(serde_json::Value::as_array));
-    let discount: usize = match items {
-        Some(arr) => arr
-            .iter()
-            .filter_map(|item| item.get("encrypted_content").and_then(serde_json::Value::as_str))
-            .filter(|s| is_b64(s))
-            .map(|s| s.len() * 4 / 5)
-            .sum(),
-        None => v
-            .get("encrypted_content")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| is_b64(s))
-            .map_or(0, |s| s.len() * 4 / 5),
-    };
-    total.saturating_sub(discount)
+    fn b64_disc(s: &str) -> usize {
+        let (chunks, rem) = s.as_bytes().as_chunks::<8>();
+        let ok = !s.is_empty()
+            && chunks.iter().all(|c| c.iter().fold(1u8, |a, &b| a & B64[b as usize]) != 0)
+            && rem.iter().all(|&b| B64[b as usize] != 0);
+        usize::from(ok) * (s.len() * 4 / 5)
+    }
+    fn fallback(s: &str) -> (bool, usize) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (false, s.len()); };
+        let arr = v.as_array().or_else(|| v["content"].as_array());
+        let vis = arr.is_some_and(|a| a.iter().any(|x| matches!(x["type"].as_str(), Some("message" | "function_call" | "text" | "tool_use"))));
+        let disc: usize = arr.map_or_else(
+            || v["encrypted_content"].as_str().map_or(0, b64_disc),
+            |a| a.iter().filter_map(|x| x["encrypted_content"].as_str()).map(b64_disc).sum(),
+        );
+        (vis, s.len().saturating_sub(disc))
+    }
+    let (s, b) = (raw.get(), raw.get().as_bytes());
+    let mut i = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
+    let Some(&first @ (b'{' | b'[')) = b.get(i) else { return (false, s.len()); };
+    let (root_obj, item_depth) = (first == b'{', 2 + usize::from(first == b'{'));
+    let (mut d, mut in_c, mut has_c, mut k, mut vis, mut rd, mut ad) = (0usize, false, false, 0u8, false, 0usize, 0usize);
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        match c {
+            b'{' | b'[' => { if d == 1 && k == 3 && c == b'[' { (in_c, has_c) = (true, true); } (d, k) = (d + 1, 0); }
+            b'}' | b']' => { if d == 2 && in_c && c == b']' { in_c = false; } (d, k) = (d.saturating_sub(1), 0); }
+            b'"' => {
+                let (st, mut p) = (i, i);
+                let q = loop {
+                    let Some(rel) = s[p..].find('"') else { return (false, s.len()); };
+                    let (q, mut j) = (p + rel, p + rel);
+                    while j > st && b[j - 1] == b'\\' { j -= 1; }
+                    if (q - j) & 1 == 0 { break q; }
+                    p = q + 1;
+                };
+                let (val, mut after) = (&s[st..q], q + 1);
+                while after < b.len() && b[after].is_ascii_whitespace() { after += 1; }
+                if b.get(after) == Some(&b':') {
+                    if val.contains('\\') { return fallback(s); }
+                    let (r, it) = (d == 1 && root_obj, d == item_depth && (in_c || !root_obj));
+                    k = match val { "content" if r => 3, "encrypted_content" if r || it => 2, "type" if it => 1, _ => 0 };
+                    i = after + 1;
+                } else {
+                    if k == 1 {
+                        if val.contains('\\') { return fallback(s); }
+                        vis |= matches!(val, "message" | "function_call" | "text" | "tool_use");
+                    } else if k == 2 {
+                        let disc = b64_disc(val);
+                        if disc == 0 && val.contains('\\') { return fallback(s); }
+                        if d == 1 { rd = disc; } else { ad += disc; }
+                    }
+                    (k, i) = (0, after);
+                }
+            }
+            x if x.is_ascii_whitespace() => {}
+            _ => k = 0,
+        }
+    }
+    (vis, s.len().saturating_sub(if !root_obj || has_c { ad } else { rd }))
 }
 
 /// The one token estimator (~4 chars per token) behind every context number:

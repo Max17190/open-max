@@ -82,10 +82,10 @@ pub fn render_line(raw: &str, st: &mut LineState) -> Option<Line<'static>> {
         return Some(Line::from(spans));
     }
 
-    let mut spans = Vec::new();
-    if indent > 0 {
-        spans.push(Span::raw(" ".repeat(indent)));
+    if indent == 0 {
+        return Some(Line::from(inline(trimmed, Style::default())));
     }
+    let mut spans = vec![Span::raw(" ".repeat(indent))];
     spans.extend(inline(trimmed, Style::default()));
     Some(Line::from(spans))
 }
@@ -276,82 +276,70 @@ fn strip_heading(line: &str) -> Option<&str> {
 
 /// Inline markdown within one line: `code`, **bold**, *italic*.
 fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
+    let bytes = text.as_bytes();
+    let Some(first) = text.find(['`', '*']) else {
+        return vec![Span::styled(text.to_owned(), base)];
+    };
     let mut spans = Vec::new();
-    let mut buf = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
+    let mut plain_start = 0usize;
+    let mut i = first;
 
-    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
-        if !buf.is_empty() {
-            spans.push(Span::styled(std::mem::take(buf), base));
+    let flush = |from: usize, to: usize, spans: &mut Vec<Span<'static>>| {
+        if from < to {
+            spans.push(Span::styled(text[from..to].to_owned(), base));
         }
     };
 
-    while i < chars.len() {
+    while let Some(rel) = text[i..].find(['`', '*']) {
+        i += rel;
         // `code`
-        if chars[i] == '`' {
-            if let Some(close) = find(&chars, i + 1, "`") {
-                flush(&mut buf, &mut spans);
+        if bytes[i] == b'`' {
+            if let Some(end) = text[i + 1..].find('`') {
+                let close = i + 1 + end;
+                flush(plain_start, i, &mut spans);
                 // The span keeps its backticks: a mark that reads on a light
                 // or a dark terminal without a fill, and copies as written.
-                let code: String = chars[i..=close].iter().collect();
                 // The terminal's own foreground (which lifts code out of a
-                // dim quote), no plate and no weight. Reverse video paints a
-                // filled block behind every `--flag` and `PLAN.md`, which
-                // reads as a heavier emphasis than the prose it is quoted
-                // inside and breaks up a paragraph you are trying to read
-                // straight through.
-                spans.push(Span::styled(code, base.fg(theme::CODE)));
+                // dim quote), no plate and no weight.
+                spans.push(Span::styled(text[i..=close].to_owned(), base.fg(theme::CODE)));
                 i = close + 1;
+                plain_start = i;
                 continue;
             }
-        }
-        // **bold**
-        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
-            if let Some(close) = find(&chars, i + 2, "**") {
-                flush(&mut buf, &mut spans);
-                let inner: String = chars[i + 2..close].iter().collect();
-                spans.push(Span::styled(inner, base.add_modifier(Modifier::BOLD)));
+        } else if bytes.get(i + 1) == Some(&b'*') {
+            // **bold**
+            if let Some(end) = text[i + 2..].find("**") {
+                let close = i + 2 + end;
+                flush(plain_start, i, &mut spans);
+                spans.push(Span::styled(
+                    text[i + 2..close].to_owned(),
+                    base.add_modifier(Modifier::BOLD),
+                ));
                 i = close + 2;
+                plain_start = i;
+                continue;
+            }
+        } else if let Some(end) = text[i + 1..].find('*') {
+            // *italic*
+            if end > 0 {
+                let close = i + 1 + end;
+                flush(plain_start, i, &mut spans);
+                spans.push(Span::styled(
+                    text[i + 1..close].to_owned(),
+                    base.add_modifier(Modifier::ITALIC),
+                ));
+                i = close + 1;
+                plain_start = i;
                 continue;
             }
         }
-        // *italic*
-        if chars[i] == '*' {
-            if let Some(close) = find(&chars, i + 1, "*") {
-                if close > i + 1 {
-                    flush(&mut buf, &mut spans);
-                    let inner: String = chars[i + 1..close].iter().collect();
-                    spans.push(Span::styled(inner, base.add_modifier(Modifier::ITALIC)));
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-        buf.push(chars[i]);
         i += 1;
     }
-    flush(&mut buf, &mut spans);
+    flush(plain_start, text.len(), &mut spans);
     if spans.is_empty() {
         spans.push(Span::styled(String::new(), base));
     }
     spans
-}
-
-/// Find `needle` starting at char index `from`; returns the char index.
-fn find(chars: &[char], from: usize, needle: &str) -> Option<usize> {
-    let n: Vec<char> = needle.chars().collect();
-    if n.is_empty() || from >= chars.len() {
-        return None;
-    }
-    let mut i = from;
-    while i + n.len() <= chars.len() {
-        if chars[i..i + n.len()] == n[..] {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }
 
 #[cfg(test)]

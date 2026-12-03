@@ -201,6 +201,17 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+')
 }
 
+fn char_at_clamped(text: &str, offset: usize) -> Option<(usize, usize, char)> {
+    let mut last = None;
+    for (ci, (bi, ch)) in text.char_indices().enumerate() {
+        if ci == offset {
+            return Some((ci, bi, ch));
+        }
+        last = Some((ci, bi, ch));
+    }
+    last
+}
+
 /// Char range `[start, end)` of the word containing char index `offset`.
 ///
 /// Off a word, the run of like characters is taken instead: whitespace
@@ -208,12 +219,10 @@ fn is_word_char(c: char) -> bool {
 /// a double-click always yields something rather than nothing. Never crosses a
 /// newline.
 pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+    let Some((at, at_byte, ch)) = char_at_clamped(text, offset) else {
         return (0, 0);
-    }
-    let at = offset.min(chars.len() - 1);
-    if chars[at] == '\n' {
+    };
+    if ch == '\n' {
         return (at, at);
     }
     let class = |c: char| {
@@ -225,41 +234,34 @@ pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
             2
         }
     };
-    let here = class(chars[at]);
+    let here = class(ch);
     // A lone punctuation run is not a word; selecting the whole run would
     // swallow a whole `))));` for one click on it.
     if here == 2 {
         return (at, at + 1);
     }
-    let mut start = at;
-    while start > 0 && chars[start - 1] != '\n' && class(chars[start - 1]) == here {
-        start -= 1;
-    }
-    let mut end = at + 1;
-    while end < chars.len() && chars[end] != '\n' && class(chars[end]) == here {
-        end += 1;
-    }
-    (start, end)
+    let back = text[..at_byte]
+        .chars()
+        .rev()
+        .take_while(|&c| c != '\n' && class(c) == here)
+        .count();
+    let fwd = text[at_byte + ch.len_utf8()..]
+        .chars()
+        .take_while(|&c| c != '\n' && class(c) == here)
+        .count();
+    (at - back, at + 1 + fwd)
 }
 
 /// Char range `[start, end)` of the logical line containing `offset`, newline
 /// excluded. Blocks hold their lines newline-joined, so this is the unit a
 /// triple-click means even where the line wraps on screen.
 pub fn line_bounds(text: &str, offset: usize) -> (usize, usize) {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+    let Some((at, at_byte, _)) = char_at_clamped(text, offset) else {
         return (0, 0);
-    }
-    let at = offset.min(chars.len() - 1);
-    let mut start = at;
-    while start > 0 && chars[start - 1] != '\n' {
-        start -= 1;
-    }
-    let mut end = at;
-    while end < chars.len() && chars[end] != '\n' {
-        end += 1;
-    }
-    (start, end)
+    };
+    let back = text[..at_byte].chars().rev().take_while(|&c| c != '\n').count();
+    let fwd = text[at_byte..].chars().take_while(|&c| c != '\n').count();
+    (at - back, at + fwd)
 }
 
 /// A mouse selection with inclusive endpoints, so what is highlighted is

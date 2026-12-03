@@ -518,63 +518,30 @@ struct StreamChunk {
 
 /// Parse token usage from any wire (`prompt_tokens`/`input_tokens`, adding Messages cache tokens and billed reasoning).
 fn parse_usage(usage: &Value) -> Option<Usage> {
-    if !usage.is_object() {
-        return None;
-    }
+    if !usage.is_object() { return None; }
     let count = |key: &str| {
         usage.pointer(key).and_then(|v| {
-            v.as_u64().or_else(|| {
-                v.as_f64()
-                    .filter(|f| *f >= 0.0 && f.fract() == 0.0)
-                    .map(|f| f as u64)
-            })
+            v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))
         })
     };
-    let input = [
-        "/input_tokens",
-        "/cache_creation_input_tokens",
-        "/cache_read_input_tokens",
-    ];
-    let prompt_tokens = count("/prompt_tokens").unwrap_or_else(|| {
-        input
-            .iter()
-            .filter_map(|k| count(k))
-            .fold(0, u64::saturating_add)
-    });
-    let completion_tokens = count("/completion_tokens")
-        .or_else(|| count("/output_tokens"))
-        .unwrap_or(0);
-    let reasoning_tokens = count("/completion_tokens_details/reasoning_tokens")
-        .or_else(|| count("/output_tokens_details/reasoning_tokens"))
-        .or_else(|| count("/reasoning_tokens"));
+    let input = ["/input_tokens", "/cache_creation_input_tokens", "/cache_read_input_tokens"];
+    let prompt_tokens = count("/prompt_tokens")
+        .unwrap_or_else(|| input.iter().filter_map(|k| count(k)).fold(0, u64::saturating_add));
+    let completion_tokens = count("/completion_tokens").or_else(|| count("/output_tokens")).unwrap_or(0);
+    let reasoning_tokens = ["/completion_tokens_details/reasoning_tokens", "/output_tokens_details/reasoning_tokens", "/reasoning_tokens"]
+        .into_iter().find_map(count);
     let beside = reasoning_tokens.filter(|r| {
-        count("/total_tokens")
-            == Some(
-                prompt_tokens
-                    .saturating_add(completion_tokens)
-                    .saturating_add(*r),
-            )
+        count("/total_tokens") == Some(prompt_tokens.saturating_add(completion_tokens).saturating_add(*r))
     });
     Some(Usage {
         prompt_tokens,
         completion_tokens,
         output_tokens: completion_tokens.saturating_add(beside.unwrap_or(0)),
-        cached_tokens: [
-            "/prompt_tokens_details/cached_tokens",
-            "/prompt_cache_hit_tokens",
-            "/input_tokens_details/cached_tokens",
-            input[2],
-        ]
-        .iter()
-        .find_map(|k| count(k)),
+        cached_tokens: ["/prompt_tokens_details/cached_tokens", "/prompt_cache_hit_tokens", "/input_tokens_details/cached_tokens", input[2]]
+            .into_iter().find_map(count),
         reasoning_tokens,
-        cache_write_tokens: [
-            input[1],
-            "/prompt_tokens_details/cache_write_tokens",
-            "/input_tokens_details/cache_write_tokens",
-        ]
-        .iter()
-        .find_map(|k| count(k)),
+        cache_write_tokens: [input[1], "/prompt_tokens_details/cache_write_tokens", "/input_tokens_details/cache_write_tokens"]
+            .into_iter().find_map(count),
     })
 }
 
@@ -994,12 +961,13 @@ impl ChatClient {
             }
         }
         // Serialize once before retries so every attempt sends identical bytes.
-        let body = if self.wire_api == crate::providers::WireApi::Anthropic {
-            anthropic::serialize(self, messages, limit, tools_wire)?
+        let (body, anthropic_prefix) = if self.wire_api == crate::providers::WireApi::Anthropic {
+            let (b, p) = anthropic::serialize_with_prefix(self, messages, limit, tools_wire)?;
+            (b, Some(p))
         } else if self.wire_api == crate::providers::WireApi::Responses {
-            responses::serialize(self, messages, limit, tools_wire)?
+            (responses::serialize(self, messages, limit, tools_wire)?, None)
         } else {
-            serialize_chat_request_body(self, messages, limit, tools_wire)?
+            (serialize_chat_request_body(self, messages, limit, tools_wire)?, None)
         };
         // Native Messages takes an effort change as history under its beta.
         let beta = (self.wire_api == crate::providers::WireApi::Anthropic
@@ -1013,6 +981,13 @@ impl ChatClient {
         // Replies cut after their text began.
         let mut cuts = 0u32;
         let mut budget = MAX_ATTEMPTS;
+        macro_rules! retry {
+            ($last:expr, $msg:expr, $wait:expr) => {
+                if !resend_after(attempt, $last, $msg, $wait, &cancelled, &mut on_delta).await {
+                    return Ok(cancelled_response());
+                }
+            };
+        }
         loop {
             attempt += 1;
             let access = if let Some(auth) = &self.chatgpt {
@@ -1043,57 +1018,22 @@ impl ChatClient {
                     unreached = 0;
                     let msg = format!("request failed: {}", silence(self.idle_timeout));
                     if attempt < budget {
-                        if !resend_after(
-                            attempt,
-                            budget,
-                            &msg,
-                            backoff(attempt, None),
-                            &cancelled,
-                            &mut on_delta,
-                        )
-                        .await
-                        {
-                            return Ok(cancelled_response());
-                        }
+                        retry!(budget, &msg, backoff(attempt, None));
                         continue;
                     }
                     return Err(msg);
                 }
                 Ok(Err(e)) => {
-                    unreached = if e.is_connect() || e.is_timeout() {
-                        unreached + 1
-                    } else {
-                        0
-                    };
+                    unreached = if e.is_connect() || e.is_timeout() { unreached + 1 } else { 0 };
                     // Cap retry announcement at UNREACHED_ATTEMPTS consecutive connect/timeout failures.
-                    let last = match unreached {
-                        0 => budget,
-                        n => budget.min(attempt + UNREACHED_ATTEMPTS - n),
-                    };
+                    let last = if unreached == 0 { budget } else { budget.min(attempt + UNREACHED_ATTEMPTS - unreached) };
                     let (msg, repair) = never_connected(&e, e.url().is_some_and(through_proxy))
-                        .unwrap_or_else(|| {
-                            (format!("request failed: {}", describe_transport(&e)), "")
-                        });
+                        .unwrap_or_else(|| (format!("request failed: {}", describe_transport(&e)), ""));
                     if attempt < last && (e.is_connect() || e.is_timeout() || e.is_request()) {
-                        if !resend_after(
-                            attempt,
-                            last,
-                            &msg,
-                            backoff(attempt, None),
-                            &cancelled,
-                            &mut on_delta,
-                        )
-                        .await
-                        {
-                            return Ok(cancelled_response());
-                        }
+                        retry!(last, &msg, backoff(attempt, None));
                         continue;
                     }
-                    return Err(if repair.is_empty() {
-                        msg
-                    } else {
-                        format!("{msg}: {repair}")
-                    });
+                    return Err(if repair.is_empty() { msg } else { format!("{msg}: {repair}") });
                 }
             };
             unreached = 0;
@@ -1104,11 +1044,7 @@ impl ChatClient {
             let beyond_cap = asked.filter(|&secs| secs > RETRY_AFTER_CAP_SECS);
             if !status.is_success() {
                 let code = status.as_u16();
-                let request_id = resp
-                    .headers()
-                    .get("x-request-id")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
+                let request_id = header_str(&resp, "x-request-id").map(str::to_string);
                 let body = match read_body(resp, &cancelled, self.idle_timeout).await {
                     Ok(Some(body)) => body,
                     Ok(None) => return Ok(cancelled_response()),
@@ -1162,33 +1098,14 @@ impl ChatClient {
                 } else if is_gateway_status(code) {
                     budget = budget.max(GATEWAY_ATTEMPTS);
                 }
-                if attempt < budget
-                    && is_retryable_status(code)
-                    && !exhausted
-                    && beyond_cap.is_none()
-                {
-                    if !resend_after(
-                        attempt,
-                        budget,
-                        &err,
-                        backoff(attempt, asked),
-                        &cancelled,
-                        &mut on_delta,
-                    )
-                    .await
-                    {
-                        return Ok(cancelled_response());
-                    }
+                if attempt < budget && is_retryable_status(code) && !exhausted && beyond_cap.is_none() {
+                    retry!(budget, &err, backoff(attempt, asked));
                     continue;
                 }
                 return Err(naming_wait(err, beyond_cap));
             }
             let is_json = self.wire_api == crate::providers::WireApi::ChatCompletions
-                && resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|ct| ct.contains("application/json"));
+                && header_str(&resp, "content-type").is_some_and(|ct| ct.contains("application/json"));
 
             // Some servers ignore `stream` and return a complete JSON body.
             if is_json {
@@ -1199,28 +1116,12 @@ impl ChatClient {
                     serde_json::from_slice(&body).map_err(|e| format!("bad JSON response: {e}"))?;
                 // HTTP 200 carrying an error payload (nothing streamed yet): apply standard retry rules.
                 let choice = &v["choices"][0];
-                let error = [&v["error"], &choice["error"]]
-                    .into_iter()
-                    .find(|e| !e.is_null());
+                let error = [&v["error"], &choice["error"]].into_iter().find(|e| !e.is_null());
                 if error.is_some() || choice["finish_reason"] == "error" {
-                    let failure = server_failure(
-                        error.unwrap_or(&Value::Null),
-                        &String::from_utf8_lossy(&body),
-                    );
+                    let failure = server_failure(error.unwrap_or(&Value::Null), &String::from_utf8_lossy(&body));
                     budget = failure.budget(budget);
                     if failure.retryable && attempt < budget && beyond_cap.is_none() {
-                        if !resend_after(
-                            attempt,
-                            budget,
-                            &failure.message,
-                            backoff(attempt, asked),
-                            &cancelled,
-                            &mut on_delta,
-                        )
-                        .await
-                        {
-                            return Ok(cancelled_response());
-                        }
+                        retry!(budget, &failure.message, backoff(attempt, asked));
                         continue;
                     }
                     return Err(naming_wait(failure.message, beyond_cap));
@@ -1240,7 +1141,9 @@ impl ChatClient {
                         &mut streamed_partial,
                     ))
                     .await;
-                    anthropic::stamp(&mut reply, &body)?;
+                    if let Some(prefix) = &anthropic_prefix {
+                        anthropic::stamp_prefix(&mut reply, prefix)?;
+                    }
                     (reply, unfinished)
                 }
                 crate::providers::WireApi::Responses => {
@@ -1313,9 +1216,7 @@ impl ChatClient {
             if let Some(usage) = reply.usage {
                 on_delta(StreamDelta::Usage(usage));
             }
-            if !resend_after(attempt, last, &reason, wait, &cancelled, &mut on_delta).await {
-                return Ok(cancelled_response());
-            }
+            retry!(last, &reason, wait);
         }
     }
 }
@@ -1416,30 +1317,20 @@ async fn read_sse(
     idle: std::time::Duration,
     on_delta: &mut impl FnMut(StreamDelta),
 ) -> (CompletionResult, Option<Unfinished>) {
-    let mut content = String::new();
+    let (mut content, mut refusal, mut finish_reason) = (String::new(), String::new(), String::from("stop"));
     // One buffer per key, so the reply goes back under the key that carried
     // it. `None` until the server sends that key as a string, even an empty one.
-    let mut reasoning_content: Option<String> = None;
-    let mut reasoning: Option<String> = None;
+    let (mut reasoning_content, mut reasoning): (Option<String>, Option<String>) = (None, None);
     // Empty until the server sends `reasoning_details` with an entry in it.
-    let mut reasoning_details: Vec<Value> = Vec::new();
-    let mut open_details = OpenDetails::new();
-    let mut partials: Vec<PartialToolCall> = Vec::new();
-    let mut finish_reason = String::from("stop");
-    let mut refusal = String::new();
+    let (mut reasoning_details, mut open_details, mut partials) = (Vec::<Value>::new(), OpenDetails::new(), Vec::<PartialToolCall>::new());
     // Did the server ever say it was done (a `[DONE]` line or a
     // finish_reason chunk)? Without one, the stream ending means the
     // connection dropped mid-answer, not that the model finished.
-    let mut saw_terminator = false;
-    let mut finish_deadline: Option<tokio::time::Instant> = None;
-    let mut usage: Option<Usage> = None;
+    let (mut saw_terminator, mut finish_deadline, mut usage) = (false, None::<tokio::time::Instant>, None::<Usage>);
     // Byte buffer: chunks can split multi-byte UTF-8 sequences, so text
     // conversion only happens on complete lines ('\n' is never part of a
     // multi-byte sequence).
-    let mut buf: Vec<u8> = Vec::new();
-    let mut stream = resp.bytes_stream();
-    let mut received = 0usize;
-    let mut scanned = 0usize;
+    let (mut buf, mut stream, mut received, mut scanned) = (Vec::<u8>::new(), resp.bytes_stream(), 0usize, 0usize);
     // Set when something outside this client ended the stream unfinished:
     // the network cut it, or the server reported a failure in it.
     let mut unfinished: Option<Unfinished> = None;
@@ -1499,12 +1390,12 @@ async fn read_sse(
         received += chunk.len();
         buf.extend_from_slice(&chunk);
 
+        let mut cursor = 0usize;
         while let Some(rel) = buf[scanned..].iter().position(|&b| b == b'\n') {
             let pos = scanned + rel;
-            scanned = 0;
-            let rest = buf.split_off(pos + 1);
-            let consumed = std::mem::replace(&mut buf, rest);
-            let line = consumed[..pos].trim_ascii();
+            let line = buf[cursor..pos].trim_ascii();
+            cursor = pos + 1;
+            scanned = cursor;
             if line.is_empty() || line.first() == Some(&b':') {
                 continue;
             }
@@ -1659,6 +1550,11 @@ async fn read_sse(
                 }
             }
         }
+        if cursor == buf.len() {
+            buf.clear();
+        } else if cursor > 0 {
+            buf.drain(..cursor);
+        }
         scanned = buf.len();
     }
 
@@ -1685,14 +1581,8 @@ async fn read_sse(
         .filter(|d| !d.is_empty())
         .and_then(|d| serde_json::value::to_raw_value(&d).ok());
     let mut result = CompletionResult {
-        content,
-        tool_calls,
-        reasoning_content,
-        reasoning,
-        reasoning_details,
-        finish_reason,
-        usage,
-        calls_complete: false,
+        content, tool_calls, reasoning_content, reasoning, reasoning_details,
+        finish_reason, usage, calls_complete: false,
     };
     result.take_refusal(refusal, on_delta);
     (result, unfinished)
@@ -1708,20 +1598,13 @@ fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part
     let text_key = match part["type"].as_str() {
         Some("reasoning.text") => "text",
         Some("reasoning.summary") => "summary",
-        _ => {
-            details.push(part);
-            return;
-        }
+        _ => { details.push(part); return; }
     };
-    let Some(index) = part["index"].as_u64() else {
-        details.push(part);
-        return;
-    };
+    let Some(index) = part["index"].as_u64() else { details.push(part); return; };
     // The entry's `index` and `type` are never null or empty, so merging
     // never changes them: the entry stays under the key it was opened with.
-    let latest = open.get(&(index, text_key)).map(|&at| &mut details[at]);
-    let continued = latest
-        .filter(|entry| entry["id"].is_null() || part["id"].is_null() || entry["id"] == part["id"]);
+    let continued = open.get(&(index, text_key)).map(|&at| &mut details[at])
+        .filter(|e| e["id"].is_null() || part["id"].is_null() || e["id"] == part["id"]);
     let Some(Value::Object(entry)) = continued else {
         open.insert((index, text_key), details.len());
         details.push(part);
@@ -1730,15 +1613,9 @@ fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part
     let Value::Object(part) = part else { return };
     for (key, value) in part {
         match entry.get_mut(&key) {
-            Some(Value::String(held)) if key == text_key => {
-                if let Value::String(more) = value {
-                    held.push_str(&more);
-                }
-            }
+            Some(Value::String(held)) if key == text_key => { if let Value::String(more) = value { held.push_str(&more); } }
             Some(held) if !held.is_null() && held.as_str() != Some("") => {}
-            _ => {
-                entry.insert(key, value);
-            }
+            _ => { entry.insert(key, value); }
         }
     }
 }
@@ -1805,6 +1682,27 @@ pub(crate) fn strip_leading_think(content: &str) -> Option<String> {
 }
 
 /// Extract payload from an SSE `data:` line or bare JSON line (ignoring empty/control fields).
+pub(super) fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+pub(super) fn image_content_parts(
+    text: &str,
+    text_type: &str,
+    imgs: &[crate::types::Image],
+    mk_img: impl Fn(&crate::types::Image) -> Value,
+) -> Value {
+    Value::Array(
+        std::iter::once(serde_json::json!({"type": text_type, "text": text}))
+            .chain(imgs.iter().enumerate().flat_map(|(idx, img)| {
+                let lbl = (imgs.len() >= 2).then(|| img.label.as_deref().filter(|l| !l.is_empty())).flatten()
+                    .map(|l| serde_json::json!({"type": text_type, "text": format!("Image {}: {l}", idx + 1)}));
+                lbl.into_iter().chain(std::iter::once(mk_img(img)))
+            }))
+            .collect(),
+    )
+}
+
 fn data_line(line: &[u8]) -> Option<&[u8]> {
     match line.strip_prefix(b"data:") {
         Some(data) => Some(data.trim_ascii()).filter(|data| !data.is_empty()),
@@ -1817,35 +1715,44 @@ fn data_line(line: &[u8]) -> Option<&[u8]> {
 #[derive(Default)]
 struct SseEvents {
     buffer: Vec<u8>,
+    cursor: usize,
     data: Vec<u8>,
+    single: Option<(usize, usize)>,
+    clear_data: bool,
 }
 
 impl SseEvents {
-    /// Take `chunk` and return the data of each event it completes, an
-    /// event's data lines joined by newlines.
-    fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+    fn feed(&mut self, chunk: &[u8]) {
+        if self.cursor == self.buffer.len() { self.buffer.clear(); } else if self.cursor > 0 { self.buffer.drain(..self.cursor); }
+        self.cursor = 0;
         self.buffer.extend_from_slice(chunk);
-        let end = self
-            .buffer
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |at| at + 1);
-        let lines: Vec<u8> = self.buffer.drain(..end).collect();
-        let mut events = Vec::new();
-        for line in lines
-            .split_inclusive(|b| *b == b'\n')
-            .map(<[u8]>::trim_ascii)
-        {
+    }
+
+    /// Yield the next completed event's payload, borrowing directly from
+    /// `buffer` for single-line events and reusing `data` for multi-line ones.
+    fn next_event(&mut self) -> Option<&[u8]> {
+        if std::mem::take(&mut self.clear_data) { self.data.clear(); }
+        while let Some(rel) = self.buffer[self.cursor..].iter().position(|&b| b == b'\n') {
+            let (start, pos) = (self.cursor, self.cursor + rel);
+            self.cursor = pos + 1;
+            let line = self.buffer[start..pos].trim_ascii();
             if let Some(bytes) = data_line(line) {
-                if !self.data.is_empty() {
+                let lo = bytes.as_ptr() as usize - self.buffer.as_ptr() as usize;
+                let hi = lo + bytes.len();
+                if self.data.is_empty() && self.single.is_none() {
+                    self.single = Some((lo, hi));
+                } else {
+                    if let Some((a, b)) = self.single.take() { self.data.extend_from_slice(&self.buffer[a..b]); }
                     self.data.push(b'\n');
+                    self.data.extend_from_slice(&self.buffer[lo..hi]);
                 }
-                self.data.extend_from_slice(bytes);
-            } else if line.is_empty() && !self.data.is_empty() {
-                events.push(std::mem::take(&mut self.data));
+            } else if line.is_empty() {
+                if let Some((a, b)) = self.single.take() { return Some(&self.buffer[a..b]); }
+                if !self.data.is_empty() { self.clear_data = true; return Some(&self.data); }
             }
         }
-        events
+        if let Some((a, b)) = self.single.take() { self.data.extend_from_slice(&self.buffer[a..b]); }
+        None
     }
 }
 
@@ -1886,39 +1793,20 @@ fn parse_complete_response(
     let tool_calls = finalize_tool_calls(partials);
     let finish_reason = choice["finish_reason"]
         .as_str()
-        .unwrap_or(if tool_calls.is_empty() {
-            "stop"
-        } else {
-            "tool_calls"
-        })
+        .unwrap_or(if tool_calls.is_empty() { "stop" } else { "tool_calls" })
         .to_string();
     // Reject empty `tool_calls` finish on non-streaming JSON bodies just like the stream parser.
     if tool_calls.is_empty() && content.is_empty() && finish_reason == "tool_calls" {
-        return Err(
-            "backend ended the reply with finish_reason tool_calls but sent no tool call".into(),
-        );
+        return Err("backend ended the reply with finish_reason tool_calls but sent no tool call".into());
     }
-    let usage = parse_usage(&v["usage"]);
     let text = |key: &str| msg[key].as_str().map(str::to_string);
-    let (reasoning_content, reasoning) =
-        reasoning_fields(text("reasoning_content"), text("reasoning"));
-    let reasoning_details = Some(&msg["reasoning_details"])
-        .filter(|d| d.as_array().is_some_and(|a| !a.is_empty()))
-        .and_then(opaque);
+    let (reasoning_content, reasoning) = reasoning_fields(text("reasoning_content"), text("reasoning"));
+    let reasoning_details = Some(&msg["reasoning_details"]).filter(|d| d.as_array().is_some_and(|a| !a.is_empty())).and_then(opaque);
     let mut result = CompletionResult {
-        content,
-        tool_calls,
-        reasoning_content,
-        reasoning,
-        reasoning_details,
-        finish_reason,
-        usage,
-        calls_complete: false,
+        content, tool_calls, reasoning_content, reasoning, reasoning_details,
+        finish_reason, usage: parse_usage(&v["usage"]), calls_complete: false,
     };
-    result.take_refusal(
-        msg["refusal"].as_str().unwrap_or_default().to_string(),
-        on_delta,
-    );
+    result.take_refusal(msg["refusal"].as_str().unwrap_or_default().to_string(), on_delta);
     Ok(result)
 }
 
