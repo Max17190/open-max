@@ -30,6 +30,9 @@
 /// one line: an interpolated value can never leave its own line, its own
 /// receipt clause, or its own `--check` row.
 pub fn one_line(s: &str) -> String {
+    if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return s.to_owned();
+    }
     s.chars()
         .map(|c| {
             if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {

@@ -384,24 +384,25 @@ fn project_map(project_root: &Path) -> Option<String> {
     let flat = |p: &Path, sl: &str| crate::text::one_line(&format!("{}{sl}", p.display()));
     let (mut entries, mut q) = (Vec::new(), VecDeque::from([(PathBuf::new(), 0usize, None::<String>)]));
     while let Some((dir_rel, depth, parent_label)) = q.pop_front() {
-        let Some(children) = tree.get(&dir_rel).cloned() else { continue };
+        let Some(children) = tree.remove(&dir_rel) else { continue };
         let (nd, tier) = (depth + 1, if depth < 2 { 0 } else { (depth - 1) as u8 });
         for (is_file, mut child) in children {
             if !is_file && nd < MAX_MAP_DEPTH {
                 for _ in 0..MAX_MAP_CHAIN_HOPS {
-                    let sub = match tree.get(&child) {
-                        Some(v) => v.clone(),
+                    let single_dir = match tree.get(&child) {
+                        Some(v) => (v.len() == 1 && !v[0].0).then(|| v[0].1.clone()),
                         None if child.components().count() >= MAX_MAP_DEPTH => {
                             let full = project_root.join(&child);
                             let p: Vec<_> = walk(&full, 1).flatten().filter(|e| e.path() != full)
                                 .filter_map(|e| e.path().strip_prefix(project_root).ok().map(|r| (!e.file_type().is_some_and(|t| t.is_dir()), r.to_path_buf())))
                                 .collect();
-                            tree.insert(child.clone(), p.clone());
-                            p
+                            let next = (p.len() == 1 && !p[0].0).then(|| p[0].1.clone());
+                            tree.insert(child.clone(), p);
+                            next
                         }
-                        None => break,
+                        None => None,
                     };
-                    if sub.len() == 1 && !sub[0].0 { child = sub[0].1.clone(); } else { break; }
+                    if let Some(next) = single_dir { child = next; } else { break; }
                 }
             }
             let sl = if is_file { "" } else { "/" };
@@ -413,8 +414,10 @@ fn project_map(project_root: &Path) -> Option<String> {
     entries.sort();
     let (mut spent, mut omitted, mut top, mut by_dir, mut shown) = (0, 0, Vec::new(), BTreeMap::<&str, Vec<String>>::new(), HashSet::<&str>::new());
     for (_, is_file, path, parent, name) in &entries {
-        if parent.as_deref().is_some_and(|p| !shown.contains(p)) || spent + map_name(path).len() + 1 > MAX_MAP_BYTES { omitted += 1; continue; }
-        spent += map_name(path).len() + 1;
+        if parent.as_deref().is_some_and(|p| !shown.contains(p)) { omitted += 1; continue; }
+        let cost = map_name(path).len() + 1;
+        if spent + cost > MAX_MAP_BYTES { omitted += 1; continue; }
+        spent += cost;
         if !*is_file { shown.insert(path.as_str()); }
         match parent { Some(p) => by_dir.entry(p).or_default().push(map_name(name)), None => top.push(path.as_str()) }
     }

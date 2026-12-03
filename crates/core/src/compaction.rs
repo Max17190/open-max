@@ -98,30 +98,16 @@ impl CompactionDigest {
         if msg.role == "user" {
             let Some(c) = msg.content.as_deref() else { return };
             let t = c.trim();
-            if t.is_empty() || is_compaction_digest(msg) {
-                return;
-            }
-            if msg.effort.is_some() {
-                self.prompts.push(c.into());
-            }
+            if t.is_empty() || is_compaction_digest(msg) { return; }
+            if msg.effort.is_some() { self.prompts.push(c.into()); }
             let s = take_note_bytes(t, MAX_DIGEST_SNIPPET_BYTES);
-            let us = &mut self.user_snippets;
-            if us.len() < 4 && !us.iter().any(|x| x == s) {
-                us.push(s.into());
-            }
+            if self.user_snippets.len() < 4 && !self.user_snippets.iter().any(|x| x == s) { self.user_snippets.push(s.into()); }
         } else if msg.role == "assistant" {
             for c in msg.tool_calls.iter().flatten() {
                 let n = &c.function.name;
-                if !n.is_empty() && n.len() <= MAX_DIGEST_TOOL_BYTES {
-                    self.tools.insert(n.clone());
-                }
-                let ok = serde_json::from_str::<Value>(&c.function.arguments).ok();
-                let p = ok.as_ref().and_then(|v| v["path"].as_str());
-                let ps = &mut self.paths;
-                if let Some(p) = p.filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES) {
-                    if ps.len() < 8 && !ps.iter().any(|x| x == p) {
-                        ps.push(p.into());
-                    }
+                if !n.is_empty() && n.len() <= MAX_DIGEST_TOOL_BYTES { self.tools.insert(n.clone()); }
+                if let Some(p) = serde_json::from_str::<Value>(&c.function.arguments).ok().as_ref().and_then(|v| v["path"].as_str()).filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES) {
+                    if self.paths.len() < 8 && !self.paths.iter().any(|x| x == p) { self.paths.push(p.into()); }
                 }
             }
         }
@@ -129,17 +115,11 @@ impl CompactionDigest {
     fn absorb_prior(&mut self, prior: &CompactionRecord) {
         self.prompts.splice(0..0, prior.prompts.iter().cloned());
         self.prompts_omitted = prior.prompts_omitted;
-        for t in &prior.tools {
-            if t.len() <= MAX_DIGEST_TOOL_BYTES && self.tools.len() < MAX_DIGEST_TOOLS {
-                self.tools.insert(t.clone());
-            }
+        for t in prior.tools.iter().filter(|t| t.len() <= MAX_DIGEST_TOOL_BYTES) {
+            if self.tools.len() < MAX_DIGEST_TOOLS { self.tools.insert(t.clone()); }
         }
-        let ps = &mut self.paths;
-        for p in &prior.paths {
-            let ok = p.len() <= MAX_DIGEST_PATH_BYTES && ps.len() < MAX_DIGEST_PATHS;
-            if ok && !ps.iter().any(|x| x == p) {
-                ps.push(p.clone());
-            }
+        for p in prior.paths.iter().filter(|p| p.len() <= MAX_DIGEST_PATH_BYTES) {
+            if self.paths.len() < MAX_DIGEST_PATHS && !self.paths.iter().any(|x| x == p) { self.paths.push(p.clone()); }
         }
     }
     fn shown_prompts(&self) -> (Vec<String>, usize) {
@@ -830,19 +810,20 @@ fn collect_recent_files(root: &Path, dl: Instant, only_euid: bool) -> Vec<FileEn
     while let Some((dir, pre, d)) = q.pop_front() {
         let rd = (n < 256 && Instant::now() < dl).then(|| std::fs::read_dir(&dir).ok()).flatten();
         for e in rd.into_iter().flatten().flatten() {
-            if n >= 256 || Instant::now() >= dl { break; }
+            if n >= 256 || (n & 15 == 0 && Instant::now() >= dl) { break; }
             n += 1;
-            let p = e.path();
+            let ft = e.file_type().ok();
+            if ft.is_some_and(|t| t.is_symlink() || (!t.is_dir() && !t.is_file())) { continue; }
+            let nm = e.file_name().to_string_lossy().into_owned();
+            let dir_ok = d < 3 && !SKIP.split('|').any(|s| s == nm);
+            if ft.is_some_and(|t| t.is_dir()) && !dir_ok { continue; }
+            let (p, sep) = (e.path(), ["", "/"][usize::from(!pre.is_empty())]);
+            let rel = format!("{pre}{sep}{nm}");
+            if !only_euid && ft.is_some_and(|t| t.is_dir()) { q.push_back((p, rel, d + 1)); continue; }
             if let Some(m) = std::fs::symlink_metadata(&p).ok().filter(|m| !only_euid || scratch_ok(m, false)) {
-                let ft = m.file_type();
-                let nm = e.file_name().to_string_lossy().into_owned();
-                let sep = ["", "/"][usize::from(!pre.is_empty())];
-                let rel = format!("{pre}{sep}{nm}");
-                if !ft.is_symlink() && ft.is_dir() && d < 3 && !SKIP.split('|').any(|s| s == nm) {
-                    q.push_back((p, rel, d + 1));
-                } else if !ft.is_symlink() && ft.is_file() {
-                    out.push((m.modified().unwrap_or(UNIX_EPOCH), rel, m.len()));
-                }
+                let t = m.file_type();
+                if !t.is_symlink() && t.is_dir() && dir_ok { q.push_back((p, rel, d + 1)); }
+                else if !t.is_symlink() && t.is_file() { out.push((m.modified().unwrap_or(UNIX_EPOCH), rel, m.len())); }
             }
         }
     }
@@ -1467,25 +1448,21 @@ fn prune_transcript(
     let prot = ms.len().saturating_sub(protected_tail_start(ms, head));
     let has_note = ms.get(head).is_some_and(is_digest_message);
     let mut d = CompactionDigest::default();
-    let drop_ex = |ms: &mut Vec<Msg>, d: &mut CompactionDigest, at: usize| -> usize {
-        let is_call = ms[at].role == "assistant" && ms[at].tool_calls.is_some();
+    let step = |ms: &[Msg], d: &mut CompactionDigest, at: usize, le: Opt<usize>| {
         let tools = || ms[at + 1..].iter().take_while(|m| m.role == "tool").count();
-        let n = is_call.then(tools).unwrap_or(0);
-        let rm: Vec<Msg> = ms.drain(at..=at + n).collect();
-        let has_eff = ms[at..].iter().any(|x| x.effort.is_some());
-        let cost = |m: &Msg| {
-            d.record_message(m);
-            usize::from(!(m.effort.is_some() && !has_eff)) * est(m)
-        };
-        rm.iter().map(cost).sum()
+        let end = at + 1 + (ms[at].role == "assistant" && ms[at].tool_calls.is_some()).then(tools).unwrap_or(0);
+        let has_eff = le.is_some_and(|i| i >= end);
+        let cost = |m: &Msg| { d.record_message(m); usize::from(!(m.effort.is_some() && !has_eff)) * est(m) };
+        (end, ms[at..end].iter().map(cost).sum::<usize>())
     };
     let can = ms.len() > head + prot + usize::from(has_note);
-    while can && total > target && ms.len() > (head + 4).max(head + prot) {
-        total = total.saturating_sub(drop_ex(ms, &mut d, head));
+    let (mut cut, le) = (head, ms.iter().rposition(|x| x.effort.is_some()));
+    while can && total > target && ms.len() + head - cut > (head + 4).max(head + prot) {
+        let (next, cost) = step(ms, &mut d, cut, le);
+        (total, cut) = (total.saturating_sub(cost), next);
     }
-    if d.message_count == 0 {
-        return None;
-    }
+    ms.drain(head..cut);
+    if d.message_count == 0 { return None; }
     let note = Msg::note(d.format(None, None));
     match ms.get_mut(head).filter(|m| is_digest_message(m)) {
         Some(m) => *m = note,
@@ -1493,12 +1470,14 @@ fn prune_transcript(
     }
     let rest = restored_prompt(&ms[head + 1..], &d.dropped);
     total = st + ms.iter().chain(rest).map(est).sum::<usize>();
-    while total + g > target && ms.len() > (head + 4).max(head + 1 + prot) {
-        total = total.saturating_sub(drop_ex(ms, &mut d, head + 1));
+    let (mut cut, le) = (head + 1, ms.iter().rposition(|x| x.effort.is_some()));
+    while total + g > target && ms.len() + head + 1 - cut > (head + 4).max(head + 1 + prot) {
+        let (next, cost) = step(ms, &mut d, cut, le);
         let old = est(&ms[head]);
         ms[head] = Msg::note(d.format(None, None));
-        total = total - old + est(&ms[head]);
+        (total, cut) = (total.saturating_sub(cost) - old + est(&ms[head]), next);
     }
+    ms.drain(head + 1..cut);
     if let Some(p) = restored_prompt(&ms[head + 1..], &d.dropped) {
         ms.insert(head + 1, p.clone());
         if d.prompts.last() == p.content.as_ref() {

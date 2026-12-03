@@ -82,10 +82,10 @@ pub fn render_line(raw: &str, st: &mut LineState) -> Option<Line<'static>> {
         return Some(Line::from(spans));
     }
 
-    let mut spans = Vec::new();
-    if indent > 0 {
-        spans.push(Span::raw(" ".repeat(indent)));
+    if indent == 0 {
+        return Some(Line::from(inline(trimmed, Style::default())));
     }
+    let mut spans = vec![Span::raw(" ".repeat(indent))];
     spans.extend(inline(trimmed, Style::default()));
     Some(Line::from(spans))
 }
@@ -272,52 +272,70 @@ fn strip_heading(line: &str) -> Option<&str> {
 
 /// Inline markdown within one line: `code`, **bold**, *italic*.
 fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
+    let bytes = text.as_bytes();
+    let Some(first) = text.find(['`', '*']) else {
+        return vec![Span::styled(text.to_owned(), base)];
+    };
     let mut spans = Vec::new();
-    let mut buf = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
-        if !buf.is_empty() {
-            spans.push(Span::styled(std::mem::take(buf), base));
+    let mut plain_start = 0usize;
+    let mut i = first;
+
+    let flush = |from: usize, to: usize, spans: &mut Vec<Span<'static>>| {
+        if from < to {
+            spans.push(Span::styled(text[from..to].to_owned(), base));
         }
     };
-    while i < chars.len() {
-        if chars[i] == '`' {
-            if let Some(close) = find(&chars, i + 1, &['`']) {
-                flush(&mut buf, &mut spans);
-                spans.push(Span::styled(chars[i..=close].iter().collect::<String>(), base.fg(theme::CODE)));
+
+    while let Some(rel) = text[i..].find(['`', '*']) {
+        i += rel;
+        // `code`
+        if bytes[i] == b'`' {
+            if let Some(end) = text[i + 1..].find('`') {
+                let close = i + 1 + end;
+                flush(plain_start, i, &mut spans);
+                // The span keeps its backticks: a mark that reads on a light
+                // or a dark terminal without a fill, and copies as written.
+                // The terminal's own foreground (which lifts code out of a
+                // dim quote), no plate and no weight.
+                spans.push(Span::styled(text[i..=close].to_owned(), base.fg(theme::CODE)));
                 i = close + 1;
+                plain_start = i;
                 continue;
             }
-        }
-        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
-            if let Some(close) = find(&chars, i + 2, &['*', '*']) {
-                flush(&mut buf, &mut spans);
-                spans.push(Span::styled(chars[i + 2..close].iter().collect::<String>(), base.add_modifier(Modifier::BOLD)));
+        } else if bytes.get(i + 1) == Some(&b'*') {
+            // **bold**
+            if let Some(end) = text[i + 2..].find("**") {
+                let close = i + 2 + end;
+                flush(plain_start, i, &mut spans);
+                spans.push(Span::styled(
+                    text[i + 2..close].to_owned(),
+                    base.add_modifier(Modifier::BOLD),
+                ));
                 i = close + 2;
+                plain_start = i;
                 continue;
             }
-        }
-        if chars[i] == '*' {
-            if let Some(close) = find(&chars, i + 1, &['*']).filter(|&c| c > i + 1) {
-                flush(&mut buf, &mut spans);
-                spans.push(Span::styled(chars[i + 1..close].iter().collect::<String>(), base.add_modifier(Modifier::ITALIC)));
+        } else if let Some(end) = text[i + 1..].find('*') {
+            // *italic*
+            if end > 0 {
+                let close = i + 1 + end;
+                flush(plain_start, i, &mut spans);
+                spans.push(Span::styled(
+                    text[i + 1..close].to_owned(),
+                    base.add_modifier(Modifier::ITALIC),
+                ));
                 i = close + 1;
+                plain_start = i;
                 continue;
             }
         }
-        buf.push(chars[i]);
         i += 1;
     }
-    flush(&mut buf, &mut spans);
+    flush(plain_start, text.len(), &mut spans);
     if spans.is_empty() {
         spans.push(Span::styled(String::new(), base));
     }
     spans
-}
-
-fn find(chars: &[char], from: usize, needle: &[char]) -> Option<usize> {
-    chars.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|p| from + p)
 }
 
 #[cfg(test)]

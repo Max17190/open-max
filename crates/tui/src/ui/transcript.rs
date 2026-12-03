@@ -2476,6 +2476,48 @@ fn wrap_lines_into(
     let mut joined = String::new();
     let mut units: Vec<Unit> = Vec::new();
     for line in lines {
+        // Fast single-row path for lines that fit without wrapping or tab expansion:
+        // covers plain ASCII lines and fenced code lines (`│ ` + ASCII code), avoiding
+        // `joined`, `hanging_indent`, `units`, and `rebuild`.
+        if let [span] = line.spans.as_slice() {
+            let s = span.content.as_ref();
+            if !s.is_empty() && s.is_ascii() && s.len() <= width && !s.contains('\t') {
+                out.push(Line::from(vec![span.clone()]));
+                maps.push(Some(CachedLineMap {
+                    start: logical_start,
+                    end: logical_start + s.len(),
+                    byte_start: logical_byte,
+                    byte_end: logical_byte + s.len(),
+                    x_offset: 0,
+                }));
+                logical_start += s.len() + 1;
+                logical_byte += s.len() + 1;
+                continue;
+            }
+        } else if let [rail_span, code_span] = line.spans.as_slice() {
+            let code = code_span.content.as_ref();
+            if rail_span.content == "│ "
+                && rail_span.style != code_span.style
+                && !code.is_empty()
+                && code.is_ascii()
+                && 2 + code.len() <= width
+                && !code.contains('\t')
+            {
+                let chars = 2 + code.len();
+                let bytes = 4 + code.len();
+                out.push(Line::from(vec![rail_span.clone(), code_span.clone()]));
+                maps.push(Some(CachedLineMap {
+                    start: logical_start,
+                    end: logical_start + chars,
+                    byte_start: logical_byte,
+                    byte_end: logical_byte + bytes,
+                    x_offset: 0,
+                }));
+                logical_start += chars + 1;
+                logical_byte += bytes + 1;
+                continue;
+            }
+        }
         let plain: &str = match line.spans.as_slice() {
             [] => "",
             [span] => &span.content,
