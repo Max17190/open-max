@@ -5852,7 +5852,7 @@ fn is_distill_boilerplate_line(lines: &[&str], idx: usize) -> Option<usize> {
 /// Collapses consecutive structured tool boilerplate runs with explicit markers
 /// (`collapsed` on pass, `omitted` on fail) while preserving errors and Go `=== RUN`
 /// headers for non-passing tests.
-fn distill_process_text(text: &str, exit_ok: bool) -> Cow<'_, str> {
+pub(crate) fn distill_process_text(text: &str, exit_ok: bool) -> Cow<'_, str> {
     if exit_ok && text.len() <= 2_048 {
         return Cow::Borrowed(text);
     }
@@ -5917,7 +5917,7 @@ fn distill_process_text(text: &str, exit_ok: bool) -> Cow<'_, str> {
 /// Slice a text stream to fit `share` bytes, keeping head + tail (anchored on the
 /// first failure line when `failure_anchor` is true and an early failure would be
 /// lost to a tail-only cut).
-fn slice_head_tail(text: &str, share: usize, failure_anchor: bool) -> (String, bool) {
+pub(crate) fn slice_head_tail(text: &str, share: usize, failure_anchor: bool) -> (String, bool) {
     if text.len() <= share {
         return (text.to_string(), false);
     }
