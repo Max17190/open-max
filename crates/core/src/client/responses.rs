@@ -30,8 +30,18 @@ pub(super) fn serialize(client: &ChatClient, messages: &[ChatMessage], limit: us
             }
         }
         if m.role == "tool" {
-            let images = m.images.iter().flatten().filter(|_| client.images).map(|image| json!({"type":"input_image","image_url":image.data_url()}));
-            let output = if client.images && m.images.is_some() { Value::Array(std::iter::once(json!({"type":"input_text","text":content})).chain(images).collect()) } else { json!(content) };
+            let output = match m.images.as_deref().filter(|_| client.images) {
+                Some(imgs) => Value::Array(
+                    std::iter::once(json!({"type":"input_text","text":content}))
+                        .chain(imgs.iter().enumerate().flat_map(|(idx, image)| {
+                            let lbl = (imgs.len() >= 2).then(|| image.label.as_deref().filter(|l| !l.is_empty())).flatten()
+                                .map(|l| json!({"type":"input_text","text":format!("Image {}: {l}", idx + 1)}));
+                            lbl.into_iter().chain(std::iter::once(json!({"type":"input_image","image_url":image.data_url()})))
+                        }))
+                        .collect(),
+                ),
+                None => json!(content),
+            };
             input.push(json!({"type":"function_call_output","call_id":m.tool_call_id,"output":output}));
         } else if !replayed {
             if !content.is_empty() {

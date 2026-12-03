@@ -1,0 +1,1107 @@
+//! Single-shot fresh-context ReproCritic with 3-layer deterministic OS repro verification.
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{collections::*, fs, path::*, sync::Arc, time::Duration};
+use crate::client::{strip_leading_think, ChatClient, StreamDelta, TRUNCATED};
+use crate::compaction::{git_cmd, is_compaction_digest, take_note_bytes, to_real, RequestSpend};
+use crate::execution::{self, IdleWatch, ProcessOutput, ProcessRequest, StdinMode, Termination};
+use crate::notes::{file_stamp, git_head, git_out, git_top, is_meta, parse_porcelain_z};
+use crate::notes::{ClosingCheck, Stamp};
+use crate::permissions::{PermissionDecision as PD, TurnPermissions};
+use crate::{config::ApprovalMode, hooks::*, state::*, text::*, types::*};
+
+const BUNDLE_MAX: usize = 16_384;
+const BIN_EXTS: &str = "png|jpg|jpeg|gif|webp|bmp|ico|pdf|zip|tar|gz|tgz|bz2|xz|7z|so|dylib|dll|exe|o|a|wasm|bin|db|sqlite|sqlite3|parquet|npy|npz|pt|pth|onnx|h5|hdf5|pkl|pickle|woff|woff2|ttf|otf|mp3|mp4|wav";
+const RUNNERS: &str = "python|python3|pytest|node|npm|npx|tsx|cargo|go|uv|poetry|rg|jq|timeout|bc";
+const LOCKS: &str = "/package-lock.json|/pnpm-lock.yaml|/go.sum";
+const TDIRS: &str = "/test/|/tests/|/__tests__/|/spec/|/test_";
+const T: &str = "_test.py|_test.rs|_test.go|.test.js|.test.ts|.test.tsx|.spec.js|.spec.ts|_spec.rb";
+const CRITIC_PROMPT: &str = "You are an independent single-shot verification critic reviewing a completed coding task.\nCheck ONLY for literal specification violations, missing edge cases, wrong output formats, or crash/OOM bugs comparing the User Prompt against the Workspace Changes. Never nitpick style or invent unseen file paths.\nReason briefly and output ONLY:\nVERDICT: PASS\nOR:\nVERDICT: FAIL\nDEFECT: <one-line concrete defect>\nREPRO_CMD:\n```bash\n<self-contained read-only or $TMPDIR-only command using paths/runners from Recent Bash that exits non-zero iff the defect is present and 0 once fixed>\n```\nNever modify workspace files or run destructive/git-history commands; keep REPRO_CMD fast (<15s).";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CriticVerdict {
+    Pass,
+    Fail(String, String),
+    Malformed,
+}
+type ReproOk = (String, String, String);
+fn has(pats: &str, f: impl Fn(&str) -> bool) -> bool {
+    pats.split('|').any(f)
+}
+fn git_diff(root: &Path, flag: &str, head: Option<&str>, path: Option<&str>) -> String {
+    const E: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let base = head.or_else(|| git_head(root).is_some().then_some(E));
+    let mut a = vec!["diff", "--relative", flag];
+    a.extend(base);
+    a.extend(["--", path.unwrap_or(".")]);
+    let s = git_out(root, &a);
+    if base.is_some() {
+        return s;
+    }
+    a.insert(1, "--cached");
+    format!("{s}\n{}", git_out(root, &a))
+}
+fn classify_path(rel: &str, is_new: bool) -> Option<u8> {
+    let low = format!("/{}", rel.to_ascii_lowercase());
+    let ext = low.rsplit_once('.').map_or("", |(_, e)| e);
+    let skip = is_meta(rel) || has(LOCKS, |l| low.ends_with(l)) || has(BIN_EXTS, |b| b == ext);
+    let t = has(TDIRS, |x| low.contains(x)) || has(T, |s| low.ends_with(s));
+    let doc = !is_new && matches!(ext, "md" | "markdown" | "rst" | "txt");
+    (!skip).then_some(if t || doc { 3 } else { 1 + u8::from(is_new) })
+}
+fn push_cap(dst: &mut String, s: &str, max: usize) -> bool {
+    let rem = max.saturating_sub(dst.len());
+    if s.len() <= rem {
+        dst.push_str(s);
+    } else if rem > 24 {
+        dst.push_str(take_note_bytes(s, rem - 18));
+        dst.push_str("\n...[truncated]\n");
+    }
+    s.len() <= rem
+}
+
+pub(crate) fn pack_bundle(c: &ClosingCheck<'_>, messages: &[ChatMessage]) -> String {
+    let sep = crate::prompt::NOTE_SEPARATOR;
+    let mut ps = messages.iter().filter_map(|m| {
+        let ok = m.role == "user" && !m.harness_note && !is_compaction_digest(m);
+        let s = ok.then_some(m.content.as_deref()?)?;
+        let t = s.split_once(sep).map_or(s, |x| x.0).trim();
+        (!t.is_empty()).then_some(t)
+    });
+    let mut p = match (ps.next(), ps.next_back()) {
+        (Some(a), Some(b)) if a != b => format!("{a}\n\n[Latest follow-up]\n{b}"),
+        (Some(a), _) => a.into(),
+        _ => String::new(),
+    };
+    let h = floor_char_boundary(&p, 2_200);
+    let t = ceil_char_boundary(&p, p.len().saturating_sub(800));
+    if p.len() > 3_072 && h < t {
+        p = format!("{}\n...[truncated]...\n{}", &p[..h], &p[t..]);
+    }
+    let mut bash = String::new();
+    for d in &c.st.recent_bash {
+        let tx = d.tail.trim();
+        let tl = &tx[ceil_char_boundary(tx, tx.len().saturating_sub(250))..];
+        let st = if d.ok { "ok" } else { "fail" };
+        let nl = if tl.is_empty() { "" } else { "\n" };
+        let ln = format!("$ {} [exit: {st}]{nl}{tl}\n", d.cmd);
+        if !push_cap(&mut bash, &ln, 2_048) {
+            break;
+        }
+    }
+    let b = if bash.is_empty() { "(none)\n" } else { &bash };
+    let mut out = format!("## User Prompt\n{p}\n\n## Recent Bash\n{b}\n## Workspace Changes\n");
+    let ws_cap = (out.len() + 11_264).min(BUNDLE_MAX);
+    let (root, head, git) = (&c.root_canon, c.initial_head.as_deref(), c.is_git);
+    let fsz = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+    let mut items: Vec<(u8, u64, String, PathBuf, bool)> = Vec::new();
+    let mut seen = HashSet::new();
+    if git {
+        let st = git_diff(root, "--stat", head, None);
+        let st = take_note_bytes(st.trim(), 1_200);
+        if !st.is_empty() {
+            let _ = push_cap(&mut out, &format!("### git diff --stat\n{st}\n"), ws_cap);
+        }
+        let trk = git_diff(root, "--name-only", head, None);
+        let untrk = git_out(root, &["ls-files", "--others", "--exclude-standard"]);
+        for (raw, diff, lim) in [(trk, true, 256), (untrk, false, 30)] {
+            for r in raw.lines().filter(|s| !s.trim().is_empty()).take(lim) {
+                let r = r.trim();
+                if let Some(ti) = classify_path(r, !diff).filter(|_| seen.insert(r.to_string())) {
+                    let abs = root.join(r);
+                    items.push((ti, fsz(&abs), r.into(), abs, diff));
+                }
+            }
+        }
+    } else {
+        let mut ls = Vec::new();
+        for e in fs::read_dir(root).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if let Some(m) = (!is_meta(&n)).then(|| e.metadata().ok()).flatten() {
+                let s = m.is_dir().then(|| format!("{n}/"));
+                ls.push(s.unwrap_or_else(|| format!("{n} ({} B)", m.len())));
+            }
+        }
+        ls.sort();
+        ls.truncate(30);
+        if !ls.is_empty() {
+            let hdr = format!("### Root files\n{}\n", take_note_bytes(&ls.join(", "), 600));
+            let _ = push_cap(&mut out, &hdr, ws_cap);
+        }
+    }
+    for abs in c.st.mutated.keys() {
+        let d = abs.strip_prefix(root).unwrap_or(abs).display().to_string();
+        if let Some(ti) = classify_path(&d, git).filter(|_| seen.insert(d.clone())) {
+            items.push((ti, fsz(abs), d, abs.clone(), false));
+        }
+    }
+    items.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let (skip_at, cap, tag) = [(20_480u64, 16_384, ""), (8_192, 8_192, " (new)")][usize::from(git)];
+    for (_, _, disp, abs, diff) in items {
+        let sz = fs::metadata(&abs).map_or(0, |m| if m.is_file() { m.len() } else { u64::MAX });
+        if sz == u64::MAX {
+            continue;
+        }
+        let kb = sz.div_ceil(1024);
+        let ch = if diff {
+            let d = git_diff(root, "--unified=2", head, Some(&disp));
+            let d = d.trim();
+            if d.is_empty() {
+                continue;
+            }
+            if d.lines().any(|l| l.starts_with("Binary files ") || l == "GIT binary patch") {
+                format!("[{disp}: binary, {kb} KB, skipped]\n")
+            } else {
+                format!("### {disp}\n{d}\n")
+            }
+        } else if !abs.exists() {
+            format!("[{disp}: deleted]\n")
+        } else if sz > skip_at {
+            format!("[{disp}: {kb} KB, skipped]\n")
+        } else {
+            let Ok(b) = fs::read(&abs) else { continue };
+            if b.iter().take(8_192).any(|&x| x == 0) {
+                format!("[{disp}: binary, {kb} KB, skipped]\n")
+            } else {
+                let s = String::from_utf8_lossy(&b);
+                format!("### {disp}{tag}\n{}\n", take_note_bytes(&s, cap))
+            }
+        };
+        if !push_cap(&mut out, &ch, ws_cap) || out.len() + 48 >= ws_cap {
+            break;
+        }
+    }
+    out.truncate(floor_char_boundary(&out, BUNDLE_MAX));
+    out
+}
+
+pub(crate) fn parse_verdict(raw: &str) -> CriticVerdict {
+    (|| {
+        let clean = strip_leading_think(raw).unwrap_or_else(|| raw.into());
+        let mut it = clean.lines();
+        let v = it.find(|l| matches!(l.trim(), "VERDICT: PASS" | "VERDICT: FAIL"))?;
+        if v.trim() == "VERDICT: PASS" {
+            return Some(CriticVerdict::Pass);
+        }
+        let def = it.find_map(|l| l.trim().strip_prefix("DEFECT:"))?.trim();
+        let ok = !def.is_empty() && it.any(|l| matches!(l.trim(), "```bash" | "```sh" | "```"));
+        let rest: Vec<&str> = ok.then(|| it.collect())?;
+        let end = rest.iter().position(|l| l.trim() == "```")?;
+        let cmd = rest[..end].join("\n").trim().to_string();
+        (!cmd.is_empty() && cmd.len() <= 4_096).then(|| CriticVerdict::Fail(def.into(), cmd))
+    })()
+    .unwrap_or(CriticVerdict::Malformed)
+}
+
+pub(crate) fn is_destructive_cmd(cmd: &str) -> bool {
+    const GW: &str = "commit|add|checkout|restore|reset|stash|rm|mv|apply";
+    const GF: &str = "-c|--git-dir|--work-tree|--namespace|--config-env";
+    const OK: &str = "$tmpdir/|${tmpdir}/|/tmp/openmax-scratch/";
+    let low = cmd.to_ascii_lowercase();
+    let id = |k: &str| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let env = |w: &&str| {
+        matches!(*w, "env" | "command") || w.split_once('=').is_some_and(|(k, _)| id(k))
+    };
+    let ok_rm = |a: &str| {
+        let p = a.trim_matches(['"', '\'']);
+        let sub = |q: &str| p.strip_prefix(q).is_some_and(|r| !r.trim_matches('/').is_empty());
+        !p.contains("..") && has(OK, sub)
+    };
+    let is_f = |x: &&str| *x == "--force" || (x.starts_with('-') && !x.starts_with("--") && x.contains('f'));
+    let bad = |seg: &str| {
+        let mut ws = seg.split_whitespace().skip_while(env);
+        let Some(bin) = ws.next().map(|x| x.rsplit('/').next().unwrap_or(x)) else { return false };
+        let (r, mut i): (Vec<&str>, usize) = (ws.collect(), 0);
+        if bin == "git" {
+            while let Some(&a) = r.get(i) {
+                if !a.starts_with('-') {
+                    return has(GW, |w| a == w) || (a == "clean" && r[i + 1..].iter().any(is_f));
+                }
+                i += 1 + usize::from(has(GF, |x| a == x));
+            }
+            return false;
+        }
+        bin == "rm"
+            && r.iter().any(|&a| {
+                if i == 0 && a == "--" { i = 1; false } else { (i == 1 || !a.starts_with('-')) && !ok_rm(a) }
+            })
+    };
+    let split = low.split(['\n', ';', '|', '&', '(', ')', '`']);
+    has("dd if=|mkfs", |p| low.contains(p)) || split.into_iter().any(bad)
+}
+fn repro_inv(root: &Path, top: Option<&Path>, mut dirs: Option<&mut HashSet<PathBuf>>) -> (Vec<(bool, PathBuf)>, bool) {
+    if let Some(top) = top {
+        let a = ["status", "--porcelain=v1", "-z", "-uall", "--", "."];
+        let o = git_cmd(root, &a).output().ok().filter(|o| o.status.success());
+        return match o {
+            Some(o) => (parse_porcelain_z(&String::from_utf8_lossy(&o.stdout), top), false),
+            None => (Vec::new(), true),
+        };
+    }
+    let (mut out, mut st) = (Vec::new(), vec![root.to_path_buf()]);
+    while let Some(dir) = st.pop() {
+        let mut es: Vec<_> = fs::read_dir(&dir).into_iter().flatten().flatten().collect();
+        es.sort_by_key(|e| e.file_name());
+        for e in es {
+            let Ok(ft) = e.file_type() else { continue };
+            let p = e.path();
+            if ft.is_dir() && !is_meta(&e.file_name().to_string_lossy()) {
+                let _ = dirs.as_deref_mut().map(|d| d.insert(p.clone()));
+                st.push(p);
+            } else if !ft.is_dir() {
+                if out.len() >= 4_096 {
+                    return (out, true);
+                }
+                out.push((false, p));
+            }
+        }
+    }
+    (out, false)
+}
+type Bk = HashMap<PathBuf, (Vec<u8>, fs::Permissions)>;
+type GitCtx = (Option<PathBuf>, Option<String>, Option<PathBuf>);
+type Pre = BTreeMap<PathBuf, (Stamp, bool)>;
+struct ReproGuard<'a>(PathBuf, &'a ClosingCheck<'a>, GitCtx, Pre, HashSet<PathBuf>, Bk, bool, bool);
+impl<'a> ReproGuard<'a> {
+    fn new(c: &'a ClosingCheck<'a>) -> std::io::Result<Self> {
+        let mut dir = PathBuf::from("/tmp/openmax-scratch");
+        if fs::create_dir_all(&dir).is_err() {
+            dir = std::env::temp_dir().join("openmax-scratch");
+        }
+        let sc = dir.join(format!("repro-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(sc.join("gcov"))?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&sc, PermissionsExt::from_mode(0o700));
+        let root = &c.root_canon;
+        let top = c.is_git.then(|| git_top(root)).flatten();
+        let head = top.as_ref().and_then(|_| git_head(root));
+        let idx = top.as_ref().and_then(|_| {
+            let gi = sc.join("git-index");
+            let p = root.join(git_out(root, &["rev-parse", "--git-path", "index"]).trim());
+            match fs::symlink_metadata(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(gi),
+                Ok(m) if m.is_file() && fs::copy(&p, &gi).is_ok() => Some(gi),
+                _ => None,
+            }
+        });
+        let (mut pre, mut dirs, mut bk) = (BTreeMap::new(), HashSet::new(), HashMap::new());
+        let mut t = 0usize;
+        if top.is_some() {
+            let rd = fs::read_dir(root).into_iter().flatten().flatten().take(256);
+            dirs.extend(rd.filter(|e| e.file_type().is_ok_and(|x| x.is_dir())).map(|e| e.path()));
+        }
+        let (inv, trunc) = repro_inv(root, top.as_deref(), Some(&mut dirs));
+        let mut all: Vec<PathBuf> = c.st.mutated.keys().cloned().collect();
+        all.extend(inv.into_iter().map(|(_, p)| p));
+        for p in all {
+            if pre.contains_key(&p) {
+                continue;
+            }
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => {
+                    dirs.insert(p);
+                }
+                Ok(m) if m.file_type().is_symlink() => {
+                    pre.insert(p.clone(), (file_stamp(&p, true), true));
+                }
+                res => {
+                    let anc = p.ancestors().skip(1).take_while(|a| *a != root && a.starts_with(root));
+                    dirs.extend(anc.map(Path::to_path_buf));
+                    pre.insert(p.clone(), (file_stamp(&p, true), false));
+                    if let Some(m) = res.ok().filter(fs::Metadata::is_file) {
+                        let sz = m.len() as usize;
+                        if sz <= (2 << 20) && t + sz <= (16 << 20) {
+                            if let Ok(b) = fs::read(&p) {
+                                t += b.len();
+                                bk.insert(p, (b, m.permissions()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self(sc, c, (top, head, idx), pre, dirs, bk, trunc, false))
+    }
+    fn rollback(&mut self) -> bool {
+        if std::mem::replace(&mut self.7, true) {
+            return true;
+        }
+        let (root, git) = (&self.1.root_canon, self.2 .0.is_some());
+        let head_ok = !git || git_head(root) == self.2 .1;
+        let mut bad = !head_ok;
+        let is_sym = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let rm_prune = |p: &Path| {
+            let ok = fs::remove_file(p).is_ok();
+            let mut cur = ok.then(|| p.parent()).flatten();
+            let can = |d: &&Path| *d != root && d.starts_with(root) && !self.4.contains(*d);
+            while let Some(d) = cur.filter(can) {
+                if fs::remove_dir(d).is_err() {
+                    break;
+                }
+                cur = d.parent();
+            }
+            ok
+        };
+        for (p, &(st, sym)) in &self.3 {
+            if sym {
+                continue;
+            }
+            if st.is_none() {
+                bad |= fs::symlink_metadata(p).is_ok() && !rm_prune(p);
+            } else if file_stamp(p, true) != st {
+                bad |= is_sym(p)
+                    || !self.5.get(p).is_some_and(|(b, pm)| {
+                        let ok = p.parent().is_some_and(|d| fs::create_dir_all(d).is_ok());
+                        let f = |x: &fs::File| x.set_permissions(pm.clone());
+                        ok && crate::sessions::replace_atomic(p, b, 0o600, f).is_ok()
+                    });
+            }
+        }
+        let (post, pt) = repro_inv(root, self.2 .0.as_deref(), None);
+        let trunc = self.6 || pt;
+        bad |= pt && git;
+        let co = |r: &str| {
+            git_cmd(root, &["checkout", "HEAD", "--", r]).status().is_ok_and(|s| s.success())
+        };
+        for (trk, p) in post {
+            if self.3.contains_key(&p) || !p.starts_with(root) {
+                continue;
+            }
+            if trunc {
+                bad = true;
+            } else if git && trk {
+                let rel = p.strip_prefix(root).ok().and_then(Path::to_str);
+                bad |= !(head_ok && rel.is_some_and(co));
+            } else {
+                bad |= !rm_prune(&p);
+            }
+        }
+        let sym_bad = |(p, &(st, s)): (&PathBuf, &(Stamp, bool))| {
+            s && (!is_sym(p) || file_stamp(p, true) != st)
+        };
+        bad |= self.3.iter().any(sym_bad);
+        !bad
+    }
+}
+impl Drop for ReproGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.rollback();
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn classify_repro(out: &ProcessOutput, scratch: &Path) -> Result<ReproOk, &'static str> {
+    let (ob, eb) = (out.stdout.rendered_bytes(), out.stderr.rendered_bytes());
+    let (os, es) = (String::from_utf8_lossy(&ob), String::from_utf8_lossy(&eb));
+    let body = match (os.trim(), es.trim()) {
+        ("", "") => "(no output)".into(),
+        (a, "") | ("", a) => a.into(),
+        (a, b) => format!("{a}\n{b}"),
+    };
+    if out.oom_killed {
+        return Ok(("oom".into(), "OOM killed".into(), body));
+    }
+    let st = match &out.termination {
+        Termination::Exited(st) => st,
+        Termination::Cancelled => return Err("cancelled"),
+        _ => return Err("timeout"),
+    };
+    #[cfg(unix)]
+    {
+        use libc::{SIGABRT, SIGBUS, SIGFPE, SIGKILL, SIGSEGV};
+        let sig = std::os::unix::process::ExitStatusExt::signal(st);
+        let s = sig.or(st.code().and_then(|c| c.checked_sub(128)));
+        if let Some(s) = s.filter(|&s| matches!(s, SIGKILL | SIGSEGV | SIGABRT | SIGBUS | SIGFPE)) {
+            return Ok((format!("signal_{s}"), format!("killed by signal {s}"), body));
+        }
+    }
+    let code = match st.code() {
+        Some(0) => return Err("exit_0"),
+        Some(126 | 127) => {
+            let low = es.to_ascii_lowercase();
+            let miss = low.contains("not found") && has(RUNNERS, |r| low.contains(r));
+            return Err(["exit_126_127", "missing_runner"][usize::from(miss)]);
+        }
+        Some(c @ 1..=125) => c,
+        _ => return Err("other_exit"),
+    };
+    let (sc, mut lf) = (scratch.to_string_lossy(), "");
+    let mut syn = es.contains(": -c: line ") && es.contains("syntax error");
+    for l in es.lines().map(str::trim) {
+        let f = l.strip_prefix("File \"").and_then(|r| r.split_once('"'));
+        lf = f.map_or(lf, |x| x.0);
+        let py = l.starts_with("SyntaxError:") || l.starts_with("IndentationError:");
+        let in_sc = lf.starts_with(&*sc) || lf.starts_with("/tmp/openmax-scratch/");
+        syn |= py && (matches!(lf, "<string>" | "<stdin>") || in_sc);
+    }
+    (!syn).then(|| (format!("exit_{code}"), format!("exit {code}"), body)).ok_or("syntax_err")
+}
+async fn run_repro(c: &ClosingCheck<'_>, cmd: &str, timeout: Duration, cancel: &Arc<CancelToken>) -> Result<ReproOk, &'static str> {
+    let mut g = ReproGuard::new(c).map_err(|_| "scratch_err")?;
+    let mut env = vec![
+        ("TMPDIR".into(), g.0.as_os_str().into()),
+        ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+        ("GCOV_PREFIX".into(), g.0.join("gcov").into()),
+        ("OPENMAX_CRITIC_REPRO".into(), "1".into()),
+    ];
+    if let Some(gi) = &g.2 .2 {
+        env.push(("GIT_INDEX_FILE".into(), gi.as_os_str().into()));
+    }
+    let capture = execution::CaptureSpec { head_bytes: 2_048, tail_bytes: 2_048, ..Default::default() };
+    let req = ProcessRequest {
+        program: crate::tools::bash_shell().into(),
+        args: vec!["-c".into(), cmd.into()],
+        cwd: c.root_canon.clone(),
+        stdin: StdinMode::Null,
+        timeout,
+        idle_watch: IdleWatch::AfterMemoryKill,
+        capture,
+        sandbox: None,
+        env_allowlist: None,
+        self_link: false,
+        env,
+    };
+    let res = execution::run_process(req, cancel.clone()).await;
+    g.rollback().then_some(()).ok_or("mutated")?;
+    classify_repro(&res.map_err(|_| "spawn_err")?, &g.0)
+}
+
+pub(crate) async fn maybe_repro_critic<F: Fn(&ChatMessage) -> usize>(
+    (core, sid, root, mode): (&Arc<Core>, &str, &Path, ApprovalMode),
+    (client, est_fn, factor): (&ChatClient, F, f64),
+    (hooks, perms, cancel): (&Hooks, &TurnPermissions, &Arc<CancelToken>),
+    (c, msgs): (&mut ClosingCheck<'_>, &mut Vec<ChatMessage>),
+    (spend, has_next): (&mut RequestSpend, bool),
+) -> bool {
+    let chk = std::env::var("OPENMAX_CHECK").is_ok_and(|v| !v.is_empty() && !v.ends_with("-author"));
+    let on = |k| std::env::var(k).is_ok_and(|v| v == "1");
+    let off = chk || on("OPENMAX_CRITIC_REPRO") || on("OPENMAX_NO_CRITIC");
+    let a = mode == ApprovalMode::Auto && !c.st.critic_ran && c.st.executed_rounds >= 8 && has_next;
+    let b = a && !c.st.mutated.is_empty() && !c.st.last_bash_failed && spend.admits_output();
+    if !(b && !off && !c.is_dirty() && !c.has_dead_daemons()) {
+        return false;
+    }
+    c.st.critic_ran = true;
+    let send = |text| core.send_agent(sid, AgentEvent::HarnessNote { call_id: String::new(), text });
+    let emit = |v: &str, r: &str, w: bool| {
+        send(format!("[critic: ran=true verdict={v} repro={r} woke={w}]"));
+        w
+    };
+    let u = ChatMessage::user(pack_bundle(c, msgs));
+    let req = [ChatMessage::system(CRITIC_PROMPT), u];
+    let est = to_real(req.iter().map(est_fn).sum::<usize>(), factor);
+    let (max_out, max_ctx) = client.reply_bounds;
+    let avail = max_ctx.saturating_sub(est.saturating_add(1_024));
+    let lim = spend.cap_reply(4_096usize.min(max_out).min(avail));
+    if avail < 256 || lim < 64 || !spend.admits(est) {
+        return emit("skipped", "budget", false);
+    }
+    let (mut resent, tok) = (Vec::new(), cancel.clone());
+    let cb = |d| {
+        if let StreamDelta::Usage(u) = d {
+            resent.push(u);
+        }
+    };
+    let res = client.stream_chat(&req, lim, "[]", tok, cb).await;
+    resent.into_iter().for_each(|u| spend.charge(core, sid, u));
+    let Ok(reply) = res else {
+        return emit("error", "none", false);
+    };
+    spend.record(core, sid, est, &reply);
+    if !spend.admits_output() {
+        return emit("skipped", "budget", false);
+    }
+    let tr = matches!(reply.finish_reason.as_str(), "cancelled" | TRUNCATED);
+    if cancel.is_cancelled() || reply.hit_output_cap(lim) || tr {
+        return emit("cut", "none", false);
+    }
+    let (defect, cmd) = match parse_verdict(&reply.content) {
+        CriticVerdict::Pass => return emit("pass", "none", false),
+        CriticVerdict::Malformed => return emit("malformed", "none", false),
+        CriticVerdict::Fail(d, c) => (d, c),
+    };
+    if is_destructive_cmd(&cmd) {
+        return emit("fail", "destructive", false);
+    }
+    let args = serde_json::json!({ "command": cmd });
+    if !matches!(perms.evaluate("bash", &args), PD::Allow | PD::Default) {
+        return emit("fail", "blocked", false);
+    }
+    match hooks.pre_tool_use(sid, "bash", &args, root, cancel).await {
+        PreToolResult::Allow => {}
+        PreToolResult::Cancelled => return emit("fail", "cancelled", false),
+        PreToolResult::Block { .. } => return emit("fail", "blocked", false),
+    }
+    let run = run_repro(c, &cmd, execution::timeout_secs(30), cancel).await;
+    let Ok((tag, summary, output)) = run else {
+        return emit("fail", run.unwrap_err(), false);
+    };
+    let creds = {
+        let s = core.settings.lock().unwrap_or_else(|e| e.into_inner());
+        crate::providers::credentials(s.api_key.as_deref(), &core.data_dir)
+    };
+    let cln = |s: &str, n| {
+        let ctl = |c: char| (c.is_control() && c != '\n') || matches!(c, '\u{2028}' | '\u{2029}');
+        let s = crate::providers::redact(s, &creds).replace("\r\n", "\n");
+        let r: String = s.chars().map(|c| if ctl(c) { ' ' } else { c }).collect();
+        take_note_bytes(&crate::prompt::defuse_note_header(&r), n).to_string()
+    };
+    let (d, r, o) = (cln(&defect, 400), cln(&cmd, 1_024), cln(&output, 2_048));
+    let note = format!("[harness: independent verification reproduced a defect on disk:\nDefect: {d}\nCommand ({summary}): `{r}`\nOutput:\n{o}\nFix the root cause and re-verify before finishing.]");
+    emit("fail", &tag, true);
+    msgs.push(ChatMessage::note(note.clone()));
+    send(note);
+    crate::transcript::save_messages(core, sid, msgs, false).await;
+    true
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use crate::execution::CapturedStream;
+    use serde_json::json;
+    use std::process::Command;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("omx-critic-{tag}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&p).unwrap();
+        p.canonicalize().unwrap()
+    }
+
+    fn run_git(root: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn parse_verdict_handles_pass_fail_think_and_malformed() {
+        assert_eq!(parse_verdict("VERDICT: PASS"), CriticVerdict::Pass);
+        assert_eq!(
+            parse_verdict("<think>Wait, VERDICT: FAIL?</think>\nVERDICT: PASS\n"),
+            CriticVerdict::Pass
+        );
+        let raw = "<think>checking edge case</think>\nVERDICT: FAIL\nDEFECT: empty input crashes\nREPRO_CMD:\n```bash\npython3 - <<'PY'\nif True:\n    raise SystemExit(1)\nPY\n```\n";
+        assert_eq!(
+            parse_verdict(raw),
+            CriticVerdict::Fail(
+                "empty input crashes".into(),
+                "python3 - <<'PY'\nif True:\n    raise SystemExit(1)\nPY".into()
+            )
+        );
+        // Malformed cases: missing closing fence, missing defect, empty cmd, oversized cmd, bad verdict.
+        assert_eq!(
+            parse_verdict("VERDICT: FAIL\nDEFECT: x\n```bash\nexit 1"),
+            CriticVerdict::Malformed
+        );
+        assert_eq!(
+            parse_verdict("VERDICT: FAIL\n```bash\nexit 1\n```"),
+            CriticVerdict::Malformed
+        );
+        assert_eq!(
+            parse_verdict("VERDICT: FAIL\nDEFECT:   \n```bash\nexit 1\n```"),
+            CriticVerdict::Malformed
+        );
+        assert_eq!(
+            parse_verdict("VERDICT: FAIL\nDEFECT: x\n```bash\n   \n```"),
+            CriticVerdict::Malformed
+        );
+        let huge = format!(
+            "VERDICT: FAIL\nDEFECT: x\n```bash\n{}\n```",
+            "a".repeat(4_100)
+        );
+        assert_eq!(parse_verdict(&huge), CriticVerdict::Malformed);
+        assert_eq!(parse_verdict("looks good to me"), CriticVerdict::Malformed);
+    }
+
+    #[test]
+    fn destructive_cmd_filter_blocks_danger_and_allows_scratch_rm() {
+        for bad in [
+            "rm -rf /",
+            "rm -fr /*",
+            "rm --recursive --force .",
+            "rm -rf ..",
+            "rm -rf ~",
+            "echo ok && git reset --hard HEAD~1",
+            "git checkout -- src/main.rs",
+            "git clean -fd",
+            "git clean --force",
+            "git commit -m rogue",
+            "git add .",
+            "git checkout main",
+            "git restore app.py",
+            "git reset HEAD~1",
+            "git stash",
+            "git rm app.py",
+            "git mv a b",
+            "git apply p.diff",
+            "git -C sub commit -m x",
+            "GIT_AUTHOR_NAME=t git commit -m x",
+            "rm app.py",
+            "rm -f app.py",
+            "rm -rf \"$TMPDIR/../app.py\"",
+            "dd if=/dev/zero of=a",
+            "mkfs.ext4 /dev/sda1",
+        ] {
+            assert!(is_destructive_cmd(bad), "must block: {bad}");
+        }
+        for safe in [
+            "rm -rf \"$TMPDIR/work\"",
+            "rm -rf /tmp/openmax-scratch/sub",
+            "python3 -c 'import app; assert app.run() == 1'",
+            "git diff HEAD",
+            "git status --short",
+        ] {
+            assert!(!is_destructive_cmd(safe), "must allow: {safe}");
+        }
+    }
+
+    #[test]
+    fn pack_bundle_git_captures_commits_and_tiers_within_16kb() {
+        let root = tmp_dir("pack-git");
+        run_git(&root, &["init", "-q"]);
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("app.py"), "def f(x):\n    return x\n").unwrap();
+        fs::write(root.join("tests/test_app.py"), "assert True\n").unwrap();
+        fs::write(root.join("README.md"), "# docs\n").unwrap();
+        fs::write(root.join("package-lock.json"), "{}\n").unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-q", "-m", "init"]);
+
+        let mut closing = ClosingCheck::new(&root);
+        assert!(closing.initial_head.is_some());
+
+        // Commit changes AFTER initial_head so working tree is clean on tracked files.
+        fs::write(root.join("app.py"), "def f(x):\n    return x + 1\n").unwrap();
+        fs::write(
+            root.join("tests/test_app.py"),
+            "from app import f\nassert f(1) == 2\n",
+        )
+        .unwrap();
+        fs::write(root.join("README.md"), "# docs v2\n").unwrap();
+        fs::write(root.join("package-lock.json"), "{\"v\":2}\n").unwrap();
+        run_git(&root, &["commit", "-q", "-am", "feature"]);
+
+        // Add untracked small deliverable, huge dump, and binary file.
+        fs::write(root.join("report.txt"), "summary: ok\n").unwrap();
+        fs::write(root.join("dump.csv"), "x\n".repeat(12_000)).unwrap();
+        fs::write(root.join("blob.dat"), [0u8, 1, 2, 3, 4]).unwrap();
+
+        let _ = closing.record(
+            "bash",
+            &json!({"command": "pytest -q"}),
+            true,
+            true,
+            "1 passed",
+            None,
+        );
+        let long_prompt = format!(
+            "HEAD_SPEC_MARKER {} TAIL_CONSTRAINT_MARKER{}harness footer",
+            "x".repeat(4_000),
+            crate::prompt::NOTE_SEPARATOR
+        );
+        let msgs = vec![ChatMessage::user(long_prompt)];
+
+        let bundle = pack_bundle(&closing, &msgs);
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(bundle.len() <= BUNDLE_MAX, "bundle len={}", bundle.len());
+        assert!(bundle.contains("HEAD_SPEC_MARKER"));
+        assert!(bundle.contains("TAIL_CONSTRAINT_MARKER"));
+        assert!(!bundle.contains("harness footer"));
+        assert!(bundle.contains("$ pytest -q [exit: ok]"));
+        assert!(bundle.contains("### git diff --stat"));
+        assert!(
+            bundle.contains("return x + 1"),
+            "committed diff must appear: {bundle}"
+        );
+        assert!(!bundle.contains("### package-lock.json"));
+        assert!(bundle.contains("[dump.csv:"));
+        assert!(bundle.contains("skipped]"));
+        assert!(bundle.contains("[blob.dat: binary,"));
+
+        // Verify source-first tier order: Tier 1 (app.py) < Tier 2 (report.txt) < Tier 3 (tests/README).
+        let pos_app = bundle.find("### app.py").unwrap();
+        let pos_rep = bundle.find("### report.txt (new)").unwrap();
+        let pos_tst = bundle.find("### tests/test_app.py").unwrap();
+        let pos_doc = bundle.find("### README.md").unwrap();
+        assert!(
+            pos_app < pos_rep && pos_rep < pos_tst && pos_rep < pos_doc,
+            "{bundle}"
+        );
+    }
+
+    #[test]
+    fn pack_bundle_non_git_lists_root_and_skips_binaries_and_large_files() {
+        let root = tmp_dir("pack-nongit");
+        fs::write(root.join("main.py"), "print('hi')\n").unwrap();
+        fs::write(root.join("bin.dat"), b"abc\0def").unwrap();
+        fs::write(root.join("huge.json"), "a".repeat(25_000)).unwrap();
+        fs::write(root.join("service.log"), "noise\n").unwrap();
+        fs::write(root.join("package-lock.json"), "{}\n").unwrap();
+        fs::write(root.join("pic.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut closing = ClosingCheck::new(&root);
+        for f in ["main.py", "bin.dat", "huge.json", "service.log", "package-lock.json", "pic.png"] {
+            let _ = closing.record("write_file", &json!({"path": f}), true, true, "ok", None);
+        }
+        let msgs = vec![ChatMessage::user("build main.py")];
+        let bundle = pack_bundle(&closing, &msgs);
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(bundle.len() <= BUNDLE_MAX);
+        assert!(bundle.contains("### Root files"));
+        assert!(bundle.contains("main.py (12 B)"));
+        assert!(!bundle.contains("service.log"));
+        assert!(!bundle.contains("### package-lock.json"));
+        assert!(!bundle.contains("### pic.png"));
+        assert!(bundle.contains("### main.py\nprint('hi')"));
+        assert!(bundle.contains("[bin.dat: binary,"));
+        assert!(bundle.contains("[huge.json: 25 KB, skipped]"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repro_guard_restores_mutated_files_mode_and_removes_created_files() {
+        let root = tmp_dir("rollback");
+        let script = root.join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho orig\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut closing = ClosingCheck::new(&root);
+        let _ = closing.record(
+            "write_file",
+            &json!({"path": "run.sh"}),
+            true,
+            true,
+            "ok",
+            None,
+        );
+        let cancel = Arc::new(CancelToken::default());
+
+        let cmd = "chmod 644 run.sh && echo hacked > run.sh && echo junk > leaked.txt && exit 1";
+        let res = run_repro(&closing, cmd, Duration::from_secs(5), &cancel).await;
+        assert!(
+            res.is_ok(),
+            "backed-up file restored cleanly, verdict accepted: {res:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "#!/bin/sh\necho orig\n"
+        );
+        assert!(
+            !root.join("leaked.txt").exists(),
+            "newly created file must be removed"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "Unix mode must be preserved on rollback");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repro_guard_discards_verdict_if_git_head_changes() {
+        let root = tmp_dir("head-mut");
+        run_git(&root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-q", "-m", "init"]);
+
+        let closing = ClosingCheck::new(&root);
+        let cancel = Arc::new(CancelToken::default());
+        let cmd = "GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git commit --allow-empty -q -m rogue && exit 1";
+        let res = run_repro(&closing, cmd, Duration::from_secs(5), &cancel).await;
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(res, Err("mutated"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repro_filter_rejects_false_alarms_timeouts_syntax_missing_runner_and_accepts_bugs() {
+        let root = tmp_dir("filter");
+        fs::write(root.join("broken.py"), "def broken(\n").unwrap();
+        let closing = ClosingCheck::new(&root);
+        let cancel = Arc::new(CancelToken::default());
+
+        // Exit 0 -> dropped.
+        assert_eq!(
+            run_repro(&closing, "true", Duration::from_secs(5), &cancel).await,
+            Err("exit_0")
+        );
+        // Clean exit 1 -> proven bug.
+        let ok = run_repro(
+            &closing,
+            "echo bad >&2; exit 1",
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await;
+        assert!(
+            matches!(ok, Ok((ref t, ref s, ref o)) if t == "exit_1" && s == "exit 1" && o.contains("bad")),
+            "{ok:?}"
+        );
+        // Timeout -> dropped.
+        assert_eq!(
+            run_repro(&closing, "sleep 5", Duration::from_millis(120), &cancel).await,
+            Err("timeout")
+        );
+        // Missing standard runner (exit 127) -> dropped.
+        assert_eq!(
+            run_repro(
+                &closing,
+                "PATH=/nonexistent pytest --version",
+                Duration::from_secs(5),
+                &cancel
+            )
+            .await,
+            Err("missing_runner")
+        );
+        // Bash -c syntax error -> dropped.
+        assert_eq!(
+            run_repro(&closing, "if then fi", Duration::from_secs(5), &cancel).await,
+            Err("syntax_err")
+        );
+        // Python syntax error in critic <string> or $TMPDIR -> dropped; real workspace syntax error -> kept!
+        if Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            assert_eq!(
+                run_repro(
+                    &closing,
+                    "python3 -c 'def ('",
+                    Duration::from_secs(5),
+                    &cancel
+                )
+                .await,
+                Err("syntax_err")
+            );
+            assert_eq!(
+                run_repro(
+                    &closing,
+                    "printf 'if True:\\npass\\n' > \"$TMPDIR/t.py\" && python3 \"$TMPDIR/t.py\"",
+                    Duration::from_secs(5),
+                    &cancel
+                )
+                .await,
+                Err("syntax_err")
+            );
+            let real_syn = run_repro(
+                &closing,
+                "python3 -c 'import broken'",
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .await;
+            assert!(
+                matches!(real_syn, Ok((ref t, _, _)) if t == "exit_1"),
+                "workspace SyntaxError must be kept: {real_syn:?}"
+            );
+        }
+        // Fatal Unix signal -> proven bug.
+        #[cfg(unix)]
+        {
+            let sig = run_repro(
+                &closing,
+                "sh -c 'kill -SEGV $$'",
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .await;
+            assert!(
+                matches!(sig, Ok((ref t, _, _)) if t.starts_with("signal_")),
+                "{sig:?}"
+            );
+        }
+        // Synthetic OOM output -> proven bug.
+        let oom_out = ProcessOutput {
+            termination: Termination::Stuck {
+                idle: Duration::from_secs(1),
+                running: vec![],
+                after_memory_kill: true,
+            },
+            stdout: CapturedStream {
+                total_bytes: 0,
+                head: vec![],
+                tail: vec![],
+            },
+            stderr: CapturedStream {
+                total_bytes: 6,
+                head: b"killed".to_vec(),
+                tail: vec![],
+            },
+            log_path: None,
+            log_truncated: false,
+            left_running: None,
+            woke_sleep: None,
+            detached_pids: vec![],
+            oom_killed: true,
+            silent_before_timeout: None,
+            had_output: true,
+        };
+        assert!(
+            matches!(classify_repro(&oom_out, Path::new("/tmp/openmax-scratch/x")), Ok((ref t, _, _)) if t == "oom")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repro_guard_preserves_gitignored_dir_and_prunes_only_new_empty_dirs() {
+        let root = tmp_dir("p0-1-ignore");
+        run_git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "*.keep\nignored_dir/\n").unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join("ignored_dir/secret.txt"), "keep-me\n").unwrap();
+        fs::create_dir_all(root.join("mixed")).unwrap();
+        fs::write(root.join("mixed/precious.keep"), "do-not-delete\n").unwrap();
+        run_git(&root, &["add", ".gitignore"]);
+        run_git(&root, &["commit", "-q", "-m", "init"]);
+
+        let closing = ClosingCheck::new(&root);
+        let cancel = Arc::new(CancelToken::default());
+        let cmd = "echo junk > mixed/leaked.txt && mkdir -p brand_new/sub && echo tmp > brand_new/sub/a.txt && exit 1";
+        let res = run_repro(&closing, cmd, Duration::from_secs(5), &cancel).await;
+
+        assert!(res.is_ok(), "rollback must succeed cleanly: {res:?}");
+        assert_eq!(fs::read_to_string(root.join("ignored_dir/secret.txt")).unwrap(), "keep-me\n");
+        assert_eq!(fs::read_to_string(root.join("mixed/precious.keep")).unwrap(), "do-not-delete\n");
+        assert!(!root.join("mixed/leaked.txt").exists());
+        assert!(!root.join("brand_new").exists(), "newly created empty dirs pruned bottom-up");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repro_guard_handles_large_untouched_files_and_never_overwrites_symlinks() {
+        for is_git in [false, true] {
+            let root = tmp_dir(if is_git { "p0-2-git" } else { "p0-2-nongit" });
+            if is_git {
+                run_git(&root, &["init", "-q"]);
+                fs::write(root.join("base.txt"), "base\n").unwrap();
+                run_git(&root, &["add", "."]);
+                run_git(&root, &["commit", "-q", "-m", "init"]);
+            }
+            fs::write(root.join("medium.bin"), vec![b'A'; 256 * 1024]).unwrap();
+            fs::write(root.join("large.bin"), vec![b'B'; 3 * 1024 * 1024]).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(root.join("medium.bin"), root.join("link.bin")).unwrap();
+
+            let closing = ClosingCheck::new(&root);
+            let cancel = Arc::new(CancelToken::default());
+            let res = run_repro(&closing, "exit 1", Duration::from_secs(5), &cancel).await;
+            assert!(res.is_ok(), "untouched 256KiB/3MiB files must not trigger mutated (git={is_git}): {res:?}");
+            #[cfg(unix)]
+            assert!(
+                fs::symlink_metadata(root.join("link.bin")).unwrap().file_type().is_symlink(),
+                "symlink must stay a symlink"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        #[cfg(unix)]
+        {
+            let root = tmp_dir("p0-2-sym-protect");
+            fs::write(root.join("ext.txt"), "v1\n").unwrap();
+            std::os::unix::fs::symlink(root.join("ext.txt"), root.join("sym.txt")).unwrap();
+            let mut closing = ClosingCheck::new(&root);
+            let _ = closing.record("write_file", &json!({"path": "sym.txt"}), true, true, "ok", None);
+            // Make ext.txt > 2 MiB so it is not in bk; mutating through sym.txt must never replace sym.txt with a regular file.
+            fs::write(root.join("ext.txt"), vec![b'X'; 3 * 1024 * 1024]).unwrap();
+            let cancel = Arc::new(CancelToken::default());
+            let res = run_repro(&closing, "echo x >> sym.txt && exit 1", Duration::from_secs(5), &cancel).await;
+            assert_eq!(res, Err("mutated"));
+            assert!(
+                fs::symlink_metadata(root.join("sym.txt")).unwrap().file_type().is_symlink(),
+                "symlink must never be overwritten with a regular file"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repro_guard_isolates_git_index_restores_clean_tracked_and_deletes_recreated_gone() {
+        let root = tmp_dir("p1-5-guard");
+        run_git(&root, &["init", "-q"]);
+        fs::write(root.join("clean.py"), "x = 1\n").unwrap();
+        fs::write(root.join("gone.txt"), "bye\n").unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-q", "-m", "init"]);
+
+        let mut closing = ClosingCheck::new(&root);
+        let _ = closing.record("write_file", &json!({"path": "gone.txt"}), true, true, "ok", None);
+        let pre = closing.before_bash("bash", &json!({"command": "rm gone.txt"}));
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        let _ = closing.record("bash", &json!({"command": "rm gone.txt"}), true, true, "ok", pre);
+
+        let cancel = Arc::new(CancelToken::default());
+        let cmd = "echo broken > clean.py && echo back > gone.txt && echo new > staged.txt && git add staged.txt && exit 1";
+        let res = run_repro(&closing, cmd, Duration::from_secs(5), &cancel).await;
+        assert!(res.is_ok(), "clean tracked restored, gone deleted, index isolated: {res:?}");
+        assert_eq!(fs::read_to_string(root.join("clean.py")).unwrap(), "x = 1\n");
+        assert!(!root.join("gone.txt").exists(), "st.is_none() recreated file must be removed");
+        assert!(!root.join("staged.txt").exists());
+        assert_eq!(git_out(&root, &["status", "--porcelain=v1"]), " D gone.txt\n", "real git index untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_bundle_handles_over_100kb_diff_git_subdir_unborn_commit_and_gitignored_deliverable() {
+        // Part A: git subdirectory + >100 KB tracked file diff + binary tracked diff + .gitignore-d deliverable.
+        let top = tmp_dir("p1-7-subdir");
+        run_git(&top, &["init", "-q"]);
+        let sub = top.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(top.join("outside.py"), "OUT = 1\n").unwrap();
+        let mut big = String::new();
+        for i in 0..3_000 {
+            big.push_str(&format!("def f_{i:04}(): return {i}  # padding_for_over_100kb_file\n"));
+        }
+        assert!(big.len() > 120_000);
+        fs::write(sub.join("big.py"), &big).unwrap();
+        fs::write(sub.join("blob.dat"), [0u8, 1, 2, 3]).unwrap();
+        fs::write(sub.join(".gitignore"), "deliverable.txt\n").unwrap();
+        run_git(&top, &["add", "."]);
+        run_git(&top, &["commit", "-q", "-m", "init"]);
+
+        let mut closing = ClosingCheck::new(&sub);
+        fs::write(top.join("outside.py"), "OUT = 2\n").unwrap();
+        fs::write(sub.join("big.py"), big.replacen("return 0", "return 999", 1)).unwrap();
+        fs::write(sub.join("blob.dat"), [0u8, 1, 2, 4, 5]).unwrap();
+        fs::write(sub.join("deliverable.txt"), "FINAL_DELIVERABLE_OK\n").unwrap();
+        let _ = closing.record("write_file", &json!({"path": "deliverable.txt"}), true, true, "ok", None);
+
+        let bundle = pack_bundle(&closing, &[ChatMessage::user("fix big.py and write deliverable.txt")]);
+        assert!(bundle.contains("### big.py") && bundle.contains("return 999"), ">100KB diff must be included: {bundle}");
+        assert!(bundle.contains("FINAL_DELIVERABLE_OK"), "gitignored deliverable in mutated must appear: {bundle}");
+        assert!(bundle.contains("[blob.dat: binary,"), "binary diff skipped: {bundle}");
+        assert!(!bundle.contains("outside.py"), "subdir bundle must not leak parent repo files: {bundle}");
+        let _ = fs::remove_dir_all(&top);
+
+        // Part B: unborn git repo where agent commits during the session -> empty-tree diff captures it.
+        let unborn = tmp_dir("p1-7-unborn");
+        run_git(&unborn, &["init", "-q"]);
+        let closing = ClosingCheck::new(&unborn);
+        assert!(closing.initial_head.is_none());
+        fs::write(unborn.join("app.py"), "def ans():\n    return 42\n").unwrap();
+        run_git(&unborn, &["add", "app.py"]);
+        run_git(&unborn, &["commit", "-q", "-m", "first"]);
+        let bundle = pack_bundle(&closing, &[ChatMessage::user("create app.py")]);
+        assert!(bundle.contains("### app.py") && bundle.contains("return 42"), "unborn commit diff must appear: {bundle}");
+        let _ = fs::remove_dir_all(&unborn);
+    }
+}

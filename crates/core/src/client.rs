@@ -169,8 +169,8 @@ impl Serialize for WireMessages<'_> {
             let images: Vec<(&str, &crate::types::Image)> = sent[run..=at].iter()
                 .filter(|_| self.images && ends_run)
                 .flat_map(|m| {
-                    let label = image_label(m);
-                    m.images.iter().flatten().map(move |img| (label, img))
+                    let fallback = image_label(m);
+                    m.images.iter().flatten().map(move |img| (img.label.as_deref().filter(|l| !l.is_empty()).unwrap_or(fallback), img))
                 })
                 .collect();
             let mark = self.marks && ((at == last && images.is_empty()) || m.role == "system");
@@ -5641,6 +5641,7 @@ pub(crate) mod tests {
             data: "AAAA".into(),
             width: 750,
             height: 1,
+            label: None,
         }]);
         let mut client = chat_client("m", None, 64, false, true);
         let blind = client.message_estimator("o").1(&message);
@@ -5672,6 +5673,7 @@ pub(crate) mod tests {
             data: "AAAA".into(),
             width: 1,
             height: 1,
+            label: None,
         }]);
         let messages = vec![
             ChatMessage::user("look"),
@@ -5785,6 +5787,7 @@ pub(crate) mod tests {
             data: "FIRST".into(),
             width: 1024,
             height: 768,
+            label: None,
         }]);
         let mut second = ChatMessage::tool(
             "c2",
@@ -5795,6 +5798,7 @@ pub(crate) mod tests {
             data: "SECOND".into(),
             width: 800,
             height: 600,
+            label: None,
         }]);
         let messages = vec![
             ChatMessage::user("compare both"),
@@ -5827,6 +5831,102 @@ pub(crate) mod tests {
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,SECOND"}, "cache_control": {"type": "ephemeral"}},
             ]})
         );
+    }
+
+    /// A 3-image batched `read_file.files[]` tool result carries distinct per-image
+    /// labels (`Image 1: ...`, `Image 2: ...`, `Image 3: ...`) on Chat Completions,
+    /// Responses, and Anthropic wires instead of repeating the first file's header.
+    #[test]
+    fn batched_multi_image_tool_result_sends_distinct_labels_on_every_wire() {
+        let dir = std::env::temp_dir().join(format!("omx-img-wire-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("frames")).unwrap();
+        // Minimal valid 1x1 PNG bytes.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 1, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[10, 20, 30]).unwrap();
+        }
+        for name in ["frames/f001.png", "frames/f002.png", "frames/f003.png"] {
+            std::fs::write(dir.join(name), &png_bytes).unwrap();
+        }
+        let outcome = tokio::runtime::Runtime::new().unwrap().block_on(crate::tools::execute(
+            "read_file",
+            &json!({"files": [{"path": "frames/f001.png"}, {"path": "frames/f002.png"}, {"path": "frames/f003.png"}]}),
+            &dir.join("data"),
+            &dir,
+            crate::tools::OutputCaps { images: true, ..crate::tools::OutputCaps::default() },
+            std::sync::Arc::new(crate::state::CancelToken::default()),
+        ));
+        assert!(outcome.ok && outcome.images.len() == 3, "{}", outcome.output);
+        let labels: Vec<&str> = outcome.images.iter().map(|i| i.label.as_deref().unwrap_or("")).collect();
+        assert_eq!(labels, ["frames/f001.png", "frames/f002.png", "frames/f003.png"]);
+
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: crate::types::ToolCallFunction { name: "read_file".into(), arguments: "{}".into() },
+            extra_content: None,
+        };
+        let mut tool_msg = ChatMessage::tool("c1", outcome.output);
+        tool_msg.images = Some(outcome.images);
+        let messages = vec![
+            ChatMessage::user("inspect frames"),
+            ChatMessage::assistant(None, Some(vec![call])),
+            tool_msg,
+        ];
+        let tools = "[]";
+        let mut client = chat_client("m", None, 64, false, true);
+        client.images = true;
+
+        // 1. Chat Completions wire.
+        let chat: Value = serde_json::from_slice(&serialize_chat_request_body(&client, &messages, 64, tools).unwrap()).unwrap();
+        let chat_parts = chat["messages"][3]["content"].as_array().unwrap();
+        assert_eq!(chat_parts[1]["text"], "Image 1: frames/f001.png");
+        assert_eq!(chat_parts[3]["text"], "Image 2: frames/f002.png");
+        assert_eq!(chat_parts[5]["text"], "Image 3: frames/f003.png");
+
+        // Empty `img.label` falls back cleanly to `image_label(m)` on Chat Completions.
+        let mut empty_lbl_msg = ChatMessage::tool("c1", "fallback.png: image/png, 1x1, shown to you as an image");
+        empty_lbl_msg.images = Some(vec![crate::types::Image {
+            mime: "image/png".into(),
+            data: "AA==".into(),
+            width: 1,
+            height: 1,
+            label: Some(String::new()),
+        }]);
+        let chat_empty: Value = serde_json::from_slice(&serialize_chat_request_body(&client, &[messages[0].clone(), messages[1].clone(), empty_lbl_msg], 64, tools).unwrap()).unwrap();
+        assert_eq!(chat_empty["messages"][3]["content"][1]["text"], "Image 1: fallback.png: image/png, 1x1");
+
+        // 2. Responses wire.
+        client.wire_api = crate::providers::WireApi::Responses;
+        let resp: Value = serde_json::from_slice(&responses::serialize(&client, &messages, 64, tools).unwrap()).unwrap();
+        let resp_out = resp["input"].as_array().unwrap().iter().find(|i| i["type"] == "function_call_output").unwrap()["output"].as_array().unwrap();
+        assert_eq!(resp_out[1], json!({"type": "input_text", "text": "Image 1: frames/f001.png"}));
+        assert_eq!(resp_out[2]["type"], "input_image");
+        assert_eq!(resp_out[3], json!({"type": "input_text", "text": "Image 2: frames/f002.png"}));
+        assert_eq!(resp_out[4]["type"], "input_image");
+        assert_eq!(resp_out[5], json!({"type": "input_text", "text": "Image 3: frames/f003.png"}));
+        assert_eq!(resp_out[6]["type"], "input_image");
+
+        // 3. Anthropic Messages wire.
+        client.wire_api = crate::providers::WireApi::Anthropic;
+        let anth: Value = serde_json::from_slice(&anthropic::serialize(&client, &messages, 64, tools).unwrap()).unwrap();
+        let anth_res = anth["messages"].as_array().unwrap().iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .find(|b| b["type"] == "tool_result")
+            .unwrap()["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(anth_res[1], json!({"type": "text", "text": "Image 1: frames/f001.png"}));
+        assert_eq!(anth_res[2]["type"], "image");
+        assert_eq!(anth_res[3], json!({"type": "text", "text": "Image 2: frames/f002.png"}));
+        assert_eq!(anth_res[4]["type"], "image");
+        assert_eq!(anth_res[5], json!({"type": "text", "text": "Image 3: frames/f003.png"}));
+        assert_eq!(anth_res[6]["type"], "image");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

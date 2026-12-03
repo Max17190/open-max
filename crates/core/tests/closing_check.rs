@@ -655,6 +655,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         ),
         call("r7", "read_file", json!({ "path": "b.txt" })),
         text("all done"),
+        text("confirmed"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -947,4 +948,233 @@ async fn dead_detached_background_daemon_triggers_closing_check_once() {
         "dead daemon triggers factual note once: {daemon_notes:?}"
     );
     assert_eq!(reqs, 5, "intercepted once, then allowed clean stop");
+}
+
+fn eight_clean_rounds() -> Vec<Value> {
+    vec![
+        call("w1", "write_file", json!({ "path": "app.py", "content": "def val():\n    return 1\n" })),
+        call("r1", "read_file", json!({ "path": "app.py" })),
+        call("r2", "read_file", json!({ "path": "app.py", "offset": 1, "limit": 1 })),
+        call("r3", "read_file", json!({ "path": "app.py", "offset": 2, "limit": 1 })),
+        call("b1", "bash", json!({ "command": "true" })),
+        call("b2", "bash", json!({ "command": "true" })),
+        call("b3", "bash", json!({ "command": "true" })),
+        call("b4", "bash", json!({ "command": "true" })),
+        text("all done"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repro_critic_pass_runs_once_without_tools_and_zero_wakeups() {
+    let dir = std::env::temp_dir().join(format!("omx-critic-pass-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let mut replies = eight_clean_rounds();
+    replies.push(text("<think>looks fine</think>\nVERDICT: PASS"));
+    let (url, bodies) = recording_endpoint(replies).await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "make app.py return 2").await;
+    let reqs: Vec<Value> = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(reqs.len(), 10, "8 tool rounds + 1 stop + 1 critic pass call");
+    let critic_req = &reqs[9];
+    assert!(critic_req.get("tools").is_none(), "critic must omit tools on wire: {critic_req}");
+    let critic_msgs = critic_req["messages"].as_array().unwrap();
+    assert_eq!(critic_msgs.len(), 2);
+    assert_eq!(critic_msgs[0]["role"], "system");
+    let bundle = critic_msgs[1]["content"].as_str().unwrap();
+    assert!(bundle.contains("make app.py return 2") && bundle.contains("app.py"));
+    assert!(events.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=pass repro=none woke=false]"
+    )));
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repro_critic_exit_zero_false_alarm_drops_without_waking_author() {
+    let dir = std::env::temp_dir().join(format!("omx-critic-fa-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let mut replies = eight_clean_rounds();
+    replies.push(text("VERDICT: FAIL\nDEFECT: bogus alarm\nREPRO_CMD:\n```bash\ntrue\n```"));
+    let (url, bodies) = recording_endpoint(replies).await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "make app.py").await;
+    let req_count = bodies.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(req_count, 10, "exit-0 repro must drop with zero author wake-up");
+    assert!(events.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=fail repro=exit_0 woke=false]"
+    )));
+    assert!(!events.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text.contains("reproduced a defect on disk")
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repro_critic_proven_bug_wakes_warm_author_once_and_never_reruns() {
+    let dir = std::env::temp_dir().join(format!("omx-critic-wake-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let mut replies = eight_clean_rounds();
+    replies.push(text(
+        "<think>val returns 1 not 2</think>\nVERDICT: FAIL\nDEFECT: app.val() returns 1 instead of 2\nREPRO_CMD:\n```bash\ngrep -q 'return 2' app.py\n```",
+    ));
+    replies.push(call(
+        "fix1",
+        "edit_file",
+        json!({ "path": "app.py", "old_string": "return 1", "new_string": "return 2" }),
+    ));
+    replies.push(call("fix2", "bash", json!({ "command": "grep -q 'return 2' app.py" })));
+    replies.push(text("fixed and verified"));
+
+    let (url, bodies) = recording_endpoint(replies).await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "make app.py return 2").await;
+    let reqs: Vec<Value> = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    let fixed_src = std::fs::read_to_string(project.join("app.py")).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(reqs.len(), 13, "8 rounds + stop + 1 critic + 2 fix rounds + final stop (no 2nd critic)");
+    assert!(fixed_src.contains("return 2"));
+    let wake_msgs = reqs[10]["messages"].as_array().unwrap();
+    let wake_note = wake_msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(wake_note.contains("independent verification reproduced a defect on disk"));
+    assert!(wake_note.contains("app.val() returns 1 instead of 2"));
+    assert!(wake_note.contains("Command (exit 1):"));
+    assert!(
+        !wake_msgs.iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains("VERDICT: FAIL"))),
+        "critic CoT/prompt must never pollute warm author transcript"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=fail repro=exit_1 woke=true]"
+    )));
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repro_critic_drops_length_cut_and_respects_permission_deny() {
+    // Part 1: critic hits max_tokens (`finish_reason: "length"`) -> immediate drop, 0 retries.
+    let dir1 = std::env::temp_dir().join(format!("omx-critic-cut-{}", uuid::Uuid::new_v4()));
+    let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
+    std::fs::create_dir_all(&proj1).unwrap();
+    let proj1 = proj1.canonicalize().unwrap();
+    let mut r1 = eight_clean_rounds();
+    r1.push(json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "VERDICT: FAIL\nDEFECT: partial" },
+            "finish_reason": "length"
+        }]
+    }));
+    let (url1, bodies1) = recording_endpoint(r1).await;
+    configure(&data1, &proj1, &url1);
+    let (core1, mut rx1) = Core::new(data1).unwrap();
+    let id1 = sessions::create(&core1, proj1.display().to_string()).unwrap().id;
+    let ev1 = drive_turn(&core1, &mut rx1, &id1, &proj1, "make app.py").await;
+    assert_eq!(bodies1.lock().unwrap().len(), 10, "length-cut critic must not retry or wake author");
+    assert!(ev1.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=cut repro=none woke=false]"
+    )));
+    let _ = std::fs::remove_dir_all(dir1);
+
+    // Part 2: permissions.toml denies the repro command -> dropped before execution.
+    let dir2 = std::env::temp_dir().join(format!("omx-critic-perm-{}", uuid::Uuid::new_v4()));
+    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
+    std::fs::create_dir_all(proj2.join(".openmax")).unwrap();
+    std::fs::write(
+        proj2.join(".openmax/permissions.toml"),
+        "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"forbidden_probe\"\n",
+    )
+    .unwrap();
+    let proj2 = proj2.canonicalize().unwrap();
+    let mut r2 = eight_clean_rounds();
+    r2.push(text("VERDICT: FAIL\nDEFECT: blocked\nREPRO_CMD:\n```bash\ntouch marker.txt && forbidden_probe && exit 1\n```"));
+    let (url2, bodies2) = recording_endpoint(r2).await;
+    configure(&data2, &proj2, &url2);
+    let (core2, mut rx2) = Core::new(data2).unwrap();
+    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
+    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "make app.py").await;
+    assert_eq!(bodies2.lock().unwrap().len(), 10, "permission-denied repro must drop cleanly");
+    assert!(!proj2.join("marker.txt").exists(), "blocked repro command must never execute");
+    assert!(ev2.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=fail repro=blocked woke=false]"
+    )));
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repro_critic_preserves_newlines_in_wakeup_and_keeps_clean_stop_on_budget_exhaustion() {
+    // Part 1: multi-line heredoc repro command and output keep `\n` while sanitizing other controls.
+    let dir1 = std::env::temp_dir().join(format!("omx-critic-nl-{}", uuid::Uuid::new_v4()));
+    let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
+    std::fs::create_dir_all(&proj1).unwrap();
+    let proj1 = proj1.canonicalize().unwrap();
+    let mut r1 = eight_clean_rounds();
+    r1.push(text("VERDICT: FAIL\nDEFECT: multi\nREPRO_CMD:\n```bash\nsh -c '\nprintf \"line1\\n\\033[31mline2\\n\"\nexit 1\n'\n```"));
+    r1.push(text("acknowledged"));
+    let (url1, bodies1) = recording_endpoint(r1).await;
+    configure(&data1, &proj1, &url1);
+    let (core1, mut rx1) = Core::new(data1).unwrap();
+    let id1 = sessions::create(&core1, proj1.display().to_string()).unwrap().id;
+    let _ = drive_turn(&core1, &mut rx1, &id1, &proj1, "fix app.py").await;
+    let reqs1: Vec<Value> = bodies1.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    let wake = reqs1[10]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(wake.contains("\nDefect: multi\nCommand (exit 1): `sh -c '\n"), "newlines preserved: {wake:?}");
+    assert!(wake.contains("line1\n [31mline2"), "output newline kept and ESC sanitized: {wake:?}");
+    assert!(!wake.contains('\u{1b}'));
+    let _ = std::fs::remove_dir_all(dir1);
+
+    // Part 2: critic exhausting output budget must preserve clean "stop" (never "budget_exhausted").
+    let dir2 = std::env::temp_dir().join(format!("omx-critic-bgt-{}", uuid::Uuid::new_v4()));
+    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
+    std::fs::create_dir_all(&proj2).unwrap();
+    let proj2 = proj2.canonicalize().unwrap();
+    let mut r2 = eight_clean_rounds();
+    r2.push(json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "VERDICT: FAIL\nDEFECT: bug\nREPRO_CMD:\n```bash\nexit 1\n```" },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 50, "completion_tokens": 500 }
+    }));
+    let (url2, bodies2) = recording_endpoint(r2).await;
+    configure(&data2, &proj2, &url2);
+    let (core2, mut rx2) = Core::new(data2).unwrap();
+    let spent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    core2.settings.lock().unwrap().max_agent_output_tokens = Some((400, spent));
+    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
+    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "fix app.py").await;
+    assert_eq!(bodies2.lock().unwrap().len(), 10, "must not wake author once output budget is exhausted");
+    assert!(ev2.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=skipped repro=budget woke=false]"
+    )));
+    assert!(matches!(ev2.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{ev2:?}");
+    let _ = std::fs::remove_dir_all(dir2);
 }

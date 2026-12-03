@@ -241,14 +241,14 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
 }
 
 /// Non-sticky soft-checkpoint first reply ask for Low..Max reasoning effort when `settings.max_tokens` is at its default.
-const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 16_384;
-/// Cumulative pure-thought tokens spent before consecutive pure-thought cuts evict circular reasoning (`16k + 16k` or `16k + 32k`).
-const THOUGHT_LOOP_EVICT_TOKENS: usize = 32_768;
+const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 4_096;
+/// Cumulative pure-thought tokens spent before consecutive pure-thought cuts evict circular reasoning (`4k + 16k + 32k`).
+const THOUGHT_LOOP_EVICT_TOKENS: usize = 28_672;
 /// Maximum single-request limit for pure-thought continuations and evicted recovery retries.
 const THOUGHT_MAX_ASK: usize = 32_768;
 
-/// First ask, reserve, room after a cut call or text (four times the ask, within the ceiling) and ceiling, each within what a `context`-token window leaves (`reply_limits`). The entry's `max_tokens`, the model's longest reply, is the ceiling, and the first ask only where under settings'; one chosen in settings is both, within the entry's. When `settings.max_tokens` is at its default, Low, Medium, High, XHigh, and Max start at `SOFT_CHECKPOINT_FIRST_ASK_CAP` (16,384) within the ceiling while `reply_reserve` keeps the default fallback floor.
-/// With neither, the ceiling bounds a thought that never ends: four times the default (or at least `THOUGHT_MAX_ASK` for Low..Max effort so a cut at 16,384 can escalate to 32,768), or on a vendor's own server a quarter of the window if larger (setup's cap on a maximum a catalog reports).
+/// First ask, reserve, room after a cut call or text (four times the ask, within the ceiling) and ceiling, each within what a `context`-token window leaves (`reply_limits`). The entry's `max_tokens`, the model's longest reply, is the ceiling, and the first ask only where under settings'; one chosen in settings is both, within the entry's. When `settings.max_tokens` is at its default, Low, Medium, High, XHigh, and Max start at `SOFT_CHECKPOINT_FIRST_ASK_CAP` (4,096) within the ceiling while `reply_reserve` keeps the default fallback floor.
+/// With neither, the ceiling bounds a thought that never ends: four times the default (or at least `THOUGHT_MAX_ASK` for Low..Max effort so cuts escalate `4,096 -> 16,384 -> 32,768`), or on a vendor's own server a quarter of the window if larger (setup's cap on a maximum a catalog reports).
 fn reply_asks(
     context: usize,
     settings: &Settings,
@@ -402,7 +402,8 @@ impl CutState {
         no_room: bool,
         kept_thought: bool,
     ) -> Option<u32> {
-        let cap = thought && ep.keeps_base_ask();
+        let keeps = ep.keeps_base_ask();
+        let cap = thought && keeps;
         let evicted = self.is_thought_loop(ep.reply_ceiling);
         let limit = if cap {
             ep.max_tokens
@@ -418,8 +419,8 @@ impl CutState {
                 .unwrap_or(0);
             self.raise = self.raise.min(max_raise);
         }
-        let jump = usize::from(self.raise == 0 && self.cuts > 1 && !cap)
-            * ep.reply_room(prompt).saturating_sub(1);
+        let first_jump = self.raise == 0 && if keeps { self.cuts >= 1 } else { self.cuts > 1 };
+        let jump = usize::from(first_jump) * ep.reply_room(prompt).min(limit).saturating_sub(1);
         let min = ep
             .raised_limit(prompt, self.raise)
             .max(if thought { 0 } else { self.floor })
@@ -427,7 +428,7 @@ impl CutState {
         let allow = capped
             && !no_room
             && (self.cuts > 1
-                || (self.cuts >= 1 && cap)
+                || (self.cuts >= 1 && keeps)
                 || self.base_raise > 0
                 || self.floor > 0 && !thought);
         let up = allow
@@ -2281,9 +2282,9 @@ mod tests {
             (8000, 8000),
             "a limit chosen in settings is its own ceiling"
         );
-        // Low, Medium, High, XHigh, and Max all start at the non-sticky 16,384 soft checkpoint
-        // within the ceiling (4x reply_room = 65,536 for mid-call/text cuts) with reply_reserve = 4,096
-        // and keeps_base_ask() == true so every uncut turn snaps back to 16,384.
+        // Low, Medium, High, XHigh, and Max all start at the non-sticky 4,096 soft checkpoint
+        // within the ceiling (4x reply_room = 16,384 on Cut #1) with reply_reserve = 4,096
+        // and keeps_base_ask() == true so every uncut turn snaps back to 4,096.
         for effort in [
             crate::config::ReasoningEffort::Low,
             crate::config::ReasoningEffort::Medium,
@@ -2308,62 +2309,75 @@ mod tests {
                     ep.reply_room,
                     ep.reply_ceiling
                 ),
-                (16_384, 4_096, 65_536, 393_216),
+                (4_096, 4_096, 16_384, 393_216),
                 "{effort:?}"
             );
             assert!(ep.keeps_base_ask(), "{effort:?}");
             // Pure-thought ladder:
-            // Cut #1 (16k) escalates immediately to 32,768 keeping reasoning (stalled=0);
-            // Cut #2 (32k, cumulative 49,152 >= 32,768) evicts circular thought and stays at 32,768 for evicted retry #1 (stalled=0);
-            // Cut #3 (32k) stays at 32,768 (stalled=1, evicted retry #2); Cut #4 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
-            // any uncut reply immediately snaps raise & base_raise back to 0 (16,384).
+            // Cut #1 (4k) jumps immediately to 16,384 keeping reasoning (stalled=0);
+            // Cut #2 (16k, cumulative 20,480 < 28,672) escalates to 32,768 keeping reasoning (stalled=0);
+            // Cut #3 (32k, cumulative 53,248 >= 28,672) evicts circular thought and stays at 32,768 for evicted retry #1 (stalled=0);
+            // Cut #4 (32k) stays at 32,768 (stalled=1, evicted retry #2); Cut #5 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
+            // any uncut reply immediately snaps raise & base_raise back to 0 (4,096).
             let mut cs = CutState::default();
             assert!(
-                !cs.note_thought_cut(true, 16_384, ep.reply_ceiling),
+                !cs.note_thought_cut(true, 4_096, ep.reply_ceiling),
                 "cut #1 keeps reasoning"
             );
-            assert_eq!(cs.thought_tokens, 16_384);
+            assert_eq!(cs.thought_tokens, 4_096);
             cs.cuts = 1;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
-                Some(1),
-                "cut #1 escalates immediately 16,384 -> 32,768"
+                Some(2),
+                "cut #1 jumps immediately 4,096 -> 16,384"
             );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
             assert!(
-                cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
-                "cut #2 (49,152 >= 32,768) evicts circular thought"
+                !cs.note_thought_cut(true, 16_384, ep.reply_ceiling),
+                "cut #2 (20,480 < 28,672) keeps reasoning"
             );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (49_152, 1));
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (20_480, 0));
             cs.cuts = 2;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
-                None,
-                "cut #2 stays capped at 32,768 for evicted retry #1"
+                Some(3),
+                "cut #2 escalates 16,384 -> 32,768"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
             assert!(
                 cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
-                "cut #3 keeps evicting"
+                "cut #3 (53,248 >= 28,672) evicts circular thought"
             );
-            assert_eq!(cs.thought_evictions, 2);
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (53_248, 1));
             cs.cuts = 3;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 None,
-                "cut #3 stays capped at 32,768"
+                "cut #3 stays capped at 32,768 for evicted retry #1"
             );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
             assert!(
                 cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
                 "cut #4 keeps evicting"
             );
-            assert_eq!(cs.thought_evictions, 3);
+            assert_eq!(cs.thought_evictions, 2);
             cs.cuts = 4;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 None,
                 "cut #4 stays capped at 32,768"
+            );
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
+            assert!(
+                cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
+                "cut #5 keeps evicting"
+            );
+            assert_eq!(cs.thought_evictions, 3);
+            cs.cuts = 5;
+            assert_eq!(
+                cs.advance(&ep, 1_000, true, true, false, true),
+                None,
+                "cut #5 stays capped at 32,768"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 2));
             cs.on_uncut(ep.keeps_base_ask());
@@ -2380,72 +2394,85 @@ mod tests {
             );
             assert_eq!(
                 ep.raised_limit(1_000, cs.raise),
-                16_384,
-                "uncut reply snaps back to 16,384"
+                4_096,
+                "uncut reply snaps back to 4,096"
             );
             // Non-pure-thought cut resets thought_cuts, thought_tokens, and thought_evictions.
-            assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
-            assert!(!cs.note_thought_cut(false, 16_384, ep.reply_ceiling));
+            assert!(!cs.note_thought_cut(true, 4_096, ep.reply_ceiling));
+            assert!(!cs.note_thought_cut(false, 4_096, ep.reply_ceiling));
             assert_eq!(
                 (cs.thought_cuts, cs.thought_tokens, cs.thought_evictions),
                 (0, 0, 0)
             );
-            // Switching from a higher escalated raise back to pure-thought cut clamps to 32,768 (never 65k).
+            // Switching from a higher escalated raise (65k) back to pure-thought cut clamps to 32,768 (never 65k).
             let mut clamp_cs = CutState {
-                cuts: 2,
-                raise: 2,
+                cuts: 3,
+                raise: 4,
                 ..Default::default()
             };
             assert!(!clamp_cs.note_thought_cut(true, 65_536, ep.reply_ceiling));
             assert_eq!(clamp_cs.advance(&ep, 1_000, true, true, false, true), None);
             assert_eq!(
-                clamp_cs.raise, 1,
+                clamp_cs.raise, 3,
                 "switching to kept pure thought clamps saved raise to 32,768"
             );
-            // Unkept pure-thought cuts escalate 16k -> 32k on cut #1 and stay capped at 32k.
+            // Unkept pure-thought cuts jump 4k -> 16k on cut #1, 16k -> 32k on cut #2, and stay capped at 32k.
             let mut unkept = CutState {
                 cuts: 1,
                 ..Default::default()
             };
             assert_eq!(
                 unkept.advance(&ep, 1_000, true, true, false, false),
-                Some(1),
-                "unkept cut #1 escalates 16,384 -> 32,768"
+                Some(2),
+                "unkept cut #1 jumps 4,096 -> 16,384"
+            );
+            assert_eq!(ep.raised_limit(1_000, unkept.raise), 16_384);
+            unkept.cuts = 2;
+            assert_eq!(
+                unkept.advance(&ep, 1_000, true, true, false, false),
+                Some(3),
+                "unkept cut #2 steps 16,384 -> 32,768"
             );
             assert_eq!(ep.raised_limit(1_000, unkept.raise), 32_768);
-            unkept.cuts = 2;
+            unkept.cuts = 3;
             assert_eq!(
                 unkept.advance(&ep, 1_000, true, true, false, false),
                 None,
                 "unkept stays capped at 32,768"
             );
-            unkept.raise = 2;
+            unkept.raise = 4;
             assert_eq!(unkept.advance(&ep, 1_000, true, true, false, false), None);
             assert_eq!(
-                unkept.raise, 1,
+                unkept.raise, 3,
                 "switching to unkept pure thought clamps higher saved raise to 32,768"
             );
-            // Non-thought cuts jump past 65,536 reply_room to 131,072 -> 262,144 and snap back to 16,384 on uncut.
+            // Non-thought cuts jump directly 4k -> 16k on cut #1, then 32k -> 64k, and snap back to 4,096 on uncut.
             let mut text_cs = CutState {
-                cuts: 2,
-                floor: 65_536,
+                cuts: 1,
                 ..Default::default()
             };
             assert_eq!(
                 text_cs.advance(&ep, 1_000, true, false, false, false),
+                Some(2)
+            );
+            assert_eq!(ep.raised_limit(1_000, text_cs.raise), 16_384);
+            text_cs.cuts = 2;
+            text_cs.floor = 16_384;
+            assert_eq!(
+                text_cs.advance(&ep, 1_000, true, false, false, false),
                 Some(3)
             );
-            assert_eq!(ep.raised_limit(1_000, text_cs.raise), 131_072);
+            assert_eq!(ep.raised_limit(1_000, text_cs.raise), 32_768);
             text_cs.cuts = 3;
             assert_eq!(
                 text_cs.advance(&ep, 1_000, true, false, false, false),
                 Some(4)
             );
-            assert_eq!(ep.raised_limit(1_000, text_cs.raise), 262_144);
+            assert_eq!(ep.raised_limit(1_000, text_cs.raise), 65_536);
             text_cs.on_uncut(ep.keeps_base_ask());
             assert_eq!(
                 (text_cs.base_raise, ep.raised_limit(1_000, text_cs.raise)),
-                (0, 16_384)
+                (0, 4_096)
             );
             // Explicit user-pinned max_tokens != 4,096 is still respected and keeps_base_ask() == false.
             let pinned = resolve(
@@ -2506,7 +2533,7 @@ mod tests {
             );
             assert!(
                 !cs.note_thought_cut(true, 4096, low.reply_ceiling),
-                "4k cut #2 (8,192 < 32,768) keeps reasoning"
+                "4k cut #2 (8,192 < 28,672) keeps reasoning"
             );
             cs.cuts = 2;
             assert_eq!(
@@ -2517,14 +2544,14 @@ mod tests {
             assert_eq!(low.raised_limit(1_000, cs.raise), 16_384);
             assert!(
                 !cs.note_thought_cut(true, 16_384, low.reply_ceiling),
-                "4k cut #3 (24,576 < 32,768) keeps reasoning"
+                "4k cut #3 (24,576 < 28,672) keeps reasoning"
             );
             assert!(
                 cs.note_thought_cut(true, 32_768, low.reply_ceiling),
-                "4k cut #4 (57,344 >= 32,768) evicts"
+                "4k cut #4 (57,344 >= 28,672) evicts"
             );
         }
-        // Tiny ceiling respects min(ceiling, 32,768).max(1) on cut #2+.
+        // Tiny ceiling respects min(ceiling, 28,672).max(1) on cut #2+.
         let mut tiny_cs = CutState::default();
         assert!(
             !tiny_cs.note_thought_cut(true, 1024, 1024),
@@ -2534,8 +2561,8 @@ mod tests {
             tiny_cs.note_thought_cut(true, 1024, 1024),
             "cut #2 evicts once >= tiny ceiling"
         );
-        // Without a declared model max_tokens on an unvalidated server, Low..High open at 16,384 with 32,768 ceiling,
-        // escalate immediately to 32,768 on cut #1, evict at 49,152 >= 32,768 on cut #2, and snap back to 16,384 on uncut.
+        // Without a declared model max_tokens on an unvalidated server, Low..High open at 4,096 with 32,768 ceiling,
+        // jump immediately to 16,384 on cut #1, step to 32,768 on cut #2, evict at 53,248 >= 28,672 on cut #3, and snap back to 4,096 on uncut.
         for effort in [
             crate::config::ReasoningEffort::Low,
             crate::config::ReasoningEffort::Medium,
@@ -2559,19 +2586,23 @@ mod tests {
                     unval.reply_room,
                     unval.reply_ceiling
                 ),
-                (16_384, 4_096, 32_768, 32_768)
+                (4_096, 4_096, 16_384, 32_768)
             );
             assert!(unval.keeps_base_ask());
             let mut ucs = CutState::default();
-            assert!(!ucs.note_thought_cut(true, 16_384, unval.reply_ceiling));
+            assert!(!ucs.note_thought_cut(true, 4_096, unval.reply_ceiling));
             ucs.cuts = 1;
-            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(1));
+            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(2));
+            assert_eq!(unval.raised_limit(1_000, ucs.raise), 16_384);
+            assert!(!ucs.note_thought_cut(true, 16_384, unval.reply_ceiling));
+            ucs.cuts = 2;
+            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(3));
             assert_eq!(unval.raised_limit(1_000, ucs.raise), 32_768);
             assert!(
                 ucs.note_thought_cut(true, 32_768, unval.reply_ceiling),
-                "49,152 >= 32,768 ceiling evicts"
+                "53,248 >= 28,672 evicts"
             );
-            ucs.cuts = 2;
+            ucs.cuts = 3;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), None);
             assert_eq!(
                 (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
@@ -2580,7 +2611,7 @@ mod tests {
             ucs.on_uncut(unval.keeps_base_ask());
             assert_eq!(
                 (ucs.raise, ucs.base_raise, unval.raised_limit(1_000, ucs.raise)),
-                (0, 0, 16_384)
+                (0, 0, 4_096)
             );
         }
         let flat = |context_tokens: usize, max_tokens: usize| {
@@ -3011,7 +3042,7 @@ mod tests {
     }
 
     #[test]
-    fn soft_checkpoint_16k_pure_thought_escalates_on_cut_one_evicts_and_snaps_back() {
+    fn soft_checkpoint_4k_pure_thought_jumps_to_16k_then_32k_evicts_and_snaps_back() {
         let dir = std::env::temp_dir().join(format!("omx-cut-escalate-{}", uuid::Uuid::new_v4()));
         write_providers(
             &dir,
@@ -3027,30 +3058,34 @@ mod tests {
             &dir,
         )
         .unwrap();
-        assert_eq!((ep.max_tokens, ep.reply_room), (16_384, 65_536));
+        assert_eq!((ep.max_tokens, ep.reply_room), (4_096, 16_384));
         assert!(ep.keeps_base_ask());
         let mut cs = CutState::default();
-        // Cut #1 escalates immediately 16,384 -> 32,768; Cut #2 evicts at 49,152 >= 32,768 and stays at 32,768.
-        assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
+        // Cut #1 jumps immediately 4,096 -> 16,384; Cut #2 steps 16,384 -> 32,768; Cut #3 evicts at 53,248 >= 28,672.
+        assert!(!cs.note_thought_cut(true, 4_096, ep.reply_ceiling));
         cs.cuts = 1;
-        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(1));
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(2));
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
+        assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
+        cs.cuts = 2;
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(3));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
         assert!(cs.note_thought_cut(true, 32_768, ep.reply_ceiling));
-        cs.cuts = 2;
+        cs.cuts = 3;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
-        // Even if base_raise had been bumped, on_uncut(keeps_base_ask()) always snaps back to 16,384.
+        // Even if base_raise had been bumped, on_uncut(keeps_base_ask()) always snaps back to 4,096.
         cs.base_raise = 2;
         cs.on_uncut(ep.keeps_base_ask());
         assert_eq!(
             (cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)),
-            (0, 0, 16_384)
+            (0, 0, 4_096)
         );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn non_thought_cuts_jump_to_64k_double_cleanly_and_snap_back_to_16k() {
+    fn non_thought_cuts_jump_to_16k_on_cut_one_double_cleanly_and_snap_back_to_4k() {
         let dir =
             std::env::temp_dir().join(format!("omx-non-thought-cut-{}", uuid::Uuid::new_v4()));
         write_providers(
@@ -3069,25 +3104,33 @@ mod tests {
         .unwrap();
         assert_eq!(
             (ep.max_tokens, ep.reply_room, ep.reply_ceiling),
-            (16_384, 65_536, 131_072)
+            (4_096, 16_384, 131_072)
         );
         let mut cs = CutState::default();
-        // Cut #1 (Lost/Unseen/Text): agent grants reply_room = 65,536; advance stays non-stalled.
+        // Cut #1 (Lost/Unseen/Text): jumps directly 4,096 -> 16,384 (raise = 2) with stalled = 0.
         cs.on_cut();
         cs.cuts = 1;
-        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), None);
-        assert_eq!((ep.reply_room(1_000), cs.stalled), (65_536, 0));
-        // Cut #2 (at 65,536 room): floor=65,536 -> doubles cleanly to 131,072.
+        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(2));
+        assert_eq!(
+            (ep.raised_limit(1_000, cs.raise), ep.reply_room(1_000), cs.stalled),
+            (16_384, 16_384, 0)
+        );
+        // Cut #2 (at 16,384 room): floor=16,384 -> doubles cleanly to 32,768 (raise = 3).
         cs.on_cut();
-        cs.floor = 65_536;
+        cs.floor = 16_384;
         cs.cuts = 2;
         assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(3));
-        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (131_072, 0));
-        // Uncut turn immediately snaps back to 16,384 without ratcheting base_raise.
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
+        // Cut #3: doubles cleanly to 65,536 (raise = 4), uncapped by THOUGHT_MAX_ASK.
+        cs.on_cut();
+        cs.cuts = 3;
+        assert_eq!(cs.advance(&ep, 1_000, true, false, false, false), Some(4));
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (65_536, 0));
+        // Uncut turn immediately snaps back to 4,096 without ratcheting base_raise.
         cs.on_uncut(ep.keeps_base_ask());
         assert_eq!(
             (cs.raise, cs.base_raise, ep.raised_limit(1_000, cs.raise)),
-            (0, 0, 16_384)
+            (0, 0, 4_096)
         );
         let _ = std::fs::remove_dir_all(dir);
     }

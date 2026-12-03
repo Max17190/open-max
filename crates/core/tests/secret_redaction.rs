@@ -34,7 +34,7 @@ async fn env_in_bash_does_not_send_provider_keys_to_the_model() {
             "choices": [{
                 "message": { "role": "assistant", "content": "", "tool_calls": [{
                     "id": "call-env", "type": "function",
-                    "function": { "name": "bash", "arguments": serde_json::json!({ "command": "env | grep '^OMX_REDACTION_PROBE'" }).to_string() }
+                    "function": { "name": "bash", "arguments": serde_json::json!({ "command": "env" }).to_string() }
                 }] },
                 "finish_reason": "tool_calls"
             }]

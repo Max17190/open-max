@@ -90,7 +90,7 @@ impl StdinMode {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct CaptureSpec {
     pub head_bytes: usize,
     pub tail_bytes: usize,

@@ -83,15 +83,17 @@ pub(super) fn serialize(
                     .as_deref()
                     .filter(|id| !id.is_empty())
                     .ok_or("Messages tool result lacks call ID")?;
-                let images = message.images.iter().flatten().filter(|_| client.images).map(|image| json!({"type":"image","source":{"type":"base64","media_type":image.mime,"data":image.data}}));
-                let content = if client.images && message.images.is_some() {
-                    Value::Array(
+                let content = match message.images.as_deref().filter(|_| client.images) {
+                    Some(imgs) => Value::Array(
                         std::iter::once(json!({"type":"text","text":text}))
-                            .chain(images)
+                            .chain(imgs.iter().enumerate().flat_map(|(idx, image)| {
+                                let lbl = (imgs.len() >= 2).then(|| image.label.as_deref().filter(|l| !l.is_empty())).flatten()
+                                    .map(|l| json!({"type":"text","text":format!("Image {}: {l}", idx + 1)}));
+                                lbl.into_iter().chain(std::iter::once(json!({"type":"image","source":{"type":"base64","media_type":image.mime,"data":image.data}})))
+                            }))
                             .collect(),
-                    )
-                } else {
-                    json!(text)
+                    ),
+                    None => json!(text),
                 };
                 blocks.push(json!({"type":"tool_result","tool_use_id":id,"content":content}));
             } else {
