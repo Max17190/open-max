@@ -2464,8 +2464,8 @@ mod tests {
         assert!(changed, "bash-created binary deliverables must count as mutations");
         assert!(cc.is_dirty(), "creating binary deliverables must not false-verify prior edits");
         assert!(cc.has_nongit_changes());
-        assert!(cc.st.mutated.contains_key(&dir.join("stolen_A1.npy")));
-        assert!(cc.st.mutated.contains_key(&dir.join("output.db")));
+        assert!(cc.st.mutated.contains_key(&cc.root_canon.join("stolen_A1.npy")));
+        assert!(cc.st.mutated.contains_key(&cc.root_canon.join("output.db")));
 
         // Subsequent clean verification command verifies both train.py and the binary deliverables.
         let pre2 = cc.before_bash("bash", &serde_json::json!({"command": "python3 check.py"}));
@@ -2500,7 +2500,7 @@ mod tests {
         let cc = ClosingCheck::new(&big);
         assert!(cc.initial_truncated, "overflowing 128 per-dir cap must set initial_truncated");
         assert_eq!(cc.initial_files.len(), 257, "128 txt + 128 png in bigdir + 1 sibling file");
-        assert!(cc.initial_files.contains_key(&big.join("out/existing.txt")), "sibling dir must not be starved");
+        assert!(cc.initial_files.contains_key(&cc.root_canon.join("out/existing.txt")), "sibling dir must not be starved");
         assert!(!cc.has_nongit_changes());
 
         // Deleting bigdir/f_000.txt shifts pre-existing bigdir/f_128.txt into the saturated window:
