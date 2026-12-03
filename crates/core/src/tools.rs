@@ -511,24 +511,22 @@ pub fn tool_schemas() -> &'static Value {
             t("list_dir", "Ls.", json!({"path": s()}), &["path"]),
             t("read_file", READ_FILE_DESCRIPTION, json!({
                 "path": s(), "offset": i(), "limit": i(), "ranges": ranges(),
-                "files": {"type": "array", "items": {"type": "object", "properties": {
-                    "path": s(), "ranges": ranges(),
-                }}},
+                "files": {"type": "array", "items": {"type": "object"}},
             }), &[]),
-            t("write_file", "prefer edit_file; verify.", json!({"path": s(), "content": s(), "verify": s()}), &[]),
-            t("edit_file", "Multi-file files[]/patch; verify.", json!({
-                "path": s(), "rev": s(), "patch": s(),
+            t("write_file", "prefer edit_file.", json!({"path": s(), "content": s(), "verify": s()}), &["path", "content"]),
+            t("edit_file", "Edit; batch via files[], run verify.", json!({
+                "path": s(),
                 "edits": {"type": "array", "items": {"type": "object", "properties": {
-                    "old_string": s(), "new_string": s(), "lines": {"type": "array", "items": i()}, "replace_all": b(),
-                }}},
+                    "old_string": s(), "new_string": s(), "replace_all": b(),
+                }, "required": ["old_string", "new_string"]}},
                 "files": {"type": "array", "items": {"type": "object", "properties": {
-                    "path": s(), "old_string": s(), "new_string": s(), "content": s(),
+                    "path": s(), "old_string": s(), "new_string": s(),
                     "edits": {"type": "array", "items": {"type": "object"}},
                 }}},
                 "verify": s(),
             }), &[]),
             t("glob", "newest first", json!({"pattern": s()}), &["pattern"]),
-            t("grep", "Regex (a|b).", json!({"pattern": s(), "path": s(), "glob": s(), "context": i()}), &[]),
+            t("grep", "Regex (a|b).", json!({"pattern": s(), "path": s(), "glob": s(), "context": i(), "files_only": b()}), &["pattern"]),
             t("bash", BASH_DESCRIPTION, json!({"command": s(), "timeout_secs": {"type": "integer", "description": format!("{BASH_DEFAULT_TIMEOUT_SECS}..{BASH_MAX_TIMEOUT_SECS}")}}), &[]),
         ])
     })
@@ -7338,20 +7336,26 @@ mod tests {
         let del = edit_file(&root, &json!({"path": "ws.txt", "old_string": "updated  \n", "new_string": ""}));
         assert!(del.output.starts_with("edited ws.txt (+0 −1) [rev:") && del.output.ends_with("] L2"), "{}", del.output);
 
-        // edit_file schema hints multi-file files[], patch, verify, and direct old_string/new_string in files[]; grep omits dead files_only.
+        // edit_file schema hints multi-file files[], exact edits (required old_string/new_string), and verify; omits dead rev/patch/lines (runtime still accepts them); grep keeps files_only.
         let schemas = tool_schemas().as_array().unwrap();
         let ef = schemas.iter().find(|t| t["function"]["name"] == "edit_file").unwrap();
         let ef_desc = ef["function"]["description"].as_str().unwrap();
-        assert!(ef_desc.contains("files[]") && ef_desc.contains("patch") && ef_desc.contains("verify"), "{ef_desc}");
-        assert!(ef["function"]["parameters"]["properties"].get("patch").is_some(), "edit_file must type patch");
-        let fi_props = &ef["function"]["parameters"]["properties"]["files"]["items"]["properties"];
-        for k in ["path", "old_string", "new_string", "content", "edits"] {
+        assert!(ef_desc.contains("files[]") && ef_desc.contains("verify"), "{ef_desc}");
+        let ef_props = &ef["function"]["parameters"]["properties"];
+        for dead in ["rev", "patch"] {
+            assert!(ef_props.get(dead).is_none(), "edit_file schema omits low-adoption {dead} (runtime still accepts it): {ef_props}");
+        }
+        let edits_item = &ef_props["edits"]["items"];
+        assert_eq!(edits_item["required"], json!(["old_string", "new_string"]), "{edits_item}");
+        assert!(edits_item["properties"].get("lines").is_none(), "edit_file.edits omits lines from schema: {edits_item}");
+        let fi_props = &ef_props["files"]["items"]["properties"];
+        for k in ["path", "old_string", "new_string", "edits"] {
             assert!(fi_props.get(k).is_some(), "edit_file.files.items must type {k}: {fi_props}");
         }
         assert_eq!(fi_props["edits"]["items"]["type"].as_str(), Some("object"), "{fi_props}");
         assert!(fi_props.get("rev").is_none(), "edit_file.files.items omits redundant rev from schema (runtime still accepts it): {fi_props}");
         let gr = schemas.iter().find(|t| t["function"]["name"] == "grep").unwrap();
-        assert!(gr["function"]["parameters"]["properties"].get("files_only").is_none());
+        assert!(gr["function"]["parameters"]["properties"].get("files_only").is_some(), "grep schema keeps files_only");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -12446,13 +12450,8 @@ mod tests {
             .unwrap();
         let params = &schema["function"]["parameters"];
         assert!(params["properties"].get("ranges").is_some(), "read_file schema must keep ranges: {params}");
-        let fi_props = &params["properties"]["files"]["items"]["properties"];
-        for k in ["path", "ranges"] {
-            assert!(fi_props.get(k).is_some(), "read_file.files.items must type {k}: {fi_props}");
-        }
-        for k in ["offset", "limit"] {
-            assert!(fi_props.get(k).is_none(), "read_file.files.items omits redundant {k} from schema (runtime still accepts it): {fi_props}");
-        }
+        assert_eq!(params["properties"]["files"]["type"].as_str(), Some("array"), "{params}");
+        assert_eq!(params["properties"]["files"]["items"]["type"].as_str(), Some("object"), "{params}");
         assert!(params.get("required").is_none(), "read_file allows either path or files[]: {params}");
 
         // 1. Batched files[] reads multiple files with per-file ranges/offset and populates ReadCache.
