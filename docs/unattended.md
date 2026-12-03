@@ -71,7 +71,7 @@ longer reply. Where the connection sends a reply limit and `max_tokens` in
 `high`, `xhigh`, or `max` effort start at a non-sticky `8,192`-token soft
 checkpoint within the ceiling (on Chat Completions, Responses, and native
 Messages): pure-thought cuts escalate progressively (`8,192` -> `16,384` ->
-`32,768`, evicting circular reasoning once cumulative spend reaches `48,000`
+`32,768`, evicting circular reasoning once cumulative spend reaches `24,576`
 tokens across two or more cuts), a cut streamed tool call gets one `16,384`
 (2x) retry (falling back to split advice if cut again), cut text or
 dropped/unseen replies get `16,384` and double up to the ceiling, and every
@@ -184,7 +184,7 @@ must end by a fixed time.
   refuse are rejected before any request is sent. When `max_tokens` stays at
   its default, `low` through `max` start at a non-sticky `8,192`-token soft
   checkpoint (pure-thought cuts step `8,192 -> 16,384 -> 32,768` within the
-  model ceiling with circular-thought eviction at `48,000` cumulative tokens, a
+  model ceiling with circular-thought eviction at `24,576` cumulative tokens, a
   cut streamed tool call gets one `16,384` retry then split advice, and cut
   text/dropped replies double from `16,384` up to the ceiling), snapping back
   to `8,192` on each uncut turn; unset, `none`, and `minimal` keep the default

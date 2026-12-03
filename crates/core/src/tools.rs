@@ -597,7 +597,6 @@ type PostEditBaseRef<'a> = (&'a [String], &'a [(usize, usize)]);
 struct CachedFile {
     sha256: Option<[u8; 32]>,
     in_context: bool,
-    was_read: bool,
     shown_line_intervals: Vec<(usize, usize)>,
     lines: Vec<String>,
     outline_spans: Vec<SymbolSpan>,
@@ -894,7 +893,7 @@ impl ReadCache {
     pub(crate) fn mark_epoch_archived(&mut self) {
         for e in self.entries.values_mut() {
             *e = CachedFile {
-                sha256: e.sha256, was_read: e.was_read, lines: std::mem::take(&mut e.lines), outline_spans: std::mem::take(&mut e.outline_spans),
+                sha256: e.sha256, lines: std::mem::take(&mut e.lines), outline_spans: std::mem::take(&mut e.outline_spans),
                 total_lines: e.total_lines, is_empty: e.is_empty, has_outline_symbols: e.has_outline_symbols, ..Default::default()
             };
         }
@@ -1025,14 +1024,14 @@ impl ReadCache {
             if entry.in_context { push_post_edit_base(&mut bases, std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals)); }
             if snap.is_empty { bases.clear(); }
             *entry = CachedFile {
-                sha256: Some(stamp), in_context: true, was_read: true, total_lines: snap.total_lines, is_empty: snap.is_empty,
+                sha256: Some(stamp), in_context: true, total_lines: snap.total_lines, is_empty: snap.is_empty,
                 hit_eof: snap.hit_eof, outlined_unranged: snap.outlined_full,
                 outlined_head_end: if snap.outlined_full { end_line } else { 0 }, post_edit_bases: bases, ..Default::default()
             };
             entry.set_lines(snap.lines);
             entry.update_has_outline(snap.outlined_full, snap.total_lines, self.default_read_lines, self.read_bytes);
         } else {
-            (entry.in_context, entry.was_read) = (true, true);
+            entry.in_context = true;
             if entry.lines.is_empty() { entry.set_lines(snap.lines); }
             entry.total_lines = entry.total_lines.max(snap.total_lines);
             entry.hit_eof |= snap.hit_eof;
@@ -1061,28 +1060,7 @@ impl ReadCache {
         entry.record_shown(&snap.shown_spans, snap.byte_capped);
         self.enforce_memory_cap(&snap.path);
     }
-    fn compact_archived(cap: usize, spans: &[SymbolSpan], snap: &mut ReadSnapshot, rev: &str, eof: bool, out: &mut String) -> bool {
-        let skip = snap.is_ranged || snap.is_explicit_window || snap.outlined_unranged || eof;
-        if skip || snap.total_lines <= OUTLINE_HEAD_LINES || snap.lines.len() < OUTLINE_HEAD_LINES { return false; }
-        let (lim, mut buf, mut end) = (cap.saturating_sub(OUTLINE_MAX_BYTES.min(cap / 3)), rev.to_string(), 0usize);
-        for (i, line) in snap.lines.iter().take(OUTLINE_HEAD_LINES).enumerate() {
-            let row = numbered_line(i + 1, line, line.len());
-            if end > 0 && buf.len() + row.len() > lim { break; }
-            buf.push_str(&row);
-            end = i + 1;
-        }
-        let tail = build_outline_section(spans, end, snap.total_lines, OUTLINE_MAX_BYTES);
-        let (tot, rem, next, outlined) = (snap.total_lines, snap.total_lines - end, end + 1, tail.is_some());
-        let more = format!("… {rem} more lines (file has {tot} lines; continue with offset={next})\n");
-        buf.push_str(tail.as_deref().unwrap_or(&more));
-        if buf.len() >= out.len() { return false; }
-        *out = buf;
-        (snap.shown_spans, snap.hit_eof, snap.byte_capped) = (vec![(1, end)], false, false);
-        (snap.outlined_unranged, snap.outlined_full) = (outlined, outlined && snap.batch_span.is_none());
-        snap.req_window = (!outlined).then_some((1, end));
-        true
-    }
-    fn observe_snapshot(&mut self, mut snap: ReadSnapshot, output: &mut String) -> bool {
+    fn observe_snapshot(&mut self, snap: ReadSnapshot, output: &mut String) -> bool {
         if !file_matches_stamp(&snap.path, snap.stamp) { self.entries.remove(&snap.path); return false; }
         let (rev_hdr, trailer) = (format!("[rev:{}]\n", rev_tag(&snap.stamp)), read_output_trailer(output).map(str::to_string));
         let (start_line, end_line) = snap.shown_spans.first().copied().unwrap_or((1, 0));
@@ -1152,8 +1130,6 @@ impl ReadCache {
                         }
                         try_collapse(output, Some(&entry.shown_line_intervals), &bases);
                     }
-                } else if entry.was_read {
-                    modified = Self::compact_archived(self.read_bytes, &entry.outline_spans, &mut snap, &rev_hdr, is_eof_clamped, output);
                 }
             } else {
                 let mut bases = Vec::with_capacity(entry.post_edit_bases.len() + 1);
@@ -14643,7 +14619,7 @@ class JsStyle {
     }
 
     #[test]
-    fn apex_v6_schemas_whitespace_fallback_and_post_compaction_read_cache_outline() {
+    fn apex_v6_schemas_whitespace_fallback_and_post_compaction_read_cache_full_reread() {
         // 1. Typed read_file.files[] items + symmetric top-level edit_file old_string/new_string.
         let schemas = tool_schemas().as_array().unwrap();
         let rf = schemas.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
@@ -14697,8 +14673,8 @@ class JsStyle {
         assert!(!ambig_ws.ok, "ambiguous trailing-ws match must fail: {}", ambig_ws.output);
         assert_eq!(std::fs::read_to_string(root.join("src/dup_ws.rs")).unwrap(), dup_ws);
 
-        // 3. Smarter post-compaction ReadCache: unchanged large (>180L) unbounded read returns compact outline-first,
-        //    while explicit offset/limit and ranges[] reads STILL return full verbatim lines!
+        // 3. Post-compaction ReadCache: mark_epoch_archived clears in_context (no [unchanged:] stub)
+        //    and returns full verbatim file contents without outline-intercepting moderate (>180L) files.
         let mut big_src = String::new();
         for i in 1..=300 {
             big_src.push_str(&format!("pub fn sym_{i:03}() -> usize {{ {i} }}\n"));
@@ -14714,43 +14690,13 @@ class JsStyle {
         cache.mark_epoch_archived();
         assert!(cache.lookup("read_file", &full).is_none(), "archived entry must not emit [unchanged:]");
 
-        // Unbounded post-compaction read of unchanged >180L file -> compact outline-first!
+        // Unbounded post-compaction read returns full verbatim contents without compact_archived outline intercept.
         let mut post_unbounded = super::read_file(&root, &full, large_caps, &CancelToken::default());
         let raw_len = post_unbounded.output.len();
         cache.observe("read_file", &full, &mut post_unbounded, false);
-        assert!(post_unbounded.output.len() < raw_len, "must compact unbounded archived read");
-        assert!(post_unbounded.output.contains("180 pub fn sym_180()"), "{}", post_unbounded.output);
-        assert!(post_unbounded.output.contains("--- outline (lines 181-300) ---"), "{}", post_unbounded.output);
-        assert!(!post_unbounded.output.contains("250 pub fn sym_250()"), "body past 180 should be outlined");
-
-        // Explicit offset/limit and ranges[] reads past line 180 STILL return full verbatim lines!
-        let win_args = json!({"path": "src/large_arch.rs", "offset": 240, "limit": 20});
-        assert!(cache.lookup("read_file", &win_args).is_none());
-        let mut win_out = super::read_file(&root, &win_args, large_caps, &CancelToken::default());
-        cache.observe("read_file", &win_args, &mut win_out, false);
-        assert!(win_out.output.contains("250 pub fn sym_250()"), "explicit offset/limit returns full lines: {}", win_out.output);
-
-        let rng_args = json!({"path": "src/large_arch.rs", "ranges": [[280, 295]]});
-        assert!(cache.lookup("read_file", &rng_args).is_none());
-        let mut rng_out = super::read_file(&root, &rng_args, large_caps, &CancelToken::default());
-        cache.observe("read_file", &rng_args, &mut rng_out, false);
-        assert!(rng_out.output.contains("290 pub fn sym_290()"), "explicit ranges[] returns full lines: {}", rng_out.output);
-
-        // 4. Grep-only file pre-compaction MUST NOT be compacted on its first-ever read_file post-compaction!
-        std::fs::write(root.join("src/grep_only.rs"), &big_src).unwrap();
-        let g_args = json!({"pattern": "sym_250", "path": "src/grep_only.rs"});
-        let mut g_out = super::grep_tool(&root, &g_args);
-        assert!(g_out.ok && !g_out.read_snapshots.is_empty(), "sparse grep seeds ReadCache snapshot");
-        cache.observe("grep", &g_args, &mut g_out, false);
-        cache.mark_epoch_archived();
-        let g_read_args = json!({"path": "src/grep_only.rs"});
-        let mut g_read = super::read_file(&root, &g_read_args, large_caps, &CancelToken::default());
-        cache.observe("read_file", &g_read_args, &mut g_read, false);
-        assert!(
-            g_read.output.contains("300 pub fn sym_300()") && !g_read.output.contains("--- outline (lines 181-300) ---"),
-            "first-ever read_file of grep-only archived file must return full contents: {}",
-            g_read.output
-        );
+        assert_eq!(post_unbounded.output.len(), raw_len, "post-compaction reread must return full verbatim lines");
+        assert!(post_unbounded.output.contains("300 pub fn sym_300()"), "{}", post_unbounded.output);
+        assert!(!post_unbounded.output.contains("--- outline (lines 181-300) ---"), "{}", post_unbounded.output);
 
         let _ = std::fs::remove_dir_all(root);
     }

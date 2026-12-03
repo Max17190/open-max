@@ -155,7 +155,7 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
     (limit, limit.min((context / 8).max(4096)))
 }
 const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 8_192;
-pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 48_000;
+pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 24_576;
 pub(crate) const THOUGHT_MAX_ASK: usize = 32_768;
 fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     use crate::config::ReasoningEffort as E;
@@ -1529,9 +1529,8 @@ mod tests {
             assert!(ep.keeps_base_ask(), "{effort:?}");
             // Pure-thought ladder:
             // Cut #1 (8k) steps cleanly to 16,384 keeping reasoning (stalled=0);
-            // Cut #2 (16k, cumulative 24,576 < 48,000) escalates to 32,768 keeping reasoning (stalled=0);
-            // Cut #3 (32k, cumulative 57,344 >= 48,000) evicts circular thought and stays at 32,768 for evicted retry #1 (stalled=0);
-            // Cut #4 (32k) stays at 32,768 (stalled=1, evicted retry #2); Cut #5 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
+            // Cut #2 (16k, cumulative 24,576 >= 24,576) evicts circular thought and escalates to 32,768 for evicted retry #1 (stalled=0);
+            // Cut #3 (32k) stays at 32,768 (stalled=1, evicted retry #2); Cut #4 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
             // any uncut reply immediately snaps raise & base_raise back to 0 (8,192).
             let mut cs = CutState::default();
             assert!(
@@ -1547,51 +1546,39 @@ mod tests {
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
             assert!(
-                !cs.note_thought_cut(true, 16_384, ep.reply_ceiling),
-                "cut #2 (24,576 < 48,000) keeps reasoning"
+                cs.note_thought_cut(true, 16_384, ep.reply_ceiling),
+                "cut #2 (24,576 >= 24,576) evicts circular thought before wasting a 32k call"
             );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (24_576, 0));
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (24_576, 1));
             cs.cuts = 2;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 Some(2),
-                "cut #2 escalates 16,384 -> 32,768"
+                "cut #2 escalates 16,384 -> 32,768 for evicted retry #1"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
             assert!(
                 cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
-                "cut #3 (57,344 >= 48,000) evicts circular thought"
+                "cut #3 (57,344 >= 24,576) keeps evicting"
             );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (57_344, 1));
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (57_344, 2));
             cs.cuts = 3;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 None,
-                "cut #3 stays capped at 32,768 for evicted retry #1"
+                "cut #3 stays capped at 32,768 for evicted retry #2"
             );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
             assert!(
                 cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
                 "cut #4 keeps evicting"
             );
-            assert_eq!(cs.thought_evictions, 2);
+            assert_eq!(cs.thought_evictions, 3);
             cs.cuts = 4;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
                 None,
                 "cut #4 stays capped at 32,768"
-            );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
-            assert!(
-                cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
-                "cut #5 keeps evicting"
-            );
-            assert_eq!(cs.thought_evictions, 3);
-            cs.cuts = 5;
-            assert_eq!(
-                cs.advance(&ep, 1_000, true, true, false, true),
-                None,
-                "cut #5 stays capped at 32,768"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 2));
             cs.on_uncut(ep.keeps_base_ask());
@@ -1747,7 +1734,7 @@ mod tests {
             );
             assert!(
                 !cs.note_thought_cut(true, 4096, low.reply_ceiling),
-                "4k cut #2 (8,192 < 48,000) keeps reasoning"
+                "4k cut #2 (8,192 < 24,576) keeps reasoning"
             );
             cs.cuts = 2;
             assert_eq!(
@@ -1757,15 +1744,11 @@ mod tests {
             );
             assert_eq!(low.raised_limit(1_000, cs.raise), 16_384);
             assert!(
-                !cs.note_thought_cut(true, 16_384, low.reply_ceiling),
-                "4k cut #3 (24,576 < 48,000) keeps reasoning"
-            );
-            assert!(
-                cs.note_thought_cut(true, 32_768, low.reply_ceiling),
-                "4k cut #4 (57,344 >= 48,000) evicts"
+                cs.note_thought_cut(true, 16_384, low.reply_ceiling),
+                "4k cut #3 (24,576 >= 24,576) evicts"
             );
         }
-        // Tiny ceiling respects min(ceiling, 48,000).max(1) on cut #2+.
+        // Tiny ceiling respects min(ceiling, 24,576).max(1) on cut #2+.
         let mut tiny_cs = CutState::default();
         assert!(
             !tiny_cs.note_thought_cut(true, 1024, 1024),
@@ -1776,7 +1759,7 @@ mod tests {
             "cut #2 evicts once >= tiny ceiling"
         );
         // Without a declared model max_tokens on an unvalidated server, Low..High open at 8,192 with 32,768 ceiling,
-        // step cleanly to 16,384 on cut #1, step to 32,768 on cut #2, evict at 57,344 >= 48,000 on cut #3, and snap back to 8,192 on uncut.
+        // step cleanly to 16,384 on cut #1, evict at 24,576 >= 24,576 and step to 32,768 on cut #2, and snap back to 8,192 on uncut.
         for effort in [
             crate::config::ReasoningEffort::Low,
             crate::config::ReasoningEffort::Medium,
@@ -1808,19 +1791,22 @@ mod tests {
             ucs.cuts = 1;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(1));
             assert_eq!(unval.raised_limit(1_000, ucs.raise), 16_384);
-            assert!(!ucs.note_thought_cut(true, 16_384, unval.reply_ceiling));
+            assert!(
+                ucs.note_thought_cut(true, 16_384, unval.reply_ceiling),
+                "24,576 >= 24,576 evicts"
+            );
             ucs.cuts = 2;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(2));
-            assert_eq!(unval.raised_limit(1_000, ucs.raise), 32_768);
-            assert!(
-                ucs.note_thought_cut(true, 32_768, unval.reply_ceiling),
-                "57,344 >= 48,000 evicts"
+            assert_eq!(
+                (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
+                (32_768, 0)
             );
+            assert!(ucs.note_thought_cut(true, 32_768, unval.reply_ceiling));
             ucs.cuts = 3;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), None);
             assert_eq!(
                 (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
-                (32_768, 0)
+                (32_768, 1)
             );
             ucs.on_uncut(unval.keeps_base_ask());
             assert_eq!(
@@ -2275,20 +2261,21 @@ mod tests {
         assert_eq!((ep.max_tokens, ep.reply_room), (8_192, 16_384));
         assert!(ep.keeps_base_ask());
         let mut cs = CutState::default();
-        // Cut #1 steps cleanly 8,192 -> 16,384; Cut #2 (24,576 < 48,000) steps 16,384 -> 32,768 without evicting;
-        // Cut #3 (57,344 >= 48,000) evicts circular thought.
+        // Cut #1 steps cleanly 8,192 -> 16,384 keeping reasoning;
+        // Cut #2 (24,576 >= 24,576) evicts circular thought and steps 16,384 -> 32,768 (stalled=0);
+        // Cut #3 (57,344) keeps evicting at 32,768 (stalled=1).
         assert!(!cs.note_thought_cut(true, 8_192, ep.reply_ceiling));
         cs.cuts = 1;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(1));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
-        assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
+        assert!(cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
         cs.cuts = 2;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(2));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
         assert!(cs.note_thought_cut(true, 32_768, ep.reply_ceiling));
         cs.cuts = 3;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
-        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
         // Even if base_raise had been bumped, on_uncut(keeps_base_ask()) always snaps back to 8,192.
         cs.base_raise = 2;
         cs.on_uncut(ep.keeps_base_ask());
@@ -2300,19 +2287,15 @@ mod tests {
     }
 
     #[test]
-    fn thought_loop_eviction_keeps_8k_to_16k_derivation_and_evicts_8k_16k_32k() {
+    fn thought_loop_eviction_keeps_single_8k_cut_and_evicts_after_8k_plus_16k() {
         let mut cs = CutState::default();
         assert!(!cs.note_thought_cut(true, 8_192, 131_072), "8k cut #1 keeps reasoning");
+        assert_eq!((cs.thought_tokens, cs.thought_evictions), (8_192, 0));
         assert!(
-            !cs.note_thought_cut(true, 16_384, 131_072),
-            "8k -> 16k derivation (24,576 < 48,000) must NOT evict"
+            cs.note_thought_cut(true, 16_384, 131_072),
+            "8k -> 16k consecutive pure-thought cuts (24,576 >= 24,576) MUST evict before wasting a 32k call"
         );
-        assert_eq!((cs.thought_tokens, cs.thought_evictions), (24_576, 0));
-        assert!(
-            cs.note_thought_cut(true, 32_768, 131_072),
-            "8k -> 16k -> 32k loop (57,344 >= 48,000) MUST evict"
-        );
-        assert_eq!((cs.thought_tokens, cs.thought_evictions), (57_344, 1));
+        assert_eq!((cs.thought_tokens, cs.thought_evictions), (24_576, 1));
     }
 
     #[test]

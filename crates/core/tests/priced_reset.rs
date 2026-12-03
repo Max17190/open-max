@@ -253,50 +253,55 @@ fn milestones(msgs: &[ChatMessage]) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mega_window_below_56k_takes_zero_proactive_folds_even_after_edits() {
-    // 5 exchanges * ~36k chars (~45k tok < 56k EOQ_MIN_TOKENS).
-    let seeded = seed_exchanges(5, 36_000);
-    let replies = vec![
-        edit_reply("e1", "work.txt", "updated\n", 45_000),
-        text_reply("done", 46_000),
-    ];
-    let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(
-        compacted_count(&events),
-        0,
-        "sessions below 56k on a 1M window must take 0 proactive resets"
-    );
-    assert!(milestones(&transcript).is_empty());
+async fn mega_window_below_112k_takes_zero_proactive_folds_even_after_edits() {
+    // 5 exchanges * ~36k chars (~45k tok, DeepSeek peak) and 10 exchanges * ~40k chars (~100k tok, < 112k EOQ_MIN_TOKENS).
+    for (pairs, chars, prompt_tok, label) in [
+        (5, 36_000, 45_000, "45k DeepSeek-scale"),
+        (10, 40_000, 102_000, "100k below 112k floor"),
+    ] {
+        let seeded = seed_exchanges(pairs, chars);
+        let replies = vec![
+            edit_reply("e1", "work.txt", "updated\n", prompt_tok),
+            text_reply("done", prompt_tok + 1_000),
+        ];
+        let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
+        assert_eq!(reqs.len(), 2, "{label}");
+        assert_eq!(
+            compacted_count(&events),
+            0,
+            "{label}: sessions below 112k on a 1M window must take 0 proactive resets"
+        );
+        assert!(milestones(&transcript).is_empty(), "{label}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_edit_exploration_unlocks_proactive_epoch_fold_above_eoq_threshold() {
-    // 10 exchanges * ~32k chars (~80k tok >= 56k EOQ_MIN_TOKENS), read-only bash (no edits).
-    let seeded = seed_exchanges(10, 32_000);
+    // 13 exchanges * ~40k chars (~130k tok >= 112k EOQ_MIN_TOKENS), read-only bash (no edits).
+    let seeded = seed_exchanges(13, 40_000);
     let replies = vec![
-        tool_reply("t1", "bash", json!({"command": "true"}), 82_000),
-        handoff_reply("Findings: scratch exploration summary.", 82_500),
-        text_reply("done", 35_000),
+        tool_reply("t1", "bash", json!({"command": "true"}), 132_000),
+        handoff_reply("Findings: scratch exploration summary.", 132_500),
+        text_reply("done", 55_000),
     ];
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
     assert_eq!(reqs.len(), 3);
     assert_eq!(
         compacted_count(&events),
         1,
-        "!edited exploration above EOQ threshold must fold cleanly for scratch & read-only Q&A"
+        "!edited exploration above EOQ threshold (>= 112k) must fold cleanly for scratch & read-only Q&A"
     );
     assert_eq!(milestones(&transcript).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn downward_token_factor_calibration_prevents_false_fold_when_estimator_overcounts() {
-    // 10 exchanges * ~32k chars (~80k estimated tok > 56k), but provider reports real 42k prompt_tokens.
-    // Downward calibration scales token_factor (~0.52), keeping calibrated Tier 2 (~42k) below 56k -> 0 folds!
-    let seeded = seed_exchanges(10, 32_000);
+    // 15 exchanges * ~40k chars (~150k estimated tok > 112k), but provider reports real 90k prompt_tokens.
+    // Downward calibration scales token_factor (~0.60), keeping calibrated Tier 2 (~90k) below 112k -> 0 folds!
+    let seeded = seed_exchanges(15, 40_000);
     let replies = vec![
-        edit_reply("e1", "work.txt", "v1\n", 42_000),
-        text_reply("done", 42_500),
+        edit_reply("e1", "work.txt", "v1\n", 90_000),
+        text_reply("done", 90_500),
     ];
     let (_, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
     assert_eq!(
@@ -701,15 +706,15 @@ async fn epoch_fold_preserves_five_exchange_tail_reasoning_verbatim_on_deepseek(
         .collect();
     assert_eq!(
         tail_assistants.len(),
-        4,
-        "EPOCH_KEEP_EXCHANGES == 4 preserves 4 working-memory exchanges verbatim"
+        5,
+        "EPOCH_KEEP_EXCHANGES == 5 preserves 5 working-memory exchanges verbatim"
     );
     assert_eq!(
-        tail_assistants[0]["tool_calls"][0]["id"], "seed_15",
-        "oldest kept tail exchange is seed_15 (prior-turn reasoning stripped by DeepSeek API rule)"
+        tail_assistants[0]["tool_calls"][0]["id"], "seed_14",
+        "oldest kept tail exchange is seed_14 (prior-turn reasoning stripped by DeepSeek API rule)"
     );
     assert_eq!(
-        tail_assistants[3]["reasoning_content"], "live-thought-1",
+        tail_assistants[4]["reasoning_content"], "live-thought-1",
         "newest current-turn tail reasoning preserved verbatim on DeepSeek"
     );
 }
@@ -1095,8 +1100,8 @@ async fn token_floored_tail_retains_working_context_past_five_tiny_edit_exchange
         .filter(|m| m["role"] == "assistant")
         .collect();
     assert!(
-        post_fold_assistants.len() > 4,
-        "token floor must retain >4 exchanges when recent edits are small: kept={}",
+        post_fold_assistants.len() > 5,
+        "token floor must retain >5 exchanges when recent edits are small: kept={}",
         post_fold_assistants.len()
     );
 }

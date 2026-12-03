@@ -321,7 +321,7 @@ and the run that writes a key already uses it.
   ceiling while keeping the 4096 reserve as the refusal fallback floor
   (pure-thought cut #1 escalates from 8,192 to 16,384, cut #2 to 32,768, and
   circular reasoning is evicted once cumulative pure-thought spend reaches
-  48,000 tokens across two or more cuts with two evicted recovery retries up to
+  24,576 tokens across two or more cuts with two evicted recovery retries up to
   32,768 within the ceiling; every uncut reply snaps straight back to 8,192,
   while a cut streamed tool call gets one two-times room retry — 16,384 —
   before falling back to split advice if cut again, and cut text or
