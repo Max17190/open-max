@@ -242,10 +242,15 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
 
 /// Non-sticky soft-checkpoint first reply ask for Low..Max reasoning effort when `settings.max_tokens` is at its default.
 const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 4_096;
-/// Cumulative pure-thought tokens spent before consecutive pure-thought cuts evict circular reasoning (`4k + 16k + 32k`).
+/// Cumulative pure-thought tokens spent before consecutive pure-thought cuts evict circular reasoning (`4k + 8k + 16k`).
 const THOUGHT_LOOP_EVICT_TOKENS: usize = 28_672;
 /// Maximum single-request limit for pure-thought continuations and evicted recovery retries.
 const THOUGHT_MAX_ASK: usize = 32_768;
+
+fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
+    use crate::config::ReasoningEffort as E;
+    matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
+}
 
 /// First ask, reserve, room after a cut call or text (four times the ask, within the ceiling) and ceiling, each within what a `context`-token window leaves (`reply_limits`). The entry's `max_tokens`, the model's longest reply, is the ceiling, and the first ask only where under settings'; one chosen in settings is both, within the entry's. When `settings.max_tokens` is at its default, Low, Medium, High, XHigh, and Max start at `SOFT_CHECKPOINT_FIRST_ASK_CAP` (4,096) within the ceiling while `reply_reserve` keeps the default fallback floor.
 /// With neither, the ceiling bounds a thought that never ends: four times the default (or at least `THOUGHT_MAX_ASK` for Low..Max effort so cuts escalate `4,096 -> 16,384 -> 32,768`), or on a vendor's own server a quarter of the window if larger (setup's cap on a maximum a catalog reports).
@@ -257,40 +262,17 @@ fn reply_asks(
 ) -> (usize, usize, usize, usize) {
     let default = Settings::default().max_tokens;
     let pinned = settings.max_tokens != default;
-    let cap = settings
-        .max_tokens
-        .min(entry.unwrap_or(settings.max_tokens));
+    let cap = settings.max_tokens.min(entry.unwrap_or(settings.max_tokens));
     let (base_ask, reserve) = reply_limits(context, cap);
-    use crate::config::ReasoningEffort as E;
-    let soft_checkpoint = matches!(
-        settings.reasoning_effort,
-        Some(E::Low | E::Medium | E::High | E::XHigh | E::Max)
-    );
-    let default_ceiling = if soft_checkpoint {
-        (default * 8).max(THOUGHT_MAX_ASK)
-    } else {
-        default * 4
-    };
-    let ceiling = if !pinned {
-        reply_limits(
-            context,
-            entry.unwrap_or(if validated {
-                (context / 4).max(default_ceiling)
-            } else {
-                default_ceiling
-            }),
-        )
-        .0
-    } else {
+    let soft = is_soft_effort(settings.reasoning_effort);
+    let default_ceiling = if soft { (default * 8).max(THOUGHT_MAX_ASK) } else { default * 4 };
+    let ceiling = if pinned {
         base_ask
-    };
-    let ask = if pinned {
-        base_ask
-    } else if soft_checkpoint {
-        ceiling.min(SOFT_CHECKPOINT_FIRST_ASK_CAP)
     } else {
-        base_ask
+        let raw = entry.unwrap_or(if validated { (context / 4).max(default_ceiling) } else { default_ceiling });
+        reply_limits(context, raw).0
     };
+    let ask = if !pinned && soft { ceiling.min(SOFT_CHECKPOINT_FIRST_ASK_CAP) } else { base_ask };
     (ask, reserve, ceiling.min(ask.saturating_mul(4)), ceiling)
 }
 
@@ -319,11 +301,7 @@ impl ActiveEndpoint {
     }
     /// True when Low or higher effort holds its base ask across uncut turns.
     pub(crate) fn keeps_base_ask(&self) -> bool {
-        use crate::config::ReasoningEffort as E;
-        matches!(
-            self.reasoning_effort,
-            Some(E::Low | E::Medium | E::High | E::XHigh | E::Max)
-        ) && self.reply_ceiling > self.max_tokens
+        is_soft_effort(self.reasoning_effort) && self.reply_ceiling > self.max_tokens
     }
     /// Turn-scoped compaction ceiling (doubles per automatic cut; waits up to 2x before the first edit on a fresh turn).
     pub(crate) fn turn_ceiling(&self, resets: u32, pre_edit: bool) -> usize {
@@ -363,35 +341,17 @@ impl CutState {
         if pure_thought {
             self.thought_cuts += 1;
             self.thought_tokens = self.thought_tokens.saturating_add(limit);
-            if self.is_thought_loop(ceiling) {
-                self.thought_evictions += 1;
-            }
+            self.thought_evictions += usize::from(self.is_thought_loop(ceiling));
         } else {
-            (
-                self.thought_cuts,
-                self.thought_tokens,
-                self.thought_evictions,
-            ) = (0, 0, 0);
+            (self.thought_cuts, self.thought_tokens, self.thought_evictions) = (0, 0, 0);
         }
         self.is_thought_loop(ceiling)
     }
     pub fn on_uncut(&mut self, no_room: bool) {
         let next = u32::from(self.total_cuts >= 2)
             .max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2);
-        self.base_raise = if no_room {
-            0
-        } else {
-            self.base_raise.max(next)
-        };
-        (
-            self.cuts,
-            self.thought_cuts,
-            self.thought_tokens,
-            self.thought_evictions,
-            self.stalled,
-            self.raise,
-            self.floor,
-        ) = (0, 0, 0, 0, 0, self.base_raise, 0);
+        let base_raise = if no_room { 0 } else { self.base_raise.max(next) };
+        *self = Self { total_cuts: self.total_cuts, base_raise, raise: base_raise, ..Self::default() };
     }
     pub fn advance(
         &mut self,
@@ -406,10 +366,7 @@ impl CutState {
         let cap = thought && keeps;
         let evicted = self.is_thought_loop(ep.reply_ceiling);
         let limit = if cap {
-            ep.max_tokens
-                .saturating_mul(8)
-                .min(THOUGHT_MAX_ASK)
-                .min(ep.reply_ceiling)
+            ep.max_tokens.saturating_mul(8).min(THOUGHT_MAX_ASK).min(ep.reply_ceiling)
         } else {
             usize::MAX
         };
@@ -419,7 +376,8 @@ impl CutState {
                 .unwrap_or(0);
             self.raise = self.raise.min(max_raise);
         }
-        let first_jump = self.raise == 0 && if keeps { self.cuts >= 1 } else { self.cuts > 1 };
+        let first_jump =
+            self.raise == 0 && if keeps { !thought && self.cuts >= 1 } else { self.cuts > 1 };
         let jump = usize::from(first_jump) * ep.reply_room(prompt).min(limit).saturating_sub(1);
         let min = ep
             .raised_limit(prompt, self.raise)
@@ -626,88 +584,26 @@ pub(crate) fn check_file(path: &Path) -> Option<Result<(usize, Vec<String>), Str
 /// JSON because serde discards the unknown keys it skips.
 fn unknown_key_warnings(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return out;
-    };
-    let Some(top) = value.as_object() else {
-        return out;
-    };
-    unknown_keys(top, &["providers"], "at the top level", &mut out);
-    let Some(providers) = top.get("providers").and_then(|v| v.as_object()) else {
-        return out;
-    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return out; };
+    let Some(top) = value.as_object() else { return out; };
+    unknown_keys(top, "providers", "at the top level", &mut out);
+    let Some(providers) = top.get("providers").and_then(|v| v.as_object()) else { return out; };
+    const PROV: &str = "base_url|api_key|api_key_env|headers|models|compat|idle_timeout_secs|wire_api|chatgpt_account";
+    const COMPAT: &str = "use_max_completion_tokens|send_stream_options|omit_temperature|prefer_reasoning_details|reports_cuts";
+    const MODEL: &str = "id|name|context_tokens|max_tokens|compaction_tokens|image_input|prices";
+    const PRICES: &str = "input|cached_input|output|cache_write|long_above|long_multiplier";
     for (name, provider) in providers {
-        let Some(provider) = provider.as_object() else {
-            continue;
-        };
-        unknown_keys(
-            provider,
-            &[
-                "base_url",
-                "api_key",
-                "api_key_env",
-                "headers",
-                "models",
-                "compat",
-                "idle_timeout_secs",
-                "wire_api",
-                "chatgpt_account",
-            ],
-            &format!("in provider '{name}'"),
-            &mut out,
-        );
+        let Some(provider) = provider.as_object() else { continue; };
+        unknown_keys(provider, PROV, &format!("in provider '{name}'"), &mut out);
         if let Some(compat) = provider.get("compat").and_then(|v| v.as_object()) {
-            unknown_keys(
-                compat,
-                &[
-                    "use_max_completion_tokens",
-                    "send_stream_options",
-                    "omit_temperature",
-                    "prefer_reasoning_details",
-                    "reports_cuts",
-                ],
-                &format!("in provider '{name}' compat"),
-                &mut out,
-            );
+            unknown_keys(compat, COMPAT, &format!("in provider '{name}' compat"), &mut out);
         }
-        for model in provider
-            .get("models")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-        {
-            let Some(model) = model.as_object() else {
-                continue;
-            };
+        for model in provider.get("models").and_then(|v| v.as_array()).into_iter().flatten() {
+            let Some(model) = model.as_object() else { continue; };
             let id = model.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-            unknown_keys(
-                model,
-                &[
-                    "id",
-                    "name",
-                    "context_tokens",
-                    "max_tokens",
-                    "compaction_tokens",
-                    "image_input",
-                    "prices",
-                ],
-                &format!("in provider '{name}' model '{id}'"),
-                &mut out,
-            );
+            unknown_keys(model, MODEL, &format!("in provider '{name}' model '{id}'"), &mut out);
             if let Some(prices) = model.get("prices").and_then(|v| v.as_object()) {
-                unknown_keys(
-                    prices,
-                    &[
-                        "input",
-                        "cached_input",
-                        "output",
-                        "cache_write",
-                        "long_above",
-                        "long_multiplier",
-                    ],
-                    &format!("in provider '{name}' model '{id}' prices"),
-                    &mut out,
-                );
+                unknown_keys(prices, PRICES, &format!("in provider '{name}' model '{id}' prices"), &mut out);
             }
         }
     }
@@ -716,22 +612,20 @@ fn unknown_key_warnings(text: &str) -> Vec<String> {
 
 fn unknown_keys(
     obj: &serde_json::Map<String, serde_json::Value>,
-    known: &[&str],
+    known: &str,
     place: &str,
     out: &mut Vec<String>,
 ) {
     for key in obj.keys() {
-        if known.contains(&key.as_str()) {
+        if known.split('|').any(|k| k == key) {
             continue;
         }
         let hint = known
-            .iter()
+            .split('|')
             .find(|k| crate::doctor::near(k, key))
             .map(|k| format!(", did you mean '{k}'"))
             .unwrap_or_default();
-        out.push(format!(
-            "unknown key '{key}' {place} configures nothing{hint}"
-        ));
+        out.push(format!("unknown key '{key}' {place} configures nothing{hint}"));
     }
 }
 
@@ -1279,18 +1173,9 @@ pub(crate) fn credentials(
 /// only: `GITHUB_TOKEN` does, `GITHUB_TOKEN_PATH` and `CONTEXT_TOKENS` do not.
 fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    [
-        "API_KEY",
-        "APIKEY",
-        "ACCESS_KEY",
-        "SECRET_KEY",
-        "PRIVATE_KEY",
-        "_TOKEN",
-        "_SECRET",
-        "_PASSWORD",
-    ]
-    .iter()
-    .any(|end| name.ends_with(end))
+    "API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|_TOKEN|_SECRET|_PASSWORD"
+        .split('|')
+        .any(|end| name.ends_with(end))
 }
 
 /// Replace exact credential values (>= 12 bytes, longest first) with `[redacted <label>]`.
@@ -2314,10 +2199,10 @@ mod tests {
             );
             assert!(ep.keeps_base_ask(), "{effort:?}");
             // Pure-thought ladder:
-            // Cut #1 (4k) jumps immediately to 16,384 keeping reasoning (stalled=0);
-            // Cut #2 (16k, cumulative 20,480 < 28,672) escalates to 32,768 keeping reasoning (stalled=0);
-            // Cut #3 (32k, cumulative 53,248 >= 28,672) evicts circular thought and stays at 32,768 for evicted retry #1 (stalled=0);
-            // Cut #4 (32k) stays at 32,768 (stalled=1, evicted retry #2); Cut #5 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
+            // Cut #1 (4k) steps 4,096 -> 8,192 keeping reasoning (stalled=0);
+            // Cut #2 (8k, cumulative 12,288 < 28,672) steps 8,192 -> 16,384 keeping reasoning (stalled=0);
+            // Cut #3 (16k, cumulative 28,672 >= 28,672) evicts circular thought and steps 16,384 -> 32,768 (stalled=0);
+            // Cut #4 (32k) stays at 32,768 (stalled=1); Cut #5 (32k) hits stalled=2 (MAX_THOUGHT_LOOP_STALLS);
             // any uncut reply immediately snaps raise & base_raise back to 0 (4,096).
             let mut cs = CutState::default();
             assert!(
@@ -2328,32 +2213,32 @@ mod tests {
             cs.cuts = 1;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
-                Some(2),
-                "cut #1 jumps immediately 4,096 -> 16,384"
+                Some(1),
+                "cut #1 steps 4,096 -> 8,192"
             );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (8_192, 0));
             assert!(
-                !cs.note_thought_cut(true, 16_384, ep.reply_ceiling),
-                "cut #2 (20,480 < 28,672) keeps reasoning"
+                !cs.note_thought_cut(true, 8_192, ep.reply_ceiling),
+                "cut #2 (12,288 < 28,672) keeps reasoning"
             );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (20_480, 0));
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (12_288, 0));
             cs.cuts = 2;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
-                Some(3),
-                "cut #2 escalates 16,384 -> 32,768"
+                Some(2),
+                "cut #2 steps 8,192 -> 16,384"
             );
-            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
+            assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
             assert!(
-                cs.note_thought_cut(true, 32_768, ep.reply_ceiling),
-                "cut #3 (53,248 >= 28,672) evicts circular thought"
+                cs.note_thought_cut(true, 16_384, ep.reply_ceiling),
+                "cut #3 (28,672 >= 28,672) evicts circular thought"
             );
-            assert_eq!((cs.thought_tokens, cs.thought_evictions), (53_248, 1));
+            assert_eq!((cs.thought_tokens, cs.thought_evictions), (28_672, 1));
             cs.cuts = 3;
             assert_eq!(
                 cs.advance(&ep, 1_000, true, true, false, true),
-                None,
-                "cut #3 stays capped at 32,768 for evicted retry #1"
+                Some(3),
+                "cut #3 steps 16,384 -> 32,768 for evicted retry #1"
             );
             assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
             assert!(
@@ -2416,25 +2301,32 @@ mod tests {
                 clamp_cs.raise, 3,
                 "switching to kept pure thought clamps saved raise to 32,768"
             );
-            // Unkept pure-thought cuts jump 4k -> 16k on cut #1, 16k -> 32k on cut #2, and stay capped at 32k.
+            // Unkept pure-thought cuts step 4k -> 8k -> 16k -> 32k and stay capped at 32k.
             let mut unkept = CutState {
                 cuts: 1,
                 ..Default::default()
             };
             assert_eq!(
                 unkept.advance(&ep, 1_000, true, true, false, false),
-                Some(2),
-                "unkept cut #1 jumps 4,096 -> 16,384"
+                Some(1),
+                "unkept cut #1 steps 4,096 -> 8,192"
             );
-            assert_eq!(ep.raised_limit(1_000, unkept.raise), 16_384);
+            assert_eq!(ep.raised_limit(1_000, unkept.raise), 8_192);
             unkept.cuts = 2;
             assert_eq!(
                 unkept.advance(&ep, 1_000, true, true, false, false),
+                Some(2),
+                "unkept cut #2 steps 8,192 -> 16,384"
+            );
+            assert_eq!(ep.raised_limit(1_000, unkept.raise), 16_384);
+            unkept.cuts = 3;
+            assert_eq!(
+                unkept.advance(&ep, 1_000, true, true, false, false),
                 Some(3),
-                "unkept cut #2 steps 16,384 -> 32,768"
+                "unkept cut #3 steps 16,384 -> 32,768"
             );
             assert_eq!(ep.raised_limit(1_000, unkept.raise), 32_768);
-            unkept.cuts = 3;
+            unkept.cuts = 4;
             assert_eq!(
                 unkept.advance(&ep, 1_000, true, true, false, false),
                 None,
@@ -2592,18 +2484,18 @@ mod tests {
             let mut ucs = CutState::default();
             assert!(!ucs.note_thought_cut(true, 4_096, unval.reply_ceiling));
             ucs.cuts = 1;
+            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(1));
+            assert_eq!(unval.raised_limit(1_000, ucs.raise), 8_192);
+            assert!(!ucs.note_thought_cut(true, 8_192, unval.reply_ceiling));
+            ucs.cuts = 2;
             assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(2));
             assert_eq!(unval.raised_limit(1_000, ucs.raise), 16_384);
-            assert!(!ucs.note_thought_cut(true, 16_384, unval.reply_ceiling));
-            ucs.cuts = 2;
-            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(3));
-            assert_eq!(unval.raised_limit(1_000, ucs.raise), 32_768);
             assert!(
-                ucs.note_thought_cut(true, 32_768, unval.reply_ceiling),
-                "53,248 >= 28,672 evicts"
+                ucs.note_thought_cut(true, 16_384, unval.reply_ceiling),
+                "28,672 >= 28,672 evicts"
             );
             ucs.cuts = 3;
-            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), None);
+            assert_eq!(ucs.advance(&unval, 1_000, true, true, false, true), Some(3));
             assert_eq!(
                 (unval.raised_limit(1_000, ucs.raise), ucs.stalled),
                 (32_768, 0)
@@ -3042,7 +2934,7 @@ mod tests {
     }
 
     #[test]
-    fn soft_checkpoint_4k_pure_thought_jumps_to_16k_then_32k_evicts_and_snaps_back() {
+    fn soft_checkpoint_4k_pure_thought_steps_8k_16k_32k_evicts_and_snaps_back() {
         let dir = std::env::temp_dir().join(format!("omx-cut-escalate-{}", uuid::Uuid::new_v4()));
         write_providers(
             &dir,
@@ -3061,18 +2953,18 @@ mod tests {
         assert_eq!((ep.max_tokens, ep.reply_room), (4_096, 16_384));
         assert!(ep.keeps_base_ask());
         let mut cs = CutState::default();
-        // Cut #1 jumps immediately 4,096 -> 16,384; Cut #2 steps 16,384 -> 32,768; Cut #3 evicts at 53,248 >= 28,672.
+        // Cut #1 steps 4,096 -> 8,192; Cut #2 steps 8,192 -> 16,384; Cut #3 evicts at 28,672 >= 28,672 and steps -> 32,768.
         assert!(!cs.note_thought_cut(true, 4_096, ep.reply_ceiling));
         cs.cuts = 1;
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(1));
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (8_192, 0));
+        assert!(!cs.note_thought_cut(true, 8_192, ep.reply_ceiling));
+        cs.cuts = 2;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(2));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (16_384, 0));
-        assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
-        cs.cuts = 2;
-        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(3));
-        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
-        assert!(cs.note_thought_cut(true, 32_768, ep.reply_ceiling));
+        assert!(cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
         cs.cuts = 3;
-        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
+        assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(3));
         assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 0));
         // Even if base_raise had been bumped, on_uncut(keeps_base_ask()) always snaps back to 4,096.
         cs.base_raise = 2;

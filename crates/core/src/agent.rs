@@ -1311,12 +1311,11 @@ async fn run_loop(
                 factor,
             );
             cs.cuts += usize::from(capped);
-            let up = crate::notes::advance_cut_ladder(
-                &mut cs,
+            let up = cs.advance(
                 &endpoint,
                 next,
                 capped,
-                kind,
+                kind == crate::notes::CutKind::Thought,
                 no_room,
                 cut_thought,
             );
@@ -1346,7 +1345,7 @@ async fn run_loop(
                     kept,
                     thought_loop,
                 );
-                if capped {
+                if capped && kind == crate::notes::CutKind::Thought {
                     closing.note_cut_recovery();
                 }
                 save_note(core, session_id, guard.messages(), note).await;
@@ -1914,7 +1913,7 @@ async fn run_loop(
                 append_and_emit_note(core, session_id, guard.messages(), &hint);
             }
             epoch.observe_round(guard.messages(), factor, &estimate);
-        } else if capped {
+        } else if capped && kind == crate::notes::CutKind::Thought {
             closing.note_cut_recovery();
         }
         let paced = settings

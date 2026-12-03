@@ -1031,12 +1031,11 @@ enum CdTarget {
 
 fn classify_cd_stage(stage: &str) -> Option<CdTarget> {
     let tokens = stage_command_tokens(stage);
-    let (base, args) = stage_cmd_and_args(&tokens);
-    if base == "popd" {
-        return Some(CdTarget::Other);
-    }
-    if !matches!(base, "cd" | "pushd") {
-        return None;
+    let (&first, args) = tokens.split_first()?;
+    if !matches!(first, "cd" | "pushd") {
+        let (sliced, _) = stage_cmd_and_args(&tokens);
+        return (first == "popd" || matches!(sliced, "cd" | "pushd" | "popd"))
+            .then_some(CdTarget::Other);
     }
     let mut target: Option<&str> = None;
     let mut end_opts = false;
@@ -1045,11 +1044,18 @@ fn classify_cd_stage(stage: &str) -> Option<CdTarget> {
             end_opts = true;
             continue;
         }
+        if first == "pushd" && a.starts_with('+') {
+            return Some(CdTarget::Other);
+        }
         if !end_opts && a == "-" {
             return Some(CdTarget::Other);
         }
         if !end_opts && a.starts_with('-') {
-            if !a[1..].bytes().all(|b| matches!(b, b'L' | b'P' | b'e' | b'@')) {
+            if first == "pushd"
+                || !a[1..]
+                    .bytes()
+                    .all(|b| matches!(b, b'L' | b'P' | b'e' | b'@'))
+            {
                 return Some(CdTarget::Other);
             }
             continue;
@@ -1144,50 +1150,109 @@ fn has_workspace_mutation_with_cwd(stripped: &str) -> bool {
     let mut temp_unconditional = false;
     let mut errexit = false;
     let mut dummy_pipefail = false;
-    let mut subshell_stack: Vec<(bool, bool)> = Vec::new();
+    let mut cdpath_set = false;
+    let mut control_depth: usize = 0;
+    let mut subshell_stack: Vec<(bool, bool, bool, usize)> = Vec::new();
     let mut prev_sep: Option<ShellSep> = None;
 
     for (stage, sep_after) in split_shell_ops(stripped) {
         if !stage.is_empty() {
+            let tokens = stage_command_tokens(stage);
+            let mut saw_control = false;
+            let mut kw_idx = 0;
+            while kw_idx < tokens.len() {
+                match tokens[kw_idx] {
+                    "!" => kw_idx += 1,
+                    "if" | "for" | "while" | "until" | "case" | "select" | "{" => {
+                        control_depth += 1;
+                        saw_control = true;
+                        kw_idx += 1;
+                    }
+                    "fi" | "done" | "esac" | "}" => {
+                        control_depth = control_depth.saturating_sub(1);
+                        saw_control = true;
+                        kw_idx += 1;
+                    }
+                    "then" | "else" | "elif" | "do" | "function" => {
+                        saw_control = true;
+                        kw_idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let (base, args) = stage_cmd_and_args(&tokens[kw_idx..]);
+            let opaque_builtin = matches!(base, "builtin" | "eval" | "source" | ".");
+            if saw_control || opaque_builtin {
+                in_temp_dir = false;
+                temp_unconditional = false;
+                if opaque_builtin {
+                    errexit = false;
+                }
+            }
+            if tokens.iter().any(|t| t.starts_with("CDPATH=")) {
+                cdpath_set = true;
+            }
             if is_stage_mutating_in_cwd(stage, in_temp_dir) {
                 return true;
             }
             let in_pipe = matches!(prev_sep, Some(ShellSep::Pipe))
                 || matches!(sep_after, Some(ShellSep::Pipe));
-            if !in_pipe && !matches!(prev_sep, Some(ShellSep::Or)) {
-                let tokens = stage_command_tokens(stage);
-                let (base, args) = stage_cmd_and_args(&tokens);
-                if base == "set" {
-                    apply_set_options(args, &mut errexit, &mut dummy_pipefail);
-                } else if let Some(cd_target) = classify_cd_stage(stage) {
-                    let guarded = matches!(sep_after, Some(ShellSep::And))
-                        || (errexit && matches!(sep_after, Some(ShellSep::Semi | ShellSep::Newline)));
-                    let unconditional_ok = errexit
-                        || matches!(sep_after, Some(ShellSep::Semi | ShellSep::Newline))
-                            && matches!(cd_target, CdTarget::SafeTempRoot);
-                    apply_cd_target(
-                        cd_target,
-                        &mut in_temp_dir,
-                        &mut temp_unconditional,
-                        guarded,
-                        unconditional_ok,
-                    );
+            let prev_cond = matches!(prev_sep, Some(ShellSep::And | ShellSep::Or));
+            let sep_cond = matches!(sep_after, Some(ShellSep::And | ShellSep::Or));
+            let unconditional_stage = control_depth == 0 && !saw_control && !prev_cond;
+            if base == "set" {
+                let mut next_errexit = errexit;
+                apply_set_options(args, &mut next_errexit, &mut dummy_pipefail);
+                if !next_errexit {
+                    errexit = false;
+                } else if !in_pipe && unconditional_stage && tokens.first() == Some(&"set") {
+                    errexit = true;
+                }
+            } else if !in_pipe && !matches!(prev_sep, Some(ShellSep::Or)) {
+                if let Some(mut cd_target) = classify_cd_stage(stage) {
+                    if cdpath_set && cd_target == CdTarget::RelativeInTemp {
+                        cd_target = CdTarget::Other;
+                    }
+                    if control_depth > 0 || saw_control {
+                        in_temp_dir = false;
+                        temp_unconditional = false;
+                    } else {
+                        let guarded = matches!(sep_after, Some(ShellSep::And))
+                            || (errexit
+                                && unconditional_stage
+                                && matches!(sep_after, Some(ShellSep::Semi | ShellSep::Newline)));
+                        let unconditional_ok = unconditional_stage
+                            && !sep_cond
+                            && (errexit || matches!(cd_target, CdTarget::SafeTempRoot));
+                        apply_cd_target(
+                            cd_target,
+                            &mut in_temp_dir,
+                            &mut temp_unconditional,
+                            guarded,
+                            unconditional_ok,
+                        );
+                    }
                 }
             }
         }
         match sep_after {
             Some(ShellSep::And | ShellSep::Pipe) | None => {}
             Some(ShellSep::Semi | ShellSep::Newline) => {
-                if !errexit && !temp_unconditional {
+                if !temp_unconditional {
                     in_temp_dir = false;
                 }
             }
             Some(ShellSep::LParen) => {
-                subshell_stack.push((in_temp_dir, temp_unconditional));
+                subshell_stack.push((in_temp_dir, temp_unconditional, errexit, control_depth));
             }
             Some(ShellSep::RParen) => {
-                (in_temp_dir, temp_unconditional) =
-                    subshell_stack.pop().unwrap_or((false, false));
+                if subshell_stack.last().is_some_and(|s| s.3 == control_depth) {
+                    let (t, u, e, _) = subshell_stack.pop().unwrap();
+                    (in_temp_dir, temp_unconditional, errexit) = (t, u, e);
+                } else {
+                    in_temp_dir = false;
+                    temp_unconditional = false;
+                }
             }
             Some(ShellSep::Or | ShellSep::Bg) => {
                 in_temp_dir = false;
@@ -1228,7 +1293,7 @@ fn unwrap_exec_wrappers<'a>(mut slice: &'a [&'a str]) -> &'a [&'a str] {
             "time" => slice = skip_leading_opts(rest, &["-f", "--format", "-o", "--output"]),
             "nice" => slice = skip_leading_opts(rest, &["-n", "--adjustment"]),
             "stdbuf" => slice = skip_leading_opts(rest, &["-i", "-o", "-e"]),
-            "timeout" => {
+            "timeout" | "gtimeout" => {
                 let after = skip_leading_opts(rest, &["-k", "--kill-after", "-s", "--signal"]);
                 slice = after.get(1..).unwrap_or(&[]);
             }
@@ -1620,7 +1685,7 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
     let mut temp_unconditional = false;
 
     for (line_idx, line) in lines.iter().enumerate() {
-        if !errexit && !temp_unconditional {
+        if !temp_unconditional {
             in_temp_dir = false;
         }
         let is_last_line = line_idx + 1 == lines.len();
@@ -1705,12 +1770,13 @@ fn analyze_bash_command(cmd: &str) -> BashEffect {
                 if let Some(cd_target) = classify_cd_stage(stages[0]) {
                     let has_more_and = seg_idx + 1 < segs.len();
                     let guarded = has_more_and || errexit;
+                    let unconditional_ok = errexit && !has_more_and && seg_idx == 0;
                     apply_cd_target(
                         cd_target,
                         &mut in_temp_dir,
                         &mut temp_unconditional,
                         guarded,
-                        errexit,
+                        unconditional_ok,
                     );
                 }
             } else if pipefail {
@@ -5116,6 +5182,25 @@ mod tests {
             "cd /tmp || cat > workspace.txt",
             "cd /tmp && rm -rf .",
             "cd /tmp && rm -rf ../app",
+            // All 8+ P0 #2 `cd /tmp` workspace-mutation bypass payloads MUST be detected!
+            "! cd /tmp/nonexistent && cat > evil.txt",
+            "env cd /tmp && cat > evil.txt",
+            "sudo cd /tmp && cat > evil.txt",
+            "cd /tmp && CDPATH=/workspace cd sub && cat > evil.txt",
+            "CDPATH=/workspace; cd /tmp && cd sub && cat > evil.txt",
+            "pushd /tmp && pushd +1 && cat > evil.txt",
+            "pushd -n /tmp && cat > evil.txt",
+            "cd /tmp && builtin cd /workspace && cat > evil.txt",
+            "cd /tmp; { cd /workspace; }; cat > evil.txt",
+            "cd /tmp; eval 'cd /workspace'; cat > evil.txt",
+            "cd /tmp; source /tmp/switch.sh; cat > evil.txt",
+            "cd /tmp; . /tmp/switch.sh; cat > evil.txt",
+            "false && cd /tmp; cat > evil.txt",
+            "if false; then\ncd /tmp\nfi\ncat > evil.txt",
+            "case x in y) cd /tmp;; esac; cat > evil.txt",
+            "false && set -e; cd /tmp/nonexistent; cat > evil.txt",
+            "(set -e); cd /tmp/nonexistent; cat > evil.txt",
+            "set -e\ncd /tmp/nonexistent && true\ncat > evil.txt",
         ] {
             assert!(
                 is_mutating_bash(mutating),
@@ -5213,6 +5298,7 @@ mod tests {
             "/tmp/openmax-scratch/run_check",
             "uv run python /tmp/openmax-scratch/verify.py",
             "timeout 30 python3 /tmp/check.py",
+            "gtimeout 30 python3 /tmp/check.py",
         ] {
             let log = ev_lines(&[
                 json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "app.py"}}),

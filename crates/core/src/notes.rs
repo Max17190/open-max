@@ -352,6 +352,7 @@ enum ShellOp {
     Semi,
     Newline,
     CaseSemi,
+    Bg,
 }
 fn ws_digest(s: &str) -> [u8; 32] {
     let norm: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -361,34 +362,23 @@ fn ws_digest(s: &str) -> [u8; 32] {
 }
 fn parse_heredoc_delim(cmd: &str, start: usize) -> (String, bool, usize) {
     let b = cmd.as_bytes();
-    let mut j = start;
-    let strip_tabs = b.get(j) == Some(&b'-');
-    if strip_tabs { j += 1; }
+    let strip = b.get(start) == Some(&b'-');
+    let mut j = start + usize::from(strip);
     while matches!(b.get(j), Some(b' ' | b'\t')) { j += 1; }
-    let mut delim = String::new();
-    while j < b.len() {
-        let c = b[j];
-        if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')') {
+    let (mut delim, mut q) = (Vec::new(), 0u8);
+    while let Some(&c) = b.get(j) {
+        if q == 0 && matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')') {
             break;
         }
-        if c == b'\'' || c == b'"' {
-            let q = c;
-            j += 1;
-            while j < b.len() && b[j] != q {
-                if q == b'"' && b[j] == b'\\' && j + 1 < b.len() { j += 1; }
-                let ch = cmd[j..].chars().next().unwrap();
-                delim.push(ch);
-                j += ch.len_utf8();
-            }
-            if j < b.len() { j += 1; }
+        if (q == 0 && matches!(c, b'\'' | b'"')) || (q != 0 && c == q) {
+            q = if q == 0 { c } else { 0 };
         } else {
-            if c == b'\\' && j + 1 < b.len() { j += 1; }
-            let ch = cmd[j..].chars().next().unwrap();
-            delim.push(ch);
-            j += ch.len_utf8();
+            if q != b'\'' && c == b'\\' && j + 1 < b.len() { j += 1; }
+            delim.push(b[j]);
         }
+        j += 1;
     }
-    (delim, strip_tabs, j)
+    (String::from_utf8_lossy(&delim).into_owned(), strip, j)
 }
 fn drain_heredocs(cmd: &str, i: &mut usize, heredocs: &mut VecDeque<(String, bool)>) {
     let b = cmd.as_bytes();
@@ -397,7 +387,7 @@ fn drain_heredocs(cmd: &str, i: &mut usize, heredocs: &mut VecDeque<(String, boo
             let ls = *i;
             while *i < b.len() && b[*i] != b'\n' { *i += 1; }
             let mut line = cmd[ls..*i].strip_suffix('\r').unwrap_or(&cmd[ls..*i]);
-            if *i < b.len() { *i += 1; }
+            *i += usize::from(*i < b.len());
             if strip { line = line.trim_start_matches('\t'); }
             if line == delim { break; }
         }
@@ -406,19 +396,18 @@ fn drain_heredocs(cmd: &str, i: &mut usize, heredocs: &mut VecDeque<(String, boo
 fn split_shell_segments(cmd: &str) -> Vec<(&str, ShellOp)> {
     let b = cmd.as_bytes();
     let (mut segs, mut heredocs) = (Vec::new(), VecDeque::<(String, bool)>::new());
-    let (mut i, mut start, mut in_sq, mut in_dq) = (0usize, 0usize, false, false);
+    let (mut i, mut start, mut q) = (0usize, 0usize, 0u8);
     while i < b.len() {
         let c = b[i];
-        if in_sq || in_dq {
-            if in_dq && c == b'\\' && i + 1 < b.len() { i += 2; continue; }
-            if (in_sq && c == b'\'') || (in_dq && c == b'"') { (in_sq, in_dq) = (false, false); }
+        if q != 0 {
+            if q == b'"' && c == b'\\' && i + 1 < b.len() { i += 2; continue; }
+            if c == q { q = 0; }
             i += 1;
             continue;
         }
         match c {
             b'\\' => i += 1 + usize::from(i + 1 < b.len()),
-            b'\'' => { in_sq = true; i += 1; }
-            b'"' => { in_dq = true; i += 1; }
+            b'\'' | b'"' => { q = c; i += 1; }
             b'#' if i == start || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(') => {
                 let seg = &cmd[start..i];
                 while i < b.len() && b[i] != b'\n' { i += 1; }
@@ -433,20 +422,23 @@ fn split_shell_segments(cmd: &str) -> Vec<(&str, ShellOp)> {
                 i = next;
             }
             b'<' if b.get(i + 1) == Some(&b'<') => i += 3,
-            b'|' | b';' => {
+            b'|' if i > 0 && b[i - 1] == b'>' => i += 1,
+            b'&' if matches!(b.get(i.wrapping_sub(1)), Some(b'>' | b'<')) || b.get(i + 1) == Some(&b'>') => i += 1,
+            b'|' | b';' | b'&' => {
                 let (op, adv) = match (c, b.get(i + 1), b.get(i + 2)) {
                     (b'|', Some(b'|'), _) => (ShellOp::Or, 2),
                     (b'|', Some(b'&'), _) => (ShellOp::Pipe, 2),
                     (b'|', _, _) => (ShellOp::Pipe, 1),
                     (b';', Some(b';'), Some(b'&')) => (ShellOp::CaseSemi, 3),
                     (b';', Some(b';' | b'&'), _) => (ShellOp::CaseSemi, 2),
-                    _ => (ShellOp::Semi, 1),
+                    (b';', _, _) => (ShellOp::Semi, 1),
+                    (b'&', Some(b'&'), _) => (ShellOp::And, 2),
+                    _ => (ShellOp::Bg, 1),
                 };
                 segs.push((&cmd[start..i], op));
                 i += adv;
                 start = i;
             }
-            b'&' if b.get(i + 1) == Some(&b'&') => { segs.push((&cmd[start..i], ShellOp::And)); i += 2; start = i; }
             b'\n' => { segs.push((&cmd[start..i], ShellOp::Newline)); i += 1; drain_heredocs(cmd, &mut i, &mut heredocs); start = i; }
             _ => i += 1,
         }
@@ -461,10 +453,15 @@ fn update_shell_opts(seg: &str, pipefail: &mut bool, errexit: &mut bool) {
     for w in ws {
         if let Some(val) = opt_val.take() {
             if w == "pipefail" { *pipefail = val; } else if w == "errexit" { *errexit = val; }
-        } else if matches!(w.as_bytes().first(), Some(b'-' | b'+')) && w != "--" && w.len() > 1 {
-            let val = w.starts_with('-');
-            if w.contains('e') { *errexit = val; }
-            if w.ends_with('o') { opt_val = Some(val); }
+        } else if matches!(w, "--" | "-") {
+            break;
+        } else if let Some((val, fl)) = w.strip_prefix('-').map(|f| (true, f)).or_else(|| w.strip_prefix('+').map(|f| (false, f))) {
+            if let Some((pre, opt)) = fl.split_once('o') {
+                if pre.contains('e') { *errexit = val; }
+                match opt { "" => opt_val = Some(val), "pipefail" => *pipefail = val, "errexit" => *errexit = val, _ => {} }
+            } else if fl.contains('e') {
+                *errexit = val;
+            }
         }
     }
 }
@@ -486,8 +483,14 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
         let seg = raw.trim();
         update_shell_opts(seg, &mut pipefail, &mut errexit);
         match op {
-            ShellOp::Pipe if !pipefail => return true,
-            ShellOp::Semi if !errexit && !seg.is_empty() && !is_setup_segment(seg) => {
+            ShellOp::Bg => return true,
+            ShellOp::Pipe if !pipefail => {
+                let b = seg.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("");
+                if seg.contains('<') || !matches!(b, "echo" | "printf") { return true; }
+            }
+            ShellOp::Semi | ShellOp::Newline
+                if !errexit && !seg.is_empty() && !is_setup_segment(seg) && !matches!(seg, "then" | "do" | "else" | "{") =>
+            {
                 if let Some((next_raw, _)) = segs[idx + 1..].iter().find(|(s, _)| !s.trim().is_empty()) {
                     let first = next_raw.split_whitespace().next().unwrap_or("");
                     if !matches!(first, "then" | "do" | "else" | "elif" | "fi" | "done" | "esac" | "}" | ")") {
@@ -502,13 +505,16 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
                     if matches!(w, "builtin" | "command") { w = ws.next().unwrap_or(""); }
                     let w = w.trim_start_matches('(').trim_end_matches(')');
                     let w = w.rsplit('/').next().unwrap_or(w);
-                    if matches!(w, "true" | ":") {
-                        let followed_by_real = *rhs_op == ShellOp::And
+                    if w == "exit" && ws.next().map(|a| a.trim_end_matches(')')) == Some("0") {
+                        return true;
+                    }
+                    if matches!(w, "true" | ":" | "echo" | "printf") {
+                        let followed = *rhs_op == ShellOp::And
                             && segs[idx + 2..].iter().any(|(s, _)| {
                                 let t = s.trim();
                                 !t.is_empty() && !crate::compaction::is_trivial_inspect_bash(t)
                             });
-                        if !followed_by_real { return true; }
+                        if !followed { return true; }
                     }
                 }
             }
@@ -518,22 +524,25 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     false
 }
 pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
-    const PREFIXES: [&str; 6] = [
-        "Traceback (most recent call last):",
-        "AssertionError:",
-        "NameError:",
-        "SyntaxError:",
-        "ImportError:",
-        "ModuleNotFoundError:",
-    ];
+    let last = output.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let pass = last == "OK"
+        || last.starts_with("OK (")
+        || (last.contains("test result: ok.") && last.contains("0 failed"))
+        || (last.split_once(" passed").is_some_and(|(p, _)| p.ends_with(|c: char| c.is_ascii_digit()))
+            && !last.contains(" failed")
+            && !last.contains(" error"));
+    if pass && !output.contains("test result: FAILED") { return false; }
+    const PY: &str = "AssertionError|NameError|SyntaxError|ImportError|ModuleNotFoundError";
     output.lines().any(|raw| {
-        let line = raw.trim_start();
-        let trimmed = line.trim_end();
-        PREFIXES.iter().any(|m| line.starts_with(m))
-            || matches!(trimmed, "AssertionError" | "NameError" | "SyntaxError" | "ImportError" | "ModuleNotFoundError")
-            || line.starts_with("Segmentation fault")
-            || line.contains(" Segmentation fault")
-            || line.contains(": Segmentation fault")
+        let line = raw.trim();
+        line.starts_with("Traceback (most recent call last):")
+            || PY.split('|').any(|e| line.strip_prefix(e).is_some_and(|r| r.is_empty() || r.starts_with(':')))
+            || line.split_once("Segmentation fault").is_some_and(|(pre, post)| {
+                pre.is_empty()
+                    || pre.ends_with(": ")
+                    || post.contains("(core dumped)")
+                    || pre.trim_end().rsplit_once(": ").is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            })
     })
 }
 fn looks_incomplete_reply(reply: &str) -> bool {
@@ -625,10 +634,19 @@ impl<'a> ClosingCheck<'a> {
         self.st.bash_fail_nudged = false;
     }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &serde_json::Value) -> Opt<&'static str> {
-        if name != "bash" || self.st.bash_fail_streak < 6 { return None; }
+        if name != "bash"
+            || self.st.bash_fail_streak < 6
+            || self.st.daemons.iter().any(|d| proc_watch::alive_start(d.0) == Some(d.1))
+        {
+            return None;
+        }
         let (prev_cmd, _) = self.st.bash_fail_sig?;
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
-        (!cmd.trim().is_empty() && ws_digest(&cmd) == prev_cmd).then_some(BASH_LOOP_BLOCK_NOTE)
+        let polling = cmd
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .any(|w| w == "sleep");
+        (!cmd.trim().is_empty() && !polling && ws_digest(&cmd) == prev_cmd)
+            .then_some(BASH_LOOP_BLOCK_NOTE)
     }
     pub(crate) fn take_loop_hint(&mut self) -> Opt<String> {
         if self.st.bash_fail_streak >= 3 && !self.st.bash_fail_nudged {
@@ -815,7 +833,7 @@ impl<'a> ClosingCheck<'a> {
         let zero_edit_due = !self.st.asked_zero_edit
             && self.st.executed_rounds >= 5
             && self.st.mutated.is_empty()
-            && (cut_rec || looks_incomplete_reply(reply))
+            && ((cut_rec && reply.trim().len() < 400) || looks_incomplete_reply(reply))
             && !self.has_workspace_changes();
         let s = &mut self.st;
         let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
@@ -833,12 +851,10 @@ impl<'a> ClosingCheck<'a> {
             None
         };
         let note = note.or_else(|| {
-            if zero_edit_due {
+            zero_edit_due.then(|| {
                 s.asked_zero_edit = true;
-                Some(ZERO_EDIT_STOP_NOTE.into())
-            } else {
-                None
-            }
+                ZERO_EDIT_STOP_NOTE.into()
+            })
         });
         if note.is_some() {
             (s.asked_cycle, s.asked_failure, s.asked_daemon) = (Some(s.edit_cycle), true, true);
@@ -1027,15 +1043,11 @@ pub(crate) fn malformed_args_snippet(raw: &str, err: Opt<&serde_json::Error>) ->
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CutKind {
     Thought,
-    PartialCall,
     Text,
     Lost,
     Unseen,
 }
 pub(crate) fn cut_kind(max: usize, r: &crate::client::CompletionResult) -> CutKind {
-    if !r.tool_calls.is_empty() && !r.calls_complete {
-        return CutKind::PartialCall;
-    }
     let a = r.reasoning_content.as_deref().unwrap_or("");
     let b = r.reasoning.as_deref().unwrap_or("");
     let th = if b.len() > a.len() { b } else { a };
@@ -1101,10 +1113,6 @@ fn written_call_note(valid: bool) -> String {
 }
 pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: OU, kept: bool) -> String {
     let b = match kind {
-        CutKind::PartialCall => {
-            let t = room.map_or_else(|| format!(". {SPLIT_ADVICE}"), |r| format!(". The next reply alone may be up to {r} tokens: send that call again now, whole."));
-            format!("while writing a tool call, so its arguments were cut off{t}")
-        }
         CutKind::Lost => {
             let t = room.map_or_else(|| format!(", and written again whole it will be cut the same way. {SPLIT_ADVICE}"), |r| format!(". The next reply alone may be up to {r} tokens: send that call again now, whole."));
             format!("while writing something that did not arrive here, most likely one tool call larger than the limit; nothing of it ran{t}")
@@ -1131,21 +1139,6 @@ pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: OU, kept: bool) ->
 pub(crate) fn thought_loop_note(max: usize) -> String {
     const ACT: &str = "run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now.";
     format!("[reply cut: reasoning hit max_tokens ({max}) repeatedly without emitting a tool call, so the circular thought was not retained. Immediately {ACT}]")
-}
-pub(crate) fn advance_cut_ladder(
-    cs: &mut crate::providers::CutState, ep: &crate::providers::ActiveEndpoint, prompt: usize,
-    capped: bool, kind: CutKind, no_room: bool, cut_thought: bool,
-) -> Option<u32> {
-    let thought = kind == CutKind::Thought;
-    if capped && thought && ep.keeps_base_ask() && !no_room && cs.raise == 0 {
-        let cap = ep.max_tokens.saturating_mul(8).min(32_768).min(ep.reply_ceiling);
-        let step = ep.raised_limit(prompt, 1);
-        if step > ep.raised_limit(prompt, 0) && step <= cap {
-            cs.raise = 1;
-            return Some(1);
-        }
-    }
-    cs.advance(ep, prompt, capped, thought, no_room, cut_thought)
 }
 pub(crate) fn continuation_note(cap: bool, ask: &mut bool, lim: usize, k: CutKind, r: OU, kept: bool, lp: bool) -> String {
     if cap && lp && k == CutKind::Thought {
@@ -1466,22 +1459,11 @@ mod tests {
             let roomy = reply_cut_note(4_096, kind, Some(16_384), true);
             match kind {
                 CutKind::Thought => assert_eq!(roomy, before, "{case}"),
-                CutKind::PartialCall => assert!(roomy.contains("The next reply alone may be up to 16384 tokens") && roomy.ends_with("again now, whole.]"), "{case}: {roomy}"),
                 CutKind::Text => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) while writing text. The next reply alone may be up to 16384 tokens: continue the text from exactly where it stopped, without repeating any of it.]", "{case}"),
                 CutKind::Lost | CutKind::Unseen => assert!(roomy.contains("The next reply alone may be up to 16384 tokens") && roomy.ends_with("again now, whole.]") && !roomy.contains("in parts"), "{case}: {roomy}"),
             }
             assert_eq!(kind == CutKind::Text, want == "text", "{case}");
         }
-        // Partial tool call with incomplete JSON classifies as CutKind::PartialCall.
-        let partial_call = CompletionResult {
-            tool_calls: vec![call()],
-            calls_complete: false,
-            finish_reason: "length".into(),
-            ..Default::default()
-        };
-        assert_eq!(cut_kind(4_096, &partial_call), CutKind::PartialCall);
-        assert!(reply_cut_note(4_096, CutKind::PartialCall, Some(16_384), true).contains("16384 tokens"));
-        assert!(reply_cut_note(4_096, CutKind::PartialCall, None, true).contains(SPLIT_ADVICE));
         assert_eq!(
             reply_cut_note(16_384, CutKind::Thought, Some(32_768), false),
             "[reply cut: it reached max_tokens (16384) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]"
@@ -2647,8 +2629,20 @@ mod tests {
             "python3 test.py || true",
             "python3 test.py || :",
             "python3 test.py || true && echo ok",
+            "python3 test.py || echo failed",
+            "python3 test.py || printf 'failed\\n'",
+            "python3 test.py || exit 0",
+            "python3 test.py || (exit 0)",
             "set +o pipefail; pytest | tail -1",
             "python3 - <<'EOF' | tail -1\nprint(1)\nEOF",
+            "pytest tests/\necho done",
+            "pytest &",
+            "pytest & echo done",
+            "set -- -e; pytest; echo done",
+            "set -opipefail; pytest; echo done",
+            "echo 'hi' < missing.txt | python3 solve.py",
+            "echo 'input' | python3 solve.py | tail -1",
+            "python3 - <<'EOF'\nassert False\nEOF\necho done",
         ] {
             assert!(is_masked_verify_cmd(masked), "expected masked: {masked}");
         }
@@ -2656,9 +2650,12 @@ mod tests {
             "pytest -q",
             "cargo test --workspace",
             "set -o pipefail; python3 convert_masks.py | tail -1",
+            "set -opipefail; python3 convert_masks.py | tail -1",
             "set -euo pipefail; python3 convert_masks.py | tail -1; echo done",
             "set -e; pytest; echo done",
+            "set -e\npytest tests/\necho done",
             "export FOO=1; pytest -q",
+            "export FOO=1\npytest -q",
             "FOO=1 BAR=2; pytest -q",
             "python3 -c 'import sys; assert 1 == 1'",
             r#"python3 -c "import sys; print('a | b')""#,
@@ -2667,10 +2664,20 @@ mod tests {
             "grep -q foo <<< 'a | b; c'",
             "find . -name '*.py' -exec python3 -m py_compile {} \\;",
             "if grep -q ok out.txt; then echo pass; fi",
+            "if grep -q ok out.txt\nthen\n  echo pass\nfi",
+            "for x in a b; do\n  pytest \"$x\"\ndone",
+            "{\n  pytest -q\n}",
             "pytest -q || exit 1",
+            "pytest -q || exit",
+            "pytest -q >| /tmp/out.log",
+            "pytest -q 2>&1",
+            "pytest -q &>/tmp/out.log",
+            "echo \"input\" | python3 solve.py",
+            "printf '1\\n2\\n' | python3 solve.py",
             "pkill -f server || true && pytest -q",
             "echo c > f.txt && true",
             "pytest -q; # trailing comment",
+            "pytest -q\n\n",
         ] {
             assert!(!is_masked_verify_cmd(clean), "expected clean: {clean}");
         }
@@ -2685,6 +2692,9 @@ mod tests {
             "AssertionError",
             "Segmentation fault (core dumped)",
             "bash: line 1: 4219 Segmentation fault ./a.out",
+            "sh: 1: ./a.out: Segmentation fault",
+            "Traceback (most recent call last):\nAssertionError: boom\n1 failed, 4 passed in 0.2s",
+            "Traceback (most recent call last):\nAssertionError: boom\ntest result: FAILED. 0 passed; 1 failed\ntest result: ok. 2 passed; 0 failed",
         ] {
             assert!(has_unhandled_crash_output(crash), "expected crash: {crash}");
         }
@@ -2693,6 +2703,11 @@ mod tests {
             "test errors::test_syntax_error ... ok\ntest errors::test_name_error ... ok",
             "PASSED tests/test_parser.py::test_assertion_error_handling",
             "Checking ImportError fallback paths... all green",
+            "Checking Segmentation fault handling... all green",
+            "test_segfault: expected Segmentation fault message",
+            "Traceback (most recent call last):\n  File \"app.py\", line 5\nValueError: expected\n=== 5 passed in 0.12s ===",
+            "Traceback (most recent call last):\nAssertionError: expected\ntest result: ok. 3 passed; 0 failed; 0 ignored",
+            "Traceback (most recent call last):\nNameError: expected\n----------------------------------------------------------------------\nRan 2 tests in 0.001s\n\nOK",
             "",
         ] {
             assert!(!has_unhandled_crash_output(ok_out), "expected ok output: {ok_out}");
@@ -2750,7 +2765,16 @@ mod tests {
         cc.note_cut_recovery();
         assert!(cc.note_if_due_full(12, 50, true, "Wait...", None).is_none());
 
-        // Stopping right after a reply cut with 0 edits after >=5 rounds -> fires ZERO_EDIT_STOP_NOTE ONCE!
+        // Thorough complete Q&A answer (>= 400 chars, cleanly finished) right after a thought cut -> NEVER intercepted!
+        let thorough_qa = format!(
+            "The architecture centers on `main()` in `src.rs`, which loads settings, initializes providers, validates workspace permissions, dispatches requests through the event loop, records transcripts, and flushes session state before exit. {}",
+            "Each module owns a distinct responsibility with explicit error handling and clean boundaries. ".repeat(3)
+        );
+        assert!(thorough_qa.len() >= 400);
+        cc.note_cut_recovery();
+        assert!(cc.note_if_due_full(12, 50, false, &thorough_qa, None).is_none());
+
+        // Stopping right after a thought cut with a short scratch reply (< 400 chars) and 0 edits after >=5 rounds -> fires ZERO_EDIT_STOP_NOTE ONCE!
         cc.note_cut_recovery();
         assert_eq!(
             cc.note_if_due_full(12, 50, false, "Looking at the disassembly, let me think about the next offset.", None).as_deref(),
@@ -2837,6 +2861,41 @@ mod tests {
         cc.record("bash", &args1, true, false, "exit code 1\nerr B", pre_diff);
         assert_eq!(cc.st.bash_fail_streak, 1);
         assert!(cc.bash_loop_block("bash", &args1).is_none());
+
+        // Polling with `sleep` keeps the 3x hint but is NEVER hard-blocked at 6x!
+        let poll_args = serde_json::json!({"command": "sleep 2 && curl -sf http://127.0.0.1:8080/health"});
+        let mut saw_poll_hint = false;
+        for _ in 1..=7 {
+            assert!(cc.bash_loop_block("bash", &poll_args).is_none(), "sleep polling must not be hard-blocked");
+            let pre = cc.before_bash("bash", &poll_args);
+            cc.record("bash", &poll_args, true, false, "exit code 7\n(no output)", pre);
+            if cc.take_loop_hint().as_deref().is_some_and(|h| h.contains("failed 3 times in a row")) {
+                saw_poll_hint = true;
+            }
+        }
+        assert!(saw_poll_hint, "3x non-blocking hint still fires for polling commands");
+        assert!(cc.bash_loop_block("bash", &poll_args).is_none(), "sleep polling stays unblocked past 6x");
+
+        // Non-standalone `sleep` substring (e.g. `cat sleep.txt`) is NOT exempt!
+        let not_sleep = serde_json::json!({"command": "cat sleep.txt | grep ready"});
+        for _ in 1..=6 {
+            let pre = cc.before_bash("bash", &not_sleep);
+            cc.record("bash", &not_sleep, true, false, "exit code 1", pre);
+            let _ = cc.take_loop_hint();
+        }
+        assert_eq!(cc.bash_loop_block("bash", &not_sleep), Some(BASH_LOOP_BLOCK_NOTE));
+
+        // While any tracked session daemon is alive, 6x hard block is also exempted (resumes once dead).
+        #[cfg(target_os = "linux")]
+        {
+            let self_pid = std::process::id();
+            let self_start = proc_watch::alive_start(self_pid).expect("current pid alive");
+            cc.st.daemons.push((self_pid, self_start, "server".into()));
+            assert!(cc.bash_loop_block("bash", &not_sleep).is_none(), "live session daemon exempts 6x hard block");
+            cc.st.daemons.clear();
+            cc.st.daemons.push((self_pid, self_start.wrapping_add(1), "dead-server".into()));
+            assert_eq!(cc.bash_loop_block("bash", &not_sleep), Some(BASH_LOOP_BLOCK_NOTE), "dead daemon does not exempt 6x block");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

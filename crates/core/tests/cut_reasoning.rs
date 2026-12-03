@@ -468,7 +468,7 @@ async fn soft_checkpoint_4k_thought_cuts_step_8k_16k_32k_evict_and_snap_back() {
 }
 
 /// Split recovery ladder differentiates `CutKind::Thought` (4k -> 8k -> snap back to 4k)
-/// from `CutKind::PartialCall` (4k -> 16k -> 32k -> snap back to 4k) with strictly non-sticky base ask.
+/// from partial-call cuts (4k -> 16k -> 32k -> snap back to 4k) with strictly non-sticky base ask.
 #[tokio::test]
 async fn split_cut_ladder_thought_uses_8k_while_partial_call_jumps_to_16k_and_snaps_back() {
     let thought = json!({

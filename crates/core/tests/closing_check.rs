@@ -1062,6 +1062,42 @@ async fn zero_edit_premature_stop_after_reply_cut_intercepts_once_without_false_
             .any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == ZERO_EDIT_STOP_NOTE)),
         "Q&A complete answer must never trigger ZERO_EDIT_STOP_NOTE"
     );
+
+    // Part 3: CutKind::Text cut followed by clean final text OR CutKind::Thought cut followed by
+    // thorough (>= 400 chars) complete Q&A answer must NEVER trigger ZERO_EDIT_STOP_NOTE!
+    let dir3 = std::env::temp_dir().join(format!("omx-cc-zero-textcut-{}", uuid::Uuid::new_v4()));
+    let (data3, proj3) = (dir3.join("data"), dir3.join("project"));
+    std::fs::create_dir_all(&proj3).unwrap();
+    let proj3 = proj3.canonicalize().unwrap();
+    let text_cut = json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "Section 1: ".to_string() + &"architecture detail ".repeat(140) },
+            "finish_reason": "length"
+        }],
+        "usage": { "prompt_tokens": 100, "completion_tokens": 4096 }
+    });
+    let (url3, bodies3) = recording_endpoint(vec![
+        call("b1", "bash", json!({ "command": "true" })),
+        call("b2", "bash", json!({ "command": "true" })),
+        call("b3", "bash", json!({ "command": "true" })),
+        call("b4", "bash", json!({ "command": "true" })),
+        call("b5", "bash", json!({ "command": "true" })),
+        text_cut,
+        text("Section 2 concludes the report."),
+    ])
+    .await;
+    configure(&data3, &proj3, &url3);
+    let (core3, mut rx3) = Core::new(data3).unwrap();
+    let id3 = sessions::create(&core3, proj3.display().to_string()).unwrap().id;
+    let ev3 = drive_turn(&core3, &mut rx3, &id3, &proj3, "write a detailed architecture report").await;
+    let reqs3 = bodies3.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir3);
+    assert_eq!(reqs3, 7, "5 rounds + text cut + final continuation with zero ZERO_EDIT_STOP_NOTE");
+    assert!(
+        !ev3.iter()
+            .any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == ZERO_EDIT_STOP_NOTE)),
+        "CutKind::Text continuation must never trigger ZERO_EDIT_STOP_NOTE"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
