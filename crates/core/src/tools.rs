@@ -660,6 +660,7 @@ type PostEditBaseRef<'a> = (&'a [String], &'a [(usize, usize)]);
 struct CachedFile {
     sha256: Option<[u8; 32]>,
     in_context: bool,
+    was_read: bool,
     shown_line_intervals: Vec<(usize, usize)>,
     lines: Vec<String>,
     outline_spans: Vec<SymbolSpan>,
@@ -950,7 +951,7 @@ impl ReadCache {
     pub(crate) fn mark_epoch_archived(&mut self) {
         for e in self.entries.values_mut() {
             *e = CachedFile {
-                sha256: e.sha256, lines: std::mem::take(&mut e.lines), outline_spans: std::mem::take(&mut e.outline_spans),
+                sha256: e.sha256, was_read: e.was_read, lines: std::mem::take(&mut e.lines), outline_spans: std::mem::take(&mut e.outline_spans),
                 total_lines: e.total_lines, is_empty: e.is_empty, has_outline_symbols: e.has_outline_symbols, ..Default::default()
             };
         }
@@ -1085,14 +1086,14 @@ impl ReadCache {
             if entry.in_context { push_post_edit_base(&mut bases, std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals)); }
             if snap.is_empty { bases.clear(); }
             *entry = CachedFile {
-                sha256: Some(stamp), in_context: true, total_lines: snap.total_lines, is_empty: snap.is_empty,
+                sha256: Some(stamp), in_context: true, was_read: true, total_lines: snap.total_lines, is_empty: snap.is_empty,
                 hit_eof: snap.hit_eof, outlined_unranged: snap.outlined_full,
                 outlined_head_end: if snap.outlined_full { end_line } else { 0 }, post_edit_bases: bases, ..Default::default()
             };
             entry.set_lines(snap.lines);
             entry.update_has_outline(snap.outlined_full, snap.total_lines, self.default_read_lines, self.read_bytes);
         } else {
-            entry.in_context = true;
+            (entry.in_context, entry.was_read) = (true, true);
             if entry.lines.is_empty() { entry.set_lines(snap.lines); }
             entry.total_lines = entry.total_lines.max(snap.total_lines);
             entry.hit_eof |= snap.hit_eof;
@@ -1223,7 +1224,7 @@ impl ReadCache {
                         }
                         try_collapse(output, Some(&entry.shown_line_intervals), &bases);
                     }
-                } else {
+                } else if entry.was_read {
                     modified = Self::compact_archived(self.read_bytes, &entry.outline_spans, &mut snap, &rev_hdr, is_eof_clamped, output);
                 }
             } else {
@@ -1298,38 +1299,19 @@ pub(crate) struct SessionBackground {
 /// Run one built-in tool as the only call of a session of its own, which no
 /// result has yet told about background processes. A session's calls go
 /// through [`execute_in_session`] instead.
-pub async fn execute(
-    name: &str,
-    args: &Value,
-    data_dir: &Path,
-    root: &Path,
-    caps: OutputCaps,
-    cancel: Arc<CancelToken>,
-) -> ToolOutcome {
+pub async fn execute(name: &str, args: &Value, data_dir: &Path, root: &Path, caps: OutputCaps, cancel: Arc<CancelToken>) -> ToolOutcome {
     execute_in_session(name, args, data_dir, root, caps, cancel, &SessionBackground::default()).await
 }
-
 /// One more than the OOM-kill count the last bash result saw (only rising, across sessions); 0 before the first bash call.
 static OOM_KILLS: AtomicU64 = AtomicU64::new(0);
 fn oom_kills() -> Option<u64> { execution::memory_kill_counter().map(|(_, count)| count) }
-
 /// [`execute`] for one call of a session. `background` holds the session's
 /// background-note flag and tracked detached processes.
 pub(crate) async fn execute_in_session(
-    name: &str,
-    args: &Value,
-    data_dir: &Path,
-    root: &Path,
-    caps: OutputCaps,
-    cancel: Arc<CancelToken>,
-    background: &SessionBackground,
+    name: &str, args: &Value, data_dir: &Path, root: &Path, caps: OutputCaps, cancel: Arc<CancelToken>, background: &SessionBackground,
 ) -> ToolOutcome {
-    if name == "bash" {
-        return run_bash(data_dir, root, args, caps, cancel, background).await;
-    }
-    if cancel.is_cancelled() {
-        return ToolOutcome::err("tool cancelled by user");
-    }
+    if name == "bash" { return run_bash(data_dir, root, args, caps, cancel, background).await; }
+    if cancel.is_cancelled() { return ToolOutcome::err("tool cancelled by user"); }
     // The file tools are synchronous fs/walk work; run them off the async
     // workers so a big grep or read never stalls streaming and the UI.
     // Cancellation may stop waiting for reads. Started mutations must settle
@@ -1337,59 +1319,39 @@ pub(crate) async fn execute_in_session(
     let mutating = is_mutating(name);
     let verify = matches!(name, "write_file" | "edit_file").then(|| verify_command(args).map(str::to_string)).flatten();
     let targets_permissions = verify.is_some() && touches_permissions_toml(root, data_dir, args, caps.allow_outside_root);
-    let name = name.to_string();
-    let args_owned = args.clone();
-    let root_owned = root.to_path_buf();
-    let task_cancel = cancel.clone();
+    let (name, args_owned, root_owned, task_cancel) = (name.to_string(), args.clone(), root.to_path_buf(), cancel.clone());
     let task = tokio::task::spawn_blocking(move || match name.as_str() {
-            "list_dir" => list_dir(&root_owned, &args_owned),
-            "read_file" => read_file(&root_owned, &args_owned, caps, &task_cancel),
-            "write_file" => write_file_with_policy(&root_owned, &args_owned, caps.allow_outside_root),
-            "edit_file" => edit_file_with_policy(&root_owned, &args_owned, caps.allow_outside_root, &task_cancel),
-            "glob" => glob_tool(&root_owned, &args_owned),
-            "grep" => grep_tool(&root_owned, &args_owned),
-            other => ToolOutcome::err(format!(
-                "unknown tool: {other}; the available tools are {}",
-                TOOL_NAMES.join(", ")
-            )),
-        });
+        "list_dir" => list_dir(&root_owned, &args_owned),
+        "read_file" => read_file(&root_owned, &args_owned, caps, &task_cancel),
+        "write_file" => write_file_with_policy(&root_owned, &args_owned, caps.allow_outside_root),
+        "edit_file" => edit_file_with_policy(&root_owned, &args_owned, caps.allow_outside_root, &task_cancel),
+        "glob" => glob_tool(&root_owned, &args_owned),
+        "grep" => grep_tool(&root_owned, &args_owned),
+        other => ToolOutcome::err(format!("unknown tool: {other}; the available tools are {}", TOOL_NAMES.join(", "))),
+    });
     let mut outcome = finish_file_task(task, mutating, cancel.clone()).await;
-    if outcome.ok {
-        if let Some(verify_cmd) = verify {
-            if targets_permissions {
-                outcome.output.push_str(
-                    "\n[verify skipped: editing .openmax/permissions.toml requires a separate bash call so updated rules apply]",
-                );
-            } else {
-                append_verify_outcome(&mut outcome, data_dir, root, &verify_cmd, args, caps, cancel, background).await;
-            }
+    if let Some(verify_cmd) = verify.filter(|_| outcome.ok) {
+        if targets_permissions {
+            outcome.output.push_str("\n[verify skipped: editing .openmax/permissions.toml requires a separate bash call so updated rules apply]");
+        } else {
+            append_verify_outcome(&mut outcome, data_dir, root, &verify_cmd, args, caps, cancel, background).await;
         }
     }
     outcome
 }
-
 fn touches_permissions_toml(root: &Path, data_dir: &Path, args: &Value, allow_outside_root: bool) -> bool {
-    let project_target = root.canonicalize().ok().map(|r| r.join(".openmax/permissions.toml"));
-    let global_target = data_dir.canonicalize().ok().map(|d| d.join("permissions.toml"));
+    let proj = root.canonicalize().ok().map(|r| r.join(".openmax/permissions.toml"));
+    let glob = data_dir.canonicalize().ok().map(|d| d.join("permissions.toml"));
     edit_target_paths(args).into_iter().any(|rel| {
-        resolve_write_path(root, &rel, false, allow_outside_root).is_ok_and(|p| {
-            project_target.as_ref().is_some_and(|t| &p == t)
-                || global_target.as_ref().is_some_and(|t| &p == t)
-        })
+        resolve_write_path(root, &rel, false, allow_outside_root).is_ok_and(|p| proj.as_ref() == Some(&p) || glob.as_ref() == Some(&p))
     })
 }
-
-async fn finish_file_task(
-    task: tokio::task::JoinHandle<ToolOutcome>,
-    mutating: bool,
-    cancel: Arc<CancelToken>,
-) -> ToolOutcome {
-    if mutating {
-        return task.await.unwrap_or_else(|e| ToolOutcome::err(format!("tool execution failed: {e}")));
-    }
+async fn finish_file_task(task: tokio::task::JoinHandle<ToolOutcome>, mutating: bool, cancel: Arc<CancelToken>) -> ToolOutcome {
+    let map = |r: Result<ToolOutcome, tokio::task::JoinError>| r.unwrap_or_else(|e| ToolOutcome::err(format!("tool execution failed: {e}")));
+    if mutating { return map(task.await); }
     tokio::select! {
         _ = cancel.cancelled() => ToolOutcome::err("tool cancelled by user"),
-        result = task => result.unwrap_or_else(|e| ToolOutcome::err(format!("tool execution failed: {e}"))),
+        result = task => map(result),
     }
 }
 
@@ -1405,43 +1367,25 @@ fn sorted_dir_entries(dir: &Path, max_scan: Option<usize>) -> std::io::Result<(V
     dirs.extend(files);
     Ok((dirs, max_scan.is_some() && iter.next().is_some()))
 }
-
 fn list_dir(root: &Path, args: &Value) -> ToolOutcome {
     let rel = args["path"].as_str().unwrap_or(".");
-    let dir = match resolve(root, rel) {
-        Ok(p) => p,
-        Err(e) => return ToolOutcome::err(e),
-    };
-    let (dirs, _) = match sorted_dir_entries(&dir, None) {
-        Ok(e) => e,
-        Err(e) => return ToolOutcome::err(format!("cannot list {rel}: {e}")),
-    };
-    if dirs.is_empty() {
-        return ToolOutcome::ok("(empty directory)".into());
-    }
-    let total = dirs.len();
-    let mut output = String::new();
-    let mut shown = 0usize;
+    let dir = match resolve(root, rel) { Ok(p) => p, Err(e) => return ToolOutcome::err(e) };
+    let (dirs, _) = match sorted_dir_entries(&dir, None) { Ok(e) => e, Err(e) => return ToolOutcome::err(format!("cannot list {rel}: {e}")) };
+    if dirs.is_empty() { return ToolOutcome::ok("(empty directory)".into()); }
+    let (total, mut output, mut shown) = (dirs.len(), String::new(), 0usize);
     for entry in dirs.into_iter().take(MAX_DIR_ENTRIES) {
         let sep = usize::from(shown > 0);
-        if shown > 0 && output.len() + sep + entry.len() > MAX_LIST_DIR_BYTES {
-            break;
-        }
-        if sep > 0 {
-            output.push('\n');
-        }
+        if shown > 0 && output.len() + sep + entry.len() > MAX_LIST_DIR_BYTES { break; }
+        if sep > 0 { output.push('\n'); }
         output.push_str(&entry);
         shown += 1;
     }
     if total > shown {
-        output.push_str(&format!(
-            "\n… {} more entries not shown (use glob to find specific files)",
-            total - shown
-        ));
+        let more = total - shown;
+        output.push_str(&format!("\n… {more} more entries not shown (use glob to find specific files)"));
     }
     ToolOutcome::ok(output)
 }
-
 /// The media type of an image file from its first bytes, for the formats
 /// image-taking models accept.
 pub fn image_mime(head: &[u8]) -> Option<&'static str> {
@@ -1453,7 +1397,6 @@ pub fn image_mime(head: &[u8]) -> Option<&'static str> {
         _ => None,
     }
 }
-
 /// Width and height from an image's header, for the formats `image_mime`
 /// knows; None when the header is cut short or names no size.
 pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
@@ -5827,7 +5770,8 @@ fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_prev
     };
     let needs_notice = output.log_truncated || stream_was_truncated(&output.stdout) || stream_was_truncated(&output.stderr) || stdout.len() + label.len() + stderr.len() > max_bytes;
     let spill_preview = needs_notice && !output.log_truncated && output.log_path.is_some();
-    let lim = BASH_SPILL_PREVIEW_BYTES.min(max_bytes * 2 / 3).max(1);
+    let sc = if max_bytes <= BASH_INLINE_CAP_BYTES { BASH_SPILL_PREVIEW_BYTES } else { max_bytes };
+    let lim = sc.min(max_bytes * 2 / 3).max(1);
     let shown = if spill_preview && exit_ok && !full_preview { lim } else { max_bytes };
     let budget = shown.saturating_sub(label.len());
     let render_one = |stream: &execution::CapturedStream, text: &str, distilled: bool, share: usize| {
@@ -5881,37 +5825,24 @@ fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_prev
 /// Fixed-path bash lookup (never via PATH, non-login `-c`) so project PATH
 /// entries cannot hijack the shell and login profiles cannot clobber PATH.
 pub(crate) fn bash_shell() -> &'static str {
-    [
-        "/bin/bash",
-        "/usr/bin/bash",
-        "/usr/local/bin/bash",
-        "/run/current-system/sw/bin/bash",
-    ]
-    .into_iter()
-    .find(|p| Path::new(p).exists())
-    .unwrap_or("/bin/sh")
+    const SH: &[&str] = &["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/run/current-system/sw/bin/bash"];
+    SH.iter().copied().find(|p| Path::new(p).exists()).unwrap_or("/bin/sh")
 }
-
 /// Pass bash command text via `OPENMAX_COMMAND` + `unset`/`eval` so it stays
 /// out of shell argv and child environments. See `docs/execution.md`.
 const COMMAND_VAR: &str = "OPENMAX_COMMAND";
 const RUN_COMMAND: &str = "eval \"unset OPENMAX_COMMAND; $OPENMAX_COMMAND\"";
-
 /// Best-effort creation of the documented scratch directory before shell commands
 /// run so `cd /tmp/openmax-scratch` never fails with ENOENT.
 fn ensure_scratch_dir() {
     let _ = std::fs::create_dir_all(std::env::temp_dir().join("openmax-scratch"));
     #[cfg(unix)]
-    {
-        let _ = std::fs::create_dir_all(Path::new("/tmp/openmax-scratch"));
-    }
+    let _ = std::fs::create_dir_all(Path::new("/tmp/openmax-scratch"));
 }
-
 /// Default and maximum seconds a bash call may run.
 pub(crate) const BASH_DEFAULT_TIMEOUT_SECS: u64 = 60;
 pub(crate) const BASH_MAX_TIMEOUT_SECS: u64 = 600;
 const SHELL_TIMEOUT_GRACE_SECS: u64 = 10;
-
 /// The deadline a bash call runs under, and the request it was held down
 /// from when there was one.
 struct BashDeadline {
@@ -5919,7 +5850,6 @@ struct BashDeadline {
     /// Set only when the request exceeded the ceiling.
     requested: Option<u64>,
 }
-
 fn parse_coreutils_duration(raw: &str) -> Option<u64> {
     let s = raw.trim().trim_matches(['\'', '"']);
     let (num, mult) = match s.as_bytes().last().copied()? {
@@ -6064,17 +5994,11 @@ fn bash_deadline_for(args: &Value, command: Option<&str>) -> BashDeadline {
 }
 
 const SILENT_STALL_THRESHOLD: Duration = Duration::from_secs(30);
-
 impl BashDeadline {
     #[cfg(test)]
-    fn timed_out_heading(&self) -> String {
-        self.timed_out_heading_for(None, false)
-    }
-
+    fn timed_out_heading(&self) -> String { self.timed_out_heading_for(None, false) }
     fn timed_out_heading_for(&self, silent_for: Option<Duration>, had_output: bool) -> String {
-        let cap_note = self
-            .requested
-            .map_or(String::new(), |asked| format!(", the most one call may run (requested {asked}s)"));
+        let cap_note = self.requested.map_or(String::new(), |a| format!(", the most one call may run (requested {a}s)"));
         let stall_note = if let Some(s) = silent_for.filter(|&d| d > SILENT_STALL_THRESHOLD) {
             format!(" (silent stall: no output for {}s)", s.as_secs())
         } else if had_output && self.secs > SILENT_STALL_THRESHOLD.as_secs() {
@@ -6085,13 +6009,8 @@ impl BashDeadline {
         format!("command timed out after {}s{cap_note}{stall_note}; output until the kill:", self.secs)
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SleepWake {
-    Off,
-    KeepExit,
-    TrailingSleep,
-}
+enum SleepWake { Off, KeepExit, TrailingSleep }
 
 /// Decides whether signalling `sleep` early is safe (`&&`, `||`, `set -e`,
 /// subshell flags like `-ec`, or `sleep` as a condition turn it off) and
@@ -6235,7 +6154,6 @@ async fn run_bash_process(
         .map(|(before, now)| now - before);
     (result, policy == SleepWake::TrailingSleep, oom_delta)
 }
-
 fn process_error_text(err: ProcessError) -> String {
     match err {
         ProcessError::Spawn(e) => format!("failed to spawn shell: {e}"),
@@ -6245,18 +6163,12 @@ fn process_error_text(err: ProcessError) -> String {
         e @ ProcessError::SandboxUnavailable(_) => e.to_string(),
     }
 }
-
 fn oom_note_suffix(oom_delta: Option<u64>) -> String {
-    match oom_delta {
-        Some(delta) => format!("\n[openmax: since the last result, the kernel killed {delta} process(es) in this cgroup for running out of memory.]"),
-        None => String::new(),
-    }
+    oom_delta.map_or_else(String::new, |d| format!("\n[openmax: since the last result, the kernel killed {d} process(es) in this cgroup for running out of memory.]"))
 }
-
 fn named_procs(n: &[String]) -> String {
     if n.len() > 8 { format!("{} and {} more", n[..8].join(", "), n.len() - 8) } else { n.join(", ") }
 }
-
 /// Distilled, failure-anchored head+tail output renderer for inline `verify` within `max_bytes`.
 fn render_verify_output(output: &ProcessOutput, max_bytes: usize, exit_ok: bool) -> (String, bool) {
     let (rs, re) = (captured_text(&output.stdout), captured_text(&output.stderr));
@@ -6311,14 +6223,8 @@ fn render_labeled_bash_body(output: &ProcessOutput, deadline: &BashDeadline, cap
 
 #[allow(clippy::too_many_arguments)]
 async fn append_verify_outcome(
-    outcome: &mut ToolOutcome,
-    data_dir: &Path,
-    root: &Path,
-    verify_cmd: &str,
-    args: &Value,
-    caps: OutputCaps,
-    cancel: Arc<CancelToken>,
-    background: &SessionBackground,
+    outcome: &mut ToolOutcome, data_dir: &Path, root: &Path, verify_cmd: &str, args: &Value,
+    caps: OutputCaps, cancel: Arc<CancelToken>, background: &SessionBackground,
 ) {
     if cancel.is_cancelled() { outcome.output.push_str("\n[verify cancelled]"); return; }
     let deadline = bash_deadline_for(args, Some(verify_cmd));
@@ -6344,7 +6250,6 @@ async fn append_verify_outcome(
         }
     }
 }
-
 async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, cancel: Arc<CancelToken>, background: &SessionBackground) -> ToolOutcome {
     let Some(command) = args["command"].as_str() else { return ToolOutcome::err("missing required argument: command") };
     let deadline = bash_deadline_for(args, Some(command));
@@ -6402,16 +6307,9 @@ fn background_and_wake_note(output: &ProcessOutput, background_noted: &AtomicBoo
 
 /// Shared exit renderer for bash and external tools, appending the one-time or
 /// short background-termination note while reserving its bytes in `cap`.
-pub(crate) fn exited_outcome(
-    output: &ProcessOutput,
-    status: &std::process::ExitStatus,
-    cap: usize,
-    background_noted: &AtomicBool,
-    allow_wake_exit: bool,
-) -> ToolOutcome {
+pub(crate) fn exited_outcome(output: &ProcessOutput, status: &std::process::ExitStatus, cap: usize, background_noted: &AtomicBool, allow_wake_exit: bool) -> ToolOutcome {
     exited_outcome_for(output, status, cap, background_noted, allow_wake_exit, false)
 }
-
 fn exited_outcome_for(output: &ProcessOutput, status: &std::process::ExitStatus, cap: usize, background_noted: &AtomicBool, allow_wake_exit: bool, full_preview: bool) -> ToolOutcome {
     let note = background_and_wake_note(output, background_noted);
     let oom_tag = (!status.success() && output.oom_killed).then_some("[env: oom_killed]");
@@ -6422,10 +6320,7 @@ fn exited_outcome_for(output: &ProcessOutput, status: &std::process::ExitStatus,
     for s in [note.as_deref(), (!ok).then_some(oom_tag).flatten()].into_iter().flatten() { text.push('\n'); text.push_str(s); }
     ToolOutcome::from_process(ok, text, output, truncated)
 }
-
-pub(crate) const WAKE_SLEEP_NOTE: &str =
-    "[openmax: sleep ended early because the tracked background process(es) exited.]";
-
+pub(crate) const WAKE_SLEEP_NOTE: &str = "[openmax: sleep ended early because the tracked background process(es) exited.]";
 fn woke_sleep_exit(status: &std::process::ExitStatus, sig: i32) -> bool {
     #[cfg(unix)]
     let by_sig = std::os::unix::process::ExitStatusExt::signal(status) == Some(sig);
@@ -6433,24 +6328,14 @@ fn woke_sleep_exit(status: &std::process::ExitStatus, sig: i32) -> bool {
     let by_sig = false;
     status.code() == Some(128 + sig) || by_sig
 }
-
 /// First-time note explaining process-group cleanup on return and how to keep
 /// background processes alive (`tmux` everywhere, `setsid` on Linux).
-pub(crate) const BACKGROUND_TERMINATED_NOTE: &str = concat!(
-    "[openmax: this command left running background processes, and they were ",
-    "terminated when it returned. Every bash or external tool call runs in its ",
-    "own process group and that group is cleaned up on exit, so `&`, `nohup` ",
-    "and `disown` do not survive the call. To keep something running, start it ",
-    "in a named tmux session you can inspect and reattach, or, on Linux only, ",
-    "detach it from the group with `setsid`.]"
-);
-
+pub(crate) const BACKGROUND_TERMINATED_NOTE: &str = "[openmax: this command left running background processes, and they were terminated when it returned. Every bash or external tool call runs in its own process group and that group is cleaned up on exit, so `&`, `nohup` and `disown` do not survive the call. To keep something running, start it in a named tmux session you can inspect and reattach, or, on Linux only, detach it from the group with `setsid`.]";
 /// Short self-contained reminder used on subsequent calls that leave background processes.
 #[cfg(target_os = "linux")]
 pub(crate) const BACKGROUND_TERMINATED_AGAIN: &str = "[openmax: background processes were terminated when this command returned; `setsid` or a named tmux session keeps one running.]";
 #[cfg(not(target_os = "linux"))]
 pub(crate) const BACKGROUND_TERMINATED_AGAIN: &str = "[openmax: background processes were terminated when this command returned; a named tmux session keeps one running.]";
-
 /// Describe a non-success exit status, naming cross-platform Unix signals when killed.
 pub(crate) fn describe_exit(status: &std::process::ExitStatus) -> String {
     #[cfg(unix)]
@@ -10180,7 +10065,11 @@ mod tests {
         let out = bash_tool(&data, &root, &flood, explicit, Arc::new(CancelToken::default())).await;
         let body = out.output.split_once('\n').unwrap().1;
         assert!(out.process_truncated, "{}", out.output.len());
-        assert!(body.len() <= BASH_SPILL_PREVIEW_BYTES && body.len() > 3_500, "a {}-byte preview", body.len());
+        assert!(
+            body.len() <= explicit.command_bytes * 2 / 3 && body.len() > BASH_SPILL_PREVIEW_BYTES,
+            "explicit higher max_output_bytes uses 2/3 spill preview instead of 4 KiB clamp: got {}",
+            body.len()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -15127,6 +15016,22 @@ class JsStyle {
         let mut rng_out = super::read_file(&root, &rng_args, large_caps, &CancelToken::default());
         cache.observe("read_file", &rng_args, &mut rng_out, false);
         assert!(rng_out.output.contains("290 pub fn sym_290()"), "explicit ranges[] returns full lines: {}", rng_out.output);
+
+        // 4. Grep-only file pre-compaction MUST NOT be compacted on its first-ever read_file post-compaction!
+        std::fs::write(root.join("src/grep_only.rs"), &big_src).unwrap();
+        let g_args = json!({"pattern": "sym_250", "path": "src/grep_only.rs"});
+        let mut g_out = super::grep_tool(&root, &g_args);
+        assert!(g_out.ok && !g_out.read_snapshots.is_empty(), "sparse grep seeds ReadCache snapshot");
+        cache.observe("grep", &g_args, &mut g_out, false);
+        cache.mark_epoch_archived();
+        let g_read_args = json!({"path": "src/grep_only.rs"});
+        let mut g_read = super::read_file(&root, &g_read_args, large_caps, &CancelToken::default());
+        cache.observe("read_file", &g_read_args, &mut g_read, false);
+        assert!(
+            g_read.output.contains("300 pub fn sym_300()") && !g_read.output.contains("--- outline (lines 181-300) ---"),
+            "first-ever read_file of grep-only archived file must return full contents: {}",
+            g_read.output
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

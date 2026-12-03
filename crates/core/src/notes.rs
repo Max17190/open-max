@@ -3,7 +3,7 @@ use crate::agent::unapproved_capability;
 use crate::config::ApprovalMode;
 use crate::{hooks::*, permissions::TurnPermissions, registry::Registry, state::Core, types::*};
 use ring::digest::{digest, SHA256};
-use std::{collections::*, fs, path::*, sync::Arc, time::*};
+use std::{collections::*, fs, path::*, sync::Arc};
 pub(crate) const POLICY_NOTE_PREFIX: &str = "[policy notice: ";
 const PERMISSION_NOTE_PREFIX: &str = "\n[permission notice: ";
 pub(crate) const PERMISSION_NOTE_PREFIX_CLEAN: &str = "[permission notice: ";
@@ -169,7 +169,7 @@ pub(crate) async fn narrate_approval_policy(c: &AC, s: &str, cur: ApprovalMode, 
 }
 
 pub(crate) type Stamp = Option<[u8; 32]>;
-type Daemon = (u32, u64, String, Instant, bool);
+type Daemon = (u32, u64, String);
 pub(crate) fn git_out(root: &Path, args: &[&str]) -> String {
     match crate::compaction::git_cmd(root, args).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -239,7 +239,7 @@ pub(crate) fn is_bin_ext(p: &Path) -> bool {
     has_ext(p, "png|jpg|jpeg|gif|webp|bmp|ico|pdf|zip|tar|gz|tgz|bz2|xz|7z|so|dylib|dll|exe|o|a|wasm|bin|db|sqlite|sqlite3|parquet|npy|npz|pt|pth|onnx|h5|hdf5|pkl|pickle|woff|woff2|ttf|otf|mp3|mp4|wav")
 }
 fn is_artifact_path(p: &Path) -> bool {
-    const EXTS: &str = "npy|npz|pt|pth|onnx|bin|dat|csv|tsv|parquet|png|jpg|jpeg|gif|webp|bmp|ppm|pgm|pbm|pdf|txt|log|out|o|a|so|dylib|dll|pyc|pyo|gcda|gcno|h5|hdf5|pkl|pickle|wav|mp3|mp4|json|toml|yaml|yml|md|fasta|comp";
+    const EXTS: &str = "npy|npz|pt|pth|onnx|bin|dat|csv|tsv|parquet|png|jpg|jpeg|gif|webp|bmp|ppm|pgm|pbm|pdf|txt|log|out|o|a|so|dylib|dll|pyc|pyo|gcda|gcno|h5|hdf5|pkl|pickle|wav|mp3|mp4|fasta|comp";
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let man = n.eq_ignore_ascii_case("cmakelists.txt") || n.starts_with("requirements") || n.starts_with("constraints");
     !man && (has_ext(p, EXTS) || p.components().any(|c| c.as_os_str() == "__pycache__"))
@@ -306,7 +306,7 @@ fn snapshot_ws(root: &Path, is_git: bool, tracked: &Stamps) -> Stamps {
 }
 #[cfg(target_os = "linux")]
 mod proc_watch {
-    use super::{fs, Daemon, HashSet, Instant, Path};
+    use super::{fs, Daemon, HashSet, Path};
     pub(super) fn alive_start(pid: u32) -> Option<u64> {
         let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let mut f = s.rsplit_once(')')?.1.split_whitespace();
@@ -325,7 +325,7 @@ mod proc_watch {
             let has = env.split(|&b| b == 0).any(|e| e.starts_with(tag.as_bytes()));
             has.then(|| {
                 let n = fs::read_to_string(format!("/proc/{pid}/comm")).map_or_else(|_| "process".into(), |s| s.trim().into());
-                (pid, st, n, Instant::now(), false)
+                (pid, st, n)
             })
         };
         pids().into_iter().filter(|p| !before.contains(p)).filter_map(check).collect()
@@ -338,17 +338,33 @@ mod proc_watch {
     pub(super) fn pids() -> HashSet<u32> { HashSet::new() }
     pub(super) fn new_daemons(_: &HashSet<u32>, _: &Path) -> Vec<Daemon> { Vec::new() }
 }
+fn is_oneshot_build_name(name: &str) -> bool {
+    const B: &str = "make|cmake|cargo|ninja|configure|apt|apt-get|pip|npm|yarn|pnpm|go|gcc|g++|rustc|opam|dune|tar|git|curl|wget";
+    let base = name.rsplit('/').next().unwrap_or(name).trim_matches(['\'', '"']);
+    B.split('|').any(|b| base.eq_ignore_ascii_case(b))
+}
+fn shell_wraps_oneshot_build(cmd: &str) -> bool {
+    let mut s = cmd.split_once("-c").map_or(cmd, |(_, r)| r).trim();
+    if let Some(q) = s.bytes().next().filter(|&b| b == b'\'' || b == b'"') {
+        s = s[1..].split(q as char).next().unwrap_or(s);
+    }
+    let last = split_shell_segments(s).into_iter().rev().find_map(|(x, _)| {
+        let (w, a) = cmd_head(x);
+        let w = if matches!(w, "setsid" | "nohup") { a.unwrap_or("") } else { w };
+        (!w.is_empty() && !matches!(w, "echo" | "printf" | "true")).then_some(w)
+    });
+    last.is_some_and(is_oneshot_build_name)
+}
 fn detached_from_output(output: &str) -> Vec<Daemon> {
     let Some((_, rest)) = output.rsplit_once("outside the group are still running: ") else {
         return Vec::new();
     };
-    let (part, now) = (rest.split(']').next().unwrap_or(rest), Instant::now());
+    let part = rest.split(']').next().unwrap_or(rest);
     part.split(',')
         .filter_map(|item| {
             let (name, ps) = item.trim().rsplit_once(" (")?;
             let pid: u32 = ps.strip_suffix(')')?.parse().ok()?;
-            let st = proc_watch::alive_start(pid)?;
-            Some((pid, st, name.trim().into(), now, false))
+            Some((pid, proc_watch::alive_start(pid)?, name.trim().into()))
         })
         .collect()
 }
@@ -590,6 +606,12 @@ fn has_fail_line(out: &str) -> bool {
     };
     has_unhandled_crash_output(out) || out.lines().any(f)
 }
+fn has_pass_token(out: &str) -> bool {
+    let lo = out.to_ascii_lowercase();
+    let ok = lo.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ok");
+    let passed = lo.contains("passed") && !lo.contains("0 passed");
+    ok || passed || lo.contains("0 failed") || lo.contains("all tests")
+}
 #[cfg(test)]
 pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool { is_masked_verify(cmd, None) }
 pub(crate) fn is_masked_verify(cmd: &str, out: Opt<&str>) -> bool {
@@ -626,8 +648,8 @@ pub(crate) fn is_masked_verify(cmd: &str, out: Opt<&str>) -> bool {
                 let (up, _) = cmd_head(seg);
                 if seg.contains('<') || !matches!(up, "echo" | "printf") {
                     let down = segs[idx + 1..].iter().find(|(s, _)| !s.trim().is_empty()).map_or("", |(s, _)| cmd_head(s).0);
-                    let skip = matches!(down, "head" | "tail")
-                        && out.is_some_and(|o| !matches!(o.trim(), "" | "(no output)") && !has_fail_line(o));
+                    let skip = down == "tail"
+                        && out.is_some_and(|o| !matches!(o.trim(), "" | "(no output)") && !has_fail_line(o) && has_pass_token(o));
                     if discards_stderr(seg) || (!skip && SINKS.split('|').any(|k| k == down)) { return true; }
                 }
             }
@@ -764,12 +786,6 @@ impl<'a> ClosingCheck<'a> {
             v.map_or(cur.is_some() || rec.is_none(), |v| cur != v)
         })
     }
-    fn poll_daemons(&mut self) {
-        self.st.daemons.retain_mut(|d| {
-            d.4 || proc_watch::alive_start(d.0) == Some(d.1)
-                || { d.4 = d.3.elapsed() < Duration::from_secs(2); d.4 }
-        });
-    }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &serde_json::Value) -> Opt<&'static str> {
         let ((prev_cmd, _, _), streak, _) = self.st.bash_repeat?;
         if name != "bash"
@@ -894,8 +910,10 @@ impl<'a> ClosingCheck<'a> {
         (s.had_streak_failure, s.last_bash_failed, s.asked_failure, s.post_verify_ro) = (true, true, false, 0);
         s.edited_after_bash &= !clear_edited;
     }
-    fn add_daemons(&mut self, found: Vec<Daemon>) {
-        for d in found {
+    fn add_daemons(&mut self, found: Vec<Daemon>, cmd: &str) {
+        let sh = shell_wraps_oneshot_build(cmd);
+        let skip = |n: &str| is_oneshot_build_name(n) || (sh && matches!(n, "sh" | "bash" | "dash" | "zsh"));
+        for d in found.into_iter().filter(|d| !skip(&d.2)) {
             if !self.st.daemons.iter().any(|x| x.0 == d.0 && x.1 == d.1) {
                 self.st.daemons.push(d);
                 self.st.asked_daemon = false;
@@ -911,7 +929,6 @@ impl<'a> ClosingCheck<'a> {
     ) -> bool {
         if !ran { return false; }
         self.st.round_executed = true;
-        self.poll_daemons();
         if matches!(name, "edit_file" | "write_file") && ok {
             (self.st.bash_repeat, self.st.bash_repeat_ws) = (None, None);
             let targets = crate::tools::edit_target_paths(args);
@@ -944,11 +961,11 @@ impl<'a> ClosingCheck<'a> {
             return mutated || targets.iter().any(|p| !is_scratch(p));
         }
         if name != "bash" { return false; }
-        self.add_daemons(detached_from_output(output));
-        if let Some(before) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) {
-            self.add_daemons(proc_watch::new_daemons(before, &self.root_canon));
-        }
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
+        self.add_daemons(detached_from_output(output), &cmd);
+        if let Some(before) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) {
+            self.add_daemons(proc_watch::new_daemons(before, &self.root_canon), &cmd);
+        }
         let (mut changed_paths, mut deleted_tracked, mut post_ws) = (Vec::new(), false, None);
         if let Some(snap) = pre {
             let after = snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated);
@@ -1007,7 +1024,7 @@ impl<'a> ClosingCheck<'a> {
         let ro_triv = self.st.mutated.is_empty() && !changed && triv(&cmd);
         if !ok {
             if !ro_triv && !(self.st.had_passing_bash && !changed && e1) { self.mark_bash_fail(!changed); }
-        } else if clean_pass && (artifact_only || (changed && trailing_v) || (!changed && !triv(&cmd))) {
+        } else if clean_pass && ((artifact_only && !was_dirty) || (changed && trailing_v) || (!changed && !triv(&cmd))) {
             self.mark_verified();
         }
         changed
@@ -1030,7 +1047,6 @@ impl<'a> ClosingCheck<'a> {
         if ro || chk || self.st.executed_rounds < 3 || i + 1 >= n || self.st.emitted_count >= 2 {
             return None;
         }
-        self.poll_daemons();
         let dirty = self.is_dirty();
         let zero_edit_due = !self.st.asked_zero_edit
             && self.st.executed_rounds >= 5
@@ -1045,8 +1061,9 @@ impl<'a> ClosingCheck<'a> {
         } else if failed_bash {
             Some(FAILING_BASH_NOTE.into())
         } else if !s.asked_daemon {
+            let gone = |d: &&Daemon| proc_watch::alive_start(d.0) != Some(d.1);
             let fmt = |d: &Daemon| format!("{} (pid {})", d.2, d.0);
-            let ds: Vec<_> = s.daemons.iter().filter(|d| d.4).map(fmt).collect();
+            let ds: Vec<_> = s.daemons.iter().filter(gone).map(fmt).collect();
             (!ds.is_empty()).then(|| format!("[harness: background process(es) started in this session are no longer running: {}. Check whether the service crashed or should be restarted before finishing.]", ds.join(", ")))
         } else {
             None
@@ -2401,34 +2418,39 @@ mod tests {
             "dead daemon note fires at most once"
         );
 
-        // PID reuse protection: live process with mismatched start_time that dies fast (<2s) is detected.
+        // PID reuse protection: live process with mismatched start_time is ALWAYS caught regardless of poll delay.
         let mut cc2 = ClosingCheck::new(&dir);
         bump_rounds(&mut cc2, 3);
         cc2.st.daemons.push((
             std::process::id(),
             st.wrapping_add(999_999),
             "reused".into(),
-            std::time::Instant::now(),
-            false,
         ));
         let reused_note = cc2
             .note_if_due_with_env(3, 20, false, None)
-            .expect("mismatched start_time fast crash must detect dead original");
+            .expect("mismatched start_time must always detect dead original");
         assert!(reused_note.contains("reused"), "{reused_note}");
 
-        // Clean long-running background build (elapsed >= 2s when it exits) MUST NOT false-alarm!
+        // One-shot background builds (`make`, `cargo`, `setsid sh -c 'cargo build' &`) are NEVER tracked as persistent daemons!
         let mut cc3 = ClosingCheck::new(&dir);
         bump_rounds(&mut cc3, 3);
-        cc3.st.daemons.push((
-            std::process::id(),
-            st.wrapping_add(999_999),
-            "cargo".into(),
-            std::time::Instant::now() - std::time::Duration::from_secs(3),
-            false,
-        ));
+        let mut build_child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let bpid = build_child.id();
+        for (cmd, label) in [
+            ("setsid make -j4 &", "make"),
+            ("nohup cargo build --release &", "cargo"),
+            ("setsid sh -c 'cd /app && cargo build' >/dev/null 2>&1 &", "sh"),
+        ] {
+            let b_out = format!("ok\n[Processes they started outside the group are still running: {label} ({bpid})]");
+            let pre_b = cc3.before_bash("bash", &serde_json::json!({"command": cmd}));
+            cc3.record("bash", &serde_json::json!({"command": cmd}), true, true, &b_out, pre_b);
+        }
+        assert!(cc3.st.daemons.is_empty(), "one-shot builds must not be tracked as daemons: {:?}", cc3.st.daemons);
+        let _ = build_child.kill();
+        let _ = build_child.wait();
         assert!(
-            cc3.note_if_due_with_env(3, 20, false, None).is_none(),
-            "background build exiting cleanly after >=2s must never false-alarm"
+            cc3.note_if_due_with_env(4, 20, false, None).is_none(),
+            "finished background build must never false-alarm daemon_gone"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3035,20 +3057,23 @@ mod tests {
         cc.record("bash", &serde_json::json!({"command": "echo '=== verify ==='\npython3 app.py"}), true, true, "=== verify ===\nok", pre_ml);
         assert!(!cc.is_dirty(), "normal multi-line verification script must verify edits");
 
-        // Clean `| tail` / `| head` WITHOUT stderr discard verifies when output is non-empty and has no failure lines,
-        // while `| tail` with failure lines or empty output stays dirty!
+        // `| head` is NEVER exempted (hides failures below header lines);
+        // `| tail` without pipefail ONLY verifies when output has no failure lines AND an explicit pass summary token!
         std::fs::write(dir.join("app.py"), "x = 3\n").unwrap();
         cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
         assert!(cc.is_dirty());
-        let pre_ht_fail = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -20"}));
-        cc.record("bash", &serde_json::json!({"command": "pytest | tail -20"}), true, true, "FAILED tests/test_a.py::test_1", pre_ht_fail);
+        let pre_head = cc.before_bash("bash", &serde_json::json!({"command": "pytest | head -n 5"}));
+        cc.record("bash", &serde_json::json!({"command": "pytest | head -n 5"}), true, true, "3 passed in 0.1s", pre_head);
+        assert!(cc.is_dirty(), "| head must ALWAYS stay masked even with pass text");
+        let pre_tail_fail = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -n 5"}));
+        cc.record("bash", &serde_json::json!({"command": "pytest | tail -n 5"}), true, true, "FAILED tests/test_a.py::test_1", pre_tail_fail);
         assert!(cc.is_dirty(), "| tail with failure line must NOT verify edits");
-        let pre_ht_empty = cc.before_bash("bash", &serde_json::json!({"command": "pytest | head -20"}));
-        cc.record("bash", &serde_json::json!({"command": "pytest | head -20"}), true, true, "(no output)", pre_ht_empty);
-        assert!(cc.is_dirty(), "| head with empty output must NOT verify edits");
-        let pre_ht_ok = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -20"}));
-        cc.record("bash", &serde_json::json!({"command": "pytest | tail -20"}), true, true, "12 passed in 0.42s", pre_ht_ok);
-        assert!(!cc.is_dirty(), "| tail with clean non-empty output must verify edits");
+        let pre_tail_nopass = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -n 5"}));
+        cc.record("bash", &serde_json::json!({"command": "pytest | tail -n 5"}), true, true, "broken hook took 5s\n0 passed", pre_tail_nopass);
+        assert!(cc.is_dirty(), "| tail without explicit pass summary token must NOT verify edits");
+        let pre_tail_ok = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -n 5"}));
+        cc.record("bash", &serde_json::json!({"command": "pytest | tail -n 5"}), true, true, "3 passed in 0.42s", pre_tail_ok);
+        assert!(!cc.is_dirty(), "| tail with clean explicit pass summary must verify edits");
 
         // Clean `set -o pipefail` pipeline with clean output -> verifies!
         std::fs::write(dir.join("app.py"), "x = 4\n").unwrap();
@@ -3268,10 +3293,10 @@ mod tests {
         {
             let self_pid = std::process::id();
             let self_start = proc_watch::alive_start(self_pid).expect("current pid alive");
-            cc.st.daemons.push((self_pid, self_start, "server".into(), std::time::Instant::now(), false));
+            cc.st.daemons.push((self_pid, self_start, "server".into()));
             assert!(cc.bash_loop_block("bash", &not_sleep).is_none(), "live session daemon exempts 6x hard block");
             cc.st.daemons.clear();
-            cc.st.daemons.push((self_pid, self_start.wrapping_add(1), "dead-server".into(), std::time::Instant::now(), false));
+            cc.st.daemons.push((self_pid, self_start.wrapping_add(1), "dead-server".into()));
             assert_eq!(cc.bash_loop_block("bash", &not_sleep), Some(BASH_LOOP_BLOCK_NOTE), "dead daemon does not exempt 6x block");
         }
 
@@ -3521,14 +3546,18 @@ mod tests {
         let mut cc = ClosingCheck::new(&dir);
         bump_rounds(&mut cc, 3);
 
-        // 1. Edit steal.py -> dirty; passing `python3 steal.py` creating `.npy` verifies without dirty flip!
+        // 1. Edit steal.py -> dirty; writing an artifact `.npy`/`.csv` while prior source edits are unverified MUST NOT clear dirty!
         fs::write(dir.join("steal.py"), "v = 2\n").unwrap();
         cc.record("edit_file", &serde_json::json!({"path": "steal.py"}), true, true, "ok", None);
         assert!(cc.is_dirty());
         let pre = cc.before_bash("bash", &serde_json::json!({"command": "python3 steal.py"}));
         fs::write(dir.join("stolen_A1.npy"), b"\x93NUMPY\x01\x00").unwrap();
         cc.record("bash", &serde_json::json!({"command": "python3 steal.py"}), true, true, "saved", pre);
-        assert!(!cc.is_dirty(), "artifact-only passing execution must verify cleanly");
+        assert!(cc.is_dirty(), "artifact write while prior source edit is dirty must NOT clear dirty");
+        // Clean verification clears dirty!
+        let pre_chk = cc.before_bash("bash", &serde_json::json!({"command": "python3 -m py_compile steal.py"}));
+        cc.record("bash", &serde_json::json!({"command": "python3 -m py_compile steal.py"}), true, true, "ok", pre_chk);
+        assert!(!cc.is_dirty());
         assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
 
         // 2. Already clean: `./cli_tool` writing `.png` / `.csv` / `.txt` stays clean and does NOT bump edit_cycle.
@@ -3657,8 +3686,11 @@ mod tests {
         assert!(!is_artifact_path(Path::new("CMakeLists.txt")));
         assert!(!is_artifact_path(Path::new("requirements.txt")));
         assert!(!is_artifact_path(Path::new("constraints-dev.txt")));
+        for cfg in ["Cargo.toml", "package.json", "pyproject.toml", ".github/workflows/ci.yml", "ci.yaml", "README.md"] {
+            assert!(!is_artifact_path(Path::new(cfg)), "config/doc file must NOT be treated as artifact: {cfg}");
+        }
         assert!(is_artifact_path(Path::new("weights.npy")));
-        for ext in ["out.json", "cfg.toml", "spec.yaml", "spec.yml", "report.md", "seq.fasta", "trace.comp"] {
+        for ext in ["seq.fasta", "trace.comp", "plot.png", "metrics.csv"] {
             assert!(is_artifact_path(Path::new(ext)), "expected artifact: {ext}");
         }
         assert!(is_pure_file_write_cmd("git diff > diff.txt"));

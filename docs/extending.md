@@ -52,7 +52,7 @@ step the new tool is a line of the note (see
 [Freezing and re-freezing](#freezing-and-re-freezing)): its name, description,
 and `params` schema, then the bash command that runs it the way the harness
 does, `printf '%s\n' '<JSON arguments>' | 'command' 'arg'...` in the project
-root; a tool whose `timeout_secs` is longer than a bash call's 120-second
+root; a tool whose `timeout_secs` is longer than a bash call's 60-second
 default has it on the line too, as the `timeout_secs` to give that call. Run
 that way, the call is a `bash` call: bash's approval, permission
 rules, and hooks apply, and the process gets bash's environment instead of the
