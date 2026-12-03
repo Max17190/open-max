@@ -75,6 +75,7 @@ async fn failing_bash_in_long_turn_triggers_closing_check_once() {
         text("initial stop"),
         call("c4", "bash", json!({ "command": "true" })),
         text("verified and done"),
+        text("VERDICT: PASS"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -90,8 +91,8 @@ async fn failing_bash_in_long_turn_triggers_closing_check_once() {
 
     assert_eq!(
         bodies.len(),
-        6,
-        "3 tool rounds, 1 intercepted stop, 1 fix round, 1 clean stop"
+        7,
+        "3 tool rounds, 1 intercepted stop, 1 fix round, 1 clean stop, 1 critic pass"
     );
     let fifth: Value = serde_json::from_str(&bodies[4]).unwrap();
     let last_msg = fifth["messages"].as_array().unwrap().last().unwrap();
@@ -470,6 +471,7 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
             json!({ "path": "a.txt", "old_string": "v3", "new_string": "v2" }),
         ),
         text("reverted to verified state"),
+        text("VERDICT: PASS"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -482,8 +484,8 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
     let _ = std::fs::remove_dir_all(dir);
 
     assert_eq!(
-        reqs, 5,
-        "SHA-256 match with verified state must not trigger closing check"
+        reqs, 6,
+        "SHA-256 match with verified state skips closing check (4 rounds + stop + critic pass)"
     );
     assert!(!events.iter().any(
         |e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)
@@ -517,6 +519,7 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
         text("done without testing"),
         call("t1_4", "bash", json!({ "command": "true" })),
         text("verified t1"),
+        text("VERDICT: PASS"),
         // Turn 2
         call("t2_1", "read_file", json!({ "path": "a.txt" })),
         call(
@@ -560,8 +563,8 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
         )
     };
     assert_eq!(
-        reqs, 15,
-        "turn 1 (6) + turn 2 (5) + turn 3 (4) = 15 requests"
+        reqs, 16,
+        "turn 1 (6 + 1 critic) + turn 2 (5) + turn 3 (4) = 16 requests"
     );
     assert!(
         has_edit_note(&e1),
@@ -1177,4 +1180,76 @@ async fn repro_critic_preserves_newlines_in_wakeup_and_keeps_clean_stop_on_budge
     )));
     assert!(matches!(ev2.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{ev2:?}");
     let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repro_critic_v3_triggers_at_4_rounds_uses_16k_cap_packs_nongit_subdir_claim_and_stays_silent_readonly() {
+    // Part 1: 4-round non-git turn with >64 input files, bash subdir deliverable, 16,384 cap, markdown verdict.
+    let dir = std::env::temp_dir().join(format!("omx-critic-v3-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(project.join("inputs")).unwrap();
+    for i in 0..70 {
+        std::fs::write(project.join(format!("inputs/inv_{i:02}.txt")), format!("amt={i}\n")).unwrap();
+    }
+    std::fs::write(project.join("spec.md"), "Write total=42 into out/result.csv\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    let (url, bodies) = recording_endpoint(vec![
+        call("r1", "read_file", json!({ "path": "spec.md" })),
+        call("b1", "bash", json!({ "command": "mkdir -p out && printf 'total=42\\n' > out/result.csv" })),
+        call("b2", "bash", json!({ "command": "cat out/result.csv" })),
+        call("b3", "bash", json!({ "command": "grep -q 'total=42' out/result.csv" })),
+        text("<think>private</think>Wrote total=42 to out/result.csv."),
+        text("**VERDICT: PASS** — matches spec.md"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "follow spec.md").await;
+    let reqs: Vec<Value> = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(reqs.len(), 6, "4 tool rounds + 1 stop + 1 critic call");
+    let critic_req = &reqs[5];
+    assert_eq!(critic_req["max_tokens"], 16_384, "critic reply cap must be 16_384: {critic_req}");
+    let bundle = critic_req["messages"][1]["content"].as_str().unwrap();
+    assert!(bundle.contains("## Agent Final Claim\nWrote total=42 to out/result.csv."), "{bundle}");
+    assert!(!bundle.contains("private"), "think block stripped from claim: {bundle}");
+    assert!(bundle.contains("### out/result.csv\ntotal=42"), "subdir bash deliverable packed: {bundle}");
+    assert!(bundle.contains("### Existing Workspace Context\n") && bundle.contains("#### spec.md"), "{bundle}");
+    assert!(events.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=pass repro=none woke=false]"
+    )));
+
+    // Part 2: 4-round read-only non-git turn triggers ZERO critic calls.
+    let dir2 = std::env::temp_dir().join(format!("omx-critic-ro-{}", uuid::Uuid::new_v4()));
+    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
+    std::fs::create_dir_all(&proj2).unwrap();
+    std::fs::write(proj2.join("spec.md"), "answer=42\n").unwrap();
+    let proj2 = proj2.canonicalize().unwrap();
+    let (url2, bodies2) = recording_endpoint(vec![
+        call("r1", "read_file", json!({ "path": "spec.md" })),
+        call("b1", "bash", json!({ "command": "ls" })),
+        call("b2", "bash", json!({ "command": "true" })),
+        call("b3", "bash", json!({ "command": "true" })),
+        text("The answer is 42."),
+    ])
+    .await;
+    configure(&data2, &proj2, &url2);
+    let (core2, mut rx2) = Core::new(data2).unwrap();
+    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
+    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "what is the answer?").await;
+    let reqs2 = bodies2.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir2);
+    assert_eq!(reqs2, 5, "read-only 4-round turn must skip critic");
+    assert!(!ev2.iter().any(|e| matches!(
+        e, AgentEvent::HarnessNote { text, .. } if text.starts_with("[critic:")
+    )));
 }

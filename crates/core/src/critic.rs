@@ -2,21 +2,19 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{collections::*, fs, path::*, sync::Arc, time::Duration};
-use crate::client::{strip_leading_think, ChatClient, StreamDelta, TRUNCATED};
+use crate::client::{ChatClient, StreamDelta, TRUNCATED};
 use crate::compaction::{git_cmd, is_compaction_digest, take_note_bytes, to_real, RequestSpend};
 use crate::execution::{self, IdleWatch, ProcessOutput, ProcessRequest, StdinMode, Termination};
-use crate::notes::{file_stamp, git_head, git_out, git_top, is_meta, parse_porcelain_z};
-use crate::notes::{ClosingCheck, Stamp};
+use crate::notes::{self, file_stamp, git_head, git_out, is_meta, ClosingCheck, Stamp};
 use crate::permissions::{PermissionDecision as PD, TurnPermissions};
 use crate::{config::ApprovalMode, hooks::*, state::*, text::*, types::*};
 
-const BUNDLE_MAX: usize = 16_384;
-const BIN_EXTS: &str = "png|jpg|jpeg|gif|webp|bmp|ico|pdf|zip|tar|gz|tgz|bz2|xz|7z|so|dylib|dll|exe|o|a|wasm|bin|db|sqlite|sqlite3|parquet|npy|npz|pt|pth|onnx|h5|hdf5|pkl|pickle|woff|woff2|ttf|otf|mp3|mp4|wav";
+const BUNDLE_MAX: usize = 24_576;
 const RUNNERS: &str = "python|python3|pytest|node|npm|npx|tsx|cargo|go|uv|poetry|rg|jq|timeout|bc";
 const LOCKS: &str = "/package-lock.json|/pnpm-lock.yaml|/go.sum";
 const TDIRS: &str = "/test/|/tests/|/__tests__/|/spec/|/test_";
 const T: &str = "_test.py|_test.rs|_test.go|.test.js|.test.ts|.test.tsx|.spec.js|.spec.ts|_spec.rb";
-const CRITIC_PROMPT: &str = "You are an independent single-shot verification critic reviewing a completed coding task.\nCheck ONLY for literal specification violations, missing edge cases, wrong output formats, or crash/OOM bugs comparing the User Prompt against the Workspace Changes. Never nitpick style or invent unseen file paths.\nReason briefly and output ONLY:\nVERDICT: PASS\nOR:\nVERDICT: FAIL\nDEFECT: <one-line concrete defect>\nREPRO_CMD:\n```bash\n<self-contained read-only or $TMPDIR-only command using paths/runners from Recent Bash that exits non-zero iff the defect is present and 0 once fixed>\n```\nNever modify workspace files or run destructive/git-history commands; keep REPRO_CMD fast (<15s).";
+const CRITIC_PROMPT: &str = "You are an independent single-shot verification critic reviewing a completed task.\nCheck ONLY for literal spec violations, wrong output formats/schemas/dimensions, missing edge cases, crash/OOM bugs, or discrepancies between Agent Final Claim and disk — using differential/invariant checks against workspace inputs/references. Never nitpick style or invent unseen file paths.\nReason briefly and output ONLY:\nVERDICT: PASS\nOR:\nVERDICT: FAIL\nDEFECT: <one-line concrete defect>\nREPRO_CMD:\n```bash\n<self-contained fast (<15s) command using paths/runners from Recent Bash that exits non-zero iff the defect is present and 0 once fixed; may write temporary test scripts inside $TMPDIR>\n```\nNever modify workspace files or run destructive/git-history commands.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CriticVerdict {
@@ -44,10 +42,29 @@ fn git_diff(root: &Path, flag: &str, head: Option<&str>, path: Option<&str>) -> 
 fn classify_path(rel: &str, is_new: bool) -> Option<u8> {
     let low = format!("/{}", rel.to_ascii_lowercase());
     let ext = low.rsplit_once('.').map_or("", |(_, e)| e);
-    let skip = is_meta(rel) || has(LOCKS, |l| low.ends_with(l)) || has(BIN_EXTS, |b| b == ext);
+    let bin = notes::is_bin_ext(Path::new(rel));
+    let skip = is_meta(rel) || has(LOCKS, |l| low.ends_with(l)) || bin;
     let t = has(TDIRS, |x| low.contains(x)) || has(T, |s| low.ends_with(s));
     let doc = !is_new && matches!(ext, "md" | "markdown" | "rst" | "txt");
     (!skip).then_some(if t || doc { 3 } else { 1 + u8::from(is_new) })
+}
+fn strip_thinks(mut s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    loop {
+        let a = s.find("<think>").map(|i| (i, 7, "</think>"));
+        let b = s.find("<thinking>").map(|i| (i, 10, "</thinking>"));
+        let Some((i, n, c)) = a.into_iter().chain(b).min_by_key(|x| x.0) else { break };
+        out.push_str(&s[..i]);
+        let Some(j) = s[i + n..].find(c) else { return out };
+        s = &s[i + n + j + c.len()..];
+    }
+    out + s
+}
+fn strip_kw<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
+    let s = line.trim_start_matches(|c: char| c.is_whitespace() || "*_`#>".contains(c));
+    let r = s.get(..kw.len())?.eq_ignore_ascii_case(kw).then(|| &s[kw.len()..])?;
+    let r = r.trim_start_matches(['*', '_', '`', ' ', '\t']).strip_prefix(':')?;
+    Some(r.trim_start_matches(['*', '_', ' ', '\t']))
 }
 fn push_cap(dst: &mut String, s: &str, max: usize) -> bool {
     let rem = max.saturating_sub(dst.len());
@@ -60,6 +77,9 @@ fn push_cap(dst: &mut String, s: &str, max: usize) -> bool {
     s.len() <= rem
 }
 
+fn is_bin(b: &[u8]) -> bool {
+    b.iter().take(8_192).any(|&x| x == 0)
+}
 pub(crate) fn pack_bundle(c: &ClosingCheck<'_>, messages: &[ChatMessage]) -> String {
     let sep = crate::prompt::NOTE_SEPARATOR;
     let mut ps = messages.iter().filter_map(|m| {
@@ -89,13 +109,23 @@ pub(crate) fn pack_bundle(c: &ClosingCheck<'_>, messages: &[ChatMessage]) -> Str
             break;
         }
     }
+    let cl = messages.iter().rev().find_map(|m| {
+        let t = strip_thinks((m.role == "assistant").then_some(m.content.as_deref()?)?);
+        let t = t.trim();
+        (!t.is_empty()).then(|| format!("\n## Agent Final Claim\n{}\n", take_note_bytes(t, 700)))
+    });
     let b = if bash.is_empty() { "(none)\n" } else { &bash };
-    let mut out = format!("## User Prompt\n{p}\n\n## Recent Bash\n{b}\n## Workspace Changes\n");
-    let ws_cap = (out.len() + 11_264).min(BUNDLE_MAX);
+    let cl = cl.as_deref().unwrap_or("");
+    let mut out = format!("## User Prompt\n{p}\n\n## Recent Bash\n{b}{cl}\n## Workspace Changes\n");
+    let ws_cap = (out.len() + 18_432).min(BUNDLE_MAX);
     let (root, head, git) = (&c.root_canon, c.initial_head.as_deref(), c.is_git);
     let fsz = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
-    let mut items: Vec<(u8, u64, String, PathBuf, bool)> = Vec::new();
-    let mut seen = HashSet::new();
+    let (mut items, mut unmod, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+    let mut add = |r: String, abs: PathBuf, is_new: bool, diff: bool| {
+        if let Some(ti) = classify_path(&r, is_new).filter(|_| seen.insert(r.clone())) {
+            items.push((ti, fsz(&abs), r, abs, diff));
+        }
+    };
     if git {
         let st = git_diff(root, "--stat", head, None);
         let st = take_note_bytes(st.trim(), 1_200);
@@ -105,12 +135,8 @@ pub(crate) fn pack_bundle(c: &ClosingCheck<'_>, messages: &[ChatMessage]) -> Str
         let trk = git_diff(root, "--name-only", head, None);
         let untrk = git_out(root, &["ls-files", "--others", "--exclude-standard"]);
         for (raw, diff, lim) in [(trk, true, 256), (untrk, false, 30)] {
-            for r in raw.lines().filter(|s| !s.trim().is_empty()).take(lim) {
-                let r = r.trim();
-                if let Some(ti) = classify_path(r, !diff).filter(|_| seen.insert(r.to_string())) {
-                    let abs = root.join(r);
-                    items.push((ti, fsz(&abs), r.into(), abs, diff));
-                }
+            for r in raw.lines().map(str::trim).filter(|s| !s.is_empty()).take(lim) {
+                add(r.into(), root.join(r), !diff, diff);
             }
         }
     } else {
@@ -128,11 +154,20 @@ pub(crate) fn pack_bundle(c: &ClosingCheck<'_>, messages: &[ChatMessage]) -> Str
             let hdr = format!("### Root files\n{}\n", take_note_bytes(&ls.join(", "), 600));
             let _ = push_cap(&mut out, &hdr, ws_cap);
         }
+        for (abs, st) in notes::walk_nongit(root) {
+            if let Ok(rel) = abs.strip_prefix(root) {
+                let (d, sz) = (rel.display().to_string(), fsz(&abs));
+                if c.initial_files.get(&abs) != Some(&st) {
+                    add(d, abs.clone(), !c.initial_files.contains_key(&abs), false);
+                } else if sz <= 4_096 && classify_path(&d, true).is_some() {
+                    unmod.push((sz, d, abs));
+                }
+            }
+        }
     }
     for abs in c.st.mutated.keys() {
-        let d = abs.strip_prefix(root).unwrap_or(abs).display().to_string();
-        if let Some(ti) = classify_path(&d, git).filter(|_| seen.insert(d.clone())) {
-            items.push((ti, fsz(abs), d, abs.clone(), false));
+        if let Ok(rel) = abs.strip_prefix(root) {
+            add(rel.display().to_string(), abs.clone(), git, false);
         }
     }
     items.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
@@ -160,7 +195,7 @@ pub(crate) fn pack_bundle(c: &ClosingCheck<'_>, messages: &[ChatMessage]) -> Str
             format!("[{disp}: {kb} KB, skipped]\n")
         } else {
             let Ok(b) = fs::read(&abs) else { continue };
-            if b.iter().take(8_192).any(|&x| x == 0) {
+            if is_bin(&b) {
                 format!("[{disp}: binary, {kb} KB, skipped]\n")
             } else {
                 let s = String::from_utf8_lossy(&b);
@@ -171,21 +206,43 @@ pub(crate) fn pack_bundle(c: &ClosingCheck<'_>, messages: &[ChatMessage]) -> Str
             break;
         }
     }
+    if !git && out.len() + 1_024 < ws_cap {
+        unmod.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let (ctx_cap, mut hdr) = ((out.len() + 6_144).min(ws_cap), false);
+        for (_, disp, abs) in unmod.into_iter().filter(|(_, d, _)| !seen.contains(d)) {
+            let Ok(b) = fs::read(&abs) else { continue };
+            if b.len() <= 4_096 && !is_bin(&b) {
+                let h = if std::mem::replace(&mut hdr, true) { "" } else { "### Existing Workspace Context\n" };
+                let ch = format!("{h}#### {disp}\n{}\n", String::from_utf8_lossy(&b));
+                if !push_cap(&mut out, &ch, ctx_cap) || out.len() + 48 >= ctx_cap {
+                    break;
+                }
+            }
+        }
+    }
     out.truncate(floor_char_boundary(&out, BUNDLE_MAX));
     out
 }
 
 pub(crate) fn parse_verdict(raw: &str) -> CriticVerdict {
     (|| {
-        let clean = strip_leading_think(raw).unwrap_or_else(|| raw.into());
+        let clean = strip_thinks(raw);
         let mut it = clean.lines();
-        let v = it.find(|l| matches!(l.trim(), "VERDICT: PASS" | "VERDICT: FAIL"))?;
-        if v.trim() == "VERDICT: PASS" {
+        let pass = it.find_map(|l| {
+            let v = strip_kw(l, "verdict")?.trim_start_matches('`');
+            let sep = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+            let t = v.split(sep).next()?.to_ascii_lowercase();
+            (t == "pass").then_some(true).or((t == "fail").then_some(false))
+        })?;
+        if pass {
             return Some(CriticVerdict::Pass);
         }
-        let def = it.find_map(|l| l.trim().strip_prefix("DEFECT:"))?.trim();
-        let ok = !def.is_empty() && it.any(|l| matches!(l.trim(), "```bash" | "```sh" | "```"));
-        let rest: Vec<&str> = ok.then(|| it.collect())?;
+        let d = it.find_map(|l| strip_kw(l, "defect"))?;
+        let d = d.trim().trim_end_matches(['*', '_']).trim();
+        let odd = d.ends_with('`') && d.bytes().filter(|&b| b == b'`').count() % 2 == 1;
+        let def = if odd { d[..d.len() - 1].trim() } else { d };
+        let fence = |l: &str| matches!(l.trim(), "```bash" | "```sh" | "```shell" | "```");
+        let rest: Vec<&str> = (!def.is_empty() && it.any(fence)).then(|| it.collect())?;
         let end = rest.iter().position(|l| l.trim() == "```")?;
         let cmd = rest[..end].join("\n").trim().to_string();
         (!cmd.is_empty() && cmd.len() <= 4_096).then(|| CriticVerdict::Fail(def.into(), cmd))
@@ -229,14 +286,13 @@ pub(crate) fn is_destructive_cmd(cmd: &str) -> bool {
     let split = low.split(['\n', ';', '|', '&', '(', ')', '`']);
     has("dd if=|mkfs", |p| low.contains(p)) || split.into_iter().any(bad)
 }
-fn repro_inv(root: &Path, top: Option<&Path>, mut dirs: Option<&mut HashSet<PathBuf>>) -> (Vec<(bool, PathBuf)>, bool) {
+type Inv = (Vec<(bool, PathBuf)>, bool);
+fn repro_inv(root: &Path, top: Option<&Path>, mut dirs: Option<&mut HashSet<PathBuf>>) -> Inv {
     if let Some(top) = top {
         let a = ["status", "--porcelain=v1", "-z", "-uall", "--", "."];
         let o = git_cmd(root, &a).output().ok().filter(|o| o.status.success());
-        return match o {
-            Some(o) => (parse_porcelain_z(&String::from_utf8_lossy(&o.stdout), top), false),
-            None => (Vec::new(), true),
-        };
+        let Some(o) = o else { return (Vec::new(), true) };
+        return (notes::parse_porcelain_z(&String::from_utf8_lossy(&o.stdout), top), false);
     }
     let (mut out, mut st) = (Vec::new(), vec![root.to_path_buf()]);
     while let Some(dir) = st.pop() {
@@ -260,20 +316,21 @@ fn repro_inv(root: &Path, top: Option<&Path>, mut dirs: Option<&mut HashSet<Path
 }
 type Bk = HashMap<PathBuf, (Vec<u8>, fs::Permissions)>;
 type GitCtx = (Option<PathBuf>, Option<String>, Option<PathBuf>);
-type Pre = BTreeMap<PathBuf, (Stamp, bool)>;
-struct ReproGuard<'a>(PathBuf, &'a ClosingCheck<'a>, GitCtx, Pre, HashSet<PathBuf>, Bk, bool, bool);
+type GuardState = (BTreeMap<PathBuf, (Stamp, bool)>, HashSet<PathBuf>, Bk);
+struct ReproGuard<'a>(PathBuf, &'a ClosingCheck<'a>, GitCtx, GuardState, bool, bool);
 impl<'a> ReproGuard<'a> {
     fn new(c: &'a ClosingCheck<'a>) -> std::io::Result<Self> {
         let mut dir = PathBuf::from("/tmp/openmax-scratch");
         if fs::create_dir_all(&dir).is_err() {
             dir = std::env::temp_dir().join("openmax-scratch");
         }
-        let sc = dir.join(format!("repro-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let id = uuid::Uuid::new_v4();
+        let sc = dir.join(format!("repro-{}-{}", std::process::id(), id.simple()));
         fs::create_dir_all(sc.join("gcov"))?;
         #[cfg(unix)]
         let _ = fs::set_permissions(&sc, PermissionsExt::from_mode(0o700));
         let root = &c.root_canon;
-        let top = c.is_git.then(|| git_top(root)).flatten();
+        let top = c.is_git.then(|| notes::git_top(root)).flatten();
         let head = top.as_ref().and_then(|_| git_head(root));
         let idx = top.as_ref().and_then(|_| {
             let gi = sc.join("git-index");
@@ -320,20 +377,21 @@ impl<'a> ReproGuard<'a> {
                 }
             }
         }
-        Ok(Self(sc, c, (top, head, idx), pre, dirs, bk, trunc, false))
+        Ok(Self(sc, c, (top, head, idx), (pre, dirs, bk), trunc, false))
     }
     fn rollback(&mut self) -> bool {
-        if std::mem::replace(&mut self.7, true) {
+        if std::mem::replace(&mut self.5, true) {
             return true;
         }
         let (root, git) = (&self.1.root_canon, self.2 .0.is_some());
+        let (pre, dirs, bk) = &self.3;
         let head_ok = !git || git_head(root) == self.2 .1;
         let mut bad = !head_ok;
         let is_sym = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
         let rm_prune = |p: &Path| {
             let ok = fs::remove_file(p).is_ok();
             let mut cur = ok.then(|| p.parent()).flatten();
-            let can = |d: &&Path| *d != root && d.starts_with(root) && !self.4.contains(*d);
+            let can = |d: &&Path| *d != root && d.starts_with(root) && !dirs.contains(*d);
             while let Some(d) = cur.filter(can) {
                 if fs::remove_dir(d).is_err() {
                     break;
@@ -342,15 +400,12 @@ impl<'a> ReproGuard<'a> {
             }
             ok
         };
-        for (p, &(st, sym)) in &self.3 {
-            if sym {
-                continue;
-            }
-            if st.is_none() {
+        for (p, &(st, sym)) in pre {
+            if !sym && st.is_none() {
                 bad |= fs::symlink_metadata(p).is_ok() && !rm_prune(p);
-            } else if file_stamp(p, true) != st {
+            } else if !sym && file_stamp(p, true) != st {
                 bad |= is_sym(p)
-                    || !self.5.get(p).is_some_and(|(b, pm)| {
+                    || !bk.get(p).is_some_and(|(b, pm)| {
                         let ok = p.parent().is_some_and(|d| fs::create_dir_all(d).is_ok());
                         let f = |x: &fs::File| x.set_permissions(pm.clone());
                         ok && crate::sessions::replace_atomic(p, b, 0o600, f).is_ok()
@@ -358,13 +413,13 @@ impl<'a> ReproGuard<'a> {
             }
         }
         let (post, pt) = repro_inv(root, self.2 .0.as_deref(), None);
-        let trunc = self.6 || pt;
+        let trunc = self.4 || pt;
         bad |= pt && git;
         let co = |r: &str| {
             git_cmd(root, &["checkout", "HEAD", "--", r]).status().is_ok_and(|s| s.success())
         };
         for (trk, p) in post {
-            if self.3.contains_key(&p) || !p.starts_with(root) {
+            if pre.contains_key(&p) || !p.starts_with(root) {
                 continue;
             }
             if trunc {
@@ -376,10 +431,7 @@ impl<'a> ReproGuard<'a> {
                 bad |= !rm_prune(&p);
             }
         }
-        let sym_bad = |(p, &(st, s)): (&PathBuf, &(Stamp, bool))| {
-            s && (!is_sym(p) || file_stamp(p, true) != st)
-        };
-        bad |= self.3.iter().any(sym_bad);
+        bad |= pre.iter().any(|(p, &(st, s))| s && (!is_sym(p) || file_stamp(p, true) != st));
         !bad
     }
 }
@@ -436,7 +488,8 @@ fn classify_repro(out: &ProcessOutput, scratch: &Path) -> Result<ReproOk, &'stat
     }
     (!syn).then(|| (format!("exit_{code}"), format!("exit {code}"), body)).ok_or("syntax_err")
 }
-async fn run_repro(c: &ClosingCheck<'_>, cmd: &str, timeout: Duration, cancel: &Arc<CancelToken>) -> Result<ReproOk, &'static str> {
+type ReproRes = Result<ReproOk, &'static str>;
+async fn run_repro(c: &ClosingCheck<'_>, cmd: &str, to: Duration, tok: &Arc<CancelToken>) -> ReproRes {
     let mut g = ReproGuard::new(c).map_err(|_| "scratch_err")?;
     let mut env = vec![
         ("TMPDIR".into(), g.0.as_os_str().into()),
@@ -453,7 +506,7 @@ async fn run_repro(c: &ClosingCheck<'_>, cmd: &str, timeout: Duration, cancel: &
         args: vec!["-c".into(), cmd.into()],
         cwd: c.root_canon.clone(),
         stdin: StdinMode::Null,
-        timeout,
+        timeout: to,
         idle_watch: IdleWatch::AfterMemoryKill,
         capture,
         sandbox: None,
@@ -461,7 +514,7 @@ async fn run_repro(c: &ClosingCheck<'_>, cmd: &str, timeout: Duration, cancel: &
         self_link: false,
         env,
     };
-    let res = execution::run_process(req, cancel.clone()).await;
+    let res = execution::run_process(req, tok.clone()).await;
     g.rollback().then_some(()).ok_or("mutated")?;
     classify_repro(&res.map_err(|_| "spawn_err")?, &g.0)
 }
@@ -473,18 +526,18 @@ pub(crate) async fn maybe_repro_critic<F: Fn(&ChatMessage) -> usize>(
     (c, msgs): (&mut ClosingCheck<'_>, &mut Vec<ChatMessage>),
     (spend, has_next): (&mut RequestSpend, bool),
 ) -> bool {
-    let chk = std::env::var("OPENMAX_CHECK").is_ok_and(|v| !v.is_empty() && !v.ends_with("-author"));
+    let ev = std::env::var("OPENMAX_CHECK");
+    let chk = ev.is_ok_and(|v| !v.is_empty() && !v.ends_with("-author"));
     let on = |k| std::env::var(k).is_ok_and(|v| v == "1");
     let off = chk || on("OPENMAX_CRITIC_REPRO") || on("OPENMAX_NO_CRITIC");
-    let a = mode == ApprovalMode::Auto && !c.st.critic_ran && c.st.executed_rounds >= 8 && has_next;
-    let b = a && !c.st.mutated.is_empty() && !c.st.last_bash_failed && spend.admits_output();
-    if !(b && !off && !c.is_dirty() && !c.has_dead_daemons()) {
+    let a = mode == ApprovalMode::Auto && !c.st.critic_ran && c.st.executed_rounds >= 4 && has_next;
+    let b = a && !c.st.last_bash_failed && spend.admits_output() && !off && !c.is_dirty();
+    if !(b && !c.has_dead_daemons() && (!c.st.mutated.is_empty() || c.has_nongit_changes())) {
         return false;
     }
     c.st.critic_ran = true;
-    let send = |text| core.send_agent(sid, AgentEvent::HarnessNote { call_id: String::new(), text });
     let emit = |v: &str, r: &str, w: bool| {
-        send(format!("[critic: ran=true verdict={v} repro={r} woke={w}]"));
+        notes::emit_note(core, sid, format!("[critic: ran=true verdict={v} repro={r} woke={w}]"));
         w
     };
     let u = ChatMessage::user(pack_bundle(c, msgs));
@@ -492,17 +545,13 @@ pub(crate) async fn maybe_repro_critic<F: Fn(&ChatMessage) -> usize>(
     let est = to_real(req.iter().map(est_fn).sum::<usize>(), factor);
     let (max_out, max_ctx) = client.reply_bounds;
     let avail = max_ctx.saturating_sub(est.saturating_add(1_024));
-    let lim = spend.cap_reply(4_096usize.min(max_out).min(avail));
+    let lim = spend.cap_reply(16_384usize.min(max_out).min(avail));
     if avail < 256 || lim < 64 || !spend.admits(est) {
         return emit("skipped", "budget", false);
     }
-    let (mut resent, tok) = (Vec::new(), cancel.clone());
-    let cb = |d| {
-        if let StreamDelta::Usage(u) = d {
-            resent.push(u);
-        }
-    };
-    let res = client.stream_chat(&req, lim, "[]", tok, cb).await;
+    let mut resent = Vec::new();
+    let cb = |d| if let StreamDelta::Usage(u) = d { resent.push(u); };
+    let res = client.stream_chat(&req, lim, "[]", cancel.clone(), cb).await;
     resent.into_iter().for_each(|u| spend.charge(core, sid, u));
     let Ok(reply) = res else {
         return emit("error", "none", false);
@@ -550,7 +599,7 @@ pub(crate) async fn maybe_repro_critic<F: Fn(&ChatMessage) -> usize>(
     let note = format!("[harness: independent verification reproduced a defect on disk:\nDefect: {d}\nCommand ({summary}): `{r}`\nOutput:\n{o}\nFix the root cause and re-verify before finishing.]");
     emit("fail", &tag, true);
     msgs.push(ChatMessage::note(note.clone()));
-    send(note);
+    notes::emit_note(core, sid, note);
     crate::transcript::save_messages(core, sid, msgs, false).await;
     true
 }
@@ -1103,5 +1152,103 @@ mod tests {
         let bundle = pack_bundle(&closing, &[ChatMessage::user("create app.py")]);
         assert!(bundle.contains("### app.py") && bundle.contains("return 42"), "unborn commit diff must appear: {bundle}");
         let _ = fs::remove_dir_all(&unborn);
+    }
+
+    #[test]
+    fn parse_verdict_handles_markdown_trailing_text_and_multiple_thinks() {
+        for pass in [
+            "**VERDICT: PASS**",
+            "**VERDICT:** PASS",
+            "**VERDICT**: pass",
+            "VERDICT: PASS — looks good",
+            "### > _verdict:_ `PASS` (all invariants hold)",
+            "<think>VERDICT: FAIL</think>\nNote\n<thinking>VERDICT: FAIL</thinking>\nVERDICT: PASS",
+        ] {
+            assert_eq!(parse_verdict(pass), CriticVerdict::Pass, "must pass: {pass:?}");
+        }
+        assert_eq!(parse_verdict("<think>unclosed VERDICT: PASS"), CriticVerdict::Malformed);
+        assert_eq!(parse_verdict("VERDICT: PASSING"), CriticVerdict::Malformed);
+        assert_eq!(parse_verdict("VERDICT: FAILED\nDEFECT: x\n```bash\nexit 1\n```"), CriticVerdict::Malformed);
+
+        let md_fail = "<think>check</think>\n### **VERDICT: FAIL** — off by one\n**DEFECT:** `calc()` returns `None`\n**REPRO_CMD:**\n```bash\npython3 -c 'exit(1)'\n```\n";
+        assert_eq!(
+            parse_verdict(md_fail),
+            CriticVerdict::Fail("`calc()` returns `None`".into(), "python3 -c 'exit(1)'".into())
+        );
+        let wrapped_def = "verdict: fail (mismatch)\n**DEFECT: empty input crashes**\n```sh\nexit 1\n```";
+        assert_eq!(
+            parse_verdict(wrapped_def),
+            CriticVerdict::Fail("empty input crashes".into(), "exit 1".into())
+        );
+        let bt_def = "VERDICT: FAIL\n`DEFECT: > 0 check fails`\n```bash\nexit 1\n```";
+        assert_eq!(
+            parse_verdict(bt_def),
+            CriticVerdict::Fail("> 0 check fails".into(), "exit 1".into())
+        );
+    }
+
+    #[test]
+    fn pack_bundle_non_git_diffs_over_64_files_excludes_scratch_backfills_context_and_includes_claim() {
+        let root = tmp_dir("nongit-v3");
+        fs::create_dir_all(root.join("inputs")).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        for i in 0..70 {
+            fs::write(root.join(format!("inputs/inv_{i:02}.txt")), format!("invoice {i}\n{}\n", "d".repeat(120))).unwrap();
+        }
+        for i in 0..30 {
+            fs::write(root.join(format!("assets/doc_{i:02}.pdf")), b"%PDF-1.4\0binary").unwrap();
+        }
+        fs::write(root.join("schema.json"), "{\"a\":1}\n").unwrap();
+        fs::write(root.join("spec.md"), "# Spec\nExact total must equal 42.\n").unwrap();
+        fs::write(root.join("big_ref.txt"), "r".repeat(5_000)).unwrap();
+        fs::write(root.join("raw.dat"), b"abc\0def").unwrap();
+        fs::write(root.join("package-lock.json"), "{}\n").unwrap();
+
+        let mut closing = ClosingCheck::new(&root);
+        assert!(!closing.has_nongit_changes(), "clean workspace has no changes");
+
+        // Bash-created deliverable in nested subdir (never passed to write_file).
+        fs::create_dir_all(root.join("out/deep")).unwrap();
+        fs::write(root.join("out/deep/deliverable.csv"), "id,total\n1,42\n").unwrap();
+        assert!(closing.has_nongit_changes(), "nested subdir deliverable must be detected");
+
+        // Outside-root scratch file recorded in mutated must be excluded from Workspace Changes.
+        let scratch_dir = tmp_dir("scratch-outside");
+        let scratch_file = scratch_dir.join("probe.py");
+        fs::write(&scratch_file, "SCRATCH_LEAK_MARKER = 1\n").unwrap();
+        closing.st.mutated.insert(scratch_file.clone(), file_stamp(&scratch_file, true));
+
+        let long_claim = format!("<think>SECRET_THOUGHT</think>Final total is 42. {}", "c".repeat(900));
+        let msgs = vec![
+            ChatMessage::user("compute totals into out/deep/deliverable.csv"),
+            ChatMessage::assistant(Some(long_claim), None),
+        ];
+        let bundle = pack_bundle(&closing, &msgs);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&scratch_dir);
+
+        assert!(bundle.len() <= BUNDLE_MAX, "len={}", bundle.len());
+        let pos_bash = bundle.find("## Recent Bash").unwrap();
+        let pos_claim = bundle.find("## Agent Final Claim\nFinal total is 42.").unwrap();
+        let pos_ws = bundle.find("## Workspace Changes").unwrap();
+        assert!(pos_bash < pos_claim && pos_claim < pos_ws, "{bundle}");
+        assert!(!bundle.contains("SECRET_THOUGHT"));
+        let claim_body = &bundle[pos_claim + "## Agent Final Claim\n".len()..pos_ws].trim();
+        assert!(claim_body.len() <= 700, "claim cap 700B, got {}", claim_body.len());
+
+        assert!(bundle.contains("### out/deep/deliverable.csv\nid,total\n1,42"), "{bundle}");
+        assert!(!bundle.contains("SCRATCH_LEAK_MARKER") && !bundle.contains("probe.py"), "{bundle}");
+
+        let pos_ctx = bundle.find("### Existing Workspace Context\n").unwrap();
+        assert!(pos_ws < pos_ctx);
+        let pos_schema = bundle.find("#### schema.json").unwrap();
+        let pos_spec = bundle.find("#### spec.md").unwrap();
+        assert!(pos_ctx < pos_schema && pos_schema < pos_spec, "sorted by (size, rel_path): {bundle}");
+        assert!(!bundle.contains("#### big_ref.txt"), ">4KB unmodified excluded");
+        assert!(!bundle.contains("#### raw.dat"), "binary unmodified excluded");
+        assert!(!bundle.contains("#### package-lock.json"), "lockfile excluded");
+        assert!(!bundle.contains("doc_00.pdf"), "binary ext excluded");
+        let ctx_len = bundle.len() - pos_ctx;
+        assert!(ctx_len <= 6_144 + 64, "context backfill capped at ~6KB: {ctx_len}");
     }
 }

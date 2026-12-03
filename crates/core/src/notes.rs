@@ -1,12 +1,11 @@
 //! Harness notes emitted into the transcript and on the wire for state the model did not produce.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::{fs, path::{Path, PathBuf}, sync::Arc};
 use ring::digest::{digest, SHA256};
 use crate::agent::unapproved_capability;
 use crate::config::ApprovalMode;
-use crate::hooks::Hooks;
+use crate::hooks::{HookFailure, Hooks};
 use crate::permissions::TurnPermissions;
 use crate::registry::Registry;
 use crate::state::Core;
@@ -24,23 +23,27 @@ const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
 
 type Msgs = Vec<ChatMessage>;
-pub(crate) fn report_hook_failures(core: &Arc<Core>, sid: &str, fs: Vec<crate::hooks::HookFailure>) {
+type Stamps = BTreeMap<PathBuf, Stamp>;
+pub(crate) fn report_hook_failures(core: &Arc<Core>, sid: &str, fs: Vec<HookFailure>) {
     for f in fs {
-        let (hook, event, detail) = (f.hook, f.event.to_string(), f.detail);
-        core.send_agent(sid, AgentEvent::HookFailed { hook, event, detail });
+        core.send_agent(sid, AgentEvent::HookFailed { hook: f.hook, event: f.event.to_string(), detail: f.detail });
     }
 }
-pub(crate) fn hook_clause(f: &crate::hooks::HookFailure, what: &str) -> String {
+pub(crate) fn hook_clause(f: &HookFailure, what: &str) -> String {
     let (h, d) = (crate::text::one_line(&f.hook), crate::text::one_line(&f.detail));
     format!("'{h}' on {}{what}: {d}", f.event)
 }
 pub(crate) fn insert_startup_note(core: &Arc<Core>, sid: &str, m: &mut Msgs, text: String) {
     insert_note(core, sid, m, m.len().saturating_sub(1), text);
 }
+pub(crate) fn emit_note(core: &Arc<Core>, sid: &str, text: String) {
+    let call_id = String::new();
+    core.send_agent(sid, AgentEvent::HarnessNote { call_id, text });
+}
 pub(crate) fn insert_note(core: &Arc<Core>, sid: &str, m: &mut Msgs, at: usize, text: String) {
     let text = crate::text::one_line(&text);
     m.insert(at, ChatMessage::note(text.clone()));
-    core.send_agent(sid, AgentEvent::HarnessNote { call_id: String::new(), text });
+    emit_note(core, sid, text);
 }
 pub(crate) fn append_and_emit_note(core: &Arc<Core>, sid: &str, m: &mut [ChatMessage], note: &str) {
     let text = crate::prompt::defuse_note_header(&crate::text::one_line(note)).into_owned();
@@ -48,24 +51,21 @@ pub(crate) fn append_and_emit_note(core: &Arc<Core>, sid: &str, m: &mut [ChatMes
     if let Some(last) = m.iter_mut().rev().find(|m| m.role == "tool") {
         call_id = last.tool_call_id.clone().unwrap_or_default();
         let c = last.content.get_or_insert_default();
-        if !c.is_empty() {
-            c.push('\n');
-        }
+        if !c.is_empty() { c.push('\n'); }
         c.push_str(&text);
     }
     core.send_agent(sid, AgentEvent::HarnessNote { call_id, text });
 }
 pub(crate) fn store_note(msgs: &mut Msgs, note: Option<&str>) {
-    let (hdr, note) = (crate::prompt::NOTE_HEADER, note.unwrap_or(crate::prompt::NOTE_HEADER));
+    let (hdr, sep) = (crate::prompt::NOTE_HEADER, crate::prompt::NOTE_SEPARATOR);
+    let note = note.unwrap_or(hdr);
     let ok = |m: &&ChatMessage| m.role == "user" || m.role == "tool";
-    fn has(m: &ChatMessage) -> Option<&str> {
-        m.content.as_deref().filter(|t| t.contains(crate::prompt::NOTE_HEADER))
-    }
-    if msgs.iter().rev().filter(ok).find_map(has).map_or(note == hdr, |t| t.ends_with(note)) {
+    let prev = msgs.iter().rev().filter(ok).find_map(|m| m.content.as_deref().filter(|t| t.contains(hdr)));
+    if prev.map_or(note == hdr, |t| t.ends_with(note)) {
         return;
     }
     match msgs.last_mut().filter(|m| ok(&&**m)) {
-        Some(l) => l.content.get_or_insert_default().push_str(&format!("{}{note}", crate::prompt::NOTE_SEPARATOR)),
+        Some(l) => l.content.get_or_insert_default().push_str(&format!("{sep}{note}")),
         None => msgs.push(ChatMessage::note(note)),
     }
 }
@@ -90,56 +90,56 @@ pub(crate) fn policy_notice_hash(s: &str) -> u64 {
 }
 pub(crate) fn rehydrate_policy_notices(msgs: &[ChatMessage]) -> HashSet<u64> {
     let mut seen = HashSet::new();
+    let mut add = |b: &str| seen.extend(b.split(NOTICE_JOINER).map(policy_notice_hash));
     for m in msgs {
         let Some(c) = m.content.as_deref() else { continue };
-        let bodies: Vec<&str> = match m.role.as_str() {
-            "user" => c.strip_prefix(POLICY_NOTE_PREFIX).and_then(|s| s.strip_suffix(']')).into_iter().collect(),
-            "tool" => c.split(PERMISSION_NOTE_PREFIX).skip(1).filter_map(|t| t.split(']').next()).collect(),
-            _ => continue,
-        };
-        seen.extend(bodies.into_iter().flat_map(|b| b.split(NOTICE_JOINER)).map(policy_notice_hash));
+        if m.role == "user" {
+            let b = c.strip_prefix(POLICY_NOTE_PREFIX).and_then(|s| s.strip_suffix(']'));
+            b.into_iter().for_each(&mut add);
+        } else if m.role == "tool" {
+            let bs = c.split(PERMISSION_NOTE_PREFIX).skip(1);
+            bs.filter_map(|t| t.split(']').next()).for_each(&mut add);
+        }
     }
     seen
 }
-pub(crate) async fn novel_policy_notices(core: &Arc<Core>, sid: &str, ns: Vec<String>) -> Vec<String> {
-    if ns.is_empty() {
-        return Vec::new();
-    }
-    let mut map = core.sessions.lock().await;
+pub(crate) async fn novel_policy_notices(c: &Arc<Core>, sid: &str, ns: Vec<String>) -> Vec<String> {
+    if ns.is_empty() { return Vec::new(); }
+    let mut map = c.sessions.lock().await;
     let Some(d) = map.get_mut(sid) else { return Vec::new() };
-    ns.into_iter().map(|n| canonical_notice(&n)).filter(|n| d.reported_policy_notices.insert(policy_notice_hash(n))).collect()
+    let keep = |n: &String| d.reported_policy_notices.insert(policy_notice_hash(n));
+    ns.into_iter().map(|n| canonical_notice(&n)).filter(keep).collect()
 }
 pub(crate) fn outside_approval_note(fresh: &[String]) -> String {
     format!("[approval activity this session did not perform: {}. Either a human acted at another terminal, or an agent process stepped around the session marker; surface this to the user and confirm it was theirs before relying on it. A capability whose exact bytes were approved now runs without a card; a retired one asks again. Verify what is live with bash: openmax --check.]", fresh.join("; "))
 }
-pub(crate) async fn narrate_outside_approvals(core: &Arc<Core>, sid: &str, root: &Path, m: &mut Msgs) {
-    if core.approval_mode(root) == ApprovalMode::Auto {
+pub(crate) async fn narrate_outside_approvals(c: &Arc<Core>, sid: &str, root: &Path, m: &mut Msgs) {
+    if c.approval_mode(root) == ApprovalMode::Auto { return; }
+    let Ok(events) = crate::ledger::approval_events(&c.data_dir, root) else { return };
+    let mut map = c.sessions.lock().await;
+    let Some(d) = map.get_mut(sid) else { return };
+    let Some(seen) = d.seen_ledger_events.as_mut() else {
+        d.seen_ledger_events = Some(events.iter().map(|e| e.id).collect());
         return;
-    }
-    let Ok(events) = crate::ledger::approval_events(&core.data_dir, root) else { return };
+    };
     let mut fresh = Vec::new();
-    {
-        let mut map = core.sessions.lock().await;
-        let Some(d) = map.get_mut(sid) else { return };
-        let Some(seen) = d.seen_ledger_events.as_mut() else {
-            d.seen_ledger_events = Some(events.iter().map(|e| e.id).collect());
-            return;
-        };
-        for e in events.iter().filter(|e| seen.insert(e.id) && e.session_id.as_deref() != Some(sid)) {
-            let v = if e.granted { "approved" } else { "approval retired for" };
-            fresh.push(format!("{v} {}", e.path.strip_prefix(root).unwrap_or(&e.path).display()));
-        }
+    for e in events.iter().filter(|e| seen.insert(e.id) && e.session_id.as_deref() != Some(sid)) {
+        let v = if e.granted { "approved" } else { "approval retired for" };
+        fresh.push(format!("{v} {}", e.path.strip_prefix(root).unwrap_or(&e.path).display()));
     }
+    drop(map);
     if !fresh.is_empty() {
-        insert_startup_note(core, sid, m, outside_approval_note(&fresh));
+        insert_startup_note(c, sid, m, outside_approval_note(&fresh));
     }
 }
-pub(crate) async fn report_schemas_over_budget(core: &Arc<Core>, sid: &str, m: &mut Msgs, st: usize, bt: usize) {
-    let first = core.sessions.lock().await.get_mut(sid).is_none_or(|d| !std::mem::replace(&mut d.schemas_over_budget_reported, true));
-    if !first {
-        return;
-    }
-    core.send_agent(sid, AgentEvent::SchemasOverBudget { schema_tokens: st, budget_tokens: bt });
+pub(crate) async fn report_schemas_over_budget(c: &Arc<Core>, s: &str, m: &mut Msgs, st: usize, bt: usize) {
+    let mut map = c.sessions.lock().await;
+    let dup = |d: &mut crate::state::SessionData| std::mem::replace(&mut d.schemas_over_budget_reported, true);
+    let seen = map.get_mut(s).is_some_and(dup);
+    drop(map);
+    if seen { return; }
+    let (schema_tokens, budget_tokens) = (st, bt);
+    c.send_agent(s, AgentEvent::SchemasOverBudget { schema_tokens, budget_tokens });
     let text = format!("[tool schemas cost ~{st} tokens of the ~{bt} this context window can spend on a request. They are resent whole every request, so history compacts early and a long turn may not fit at all. Price each tool with bash: openmax --spec usage, retire one you are not using (delete its .toml; the tools array drops it at /reload or in a new session), or raise context_tokens for this model.]");
     m.push(ChatMessage::note(crate::text::one_line(&text)));
 }
@@ -152,32 +152,29 @@ pub(crate) fn execution_policy_note(mode: ApprovalMode) -> String {
     format!("[execution policy: {}; {d}.]", mode.as_str())
 }
 pub(crate) fn rehydrate_approval_mode(msgs: &[ChatMessage]) -> Option<ApprovalMode> {
-    let ns = [ApprovalMode::Auto, ApprovalMode::Ask, ApprovalMode::Readonly].map(|m| (m, execution_policy_note(m)));
-    msgs.iter()
-        .rev()
-        .filter(|m| m.role == "user" || m.role == "tool")
-        .filter_map(|m| m.content.as_deref())
-        .flat_map(|c| c.lines().rev())
-        .find_map(|l| ns.iter().find(|(_, t)| l == t).map(|(m, _)| *m))
+    use ApprovalMode::*;
+    let ns = [Auto, Ask, Readonly].map(|m| (m, execution_policy_note(m)));
+    let ok = |m: &&ChatMessage| m.role == "user" || m.role == "tool";
+    let mut ls = msgs.iter().rev().filter(ok).filter_map(|m| m.content.as_deref()).flat_map(|c| c.lines().rev());
+    ls.find_map(|l| ns.iter().find(|(_, t)| l == t).map(|(m, _)| *m))
 }
-pub(crate) async fn narrate_approval_policy(core: &Arc<Core>, sid: &str, cur: ApprovalMode, m: &mut Msgs) {
-    let Some(last) = m.last().map(|m| m.role.as_str()).filter(|&r| r == "tool" || r == "user") else { return };
+pub(crate) async fn narrate_approval_policy(c: &Arc<Core>, s: &str, cur: ApprovalMode, m: &mut Msgs) {
+    let last = m.last().map(|m| m.role.as_str()).filter(|&r| r == "tool" || r == "user");
+    let Some(last) = last else { return };
     let (len, mut saved) = (m.len(), false);
-    let changed = core.sessions.lock().await.get_mut(sid).is_some_and(|s| {
-        if s.reported_approval_mode == Some(cur) {
-            return false;
-        }
+    let mut map = c.sessions.lock().await;
+    let changed = map.get_mut(s).is_some_and(|s| {
+        if s.reported_approval_mode == Some(cur) { return false; }
         (s.reported_approval_mode, saved) = (Some(cur), s.persisted_count == len);
         true
     });
-    if !changed {
-        return;
-    }
+    drop(map);
+    if !changed { return; }
     let text = execution_policy_note(cur);
     if last == "tool" {
-        append_and_emit_note(core, sid, m, &text);
+        append_and_emit_note(c, s, m, &text);
     } else {
-        insert_note(core, sid, m, if saved { len } else { len - 1 }, text);
+        insert_note(c, s, m, if saved { len } else { len - 1 }, text);
     }
 }
 
@@ -256,9 +253,15 @@ fn normalize_rel(root: &Path, path: &str) -> Option<String> {
     }
     (!parts.is_empty()).then(|| parts.join("/"))
 }
+fn has_ext(p: &Path, exts: &str) -> bool {
+    let Some(e) = p.extension().and_then(|e| e.to_str()) else { return false };
+    exts.split('|').any(|x| e.eq_ignore_ascii_case(x))
+}
 fn is_ephemeral_ext(p: &Path) -> bool {
-    const EXTS: &str = "pyc|pyo|log|out|pid|lock|tmp|whl|gcda";
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.split('|').any(|x| e.eq_ignore_ascii_case(x)))
+    has_ext(p, "pyc|pyo|log|out|pid|lock|tmp|whl|gcda")
+}
+pub(crate) fn is_bin_ext(p: &Path) -> bool {
+    has_ext(p, "png|jpg|jpeg|gif|webp|bmp|ico|pdf|zip|tar|gz|tgz|bz2|xz|7z|so|dylib|dll|exe|o|a|wasm|bin|db|sqlite|sqlite3|parquet|npy|npz|pt|pth|onnx|h5|hdf5|pkl|pickle|woff|woff2|ttf|otf|mp3|mp4|wav")
 }
 fn is_shared_meta_dir(c: &str) -> bool {
     const DIRS: &str = ".openmax|.agents|.git|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|.coverage";
@@ -276,36 +279,46 @@ fn is_outside_meta(p: &Path) -> bool {
     let dir = p.components().any(|c| c.as_os_str().to_str().is_some_and(is_shared_meta_dir));
     is_scratch(&p.to_string_lossy()) || dir || is_ephemeral_ext(p)
 }
-fn snapshot_ws(root: &Path, is_git: bool, tracked: &BTreeMap<PathBuf, Stamp>) -> BTreeMap<PathBuf, Stamp> {
-    let mut snap: BTreeMap<_, _> = tracked.keys().map(|p| (p.clone(), file_stamp(p, true))).collect();
-    let mut add = |p: PathBuf, n: &mut usize| -> bool {
-        snap.entry(p.clone()).or_insert_with(|| file_stamp(&p, false));
-        *n += 1;
-        *n >= 64
-    };
-    let mut n = 0;
-    if is_git {
-        let top = git_top(root).unwrap_or_else(|| root.to_path_buf());
-        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."];
-        for (_, p) in parse_porcelain_z(&git_out(root, &args), &top) {
-            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy();
-            if !is_meta(&rel) && add(p, &mut n) {
-                break;
+pub(crate) fn walk_nongit(root: &Path) -> Stamps {
+    let (mut out, mut q) = (BTreeMap::new(), VecDeque::from([(root.to_path_buf(), 0u8)]));
+    while let Some((dir, d)) = q.pop_front() {
+        let mut es: Vec<_> = fs::read_dir(&dir).into_iter().flatten().flatten().collect();
+        es.sort_by_key(|e| e.file_name());
+        for e in es {
+            let Ok(ft) = e.file_type() else { continue };
+            if is_meta(&e.file_name().to_string_lossy()) {
+                continue;
+            }
+            let p = e.path();
+            if ft.is_file() && !is_bin_ext(&p) {
+                out.insert(p.clone(), file_stamp(&p, false));
+                if out.len() >= 1_024 {
+                    return out;
+                }
+            } else if ft.is_dir() && d < 3 {
+                q.push_back((p, d + 1));
             }
         }
-    } else {
-        let mut stack = vec![(root.to_path_buf(), 0u8)];
-        while let Some((dir, depth)) = stack.pop() {
-            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                if is_meta(&e.file_name().to_string_lossy()) {
-                    continue;
-                }
-                let Ok(ft) = e.file_type() else { continue };
-                if ft.is_file() && add(e.path(), &mut n) {
-                    return snap;
-                } else if ft.is_dir() && depth < 2 {
-                    stack.push((e.path(), depth + 1));
-                }
+    }
+    out
+}
+fn snapshot_ws(root: &Path, is_git: bool, tracked: &Stamps) -> Stamps {
+    let mut snap: Stamps = tracked.keys().map(|p| (p.clone(), file_stamp(p, true))).collect();
+    if !is_git {
+        for (p, st) in walk_nongit(root) {
+            snap.entry(p).or_insert(st);
+        }
+        return snap;
+    }
+    let top = git_top(root).unwrap_or_else(|| root.to_path_buf());
+    let args = ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."];
+    let raw = git_out(root, &args);
+    for (_, p) in parse_porcelain_z(&raw, &top) {
+        let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy();
+        if !is_meta(&rel) {
+            snap.entry(p.clone()).or_insert_with(|| file_stamp(&p, false));
+            if snap.len() >= tracked.len() + 64 {
+                break;
             }
         }
     }
@@ -313,24 +326,25 @@ fn snapshot_ws(root: &Path, is_git: bool, tracked: &BTreeMap<PathBuf, Stamp>) ->
 }
 #[cfg(target_os = "linux")]
 mod proc_watch {
-    use super::{Daemon, HashSet, Path};
+    use super::{fs, Daemon, HashSet, Path};
     pub(super) fn alive_start(pid: u32) -> Option<u64> {
-        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let mut f = s.rsplit_once(')')?.1.split_whitespace();
         (!matches!(f.next()?, "Z" | "X" | "x")).then(|| f.nth(18)?.parse().ok()).flatten()
     }
     pub(super) fn pids() -> HashSet<u32> {
-        let rd = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        let rd = fs::read_dir("/proc").into_iter().flatten().flatten();
         rd.filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
     }
     pub(super) fn new_daemons(before: &HashSet<u32>, root: &Path) -> Vec<Daemon> {
         let tag = format!("OPENMAX_CALL_ID={}-", std::process::id());
         let check = |pid: u32| {
             let st = alive_start(pid)?;
-            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-            let env = cwd.starts_with(root).then(|| std::fs::read(format!("/proc/{pid}/environ")).ok()).flatten()?;
-            env.split(|&b| b == 0).any(|e| e.starts_with(tag.as_bytes())).then(|| {
-                let n = std::fs::read_to_string(format!("/proc/{pid}/comm")).map_or_else(|_| "process".into(), |s| s.trim().into());
+            let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+            let env = cwd.starts_with(root).then(|| fs::read(format!("/proc/{pid}/environ")).ok()).flatten()?;
+            let has = env.split(|&b| b == 0).any(|e| e.starts_with(tag.as_bytes()));
+            has.then(|| {
+                let n = fs::read_to_string(format!("/proc/{pid}/comm")).map_or_else(|_| "process".into(), |s| s.trim().into());
                 (pid, st, n)
             })
         };
@@ -390,6 +404,7 @@ pub(crate) struct ClosingCheck<'a> {
     pub(crate) root_canon: PathBuf,
     pub(crate) is_git: bool,
     pub(crate) initial_head: Option<String>,
+    pub(crate) initial_files: BTreeMap<PathBuf, Stamp>,
     pub(crate) st: ClosingState,
 }
 impl<'a> ClosingCheck<'a> {
@@ -397,8 +412,13 @@ impl<'a> ClosingCheck<'a> {
         let rc = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         let is_git = rc.ancestors().any(|d| d.join(".git").exists());
         let initial_head = is_git.then(|| git_head(&rc)).flatten();
+        let initial_files = if is_git { Stamps::new() } else { walk_nongit(&rc) };
         let st = ClosingState::default();
-        Self { project_root, root_canon: rc, is_git, initial_head, st }
+        Self { project_root, root_canon: rc, is_git, initial_head, initial_files, st }
+    }
+    pub(crate) fn has_nongit_changes(&self) -> bool {
+        let init = &self.initial_files;
+        !self.is_git && walk_nongit(&self.root_canon).iter().any(|(p, s)| init.get(p) != Some(s))
     }
     pub(crate) fn is_dirty(&self) -> bool {
         let ver = &self.st.verified;
@@ -412,46 +432,34 @@ impl<'a> ClosingCheck<'a> {
     }
     fn push_bash_digest(&mut self, cmd: &str, ok: bool, output: &str) {
         let cmd = cmd.trim();
-        if cmd.is_empty() {
-            return;
-        }
-        if self.st.recent_bash.len() >= 5 {
-            self.st.recent_bash.pop_front();
-        }
+        if cmd.is_empty() { return; }
+        if self.st.recent_bash.len() >= 5 { self.st.recent_bash.pop_front(); }
         let tx = output.trim();
         let start = crate::text::ceil_char_boundary(tx, tx.len().saturating_sub(300));
-        let cmd = crate::compaction::take_note_bytes(cmd, 400).to_string();
-        self.st.recent_bash.push_back(BashDigest { cmd, ok, tail: tx[start..].to_string() });
+        let (cmd, tail) = (crate::compaction::take_note_bytes(cmd, 400).to_string(), tx[start..].to_string());
+        self.st.recent_bash.push_back(BashDigest { cmd, ok, tail });
     }
     pub(crate) fn take_loop_hint(&mut self) -> Option<String> {
-        if !self.st.had_streak_failure {
-            return None;
-        }
+        if !self.st.had_streak_failure { return None; }
         let nudged = &self.st.loop_nudged;
-        let (path, count) = self
-            .st
-            .edit_counts
-            .iter()
-            .filter(|(p, &c)| c >= 5 && !nudged.contains(*p))
-            .max_by(|(pa, ca), (pb, cb)| ca.cmp(cb).then_with(|| pb.cmp(pa)))
-            .map(|(p, &c)| (p.clone(), c))?;
+        let pick = self.st.edit_counts.iter().filter(|(p, &c)| c >= 5 && !nudged.contains(*p));
+        let (path, count) = pick.max_by(|(pa, ca), (pb, cb)| ca.cmp(cb).then_with(|| pb.cmp(pa)))?;
+        let (path, count) = (path.clone(), *count);
         self.st.loop_nudged.insert(path.clone());
         let rel = path.strip_prefix(&self.root_canon).or_else(|_| path.strip_prefix(self.project_root));
         let name = rel.unwrap_or(&path).display();
         Some(format!("[harness: {name} has been edited {count} times without a passing verification. Step back, re-check your root assumptions, or isolate a minimal reproducer before editing again.]"))
     }
     pub(crate) fn before_bash(&self, name: &str, args: &serde_json::Value) -> Option<BashSnapshot> {
-        if name != "bash" {
-            return None;
-        }
+        if name != "bash" { return None; }
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
         let b = cmd.as_bytes();
         let amp = b.iter().enumerate().any(|(i, &c)| {
             c == b'&' && !matches!(b.get(i.wrapping_sub(1)), Some(b'&' | b'>' | b'<')) && !matches!(b.get(i + 1), Some(b'&' | b'>'))
         });
-        let may_daemon = amp || "setsid|nohup|daemon".split('|').any(|k| cmd.contains(k));
-        let files = snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated);
-        Some(BashSnapshot { files, before_pids: may_daemon.then(proc_watch::pids) })
+        let may = amp || "setsid|nohup|daemon".split('|').any(|k| cmd.contains(k));
+        let (files, before_pids) = (snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated), may.then(proc_watch::pids));
+        Some(BashSnapshot { files, before_pids })
     }
     fn mark_verified(&mut self) {
         self.st.verified.clear();
@@ -465,6 +473,11 @@ impl<'a> ClosingCheck<'a> {
         (s.had_passing_bash, s.last_bash_failed, s.asked_failure) = (true, false, false);
         (s.edited_after_bash, s.had_streak_failure) = (false, false);
     }
+    fn mark_bash_fail(&mut self, clear_edited: bool) {
+        let s = &mut self.st;
+        (s.had_streak_failure, s.last_bash_failed, s.asked_failure) = (true, true, false);
+        if clear_edited { s.edited_after_bash = false; }
+    }
     fn add_daemons(&mut self, found: Vec<Daemon>) {
         for d in found {
             if !self.st.daemons.iter().any(|x| x.0 == d.0 && x.1 == d.1) {
@@ -473,53 +486,59 @@ impl<'a> ClosingCheck<'a> {
             }
         }
     }
+    fn bump_edit(&mut self, p: PathBuf, st: Stamp) {
+        self.st.mutated.insert(p.clone(), st);
+        *self.st.edit_counts.entry(p).or_insert(0) += 1;
+    }
+    fn note_cycle(&mut self) {
+        self.st.edit_cycle = self.st.edit_cycle.saturating_add(1);
+        self.st.edited_after_bash = true;
+    }
     pub(crate) fn record(&mut self, name: &str, args: &serde_json::Value, ran: bool, ok: bool, output: &str, pre: Option<BashSnapshot>) -> bool {
-        if !ran {
-            return false;
-        }
+        if !ran { return false; }
         self.st.round_executed = true;
         if matches!(name, "edit_file" | "write_file") && ok {
             let targets = crate::tools::edit_target_paths(args);
             let mut seen = HashSet::new();
             for raw in targets.iter().filter(|p| !is_scratch(p)) {
-                let rel = normalize_rel(self.project_root, raw).or_else(|| normalize_rel(&self.root_canon, raw));
+                let r1 = normalize_rel(self.project_root, raw);
+                let rel = r1.or_else(|| normalize_rel(&self.root_canon, raw));
                 let tracked = match rel {
                     Some(r) if !is_meta(&r) => {
                         let j = self.root_canon.join(r);
-                        Some(std::fs::canonicalize(&j).unwrap_or(j))
+                        Some(fs::canonicalize(&j).unwrap_or(j))
                     }
                     None if Path::new(raw).is_absolute() => {
                         let rp = Path::new(raw);
-                        let p = std::fs::canonicalize(rp).unwrap_or_else(|_| rp.to_path_buf());
+                        let p = fs::canonicalize(rp).unwrap_or_else(|_| rp.to_path_buf());
                         (!is_outside_meta(rp) && !is_outside_meta(&p)).then_some(p)
                     }
                     _ => None,
                 };
                 if let Some(p) = tracked.filter(|p| seen.insert(p.clone())) {
                     self.st.tool_edited.insert(p.clone());
-                    self.st.mutated.insert(p.clone(), file_stamp(&p, true));
-                    *self.st.edit_counts.entry(p).or_insert(0) += 1;
+                    let st = file_stamp(&p, true);
+                    self.bump_edit(p, st);
                 }
             }
             let mutated = !seen.is_empty();
             if mutated {
-                (self.st.edit_cycle, self.st.edited_after_bash) = (self.st.edit_cycle.saturating_add(1), true);
+                self.note_cycle();
             }
             if let Some(vcmd) = crate::tools::verify_command(args) {
                 if let Some((_, rest)) = output.split_once("\n[verify exit 0]") {
                     self.push_bash_digest(vcmd, true, rest);
                     self.mark_verified();
-                } else if let Some((_, rest)) = output.split_once("\n[verify ").filter(|(_, r)| !r.starts_with("skipped:")) {
-                    self.push_bash_digest(vcmd, false, rest);
-                    let s = &mut self.st;
-                    (s.had_streak_failure, s.last_bash_failed, s.asked_failure, s.edited_after_bash) = (true, true, false, false);
+                } else if let Some((_, rest)) = output.split_once("\n[verify ") {
+                    if !rest.starts_with("skipped:") {
+                        self.push_bash_digest(vcmd, false, rest);
+                        self.mark_bash_fail(true);
+                    }
                 }
             }
             return mutated || targets.iter().any(|p| !is_scratch(p));
         }
-        if name != "bash" {
-            return false;
-        }
+        if name != "bash" { return false; }
         self.add_daemons(detached_from_output(output));
         if let Some(before) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) {
             self.add_daemons(proc_watch::new_daemons(before, &self.root_canon));
@@ -531,15 +550,13 @@ impl<'a> ClosingCheck<'a> {
             let after = snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated);
             for (p, st) in &after {
                 if snap.files.get(p) != Some(st) {
-                    self.st.mutated.insert(p.clone(), file_stamp(p, true));
-                    *self.st.edit_counts.entry(p.clone()).or_insert(0) += 1;
+                    self.bump_edit(p.clone(), file_stamp(p, true));
                     changed = true;
                 }
             }
             for p in snap.files.keys().filter(|p| !after.contains_key(*p) && !p.exists()) {
                 if self.st.tool_edited.contains(p) {
-                    self.st.mutated.insert(p.clone(), None);
-                    *self.st.edit_counts.entry(p.clone()).or_insert(0) += 1;
+                    self.bump_edit(p.clone(), None);
                     changed = true;
                 } else {
                     self.st.mutated.remove(p);
@@ -549,22 +566,20 @@ impl<'a> ClosingCheck<'a> {
             }
         }
         if changed {
-            (self.st.edit_cycle, self.st.edited_after_bash) = (self.st.edit_cycle.saturating_add(1), true);
+            self.note_cycle();
         }
+        let triv = crate::compaction::is_trivial_inspect_bash;
         let trailing_v = cmd.rsplit_once("&&").is_some_and(|(_, t)| {
             let t = t.trim();
-            !t.is_empty() && !t.contains('>') && !t.contains("<<") && !crate::compaction::is_trivial_inspect_bash(t)
+            !t.is_empty() && !t.contains('>') && !t.contains("<<") && !triv(t)
         });
         let t = output.trim();
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
         if !ok {
             if !(self.st.had_passing_bash && !changed && e1) {
-                (self.st.had_streak_failure, self.st.last_bash_failed, self.st.asked_failure) = (true, true, false);
-                if !changed {
-                    self.st.edited_after_bash = false;
-                }
+                self.mark_bash_fail(!changed);
             }
-        } else if (changed && trailing_v) || (!changed && !crate::compaction::is_trivial_inspect_bash(&cmd)) {
+        } else if (changed && trailing_v) || (!changed && !triv(&cmd)) {
             self.mark_verified();
         }
         changed
@@ -580,24 +595,25 @@ impl<'a> ClosingCheck<'a> {
     }
     fn note_if_due_with_env(&mut self, iter: usize, max: usize, ro: bool, env: Option<&str>) -> Option<String> {
         let chk = env.is_some_and(|v| !v.is_empty() && !v.ends_with("-author"));
-        if ro || chk || self.st.executed_rounds < 3 || iter + 1 >= max || self.st.emitted_count >= 2 {
+        let skip = ro || chk || self.st.executed_rounds < 3 || iter + 1 >= max;
+        if skip || self.st.emitted_count >= 2 {
             return None;
         }
         let dirty = self.is_dirty();
         let s = &mut self.st;
-        let (unverified, failed_bash) = (dirty && s.asked_cycle != Some(s.edit_cycle), s.last_bash_failed && !s.asked_failure);
-        let dead: Vec<String> = s
-            .daemons
-            .iter()
-            .filter(|d| proc_watch::alive_start(d.0) != Some(d.1))
-            .map(|d| format!("{} (pid {})", d.2, d.0))
-            .collect();
+        let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
+        let failed_bash = s.last_bash_failed && !s.asked_failure;
+        let dead = || -> Vec<String> {
+            let gone = |d: &&Daemon| proc_watch::alive_start(d.0) != Some(d.1);
+            s.daemons.iter().filter(gone).map(|d| format!("{} (pid {})", d.2, d.0)).collect()
+        };
         let note = if unverified && (s.edited_after_bash || !failed_bash) {
             Some(UNVERIFIED_EDIT_NOTE.into())
         } else if failed_bash {
             Some(FAILING_BASH_NOTE.into())
-        } else if !s.asked_daemon && !dead.is_empty() {
-            Some(format!("[harness: background process(es) started in this session are no longer running: {}. Check whether the service crashed or should be restarted before finishing.]", dead.join(", ")))
+        } else if !s.asked_daemon {
+            let ds = dead();
+            (!ds.is_empty()).then(|| format!("[harness: background process(es) started in this session are no longer running: {}. Check whether the service crashed or should be restarted before finishing.]", ds.join(", ")))
         } else {
             None
         };
@@ -613,15 +629,7 @@ pub(crate) async fn save_note(core: &Arc<Core>, id: &str, m: &mut Msgs, note: St
     insert_note(core, id, m, m.len(), note);
     crate::transcript::save_messages(core, id, m, false).await;
 }
-pub(crate) async fn maybe_closing_check(
-    c: &mut ClosingCheck<'_>,
-    core: &Arc<Core>,
-    sid: &str,
-    m: &mut Msgs,
-    iter: usize,
-    max: usize,
-    ro: bool,
-) -> bool {
+pub(crate) async fn maybe_closing_check(c: &mut ClosingCheck<'_>, core: &Arc<Core>, sid: &str, m: &mut Msgs, iter: usize, max: usize, ro: bool) -> bool {
     let Some(note) = c.note_if_due(iter, max, ro) else { return false };
     save_note(core, sid, m, note).await;
     true
@@ -637,67 +645,49 @@ pub(crate) fn request_budget_start_note(budget: usize, used: usize, noted: &mut 
     format!("{BUDGET_NOTE_MARK} this task has a soft budget of {budget} model requests{pace} It is guidance, not a limit: plan to finish and verify the task within it.]")
 }
 #[inline(never)]
-pub(crate) fn round_budget_note(
-    budget: &mut Option<usize>,
-    paced: Option<f64>,
-    used: usize,
-    noted: &mut usize,
-) -> Option<String> {
-    let set = paced.filter(|_| budget.is_none()).map(|c| ((c * used as f64).ceil() as usize).max(used + 1));
-    if let Some(set) = set {
+pub(crate) fn round_budget_note(budget: &mut Option<usize>, paced: Option<f64>, used: usize, noted: &mut usize) -> Option<String> {
+    if let Some(c) = paced.filter(|_| budget.is_none()) {
+        let set = ((c * used as f64).ceil() as usize).max(used + 1);
         *budget = Some(set);
         return Some(request_budget_start_note(set, used, noted));
     }
     request_budget_note((*budget)?, used, noted)
 }
 pub(crate) fn request_budget_note(budget: usize, used: usize, noted: &mut usize) -> Option<String> {
-    let used_s = budget_used(budget, used, noted)?;
-    Some(format!("{BUDGET_NOTE_MARK} {used_s} Prioritize finishing and verifying the task.]"))
+    let u = budget_used(budget, used, noted)?;
+    Some(format!("{BUDGET_NOTE_MARK} {u} Prioritize finishing and verifying the task.]"))
 }
 fn budget_used(budget: usize, used: usize, noted: &mut usize) -> Option<String> {
     let hit = |&m: &usize| used.saturating_mul(100) >= m.saturating_mul(budget);
-    let mark = BUDGET_MARKS.into_iter().rev().find(hit).filter(|&m| m > *noted)?;
-    *noted = mark;
-    let (pct, left) = (used.saturating_mul(100) / budget.max(1), budget.saturating_sub(used));
+    *noted = BUDGET_MARKS.into_iter().rev().find(hit).filter(|&m| m > *noted)?;
+    let pct = used.saturating_mul(100) / budget.max(1);
+    let left = budget.saturating_sub(used);
     Some(format!("{used} of {budget} requests used ({pct}%), {left} left."))
 }
 pub(crate) async fn say_owed_budget_mark(
-    core: &Arc<Core>,
-    sid: &str,
-    m: &mut Vec<ChatMessage>,
-    budget: Option<usize>,
-    used: usize,
-    noted: &mut usize,
-    paced: bool,
+    core: &Arc<Core>, sid: &str, m: &mut Msgs, budget: Option<usize>, used: usize, noted: &mut usize, paced: bool,
 ) {
-    let Some(text) = budget.filter(|_| used > 0).and_then(|b| request_budget_note(b, used, noted)) else {
-        return;
-    };
+    let text = budget.filter(|_| used > 0).and_then(|b| request_budget_note(b, used, noted));
+    let Some(text) = text else { return };
     let rw = !paced && m.last().is_some_and(|msg| msg.role == "tool");
-    if rw {
-        append_and_emit_note(core, sid, m, &text);
-    } else {
-        insert_note(core, sid, m, m.len(), text);
-    }
+    if rw { append_and_emit_note(core, sid, m, &text); } else { insert_note(core, sid, m, m.len(), text); }
     crate::transcript::save_messages(core, sid, m, rw).await;
 }
 
 pub(crate) async fn narrate_permissions_reload(
-    core: &Arc<Core>,
-    sid: &str,
-    root: &Path,
-    perms: &TurnPermissions,
-    fail_closed: Option<String>,
-    inert: Vec<String>,
-    msgs: &mut [ChatMessage],
+    core: &Arc<Core>, sid: &str, root: &Path, perms: &TurnPermissions, fail_closed: Option<String>, inert: Vec<String>, msgs: &mut [ChatMessage],
 ) {
     if let Some(reason) = fail_closed {
         let notice = vec![format!("permissions fail-closed: {reason}")];
         if !novel_policy_notices(core, sid, notice).await.is_empty() {
-            let abs = root.join(".openmax/permissions.toml").to_string_lossy().into_owned();
-            let ps = [abs.as_str(), ".openmax/permissions.toml", "./.openmax/permissions.toml"];
-            let deny = |t, p| matches!(perms.evaluate(t, &serde_json::json!({"path": p})), crate::permissions::PermissionDecision::Deny { .. });
-            let ok: Vec<&str> = ["write_file", "edit_file"].into_iter().filter(|&t| !ps.iter().any(|&p| deny(t, p))).collect();
+            let rel = ".openmax/permissions.toml";
+            let abs = root.join(rel).to_string_lossy().into_owned();
+            let ps = [abs.as_str(), rel, "./.openmax/permissions.toml"];
+            let deny = |t, p| {
+                let d = perms.evaluate(t, &serde_json::json!({"path": p}));
+                matches!(d, crate::permissions::PermissionDecision::Deny { .. })
+            };
+            let ok: Vec<_> = ["write_file", "edit_file"].into_iter().filter(|&t| !ps.iter().any(|&p| deny(t, p))).collect();
             let clause = if ok.is_empty() {
                 "a rule earlier this turn denies write_file and edit_file on this file too, so even the repair waits for the START OF THE NEXT TURN; read_file is not allowed".into()
             } else {
@@ -708,8 +698,7 @@ pub(crate) async fn narrate_permissions_reload(
     }
     let novel = novel_policy_notices(core, sid, inert).await;
     if !novel.is_empty() {
-        let s = format!("{PERMISSION_NOTE_PREFIX_CLEAN}{}]", novel.join(NOTICE_JOINER));
-        append_and_emit_note(core, sid, msgs, &s);
+        append_and_emit_note(core, sid, msgs, &format!("{PERMISSION_NOTE_PREFIX_CLEAN}{}]", novel.join(NOTICE_JOINER)));
     }
 }
 pub(crate) struct ChangeWatch {
@@ -729,13 +718,7 @@ impl ChangeWatch {
         self.approvals = approval_state(core, reg, root, canon);
     }
     pub(crate) fn after_mutation(
-        &mut self,
-        core: &Arc<Core>,
-        sid: &str,
-        root: &Path,
-        canon: &Path,
-        reg: &Registry,
-        msgs: &mut [ChatMessage],
+        &mut self, core: &Arc<Core>, sid: &str, root: &Path, canon: &Path, reg: &Registry, msgs: &mut [ChatMessage],
     ) {
         let st = crate::providers::providers_status(&core.data_dir);
         if st.content_hash != self.providers {
@@ -748,13 +731,11 @@ impl ChangeWatch {
         }
         let now = approval_state(core, reg, root, canon);
         let q = |p: &String| crate::doctor::shell_quote(Path::new(p));
-        let mut rev: Vec<String> = now
-            .iter()
-            .filter_map(|(n, s)| match (s, self.approvals.get(n)) {
-                (Some(p), Some(None)) => Some(format!("{n} (openmax --approve {})", q(p))),
-                _ => None,
-            })
-            .collect();
+        let rev_of = |(n, s): (&String, &Option<String>)| match (s, self.approvals.get(n)) {
+            (Some(p), Some(None)) => Some(format!("{n} (openmax --approve {})", q(p))),
+            _ => None,
+        };
+        let mut rev: Vec<String> = now.iter().filter_map(rev_of).collect();
         self.approvals = now;
         if !rev.is_empty() {
             rev.sort();
@@ -774,7 +755,8 @@ impl ChangeWatch {
                 let bad = d.cannot_start(root);
                 if !bad.is_empty() {
                     let dot = if n.ends_with('.') { "" } else { "." };
-                    n.push_str(&format!("{dot} These cannot start as written: {}", bad.join(" | ")));
+                    let list = bad.join(" | ");
+                    n.push_str(&format!("{dot} These cannot start as written: {list}"));
                 }
                 n + "]"
             } else if let Some(b) = d.fail_closed_reason() {
@@ -800,23 +782,24 @@ fn approval_state(core: &Core, reg: &Registry, root: &Path, canon: &Path) -> Has
     reg.tools.iter().filter(ext).map(|s| (s.name.clone(), un(&s.name))).collect()
 }
 pub(crate) fn cut_off_call_error(max: usize, room: Option<usize>) -> String {
-    let adv = room.map_or(SPLIT_ADVICE.into(), |r| {
-        format!("Your next reply alone may be up to {r} tokens: send this call again now, whole.")
-    });
+    let adv = room.map_or(SPLIT_ADVICE.into(), |r| format!("Your next reply alone may be up to {r} tokens: send this call again now, whole."));
     format!("Not run: your reply reached the output limit (max_tokens = {max}) while writing this call, so its arguments were cut off. {adv}")
 }
 pub(crate) fn malformed_args_snippet(raw: &str, err: Option<&serde_json::Error>) -> String {
     let off = err.map_or(0, |e| {
-        let ls: usize = raw.split_inclusive('\n').take(e.line().saturating_sub(1)).map(str::len).sum();
-        ls.saturating_add(e.column().saturating_sub(1)).min(raw.len())
+        let ls = raw.split_inclusive('\n').take(e.line().saturating_sub(1));
+        ls.map(str::len).sum::<usize>().saturating_add(e.column().saturating_sub(1)).min(raw.len())
     });
     if off < 80 || raw.len() <= 120 {
         let h = crate::compaction::take_note_bytes(raw, 120);
-        return if h.len() < raw.len() { format!("{h}...") } else { h.to_owned() };
+        let suf = if h.len() < raw.len() { "..." } else { "" };
+        return format!("{h}{suf}");
     }
-    let start = crate::text::ceil_char_boundary(raw, off.saturating_sub(60).min(raw.len().saturating_sub(120)));
+    let lo = off.saturating_sub(60).min(raw.len().saturating_sub(120));
+    let start = crate::text::ceil_char_boundary(raw, lo);
     let sl = crate::compaction::take_note_bytes(&raw[start..], 120);
-    let (pre, suf) = (if start > 0 { "..." } else { "" }, if start + sl.len() < raw.len() { "..." } else { "" });
+    let pre = if start > 0 { "..." } else { "" };
+    let suf = if start + sl.len() < raw.len() { "..." } else { "" };
     format!("{pre}{sl}{suf}")
 }
 
@@ -829,23 +812,19 @@ pub(crate) enum CutKind {
 }
 
 pub(crate) fn cut_kind(max: usize, r: &crate::client::CompletionResult) -> CutKind {
-    let th = [r.reasoning_content.as_deref(), r.reasoning.as_deref()]
-        .into_iter()
-        .flatten()
-        .max_by_key(|t| t.len())
-        .unwrap_or_default();
-    let no_un = || {
-        r.reasoning_details
-            .as_deref()
-            .is_none_or(|raw| crate::client::details_repeat_plaintext(raw, th, false))
-    };
-    let (margin, txt) = ((max as u64 / 8).max(256), estimate_tokens(r.content.len()) as u64);
-    let arr = |rn: u64| rn.max(estimate_tokens(th.len()) as u64).saturating_add(2 * txt);
+    let rs = [r.reasoning_content.as_deref(), r.reasoning.as_deref()];
+    let th = rs.into_iter().flatten().max_by_key(|t| t.len()).unwrap_or_default();
+    let rd = r.reasoning_details.as_deref();
+    let no_un = || rd.is_none_or(|raw| crate::client::details_repeat_plaintext(raw, th, false));
+    let margin = (max as u64 / 8).max(256);
+    let txt = estimate_tokens(r.content.len()) as u64;
+    let th_t = estimate_tokens(th.len()) as u64;
+    let arr = |rn: u64| rn.max(th_t).saturating_add(2 * txt);
     let has_text = !th.is_empty() || !r.content.is_empty();
-    let unseen = r.content.is_empty() && th.is_empty() && r.reasoning_details.is_none();
+    let unseen = !has_text && rd.is_none();
     match r.usage.map(|u| (u.output_tokens, u.reasoning_tokens)) {
         Some((out, Some(rn))) if out.saturating_sub(arr(rn)) > margin => CutKind::Lost,
-        Some((out, None)) if has_text && arr(0) * 4 < out && out.saturating_sub(arr(0)) > margin && no_un() => {
+        Some((out, None)) if has_text && arr(0) * 4 < out && out - arr(0) > margin && no_un() => {
             CutKind::Lost
         }
         None | Some((_, None)) if unseen => CutKind::Unseen,
@@ -861,20 +840,15 @@ pub(crate) fn written_call_recovery(text: &str, schemas: &serde_json::Value) -> 
     if let Some(tagged) = text.strip_suffix("</tool_call>") {
         let (p, body) = tagged.split_once("<tool_call>")?;
         let ex = p.split_whitespace().last().is_some_and(|w| w.eq_ignore_ascii_case("example:"));
-        let bad_p = !p.is_empty()
-            && (!p.ends_with('\n') || !p.starts_with(char::is_alphanumeric) || !body.starts_with(['\n', '\r']) || p.contains("```") || p.contains("~~~") || ex);
-        if bad_p {
-            return None;
-        }
+        let ok_p = p.is_empty() || (p.ends_with('\n') && p.starts_with(char::is_alphanumeric) && body.starts_with(['\n', '\r']) && !p.contains("```") && !p.contains("~~~") && !ex);
+        if !ok_p { return None; }
         static CALLEE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r#"^\{\s*("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")"#).unwrap()
         });
         let body = body.trim();
         if let Some(caps) = CALLEE.captures(body) {
             let (_, [k, n]) = caps.extract();
-            if serde_json::from_str::<String>(k).ok()? != "name" {
-                return None;
-            }
+            if serde_json::from_str::<String>(k).ok()? != "name" { return None; }
             let n: String = serde_json::from_str(n).ok()?;
             return Some(if names.clone().any(|o| o == n) {
                 written_call_note(serde_json::from_str::<Value>(body).is_ok())
@@ -888,10 +862,8 @@ pub(crate) fn written_call_recovery(text: &str, schemas: &serde_json::Value) -> 
     let json = if let Some(f) = text.strip_prefix("```") {
         let (info, b) = f.split_once('\n')?;
         matches!(info.trim(), "" | "json").then(|| b.strip_suffix("\n```"))??.trim()
-    } else if text.starts_with('{') {
-        text
     } else {
-        return None;
+        text.starts_with('{').then_some(text)?
     };
     let v: Value = serde_json::from_str(json).ok()?;
     let m = v.as_object()?;
@@ -901,7 +873,7 @@ pub(crate) fn written_call_recovery(text: &str, schemas: &serde_json::Value) -> 
 }
 #[cold]
 fn written_call_note(valid: bool) -> String {
-    let issue = if valid { "" } else { " The arguments were not valid JSON." };
+    let issue = [" The arguments were not valid JSON.", ""][usize::from(valid)];
     format!("[tool call written as text: nothing ran.{issue} Only call the tool through the API with valid JSON arguments if the user's task requires running it. Otherwise return the requested answer without running anything.]")
 }
 pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: Option<usize>, kept: bool) -> String {
@@ -929,17 +901,14 @@ pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: Option<usize>, kep
 }
 pub(crate) fn thought_loop_note(max: usize, room: Option<usize>) -> String {
     const ACT: &str = "run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now.";
-    let next = room.map_or_else(|| format!("Immediately {ACT}"), |r| format!("The next reply may be up to {r} tokens: immediately {ACT}"));
+    let next = match room {
+        Some(r) => format!("The next reply may be up to {r} tokens: immediately {ACT}"),
+        None => format!("Immediately {ACT}"),
+    };
     format!("[reply cut: reasoning hit max_tokens ({max}) repeatedly without emitting a tool call, so the circular thought was not retained. {next}]")
 }
 pub(crate) fn continuation_note(
-    capped: bool,
-    asked: &mut bool,
-    limit: usize,
-    kind: CutKind,
-    ask: Option<usize>,
-    kept: bool,
-    thought_loop: bool,
+    capped: bool, asked: &mut bool, limit: usize, kind: CutKind, ask: Option<usize>, kept: bool, thought_loop: bool,
 ) -> String {
     if capped && thought_loop && kind == CutKind::Thought {
         thought_loop_note(limit, ask)
@@ -950,15 +919,19 @@ pub(crate) fn continuation_note(
         "[empty reply: it had no text and no tool call. Continue the task: call a tool, or give the final answer.]".into()
     }
 }
-pub(crate) fn drop_trailing_cut_thoughts(msgs: &mut Vec<ChatMessage>) -> bool {
-    let is_cut = |m: &ChatMessage| m.harness_note && m.role == "user" && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:"));
-    let is_th = |m: &ChatMessage| m.role == "assistant" && m.content.as_deref().is_none_or(|c| c.trim().is_empty()) && m.tool_calls.as_deref().is_none_or(<[_]>::is_empty);
+pub(crate) fn drop_trailing_cut_thoughts(msgs: &mut Msgs) -> bool {
+    let is_cut = |m: &ChatMessage| {
+        m.harness_note && m.role == "user" && m.content.as_deref().is_some_and(|c| c.starts_with("[reply cut:"))
+    };
+    let is_th = |m: &ChatMessage| {
+        let empty = m.content.as_deref().is_none_or(|c| c.trim().is_empty());
+        m.role == "assistant" && empty && m.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
+    };
     let (mut i, mut cut) = (msgs.len(), None);
     while i > 0 {
         let m = &msgs[i - 1];
         if is_th(m) {
-            i -= 1;
-            cut = Some(i);
+            (i, cut) = (i - 1, Some(i - 1));
         } else if is_cut(m) || (m.harness_note && m.role == "user") {
             i -= 1;
         } else {
@@ -2490,5 +2463,33 @@ mod tests {
         assert_eq!(cc.st.edit_counts.get(&canon_a), Some(&1));
 
         let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn closing_check_nongit_tracks_over_64_files_depth_3_and_skips_binaries() {
+        let dir = temp_ws("nongit-1024");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        for i in 0..80 {
+            fs::write(dir.join(format!("assets/img_{i:02}.png")), b"\x89PNG\r\n").unwrap();
+        }
+        for i in 0..70 {
+            fs::write(dir.join(format!("data/f_{i:02}.txt")), format!("row {i}\n")).unwrap();
+        }
+        let mut cc = ClosingCheck::new(&dir);
+        assert!(!cc.is_git);
+        assert_eq!(cc.initial_files.len(), 70, "70 txt files tracked, 80 png skipped");
+        assert!(!cc.has_nongit_changes());
+
+        let pre = cc.before_bash("bash", &serde_json::json!({"command": "mkdir -p a/b/c && echo ok > a/b/c/out.txt"}));
+        fs::create_dir_all(dir.join("a/b/c/d")).unwrap();
+        fs::write(dir.join("a/b/c/out.txt"), "ok\n").unwrap();
+        fs::write(dir.join("a/b/c/d/too_deep.txt"), "deep\n").unwrap();
+        let changed = cc.record("bash", &serde_json::json!({"command": "mkdir -p a/b/c && echo ok > a/b/c/out.txt"}), true, true, "", pre);
+        assert!(changed, "depth-3 deliverable must be tracked even with >64 existing files");
+        assert!(cc.has_nongit_changes());
+        assert!(cc.st.mutated.contains_key(&dir.join("a/b/c/out.txt")));
+        assert!(!cc.st.mutated.contains_key(&dir.join("a/b/c/d/too_deep.txt")), "depth 4 stays outside <4 walk");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
