@@ -1222,8 +1222,11 @@ async fn run_loop(
                 }
             }
         } else if finished_ok && capped {
-            let cut_empty = (silent && tool_calls.is_empty()) || (!result.calls_complete && !tool_calls.is_empty());
-            if cut_empty { cut_gc_start.get_or_insert(guard.messages().len()); } else { cut_gc_start = None; }
+            if !result.calls_complete && !tool_calls.is_empty() {
+                cut_gc_start.get_or_insert(guard.messages().len());
+            } else {
+                cut_gc_start = None;
+            }
         }
         if kept || !tool_calls.is_empty() {
             // Persist malformed call args as `{}` so re-parsing servers don't reject later requests.

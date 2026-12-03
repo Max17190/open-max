@@ -702,6 +702,8 @@ pub(crate) struct ClosingState {
     single_ro_next: usize,
     slice_target: Opt<(String, u8)>,
     slice_next: usize,
+    cmd_streak: Opt<(String, String, u8)>,
+    cmd_streak_next: usize,
     post_verify_ro: u8,
     converge_nudged: Opt<u32>,
     round_mutated: bool,
@@ -792,11 +794,19 @@ impl<'a> ClosingCheck<'a> {
         });
         let (pr, rc) = (self.project_root, &self.root_canon);
         let slice = raw.map(|r| normalize_rel(pr, &r).or_else(|| normalize_rel(rc, &r)).unwrap_or_else(|| r.trim_start_matches("./").into()));
+        let skip = |w: &str| w.is_empty() || matches!(w, "cd" | "export" | "set" | "unset" | "sleep");
+        let bcmd = (!mut_flag && calls.len() == 1 && calls[0].function.name == "bash").then(|| cmd(&arg(&calls[0])));
+        let bhd = bcmd.as_deref().and_then(|c| split_shell_segments(c).into_iter().find_map(|(x, _)| { let w = cmd_head(x).0; (!skip(w)).then(|| (w.to_owned(), c.trim().to_owned())) }));
         let s = &mut self.st;
         s.single_ro_streak = u8::from(micro) * s.single_ro_streak.saturating_add(1);
         match (slice, &mut s.slice_target) {
             (Some(p), Some((prev, n))) if *prev == p => *n = n.saturating_add(1),
             (Some(p), slot) => *slot = Some((p, 1)),
+            (None, slot) => *slot = None,
+        }
+        match (bhd, &mut s.cmd_streak) {
+            (Some((h, c)), Some((ph, pc, n))) if *ph == h && *pc != c => (*pc, *n) = (c, n.saturating_add(1)),
+            (Some((h, c)), slot) => *slot = Some((h, c, 1)),
             (None, slot) => *slot = None,
         }
         let post = all_ro && s.edit_cycle > 0 && s.had_passing_bash && !s.last_bash_failed && !self.is_dirty();
@@ -819,18 +829,22 @@ impl<'a> ClosingCheck<'a> {
                 return Some(format!("[harness: {name} has been edited {count} times without a passing verification. Step back, re-check your root assumptions, or isolate a minimal reproducer before editing again.]"));
             }
         }
-        let r = self.st.executed_rounds;
-        if self.st.post_verify_ro >= 3 && self.st.converge_nudged != Some(self.st.edit_cycle) {
-            self.st.converge_nudged = Some(self.st.edit_cycle);
-            (self.st.post_verify_ro, self.st.single_ro_streak) = (0, 0);
+        let (r, s) = (self.st.executed_rounds, &mut self.st);
+        if s.post_verify_ro >= 5 && s.converge_nudged != Some(s.edit_cycle) {
+            (s.converge_nudged, s.post_verify_ro, s.single_ro_streak) = (Some(s.edit_cycle), 0, 0);
             return Some(CLEAN_PASS_CONVERGE_NOTE.into());
         }
-        if self.st.slice_target.as_ref().is_some_and(|(_, n)| *n >= 3) && r >= self.st.slice_next {
-            (self.st.slice_target, self.st.slice_next, self.st.single_ro_streak) = (None, r + 5, 0);
+        if s.slice_target.as_ref().is_some_and(|(_, n)| *n >= 3) && r >= s.slice_next {
+            (s.slice_target, s.slice_next, s.single_ro_streak) = (None, r + 5, 0);
             return Some(SLICE_SPIN_NOTE.into());
         }
-        if self.st.single_ro_streak >= 4 && r >= self.st.single_ro_next {
-            (self.st.single_ro_streak, self.st.single_ro_next) = (0, r + 6);
+        if r >= s.cmd_streak_next && s.cmd_streak.as_ref().is_some_and(|(_, _, n)| *n >= 5) {
+            let (h, _, n) = s.cmd_streak.take().unwrap();
+            (s.cmd_streak_next, s.single_ro_streak) = (r + 6, 0);
+            return Some(format!("[harness: {n} consecutive single-command `{h}` calls without editing files. Dump the full needed range or run one short script in a single turn instead of stepping one small slice per turn.]"));
+        }
+        if s.single_ro_streak >= 4 && r >= s.single_ro_next {
+            (s.single_ro_streak, s.single_ro_next) = (0, r + 6);
             return Some(MICRO_STEP_NOTE.into());
         }
         None
@@ -1330,23 +1344,19 @@ pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) 
     while i < end {
         let m = &msgs[i];
         let empty = m.content.as_deref().is_none_or(|c| c.trim().is_empty());
-        if m.role == "assistant" && empty {
-            let calls = m.tool_calls.as_deref().unwrap_or(&[]);
+        let calls = m.tool_calls.as_deref().unwrap_or(&[]);
+        if m.role == "assistant" && empty && !calls.is_empty() {
             let mut j = i + 1;
-            if calls.is_empty() {
-                drop[i - start] = true;
-            } else {
-                while j < end && msgs[j].role == "tool" { j += 1; }
-                let run = &msgs[i + 1..j];
-                let hit = |id: &str| run.iter().any(|r| r.tool_call_id.as_deref() == Some(id));
-                if !run.is_empty() && run.iter().all(cut_t) && calls.iter().all(|c| hit(&c.id)) {
-                    drop[i - start..j - start].fill(true);
-                }
+            while j < end && msgs[j].role == "tool" { j += 1; }
+            let run = &msgs[i + 1..j];
+            let hit = |id: &str| run.iter().any(|r| r.tool_call_id.as_deref() == Some(id));
+            if !run.is_empty() && run.iter().all(cut_t) && calls.iter().all(|c| hit(&c.id)) {
+                drop[i - start..j - start].fill(true);
             }
             i = j;
         } else {
             let c = m.content.as_deref().unwrap_or("");
-            drop[i - start] = m.harness_note && m.role == "user" && c.starts_with("[reply cut:") && !c.contains("while writing text");
+            drop[i - start] = m.harness_note && m.role == "user" && c.starts_with("[reply cut:") && c.contains("did not arrive");
             i += 1;
         }
     }
@@ -3414,7 +3424,7 @@ mod tests {
         assert!(!gc_recovered_cut_turns(&mut tiny, 2, tiny_end));
         assert_eq!(tiny.len(), 4);
 
-        // 2. Large cut thought + steer + unrelated budget note: splices cut thought & cut note, keeps steer & budget note & exact prefix.
+        // 2. Active pure-thought cuts are NEVER spliced on Turn t+2 (preserving working plan & avoiding re-thinking cuts).
         let mut msgs = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("go"),
@@ -3423,13 +3433,9 @@ mod tests {
             ChatMessage::note("[harness: request budget: 50% used.]"),
             ChatMessage::user("steer mid-cut"),
         ];
-        let before_prefix = serde_json::to_string(&msgs[..2]).unwrap();
         let end = msgs.len();
-        assert!(gc_recovered_cut_turns(&mut msgs, 2, end));
-        assert_eq!(serde_json::to_string(&msgs[..2]).unwrap(), before_prefix);
-        assert_eq!(msgs.len(), 4);
-        assert_eq!(msgs[2].content.as_deref(), Some("[harness: request budget: 50% used.]"));
-        assert_eq!(msgs[3].content.as_deref(), Some("steer mid-cut"));
+        assert!(!gc_recovered_cut_turns(&mut msgs, 2, end), "active pure-thought cut must stay intact");
+        assert_eq!(msgs.len(), 6);
 
         // 3. Large truncated-call pair with appended budget note & trailing NOTE_HEADER: splices pair, preserves appended notices.
         let err_with_notes = format!(
@@ -3581,7 +3587,7 @@ mod tests {
             assert!(pcc.take_loop_hint().is_none());
         }
 
-        // Clean-pass convergence: edit + passing verify + 3 read-only rounds (even batched!) -> fires ONCE per cycle.
+        // Clean-pass convergence: edit + passing verify + 5 read-only rounds (even batched!) -> fires ONCE per cycle.
         fs::write(dir.join("steal.py"), "v = 3\n").unwrap();
         pcc.record("edit_file", &serde_json::json!({"path": "steal.py"}), true, true, "ok", None);
         pcc.end_round(false);
@@ -3591,14 +3597,27 @@ mod tests {
         pcc.end_round(false);
         pcc.observe_round(&[mk_tc("bash", serde_json::json!({"command": "pytest"}))]);
         let batch_ro = vec![mk_tc("read_file", serde_json::json!({"path": "steal.py"})), mk_tc("list_dir", serde_json::json!({"path": "."}))];
-        for i in 1..=6 {
+        for i in 1..=8 {
             pcc.end_round(true);
             pcc.observe_round(&batch_ro);
             let h = pcc.take_loop_hint();
-            if i == 3 {
+            if i == 5 {
                 assert_eq!(h.as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
             } else {
                 assert!(h.is_none(), "must fire once per verified edit cycle (at {i}): {h:?}");
+            }
+        }
+
+        // Same-command non-mutating bash streak: 5 consecutive `objdump` calls fire batch/script nudge, then cooldown suppresses.
+        for i in 1..=7 {
+            let cmd = format!("cd /app && mips-linux-gnu-objdump -d --start-address=0x{i:x}");
+            pcc.end_round(true);
+            pcc.observe_round(&[mk_tc("bash", serde_json::json!({"command": cmd}))]);
+            let h = pcc.take_loop_hint();
+            if i == 5 {
+                assert!(h.as_deref().is_some_and(|s| s.contains("5 consecutive single-command `mips-linux-gnu-objdump`")), "{h:?}");
+            } else {
+                assert!(h.is_none(), "unexpected hint at objdump #{i}: {h:?}");
             }
         }
 

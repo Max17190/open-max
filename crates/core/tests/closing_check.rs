@@ -1251,8 +1251,10 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
         call("e1", "write_file", json!({ "path": "steal.sh", "content": "#!/bin/sh\nprintf 'BIN' > stolen_A1.npy\n" })),
         call("v1", "bash", json!({ "command": "sh steal.sh" })),
         call("p1", "list_dir", json!({ "path": "." })),
-        call("p2", "read_file", json!({ "path": "steal.sh" })),
+        call("p2", "read_file", json!({ "files": [{"path": "steal.sh"}, {"path": "a.txt"}] })),
         call("p3", "grep", json!({ "pattern": "BIN" })),
+        call("p4", "list_dir", json!({ "path": "." })),
+        call("p5", "grep", json!({ "pattern": "steal" })),
         text("generated stolen_A1.npy and verified"),
     ])
     .await;
@@ -1264,7 +1266,7 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
     let reqs = bodies.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir);
 
-    assert_eq!(reqs, 13, "12 tool rounds + 1 clean stop (0 extra wakeup turns)");
+    assert_eq!(reqs, 15, "14 tool rounds + 1 clean stop (0 extra wakeup turns)");
     let notes: Vec<&str> = events.iter().filter_map(|e| match e {
         AgentEvent::HarnessNote { text, .. } => Some(text.as_str()),
         _ => None,
