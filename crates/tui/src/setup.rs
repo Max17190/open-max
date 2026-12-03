@@ -665,50 +665,41 @@ impl Prompts<'_> {
                 .into_iter()
                 .flatten()
                 .filter(|(id, label)| {
-                    format!("{id} {label}")
-                        .to_lowercase()
-                        .contains(&text.to_lowercase())
+                    format!("{id} {label}").to_lowercase().contains(&text.to_lowercase())
                 })
                 .collect();
             selected = selected.min(filtered.len().saturating_sub(1));
-            let mut out = std::io::stderr();
-            if rows > 0 {
-                crossterm::execute!(out, cursor::MoveUp(rows))
-                    .map_err(|_| "terminal write failed")?;
-            }
-            crossterm::execute!(
-                out,
-                cursor::MoveToColumn(0),
-                terminal::Clear(terminal::ClearType::FromCursorDown)
-            )
-            .map_err(|_| "terminal write failed")?;
-            let width = terminal::size()
-                .map(|(w, _)| w as usize)
-                .unwrap_or(80)
-                .saturating_sub(5);
-            let shown = if secret {
-                "*".repeat(text.chars().count().min(width))
-            } else {
-                one_line(&text).chars().take(width).collect()
-            };
-            write!(out, "> {shown}\r\n").map_err(|_| "terminal write failed")?;
-            rows = 1;
-            if choices.is_some() {
-                let first = selected.saturating_sub(6);
-                for (index, (_, label)) in filtered.iter().enumerate().skip(first).take(7) {
-                    writeln!(
-                        out,
-                        "{} {}\r",
-                        if index == selected { ">" } else { " " },
-                        one_line(label).chars().take(width).collect::<String>()
-                    )
-                    .map_err(|_| "terminal write failed")?;
-                    rows += 1;
+            let draw = |rows: u16| -> std::io::Result<u16> {
+                let mut out = std::io::stderr();
+                if rows > 0 {
+                    crossterm::execute!(out, cursor::MoveUp(rows))?;
                 }
-            }
-            write!(out, "Enter confirms; Esc cancels\r\n").map_err(|_| "terminal write failed")?;
-            rows += 1;
-            out.flush().map_err(|_| "terminal write failed")?;
+                crossterm::execute!(out, cursor::MoveToColumn(0), terminal::Clear(terminal::ClearType::FromCursorDown))?;
+                let width = terminal::size().map_or(80, |(w, _)| w as usize).saturating_sub(5);
+                let shown = if secret {
+                    "*".repeat(text.chars().count().min(width))
+                } else {
+                    one_line(&text).chars().take(width).collect()
+                };
+                write!(out, "> {shown}\r\n")?;
+                let mut written = 1u16;
+                if choices.is_some() {
+                    let first = selected.saturating_sub(6);
+                    for (index, (_, label)) in filtered.iter().enumerate().skip(first).take(7) {
+                        writeln!(
+                            out,
+                            "{} {}\r",
+                            if index == selected { ">" } else { " " },
+                            one_line(label).chars().take(width).collect::<String>()
+                        )?;
+                        written += 1;
+                    }
+                }
+                write!(out, "Enter confirms; Esc cancels\r\n")?;
+                out.flush()?;
+                Ok(written + 1)
+            };
+            rows = draw(rows).map_err(|_| "terminal write failed")?;
             let event = self
                 .events
                 .next()

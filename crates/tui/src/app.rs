@@ -30,7 +30,7 @@ use crate::ui::screen::ShadowBackend;
 use crate::ui::sessions as sessions_ui;
 use crate::ui::diff as diff_ui;
 use crate::ui::tool_card::{self, DiffText};
-use crate::ui::text::paint_line;
+use crate::ui::text::{clip, clip_inline, paint_line};
 use crate::ui::transcript::{
     wrap_lines, FileChange, RowRef, Term, Transcript,
 };
@@ -1198,7 +1198,6 @@ impl App {
         self.approval_hits = [None; 3];
         self.transcript.follow();
         self.dirty.mark_chat();
-        self.dirty.mark_chrome();
         // Last, so a failure lands in the fresh transcript, not the old one.
         if let Some(id) = left {
             if self.core.is_running(&id) {
@@ -2585,6 +2584,18 @@ impl App {
         }
     }
 
+    fn open_slash_popup(&mut self, items: Vec<completion::Item>, selected: usize) {
+        self.completion = Some(completion::Popup {
+            kind: completion::Kind::Slash,
+            selected,
+            total_matches: items.len(),
+            items,
+            token_start: 0,
+            token_len: 0,
+        });
+        self.dirty.mark_chrome();
+    }
+
     async fn slash(&mut self, cmd: &str) {
         let (head, raw_rest) = command_parts(cmd);
         let rest: Vec<&str> = raw_rest.split_whitespace().collect();
@@ -2618,26 +2629,19 @@ impl App {
                 self.transcript.push(block);
                 self.transcript.show_latest_from_start();
                 self.dirty.mark_chat();
-                self.dirty.mark_chrome();
             }
             "effort" => {
                 use open_max_core::config::ReasoningEffort;
                 if raw_rest.is_empty() {
                     let current = self.core.settings.lock().unwrap().reasoning_effort.map_or("default", ReasoningEffort::as_str);
                     let levels = self.effort_levels();
-                    let items: Vec<_> = levels.iter().map(|level| completion::Item {
+                    let items = levels.iter().map(|level| completion::Item {
                         insert: format!("/effort {level}"),
                         label: format!("effort {level}"),
-                        detail: if *level == "default" { "omit the request setting".into() }
-                            else { "requested level; model validates support".into() },
+                        detail: if *level == "default" { "omit the request setting" } else { "requested level; model validates support" }.into(),
                         submits: true,
                     }).collect();
-                    self.completion = Some(completion::Popup {
-                        kind: completion::Kind::Slash, selected: levels.iter().position(|level| *level == current).unwrap_or(0),
-                        total_matches: items.len(), items, token_start: 0, token_len: 0,
-                    });
-                    self.dirty.mark_chrome();
-                    return;
+                    return self.open_slash_popup(items, levels.iter().position(|l| *l == current).unwrap_or(0));
                 }
                 let effort = match ReasoningEffort::parse(raw_rest) {
                     Ok(effort) => effort,
@@ -2668,20 +2672,12 @@ impl App {
                 self.persist_model_selection(provider, raw_rest.to_string());
             }
             "export" => {
-                let target = if raw_rest.trim().is_empty() {
-                    let stem = self
-                        .session_id
-                        .as_deref()
-                        .map(|id| &id[..id.len().min(8)])
-                        .unwrap_or("session");
-                    self.project.join(format!("openmax-{stem}.md"))
-                } else {
-                    let given = std::path::PathBuf::from(raw_rest.trim());
-                    if given.is_absolute() {
-                        given
-                    } else {
-                        self.project.join(given)
+                let target = match raw_rest.trim() {
+                    "" => {
+                        let stem = self.session_id.as_deref().map_or("session", |id| &id[..id.len().min(8)]);
+                        self.project.join(format!("openmax-{stem}.md"))
                     }
+                    path => self.project.join(path),
                 };
                 #[expect(clippy::disallowed_methods, reason = "writes where the user points, through links and keeping the file's mode; a failure is reported")]
                 match std::fs::write(&target, self.transcript.export_text()) {
@@ -2693,57 +2689,43 @@ impl App {
                 Some(text) => self.note_copy(&text, "latest assistant response"),
                 None => self.note("no assistant response to copy"),
             },
-            "provider" => {
-                match rest.first() {
-                    None => self.open_model_picker(),
-                    Some(name) => {
-                        let name = name.to_string();
-                        let providers = open_max_core::providers::load_providers(&self.core.data_dir);
-                        let Some(p) = providers.get(&name) else {
-                            self.note(&format!(
-                                "unknown provider '{name}'; define it in ~/.openmax/providers.json"
-                            ));
-                            return;
-                        };
-                        {
-                            let mut s = self.core.settings.lock().unwrap();
-                            s.provider = Some(name.clone());
-                            // Keep the model only if it is still in this catalog;
-                            // otherwise switch to the first listed model.
-                            if !p.models.is_empty() && !p.models.iter().any(|m| m.id == s.model) {
-                                s.model = p.models[0].id.clone();
-                            }
-                            let _ = self.core.save_settings(&s);
+            "provider" => match rest.first() {
+                None => self.open_model_picker(),
+                Some(&name) => {
+                    let providers = open_max_core::providers::load_providers(&self.core.data_dir);
+                    let Some(p) = providers.get(name) else {
+                        return self.note(&format!("unknown provider '{name}'; define it in ~/.openmax/providers.json"));
+                    };
+                    {
+                        let mut s = self.core.settings.lock().unwrap();
+                        s.provider = Some(name.to_string());
+                        if !p.models.is_empty() && !p.models.iter().any(|m| m.id == s.model) {
+                            s.model = p.models[0].id.clone();
                         }
-                        self.refresh_connection();
-                        let ep = open_max_core::providers::resolve(&self.core.settings.lock().unwrap(), &self.core.data_dir);
-                        match ep {
-                            Ok(ep) => self.note(&format!(
-                                "provider {name} → {} ({})",
-                                extensions::display_base_url(&ep.base_url),
-                                ep.model
-                            )),
-                            Err(e) => self.error(&e.to_string()),
-                        }
+                        let _ = self.core.save_settings(&s);
+                    }
+                    self.refresh_connection();
+                    let ep = open_max_core::providers::resolve(&self.core.settings.lock().unwrap(), &self.core.data_dir);
+                    match ep {
+                        Ok(ep) => self.note(&format!("provider {name} → {} ({})", extensions::display_base_url(&ep.base_url), ep.model)),
+                        Err(e) => self.error(&e.to_string()),
                     }
                 }
-            }
+            },
             "permissions" if raw_rest.is_empty() => {
                 let current = self.approval_mode();
-                let modes = [config::ApprovalMode::Auto, config::ApprovalMode::Ask, config::ApprovalMode::Readonly];
-                let items: Vec<_> = modes.iter().map(|mode| completion::Item {
-                    insert: format!("/permissions {}", mode.as_str()), label: mode.as_str().into(),
-                    detail: match mode {
-                        config::ApprovalMode::Auto => "new project default; tools run without asking",
-                        config::ApprovalMode::Ask => "approve mutating calls",
-                        config::ApprovalMode::Readonly => "refuse mutating calls",
-                    }.into(), submits: true,
+                let modes = [
+                    (config::ApprovalMode::Auto, "new project default; tools run without asking"),
+                    (config::ApprovalMode::Ask, "approve mutating calls"),
+                    (config::ApprovalMode::Readonly, "refuse mutating calls"),
+                ];
+                let items = modes.iter().map(|(mode, detail)| completion::Item {
+                    insert: format!("/permissions {}", mode.as_str()),
+                    label: mode.as_str().into(),
+                    detail: (*detail).into(),
+                    submits: true,
                 }).collect();
-                self.completion = Some(completion::Popup {
-                    kind: completion::Kind::Slash, selected: modes.iter().position(|mode| *mode == current).unwrap_or(0),
-                    total_matches: items.len(), items, token_start: 0, token_len: 0,
-                });
-                self.dirty.mark_chrome();
+                self.open_slash_popup(items, modes.iter().position(|(m, _)| *m == current).unwrap_or(0));
             }
             "permissions" | "approvals" => match config::ApprovalMode::parse(raw_rest) {
                 Some(mode) => { self.select_approval_mode(mode); }
@@ -2878,43 +2860,21 @@ impl App {
             "status" => {
                 let s = self.core.settings.lock().unwrap().clone();
                 let ep = open_max_core::providers::resolve(&s, &self.core.data_dir);
-                let ctx = self
-                    .budget
-                    .map(|(u, t)| format!("{}%", (u as f64 / t.max(1) as f64 * 100.0) as u32))
-                    .unwrap_or_else(|| "0%".into());
-                let cache = self
-                    .cache_pct
-                    .map(|percent| format!("{percent}% prompt tokens"))
-                    .unwrap_or_else(|| "not reported".into());
+                let ctx = self.budget.map_or_else(|| "0%".into(), |(u, t)| format!("{}%", (u as f64 / t.max(1) as f64 * 100.0) as u32));
+                let cache = self.cache_pct.map_or_else(|| "not reported".into(), |p| format!("{p}% prompt tokens"));
                 let ttft = match (self.turn_started, self.first_token) {
-                    (Some(started), Some(first)) => {
-                        format!("{} ms", first.saturating_duration_since(started).as_millis())
-                    }
+                    (Some(started), Some(first)) => format!("{} ms", first.saturating_duration_since(started).as_millis()),
                     _ => "not available".into(),
                 };
-                let throughput = {
-                    let rate = self.tok_per_sec();
-                    if rate > 0.0 {
-                        format!("{rate:.1} tokens/s")
-                    } else {
-                        "not available".into()
-                    }
-                };
+                let rate = self.tok_per_sec();
+                let throughput = if rate > 0.0 { format!("{rate:.1} tokens/s") } else { "not available".into() };
                 let (provider, model, endpoint, host, context_tokens) = match &ep {
                     Ok(ep) => {
                         let endpoint = extensions::display_base_url(&ep.base_url);
-                        let host = extensions::endpoint_host(&ep.base_url)
-                            .unwrap_or_else(|| endpoint.clone());
-                        (
-                            ep.provider.as_deref().unwrap_or("(flat base_url)").to_string(),
-                            ep.model.clone(),
-                            endpoint,
-                            host,
-                            ep.context_tokens,
-                        )
+                        let host = extensions::endpoint_host(&ep.base_url).unwrap_or_else(|| endpoint.clone());
+                        (ep.provider.as_deref().unwrap_or("(flat base_url)").to_string(), ep.model.clone(), endpoint, host, ep.context_tokens)
                     }
                     Err(e) => (
-                        // One row: the first line carries the whole verdict.
                         format!("error: {}", e.to_string().lines().next().unwrap_or_default()),
                         s.model.clone(),
                         extensions::display_base_url(&s.base_url),
@@ -2922,20 +2882,18 @@ impl App {
                         s.context_tokens.unwrap_or(0),
                     ),
                 };
+                let ctx_line = if context_tokens == 0 {
+                    format!("{ctx} tokens of an unset window (context_tokens)")
+                } else {
+                    format!("{ctx} of {context_tokens} tokens")
+                };
                 let mut block = vec![
                     kv("provider", &provider),
                     kv("model", &model),
                     kv("endpoint", &endpoint),
                     kv("host", &host),
                     kv("approvals", self.approval_mode().as_str()),
-                    kv(
-                        "context",
-                        &if context_tokens == 0 {
-                            format!("{ctx} tokens of an unset window (context_tokens)")
-                        } else {
-                            format!("{ctx} of {context_tokens} tokens")
-                        },
-                    ),
+                    kv("context", &ctx_line),
                     kv("cache", &cache),
                 ];
                 block.extend(self.session_token_lines());
@@ -2947,14 +2905,10 @@ impl App {
                     kv("data", &self.core.data_dir.display().to_string()),
                     Line::from(Span::styled("  network".to_string(), theme::ACCENT_BOLD)),
                     kv("  dest", &endpoint),
-                    kv(
-                        "  privacy",
-                        "no telemetry · sessions stay local · external tools may use the network",
-                    ),
+                    kv("  privacy", "no telemetry · sessions stay local · external tools may use the network"),
                     kv("  updates", &crate::update::status()),
                 ]);
                 self.transcript.push(block);
-                // Reading every process off the loop; nothing shows when none is left.
                 self.spawn_listing(async {
                     let left = tokio::task::spawn_blocking(crate::leftover::still_running).await.unwrap_or_default();
                     leftover_block(&left)
@@ -3096,7 +3050,6 @@ impl App {
         self.transcript.push(lines);
         self.refilter_scroll_search_live();
         self.dirty.mark_chat();
-        self.dirty.mark_chrome();
     }
 
     async fn on_core_event(&mut self, env: AgentEventEnvelope) {
@@ -3753,53 +3706,25 @@ impl App {
                 .saturating_add(2)
                 .max(3)
         };
-        let desired_queue_h = if self.queued.is_empty() {
-            0
-        } else {
-            (self.queued.len() as u16).min(3)
-        };
-        let hist_lines = self.history_search.as_ref().map(|(q, sel, items)| {
-            history_search_lines(q, *sel, items, area.width)
-        });
-        let find_lines = if hist_lines.is_some() {
-            None
-        } else {
-            self.scroll_search.as_ref().map(|(q, sel, matches)| {
-                scroll_search_lines(
-                    q,
-                    *sel,
-                    matches,
-                    &self.transcript,
-                    &mut self.find_previews,
-                    area.width,
-                )
-            })
-        };
-        let popup_lines = if hist_lines.is_some() || find_lines.is_some() {
-            None
-        } else {
-            self.completion.as_ref().map(|p| {
-                let indexing = p.kind == completion::Kind::File && self.file_index.is_none();
-                completion::render_lines(p, area.width, indexing)
-            })
-        };
-        let desired_popup_h = hist_lines
+        let desired_queue_h = (self.queued.len() as u16).min(3);
+        let overlay_lines = self
+            .history_search
             .as_ref()
-            .or(find_lines.as_ref())
-            .or(popup_lines.as_ref())
-            .map(|l| l.len() as u16)
-            .unwrap_or(0);
-        let layout = conversation_layout(
-            area,
-            true,
-            desired_input_h,
-            desired_queue_h,
-            desired_popup_h,
-        );
+            .map(|(q, sel, items)| history_search_lines(q, *sel, items, area.width))
+            .or_else(|| {
+                self.scroll_search.as_ref().map(|(q, sel, matches)| {
+                    scroll_search_lines(q, *sel, matches, &self.transcript, &mut self.find_previews, area.width)
+                })
+            })
+            .or_else(|| {
+                self.completion.as_ref().map(|p| {
+                    completion::render_lines(p, area.width, p.kind == completion::Kind::File && self.file_index.is_none())
+                })
+            });
+        let desired_popup_h = overlay_lines.as_ref().map_or(0, |l| l.len() as u16);
+        let layout = conversation_layout(area, true, desired_input_h, desired_queue_h, desired_popup_h);
         self.page_h = layout.chat.height.saturating_sub(1).max(1);
 
-        // Top to bottom: project path, transcript, transient overlays,
-        // status, and the bottom-fixed input surface.
         if layout.header.height > 0 {
             self.draw_header(frame, layout.header);
         }
@@ -3815,30 +3740,22 @@ impl App {
                 .map(|q| {
                     Line::from(vec![
                         Span::styled("↳ ", Style::default().fg(theme::ACCENT)),
-                        Span::styled(
-                            clip(&q.replace('\n', " "), area.width.saturating_sub(4) as usize),
-                            theme::DIM_ITALIC,
-                        ),
+                        Span::styled(clip_inline(q, area.width.saturating_sub(4) as usize), theme::DIM_ITALIC),
                     ])
                 })
                 .collect();
             if self.queued.len() as u16 > layout.queue.height {
                 qlines.pop();
                 qlines.push(Line::from(Span::styled(
-                    format!(
-                        "↳ … {} more queued",
-                        self.queued.len() as u16 - layout.queue.height + 1
-                    ),
+                    format!("↳ … {} more queued", self.queued.len() as u16 - layout.queue.height + 1),
                     Style::default().fg(theme::DIM),
                 )));
             }
             Paragraph::new(qlines).render(layout.queue, frame.buffer_mut());
         }
 
-        if let Some(lines) = hist_lines.or(find_lines).or(popup_lines) {
-            if layout.popup.height > 0 {
-                Paragraph::new(lines).render(layout.popup, frame.buffer_mut());
-            }
+        if let Some(lines) = overlay_lines.filter(|_| layout.popup.height > 0) {
+            Paragraph::new(lines).render(layout.popup, frame.buffer_mut());
         }
 
         self.composer_draw_area = Rect::default();
@@ -4551,7 +4468,7 @@ fn history_search_lines(
     width: u16,
 ) -> Vec<Line<'static>> {
     let mut lines = search_lines("history…", query, None, selected, items.len(), width, |i, max| {
-        clip(&items[i].replace('\n', " "), max)
+        clip_inline(&items[i], max)
     });
     // The window shows six; without this the other N look like they do not
     // exist, unlike the sibling completion popup which always says so.
@@ -4780,15 +4697,6 @@ fn kv(k: &str, v: &str) -> Line<'static> {
     ])
 }
 
-fn clip(s: &str, max: usize) -> String {
-    crate::ui::text::clip(s, max)
-}
-
-/// Replay shows a short tool-output preview, not the full persisted payload.
-/// (+N −N) change counts from a persisted write/edit result, so a replayed
-/// card keeps its badge even though Diff events are not persisted.
-/// Whether a write or edit result says its counts may overcount: the diff
-/// behind them was cut off at its deadline.
 fn counts_are_an_upper_bound(content: &str) -> bool {
     content.lines().next().is_some_and(|line| line.ends_with(" · counts are an upper bound"))
 }
@@ -4817,12 +4725,12 @@ fn parse_change_counts(content: &str) -> Option<(usize, usize)> {
 }
 
 fn truncate_replay_output(output: &str) -> String {
-    const MAX_LINES: usize = 10;
-    let lines: Vec<&str> = output.lines().collect();
-    if lines.len() <= MAX_LINES {
-        output.to_string()
+    let mut it = output.lines();
+    let head: Vec<&str> = it.by_ref().take(10).collect();
+    if it.next().is_some() {
+        format!("{}\n…", head.join("\n"))
     } else {
-        format!("{}\n…", lines[..MAX_LINES].join("\n"))
+        output.to_string()
     }
 }
 
@@ -4923,23 +4831,10 @@ fn compact_approval_lines(
     lines
 }
 
-/// The declared env allowlist, wrapped so EVERY granted name is visible - a
-/// single clipped line dropped later names behind an ellipsis while Allow
-/// stayed selectable, and every one of those names is forwarded to the host
-/// process. The first line carries the `receives env:` label;
-/// continuation lines carry the rest of the comma list. A lone name wider
-/// than the card is hard-clipped (unavoidable), but a multi-name list never
-/// loses a name to width. The card grows to fit these (see `desired_input_h`).
 fn approval_env_wrap(env: &[String], width: usize) -> Vec<String> {
     if env.is_empty() || width == 0 {
         return Vec::new();
     }
-    // The whole disclosure as one string, then wrapped so NO character is
-    // dropped: a single env name wider than the card would otherwise be
-    // clipped to an ellipsis, and a user could still approve `y`/`a` without
-    // ever seeing the full variable name. Breaks fall at spaces so
-    // names stay whole; a name wider than the card is split by characters
-    // across lines rather than truncated.
     wrap_str_preserving(&format!("receives env: {}", env.join(", ")), width)
 }
 
@@ -4949,35 +4844,33 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![s.to_string()];
     }
-    let mut lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_len = 0usize;
+    let (mut lines, mut cur, mut cur_len) = (Vec::new(), String::new(), 0usize);
     for word in s.split(' ') {
         let wlen = word.chars().count();
         let sep = usize::from(cur_len > 0);
         if cur_len + sep + wlen <= width {
             if sep == 1 {
                 cur.push(' ');
-                cur_len += 1;
             }
             cur.push_str(word);
-            cur_len += wlen;
-        } else if wlen <= width {
-            lines.push(std::mem::take(&mut cur));
-            cur = word.to_string();
-            cur_len = wlen;
+            cur_len += sep + wlen;
         } else {
             if cur_len > 0 {
                 lines.push(std::mem::take(&mut cur));
                 cur_len = 0;
             }
-            for ch in word.chars() {
-                if cur_len == width {
-                    lines.push(std::mem::take(&mut cur));
-                    cur_len = 0;
+            if wlen <= width {
+                cur.push_str(word);
+                cur_len = wlen;
+            } else {
+                for ch in word.chars() {
+                    if cur_len == width {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_len = 0;
+                    }
+                    cur.push(ch);
+                    cur_len += 1;
                 }
-                cur.push(ch);
-                cur_len += 1;
             }
         }
     }
@@ -4987,19 +4880,6 @@ fn wrap_str_preserving(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// The wrapped env grant as warn-styled lines (empty when nothing is granted).
-fn approval_env_lines(env: &[String], width: usize) -> Vec<Line<'static>> {
-    approval_env_wrap(env, width)
-        .into_iter()
-        .map(|l| {
-            Line::from(Span::styled(l, theme::WARN_BOLD))
-        })
-        .collect()
-}
-
-/// How many inner rows the full card needs at this width: one summary line,
-/// one line per wrapped env-grant line, one detail line, the hint and the
-/// choice line.
 fn approval_card_height(env: &[String], inner_width: u16) -> u16 {
     4 + approval_env_wrap(env, inner_width as usize).len() as u16
 }
@@ -5017,19 +4897,10 @@ fn approval_card_lines(
     let mut lines = vec![Line::from(vec![
         Span::styled(tool_card::human_name(name), theme::WARN_BOLD),
         Span::raw("  "),
-        Span::styled(
-            clip(summary, width.saturating_sub(name.len() + 2)),
-            Style::default(),
-        ),
+        Span::styled(clip(summary, width.saturating_sub(name.len() + 2)), Style::default()),
     ])];
-    // The credential grant wraps across as many lines as it needs, so no
-    // granted name is ever hidden by width; the ordinary detail follows on
-    // its own single line, and the choice line is always last.
-    lines.extend(approval_env_lines(env, width));
-    lines.push(Line::from(Span::styled(
-        clip(body, width),
-        Style::default().fg(theme::DIM),
-    )));
+    lines.extend(approval_env_wrap(env, width).into_iter().map(|l| Line::from(Span::styled(l, theme::WARN_BOLD))));
+    lines.push(Line::from(Span::styled(clip(body, width), Style::default().fg(theme::DIM))));
     lines.push(approval_keys::hint_line(step, width));
     lines.push(approval_keys::choice_line(step));
     lines

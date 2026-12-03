@@ -266,12 +266,8 @@ fn indent_cells(lead: &str) -> usize {
 }
 
 fn strip_heading(line: &str) -> Option<&str> {
-    for prefix in ["###### ", "##### ", "#### ", "### ", "## ", "# "] {
-        if let Some(rest) = line.strip_prefix(prefix) {
-            return Some(rest);
-        }
-    }
-    None
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes).then(|| line[hashes..].strip_prefix(' ')).flatten()
 }
 
 /// Inline markdown within one line: `code`, **bold**, *italic*.
@@ -280,52 +276,34 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     let mut buf = String::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
-
     let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
         if !buf.is_empty() {
             spans.push(Span::styled(std::mem::take(buf), base));
         }
     };
-
     while i < chars.len() {
-        // `code`
         if chars[i] == '`' {
-            if let Some(close) = find(&chars, i + 1, "`") {
+            if let Some(close) = find(&chars, i + 1, &['`']) {
                 flush(&mut buf, &mut spans);
-                // The span keeps its backticks: a mark that reads on a light
-                // or a dark terminal without a fill, and copies as written.
-                let code: String = chars[i..=close].iter().collect();
-                // The terminal's own foreground (which lifts code out of a
-                // dim quote), no plate and no weight. Reverse video paints a
-                // filled block behind every `--flag` and `PLAN.md`, which
-                // reads as a heavier emphasis than the prose it is quoted
-                // inside and breaks up a paragraph you are trying to read
-                // straight through.
-                spans.push(Span::styled(code, base.fg(theme::CODE)));
+                spans.push(Span::styled(chars[i..=close].iter().collect::<String>(), base.fg(theme::CODE)));
                 i = close + 1;
                 continue;
             }
         }
-        // **bold**
         if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
-            if let Some(close) = find(&chars, i + 2, "**") {
+            if let Some(close) = find(&chars, i + 2, &['*', '*']) {
                 flush(&mut buf, &mut spans);
-                let inner: String = chars[i + 2..close].iter().collect();
-                spans.push(Span::styled(inner, base.add_modifier(Modifier::BOLD)));
+                spans.push(Span::styled(chars[i + 2..close].iter().collect::<String>(), base.add_modifier(Modifier::BOLD)));
                 i = close + 2;
                 continue;
             }
         }
-        // *italic*
         if chars[i] == '*' {
-            if let Some(close) = find(&chars, i + 1, "*") {
-                if close > i + 1 {
-                    flush(&mut buf, &mut spans);
-                    let inner: String = chars[i + 1..close].iter().collect();
-                    spans.push(Span::styled(inner, base.add_modifier(Modifier::ITALIC)));
-                    i = close + 1;
-                    continue;
-                }
+            if let Some(close) = find(&chars, i + 1, &['*']).filter(|&c| c > i + 1) {
+                flush(&mut buf, &mut spans);
+                spans.push(Span::styled(chars[i + 1..close].iter().collect::<String>(), base.add_modifier(Modifier::ITALIC)));
+                i = close + 1;
+                continue;
             }
         }
         buf.push(chars[i]);
@@ -338,20 +316,8 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     spans
 }
 
-/// Find `needle` starting at char index `from`; returns the char index.
-fn find(chars: &[char], from: usize, needle: &str) -> Option<usize> {
-    let n: Vec<char> = needle.chars().collect();
-    if n.is_empty() || from >= chars.len() {
-        return None;
-    }
-    let mut i = from;
-    while i + n.len() <= chars.len() {
-        if chars[i..i + n.len()] == n[..] {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+fn find(chars: &[char], from: usize, needle: &[char]) -> Option<usize> {
+    chars.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|p| from + p)
 }
 
 #[cfg(test)]

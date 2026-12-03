@@ -167,9 +167,7 @@ pub fn clip(text: &str, max: usize) -> String {
     if text.width() <= max {
         return text.to_string();
     }
-
-    let ellipsis = "…";
-    let content_max = max.saturating_sub(ellipsis.width());
+    let content_max = max.saturating_sub(1);
     let mut out = String::new();
     let mut used = 0usize;
     for grapheme in text.graphemes(true) {
@@ -180,8 +178,17 @@ pub fn clip(text: &str, max: usize) -> String {
         out.push_str(grapheme);
         used += next;
     }
-    out.push_str(ellipsis);
+    out.push('…');
     out
+}
+
+/// Flatten newlines to spaces, then clip to `max` terminal cells.
+pub fn clip_inline(text: &str, max: usize) -> String {
+    if text.contains(['\n', '\r']) {
+        clip(&text.replace(['\n', '\r'], " "), max)
+    } else {
+        clip(text, max)
+    }
 }
 
 /// Pad to exactly `target` terminal cells after clipping.

@@ -60,61 +60,49 @@ pub fn list(server: &[OsString], timeout: Duration, json: bool) -> i32 {
     }
 }
 
-/// `--mcp-call`: read `{"tool", "arguments"}` on stdin, call that tool, and
-/// print the result's text. Returns the exit code: 2 when the input cannot
-/// be read (no server is started), 1 when the server or the tool fails.
-pub fn call(server: &[OsString], timeout: Duration) -> i32 {
+fn read_call_stdin() -> Result<(String, Value), String> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
-        eprintln!(r#"openmax: --mcp-call reads the call on stdin, as {{"tool": "<name>", "arguments": {{...}}}}"#);
-        return 2;
+        return Err(r#"--mcp-call reads the call on stdin, as {"tool": "<name>", "arguments": {...}}"#.into());
     }
-    // One byte past the bound tells a call that was cut from one that fits:
-    // a cut call can still parse, and would run without its tail.
     let mut input = Vec::new();
-    if let Err(e) = stdin.lock().take(MAX_MESSAGE_BYTES + 1).read_to_end(&mut input) {
-        eprintln!("openmax: --mcp-call could not read stdin: {e}");
-        return 2;
-    }
+    stdin
+        .lock()
+        .take(MAX_MESSAGE_BYTES + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
     if input.len() as u64 > MAX_MESSAGE_BYTES {
-        eprintln!("openmax: --mcp-call reads at most {} MiB on stdin", MAX_MESSAGE_BYTES >> 20);
-        return 2;
+        return Err(format!("--mcp-call reads at most {} MiB on stdin", MAX_MESSAGE_BYTES >> 20));
     }
-    let input = match String::from_utf8(input) {
-        Ok(input) => input,
-        Err(e) => {
-            eprintln!("openmax: --mcp-call could not read stdin: {e}");
-            return 2;
-        }
-    };
-    let (tool, arguments) = match parse_call(&input) {
+    let input = String::from_utf8(input).map_err(|e| format!("--mcp-call could not read stdin: {e}"))?;
+    parse_call(&input)
+}
+
+/// `--mcp-call`: read `{"tool", "arguments"}` on stdin, call that tool, and
+/// print the result's text. Returns 2 on input error, 1 on server/tool error.
+pub fn call(server: &[OsString], timeout: Duration) -> i32 {
+    let (tool, arguments) = match read_call_stdin() {
         Ok(call) => call,
         Err(reason) => {
             eprintln!("openmax: {reason}");
             return 2;
         }
     };
-    let run = || -> Result<Value, String> {
+    let run = || -> Result<String, String> {
         let mut session = Session::start(server, timeout)?;
         session.initialize()?;
-        session.request("tools/call", json!({"name": tool, "arguments": arguments}))
+        let result = session.request("tools/call", json!({"name": tool, "arguments": arguments}))?;
+        let text = render_content(&result)?;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(format!(
+                "the server's {} tool reported an error: {text}",
+                open_max_core::text::one_line(&tool)
+            ));
+        }
+        Ok(text)
     };
     match run() {
-        Ok(result) => {
-            let text = match render_content(&result) {
-                Ok(text) => text,
-                Err(reason) => {
-                    eprintln!("openmax: {reason}");
-                    return 1;
-                }
-            };
-            if result.get("isError").and_then(Value::as_bool) == Some(true) {
-                eprintln!(
-                    "openmax: the server's {} tool reported an error: {text}",
-                    open_max_core::text::one_line(&tool)
-                );
-                return 1;
-            }
+        Ok(text) => {
             if !text.is_empty() {
                 println!("{}", text.trim_end_matches('\n'));
             }

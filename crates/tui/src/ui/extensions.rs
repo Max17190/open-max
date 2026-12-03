@@ -12,52 +12,32 @@ use ratatui::text::{Line, Span};
 
 use crate::theme;
 
-fn clip(s: &str, max: usize) -> String {
-    let clean = s.replace(['\n', '\r'], " ");
-    super::text::clip(&clean, max)
-}
-
 /// Split an OpenAI-compatible base URL into (normalized scheme, authority, path).
-/// Scheme matching is case-insensitive (`HTTPS://` works). Userinfo is not
-/// stripped here; callers that render must drop it from `authority`.
 fn split_base_url(base_url: &str) -> Option<(&str, &str, &str)> {
     let s = base_url.trim();
     if s.is_empty() {
         return None;
     }
-    let (scheme, rest) = if let Some(i) = s.find("://") {
-        let scheme_raw = &s[..i];
-        if scheme_raw.eq_ignore_ascii_case("https") {
-            ("https://", &s[i + 3..])
-        } else if scheme_raw.eq_ignore_ascii_case("http") {
-            ("http://", &s[i + 3..])
-        } else {
-            // Unknown scheme: treat whole string as opaque authority/path.
-            ("", s)
-        }
-    } else {
-        ("", s)
+    let (scheme, rest) = match s.split_once("://") {
+        Some((raw, rest)) if raw.eq_ignore_ascii_case("https") => ("https://", rest),
+        Some((raw, rest)) if raw.eq_ignore_ascii_case("http") => ("http://", rest),
+        _ => ("", s),
     };
     if rest.is_empty() {
         return None;
     }
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, _)) => (a, &rest[a.len()..]), // keeps leading '/'
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
     Some((scheme, authority, path))
 }
 
-/// Drop `user:pass@` from an authority so chrome never renders secrets.
 fn strip_userinfo(authority: &str) -> &str {
-    authority
-        .rsplit_once('@')
-        .map(|(_, host)| host)
-        .unwrap_or(authority)
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
 }
 
-/// Authority host[:port] from a base URL, with userinfo stripped so credentials
-/// never appear in the header or status chrome.
+/// Authority host[:port] from a base URL, with userinfo stripped.
 pub fn endpoint_host(base_url: &str) -> Option<String> {
     let (_, authority, _) = split_base_url(base_url)?;
     let authority = authority.trim();
@@ -65,34 +45,19 @@ pub fn endpoint_host(base_url: &str) -> Option<String> {
         return None;
     }
     let hostport = strip_userinfo(authority);
-    if hostport.is_empty() {
-        return None;
-    }
-    // Prefer host without default ports noise; keep non-default ports.
     let host = match hostport.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
-            if port == "80" || port == "443" {
-                h
-            } else {
-                hostport
-            }
-        }
+        Some((h, port @ ("80" | "443"))) if !port.is_empty() => h,
         _ => hostport,
     };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
-    }
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 /// Full base URL with userinfo redacted for `/status` and similar listings.
 pub fn display_base_url(base_url: &str) -> String {
-    let Some((scheme, authority, path)) = split_base_url(base_url) else {
-        return String::new();
-    };
-    let hostport = strip_userinfo(authority);
-    format!("{scheme}{hostport}{path}")
+    match split_base_url(base_url) {
+        Some((scheme, authority, path)) => format!("{scheme}{}{path}", strip_userinfo(authority)),
+        None => String::new(),
+    }
 }
 
 /// Short model id for header/status (last path segment of a HF-style id).
@@ -201,7 +166,7 @@ fn entry(
     if let Some(used) = used {
         spans.push(Span::raw(format!("{used:<19} ")));
     }
-    spans.push(Span::styled(clip(description, max), Style::default().fg(theme::DIM)));
+    spans.push(Span::styled(super::text::clip_inline(description, max), Style::default().fg(theme::DIM)));
     Line::from(spans)
 }
 

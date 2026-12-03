@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use ratatui::Frame;
 
+use super::text::{clip, pad_right};
 use crate::theme;
 
 pub struct SessionsState {
@@ -143,10 +144,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &SessionsState, now: u64) {
     Paragraph::new(lines).render(area, frame.buffer_mut());
 }
 
-fn clip(s: &str, max: usize) -> String {
-    super::text::clip(s, max)
-}
-
 /// The first eight characters of a session id: enough to tell sessions
 /// apart in one project, short enough for a picker row.
 pub fn short_id(id: &str) -> &str {
@@ -205,10 +202,7 @@ fn session_row(item: &SessionMeta, selected: bool, now: u64, width: u16) -> Line
         .min(52);
     Line::from(vec![
         marker,
-        Span::styled(
-            super::text::pad_right(&clip(&row_title(item), title_w.saturating_sub(2)), title_w),
-            title_style,
-        ),
+        Span::styled(pad_right(&clip(&row_title(item), title_w.saturating_sub(2)), title_w), title_style),
         Span::styled(right, Style::default().fg(theme::DIM)),
     ])
 }
