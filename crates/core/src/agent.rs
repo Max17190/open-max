@@ -1311,8 +1311,15 @@ async fn run_loop(
                 factor,
             );
             cs.cuts += usize::from(capped);
-            let thought = kind == crate::notes::CutKind::Thought;
-            let up = cs.advance(&endpoint, next, capped, thought, no_room, cut_thought);
+            let up = crate::notes::advance_cut_ladder(
+                &mut cs,
+                &endpoint,
+                next,
+                capped,
+                kind,
+                no_room,
+                cut_thought,
+            );
             let max_stalls = if thought_loop && endpoint.keeps_base_ask() {
                 MAX_THOUGHT_LOOP_STALLS
             } else {
@@ -1339,6 +1346,9 @@ async fn run_loop(
                     kept,
                     thought_loop,
                 );
+                if capped {
+                    closing.note_cut_recovery();
+                }
                 save_note(core, session_id, guard.messages(), note).await;
                 continue 'turns;
             }
@@ -1372,35 +1382,22 @@ async fn run_loop(
                 stop_reason = "cancelled".into();
                 break 'turns;
             }
-            if !capped && !silent && spend.admits_output() && written_call.is_none() {
-                if maybe_closing_check(
+            if !capped
+                && !silent
+                && spend.admits_output()
+                && written_call.is_none()
+                && maybe_closing_check(
                     &mut closing,
                     core,
                     session_id,
                     guard.messages(),
-                    iteration,
-                    max_iterations,
+                    (iteration, max_iterations),
                     policy_mode == ApprovalMode::Readonly,
+                    &content,
                 )
                 .await
-                {
-                    continue 'turns;
-                }
-                if crate::critic::maybe_repro_critic(
-                    (core, session_id, project_root, policy_mode),
-                    (&client, &estimate, factor),
-                    (&hooks, &permissions, &cancelled),
-                    (&mut closing, guard.messages()),
-                    (&mut spend, iteration + 1 < max_iterations),
-                )
-                .await
-                {
-                    continue 'turns;
-                }
-                if cancelled.is_cancelled() {
-                    stop_reason = "cancelled".into();
-                    break 'turns;
-                }
+            {
+                continue 'turns;
             }
             // Only clean stop may be refused by blocking `turn_end` hooks (re-discovered from disk to honor repaired gates).
             if hooks.fail_closed_reason().is_some() {
@@ -1658,6 +1655,10 @@ async fn run_loop(
                     );
                     continue;
                 }
+                if let Some(msg) = closing.bash_loop_block(name, &args) {
+                    finish(&tools::ToolOutcome::err(msg), guard.messages());
+                    continue;
+                }
 
                 // Order: hooks pre → permissions → approval_mode → execute.
                 // Denies never prompt the user.
@@ -1913,6 +1914,8 @@ async fn run_loop(
                 append_and_emit_note(core, session_id, guard.messages(), &hint);
             }
             epoch.observe_round(guard.messages(), factor, &estimate);
+        } else if capped {
+            closing.note_cut_recovery();
         }
         let paced = settings
             .request_budget_cycles
@@ -4252,7 +4255,7 @@ mod tests {
             other_bodies[0]
         );
         assert!(
-            !other_bodies[0].contains("reasoning") && !other_bodies[0].contains("half a thought"),
+            !other_bodies[0].contains("\"reasoning") && !other_bodies[0].contains("half a thought"),
             "{}",
             other_bodies[0]
         );
@@ -7033,7 +7036,7 @@ mod tests {
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
         "data: [DONE]\n\n",
     );
-    const CUT_NOTE: &str = "[reply cut: it reached max_tokens (1024) before any tool call; continue from where it stopped: think briefly, then act.]";
+    const CUT_NOTE: &str = "[reply cut: it reached max_tokens (1024) in reasoning before any tool call; emit your tool call now with minimal extra reasoning.]";
 
     /// The bug this guards: a reply with no text and no call that finished
     /// `stop` ended the turn as a normal answer, so a print run printed
@@ -7223,9 +7226,9 @@ mod tests {
             .collect::<String>()
                 + "data: [DONE]\n\n"
         }
-        const NOTE: &str = "[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped: think briefly, then act.]";
-        const RAISED: &str = "[reply cut: it reached max_tokens (4096) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped: think briefly, then act.]";
-        const RAISED_AGAIN: &str = "[reply cut: it reached max_tokens (16384) before any tool call; continue from where it stopped: think briefly, then act.]";
+        const NOTE: &str = "[reply cut: it reached max_tokens (4096) in reasoning before any tool call; emit your tool call now with minimal extra reasoning.]";
+        const RAISED: &str = "[reply cut: it reached max_tokens (4096) in reasoning before any tool call; emit your tool call now with minimal extra reasoning.]";
+        const RAISED_AGAIN: &str = "[reply cut: it reached max_tokens (16384) in reasoning before any tool call; emit your tool call now with minimal extra reasoning.]";
         let gave_up = final_sse("I can't complete this task.", 3100, Some(3080));
         let at_share = final_sse("I can't complete this task.", 2868, Some(2868));
         let output_only = final_sse("Done.", 3000, None);
@@ -7502,7 +7505,7 @@ mod tests {
             ("cut text continues with room", vec![&text, STOP_SSE], None, None, &[4096, 16384], false,
                 &["[reply cut: it reached max_tokens (4096) while writing text. The next reply alone may be up to 16384 tokens: continue the text from exactly where it stopped, without repeating any of it.]"]),
             ("a cut thought gets none", vec![CUT_SSE, STOP_SSE], None, None, &[4096, 4096], false,
-                &["[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped: think briefly, then act.]"]),
+                &["[reply cut: it reached max_tokens (4096) in reasoning before any tool call; emit your tool call now with minimal extra reasoning.]"]),
             ("a chosen limit is a ceiling", vec![&cut, &whole, STOP_SSE], None, Some(2048), &[2048, 2048, 2048], true,
                 &["(max_tokens = 2048) while writing this call, so its arguments were cut off. Send large content in parts"]),
         ];
@@ -7625,7 +7628,7 @@ mod tests {
             let (_, limits, notes) = cut_recovery_turn(&[&cut, STOP_SSE], None).await;
             assert_eq!(limits, [4096, 4096], "{notes:?}");
             assert!(notes[0].contains(
-                "before any tool call; continue from where it stopped: think briefly, then act."
+                "in reasoning before any tool call; emit your tool call now with minimal extra reasoning."
             ));
         }
     }
@@ -7973,7 +7976,7 @@ mod tests {
             ("a longer reply declared: the first doubling above the room", vec![LOST, LOST, &whole, STOP_SSE], Some(393_216), "stop", &[4096, 16384, 32768, 16384],
                 &["(4096) while writing something that did not arrive here, most likely one tool call larger than the limit; nothing of it ran. The next reply alone may be up to 16384 tokens", "(16384) while writing something that did not arrive here, most likely one tool call larger than the limit; nothing of it ran. The next reply alone may be up to 32768 tokens"]),
             ("a thought cut in the room keeps reply_room", vec![LOST, CUT_SSE, STOP_SSE], None, "stop", &[4096, 16384, 16384],
-                &["The next reply alone may be up to 16384 tokens", "[reply cut: it reached max_tokens (16384) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped: think briefly, then act.]"]),
+                &["The next reply alone may be up to 16384 tokens", "[reply cut: it reached max_tokens (16384) in reasoning before any tool call; emit your tool call now with minimal extra reasoning.]"]),
         ];
         for (case, streams, ceiling, want, limits, says) in cases {
             let (stop, sent, said) = cut_recovery_turn(&streams, ceiling).await;

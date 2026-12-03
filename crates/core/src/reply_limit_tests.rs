@@ -153,7 +153,7 @@ async fn reported_cuts_raise_an_unknown_limit_up_to_a_quarter_of_the_window() {
         let t = turn(wire, 131_072, 20_000, u64::MAX).await;
         assert_eq!((t.limits.as_slice(), t.stop.as_str()), (&[4096, 4096, 16384, 32768][..], "stop"), "{wire}");
         assert_eq!(t.notes.len(), 3);
-        assert!(t.notes[2].contains("32768 tokens"), "{:?}", t.notes);
+        assert!(t.notes[2].contains("max_tokens (16384) in reasoning") && !t.notes[2].contains("32768 tokens"), "{:?}", t.notes);
         let t = turn(wire, 131_072, u64::MAX / 4, u64::MAX).await;
         assert_eq!((t.limits.as_slice(), t.stop.as_str()), (&[4096, 4096, 16384, 32768, 32768, 32768, 32768][..], "length"), "{wire}");
         assert_eq!(t.billed, 155_648);

@@ -2308,7 +2308,7 @@ fn a_reply_cut_by_the_provider_exits_four_and_skips_later_prompts() {
         assert_eq!(run.requests.len(), requests, "{log}");
         assert_eq!(serde_json::from_str::<Value>(&run.requests[0]).unwrap()["max_tokens"], 32, "{log}");
         assert_eq!(run.of("usage").next().unwrap()["completion_tokens"], used, "{log}");
-        let cut = "[reply cut: it reached max_tokens (32) before any tool call; continue from where it stopped: think briefly, then act.]";
+        let cut = "[reply cut: it reached max_tokens (32) in reasoning before any tool call; emit your tool call now with minimal extra reasoning.]";
         let notes = run.messages().iter().filter(|m| m.role == "user" && m.content.as_deref() == Some(cut)).count();
         assert_eq!(notes, if reason == "length" { 4 } else { 0 }, "{log}");
         assert_eq!(run.count("done"), turns, "{log}");

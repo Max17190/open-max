@@ -11,6 +11,8 @@ pub(crate) const NOTICE_JOINER: &str = " | ";
 pub(crate) const EDIT_FAIL_SKIP_BASH: &str = "Skipped: an earlier file edit in this turn failed; fix the edit before running verification.";
 pub(crate) const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
 pub(crate) const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
+pub(crate) const ZERO_EDIT_STOP_NOTE: &str = "[harness: no workspace files were modified yet after extensive exploration and this stop looks incomplete. If the task requires editing or creating files, continue now with tool calls; if this is a read-only question, give your complete final answer.]";
+pub(crate) const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated failing bash command (6x identical failure with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
 pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
@@ -165,12 +167,6 @@ pub(crate) async fn narrate_approval_policy(c: &AC, s: &str, cur: ApprovalMode, 
 
 pub(crate) type Stamp = Option<[u8; 32]>;
 type Daemon = (u32, u64, String);
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BashDigest {
-    pub(crate) cmd: String,
-    pub(crate) ok: bool,
-    pub(crate) tail: String,
-}
 pub(crate) fn git_out(root: &Path, args: &[&str]) -> String {
     match crate::compaction::git_cmd(root, args).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -347,6 +343,207 @@ fn detached_from_output(output: &str) -> Vec<Daemon> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellOp {
+    End,
+    Pipe,
+    Or,
+    And,
+    Semi,
+    Newline,
+    CaseSemi,
+}
+fn ws_digest(s: &str) -> [u8; 32] {
+    let norm: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest(&SHA256, norm.as_bytes()).as_ref());
+    out
+}
+fn parse_heredoc_delim(cmd: &str, start: usize) -> (String, bool, usize) {
+    let b = cmd.as_bytes();
+    let mut j = start;
+    let strip_tabs = b.get(j) == Some(&b'-');
+    if strip_tabs { j += 1; }
+    while matches!(b.get(j), Some(b' ' | b'\t')) { j += 1; }
+    let mut delim = String::new();
+    while j < b.len() {
+        let c = b[j];
+        if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')') {
+            break;
+        }
+        if c == b'\'' || c == b'"' {
+            let q = c;
+            j += 1;
+            while j < b.len() && b[j] != q {
+                if q == b'"' && b[j] == b'\\' && j + 1 < b.len() { j += 1; }
+                let ch = cmd[j..].chars().next().unwrap();
+                delim.push(ch);
+                j += ch.len_utf8();
+            }
+            if j < b.len() { j += 1; }
+        } else {
+            if c == b'\\' && j + 1 < b.len() { j += 1; }
+            let ch = cmd[j..].chars().next().unwrap();
+            delim.push(ch);
+            j += ch.len_utf8();
+        }
+    }
+    (delim, strip_tabs, j)
+}
+fn drain_heredocs(cmd: &str, i: &mut usize, heredocs: &mut VecDeque<(String, bool)>) {
+    let b = cmd.as_bytes();
+    while let Some((delim, strip)) = heredocs.pop_front() {
+        while *i < b.len() {
+            let ls = *i;
+            while *i < b.len() && b[*i] != b'\n' { *i += 1; }
+            let mut line = cmd[ls..*i].strip_suffix('\r').unwrap_or(&cmd[ls..*i]);
+            if *i < b.len() { *i += 1; }
+            if strip { line = line.trim_start_matches('\t'); }
+            if line == delim { break; }
+        }
+    }
+}
+fn split_shell_segments(cmd: &str) -> Vec<(&str, ShellOp)> {
+    let b = cmd.as_bytes();
+    let (mut segs, mut heredocs) = (Vec::new(), VecDeque::<(String, bool)>::new());
+    let (mut i, mut start, mut in_sq, mut in_dq) = (0usize, 0usize, false, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_sq || in_dq {
+            if in_dq && c == b'\\' && i + 1 < b.len() { i += 2; continue; }
+            if (in_sq && c == b'\'') || (in_dq && c == b'"') { (in_sq, in_dq) = (false, false); }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\\' => i += 1 + usize::from(i + 1 < b.len()),
+            b'\'' => { in_sq = true; i += 1; }
+            b'"' => { in_dq = true; i += 1; }
+            b'#' if i == start || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(') => {
+                let seg = &cmd[start..i];
+                while i < b.len() && b[i] != b'\n' { i += 1; }
+                let op = if i < b.len() { i += 1; ShellOp::Newline } else { ShellOp::End };
+                segs.push((seg, op));
+                drain_heredocs(cmd, &mut i, &mut heredocs);
+                start = i;
+            }
+            b'<' if b.get(i + 1) == Some(&b'<') && b.get(i + 2) != Some(&b'<') => {
+                let (delim, strip, next) = parse_heredoc_delim(cmd, i + 2);
+                if !delim.is_empty() { heredocs.push_back((delim, strip)); }
+                i = next;
+            }
+            b'<' if b.get(i + 1) == Some(&b'<') => i += 3,
+            b'|' | b';' => {
+                let (op, adv) = match (c, b.get(i + 1), b.get(i + 2)) {
+                    (b'|', Some(b'|'), _) => (ShellOp::Or, 2),
+                    (b'|', Some(b'&'), _) => (ShellOp::Pipe, 2),
+                    (b'|', _, _) => (ShellOp::Pipe, 1),
+                    (b';', Some(b';'), Some(b'&')) => (ShellOp::CaseSemi, 3),
+                    (b';', Some(b';' | b'&'), _) => (ShellOp::CaseSemi, 2),
+                    _ => (ShellOp::Semi, 1),
+                };
+                segs.push((&cmd[start..i], op));
+                i += adv;
+                start = i;
+            }
+            b'&' if b.get(i + 1) == Some(&b'&') => { segs.push((&cmd[start..i], ShellOp::And)); i += 2; start = i; }
+            b'\n' => { segs.push((&cmd[start..i], ShellOp::Newline)); i += 1; drain_heredocs(cmd, &mut i, &mut heredocs); start = i; }
+            _ => i += 1,
+        }
+    }
+    if start < b.len() { segs.push((&cmd[start..], ShellOp::End)); }
+    segs
+}
+fn update_shell_opts(seg: &str, pipefail: &mut bool, errexit: &mut bool) {
+    let mut ws = seg.split_whitespace();
+    if ws.next() != Some("set") { return; }
+    let mut opt_val: Opt<bool> = None;
+    for w in ws {
+        if let Some(val) = opt_val.take() {
+            if w == "pipefail" { *pipefail = val; } else if w == "errexit" { *errexit = val; }
+        } else if matches!(w.as_bytes().first(), Some(b'-' | b'+')) && w != "--" && w.len() > 1 {
+            let val = w.starts_with('-');
+            if w.contains('e') { *errexit = val; }
+            if w.ends_with('o') { opt_val = Some(val); }
+        }
+    }
+}
+fn is_setup_segment(seg: &str) -> bool {
+    let mut ws = seg.split_whitespace();
+    let Some(first) = ws.next() else { return true };
+    if matches!(first, "set" | "shopt" | "export" | "unset" | "local" | "readonly") {
+        return true;
+    }
+    let assign = |w: &str| {
+        w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    };
+    assign(first) && ws.all(assign)
+}
+pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
+    let segs = split_shell_segments(cmd);
+    let (mut pipefail, mut errexit) = (false, false);
+    for (idx, &(raw, op)) in segs.iter().enumerate() {
+        let seg = raw.trim();
+        update_shell_opts(seg, &mut pipefail, &mut errexit);
+        match op {
+            ShellOp::Pipe if !pipefail => return true,
+            ShellOp::Semi if !errexit && !seg.is_empty() && !is_setup_segment(seg) => {
+                if let Some((next_raw, _)) = segs[idx + 1..].iter().find(|(s, _)| !s.trim().is_empty()) {
+                    let first = next_raw.split_whitespace().next().unwrap_or("");
+                    if !matches!(first, "then" | "do" | "else" | "elif" | "fi" | "done" | "esac" | "}" | ")") {
+                        return true;
+                    }
+                }
+            }
+            ShellOp::Or => {
+                if let Some((rhs_raw, rhs_op)) = segs.get(idx + 1) {
+                    let mut ws = rhs_raw.split_whitespace();
+                    let mut w = ws.next().unwrap_or("");
+                    if matches!(w, "builtin" | "command") { w = ws.next().unwrap_or(""); }
+                    let w = w.trim_start_matches('(').trim_end_matches(')');
+                    let w = w.rsplit('/').next().unwrap_or(w);
+                    if matches!(w, "true" | ":") {
+                        let followed_by_real = *rhs_op == ShellOp::And
+                            && segs[idx + 2..].iter().any(|(s, _)| {
+                                let t = s.trim();
+                                !t.is_empty() && !crate::compaction::is_trivial_inspect_bash(t)
+                            });
+                        if !followed_by_real { return true; }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+pub(crate) fn has_unhandled_crash_output(output: &str) -> bool {
+    const PREFIXES: [&str; 6] = [
+        "Traceback (most recent call last):",
+        "AssertionError:",
+        "NameError:",
+        "SyntaxError:",
+        "ImportError:",
+        "ModuleNotFoundError:",
+    ];
+    output.lines().any(|raw| {
+        let line = raw.trim_start();
+        let trimmed = line.trim_end();
+        PREFIXES.iter().any(|m| line.starts_with(m))
+            || matches!(trimmed, "AssertionError" | "NameError" | "SyntaxError" | "ImportError" | "ModuleNotFoundError")
+            || line.starts_with("Segmentation fault")
+            || line.contains(" Segmentation fault")
+            || line.contains(": Segmentation fault")
+    })
+}
+fn looks_incomplete_reply(reply: &str) -> bool {
+    let t = reply.trim();
+    t.ends_with(':')
+        || t.ends_with("...")
+        || t.ends_with('\u{2026}')
+        || t.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1
+}
+
 pub(crate) struct BashSnapshot {
     files: BTreeMap<PathBuf, Stamp>,
     before_pids: Option<HashSet<u32>>,
@@ -358,7 +555,6 @@ pub(crate) struct ClosingState {
     tool_edited: HashSet<PathBuf>,
     edit_counts: HashMap<PathBuf, usize>,
     loop_nudged: HashSet<PathBuf>,
-    pub(crate) recent_bash: VecDeque<BashDigest>,
     daemons: Vec<Daemon>,
     pub(crate) executed_rounds: usize,
     round_executed: bool,
@@ -366,12 +562,16 @@ pub(crate) struct ClosingState {
     asked_cycle: Option<u32>,
     asked_failure: bool,
     asked_daemon: bool,
+    asked_zero_edit: bool,
+    after_cut_recovery: bool,
     emitted_count: u8,
     edited_after_bash: bool,
     pub(crate) last_bash_failed: bool,
     had_passing_bash: bool,
     had_streak_failure: bool,
-    pub(crate) critic_ran: bool,
+    bash_fail_sig: Option<([u8; 32], [u8; 32])>,
+    bash_fail_streak: usize,
+    bash_fail_nudged: bool,
 }
 pub(crate) struct ClosingCheck<'a> {
     project_root: &'a Path,
@@ -401,6 +601,14 @@ impl<'a> ClosingCheck<'a> {
         let ok = |p: &Path| p.parent().is_none_or(|d| dn.get(&(d, is_bin_ext(p))).is_none_or(|&n| n < 128));
         cur.iter().any(|(p, s)| self.initial_files.get(p).map_or_else(|| ok(p), |i| i != s))
     }
+    pub(crate) fn has_workspace_changes(&self) -> bool {
+        if self.is_git {
+            self.initial_head != git_head(&self.root_canon)
+                || !git_out(&self.root_canon, &["status", "--porcelain=v1", "--", "."]).trim().is_empty()
+        } else {
+            self.has_nongit_changes()
+        }
+    }
     pub(crate) fn is_dirty(&self) -> bool {
         let ver = &self.st.verified;
         self.st.mutated.iter().any(|(p, rec)| {
@@ -408,19 +616,28 @@ impl<'a> ClosingCheck<'a> {
             v.map_or(cur.is_some() || rec.is_none(), |v| cur != v)
         })
     }
-    pub(crate) fn has_dead_daemons(&self) -> bool {
-        self.st.daemons.iter().any(|&(p, s, _)| proc_watch::alive_start(p) != Some(s))
+    pub(crate) fn note_cut_recovery(&mut self) {
+        self.st.after_cut_recovery = true;
     }
-    fn push_bash_digest(&mut self, cmd: &str, ok: bool, output: &str) {
-        let cmd = cmd.trim();
-        if cmd.is_empty() { return; }
-        if self.st.recent_bash.len() >= 5 { self.st.recent_bash.pop_front(); }
-        let tx = output.trim();
-        let st = crate::text::ceil_char_boundary(tx, tx.len().saturating_sub(300));
-        let cmd = crate::compaction::take_note_bytes(cmd, 400).to_string();
-        self.st.recent_bash.push_back(BashDigest { cmd, ok, tail: tx[st..].into() });
+    fn clear_bash_fail_streak(&mut self) {
+        self.st.bash_fail_sig = None;
+        self.st.bash_fail_streak = 0;
+        self.st.bash_fail_nudged = false;
+    }
+    pub(crate) fn bash_loop_block(&self, name: &str, args: &serde_json::Value) -> Opt<&'static str> {
+        if name != "bash" || self.st.bash_fail_streak < 6 { return None; }
+        let (prev_cmd, _) = self.st.bash_fail_sig?;
+        let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
+        (!cmd.trim().is_empty() && ws_digest(&cmd) == prev_cmd).then_some(BASH_LOOP_BLOCK_NOTE)
     }
     pub(crate) fn take_loop_hint(&mut self) -> Opt<String> {
+        if self.st.bash_fail_streak >= 3 && !self.st.bash_fail_nudged {
+            self.st.bash_fail_nudged = true;
+            return Some(format!(
+                "[harness: the same bash command failed {} times in a row with identical output and an unchanged workspace. Stop repeating it; change strategy, inspect the target differently, or verify your assumptions before retrying.]",
+                self.st.bash_fail_streak
+            ));
+        }
         if !self.st.had_streak_failure { return None; }
         let nudged = &self.st.loop_nudged;
         let pick = self.st.edit_counts.iter().filter(|(p, &c)| c >= 5 && !nudged.contains(*p));
@@ -450,6 +667,7 @@ impl<'a> ClosingCheck<'a> {
         }
         self.st.edit_counts.clear();
         self.st.loop_nudged.clear();
+        self.clear_bash_fail_streak();
         let s = &mut self.st;
         (s.had_passing_bash, s.last_bash_failed, s.asked_failure) = (true, false, false);
         (s.edited_after_bash, s.had_streak_failure) = (false, false);
@@ -477,6 +695,7 @@ impl<'a> ClosingCheck<'a> {
         if !ran { return false; }
         self.st.round_executed = true;
         if matches!(name, "edit_file" | "write_file") && ok {
+            self.clear_bash_fail_streak();
             let targets = crate::tools::edit_target_paths(args);
             let mut seen = HashSet::new();
             for raw in targets.iter().filter(|p| !is_scratch(p)) {
@@ -503,10 +722,10 @@ impl<'a> ClosingCheck<'a> {
             if mutated { (self.st.edit_cycle, self.st.edited_after_bash) = (self.st.edit_cycle.saturating_add(1), true); }
             if let Some(vcmd) = crate::tools::verify_command(args) {
                 if let Some((_, rest)) = output.split_once("\n[verify exit 0]") {
-                    self.push_bash_digest(vcmd, true, rest);
-                    self.mark_verified();
-                } else if let Some((_, rest)) = output.split_once("\n[verify ").filter(|(_, r)| !r.starts_with("skipped:")) {
-                    self.push_bash_digest(vcmd, false, rest);
+                    if !is_masked_verify_cmd(vcmd) && !has_unhandled_crash_output(rest) {
+                        self.mark_verified();
+                    }
+                } else if output.split_once("\n[verify ").is_some_and(|(_, r)| !r.starts_with("skipped:")) {
                     self.mark_bash_fail(true);
                 }
             }
@@ -518,7 +737,6 @@ impl<'a> ClosingCheck<'a> {
             self.add_daemons(proc_watch::new_daemons(before, &self.root_canon));
         }
         let cmd = crate::tools::bash_commands_for_notes(args).join(" && ");
-        self.push_bash_digest(&cmd, ok, output);
         let mut changed = false;
         if let Some(snap) = pre {
             let after = snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated);
@@ -540,6 +758,18 @@ impl<'a> ClosingCheck<'a> {
             }
         }
         if changed { (self.st.edit_cycle, self.st.edited_after_bash) = (self.st.edit_cycle.saturating_add(1), true); }
+        if ok || changed {
+            self.clear_bash_fail_streak();
+        } else if !cmd.trim().is_empty() {
+            let sig = (ws_digest(&cmd), ws_digest(output));
+            if self.st.bash_fail_sig == Some(sig) {
+                self.st.bash_fail_streak = self.st.bash_fail_streak.saturating_add(1);
+            } else {
+                self.st.bash_fail_sig = Some(sig);
+                self.st.bash_fail_streak = 1;
+                self.st.bash_fail_nudged = false;
+            }
+        }
         let triv = crate::compaction::is_trivial_inspect_bash;
         let trailing_v = cmd.rsplit_once("&&").is_some_and(|(_, t)| {
             let t = t.trim();
@@ -549,26 +779,44 @@ impl<'a> ClosingCheck<'a> {
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
         if !ok {
             if !(self.st.had_passing_bash && !changed && e1) { self.mark_bash_fail(!changed); }
-        } else if (changed && trailing_v) || (!changed && !triv(&cmd)) {
+        } else if ((changed && trailing_v) || (!changed && !triv(&cmd)))
+            && !is_masked_verify_cmd(&cmd)
+            && !has_unhandled_crash_output(output)
+        {
             self.mark_verified();
         }
         changed
     }
     pub(crate) fn end_round(&mut self, batch_executed: bool) -> bool {
         let ran = batch_executed || std::mem::take(&mut self.st.round_executed);
-        self.st.executed_rounds += usize::from(ran);
+        if ran {
+            self.st.executed_rounds += 1;
+            self.st.after_cut_recovery = false;
+        }
         ran
     }
-    pub(crate) fn note_if_due(&mut self, i: usize, max: usize, ro: bool) -> Opt<String> {
+    pub(crate) fn note_if_due(&mut self, i: usize, max: usize, ro: bool, reply: &str) -> Opt<String> {
         let env = std::env::var("OPENMAX_CHECK").ok();
-        self.note_if_due_with_env(i, max, ro, env.as_deref())
+        self.note_if_due_full(i, max, ro, reply, env.as_deref())
     }
+    #[cfg(test)]
     fn note_if_due_with_env(&mut self, i: usize, n: usize, ro: bool, e: Opt<&str>) -> Opt<String> {
+        self.note_if_due_full(i, n, ro, "Completed.", e)
+    }
+    fn note_if_due_full(&mut self, i: usize, n: usize, ro: bool, reply: &str, e: Opt<&str>) -> Opt<String> {
         let chk = e.is_some_and(|v| !v.is_empty() && !v.ends_with("-author"));
+        let cut_rec = std::mem::take(&mut self.st.after_cut_recovery);
         if ro || chk || self.st.executed_rounds < 3 || i + 1 >= n || self.st.emitted_count >= 2 {
             return None;
         }
         let dirty = self.is_dirty();
+        // 1-shot zero-edit premature-stop guard: catches post-cut scratch stops or mid-thought
+        // cutoffs after >=5 rounds with 0 workspace edits while leaving read-only Q&A untouched.
+        let zero_edit_due = !self.st.asked_zero_edit
+            && self.st.executed_rounds >= 5
+            && self.st.mutated.is_empty()
+            && (cut_rec || looks_incomplete_reply(reply))
+            && !self.has_workspace_changes();
         let s = &mut self.st;
         let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
         let failed_bash = s.last_bash_failed && !s.asked_failure;
@@ -584,6 +832,14 @@ impl<'a> ClosingCheck<'a> {
         } else {
             None
         };
+        let note = note.or_else(|| {
+            if zero_edit_due {
+                s.asked_zero_edit = true;
+                Some(ZERO_EDIT_STOP_NOTE.into())
+            } else {
+                None
+            }
+        });
         if note.is_some() {
             (s.asked_cycle, s.asked_failure, s.asked_daemon) = (Some(s.edit_cycle), true, true);
             s.emitted_count = s.emitted_count.saturating_add(1);
@@ -595,8 +851,10 @@ pub(crate) async fn save_note(core: &AC, id: &str, m: &mut Msgs, note: String) {
     insert_note(core, id, m, m.len(), note);
     crate::transcript::save_messages(core, id, m, false).await;
 }
-pub(crate) async fn maybe_closing_check(c: &mut ClosingCheck<'_>, core: &AC, sid: &str, m: &mut Msgs, iter: usize, max: usize, ro: bool) -> bool {
-    let Some(note) = c.note_if_due(iter, max, ro) else { return false };
+pub(crate) async fn maybe_closing_check(
+    c: &mut ClosingCheck<'_>, core: &AC, sid: &str, m: &mut Msgs, bounds: (usize, usize), ro: bool, reply: &str,
+) -> bool {
+    let Some(note) = c.note_if_due(bounds.0, bounds.1, ro, reply) else { return false };
     save_note(core, sid, m, note).await;
     true
 }
@@ -769,11 +1027,15 @@ pub(crate) fn malformed_args_snippet(raw: &str, err: Opt<&serde_json::Error>) ->
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CutKind {
     Thought,
+    PartialCall,
     Text,
     Lost,
     Unseen,
 }
 pub(crate) fn cut_kind(max: usize, r: &crate::client::CompletionResult) -> CutKind {
+    if !r.tool_calls.is_empty() && !r.calls_complete {
+        return CutKind::PartialCall;
+    }
     let a = r.reasoning_content.as_deref().unwrap_or("");
     let b = r.reasoning.as_deref().unwrap_or("");
     let th = if b.len() > a.len() { b } else { a };
@@ -839,6 +1101,10 @@ fn written_call_note(valid: bool) -> String {
 }
 pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: OU, kept: bool) -> String {
     let b = match kind {
+        CutKind::PartialCall => {
+            let t = room.map_or_else(|| format!(". {SPLIT_ADVICE}"), |r| format!(". The next reply alone may be up to {r} tokens: send that call again now, whole."));
+            format!("while writing a tool call, so its arguments were cut off{t}")
+        }
         CutKind::Lost => {
             let t = room.map_or_else(|| format!(", and written again whole it will be cut the same way. {SPLIT_ADVICE}"), |r| format!(". The next reply alone may be up to {r} tokens: send that call again now, whole."));
             format!("while writing something that did not arrive here, most likely one tool call larger than the limit; nothing of it ran{t}")
@@ -852,21 +1118,38 @@ pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: OU, kept: bool) ->
             format!("while writing text. {t}")
         }
         CutKind::Thought => {
-            let (mid, end) = if kept { ("", "continue from where it stopped: think briefly, then act.") } else { (" and was not retained", "skip long deliberation and act now.") };
-            let n = room.map_or(String::new(), |r| format!("the next reply may be up to {r} tokens: "));
-            format!("before any tool call{mid}; {n}{end}")
+            let (mid, end) = if kept {
+                ("", "emit your tool call now with minimal extra reasoning.")
+            } else {
+                (" and was not retained", "skip long deliberation and emit your tool call now.")
+            };
+            format!("in reasoning before any tool call{mid}; {end}")
         }
     };
     format!("[reply cut: it reached max_tokens ({max}) {b}]")
 }
-pub(crate) fn thought_loop_note(max: usize, room: OU) -> String {
+pub(crate) fn thought_loop_note(max: usize) -> String {
     const ACT: &str = "run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now.";
-    let p = room.map_or("I".into(), |r| format!("The next reply may be up to {r} tokens: i"));
-    format!("[reply cut: reasoning hit max_tokens ({max}) repeatedly without emitting a tool call, so the circular thought was not retained. {p}mmediately {ACT}]")
+    format!("[reply cut: reasoning hit max_tokens ({max}) repeatedly without emitting a tool call, so the circular thought was not retained. Immediately {ACT}]")
+}
+pub(crate) fn advance_cut_ladder(
+    cs: &mut crate::providers::CutState, ep: &crate::providers::ActiveEndpoint, prompt: usize,
+    capped: bool, kind: CutKind, no_room: bool, cut_thought: bool,
+) -> Option<u32> {
+    let thought = kind == CutKind::Thought;
+    if capped && thought && ep.keeps_base_ask() && !no_room && cs.raise == 0 {
+        let cap = ep.max_tokens.saturating_mul(8).min(32_768).min(ep.reply_ceiling);
+        let step = ep.raised_limit(prompt, 1);
+        if step > ep.raised_limit(prompt, 0) && step <= cap {
+            cs.raise = 1;
+            return Some(1);
+        }
+    }
+    cs.advance(ep, prompt, capped, thought, no_room, cut_thought)
 }
 pub(crate) fn continuation_note(cap: bool, ask: &mut bool, lim: usize, k: CutKind, r: OU, kept: bool, lp: bool) -> String {
     if cap && lp && k == CutKind::Thought {
-        thought_loop_note(lim, r)
+        thought_loop_note(lim)
     } else if cap {
         reply_cut_note(lim, k, r, kept)
     } else {
@@ -1006,7 +1289,7 @@ mod tests {
     #[test]
     fn a_cut_note_says_when_the_output_did_not_arrive() {
         use crate::client::{CompletionResult, Usage};
-        let before = "[reply cut: it reached max_tokens (4096) before any tool call; continue from where it stopped: think briefly, then act.]";
+        let before = "[reply cut: it reached max_tokens (4096) in reasoning before any tool call; emit your tool call now with minimal extra reasoning.]";
         let usage = |output: u64, reasoning: Option<u64>| {
             Some(Usage {
                 output_tokens: output,
@@ -1178,23 +1461,34 @@ mod tests {
                     "{case}: {note}"
                 );
             }
-            // With room, a cut thought, raised after cuts in a row, is told the next limit and to act, and anything
-            // else is asked for whole, not in parts.
+            // With room, a cut thought gets non-anchoring action guidance (no token ceiling anchor),
+            // and anything else is asked for whole, not in parts.
             let roomy = reply_cut_note(4_096, kind, Some(16_384), true);
             match kind {
-                CutKind::Thought => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) before any tool call; the next reply may be up to 16384 tokens: continue from where it stopped: think briefly, then act.]", "{case}"),
+                CutKind::Thought => assert_eq!(roomy, before, "{case}"),
+                CutKind::PartialCall => assert!(roomy.contains("The next reply alone may be up to 16384 tokens") && roomy.ends_with("again now, whole.]"), "{case}: {roomy}"),
                 CutKind::Text => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) while writing text. The next reply alone may be up to 16384 tokens: continue the text from exactly where it stopped, without repeating any of it.]", "{case}"),
                 CutKind::Lost | CutKind::Unseen => assert!(roomy.contains("The next reply alone may be up to 16384 tokens") && roomy.ends_with("again now, whole.]") && !roomy.contains("in parts"), "{case}: {roomy}"),
             }
             assert_eq!(kind == CutKind::Text, want == "text", "{case}");
         }
+        // Partial tool call with incomplete JSON classifies as CutKind::PartialCall.
+        let partial_call = CompletionResult {
+            tool_calls: vec![call()],
+            calls_complete: false,
+            finish_reason: "length".into(),
+            ..Default::default()
+        };
+        assert_eq!(cut_kind(4_096, &partial_call), CutKind::PartialCall);
+        assert!(reply_cut_note(4_096, CutKind::PartialCall, Some(16_384), true).contains("16384 tokens"));
+        assert!(reply_cut_note(4_096, CutKind::PartialCall, None, true).contains(SPLIT_ADVICE));
         assert_eq!(
             reply_cut_note(16_384, CutKind::Thought, Some(32_768), false),
-            "[reply cut: it reached max_tokens (16384) before any tool call and was not retained; the next reply may be up to 32768 tokens: skip long deliberation and act now.]"
+            "[reply cut: it reached max_tokens (16384) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]"
         );
         assert_eq!(
             reply_cut_note(16_384, CutKind::Thought, None, false),
-            "[reply cut: it reached max_tokens (16384) before any tool call and was not retained; skip long deliberation and act now.]"
+            "[reply cut: it reached max_tokens (16384) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]"
         );
         let mut asked = false;
         let loop_with_room = continuation_note(
@@ -1206,18 +1500,12 @@ mod tests {
             false,
             true,
         );
-        assert_eq!(loop_with_room, thought_loop_note(16_384, Some(32_768)));
+        assert_eq!(loop_with_room, thought_loop_note(16_384));
         assert!(
             loop_with_room.contains("circular thought was not retained")
-                && loop_with_room.contains("32768 tokens")
-                && loop_with_room.contains("short script or tool call"),
+                && !loop_with_room.contains("32768")
+                && loop_with_room.contains("Immediately run a short script or tool call"),
             "{loop_with_room}"
-        );
-        let loop_no_room = thought_loop_note(16_384, None);
-        assert!(
-            loop_no_room.contains("circular thought was not retained")
-                && loop_no_room.contains("Immediately run a short script or tool call"),
-            "{loop_no_room}"
         );
     }
 
@@ -2300,8 +2588,8 @@ mod tests {
     }
 
     #[test]
-    fn closing_check_captures_initial_head_recent_bash_and_critic_accessors() {
-        let dir = temp_ws("critic-state");
+    fn closing_check_tracks_initial_head_and_git_workspace_changes() {
+        let dir = temp_ws("git-ws-state");
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .current_dir(&dir)
@@ -2321,30 +2609,16 @@ mod tests {
         let mut cc = ClosingCheck::new(&dir);
         assert!(cc.is_git);
         assert!(cc.initial_head.as_deref().is_some_and(|h| h.len() >= 40));
-        assert!(!cc.st.critic_ran);
         assert_eq!(cc.st.executed_rounds, 0);
         assert!(cc.st.mutated.is_empty());
+        assert!(!cc.has_workspace_changes());
 
-        // Record 6 commands (including edit_file.verify) -> capped at last 5, cmd <= 400B, tail <= 300B.
-        let long_cmd = format!("echo {}", "a".repeat(500));
-        let long_out = "z".repeat(450);
-        for i in 0..5 {
-            let cmd = if i == 0 {
-                long_cmd.clone()
-            } else {
-                format!("cmd_{i}")
-            };
-            let pre = cc.before_bash("bash", &serde_json::json!({"command": cmd}));
-            cc.record(
-                "bash",
-                &serde_json::json!({"command": cmd}),
-                true,
-                i % 2 == 0,
-                &long_out,
-                pre,
-            );
-        }
         std::fs::write(dir.join("lib.py"), "x = 2\n").unwrap();
+        assert!(cc.has_workspace_changes(), "uncommitted git change detected");
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "second"]).status.success());
+        assert!(cc.has_workspace_changes(), "HEAD advance detected even when working tree is clean");
+
         cc.record(
             "edit_file",
             &serde_json::json!({"path": "lib.py", "verify": "pytest -q"}),
@@ -2353,20 +2627,216 @@ mod tests {
             "edited\n[verify exit 0]\n1 passed",
             None,
         );
-        assert_eq!(cc.st.recent_bash.len(), 5);
-        assert_eq!(cc.st.recent_bash[0].cmd, "cmd_1");
-        assert_eq!(cc.st.recent_bash[4].cmd, "pytest -q");
-        assert!(cc.st.recent_bash[4].ok);
-        assert!(cc.st.recent_bash[4].tail.contains("1 passed"));
-        assert!(cc.st.recent_bash.iter().all(|d| d.cmd.len() <= 400 && d.tail.len() <= 300));
         assert!(!cc.st.mutated.is_empty());
         assert!(!cc.is_dirty());
         assert!(!cc.st.last_bash_failed);
-        assert!(!cc.has_dead_daemons());
         assert_eq!(cc.st.mutated.len(), 1);
 
-        cc.st.critic_ran = true;
-        assert!(cc.st.critic_ran);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn masked_verify_cmd_and_crash_output_hygiene_reject_false_verifications() {
+        for masked in [
+            "python3 convert_masks.py 2>/dev/null | tail -1",
+            "cargo test 2>&1 | head -n 20",
+            "pytest |& tee /tmp/out.log",
+            "python3 -c 'assert False'; pip list && echo ok",
+            "pytest; echo done",
+            "cd /app; pytest",
+            "python3 test.py || true",
+            "python3 test.py || :",
+            "python3 test.py || true && echo ok",
+            "set +o pipefail; pytest | tail -1",
+            "python3 - <<'EOF' | tail -1\nprint(1)\nEOF",
+        ] {
+            assert!(is_masked_verify_cmd(masked), "expected masked: {masked}");
+        }
+        for clean in [
+            "pytest -q",
+            "cargo test --workspace",
+            "set -o pipefail; python3 convert_masks.py | tail -1",
+            "set -euo pipefail; python3 convert_masks.py | tail -1; echo done",
+            "set -e; pytest; echo done",
+            "export FOO=1; pytest -q",
+            "FOO=1 BAR=2; pytest -q",
+            "python3 -c 'import sys; assert 1 == 1'",
+            r#"python3 -c "import sys; print('a | b')""#,
+            "grep -E 'foo|bar' out.txt",
+            "python3 - <<'EOF'\nimport sys; assert 1 == 1\nprint('a | b')\nEOF",
+            "grep -q foo <<< 'a | b; c'",
+            "find . -name '*.py' -exec python3 -m py_compile {} \\;",
+            "if grep -q ok out.txt; then echo pass; fi",
+            "pytest -q || exit 1",
+            "pkill -f server || true && pytest -q",
+            "echo c > f.txt && true",
+            "pytest -q; # trailing comment",
+        ] {
+            assert!(!is_masked_verify_cmd(clean), "expected clean: {clean}");
+        }
+
+        for crash in [
+            "Traceback (most recent call last):\n  File \"a.py\", line 1\nValueError: bad",
+            "NameError: name 'foo' is not defined",
+            "  AssertionError: expected 42",
+            "SyntaxError: invalid syntax",
+            "ImportError: cannot import name 'x'",
+            "ModuleNotFoundError: No module named 'foo'",
+            "AssertionError",
+            "Segmentation fault (core dumped)",
+            "bash: line 1: 4219 Segmentation fault ./a.out",
+        ] {
+            assert!(has_unhandled_crash_output(crash), "expected crash: {crash}");
+        }
+        for ok_out in [
+            "12 passed in 0.42s",
+            "test errors::test_syntax_error ... ok\ntest errors::test_name_error ... ok",
+            "PASSED tests/test_parser.py::test_assertion_error_handling",
+            "Checking ImportError fallback paths... all green",
+            "",
+        ] {
+            assert!(!has_unhandled_crash_output(ok_out), "expected ok output: {ok_out}");
+        }
+
+        // End-to-end ClosingCheck::record: masked pipe & exit-0 crash output must NOT verify edits!
+        let dir = temp_ws("hygiene");
+        std::fs::write(dir.join("app.py"), "x = 1\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc, 3);
+        cc.record("write_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
+        assert!(cc.is_dirty());
+
+        // Masked pipeline exits 0 -> still dirty!
+        let pre = cc.before_bash("bash", &serde_json::json!({"command": "python3 app.py 2>/dev/null | tail -1"}));
+        cc.record("bash", &serde_json::json!({"command": "python3 app.py 2>/dev/null | tail -1"}), true, true, "", pre);
+        assert!(cc.is_dirty(), "unmasked pipe without pipefail must not verify edits");
+
+        // Exit-0 output containing NameError traceback -> still dirty!
+        let pre2 = cc.before_bash("bash", &serde_json::json!({"command": "python3 run.py"}));
+        cc.record("bash", &serde_json::json!({"command": "python3 run.py"}), true, true, "Traceback (most recent call last):\nNameError: bad", pre2);
+        assert!(cc.is_dirty(), "unhandled crash output must not verify edits even on exit 0");
+
+        // Inline verify with masked `;` -> still dirty!
+        std::fs::write(dir.join("app.py"), "x = 2\n").unwrap();
+        cc.record(
+            "edit_file",
+            &serde_json::json!({"path": "app.py", "verify": "python3 app.py; echo ok"}),
+            true,
+            true,
+            "edited\n[verify exit 0]\nok",
+            None,
+        );
+        assert!(cc.is_dirty(), "masked inline verify must not verify edits");
+
+        // Clean `set -o pipefail` pipeline with clean output -> verifies!
+        let pre3 = cc.before_bash("bash", &serde_json::json!({"command": "set -o pipefail; python3 app.py | tail -1"}));
+        cc.record("bash", &serde_json::json!({"command": "set -o pipefail; python3 app.py | tail -1"}), true, true, "ok", pre3);
+        assert!(!cc.is_dirty(), "set -o pipefail clean run must verify edits");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_edit_premature_stop_guard_catches_cut_and_incomplete_stops_without_blocking_qa() {
+        let dir = temp_ws("zero-edit-guard");
+        std::fs::write(dir.join("src.rs"), "fn main() {}\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc, 12);
+
+        // Read-only Q&A style complete answer after 12 rounds with 0 edits -> NEVER intercepted!
+        let qa_reply = "The entry point is `main()` in `src.rs`, which initializes the loop and exits cleanly.";
+        assert!(cc.note_if_due_full(12, 50, false, qa_reply, None).is_none());
+
+        // Read-only mode (ro == true) -> NEVER intercepted even after cut recovery!
+        cc.note_cut_recovery();
+        assert!(cc.note_if_due_full(12, 50, true, "Wait...", None).is_none());
+
+        // Stopping right after a reply cut with 0 edits after >=5 rounds -> fires ZERO_EDIT_STOP_NOTE ONCE!
+        cc.note_cut_recovery();
+        assert_eq!(
+            cc.note_if_due_full(12, 50, false, "Looking at the disassembly, let me think about the next offset.", None).as_deref(),
+            Some(ZERO_EDIT_STOP_NOTE)
+        );
+        // Strictly 1-shot: second post-cut attempt does NOT re-fire.
+        cc.note_cut_recovery();
+        assert!(cc.note_if_due_full(13, 50, false, "Still thinking:", None).is_none());
+
+        // Incomplete mid-thought reply ending with `:` or `...` after >=5 rounds fires once.
+        let mut cc2 = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc2, 5);
+        assert_eq!(
+            cc2.note_if_due_full(5, 50, false, "Let me check the next function:", None).as_deref(),
+            Some(ZERO_EDIT_STOP_NOTE)
+        );
+        // Unclosed code fence after >=5 rounds with 0 edits fires once, while short clean answers ("done") never false-trigger!
+        let mut cc3 = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc3, 12);
+        assert!(cc3.note_if_due_full(12, 50, false, "done", None).is_none());
+        assert_eq!(
+            cc3.note_if_due_full(12, 50, false, "```python\ndef solve():", None).as_deref(),
+            Some(ZERO_EDIT_STOP_NOTE)
+        );
+        // Tool execution clears after_cut_recovery so later clean Q&A stop is untouched.
+        let mut cc4 = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc4, 6);
+        cc4.note_cut_recovery();
+        cc4.end_round(true);
+        assert!(cc4.note_if_due_full(7, 50, false, qa_reply, None).is_none());
+
+        // Non-git workspace file change suppresses zero-edit guard.
+        let mut cc5 = ClosingCheck::new(&dir);
+        bump_rounds(&mut cc5, 6);
+        std::fs::write(dir.join("deliverable.txt"), "done\n").unwrap();
+        cc5.note_cut_recovery();
+        assert!(cc5.note_if_due_full(6, 50, false, "Done:", None).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failing_bash_loop_breaker_hints_at_3x_blocks_at_6x_and_resets_on_edit_or_change() {
+        let dir = temp_ws("bash-loop");
+        std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        // Prior passing bash must NOT disable failing-bash loop detection on empty exit-1 probes!
+        let pre_ok = cc.before_bash("bash", &serde_json::json!({"command": "true"}));
+        cc.record("bash", &serde_json::json!({"command": "true"}), true, true, "", pre_ok);
+
+        let args1 = serde_json::json!({"command": "objdump -d bin | grep foo"});
+        let args_ws = serde_json::json!({"command": "objdump  -d\tbin  |  grep foo"});
+        for i in 1..=6 {
+            let args = if i % 2 == 0 { &args_ws } else { &args1 };
+            assert!(cc.bash_loop_block("bash", args).is_none(), "must not block before 6 failures (at {i})");
+            let pre = cc.before_bash("bash", args);
+            cc.record("bash", args, true, false, "exit code 1\n(no output)", pre);
+            let hint = cc.take_loop_hint();
+            if i == 3 {
+                assert!(hint.as_deref().is_some_and(|h| h.contains("failed 3 times in a row")), "{hint:?}");
+            } else {
+                assert!(hint.is_none(), "hint should fire only at 3x (at {i}): {hint:?}");
+            }
+        }
+        // After 6 identical failures with unchanged workspace, 7th attempt (even with whitespace variant) is blocked!
+        assert_eq!(cc.bash_loop_block("bash", &args1), Some(BASH_LOOP_BLOCK_NOTE));
+        assert_eq!(cc.bash_loop_block("bash", &args_ws), Some(BASH_LOOP_BLOCK_NOTE));
+        // Different command is NOT blocked!
+        assert!(cc.bash_loop_block("bash", &serde_json::json!({"command": "strings bin | head"})).is_none());
+
+        // Workspace edit resets streak and unblocks!
+        std::fs::write(dir.join("a.txt"), "v2\n").unwrap();
+        cc.record("edit_file", &serde_json::json!({"path": "a.txt"}), true, true, "ok", None);
+        assert!(cc.bash_loop_block("bash", &args1).is_none());
+
+        // Different output resets streak!
+        for i in 1..=5 {
+            let pre = cc.before_bash("bash", &args1);
+            cc.record("bash", &args1, true, false, "exit code 1\nerr A", pre);
+            let _ = cc.take_loop_hint();
+            assert!(cc.bash_loop_block("bash", &args1).is_none(), "at {i}");
+        }
+        let pre_diff = cc.before_bash("bash", &args1);
+        cc.record("bash", &args1, true, false, "exit code 1\nerr B", pre_diff);
+        assert_eq!(cc.st.bash_fail_streak, 1);
+        assert!(cc.bash_loop_block("bash", &args1).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

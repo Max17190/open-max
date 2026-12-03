@@ -3,69 +3,14 @@ mod common;
 
 use std::path::Path;
 
-use common::{drive_turn, recording_endpoint, recording_http_script};
+use common::{drive_turn, recording_endpoint};
 use open_max_core::{sessions, state::Core, types::AgentEvent};
 use serde_json::{json, Value};
 
 const FAILING_BASH_NOTE: &str = "[harness: the last bash command failed. Check whether that failure matters to the task; fix it and re-verify if needed, or explain why it is expected before finishing.]";
 const UNVERIFIED_EDIT_NOTE: &str = "[harness: files were edited after the last command check. Run a quick verification command to confirm the changes work before finishing.]";
-
-static CRITIC_ENV_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
-
-enum CriticLock {
-    Read(#[allow(dead_code)] tokio::sync::RwLockReadGuard<'static, ()>),
-    Write(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>),
-}
-
-struct CriticEnvGuard {
-    prev: Option<std::ffi::OsString>,
-    mutated: bool,
-    _lock: CriticLock,
-}
-
-impl CriticEnvGuard {
-    async fn off() -> Self {
-        let r = CRITIC_ENV_LOCK.read().await;
-        if std::env::var_os("OPENMAX_CRITIC").is_none() {
-            return Self {
-                prev: None,
-                mutated: false,
-                _lock: CriticLock::Read(r),
-            };
-        }
-        drop(r);
-        let w = CRITIC_ENV_LOCK.write().await;
-        let prev = std::env::var_os("OPENMAX_CRITIC");
-        std::env::remove_var("OPENMAX_CRITIC");
-        Self {
-            prev,
-            mutated: true,
-            _lock: CriticLock::Write(w),
-        }
-    }
-
-    async fn on() -> Self {
-        let w = CRITIC_ENV_LOCK.write().await;
-        let prev = std::env::var_os("OPENMAX_CRITIC");
-        std::env::set_var("OPENMAX_CRITIC", "1");
-        Self {
-            prev,
-            mutated: true,
-            _lock: CriticLock::Write(w),
-        }
-    }
-}
-
-impl Drop for CriticEnvGuard {
-    fn drop(&mut self) {
-        if self.mutated {
-            match &self.prev {
-                Some(v) => std::env::set_var("OPENMAX_CRITIC", v),
-                None => std::env::remove_var("OPENMAX_CRITIC"),
-            }
-        }
-    }
-}
+const ZERO_EDIT_STOP_NOTE: &str = "[harness: no workspace files were modified yet after extensive exploration and this stop looks incomplete. If the task requires editing or creating files, continue now with tool calls; if this is a read-only question, give your complete final answer.]";
+const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated failing bash command (6x identical failure with unchanged workspace). Change strategy, inspect the target differently, or verify assumptions before retrying.]";
 
 fn call(id: &str, name: &str, args: Value) -> Value {
     json!({
@@ -115,7 +60,6 @@ fn configure(data: &Path, project: &Path, url: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failing_bash_in_long_turn_triggers_closing_check_once() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-bash-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -149,7 +93,7 @@ async fn failing_bash_in_long_turn_triggers_closing_check_once() {
     assert_eq!(
         bodies.len(),
         6,
-        "3 tool rounds, 1 intercepted stop, 1 fix round, 1 clean stop (critic opt-in off by default)"
+        "3 tool rounds, 1 intercepted stop, 1 fix round, 1 clean stop"
     );
     let fifth: Value = serde_json::from_str(&bodies[4]).unwrap();
     let last_msg = fifth["messages"].as_array().unwrap().last().unwrap();
@@ -177,7 +121,6 @@ async fn failing_bash_in_long_turn_triggers_closing_check_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unverified_edit_after_bash_triggers_closing_check_once() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-edit-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -242,7 +185,6 @@ async fn unverified_edit_after_bash_triggers_closing_check_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn short_two_round_turn_and_meta_writes_never_trigger_closing_check() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-short-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -296,7 +238,6 @@ async fn short_two_round_turn_and_meta_writes_never_trigger_closing_check() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-probe-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -352,7 +293,6 @@ async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_failure_after_passing_bash_and_edit_after_failure_trigger_expected_notes() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-real-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -410,7 +350,6 @@ async fn real_failure_after_passing_bash_and_edit_after_failure_trigger_expected
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn purged_heuristic_coaching_notes_never_fire_on_repeated_reads_edits_or_failures() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-no-coaching-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -473,7 +412,6 @@ async fn purged_heuristic_coaching_notes_never_fire_on_repeated_reads_edits_or_f
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shallow_inspect_bash_after_edit_still_triggers_closing_check() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-cc-shallow-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -510,7 +448,6 @@ async fn shallow_inspect_bash_after_edit_still_triggers_closing_check() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverting_edit_to_verified_sha256_skips_closing_check() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-cc-revert-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -548,16 +485,15 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
 
     assert_eq!(
         reqs, 5,
-        "SHA-256 match with verified state skips closing check (4 rounds + stop, critic off by default)"
+        "SHA-256 match with verified state skips closing check (4 rounds + stop)"
     );
     assert!(!events.iter().any(
-        |e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE || text.starts_with("[critic:"))
+        |e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)
     ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_verify_clears_it() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-closing-m11-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -645,7 +581,6 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-read-dedup-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -816,7 +751,6 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_compaction_reread_returns_full_contents_again() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-read-compact-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -915,7 +849,6 @@ async fn post_compaction_reread_returns_full_contents_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn git_repo_bash_mutation_and_second_edit_cycle_trigger_closing_check_once_each() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-cc-git-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -970,7 +903,6 @@ async fn git_repo_bash_mutation_and_second_edit_cycle_trigger_closing_check_once
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dead_detached_background_daemon_triggers_closing_check_once() {
-    let _env = CriticEnvGuard::off().await;
     let dir = std::env::temp_dir().join(format!("omx-cc-daemon-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
     std::fs::create_dir_all(&project).unwrap();
@@ -1020,392 +952,174 @@ async fn dead_detached_background_daemon_triggers_closing_check_once() {
     assert_eq!(reqs, 5, "intercepted once, then allowed clean stop");
 }
 
-fn eight_clean_rounds() -> Vec<Value> {
-    vec![
-        call("w1", "write_file", json!({ "path": "app.py", "content": "def val():\n    return 1\n" })),
-        call("r1", "read_file", json!({ "path": "app.py" })),
-        call("r2", "read_file", json!({ "path": "app.py", "offset": 1, "limit": 1 })),
-        call("r3", "read_file", json!({ "path": "app.py", "offset": 2, "limit": 1 })),
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn masked_verification_pipelines_semicolons_and_exit_zero_crashes_keep_closing_check_dirty() {
+    let dir = std::env::temp_dir().join(format!("omx-cc-hygiene-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("app.py"), "x = 1\n").unwrap();
+    let project = project.canonicalize().unwrap();
+
+    // Turn 1: masked pipe (`false | tail -1`) + unguarded `;` (`false; echo ok`) + exit-0 crash marker
+    // must ALL keep ClosingCheck dirty and trigger UNVERIFIED_EDIT_NOTE; then `set -o pipefail` verifies.
+    let (url, bodies) = recording_endpoint(vec![
+        call("w1", "write_file", json!({ "path": "app.py", "content": "print('ok')\n" })),
+        call("m1", "bash", json!({ "command": "false 2>/dev/null | tail -1" })),
+        call("m2", "bash", json!({ "command": "false; echo ok" })),
+        call("m3", "bash", json!({ "command": "printf 'Traceback (most recent call last):\\nNameError: bad\\n'" })),
+        text("all verified"),
+        call("v1", "bash", json!({ "command": "set -o pipefail; true | tail -1" })),
+        text("really verified"),
+    ])
+    .await;
+    configure(&data, &project, &url);
+
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "fix app.py and verify").await;
+    let reqs = bodies.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(reqs, 7, "4 rounds + intercepted stop + clean pipefail verify + final stop");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE))
+            .count(),
+        1,
+        "masked and crash-bearing exit-0 runs must not verify edits"
+    );
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_edit_premature_stop_after_reply_cut_intercepts_once_without_false_positives_on_qa() {
+    // Part 1: 5+ rounds with 0 edits followed by a 4096 reply cut and a scratch text stop -> intercepted ONCE.
+    let dir1 = std::env::temp_dir().join(format!("omx-cc-zero-cut-{}", uuid::Uuid::new_v4()));
+    let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
+    std::fs::create_dir_all(&proj1).unwrap();
+    std::fs::write(proj1.join("bin.txt"), "0x1000: mov eax, 1\n").unwrap();
+    let proj1 = proj1.canonicalize().unwrap();
+
+    let cut = json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "", "reasoning_content": "long thought..." },
+            "finish_reason": "length"
+        }],
+        "usage": { "prompt_tokens": 100, "completion_tokens": 4096, "completion_tokens_details": { "reasoning_tokens": 4095 } }
+    });
+    let (url1, bodies1) = recording_endpoint(vec![
+        call("r1", "read_file", json!({ "path": "bin.txt" })),
         call("b1", "bash", json!({ "command": "true" })),
         call("b2", "bash", json!({ "command": "true" })),
         call("b3", "bash", json!({ "command": "true" })),
         call("b4", "bash", json!({ "command": "true" })),
-        text("all done"),
-    ]
-}
+        cut,
+        text("Looking at the offset table, I should inspect the next branch to derive the formula."),
+        text("Confirmed: no file edits requested."),
+    ])
+    .await;
+    configure(&data1, &proj1, &url1);
+    let (core1, mut rx1) = Core::new(data1).unwrap();
+    let id1 = sessions::create(&core1, proj1.display().to_string()).unwrap().id;
+    let ev1 = drive_turn(&core1, &mut rx1, &id1, &proj1, "reverse engineer bin.txt").await;
+    let reqs1 = bodies1.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir1);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repro_critic_pass_runs_once_without_tools_and_zero_wakeups() {
-    let _env = CriticEnvGuard::on().await;
-    let dir = std::env::temp_dir().join(format!("omx-critic-pass-{}", uuid::Uuid::new_v4()));
-    let (data, project) = (dir.join("data"), dir.join("project"));
-    std::fs::create_dir_all(&project).unwrap();
-    let project = project.canonicalize().unwrap();
-
-    let mut replies = eight_clean_rounds();
-    replies.push(text("<think>looks fine</think>\nVERDICT: PASS"));
-    let (url, bodies) = recording_endpoint(replies).await;
-    configure(&data, &project, &url);
-
-    let (core, mut rx) = Core::new(data).unwrap();
-    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
-    let events = drive_turn(&core, &mut rx, &id, &project, "make app.py return 2").await;
-    let reqs: Vec<Value> = bodies
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|b| serde_json::from_str(b).unwrap())
-        .collect();
-    let _ = std::fs::remove_dir_all(dir);
-
-    assert_eq!(reqs.len(), 10, "8 tool rounds + 1 stop + 1 critic pass call");
-    let critic_req = &reqs[9];
-    assert!(critic_req.get("tools").is_none(), "critic must omit tools on wire: {critic_req}");
-    let critic_msgs = critic_req["messages"].as_array().unwrap();
-    assert_eq!(critic_msgs.len(), 2);
-    assert_eq!(critic_msgs[0]["role"], "system");
-    let bundle = critic_msgs[1]["content"].as_str().unwrap();
-    assert!(bundle.contains("make app.py return 2") && bundle.contains("app.py"));
-    assert!(events.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=pass repro=none woke=false]"
-    )));
-    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repro_critic_exit_zero_false_alarm_drops_without_waking_author() {
-    let _env = CriticEnvGuard::on().await;
-    let dir = std::env::temp_dir().join(format!("omx-critic-fa-{}", uuid::Uuid::new_v4()));
-    let (data, project) = (dir.join("data"), dir.join("project"));
-    std::fs::create_dir_all(&project).unwrap();
-    let project = project.canonicalize().unwrap();
-
-    let mut replies = eight_clean_rounds();
-    replies.push(text("VERDICT: FAIL\nDEFECT: bogus alarm\nREPRO_CMD:\n```bash\ntrue\n```"));
-    let (url, bodies) = recording_endpoint(replies).await;
-    configure(&data, &project, &url);
-
-    let (core, mut rx) = Core::new(data).unwrap();
-    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
-    let events = drive_turn(&core, &mut rx, &id, &project, "make app.py").await;
-    let req_count = bodies.lock().unwrap().len();
-    let _ = std::fs::remove_dir_all(dir);
-
-    assert_eq!(req_count, 10, "exit-0 repro must drop with zero author wake-up");
-    assert!(events.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=fail repro=exit_0 woke=false]"
-    )));
-    assert!(!events.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text.contains("reproduced a defect on disk")
-    )));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repro_critic_proven_bug_wakes_warm_author_once_and_never_reruns() {
-    let _env = CriticEnvGuard::on().await;
-    let dir = std::env::temp_dir().join(format!("omx-critic-wake-{}", uuid::Uuid::new_v4()));
-    let (data, project) = (dir.join("data"), dir.join("project"));
-    std::fs::create_dir_all(&project).unwrap();
-    let project = project.canonicalize().unwrap();
-
-    let mut replies = eight_clean_rounds();
-    replies.push(text(
-        "<think>val returns 1 not 2</think>\nVERDICT: FAIL\nDEFECT: app.val() returns 1 instead of 2\nREPRO_CMD:\n```bash\ngrep -q 'return 2' app.py\n```",
-    ));
-    replies.push(call(
-        "fix1",
-        "edit_file",
-        json!({ "path": "app.py", "old_string": "return 1", "new_string": "return 2" }),
-    ));
-    replies.push(call("fix2", "bash", json!({ "command": "grep -q 'return 2' app.py" })));
-    replies.push(text("fixed and verified"));
-
-    let (url, bodies) = recording_endpoint(replies).await;
-    configure(&data, &project, &url);
-
-    let (core, mut rx) = Core::new(data).unwrap();
-    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
-    let events = drive_turn(&core, &mut rx, &id, &project, "make app.py return 2").await;
-    let reqs: Vec<Value> = bodies
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|b| serde_json::from_str(b).unwrap())
-        .collect();
-    let fixed_src = std::fs::read_to_string(project.join("app.py")).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
-
-    assert_eq!(reqs.len(), 13, "8 rounds + stop + 1 critic + 2 fix rounds + final stop (no 2nd critic)");
-    assert!(fixed_src.contains("return 2"));
-    let wake_msgs = reqs[10]["messages"].as_array().unwrap();
-    let wake_note = wake_msgs.last().unwrap()["content"].as_str().unwrap();
-    assert!(wake_note.contains("independent verification reproduced a defect on disk"));
-    assert!(wake_note.contains("app.val() returns 1 instead of 2"));
-    assert!(wake_note.contains("Command (exit 1):"));
-    assert!(
-        !wake_msgs.iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains("VERDICT: FAIL"))),
-        "critic CoT/prompt must never pollute warm author transcript"
+    assert_eq!(reqs1, 8, "5 rounds + cut + intercepted zero-edit stop + final stop");
+    assert_eq!(
+        ev1.iter()
+            .filter(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == ZERO_EDIT_STOP_NOTE))
+            .count(),
+        1,
+        "post-cut zero-edit stop must trigger ZERO_EDIT_STOP_NOTE once"
     );
-    assert!(events.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=fail repro=exit_1 woke=true]"
-    )));
-    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repro_critic_drops_length_cut_and_respects_permission_deny() {
-    let _env = CriticEnvGuard::on().await;
-    // Part 1: critic hits max_tokens (`finish_reason: "length"`) -> immediate drop, 0 retries.
-    let dir1 = std::env::temp_dir().join(format!("omx-critic-cut-{}", uuid::Uuid::new_v4()));
-    let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
-    std::fs::create_dir_all(&proj1).unwrap();
-    let proj1 = proj1.canonicalize().unwrap();
-    let mut r1 = eight_clean_rounds();
-    r1.push(json!({
-        "choices": [{
-            "message": { "role": "assistant", "content": "VERDICT: FAIL\nDEFECT: partial" },
-            "finish_reason": "length"
-        }]
-    }));
-    let (url1, bodies1) = recording_endpoint(r1).await;
-    configure(&data1, &proj1, &url1);
-    let (core1, mut rx1) = Core::new(data1).unwrap();
-    let id1 = sessions::create(&core1, proj1.display().to_string()).unwrap().id;
-    let ev1 = drive_turn(&core1, &mut rx1, &id1, &proj1, "make app.py").await;
-    assert_eq!(bodies1.lock().unwrap().len(), 10, "length-cut critic must not retry or wake author");
-    assert!(ev1.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=cut repro=none woke=false]"
-    )));
-    let _ = std::fs::remove_dir_all(dir1);
-
-    // Part 2: permissions.toml denies the repro command -> dropped before execution.
-    let dir2 = std::env::temp_dir().join(format!("omx-critic-perm-{}", uuid::Uuid::new_v4()));
-    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
-    std::fs::create_dir_all(proj2.join(".openmax")).unwrap();
-    std::fs::write(
-        proj2.join(".openmax/permissions.toml"),
-        "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\narg_regex = \"forbidden_probe\"\n",
-    )
-    .unwrap();
-    let proj2 = proj2.canonicalize().unwrap();
-    let mut r2 = eight_clean_rounds();
-    r2.push(text("VERDICT: FAIL\nDEFECT: blocked\nREPRO_CMD:\n```bash\ntouch marker.txt && forbidden_probe && exit 1\n```"));
-    let (url2, bodies2) = recording_endpoint(r2).await;
-    configure(&data2, &proj2, &url2);
-    let (core2, mut rx2) = Core::new(data2).unwrap();
-    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
-    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "make app.py").await;
-    assert_eq!(bodies2.lock().unwrap().len(), 10, "permission-denied repro must drop cleanly");
-    assert!(!proj2.join("marker.txt").exists(), "blocked repro command must never execute");
-    assert!(ev2.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=fail repro=blocked woke=false]"
-    )));
-    let _ = std::fs::remove_dir_all(dir2);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repro_critic_preserves_newlines_in_wakeup_and_keeps_clean_stop_on_budget_exhaustion() {
-    let _env = CriticEnvGuard::on().await;
-    // Part 1: multi-line heredoc repro command and output keep `\n` while sanitizing other controls.
-    let dir1 = std::env::temp_dir().join(format!("omx-critic-nl-{}", uuid::Uuid::new_v4()));
-    let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
-    std::fs::create_dir_all(&proj1).unwrap();
-    let proj1 = proj1.canonicalize().unwrap();
-    let mut r1 = eight_clean_rounds();
-    r1.push(text("VERDICT: FAIL\nDEFECT: multi\nREPRO_CMD:\n```bash\nsh -c '\nprintf \"line1\\n\\033[31mline2\\n\"\nexit 1\n'\n```"));
-    r1.push(text("acknowledged"));
-    let (url1, bodies1) = recording_endpoint(r1).await;
-    configure(&data1, &proj1, &url1);
-    let (core1, mut rx1) = Core::new(data1).unwrap();
-    let id1 = sessions::create(&core1, proj1.display().to_string()).unwrap().id;
-    let _ = drive_turn(&core1, &mut rx1, &id1, &proj1, "fix app.py").await;
-    let reqs1: Vec<Value> = bodies1.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
-    let wake = reqs1[10]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
-    assert!(wake.contains("\nDefect: multi\nCommand (exit 1): `sh -c '\n"), "newlines preserved: {wake:?}");
-    assert!(wake.contains("line1\n [31mline2"), "output newline kept and ESC sanitized: {wake:?}");
-    assert!(!wake.contains('\u{1b}'));
-    let _ = std::fs::remove_dir_all(dir1);
-
-    // Part 2: critic exhausting output budget must preserve clean "stop" (never "budget_exhausted").
-    let dir2 = std::env::temp_dir().join(format!("omx-critic-bgt-{}", uuid::Uuid::new_v4()));
+    // Part 2: 12-round read-only Q&A exploration with 0 edits and complete final answer -> ZERO interceptions!
+    let dir2 = std::env::temp_dir().join(format!("omx-cc-zero-qa-{}", uuid::Uuid::new_v4()));
     let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
     std::fs::create_dir_all(&proj2).unwrap();
+    std::fs::write(proj2.join("arch.rs"), "pub fn run() { /* architecture */ }\n").unwrap();
     let proj2 = proj2.canonicalize().unwrap();
-    let mut r2 = eight_clean_rounds();
-    r2.push(json!({
-        "choices": [{
-            "message": { "role": "assistant", "content": "VERDICT: FAIL\nDEFECT: bug\nREPRO_CMD:\n```bash\nexit 1\n```" },
-            "finish_reason": "stop"
-        }],
-        "usage": { "prompt_tokens": 50, "completion_tokens": 500 }
-    }));
-    let (url2, bodies2) = recording_endpoint(r2).await;
-    configure(&data2, &proj2, &url2);
-    let (core2, mut rx2) = Core::new(data2).unwrap();
-    let spent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    core2.settings.lock().unwrap().max_agent_output_tokens = Some((400, spent));
-    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
-    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "fix app.py").await;
-    assert_eq!(bodies2.lock().unwrap().len(), 10, "must not wake author once output budget is exhausted");
-    assert!(ev2.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=skipped repro=budget woke=false]"
-    )));
-    assert!(matches!(ev2.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"), "{ev2:?}");
-    let _ = std::fs::remove_dir_all(dir2);
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repro_critic_v3_triggers_at_4_rounds_uses_16k_cap_packs_nongit_subdir_claim_and_stays_silent_readonly() {
-    let _env = CriticEnvGuard::on().await;
-    // Part 1: 4-round non-git turn with >64 input files, bash subdir deliverable, 16,384 cap, markdown verdict.
-    let dir = std::env::temp_dir().join(format!("omx-critic-v3-{}", uuid::Uuid::new_v4()));
-    let (data, project) = (dir.join("data"), dir.join("project"));
-    std::fs::create_dir_all(project.join("inputs")).unwrap();
-    for i in 0..70 {
-        std::fs::write(project.join(format!("inputs/inv_{i:02}.txt")), format!("amt={i}\n")).unwrap();
-    }
-    std::fs::write(project.join("spec.md"), "Write total=42 into out/result.csv\n").unwrap();
-    let project = project.canonicalize().unwrap();
-
-    let (url, bodies) = recording_endpoint(vec![
-        call("r1", "read_file", json!({ "path": "spec.md" })),
-        call("b1", "bash", json!({ "command": "mkdir -p out && printf 'total=42\\n' > out/result.csv" })),
-        call("b2", "bash", json!({ "command": "cat out/result.csv" })),
-        call("b3", "bash", json!({ "command": "grep -q 'total=42' out/result.csv" })),
-        text("<think>private</think>Wrote total=42 to out/result.csv."),
-        text("**VERDICT: PASS** — matches spec.md"),
-    ])
-    .await;
-    configure(&data, &project, &url);
-
-    let (core, mut rx) = Core::new(data).unwrap();
-    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
-    let events = drive_turn(&core, &mut rx, &id, &project, "follow spec.md").await;
-    let reqs: Vec<Value> = bodies
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|b| serde_json::from_str(b).unwrap())
+    let mut qa_replies: Vec<Value> = (1..=12)
+        .map(|i| call(&format!("q{i}"), "bash", json!({ "command": "true" })))
         .collect();
-    let _ = std::fs::remove_dir_all(dir);
-
-    assert_eq!(reqs.len(), 6, "4 tool rounds + 1 stop + 1 critic call");
-    let critic_req = &reqs[5];
-    assert_eq!(critic_req["max_tokens"], 16_384, "critic reply cap must be 16_384: {critic_req}");
-    let bundle = critic_req["messages"][1]["content"].as_str().unwrap();
-    assert!(bundle.contains("## Agent Final Claim\nWrote total=42 to out/result.csv."), "{bundle}");
-    assert!(!bundle.contains("private"), "think block stripped from claim: {bundle}");
-    assert!(bundle.contains("### out/result.csv\ntotal=42"), "subdir bash deliverable packed: {bundle}");
-    assert!(bundle.contains("### Existing Workspace Context\n") && bundle.contains("#### spec.md"), "{bundle}");
-    assert!(events.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=pass repro=none woke=false]"
-    )));
-
-    // Part 2: 4-round read-only non-git turn triggers ZERO critic calls.
-    let dir2 = std::env::temp_dir().join(format!("omx-critic-ro-{}", uuid::Uuid::new_v4()));
-    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
-    std::fs::create_dir_all(&proj2).unwrap();
-    std::fs::write(proj2.join("spec.md"), "answer=42\n").unwrap();
-    let proj2 = proj2.canonicalize().unwrap();
-    let (url2, bodies2) = recording_endpoint(vec![
-        call("r1", "read_file", json!({ "path": "spec.md" })),
-        call("b1", "bash", json!({ "command": "ls" })),
-        call("b2", "bash", json!({ "command": "true" })),
-        call("b3", "bash", json!({ "command": "true" })),
-        text("The answer is 42."),
-    ])
-    .await;
+    qa_replies.push(text(
+        "The module architecture is centered around `run()` in `arch.rs`, which handles initialization and dispatches work cleanly.",
+    ));
+    let (url2, bodies2) = recording_endpoint(qa_replies).await;
     configure(&data2, &proj2, &url2);
     let (core2, mut rx2) = Core::new(data2).unwrap();
     let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
-    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "what is the answer?").await;
+    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "explain how arch.rs works").await;
     let reqs2 = bodies2.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir2);
-    assert_eq!(reqs2, 5, "read-only 4-round turn must skip critic");
-    assert!(!ev2.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text.starts_with("[critic:")
-    )));
+
+    assert_eq!(reqs2, 13, "12 rounds + clean Q&A stop with zero false-positive interception");
+    assert!(
+        !ev2.iter()
+            .any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == ZERO_EDIT_STOP_NOTE)),
+        "Q&A complete answer must never trigger ZERO_EDIT_STOP_NOTE"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repro_critic_retries_http_400_at_reply_reserve_and_remembers_author_refusal_clamp() {
-    let _env = CriticEnvGuard::on().await;
-    let ok = |v: Value| (200u16, "application/json", v.to_string());
-    let err400 = || (400u16, "application/json", r#"{"error":{"message":"max_tokens exceeds 8192"}}"#.to_string());
+async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change() {
+    let dir = std::env::temp_dir().join(format!("omx-cc-bash-loop-{}", uuid::Uuid::new_v4()));
+    let (data, project) = (dir.join("data"), dir.join("project"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("note.txt"), "v1\n").unwrap();
+    let project = project.canonicalize().unwrap();
+    let counter = dir.join("exec_count.txt");
+    // Command writes a line outside workspace (so workspace snapshot stays unchanged!) and exits 1 with no output.
+    let failing_cmd = format!("echo x >> {} && exit 1", counter.display());
 
-    // Part A: critic asks 16,384, gets HTTP 400, retries ONCE at reply_reserve (4,096) and passes.
-    let dir1 = std::env::temp_dir().join(format!("omx-critic-400-{}", uuid::Uuid::new_v4()));
-    let (data1, proj1) = (dir1.join("data"), dir1.join("project"));
-    std::fs::create_dir_all(&proj1).unwrap();
-    let proj1 = proj1.canonicalize().unwrap();
-    let (url1, bodies1) = recording_http_script(vec![
-        ok(call("w1", "write_file", json!({ "path": "app.py", "content": "x = 1\n" }))),
-        ok(call("b1", "bash", json!({ "command": "true" }))),
-        ok(call("b2", "bash", json!({ "command": "true" }))),
-        ok(call("b3", "bash", json!({ "command": "true" }))),
-        ok(text("done")),
-        err400(),
-        ok(text("VERDICT: PASS")),
+    let (url, bodies) = recording_endpoint(vec![
+        call("f1", "bash", json!({ "command": failing_cmd })),
+        call("f2", "bash", json!({ "command": failing_cmd })),
+        call("f3", "bash", json!({ "command": failing_cmd })),
+        call("f4", "bash", json!({ "command": failing_cmd })),
+        call("f5", "bash", json!({ "command": failing_cmd })),
+        call("f6", "bash", json!({ "command": failing_cmd })),
+        // 7th identical call MUST be blocked locally before spawning subprocess!
+        call("f7_blocked", "bash", json!({ "command": failing_cmd })),
+        // Edit workspace file -> resets streak and unblocks!
+        call("e1", "edit_file", json!({ "path": "note.txt", "old_string": "v1", "new_string": "v2" })),
+        // 8th call runs again after workspace edit!
+        call("f8_unblocked", "bash", json!({ "command": failing_cmd })),
+        call("ok", "bash", json!({ "command": "true" })),
+        text("recovered cleanly"),
     ])
     .await;
-    configure(&data1, &proj1, &url1);
-    let (core1, mut rx1) = Core::new(data1).unwrap();
-    let id1 = sessions::create(&core1, proj1.display().to_string()).unwrap().id;
-    let ev1 = drive_turn(&core1, &mut rx1, &id1, &proj1, "create app.py").await;
-    let reqs1: Vec<Value> = bodies1.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
-    let _ = std::fs::remove_dir_all(dir1);
+    configure(&data, &project, &url);
 
-    assert_eq!(reqs1.len(), 7, "4 tool rounds + stop + 400 critic + retry critic: {reqs1:?}");
-    assert_eq!(reqs1[5]["max_tokens"], 16_384, "attempt 1 asks 16,384");
-    assert!(
-        reqs1[6]["max_tokens"].as_u64().is_some_and(|n| (64..16_384).contains(&n)),
-        "attempt 2 retries at reply_reserve: {}",
-        reqs1[6]
+    let (core, mut rx) = Core::new(data).unwrap();
+    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = drive_turn(&core, &mut rx, &id, &project, "inspect target").await;
+    let exec_lines = std::fs::read_to_string(&counter).unwrap_or_default().lines().count();
+    let reqs = bodies.lock().unwrap().len();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(reqs, 11);
+    assert_eq!(
+        exec_lines, 7,
+        "f1..f6 (6 spawns) + f7 blocked locally (0 spawns!) + f8 unblocked after edit (1 spawn) = 7"
     );
-    assert!(ev1.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=pass repro=none woke=false]"
-    )));
-
-    // Part B: author turn hits length-cut -> raises max_tokens -> HTTP 400 -> clamps client.reply_bounds.0
-    // so critic directly asks <= accepted (never sends 16,384!).
-    let dir2 = std::env::temp_dir().join(format!("omx-critic-clamp-{}", uuid::Uuid::new_v4()));
-    let (data2, proj2) = (dir2.join("data"), dir2.join("project"));
-    std::fs::create_dir_all(&proj2).unwrap();
-    let proj2 = proj2.canonicalize().unwrap();
-    let cut_reply = json!({
-        "choices": [{
-            "message": { "role": "assistant", "content": "x".repeat(4_000) },
-            "finish_reason": "length"
-        }]
-    });
-    let (url2, bodies2) = recording_http_script(vec![
-        ok(call("w1", "write_file", json!({ "path": "app.py", "content": "x = 1\n" }))),
-        ok(cut_reply),
-        err400(),
-        ok(call("b1", "bash", json!({ "command": "true" }))),
-        ok(call("b2", "bash", json!({ "command": "true" }))),
-        ok(call("b3", "bash", json!({ "command": "true" }))),
-        ok(text("done")),
-        ok(text("VERDICT: PASS")),
-    ])
-    .await;
-    configure(&data2, &proj2, &url2);
-    let (core2, mut rx2) = Core::new(data2).unwrap();
-    let id2 = sessions::create(&core2, proj2.display().to_string()).unwrap().id;
-    let ev2 = drive_turn(&core2, &mut rx2, &id2, &proj2, "create app.py").await;
-    let reqs2: Vec<Value> = bodies2.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
-    let _ = std::fs::remove_dir_all(dir2);
-
-    assert_eq!(reqs2.len(), 8, "1st round + cut + 400 retry + 3 bash + stop + 1 clamped critic");
-    let accepted = reqs2[0]["max_tokens"].as_u64().unwrap();
-    let raised = reqs2[2]["max_tokens"].as_u64().unwrap();
-    assert!(raised > accepted, "cut must raise limit before 400: accepted={accepted} raised={raised}");
-    let critic_lim = reqs2[7]["max_tokens"].as_u64().unwrap();
     assert!(
-        critic_lim <= accepted,
-        "critic must inherit clamped reply_bounds.0 <= {accepted}, got {critic_lim}"
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::HarnessNote { text, .. } if text.contains("failed 3 times in a row")
+        )),
+        "3x identical failing bash must emit loop hint"
     );
-    assert!(ev2.iter().any(|e| matches!(
-        e, AgentEvent::HarnessNote { text, .. } if text == "[critic: ran=true verdict=pass repro=none woke=false]"
-    )));
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolEnd { call_id, ok: false, output, .. }
+                if call_id == "f7_blocked" && output == BASH_LOOP_BLOCK_NOTE
+        )),
+        "7th identical failing bash must be refused locally with BASH_LOOP_BLOCK_NOTE"
+    );
+    assert!(matches!(events.last(), Some(AgentEvent::Done { stop_reason }) if stop_reason == "stop"));
 }

@@ -9,7 +9,6 @@ pub mod chatgpt;
 pub mod client;
 mod compaction;
 pub mod config;
-mod critic;
 pub mod doctor;
 pub mod execution;
 pub mod hooks;
