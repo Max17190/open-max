@@ -597,24 +597,7 @@ fn read_slice_target(args: &serde_json::Value) -> Opt<String> {
     });
     (lim || rng).then(|| paths[0].clone())
 }
-fn has_fail_line(out: &str) -> bool {
-    let f = |raw: &str| {
-        let (l, lo) = (raw.trim(), raw.trim().to_ascii_lowercase());
-        l.contains("FAILED") || "FAIL:|FAIL\t|FAIL ".split('|').any(|k| l.starts_with(k))
-            || "error:|error[|fatal:".split('|').any(|k| lo.starts_with(k))
-            || lo.contains("panicked at") || (lo.contains(" failed") && !lo.contains("0 failed"))
-    };
-    has_unhandled_crash_output(out) || out.lines().any(f)
-}
-fn has_pass_token(out: &str) -> bool {
-    let lo = out.to_ascii_lowercase();
-    let ok = lo.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ok");
-    let passed = lo.contains("passed") && !lo.contains("0 passed");
-    ok || passed || lo.contains("0 failed") || lo.contains("all tests")
-}
-#[cfg(test)]
-pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool { is_masked_verify(cmd, None) }
-pub(crate) fn is_masked_verify(cmd: &str, out: Opt<&str>) -> bool {
+pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed";
     const KWS: &str = "cd|set|shopt|export|unset|local|readonly|if|elif|else|then|fi|for|while|until|do|done|case|esac";
     let triv = crate::compaction::is_trivial_inspect_bash;
@@ -648,9 +631,7 @@ pub(crate) fn is_masked_verify(cmd: &str, out: Opt<&str>) -> bool {
                 let (up, _) = cmd_head(seg);
                 if seg.contains('<') || !matches!(up, "echo" | "printf") {
                     let down = segs[idx + 1..].iter().find(|(s, _)| !s.trim().is_empty()).map_or("", |(s, _)| cmd_head(s).0);
-                    let skip = down == "tail"
-                        && out.is_some_and(|o| !matches!(o.trim(), "" | "(no output)") && !has_fail_line(o) && has_pass_token(o));
-                    if discards_stderr(seg) || (!skip && SINKS.split('|').any(|k| k == down)) { return true; }
+                    if discards_stderr(seg) || SINKS.split('|').any(|k| k == down) { return true; }
                 }
             }
             ShellOp::Semi | ShellOp::Newline if !ee && work => semi = true,
@@ -955,7 +936,7 @@ impl<'a> ClosingCheck<'a> {
             }
             if let Some(vcmd) = crate::tools::verify_command(args) {
                 if let Some((_, rest)) = output.split_once("\n[verify exit 0]") {
-                    if !is_masked_verify(vcmd, Some(rest)) && !has_unhandled_crash_output(rest) { self.mark_verified(); }
+                    if !is_masked_verify_cmd(vcmd) && !has_unhandled_crash_output(rest) { self.mark_verified(); }
                 } else if output.split_once("\n[verify ").is_some_and(|(_, r)| !r.starts_with("skipped:")) { self.mark_bash_fail(true); }
             }
             return mutated || targets.iter().any(|p| !is_scratch(p));
@@ -987,7 +968,7 @@ impl<'a> ClosingCheck<'a> {
         let was_dirty = self.is_dirty();
         let changed = deleted_tracked || !changed_paths.is_empty();
         let triv = crate::compaction::is_trivial_inspect_bash;
-        let clean_pass = ok && !is_masked_verify(&cmd, Some(output)) && !has_unhandled_crash_output(output);
+        let clean_pass = ok && !is_masked_verify_cmd(&cmd) && !has_unhandled_crash_output(output);
         let redir = cmd.contains('>') || cmd.contains("<<");
         let artifact_only = clean_pass
             && !deleted_tracked
@@ -3057,23 +3038,16 @@ mod tests {
         cc.record("bash", &serde_json::json!({"command": "echo '=== verify ==='\npython3 app.py"}), true, true, "=== verify ===\nok", pre_ml);
         assert!(!cc.is_dirty(), "normal multi-line verification script must verify edits");
 
-        // `| head` is NEVER exempted (hides failures below header lines);
-        // `| tail` without pipefail ONLY verifies when output has no failure lines AND an explicit pass summary token!
+        // Neither `| head` nor `| tail` without `pipefail` preserves upstream exit status, so both stay masked even on passing tail lines.
         std::fs::write(dir.join("app.py"), "x = 3\n").unwrap();
         cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
         assert!(cc.is_dirty());
         let pre_head = cc.before_bash("bash", &serde_json::json!({"command": "pytest | head -n 5"}));
         cc.record("bash", &serde_json::json!({"command": "pytest | head -n 5"}), true, true, "3 passed in 0.1s", pre_head);
         assert!(cc.is_dirty(), "| head must ALWAYS stay masked even with pass text");
-        let pre_tail_fail = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -n 5"}));
-        cc.record("bash", &serde_json::json!({"command": "pytest | tail -n 5"}), true, true, "FAILED tests/test_a.py::test_1", pre_tail_fail);
-        assert!(cc.is_dirty(), "| tail with failure line must NOT verify edits");
-        let pre_tail_nopass = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -n 5"}));
-        cc.record("bash", &serde_json::json!({"command": "pytest | tail -n 5"}), true, true, "broken hook took 5s\n0 passed", pre_tail_nopass);
-        assert!(cc.is_dirty(), "| tail without explicit pass summary token must NOT verify edits");
         let pre_tail_ok = cc.before_bash("bash", &serde_json::json!({"command": "pytest | tail -n 5"}));
-        cc.record("bash", &serde_json::json!({"command": "pytest | tail -n 5"}), true, true, "3 passed in 0.42s", pre_tail_ok);
-        assert!(!cc.is_dirty(), "| tail with clean explicit pass summary must verify edits");
+        cc.record("bash", &serde_json::json!({"command": "pytest | tail -n 5"}), true, true, "3 passed in 0.42s\nok", pre_tail_ok);
+        assert!(cc.is_dirty(), "| tail without pipefail must stay masked even when tail lines say ok/passed");
 
         // Clean `set -o pipefail` pipeline with clean output -> verifies!
         std::fs::write(dir.join("app.py"), "x = 4\n").unwrap();

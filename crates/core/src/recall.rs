@@ -255,6 +255,14 @@ fn parse_query(raw: &str) -> Result<Query, String> {
 /// after a lowercase or digit (`streamingMarkdown`), and the last capital of
 /// a run of them when a lowercase follows (`HTTPServer` -> `http`, `server`).
 /// A run with no boundary returns nothing, so ordinary prose costs nothing.
+fn lower_chars(slice: &[char]) -> String {
+    if slice.iter().all(|c| c.is_ascii()) {
+        slice.iter().map(|c| c.to_ascii_lowercase()).collect()
+    } else {
+        slice.iter().collect::<String>().to_lowercase()
+    }
+}
+
 fn camel_parts(run: &[char]) -> Vec<String> {
     let mut bounds = Vec::new();
     for i in 1..run.len() {
@@ -273,7 +281,7 @@ fn camel_parts(run: &[char]) -> Vec<String> {
     let mut start = 0usize;
     for &end in bounds.iter().chain(std::iter::once(&run.len())) {
         if end - start >= 2 {
-            parts.push(run[start..end].iter().flat_map(|c| c.to_lowercase()).collect());
+            parts.push(lower_chars(&run[start..end]));
         }
         start = end;
     }
@@ -349,7 +357,7 @@ fn emit_run(
         // identifier would find nothing. Keeping it exactly when it is
         // otherwise unreachable satisfies both: every surface form of one
         // occurrence still counts once.
-        let whole: String = run.iter().flat_map(|c| c.to_lowercase()).collect();
+        let whole = lower_chars(run);
         let parts = camel_parts(run);
         let reachable =
             parts.iter().any(|p| p.chars().count() >= 5 && whole.starts_with(p.as_str()));
@@ -2256,5 +2264,12 @@ mod tests {
         deduped.dedup();
         assert_eq!(texts.len(), deduped.len(), "identical excerpts must collapse");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tokenize_preserves_greek_final_sigma_lowercasing() {
+        assert_eq!(tokenize("ΟΣ"), vec!["ος"]);
+        assert_eq!(tokenize("ος"), vec!["ος"]);
+        assert_eq!(tokenize("ΑλφαΟΣ"), vec!["αλφαος", "αλφα", "ος"]);
     }
 }
