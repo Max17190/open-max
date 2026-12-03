@@ -183,29 +183,22 @@ pub(crate) fn parse_read_ranges(args: &Value) -> Result<Option<Vec<(usize, usize
         _ => return Err(bad()),
     };
     if items.is_empty() { return Err(bad()); }
-    if items.len().is_multiple_of(2) && items.iter().all(|v| parse_usize_value(v).is_some()) {
-        let mut out = Vec::with_capacity(items.len() / 2);
-        for (i, [a, b]) in items.as_chunks::<2>().0.iter().enumerate() {
-            let raw_s = parse_usize_value(a).unwrap();
-            let raw_e = parse_usize_value(b).unwrap();
-            let (s, e) = (raw_s.max(1), raw_e.max(1));
-            if e < s { return Err(format!("ranges[{i}] end ({raw_e}) is before start ({raw_s})")); }
-            out.push((s, e));
-        }
-        return Ok(Some(out));
-    }
-    let mut out = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let pair = match item {
-            Value::Array(a) if a.len() == 2 => parse_usize_value(&a[0]).zip(parse_usize_value(&a[1])),
-            Value::Array(a) if a.len() == 1 => parse_usize_value(&a[0]).map(|n| (n, n)),
-            Value::Object(_) => item.get("start").or_else(|| item.get("start_line")).and_then(parse_usize_value)
-                .zip(item.get("end").or_else(|| item.get("end_line")).and_then(parse_usize_value)),
-            _ => None,
-        };
-        let Some((raw_s, raw_e)) = pair else {
-            return Err(format!("ranges[{i}] must be [start, end] or {{start, end}} with 1-based line numbers"));
-        };
+    let raw_pairs: Vec<(usize, usize)> = if items.len().is_multiple_of(2) && items.iter().all(|v| parse_usize_value(v).is_some()) {
+        items.as_chunks::<2>().0.iter().map(|[a, b]| (parse_usize_value(a).unwrap(), parse_usize_value(b).unwrap())).collect()
+    } else {
+        items.iter().enumerate().map(|(i, item)| {
+            match item {
+                Value::Array(a) if a.len() == 2 => parse_usize_value(&a[0]).zip(parse_usize_value(&a[1])),
+                Value::Array(a) if a.len() == 1 => parse_usize_value(&a[0]).map(|n| (n, n)),
+                Value::Object(_) => item.get("start").or_else(|| item.get("start_line")).and_then(parse_usize_value)
+                    .zip(item.get("end").or_else(|| item.get("end_line")).and_then(parse_usize_value)),
+                _ => None,
+            }
+            .ok_or_else(|| format!("ranges[{i}] must be [start, end] or {{start, end}} with 1-based line numbers"))
+        }).collect::<Result<_, _>>()?
+    };
+    let mut out = Vec::with_capacity(raw_pairs.len());
+    for (i, (raw_s, raw_e)) in raw_pairs.into_iter().enumerate() {
         let (s, e) = (raw_s.max(1), raw_e.max(1));
         if e < s { return Err(format!("ranges[{i}] end ({raw_e}) is before start ({raw_s})")); }
         out.push((s, e));
@@ -741,6 +734,7 @@ const READ_CACHE_DIFF_COLLAPSE_MIN: usize = 25;
 const MAX_READ_CACHE_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 type PostEditBase = (Vec<String>, Vec<(usize, usize)>);
+type PostEditBaseRef<'a> = (&'a [String], &'a [(usize, usize)]);
 
 #[derive(Default)]
 struct CachedFile {
@@ -757,7 +751,7 @@ struct CachedFile {
     has_outline_symbols: bool,
     byte_capped_starts: Vec<(usize, usize, usize)>,
     seen_requests: Vec<(usize, usize)>,
-    post_edit_base: Option<PostEditBase>,
+    post_edit_bases: Vec<PostEditBase>,
 }
 
 fn format_line_range(start: usize, end: usize) -> String {
@@ -850,49 +844,67 @@ fn collapse_unchanged_overlap(
     )
 }
 
+fn subtract_intervals(intervals: &[(usize, usize)], remove: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    remove.iter().fold(intervals.to_vec(), |cur, &(rs, re)| {
+        cur.into_iter().flat_map(|(a, b)| {
+            if re < a || rs > b { [Some((a, b)), None] } else { [(a < rs).then(|| (a, rs - 1)), (b > re).then(|| (re + 1, b))] }
+        }).flatten().collect()
+    })
+}
+
+fn prune_post_edit_bases(bases: &mut Vec<PostEditBase>, shown: &[(usize, usize)], clear_all: bool) {
+    if clear_all { bases.clear(); return; }
+    for (_, bs) in bases.iter_mut() { *bs = subtract_intervals(bs, shown); }
+    bases.retain(|(bl, bs)| !bl.is_empty() && !bs.is_empty());
+}
+
+fn push_post_edit_base(bases: &mut Vec<PostEditBase>, lines: Vec<String>, shown: Vec<(usize, usize)>) {
+    if lines.is_empty() || shown.is_empty() { return; }
+    prune_post_edit_bases(bases, &shown, false);
+    bases.insert(0, (lines, shown));
+    bases.truncate(3);
+}
+
 fn collapse_post_edit_diff(
-    old_lines: &[String],
-    old_shown: &[(usize, usize)],
+    bases: &[PostEditBaseRef<'_>],
     new_lines: &[String],
     start: usize,
     end: usize,
     trailer: Option<&str>,
 ) -> Option<String> {
     let span_len = end.saturating_sub(start).saturating_add(1);
-    if span_len <= READ_CACHE_NARROW_LINES || end > new_lines.len() || old_lines.is_empty() || old_shown.is_empty() {
+    if span_len <= READ_CACHE_NARROW_LINES || end > new_lines.len() || bases.is_empty() {
         return None;
     }
-    let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
     let new_refs: Vec<&str> = new_lines.iter().map(String::as_str).collect();
     let deadline = Instant::now() + DIFF_BUDGET;
-    let diff = TextDiff::configure().deadline(deadline).diff_slices(&old_refs, &new_refs);
-    if Instant::now() > deadline {
-        return None;
-    }
-    let mut matched_shown = vec![false; new_lines.len()];
-    let mut changed = vec![false; new_lines.len()];
-    for op in diff.ops() {
-        match op.tag() {
-            DiffTag::Equal => {
-                let (old_r, new_r) = (op.old_range(), op.new_range());
-                for (oi, ni) in old_r.zip(new_r) {
-                    if intervals_contain(old_shown, oi + 1) {
-                        matched_shown[ni] = true;
+    let (mut matched_shown, mut claimed, mut changed) = (vec![false; new_lines.len()], vec![false; new_lines.len()], vec![false; new_lines.len()]);
+    for &(old_lines, old_shown) in bases {
+        if old_lines.is_empty() || old_shown.is_empty() { continue; }
+        let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+        let diff = TextDiff::configure().deadline(deadline).diff_slices(&old_refs, &new_refs);
+        if Instant::now() > deadline { return None; }
+        let prev = claimed.clone();
+        for op in diff.ops() {
+            match op.tag() {
+                DiffTag::Equal => {
+                    for (oi, ni) in op.old_range().zip(op.new_range()) {
+                        if !prev[ni] && intervals_contain(old_shown, oi + 1) {
+                            claimed[ni] = true;
+                            matched_shown[ni] = true;
+                        }
                     }
                 }
-            }
-            DiffTag::Insert | DiffTag::Replace => {
-                for ni in op.new_range() {
-                    changed[ni] = true;
+                DiffTag::Insert | DiffTag::Replace => {
+                    for ni in op.new_range() {
+                        if !prev[ni] { claimed[ni] = true; changed[ni] = true; }
+                    }
                 }
-            }
-            DiffTag::Delete => {
-                let at = op.new_range().start;
-                if at < new_lines.len() {
-                    changed[at] = true;
-                }
-                if let Some(prev) = at.checked_sub(1).filter(|&p| p < new_lines.len()) {
-                    changed[prev] = true;
+                DiffTag::Delete => {
+                    let at = op.new_range().start;
+                    for p in [Some(at), at.checked_sub(1)].into_iter().flatten() {
+                        if p < new_lines.len() && !prev[p] { changed[p] = true; }
+                    }
                 }
             }
         }
@@ -996,71 +1008,45 @@ fn normalize_read_ranges(raw: &[(usize, usize)], total: usize) -> Vec<(usize, us
 }
 
 impl CachedFile {
+    fn active_empty(&self) -> Option<bool> {
+        (self.in_context && self.sha256.is_some()).then_some(self.is_empty)
+    }
+
     fn covered_range(&self, offset: usize, req_end: usize, limit: usize) -> Option<String> {
-        if !self.in_context {
-            return None;
-        }
-        self.sha256?;
-        if self.is_empty {
-            return Some("empty".into());
-        }
+        if self.active_empty()? { return Some("empty".into()); }
         if self.hit_eof {
-            if offset > self.total_lines {
-                return None;
-            }
-            let eff_end = req_end.min(self.total_lines);
-            return covering_interval(&self.shown_line_intervals, offset, eff_end)
+            return (offset <= self.total_lines)
+                .then(|| covering_interval(&self.shown_line_intervals, offset, req_end.min(self.total_lines)))
+                .flatten()
                 .map(|(a, b)| format_line_range(a, b));
         }
-        if let Some((a, b)) = covering_interval(&self.shown_line_intervals, offset, req_end) {
-            return Some(format_line_range(a, b));
-        }
-        self.byte_capped_starts
-            .iter()
-            .find(|&&(start, end, cap_limit)| start == offset && (limit >= cap_limit || req_end >= end))
-            .map(|&(start, end, _)| format_line_range(start, end))
+        covering_interval(&self.shown_line_intervals, offset, req_end)
+            .or_else(|| {
+                self.byte_capped_starts
+                    .iter()
+                    .find(|&&(s, e, cap)| s == offset && (limit >= cap || req_end >= e))
+                    .map(|&(s, e, _)| (s, e))
+            })
+            .map(|(a, b)| format_line_range(a, b))
     }
 
     fn covered_ranges(&self, raw: &[(usize, usize)]) -> Option<String> {
-        if !self.in_context {
-            return None;
-        }
-        self.sha256?;
-        if self.is_empty {
-            return Some("empty".into());
-        }
-        if self.total_lines == 0 {
-            return None;
-        }
+        if self.active_empty()? { return Some("empty".into()); }
         let spans = normalize_read_ranges(raw, self.total_lines);
-        if spans.is_empty() {
-            return None;
-        }
+        if spans.is_empty() { return None; }
         let mut labels = Vec::with_capacity(spans.len());
         for (s, e) in spans {
             let (a, b) = covering_interval(&self.shown_line_intervals, s, e)?;
             let label = format_line_range(a, b);
-            if !labels.contains(&label) {
-                labels.push(label);
-            }
+            if !labels.contains(&label) { labels.push(label); }
         }
         Some(labels.join(", "))
     }
 
     fn covered_unranged(&self, default_read_lines: usize) -> Option<String> {
-        if !self.in_context {
-            return None;
-        }
-        self.sha256?;
-        if self.is_empty {
-            return Some("empty".into());
-        }
-        if self.outlined_unranged {
-            return Some(format!("lines 1-{} + outline", self.outlined_head_end));
-        }
-        if self.total_lines > default_read_lines && self.has_outline_symbols && !self.hit_eof {
-            return None;
-        }
+        if self.active_empty()? { return Some("empty".into()); }
+        if self.outlined_unranged { return Some(format!("lines 1-{} + outline", self.outlined_head_end)); }
+        if self.total_lines > default_read_lines && self.has_outline_symbols && !self.hit_eof { return None; }
         self.covered_range(1, default_read_lines, default_read_lines)
     }
 
@@ -1071,18 +1057,33 @@ impl CachedFile {
         self.lines = lines;
     }
 
+    fn record_shown(&mut self, spans: &[(usize, usize)], byte_capped: bool) {
+        for &(s, e) in spans {
+            merge_interval(&mut self.shown_line_intervals, s, e);
+        }
+        let full = self.total_lines > 0
+            && covering_interval(&self.shown_line_intervals, 1, self.total_lines).is_some();
+        if !byte_capped && full {
+            self.hit_eof = true;
+        }
+        prune_post_edit_bases(&mut self.post_edit_bases, spans, self.hit_eof && full);
+    }
+
+    fn update_has_outline(&mut self, outlined: bool, total_lines: usize, default_read_lines: usize, read_bytes: usize) {
+        self.has_outline_symbols = outlined
+            || (total_lines > default_read_lines
+                && lines_text_bytes(&self.lines) > read_bytes
+                && self.outline_spans.iter().any(|s| s.start > OUTLINE_HEAD_LINES));
+    }
+
     fn text_bytes(&self) -> usize {
         let cur = lines_mem_bytes(&self.lines, self.lines.capacity());
-        let base = self.post_edit_base.as_ref().map_or(0, |(lines, intervals)| {
-            lines_mem_bytes(lines, lines.capacity())
-                .saturating_add(intervals.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()))
-        });
+        let base: usize = self.post_edit_bases.iter().map(|(l, iv)| {
+            lines_mem_bytes(l, l.capacity())
+                .saturating_add(iv.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()))
+        }).sum();
         cur.saturating_add(base)
     }
-}
-
-fn covered_line_count(intervals: &[(usize, usize)]) -> usize {
-    intervals.iter().map(|&(a, b)| b.saturating_sub(a).saturating_add(1)).sum()
 }
 
 fn lines_text_bytes(lines: &[String]) -> usize {
@@ -1212,7 +1213,7 @@ impl ReadCache {
             entry.outlined_head_end = 0;
             entry.byte_capped_starts.clear();
             entry.seen_requests.clear();
-            entry.post_edit_base = None;
+            entry.post_edit_bases.clear();
         }
     }
 
@@ -1268,25 +1269,8 @@ impl ReadCache {
 
     fn mark_edited(&mut self, canon: &Path) {
         let Some(entry) = self.entries.get_mut(canon) else { return };
-        if !entry.lines.is_empty() && !entry.shown_line_intervals.is_empty() {
-            let replace_base = match &entry.post_edit_base {
-                None => true,
-                Some((_, base_shown)) => {
-                    covered_line_count(&entry.shown_line_intervals) >= covered_line_count(base_shown)
-                }
-            };
-            if replace_base {
-                let old_lines = std::mem::take(&mut entry.lines);
-                let old_shown = std::mem::take(&mut entry.shown_line_intervals);
-                entry.post_edit_base = Some((old_lines, old_shown));
-            } else {
-                entry.lines = Vec::new();
-                entry.shown_line_intervals.clear();
-            }
-        } else {
-            entry.lines = Vec::new();
-            entry.shown_line_intervals.clear();
-        }
+        let (old_lines, old_shown) = (std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals));
+        push_post_edit_base(&mut entry.post_edit_bases, old_lines, old_shown);
         entry.sha256 = None;
         entry.in_context = false;
         entry.total_lines = 0;
@@ -1310,16 +1294,14 @@ impl ReadCache {
             }
             let freed = entry.text_bytes();
             entry.lines = Vec::new();
-            entry.post_edit_base = None;
+            entry.post_edit_bases.clear();
             total = total.saturating_sub(freed);
         }
         if total > MAX_READ_CACHE_TEXT_BYTES {
             if let Some(entry) = self.entries.get_mut(keep_path) {
-                if let Some((lines, intervals)) = entry.post_edit_base.take() {
-                    let freed = lines_mem_bytes(&lines, lines.capacity())
-                        .saturating_add(intervals.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()));
-                    total = total.saturating_sub(freed);
-                }
+                let before = entry.text_bytes();
+                entry.post_edit_bases.clear();
+                total = total.saturating_sub(before.saturating_sub(entry.text_bytes()));
                 if total > MAX_READ_CACHE_TEXT_BYTES {
                     entry.lines = Vec::new();
                 }
@@ -1429,57 +1411,43 @@ impl ReadCache {
     }
 
     fn record_read_snapshot(&mut self, snap: ReadSnapshot) {
-        let (canon, stamp) = (snap.path, snap.stamp);
-        if !file_matches_stamp(&canon, stamp) {
-            self.entries.remove(&canon);
+        if !file_matches_stamp(&snap.path, snap.stamp) {
+            self.entries.remove(&snap.path);
             return;
         }
+        self.apply_read_snapshot(snap);
+    }
+
+    fn apply_read_snapshot(&mut self, snap: ReadSnapshot) {
+        let (canon, stamp) = (snap.path, snap.stamp);
         let (start_line, end_line) = snap.shown_spans.first().copied().unwrap_or((1, 0));
         let (offset, limit) = snap.req_window.unwrap_or((1, self.default_read_lines));
         let entry = self.entries.entry(canon.clone()).or_default();
         if entry.sha256 != Some(stamp) {
-            let prev_base = entry.post_edit_base.take().or_else(|| {
-                (entry.in_context && !entry.lines.is_empty() && !entry.shown_line_intervals.is_empty())
-                    .then(|| (std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals)))
-            });
-            let new_cov = covered_line_count(&snap.shown_spans);
-            let keep_base = prev_base.filter(|(ol, os)| !ol.is_empty() && covered_line_count(os) > new_cov);
+            let mut bases = std::mem::take(&mut entry.post_edit_bases);
+            if entry.in_context {
+                push_post_edit_base(&mut bases, std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals));
+            }
+            if snap.is_empty { bases.clear(); }
             *entry = CachedFile {
-                sha256: Some(stamp),
-                in_context: true,
-                total_lines: snap.total_lines,
-                is_empty: snap.is_empty,
-                hit_eof: snap.hit_eof,
-                outlined_unranged: snap.outlined_unranged,
+                sha256: Some(stamp), in_context: true, total_lines: snap.total_lines, is_empty: snap.is_empty,
+                hit_eof: snap.hit_eof, outlined_unranged: snap.outlined_unranged,
                 outlined_head_end: if snap.outlined_unranged { end_line } else { 0 },
-                post_edit_base: keep_base,
-                ..Default::default()
+                post_edit_bases: bases, ..Default::default()
             };
             entry.set_lines(snap.lines);
-            entry.has_outline_symbols = snap.outlined_unranged
-                || (snap.total_lines > self.default_read_lines
-                    && lines_text_bytes(&entry.lines) > self.read_bytes
-                    && entry.outline_spans.iter().any(|s| s.start > OUTLINE_HEAD_LINES));
+            entry.update_has_outline(snap.outlined_unranged, snap.total_lines, self.default_read_lines, self.read_bytes);
         } else {
             entry.in_context = true;
-            if entry.lines.is_empty() {
-                entry.set_lines(snap.lines);
-            }
+            if entry.lines.is_empty() { entry.set_lines(snap.lines); }
             entry.total_lines = entry.total_lines.max(snap.total_lines);
             entry.hit_eof |= snap.hit_eof;
             if snap.outlined_unranged {
-                entry.outlined_unranged = true;
-                entry.outlined_head_end = entry.outlined_head_end.max(end_line);
-                entry.has_outline_symbols = true;
+                (entry.outlined_unranged, entry.outlined_head_end, entry.has_outline_symbols) = (true, entry.outlined_head_end.max(end_line), true);
             }
         }
         if !snap.is_empty {
-            for &(s, e) in &snap.shown_spans {
-                merge_interval(&mut entry.shown_line_intervals, s, e);
-            }
-            if !snap.byte_capped && entry.total_lines > 0 && covering_interval(&entry.shown_line_intervals, 1, entry.total_lines).is_some() {
-                entry.hit_eof = true;
-            }
+            entry.record_shown(&snap.shown_spans, snap.byte_capped);
             if !snap.is_ranged && snap.byte_capped && end_line >= start_line {
                 entry.byte_capped_starts.push((start_line, end_line, limit));
             }
@@ -1502,170 +1470,101 @@ impl ReadCache {
             entry.has_outline_symbols = !entry.outline_spans.is_empty();
         }
         entry.in_context = true;
-        for &(s, e) in &snap.shown_spans { merge_interval(&mut entry.shown_line_intervals, s, e); }
-        if !snap.byte_capped && entry.total_lines > 0 && covering_interval(&entry.shown_line_intervals, 1, entry.total_lines).is_some() {
-            entry.hit_eof = true;
-        }
+        entry.record_shown(&snap.shown_spans, snap.byte_capped);
         self.enforce_memory_cap(&snap.path);
     }
 
     fn observe_snapshot(&mut self, snap: ReadSnapshot, output: &mut String) -> bool {
-        fn push_span(out: &mut String, lines: &[String], s: usize, e: usize) {
-            out.push_str(&format!("--- lines {s}-{e} ---\n"));
-            for ln in s..=e { out.push_str(&numbered_line(ln, &lines[ln - 1], lines[ln - 1].len())); }
-        }
-        let (canon, stamp) = (snap.path, snap.stamp);
-        if !file_matches_stamp(&canon, stamp) { self.entries.remove(&canon); return false; }
-        let (rev_hdr, trailer) = (format!("[rev:{}]\n", rev_tag(&stamp)), read_output_trailer(output).map(str::to_string));
+        if !file_matches_stamp(&snap.path, snap.stamp) { self.entries.remove(&snap.path); return false; }
+        let (rev_hdr, trailer) = (format!("[rev:{}]\n", rev_tag(&snap.stamp)), read_output_trailer(output).map(str::to_string));
         let (start_line, end_line) = snap.shown_spans.first().copied().unwrap_or((1, 0));
         let (offset, limit) = snap.req_window.unwrap_or((1, self.default_read_lines));
         let req_end = offset.saturating_add(limit).saturating_sub(1);
-        let is_eof_clamped = output.contains("[EOF clamp:");
+        let is_eof_clamped = output.strip_prefix(&rev_hdr).unwrap_or(output).starts_with("[EOF clamp:");
         let narrow_ranged = snap.is_ranged && snap.shown_spans.iter().map(|&(s, e)| e.saturating_sub(s) + 1).sum::<usize>() <= READ_CACHE_NARROW_LINES;
         let narrow_window = snap.is_explicit_window && limit <= READ_CACHE_NARROW_LINES;
-        let entry = self.entries.entry(canon.clone()).or_default();
-        let (was_in_context, mut modified) = (entry.in_context, false);
-
-        if entry.sha256 == Some(stamp) {
-            entry.in_context = true;
+        let mut modified = false;
+        let mut try_collapse = |output: &mut String, shown_same: Option<&[(usize, usize)]>, bases: &[PostEditBaseRef<'_>]| {
+            if is_eof_clamped || snap.outlined_unranged || snap.is_empty || snap.lines.is_empty() { return; }
             if snap.is_ranged {
-                if was_in_context && !narrow_ranged && !is_eof_clamped {
-                    if snap.is_empty && entry.is_empty { *output = Self::stub_for(&self.root_canon, &canon, "empty"); return true; }
-                    if !snap.shown_spans.is_empty() && snap.shown_spans.iter().all(|&(s, e)| covering_interval(&entry.shown_line_intervals, s, e).is_some()) {
-                        let mut labels = Vec::new();
-                        for &(s, e) in &snap.shown_spans {
-                            let (a, b) = covering_interval(&entry.shown_line_intervals, s, e).unwrap();
-                            let lbl = format_line_range(a, b);
-                            if !labels.contains(&lbl) { labels.push(lbl); }
-                        }
-                        let stub = Self::stub_for(&self.root_canon, &canon, &labels.join(", "));
-                        if output.len() > stub.len() { *output = stub; return true; }
-                        return false;
+                let (mut rebuilt, mut collapsed_any) = (rev_hdr.clone(), false);
+                for &(s, e) in &snap.shown_spans {
+                    if let Some((a, b)) = shown_same
+                        .filter(|_| e.saturating_sub(s) + 1 > READ_CACHE_NARROW_LINES)
+                        .and_then(|sh| covering_interval(sh, s, e))
+                    {
+                        rebuilt.push_str(&format!("{UNCHANGED_READ_PREFIX}{} ({}) already in context above]\n", rel_display(&self.root_canon, &snap.path), format_line_range(a, b)));
+                        collapsed_any = true;
+                        continue;
                     }
-                    if !snap.is_empty && !snap.lines.is_empty() {
-                        let (mut rebuilt, mut collapsed_any) = (rev_hdr.clone(), false);
-                        for &(s, e) in &snap.shown_spans {
-                            if e.saturating_sub(s) + 1 > READ_CACHE_NARROW_LINES {
-                                if let Some((a, b)) = covering_interval(&entry.shown_line_intervals, s, e) {
-                                    rebuilt.push_str(&format!("{UNCHANGED_READ_PREFIX}{} ({}) already in context above]\n", rel_display(&self.root_canon, &canon), format_line_range(a, b)));
-                                    collapsed_any = true;
-                                    continue;
-                                }
-                            }
-                            if let Some(view) = collapse_unchanged_overlap(&snap.lines, &entry.shown_line_intervals, s, e, None)
-                                .or_else(|| entry.post_edit_base.as_ref().and_then(|(ol, os)| collapse_post_edit_diff(ol, os, &snap.lines, s, e, None)))
-                            {
-                                rebuilt.push_str(&format!("--- lines {s}-{e} ---\n{view}"));
-                                collapsed_any = true;
-                            } else {
-                                push_span(&mut rebuilt, &snap.lines, s, e);
-                            }
-                        }
-                        if let Some(t) = trailer.as_deref() { rebuilt.push_str(t); rebuilt.push('\n'); }
-                        if collapsed_any && rebuilt.len() < output.len() { *output = rebuilt; modified = true; }
+                    if let Some(view) = shown_same
+                        .and_then(|sh| collapse_unchanged_overlap(&snap.lines, sh, s, e, None))
+                        .or_else(|| collapse_post_edit_diff(bases, &snap.lines, s, e, None))
+                    {
+                        rebuilt.push_str(&format!("--- lines {s}-{e} ---\n{view}"));
+                        collapsed_any = true;
+                    } else {
+                        rebuilt.push_str(&format!("--- lines {s}-{e} ---\n"));
+                        for ln in s..=e { rebuilt.push_str(&numbered_line(ln, &snap.lines[ln - 1], snap.lines[ln - 1].len())); }
                     }
                 }
-                if !snap.is_empty {
-                    for &(s, e) in &snap.shown_spans { merge_interval(&mut entry.shown_line_intervals, s, e); }
-                    if entry.lines.is_empty() { entry.set_lines(snap.lines); }
-                    entry.total_lines = entry.total_lines.max(snap.total_lines);
-                    if !snap.byte_capped && covering_interval(&entry.shown_line_intervals, 1, entry.total_lines).is_some() { entry.hit_eof = true; }
-                    if entry.post_edit_base.as_ref().is_some_and(|(_, bs)| covered_line_count(&entry.shown_line_intervals) >= covered_line_count(bs)) {
-                        entry.post_edit_base = None;
-                    }
-                }
-                self.enforce_memory_cap(&canon);
-                return modified;
-            }
-            if snap.outlined_unranged {
-                if was_in_context {
-                    if let Some(range) = entry.covered_unranged(self.default_read_lines) {
-                        let stub = Self::stub_for(&self.root_canon, &canon, &range);
-                        if output.len() > stub.len() { *output = stub; return true; }
-                        return false;
-                    }
-                }
-                (entry.outlined_unranged, entry.outlined_head_end, entry.has_outline_symbols) = (true, end_line, true);
-                if !snap.is_empty && end_line >= start_line { merge_interval(&mut entry.shown_line_intervals, start_line, end_line); }
-                if entry.lines.is_empty() { entry.set_lines(snap.lines); }
-                entry.total_lines = entry.total_lines.max(snap.total_lines);
-                self.enforce_memory_cap(&canon);
-                return false;
-            }
-            if was_in_context && !narrow_window && !is_eof_clamped {
-                if let Some(range) = entry.covered_range(offset, req_end, limit) {
-                    let stub = Self::stub_for(&self.root_canon, &canon, &range);
-                    if entry.seen_requests.contains(&(offset, limit)) || output.len() > stub.len() || (snap.is_empty && range == "empty") { *output = stub; return true; }
-                    return false;
-                }
-            }
-            let span_len = if snap.is_empty || end_line < start_line { 0 } else { end_line - start_line + 1 };
-            if was_in_context && !is_eof_clamped && !snap.is_empty && !snap.lines.is_empty() && span_len > READ_CACHE_NARROW_LINES {
-                if let Some(view) = collapse_unchanged_overlap(&snap.lines, &entry.shown_line_intervals, start_line, end_line, trailer.as_deref())
-                    .or_else(|| entry.post_edit_base.as_ref().and_then(|(ol, os)| collapse_post_edit_diff(ol, os, &snap.lines, start_line, end_line, trailer.as_deref())))
+                if let Some(t) = trailer.as_deref() { rebuilt.push_str(t); rebuilt.push('\n'); }
+                if collapsed_any && rebuilt.len() < output.len() { *output = rebuilt; modified = true; }
+            } else if end_line >= start_line && end_line - start_line + 1 > READ_CACHE_NARROW_LINES {
+                if let Some(view) = shown_same
+                    .and_then(|sh| collapse_unchanged_overlap(&snap.lines, sh, start_line, end_line, trailer.as_deref()))
+                    .or_else(|| collapse_post_edit_diff(bases, &snap.lines, start_line, end_line, trailer.as_deref()))
                 {
                     let with_hdr = format!("{rev_hdr}{view}");
                     if with_hdr.len() < output.len() { *output = with_hdr; modified = true; }
                 }
             }
-            if !snap.is_empty {
-                merge_interval(&mut entry.shown_line_intervals, start_line, end_line);
-                if entry.lines.is_empty() { entry.set_lines(snap.lines); }
-                entry.total_lines = entry.total_lines.max(snap.total_lines);
-                entry.hit_eof |= snap.hit_eof;
-                if snap.byte_capped && end_line >= start_line { entry.byte_capped_starts.push((start_line, end_line, limit)); }
-                if entry.post_edit_base.as_ref().is_some_and(|(_, bs)| covered_line_count(&entry.shown_line_intervals) >= covered_line_count(bs)) {
-                    entry.post_edit_base = None;
-                }
-            }
-            if !entry.seen_requests.contains(&(offset, limit)) { entry.seen_requests.push((offset, limit)); }
-            self.enforce_memory_cap(&canon);
-            return modified;
-        }
-
-        let prev_base = entry.post_edit_base.take().or_else(|| {
-            (was_in_context && !entry.lines.is_empty() && !entry.shown_line_intervals.is_empty())
-                .then(|| (std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals)))
-        });
-        let any_wide = snap.shown_spans.iter().any(|&(s, e)| e.saturating_sub(s) + 1 > READ_CACHE_NARROW_LINES);
-        let new_cov = covered_line_count(&snap.shown_spans);
-        let mut keep_base = None;
-        if let Some((old_lines, old_shown)) = prev_base {
-            if !is_eof_clamped && !snap.outlined_unranged && !snap.is_empty && !snap.lines.is_empty() && any_wide {
-                if snap.is_ranged {
-                    let (mut rebuilt, mut collapsed_any) = (rev_hdr.clone(), false);
-                    for &(s, e) in &snap.shown_spans {
-                        if let Some(view) = collapse_post_edit_diff(&old_lines, &old_shown, &snap.lines, s, e, None) {
-                            rebuilt.push_str(&format!("--- lines {s}-{e} ---\n{view}"));
-                            collapsed_any = true;
-                        } else { push_span(&mut rebuilt, &snap.lines, s, e); }
-                    }
-                    if let Some(t) = trailer.as_deref() { rebuilt.push_str(t); rebuilt.push('\n'); }
-                    if collapsed_any && rebuilt.len() < output.len() { *output = rebuilt; modified = true; }
-                } else if let Some(view) = collapse_post_edit_diff(&old_lines, &old_shown, &snap.lines, start_line, end_line, trailer.as_deref()) {
-                    let with_hdr = format!("{rev_hdr}{view}");
-                    if with_hdr.len() < output.len() { *output = with_hdr; modified = true; }
-                }
-            }
-            if !old_lines.is_empty() && (!any_wide || snap.outlined_unranged || new_cov < covered_line_count(&old_shown)) {
-                keep_base = Some((old_lines, old_shown));
-            }
-        }
-        *entry = CachedFile {
-            sha256: Some(stamp), in_context: true, total_lines: snap.total_lines, is_empty: snap.is_empty,
-            hit_eof: snap.hit_eof, outlined_unranged: snap.outlined_unranged,
-            outlined_head_end: if snap.outlined_unranged { end_line } else { 0 },
-            post_edit_base: keep_base, ..Default::default()
         };
-        if !snap.is_empty { for &(s, e) in &snap.shown_spans { merge_interval(&mut entry.shown_line_intervals, s, e); } }
-        entry.set_lines(snap.lines);
-        entry.has_outline_symbols = snap.outlined_unranged
-            || (snap.total_lines > self.default_read_lines
-                && lines_text_bytes(&entry.lines) > self.read_bytes
-                && entry.outline_spans.iter().any(|s| s.start > OUTLINE_HEAD_LINES));
-        if !snap.is_ranged && snap.byte_capped && !snap.is_empty && end_line >= start_line { entry.byte_capped_starts.push((start_line, end_line, limit)); }
-        if !snap.is_ranged && !snap.outlined_unranged { entry.seen_requests.push((offset, limit)); }
-        self.enforce_memory_cap(&canon);
+
+        if let Some(entry) = self.entries.get(&snap.path) {
+            if entry.sha256 == Some(snap.stamp) {
+                if entry.in_context {
+                    let bases: Vec<_> = entry.post_edit_bases.iter().map(|(l, s)| (l.as_slice(), s.as_slice())).collect();
+                    if snap.is_ranged {
+                        if !narrow_ranged && !is_eof_clamped {
+                            if snap.is_empty && entry.is_empty { *output = Self::stub_for(&self.root_canon, &snap.path, "empty"); return true; }
+                            if !snap.shown_spans.is_empty() && snap.shown_spans.iter().all(|&(s, e)| covering_interval(&entry.shown_line_intervals, s, e).is_some()) {
+                                let mut labels = Vec::new();
+                                for &(s, e) in &snap.shown_spans {
+                                    let (a, b) = covering_interval(&entry.shown_line_intervals, s, e).unwrap();
+                                    let lbl = format_line_range(a, b);
+                                    if !labels.contains(&lbl) { labels.push(lbl); }
+                                }
+                                let stub = Self::stub_for(&self.root_canon, &snap.path, &labels.join(", "));
+                                return if output.len() > stub.len() { *output = stub; true } else { false };
+                            }
+                            try_collapse(output, Some(&entry.shown_line_intervals), &bases);
+                        }
+                    } else if snap.outlined_unranged {
+                        if let Some(range) = entry.covered_unranged(self.default_read_lines) {
+                            let stub = Self::stub_for(&self.root_canon, &snap.path, &range);
+                            return if output.len() > stub.len() { *output = stub; true } else { false };
+                        }
+                    } else {
+                        if !narrow_window && !is_eof_clamped {
+                            if let Some(range) = entry.covered_range(offset, req_end, limit) {
+                                let stub = Self::stub_for(&self.root_canon, &snap.path, &range);
+                                return if entry.seen_requests.contains(&(offset, limit)) || output.len() > stub.len() || (snap.is_empty && range == "empty") { *output = stub; true } else { false };
+                            }
+                        }
+                        try_collapse(output, Some(&entry.shown_line_intervals), &bases);
+                    }
+                }
+            } else {
+                let mut bases = Vec::with_capacity(entry.post_edit_bases.len() + 1);
+                if entry.in_context && !entry.lines.is_empty() && !entry.shown_line_intervals.is_empty() {
+                    bases.push((entry.lines.as_slice(), entry.shown_line_intervals.as_slice()));
+                }
+                bases.extend(entry.post_edit_bases.iter().map(|(l, s)| (l.as_slice(), s.as_slice())));
+                if !bases.is_empty() { try_collapse(output, None, &bases); }
+            }
+        }
+        self.apply_read_snapshot(snap);
         modified
     }
 
@@ -2342,13 +2241,7 @@ fn stream_ranges(
             }
             continue;
         }
-        let line = match std::str::from_utf8(&kept) {
-            Ok(line) => line,
-            Err(e) if e.error_len().is_none() && len > kept.len() => {
-                std::str::from_utf8(&kept[..e.valid_up_to()]).unwrap_or_default()
-            }
-            Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-        };
+        let line = decode_clipped_utf8(&kept, len)?;
         let formatted = numbered_line(n, line, len);
         let hdr_est = if span_buf.is_empty() { 24 } else { 0 };
         if out.len() + span_buf.len() + hdr_est + formatted.len() > max_bytes {
@@ -2366,13 +2259,38 @@ fn stream_ranges(
     }
 }
 
+fn decode_clipped_utf8(kept: &[u8], len: usize) -> std::io::Result<&str> {
+    match std::str::from_utf8(kept) {
+        Ok(l) => Ok(l),
+        Err(e) if e.error_len().is_none() && len > kept.len() => Ok(std::str::from_utf8(&kept[..e.valid_up_to()]).unwrap_or_default()),
+        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+    }
+}
+
 fn bounded_cache_lines(all_lines: &[&str], text_bytes: usize) -> Vec<String> {
     let est = all_lines.len().saturating_mul(std::mem::size_of::<String>()).saturating_add(text_bytes);
     if est <= MAX_READ_CACHE_TEXT_BYTES { all_lines.iter().map(|s| (*s).to_string()).collect() } else { Vec::new() }
 }
 
-fn eof_clamp_header(requested: usize, total: usize, start: usize, end: usize) -> String {
-    format!("[EOF clamp: requested line {requested} > {total} total lines; showing lines {start}-{end}]\n")
+fn eof_clamp_tail_start(total: usize, tail_lines: usize) -> usize {
+    total.saturating_sub(tail_lines).saturating_add(1).max(1)
+}
+
+fn eof_clamp_header(requested: usize, total: usize, shown: Option<(usize, usize)>) -> String {
+    match shown {
+        Some((s, e)) => format!("[EOF clamp: requested line {requested} > {total} total lines; showing lines {s}-{e}]\n"),
+        None => format!("[EOF clamp: requested line {requested} > {total} total lines; 0 lines fit within output limit]\n"),
+    }
+}
+
+fn push_output_limit_trailer(out: &mut String, cut_at: Option<usize>, total: usize) {
+    if let Some(cut) = cut_at {
+        out.push_str(&format!("… output limit reached at line {cut} (file has {total} lines; continue with offset={cut})\n"));
+    }
+}
+
+fn empty_file_text(stamp: Option<[u8; 32]>) -> String {
+    stamp.map_or_else(|| "(empty file)".into(), |s| format!("[rev:{}] (empty file)", rev_tag(&s)))
 }
 
 fn read_ranges_in_memory(
@@ -2387,11 +2305,7 @@ fn read_ranges_in_memory(
     let stamp = (text.len() as u64 <= MAX_FILE_BYTES).then(|| sha256_bytes(text.as_bytes()));
     let rev_prefix = stamp.map(|s| format!("[rev:{}]\n", rev_tag(&s))).unwrap_or_default();
     if total == 0 {
-        let empty_msg = match stamp {
-            Some(s) => format!("[rev:{}] (empty file)", rev_tag(&s)),
-            None => "(empty file)".into(),
-        };
-        let mut outcome = ToolOutcome::ok(empty_msg);
+        let mut outcome = ToolOutcome::ok(empty_file_text(stamp));
         if let Some(stamp) = stamp {
             outcome.read_stamp = Some(stamp);
             outcome.read_snapshots.push(ReadSnapshot {
@@ -2402,14 +2316,10 @@ fn read_ranges_in_memory(
         return outcome;
     }
     let mut merged = normalize_read_ranges(raw_ranges, total);
-    let eof_clamped_req = if merged.is_empty() {
-        let min_s = raw_ranges.iter().map(|&(s, _)| s).min().unwrap_or(1);
-        let start = total.saturating_sub(EOF_CLAMP_TAIL_LINES).saturating_add(1).max(1);
-        merged.push((start, total));
-        Some(min_s)
-    } else {
-        None
-    };
+    let eof_clamped_req = merged.is_empty().then(|| {
+        merged.push((eof_clamp_tail_start(total, EOF_CLAMP_TAIL_LINES), total));
+        raw_ranges.iter().map(|&(s, _)| s).min().unwrap_or(1)
+    });
     let (mut out, mut cut_at, mut emitted, mut shown_spans) = (String::new(), None::<usize>, 0usize, Vec::with_capacity(merged.len()));
     'spans: for &(s, e) in &merged {
         let (mut span_out, mut span_last, hdr_est) = (String::new(), 0usize, format!("--- lines {s}-{e} ---\n").len());
@@ -2430,13 +2340,8 @@ fn read_ranges_in_memory(
         }
         if cut_at.is_some() { break 'spans; }
     }
-    if let Some(cut) = cut_at {
-        out.push_str(&format!("… output limit reached at line {cut} (file has {total} lines; continue with offset={cut})\n"));
-    }
-    let clamp_prefix = eof_clamped_req.map(|req| {
-        let (s, e) = shown_spans.first().copied().unwrap_or((merged[0].0, merged[0].0));
-        eof_clamp_header(req, total, s, e)
-    }).unwrap_or_default();
+    push_output_limit_trailer(&mut out, cut_at, total);
+    let clamp_prefix = eof_clamped_req.map_or_else(String::new, |req| eof_clamp_header(req, total, shown_spans.first().copied()));
     let mut outcome = ToolOutcome::ok(format!("{rev_prefix}{clamp_prefix}{out}"));
     if let Some(stamp) = stamp {
         let hit_eof = cut_at.is_none() && covering_interval(&shown_spans, 1, total).is_some();
@@ -2640,49 +2545,38 @@ fn read_single_file(root: &Path, args: &Value, caps: OutputCaps, max_bytes: usiz
         }
     }
 
+    let stream_error = |e: std::io::Error| {
+        if cancel.is_cancelled() { ToolOutcome::err("tool cancelled by user") } else { read_error(e) }
+    };
     if let Some(raw_ranges) = ranges {
         if meta.len() <= MAX_FILE_BYTES {
-            let text = match read_all(file) {
-                Ok(t) => t,
-                Err(e) => return read_error(e),
+            return match read_all(file) {
+                Ok(t) => read_ranges_in_memory(path, rel, &t, &raw_ranges, max_bytes),
+                Err(e) => read_error(e),
             };
-            return read_ranges_in_memory(path, rel, &text, &raw_ranges, max_bytes);
         }
-        return match stream_ranges(file, &raw_ranges, max_bytes, cancel) {
-            Ok(StreamedRanges { total: 0, .. }) => ToolOutcome::ok("(empty file)".into()),
-            Ok(StreamedRanges { total, mut output, cut_at, shown_spans }) => {
-                if shown_spans.is_empty() && cut_at.is_none() {
-                    let min_s = raw_ranges.iter().map(|&(s, _)| s).min().unwrap_or(1);
-                    let start = total.saturating_sub(EOF_CLAMP_TAIL_LINES).saturating_add(1).max(1);
-                    let Ok((file2, _)) = open_regular(&path) else {
-                        return ToolOutcome::err(format!(
-                            "range start {min_s} is past the end of {rel} ({total} lines); retry with smaller line numbers"
-                        ));
-                    };
-                    return match stream_ranges(file2, &[(start, total)], max_bytes, cancel) {
-                        Ok(StreamedRanges { total: 0, .. }) => ToolOutcome::ok("(empty file)".into()),
-                        Ok(StreamedRanges { total: t2, mut output, cut_at, shown_spans }) => {
-                            if let Some(cut) = cut_at {
-                                output.push_str(&format!(
-                                    "… output limit reached at line {cut} (file has {t2} lines; continue with offset={cut})\n"
-                                ));
-                            }
-                            let (s, e) = shown_spans.first().copied().unwrap_or((start.min(t2), t2));
-                            ToolOutcome::ok(format!("{}{output}", eof_clamp_header(min_s, t2, s, e)))
-                        }
-                        Err(_) if cancel.is_cancelled() => ToolOutcome::err("tool cancelled by user"),
-                        Err(e) => read_error(e),
-                    };
-                }
-                if let Some(cut) = cut_at {
-                    output.push_str(&format!(
-                        "… output limit reached at line {cut} (file has {total} lines; continue with offset={cut})\n"
-                    ));
-                }
-                ToolOutcome::ok(output)
+        let finish_streamed = |mut sr: StreamedRanges, clamp_req: Option<usize>| {
+            if sr.total == 0 {
+                return ToolOutcome::ok("(empty file)".into());
             }
-            Err(_) if cancel.is_cancelled() => ToolOutcome::err("tool cancelled by user"),
-            Err(e) => read_error(e),
+            push_output_limit_trailer(&mut sr.output, sr.cut_at, sr.total);
+            let hdr = clamp_req.map_or_else(String::new, |req| eof_clamp_header(req, sr.total, sr.shown_spans.first().copied()));
+            ToolOutcome::ok(format!("{hdr}{}", sr.output))
+        };
+        return match stream_ranges(file, &raw_ranges, max_bytes, cancel) {
+            Ok(sr) if sr.total > 0 && sr.shown_spans.is_empty() && sr.cut_at.is_none() => {
+                let min_s = raw_ranges.iter().map(|&(s, _)| s).min().unwrap_or(1);
+                let start = eof_clamp_tail_start(sr.total, EOF_CLAMP_TAIL_LINES);
+                let Ok((file2, _)) = open_regular(&path) else {
+                    return ToolOutcome::err(format!("range start {min_s} is past the end of {rel} ({} lines); retry with smaller line numbers", sr.total));
+                };
+                match stream_ranges(file2, &[(start, sr.total)], max_bytes, cancel) {
+                    Ok(sr2) => finish_streamed(sr2, Some(min_s)),
+                    Err(e) => stream_error(e),
+                }
+            }
+            Ok(sr) => finish_streamed(sr, None),
+            Err(e) => stream_error(e),
         };
     }
 
@@ -2694,6 +2588,7 @@ fn read_single_file(root: &Path, args: &Value, caps: OutputCaps, max_bytes: usiz
         out: String::new(),
         cut_at: None,
     };
+    let tail_lines = limit.filter(|&l| l > 0).map_or(EOF_CLAMP_TAIL_LINES, |_| window.limit);
     let (total, read_stamp, read_snapshot, outlined_tail, eof_clamp) = if meta.len() <= MAX_FILE_BYTES {
         let text = match read_all(file) {
             Ok(t) => t,
@@ -2702,15 +2597,12 @@ fn read_single_file(root: &Path, args: &Value, caps: OutputCaps, max_bytes: usiz
         let stamp = (text.len() as u64 <= MAX_FILE_BYTES).then(|| sha256_bytes(text.as_bytes()));
         let all_lines: Vec<&str> = text.lines().collect();
         let total = all_lines.len();
-        let eof_clamped_req = if total > 0 && window.offset > total {
+        let eof_clamped_req = (total > 0 && window.offset > total).then(|| {
             let req = window.offset;
-            let tail_lines = limit.filter(|&l| l > 0).map_or(EOF_CLAMP_TAIL_LINES, |_| window.limit);
-            window.offset = total.saturating_sub(tail_lines).saturating_add(1).max(1);
+            window.offset = eof_clamp_tail_start(total, tail_lines);
             window.limit = tail_lines;
-            Some(req)
-        } else {
-            None
-        };
+            req
+        });
         let symbols = if !asked_for_window && total > default_lines && text.len() > max_bytes {
             scan_structural_symbols(&all_lines)
         } else {
@@ -2725,55 +2617,39 @@ fn read_single_file(root: &Path, args: &Value, caps: OutputCaps, max_bytes: usiz
         let (mut shown_end, mut full) = (0usize, false);
         for (i, &line) in all_lines.iter().enumerate() {
             if !full && i + 1 >= window.offset && i < end_bound {
-                if window.push(i + 1, line, line.len()) {
-                    shown_end = i + 1;
-                } else {
-                    full = true;
-                }
+                if window.push(i + 1, line, line.len()) { shown_end = i + 1; } else { full = true; }
             }
         }
         let byte_capped = window.cut_at.is_some();
         let outlined = use_outline && !byte_capped;
         let outlined_tail = outlined.then(|| build_outline_section(&symbols, OUTLINE_HEAD_LINES, total, max_bytes.saturating_sub(window.out.len())));
         let hit_eof = !byte_capped && !outlined && total <= end_bound;
+        let shown = (shown_end >= window.offset).then_some((window.offset, shown_end));
         let snap = stamp.map(|stamp| ReadSnapshot {
-            path,
-            stamp,
-            lines: bounded_cache_lines(&all_lines, text.len()),
-            shown_spans: if shown_end == 0 { Vec::new() } else { vec![(window.offset, shown_end)] },
-            total_lines: total,
-            hit_eof,
-            byte_capped: byte_capped && max_bytes >= caps.read_bytes(),
-            is_empty: total == 0,
-            outlined_unranged: outlined,
-            is_ranged: false,
-            is_explicit_window: offset.is_some() || limit.is_some(),
+            path, stamp, lines: bounded_cache_lines(&all_lines, text.len()),
+            shown_spans: shown.into_iter().collect(), total_lines: total, hit_eof,
+            byte_capped: byte_capped && max_bytes >= caps.read_bytes(), is_empty: total == 0,
+            outlined_unranged: outlined, is_ranged: false, is_explicit_window: offset.is_some() || limit.is_some(),
             req_window: (!outlined).then_some((window.offset, window.limit)),
         });
-        let eof_clamp = eof_clamped_req.map(|req| (req, window.offset, shown_end.max(window.offset)));
-        (total, stamp, snap, outlined_tail, eof_clamp)
+        (total, stamp, snap, outlined_tail, eof_clamped_req.map(|req| (req, shown)))
     } else if asked_for_window {
         match stream_window(file, &mut window, cancel) {
             Ok(total) if total > 0 && window.offset > total => {
-                let req = window.offset;
-                let tail_lines = limit.filter(|&l| l > 0).map_or(EOF_CLAMP_TAIL_LINES, |_| window.limit);
-                let start = total.saturating_sub(tail_lines).saturating_add(1).max(1);
-                let Ok((file2, _)) = open_regular(&path) else {
-                    return window.finish(rel, total);
-                };
+                let (req, start) = (window.offset, eof_clamp_tail_start(total, tail_lines));
+                let Ok((file2, _)) = open_regular(&path) else { return window.finish(rel, total); };
                 window = ReadWindow { offset: start, limit: tail_lines, max_bytes, out: String::new(), cut_at: None };
                 match stream_window(file2, &mut window, cancel) {
                     Ok(t2) => {
-                        let shown_end = window.cut_at.map_or(t2, |c| c.saturating_sub(1).max(start));
-                        (t2, None, None, None, (t2 > 0 && window.offset <= t2).then_some((req, start, shown_end)))
+                        let shown_end = window.cut_at.map_or(t2, |c| c.saturating_sub(1));
+                        let shown = (shown_end >= start && !window.out.is_empty()).then_some((start, shown_end));
+                        (t2, None, None, None, (t2 > 0 && window.offset <= t2).then_some((req, shown)))
                     }
-                    Err(_) if cancel.is_cancelled() => return ToolOutcome::err("tool cancelled by user"),
-                    Err(e) => return read_error(e),
+                    Err(e) => return stream_error(e),
                 }
             }
             Ok(total) => (total, None, None, None, None),
-            Err(_) if cancel.is_cancelled() => return ToolOutcome::err("tool cancelled by user"),
-            Err(e) => return read_error(e),
+            Err(e) => return stream_error(e),
         }
     } else {
         return ToolOutcome::err(format!("file too large ({} bytes); read a range of lines with offset and limit", meta.len()));
@@ -2782,16 +2658,13 @@ fn read_single_file(root: &Path, args: &Value, caps: OutputCaps, max_bytes: usiz
         window.out.push_str(&tail);
         ToolOutcome::ok(window.out)
     } else if total == 0 {
-        ToolOutcome::ok(match read_stamp {
-            Some(s) => format!("[rev:{}] (empty file)", rev_tag(&s)),
-            None => "(empty file)".into(),
-        })
+        ToolOutcome::ok(empty_file_text(read_stamp))
     } else {
         window.finish(rel, total)
     };
     if outcome.ok {
-        if let Some((req, start, end)) = eof_clamp {
-            outcome.output = format!("{}{}", eof_clamp_header(req, total, start, end), outcome.output);
+        if let Some((req, shown)) = eof_clamp {
+            outcome.output = format!("{}{}", eof_clamp_header(req, total, shown), outcome.output);
         }
         if total > 0 {
             if let Some(s) = read_stamp {
@@ -3042,8 +2915,8 @@ impl ReadWindow {
             return ToolOutcome::err(format!("offset {offset} is past the end of {rel} ({total} lines); retry with a smaller offset"));
         }
         let end = (offset - 1).saturating_add(limit);
-        if let Some(cut) = cut_at {
-            out.push_str(&format!("… output limit reached at line {cut} (file has {total} lines; continue with offset={cut})\n"));
+        if cut_at.is_some() {
+            push_output_limit_trailer(&mut out, cut_at, total);
         } else if total > end {
             out.push_str(&format!("… {} more lines (file has {total} lines; continue with offset={})\n", total - end, end + 1));
         } else if offset > 1 && total > 0 {
@@ -3061,12 +2934,7 @@ fn stream_window(file: std::fs::File, window: &mut ReadWindow, cancel: &CancelTo
         let Some(len) = next_line(&mut reader, &mut kept, keep)? else { return Ok(n) };
         n += 1;
         if keep == 0 { continue; }
-        let line = match std::str::from_utf8(&kept) {
-            Ok(l) => l,
-            Err(e) if e.error_len().is_none() && len > kept.len() => std::str::from_utf8(&kept[..e.valid_up_to()]).unwrap_or_default(),
-            Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-        };
-        window.push(n, line, len);
+        window.push(n, decode_clipped_utf8(&kept, len)?, len);
     }
 }
 
@@ -4698,24 +4566,7 @@ fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelT
             planned.iter().any(|&(ps, pe, _, _)| bs < pe && ps < be)
         };
 
-        let non_empty_ctx = hunk.lines.iter()
-            .filter(|l| matches!(l, PatchHunkLine::Context(s) if !s.trim().is_empty()))
-            .count();
         let bare_codex = hunk.old_start.is_none() && header_ctx.is_none();
-        let is_trailing_append = {
-            let mut saw_add = false;
-            let mut ok = true;
-            for l in &hunk.lines {
-                match l {
-                    PatchHunkLine::Remove(_) => { ok = false; break; }
-                    PatchHunkLine::Add(_) => saw_add = true,
-                    PatchHunkLine::Context(s) if saw_add && !s.trim().is_empty() => { ok = false; break; }
-                    PatchHunkLine::Context(_) => {}
-                }
-            }
-            ok && saw_add
-        };
-
         let mut matched: Option<(usize, usize, String, usize)> = None;
         for mode in [HunkMatchMode::Exact, HunkMatchMode::TrimEnd, HunkMatchMode::TrimBoth, HunkMatchMode::UnicodeNorm] {
             let mut hits = find_hunk_line_matches(&file_lines[..s_end], &old_lines, s0, mode);
@@ -4734,18 +4585,17 @@ fn apply_patch_hunks(rel: &str, old: &str, hunks: &[PatchHunk], cancel: &CancelT
                 continue;
             }
             let chosen = disambiguate_hunk_hits(&hits, hunk.old_start).or_else(|| {
-                if !bare_codex || non_empty_ctx < 2 {
+                if !bare_codex || mode != HunkMatchMode::Exact {
                     return None;
                 }
-                if is_trailing_append {
-                    if let Some(&p) = hits.iter().rfind(|&&p| {
-                        p + old_lines.len() == total_lines
-                            || file_lines[p + old_lines.len()..].iter().all(|l| l.trim().is_empty())
-                    }) {
-                        return Some(p);
-                    }
+                if hunk.end_of_file {
+                    return hits.iter().rev().copied().find(|&p| file_lines[p + old_lines.len()..].iter().all(|l| l.trim().is_empty()));
                 }
-                hits.iter().copied().find(|&p| p >= cursor_line)
+                if h_idx == 0 || cursor_line == 0 {
+                    return None;
+                }
+                let fwd: Vec<usize> = hits.iter().copied().filter(|&p| p >= cursor_line).collect();
+                (fwd.len() == 1).then(|| fwd[0])
             });
             let Some(m_start) = chosen else {
                 let lines_1: Vec<usize> = hits.iter().map(|&p| p + 1).collect();
@@ -6424,51 +6274,52 @@ struct BashDeadline {
 }
 
 fn parse_coreutils_duration(raw: &str) -> Option<u64> {
-    let s = raw.trim().trim_matches(|c| c == '\'' || c == '"');
-    if s.is_empty() {
-        return None;
-    }
-    let (num, mult) = match s.as_bytes().last().copied() {
-        Some(b's' | b'S') => (&s[..s.len() - 1], 1u64),
-        Some(b'm' | b'M') => (&s[..s.len() - 1], 60u64),
-        Some(b'h' | b'H') => (&s[..s.len() - 1], 3_600u64),
-        Some(b'd' | b'D') => (&s[..s.len() - 1], 86_400u64),
-        _ => (s, 1u64),
+    let s = raw.trim().trim_matches(['\'', '"']);
+    let (num, mult) = match s.as_bytes().last().copied()? {
+        b's' | b'S' => (&s[..s.len() - 1], 1.0),
+        b'm' | b'M' => (&s[..s.len() - 1], 60.0),
+        b'h' | b'H' => (&s[..s.len() - 1], 3_600.0),
+        b'd' | b'D' => (&s[..s.len() - 1], 86_400.0),
+        _ => (s, 1.0),
     };
-    if num.is_empty() {
-        return None;
-    }
-    let secs = if let Ok(n) = num.parse::<u64>() {
-        n.saturating_mul(mult)
-    } else {
-        let f = num.parse::<f64>().ok()?;
-        if !f.is_finite() || f <= 0.0 {
-            return None;
-        }
-        let scaled = (f * mult as f64).ceil();
-        if !scaled.is_finite() || scaled <= 0.0 {
-            return None;
-        }
-        scaled.min(u64::MAX as f64) as u64
-    };
-    (secs > 0).then_some(secs)
+    let f = num.parse::<f64>().ok()?;
+    (f.is_finite() && f > 0.0).then(|| (f * mult).ceil().min(u64::MAX as f64) as u64)
 }
 
-/// Extract the largest command-position `timeout <N>` / `gtimeout <N>` duration
-/// (in seconds) from a shell command, ignoring comments and quoted strings.
-fn extract_shell_timeout_secs(command: &str) -> Option<u64> {
-    let (b, mut i, mut tokens) = (command.as_bytes(), 0usize, Vec::new());
+fn shell_tokens(command: &str) -> Vec<&str> {
+    let (b, mut i, mut tokens, mut heredocs) = (command.as_bytes(), 0usize, Vec::new(), Vec::new());
     while i < b.len() {
         match b[i] {
             c if c.is_ascii_whitespace() && c != b'\n' => i += 1,
             b'#' if i == 0 || b[i - 1].is_ascii_whitespace() || b";&|(".contains(&b[i - 1]) => {
                 i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n);
             }
+            _ if b.get(i..i + 2) == Some(b"<<") && b.get(i + 2) != Some(&b'<') => {
+                let (strip, rest) = command[i + 2..].strip_prefix('-').map_or((false, &command[i + 2..]), |r| (true, r));
+                let trimmed = rest.trim_start_matches([' ', '\t']);
+                let end = trimmed.find(|c: char| c.is_ascii_whitespace() || ";|&()<>".contains(c)).unwrap_or(trimmed.len());
+                let delim: String = trimmed[..end].chars().filter(|&c| !matches!(c, '\'' | '"' | '\\')).collect();
+                i = command.len() - trimmed.len() + end;
+                if !delim.is_empty() { heredocs.push((delim, strip)); }
+            }
             _ if matches!(b.get(i..i + 2), Some(b"&&" | b"||" | b";;")) => {
                 tokens.push(&command[i..i + 2]);
                 i += 2;
             }
-            b'\n' | b';' | b'|' | b'&' | b'(' | b')' => {
+            b'\n' => {
+                tokens.push("\n");
+                i += 1;
+                for (delim, strip) in heredocs.drain(..) {
+                    while i < b.len() {
+                        let nl = command[i..].find('\n').map_or(b.len(), |n| i + n);
+                        let mut l = command[i..nl].trim_end_matches('\r');
+                        if strip { l = l.trim_start_matches('\t'); }
+                        i = (nl + 1).min(b.len());
+                        if l == delim { break; }
+                    }
+                }
+            }
+            b';' | b'|' | b'&' | b'(' | b')' => {
                 tokens.push(&command[i..i + 1]);
                 i += 1;
             }
@@ -6480,55 +6331,58 @@ fn extract_shell_timeout_secs(command: &str) -> Option<u64> {
                         c if q != 0 => { if c == q { q = 0; } i += 1; }
                         b'\'' | b'"' => { q = b[i]; i += 1; }
                         b'>' | b'<' if b.get(i + 1) == Some(&b'&') => i += 2,
+                        b'<' if b.get(i + 1) == Some(&b'<') && b.get(i + 2) != Some(&b'<') => break,
                         c if c.is_ascii_whitespace() || b";|&()".contains(&c) => break,
                         _ => i += 1,
                     }
                 }
-                tokens.push(&command[start..i.min(b.len())]);
+                if i > start { tokens.push(&command[start..i.min(b.len())]); }
             }
         }
     }
-    let sep = |t: &str| ["\n", ";", ";;", "&&", "||", "|", "&", "(", ")", "{", "}", "then", "do", "else", "elif", "if", "while", "until", "!"].contains(&t);
-    let wrapper = |t: &str| ["env", "command", "exec", "time", "nice", "nohup", "sudo", "stdbuf"].contains(&t);
+    tokens
+}
+
+/// Extract the largest command-position `timeout <N>` / `gtimeout <N>` duration (seconds).
+fn extract_shell_timeout_secs(command: &str) -> Option<u64> {
+    let tokens = shell_tokens(command);
+    let sep = |t: &str| matches!(t, "\n" | ";" | ";;" | "&&" | "||" | "|" | "&" | "(" | ")" | "{" | "}" | "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!");
     let (mut best, mut at_cmd, mut k) = (None::<u64>, true, 0usize);
     while k < tokens.len() {
         let tok = tokens[k];
-        if sep(tok) {
-            at_cmd = true;
-            k += 1;
-            continue;
-        }
+        if sep(tok) { at_cmd = true; k += 1; continue; }
         if at_cmd {
-            if tok.contains('=') && !tok.starts_with(['-', '\'', '"']) {
-                k += 1;
-                continue;
-            }
-            if wrapper(tok) {
+            if tok.contains('=') && !tok.starts_with(['-', '\'', '"']) { k += 1; continue; }
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            if matches!(base, "env" | "command" | "exec" | "time" | "nice" | "nohup" | "sudo" | "stdbuf") {
                 k += 1;
                 while k < tokens.len() && tokens[k].starts_with('-') && tokens[k] != "--" {
                     let f = tokens[k];
                     k += 1;
-                    if matches!(f, "-n" | "-u" | "-C" | "-o" | "-e" | "-i") && k < tokens.len() && !sep(tokens[k]) {
-                        k += 1;
-                    }
+                    let arg_flag = match base {
+                        "env" => matches!(f, "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" | "-P" | "-a"),
+                        "nice" => matches!(f, "-n" | "--adjustment"),
+                        "stdbuf" => matches!(f, "-i" | "--input" | "-o" | "--output" | "-e" | "--error"),
+                        "sudo" => matches!(f, "-u" | "-g" | "-C" | "-D" | "-p" | "-r" | "-t" | "-T" | "-h" | "-U"),
+                        "exec" => f == "-a",
+                        "time" => matches!(f, "-f" | "-o"),
+                        _ => false,
+                    };
+                    if arg_flag && k < tokens.len() && !sep(tokens[k]) { k += 1; }
                 }
                 if tokens.get(k) == Some(&"--") { k += 1; }
                 continue;
             }
-            let base = tok.rsplit('/').next().unwrap_or(tok);
             if matches!(base, "timeout" | "gtimeout") {
                 let mut j = k + 1;
-                while j < tokens.len() && !sep(tokens[j]) {
-                    let a = tokens[j];
+                while let Some(&a) = tokens.get(j).filter(|&&t| !sep(t)) {
                     if a == "--" { j += 1; break; }
-                    if matches!(a, "-k" | "--kill-after" | "-s" | "--signal") { j += 2; continue; }
-                    if a.starts_with('-') { j += 1; continue; }
-                    break;
+                    if matches!(a, "-k" | "--kill-after" | "-s" | "--signal") { j += 2; }
+                    else if a.starts_with('-') { j += 1; }
+                    else { break; }
                 }
-                if let Some(&dur) = tokens.get(j).filter(|&&t| !sep(t)) {
-                    if let Some(secs) = parse_coreutils_duration(dur) {
-                        best = Some(best.map_or(secs, |cur| cur.max(secs)));
-                    }
+                if let Some(secs) = tokens.get(j).copied().filter(|&t| !sep(t)).and_then(parse_coreutils_duration) {
+                    best = Some(best.map_or(secs, |cur| cur.max(secs)));
                 }
             }
             at_cmd = false;
@@ -6596,37 +6450,7 @@ enum SleepWake {
 /// subshell flags like `-ec`, or `sleep` as a condition turn it off) and
 /// whether `sleep` is the trailing command whose exit status ends the shell.
 fn sleep_wake_policy(command: &str) -> SleepWake {
-    let (b, mut i, mut tokens) = (command.as_bytes(), 0, Vec::new());
-    while i < b.len() {
-        match b[i] {
-            c if c.is_ascii_whitespace() && c != b'\n' => i += 1,
-            b'#' if i == 0 || b[i - 1].is_ascii_whitespace() || b";&|(".contains(&b[i - 1]) => {
-                i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n);
-            }
-            _ if matches!(b.get(i..i + 2), Some(b"&&" | b"||" | b";;")) => {
-                tokens.push(&command[i..i + 2]);
-                i += 2;
-            }
-            b'\n' | b';' | b'|' | b'&' | b'(' | b')' => {
-                tokens.push(&command[i..i + 1]);
-                i += 1;
-            }
-            _ => {
-                let (start, mut q) = (i, 0u8);
-                while i < b.len() {
-                    match b[i] {
-                        b'\\' if q != b'\'' => i += 2,
-                        c if q != 0 => { if c == q { q = 0; } i += 1; }
-                        b'\'' | b'"' => { q = b[i]; i += 1; }
-                        b'>' | b'<' if b.get(i + 1) == Some(&b'&') => i += 2,
-                        c if c.is_ascii_whitespace() || b";|&()".contains(&c) => break,
-                        _ => i += 1,
-                    }
-                }
-                tokens.push(&command[start..i.min(b.len())]);
-            }
-        }
-    }
+    let tokens = shell_tokens(command);
     let sep = |t: &str| ["\n", ";", ";;", "&&", "||", "|", "&", "(", ")", "{", "}", "then", "do", "else"].contains(&t);
     let cond = |t: &str| ["if", "elif", "while", "until", "!"].contains(&t);
     let prefix = |p: &str| sep(p) || cond(p) || p.contains('=') || ["command", "env", "exec", "time"].contains(&p);
@@ -6965,19 +6789,13 @@ async fn append_verify_outcome(
     }
 }
 
-fn command_reads_cmd_logs(command: &str, data_dir: &Path) -> bool {
-    if command.contains(".openmax/cmd-logs") || command.contains("/cmd-logs/") {
-        return true;
-    }
-    let dir = data_dir.join("cmd-logs");
-    let dir_s = dir.to_string_lossy();
-    !dir_s.is_empty() && command.contains(dir_s.as_ref())
-}
-
 async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, cancel: Arc<CancelToken>, background: &SessionBackground) -> ToolOutcome {
     let Some(command) = args["command"].as_str() else { return ToolOutcome::err("missing required argument: command") };
     let deadline = bash_deadline_for(args, Some(command));
-    let full_preview = command_reads_cmd_logs(command, data_dir);
+    let cmd_logs = data_dir.join("cmd-logs");
+    let full_preview = command.contains(".openmax/cmd-logs")
+        || command.contains("/cmd-logs/")
+        || { let s = cmd_logs.to_string_lossy(); !s.is_empty() && command.contains(s.as_ref()) };
     let (result, allow_wake, oom_delta) = run_bash_process(
         data_dir,
         root,
@@ -14952,8 +14770,6 @@ diff --git a/src/doc.txt b/src/doc.txt
             "cmd-logs inspection must skip 1/4 shrink: got {} for cap {cap}",
             log_rendered_body.len()
         );
-        assert!(command_reads_cmd_logs("tail -100 ~/.openmax/cmd-logs/cmd-75.log", &data));
-        assert!(!command_reads_cmd_logs("pytest -q tests/", &data));
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -14991,13 +14807,43 @@ diff --git a/src/doc.txt b/src/doc.txt
     fn codex_bare_hunk_tiebreaks_forward_cursor_and_eof_while_rejecting_single_line_ambiguity() {
         let root = temp_project();
 
-        // 1. Sequential bare-`@@` hunks with >= 2 non-empty context lines resolve forward via cursor.
+        // 1. Duplicate identical blocks with a single h_idx == 0 bare-`@@` hunk are REJECTED (never silently patching block 1).
         let src = "fn one() {\n    let x = 1;\n    do_work();\n    return x;\n}\n\nfn two() {\n    let x = 1;\n    do_work();\n    return x;\n}\n";
         std::fs::write(root.join("src/seq.rs"), src).unwrap();
-        let patch = concat!(
+        let ambig_first = concat!(
             "*** Begin Patch\n",
             "*** Update File: src/seq.rs\n",
             "@@\n",
+            "     let x = 1;\n",
+            "-    do_work();\n",
+            "+    do_first();\n",
+            "     return x;\n",
+            "*** End Patch\n",
+        );
+        let r_ambig = edit_file(&root, &json!({"patch": ambig_first}));
+        assert!(!r_ambig.ok && r_ambig.output.contains("matches 2 times"), "{}", r_ambig.output);
+        assert_eq!(std::fs::read_to_string(root.join("src/seq.rs")).unwrap(), src);
+
+        // Fuzzy TrimBoth bare-`@@` hunk on h_idx == 0 is also REJECTED.
+        let ambig_fuzzy = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/seq.rs\n",
+            "@@\n",
+            "   let x = 1;\n",
+            "-  do_work();\n",
+            "+  do_first();\n",
+            "   return x;\n",
+            "*** End Patch\n",
+        );
+        let r_fuzzy = edit_file(&root, &json!({"patch": ambig_fuzzy}));
+        assert!(!r_fuzzy.ok && r_fuzzy.output.contains("matches 2 times"), "{}", r_fuzzy.output);
+
+        // 2. Sequential multi-hunk where hunk 0 is uniquely anchored and hunk 1 (h_idx > 0) has a unique forward match >= cursor_line succeeds.
+        let seq_patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/seq.rs\n",
+            "@@\n",
+            " fn one() {\n",
             "     let x = 1;\n",
             "-    do_work();\n",
             "+    do_first();\n",
@@ -15009,17 +14855,24 @@ diff --git a/src/doc.txt b/src/doc.txt
             "     return x;\n",
             "*** End Patch\n",
         );
-        let r = edit_file(&root, &json!({"patch": patch}));
-        assert!(r.ok, "{}", r.output);
+        let r_seq = edit_file(&root, &json!({"patch": seq_patch}));
+        assert!(r_seq.ok, "{}", r_seq.output);
         assert_eq!(
             std::fs::read_to_string(root.join("src/seq.rs")).unwrap(),
             "fn one() {\n    let x = 1;\n    do_first();\n    return x;\n}\n\nfn two() {\n    let x = 1;\n    do_second();\n    return x;\n}\n"
         );
 
-        // 2. Bare-`@@` trailing append after repeated closing lines prefers the EOF match.
-        let ts = "describe('a', () => {\n  it('x', () => {\n    expect(1).toBe(1);\n  });\n});\n\ndescribe('b', () => {\n  it('y', () => {\n    expect(2).toBe(2);\n  });\n});\n";
+        // Sequential multi-hunk with TWO forward matches >= cursor_line is REJECTED.
+        let triple = "fn one() {\n    let x = 1;\n    do_work();\n    return x;\n}\nfn two() {\n    let x = 1;\n    do_work();\n    return x;\n}\nfn three() {\n    let x = 1;\n    do_work();\n    return x;\n}\n";
+        std::fs::write(root.join("src/triple.rs"), triple).unwrap();
+        let triple_patch = seq_patch.replace("src/seq.rs", "src/triple.rs");
+        let r_triple = edit_file(&root, &json!({"patch": triple_patch}));
+        assert!(!r_triple.ok && r_triple.output.contains("matches 2 times"), "{}", r_triple.output);
+
+        // 3. Bare-`@@` trailing append WITHOUT `*** End of File` is REJECTED; WITH `*** End of File` succeeds at EOF (even with trailing blank line).
+        let ts = "describe('a', () => {\n  it('x', () => {\n    expect(1).toBe(1);\n  });\n});\n\ndescribe('b', () => {\n  it('y', () => {\n    expect(2).toBe(2);\n  });\n});\n\n";
         std::fs::write(root.join("src/spec.ts"), ts).unwrap();
-        let eof_patch = concat!(
+        let no_eof_patch = concat!(
             "*** Begin Patch\n",
             "*** Update File: src/spec.ts\n",
             "@@\n",
@@ -15029,19 +14882,33 @@ diff --git a/src/doc.txt b/src/doc.txt
             "+describe('c', () => {});\n",
             "*** End Patch\n",
         );
+        let r_no_eof = edit_file(&root, &json!({"patch": no_eof_patch}));
+        assert!(!r_no_eof.ok && r_no_eof.output.contains("matches 2 times"), "{}", r_no_eof.output);
+
+        let eof_patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/spec.ts\n",
+            "@@\n",
+            "   });\n",
+            " });\n",
+            "+\n",
+            "+describe('c', () => {});\n",
+            "*** End of File\n",
+            "*** End Patch\n",
+        );
         let r_eof = edit_file(&root, &json!({"patch": eof_patch}));
         assert!(r_eof.ok, "{}", r_eof.output);
         let got_ts = std::fs::read_to_string(root.join("src/spec.ts")).unwrap();
-        assert!(got_ts.ends_with("  });\n});\n\ndescribe('c', () => {});\n"), "{got_ts}");
+        assert!(got_ts.contains("expect(2).toBe(2);\n  });\n});\n\ndescribe('c', () => {});\n"), "{got_ts}");
         assert!(!got_ts.contains("expect(1).toBe(1);\n  });\n});\n\ndescribe('c'"), "must append at EOF, not first block:\n{got_ts}");
 
-        // 3. Single-line bare-`@@` append (only 1 non-empty context line) is STILL rejected as ambiguous.
+        // 4. Single-line bare-`@@` append (only 1 non-empty context line) is STILL rejected as ambiguous.
         std::fs::write(root.join("src/single.rs"), "fn a() {\n}\n\nfn b() {\n}\n").unwrap();
         let single_ambig = "*** Begin Patch\n*** Update File: src/single.rs\n@@\n }\n+fn c() {}\n*** End Patch\n";
         let r_single = edit_file(&root, &json!({"patch": single_ambig}));
         assert!(!r_single.ok && r_single.output.contains("matches 2 times"), "{}", r_single.output);
 
-        // 4. Wrapped-backwards ambiguity (both hits < cursor_line) is STILL rejected.
+        // 5. Wrapped-backwards ambiguity (both hits < cursor_line) is STILL rejected.
         let wrap_src = "fn a() {\n    let k = 1;\n    run();\n    done();\n}\nfn b() {\n    let k = 1;\n    run();\n    done();\n}\nfn tail() {\n    end_marker();\n}\n";
         std::fs::write(root.join("src/wrap.rs"), wrap_src).unwrap();
         let wrap_patch = concat!(
@@ -15112,6 +14979,39 @@ diff --git a/src/doc.txt b/src/doc.txt
             clamped_def.output
         );
 
+        // 3. File whose content mentions "[EOF clamp:" (like tools.rs itself) is NOT misclassified as clamped.
+        let mention_body: String = (1..=80)
+            .map(|i| if i == 10 { "let s = \"[EOF clamp: fake]\";\n".into() } else { format!("code line {i:03}\n") })
+            .collect();
+        std::fs::write(root.join("src/mention.rs"), &mention_body).unwrap();
+        let mention_args = json!({"path": "src/mention.rs"});
+        let mut m1 = read_file(&root, &mention_args);
+        cache.observe("read_file", &mention_args, &mut m1, false);
+        let mut m2 = read_file(&root, &mention_args);
+        cache.observe("read_file", &mention_args, &mut m2, false);
+        assert!(m2.output.starts_with(UNCHANGED_READ_PREFIX), "content mentioning [EOF clamp: must still dedup: {}", m2.output);
+
+        // 4. EOF-clamped read where line 1 exceeds max_bytes emits 0-line message, NEVER "showing lines S-S".
+        let wide_line = format!("{}\n", "z".repeat(400));
+        std::fs::write(root.join("src/wide.txt"), wide_line.repeat(5)).unwrap();
+        let tiny_caps = OutputCaps::default();
+        let empty_off = read_single_file(&root, &json!({"path": "src/wide.txt", "offset": 99}), tiny_caps, 32, ReadImageLimits::single(), &CancelToken::default());
+        assert!(
+            empty_off.ok
+                && empty_off.output.contains("[EOF clamp: requested line 99 > 5 total lines; 0 lines fit within output limit]\n")
+                && !empty_off.output.contains("showing lines"),
+            "{}",
+            empty_off.output
+        );
+        let empty_rng = read_single_file(&root, &json!({"path": "src/wide.txt", "ranges": [99, 120]}), tiny_caps, 32, ReadImageLimits::single(), &CancelToken::default());
+        assert!(
+            empty_rng.ok
+                && empty_rng.output.contains("[EOF clamp: requested line 99 > 5 total lines; 0 lines fit within output limit]\n")
+                && !empty_rng.output.contains("showing lines"),
+            "{}",
+            empty_rng.output
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -15127,14 +15027,23 @@ diff --git a/src/doc.txt b/src/doc.txt
         assert_eq!(dl(json!({"command": "timeout 150 pytest"})), (160, None));
         assert_eq!(dl(json!({"command": "timeout -k 5 --signal=KILL 200 ./sim"})), (210, None));
         assert_eq!(dl(json!({"command": "timeout 5m ./sim"})), (310, None));
+        assert_eq!(dl(json!({"command": "timeout 2.5m ./sim"})), (160, None));
         assert_eq!(dl(json!({"command": "timeout 900 ./huge"})), (BASH_MAX_TIMEOUT_SECS, None));
         assert_eq!(dl(json!({"command": "cd sub && FOO=1 /usr/bin/gtimeout --preserve-status 240 ./run"})), (250, None));
+        // Wrapper flags: `env -i` and `sudo -n` are boolean flags, while `stdbuf -i 0` and `env -u K` consume args.
+        assert_eq!(dl(json!({"command": "env -i timeout 240 ./run"})), (250, None));
+        assert_eq!(dl(json!({"command": "/usr/bin/env -i -u HOME FOO=1 timeout 240 ./run"})), (250, None));
+        assert_eq!(dl(json!({"command": "stdbuf -i 0 -o L timeout 240 ./run"})), (250, None));
+        assert_eq!(dl(json!({"command": "sudo -n -u root timeout 240 ./run"})), (250, None));
         // Explicit smaller timeout_secs is always respected.
         assert_eq!(dl(json!({"command": "timeout 570 ./flat", "timeout_secs": 30})), (30, None));
-        // Quoted strings, comments, and flags do NOT trigger shell timeout auto-bump.
+        // Quoted strings, comments, heredoc bodies, and flags do NOT trigger shell timeout auto-bump.
         assert_eq!(dl(json!({"command": "echo 'timeout 570'"})), (120, None));
         assert_eq!(dl(json!({"command": "# timeout 570\necho hi"})), (120, None));
         assert_eq!(dl(json!({"command": "curl --connect-timeout 300 https://example.com"})), (120, None));
+        assert_eq!(dl(json!({"command": "cat <<EOF\ntimeout 570 ./fake\nEOF\necho ok"})), (120, None));
+        assert_eq!(dl(json!({"command": "cat <<- 'EOF'\n\ttimeout 570 ./fake\n\tEOF"})), (120, None));
+        assert_eq!(dl(json!({"command": "cat <<'EOF' > s.sh\ntimeout 570 ./fake\nEOF\ntimeout 200 ./real"})), (210, None));
     }
 
     #[test]
@@ -15166,7 +15075,7 @@ diff --git a/src/doc.txt b/src/doc.txt
         assert!(r_after2.output.contains("180 EDITED ROW 180\n"), "{}", r_after2.output);
         assert!(r_after2.output.contains("[lines 193-250 unchanged]\n"), "{}", r_after2.output);
 
-        // 2. Edit #3 -> partial wide read (lines 1..100, >60L) -> Edit #4 -> full read still diff-collapses!
+        // 2. Edit #3 -> partial wide read (lines 1..100, >60L) -> Edit #4 -> full read collapses already-seen 1..100 AND untouched 101..197!
         let mut e3 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 060\n", "new_string": "EDITED ROW 060\n"}));
         assert!(e3.ok);
         cache.observe("edit_file", &json!({"path": "docs/multi_edit.txt"}), &mut e3, true);
@@ -15184,10 +15093,79 @@ diff --git a/src/doc.txt b/src/doc.txt
         cache.observe("read_file", &full, &mut r_after4, false);
         assert!(
             r_after4.output.contains("210 EDITED ROW 210\n")
-                && r_after4.output.contains("[lines 73-197 unchanged]\n")
+                && r_after4.output.contains("[lines 1-197 unchanged]\n")
                 && !r_after4.output.contains("120 stable row number 120\n"),
             "post_edit_base must survive partial read + consecutive edit: {}",
             r_after4.output
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_cache_shows_reverted_line_after_partial_read_and_clears_base_on_file_shrink() {
+        let root = temp_project();
+        let path = root.join("docs/revert_shrink.txt");
+        let v0: String = (1..=250).map(|i| format!("stable row number {i:03}\n")).collect();
+        std::fs::write(&path, &v0).unwrap();
+        let mut cache = ReadCache::new(&root);
+        let full = json!({"path": "docs/revert_shrink.txt"});
+        let partial = json!({"path": "docs/revert_shrink.txt", "offset": 1, "limit": 100});
+
+        // (a) Read 250L V0 -> edit L40 V1 -> partial read 1..100 V1 -> revert L40 back to V0 -> read 1..100 MUST show L40 reverted!
+        let mut r0 = read_file(&root, &full);
+        cache.observe("read_file", &full, &mut r0, false);
+
+        let mut e_v1 = edit_file(&root, &json!({"path": "docs/revert_shrink.txt", "old_string": "stable row number 040\n", "new_string": "TEMP EDIT 040\n"}));
+        assert!(e_v1.ok);
+        cache.observe("edit_file", &json!({"path": "docs/revert_shrink.txt"}), &mut e_v1, true);
+
+        let mut r_p1 = read_file(&root, &partial);
+        cache.observe("read_file", &partial, &mut r_p1, false);
+        assert!(r_p1.output.contains("40 TEMP EDIT 040\n"), "{}", r_p1.output);
+
+        // Revert via edit_file (mark_edited) -> read 1..100 must show L40 reverted, NEVER [lines 1-100 unchanged].
+        let mut e_rev = edit_file(&root, &json!({"path": "docs/revert_shrink.txt", "old_string": "TEMP EDIT 040\n", "new_string": "stable row number 040\n"}));
+        assert!(e_rev.ok);
+        cache.observe("edit_file", &json!({"path": "docs/revert_shrink.txt"}), &mut e_rev, true);
+
+        let mut r_rev = read_file(&root, &partial);
+        cache.observe("read_file", &partial, &mut r_rev, false);
+        assert!(
+            r_rev.output.contains("40 stable row number 040\n") && !r_rev.output.contains("[lines 1-100 unchanged]"),
+            "reverted L40 must be shown after partial read + edit_file revert: {}",
+            r_rev.output
+        );
+
+        // Also test external revert (no mark_edited): edit L40 -> partial read 1..100 -> fs::write back to V0 -> read 1..100.
+        let mut e_v2 = edit_file(&root, &json!({"path": "docs/revert_shrink.txt", "old_string": "stable row number 040\n", "new_string": "TEMP EDIT TWO 040\n"}));
+        assert!(e_v2.ok);
+        cache.observe("edit_file", &json!({"path": "docs/revert_shrink.txt"}), &mut e_v2, true);
+        let mut r_p2 = read_file(&root, &partial);
+        cache.observe("read_file", &partial, &mut r_p2, false);
+        assert!(r_p2.output.contains("40 TEMP EDIT TWO 040\n"), "{}", r_p2.output);
+        std::fs::write(&path, &v0).unwrap();
+        let mut r_ext_rev = read_file(&root, &partial);
+        cache.observe("read_file", &partial, &mut r_ext_rev, false);
+        assert!(
+            r_ext_rev.output.contains("40 stable row number 040\n") && !r_ext_rev.output.contains("[lines 1-100 unchanged]"),
+            "reverted L40 must be shown after partial read + external revert: {}",
+            r_ext_rev.output
+        );
+
+        // (b) Read 250L V0 -> delete 50 lines (200L V1) -> full read 1..200 clears post_edit_bases (no permanent pin).
+        let mut r_full_v0 = read_file(&root, &full);
+        cache.observe("read_file", &full, &mut r_full_v0, false);
+        let canon = path.canonicalize().unwrap();
+        let v_shrunk: String = (1..=200).map(|i| format!("stable row number {i:03}\n")).collect();
+        std::fs::write(&path, &v_shrunk).unwrap();
+        cache.mark_edited(&canon);
+        assert!(!cache.entries[&canon].post_edit_bases.is_empty());
+        let mut r_shrunk = read_file(&root, &full);
+        cache.observe("read_file", &full, &mut r_shrunk, false);
+        assert!(
+            cache.entries[&canon].post_edit_bases.is_empty(),
+            "full read 1..200 of shrunk file must clear post_edit_bases"
         );
 
         let _ = std::fs::remove_dir_all(root);

@@ -779,21 +779,34 @@ fn compact_diff_preview(patch: &str) -> String {
     cap_lines_and_bytes(&ls.join("\n"), 48, 1_800)
 }
 async fn git_workspace_summary(root: &Path) -> Option<(String, Option<String>)> {
-    async fn run(root: &Path, args: &str) -> Option<String> {
+    async fn run(root: &Path, args: &str, cap: u64, dur: Duration) -> Option<String> {
+        use tokio::io::AsyncReadExt as _;
         let a: Vec<&str> = args.split(' ').collect();
         let mut cmd = tokio::process::Command::from(git_cmd(root, &a));
-        let o = cmd.kill_on_drop(true).output().await.ok()?;
-        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+        let mut child = cmd.stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().ok()?;
+        let mut out = child.stdout.take()?.take(cap);
+        let buf = tokio::time::timeout(dur, async move {
+            let mut buf = Vec::new();
+            out.read_to_end(&mut buf).await.ok()?;
+            drop(out);
+            if buf.len() as u64 >= cap {
+                let _ = child.kill().await;
+                return Some(buf);
+            }
+            child.wait().await.ok()?.success().then_some(buf)
+        })
+        .await
+        .ok()??;
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
-    let st_a = "status --short --untracked-files=normal";
-    let df_a = "diff --no-color --no-ext-diff --ignore-submodules --stat -p -U0";
-    let fut = async { tokio::join!(run(root, st_a), run(root, df_a)) };
-    let (st, df) = tokio::time::timeout(PROJECTION_TIMEOUT, fut).await.ok()?;
+    let (st, stat, patch) = tokio::join!(
+        run(root, "status --short --untracked-files=normal", 65_536, PROJECTION_TIMEOUT),
+        run(root, "diff --no-color --no-ext-diff --ignore-submodules --stat", 65_536, PROJECTION_TIMEOUT),
+        run(root, "diff --no-color --no-ext-diff --ignore-submodules -p -U0", 262_144, Duration::from_millis(300)),
+    );
     let s = cap_lines_and_bytes(&st?, 14, 450);
-    let df = df.as_deref().unwrap_or("");
-    let (stat, patch) = df.find("\ndiff --git ").map_or((df, ""), |i| df.split_at(i + 1));
-    let d = cap_lines_and_bytes(stat, 14, 550);
-    let p = compact_diff_preview(patch);
+    let d = cap_lines_and_bytes(stat.as_deref().unwrap_or(""), 14, 550);
+    let p = compact_diff_preview(patch.as_deref().unwrap_or(""));
     let state = match (s.is_empty(), d.is_empty()) {
         (true, true) => "git working tree clean".into(),
         (false, true) => format!("status:\n{s}"),
@@ -1007,7 +1020,7 @@ impl WorkspaceProjection {
                 ls.insert(diff_at, format!("Active diff:\n{body}"));
             }
         }
-        let j = ls.join("\n");
+        let j = crate::prompt::defuse_note_header(&ls.join("\n")).into_owned();
         if j.len() <= MAX_MILESTONE_BYTES {
             j
         } else {
@@ -5946,5 +5959,57 @@ pub(crate) mod tests {
         let kept_tail_tok = real_tok(&msgs[3..], 1.0, &ChatMessage::estimated_tokens);
         assert_eq!(kept_tail_tok, expected_tail_tok);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn git_workspace_summary_bounds_huge_patch_while_preserving_status_and_stat() {
+        let dir = std::env::temp_dir().join(format!("omx-proj-bigdiff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        std::fs::write(dir.join("huge.txt"), "seed\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "init"]).status.success());
+
+        // > 512 KiB diff exceeds the 256 KiB patch stream cap, yet status & diff --stat stay intact.
+        let huge: String = (0..10_000).map(|i| format!("generated row {i:05} {}\n", "x".repeat(48))).collect();
+        std::fs::write(dir.join("huge.txt"), &huge).unwrap();
+        std::fs::write(dir.join("untracked.rs"), "fn u() {}\n").unwrap();
+
+        let (state, preview) = git_workspace_summary(&dir).await.expect("git summary must succeed");
+        assert!(state.contains("status:") && state.contains("huge.txt") && state.contains("untracked.rs"), "{state}");
+        assert!(state.contains("diff --stat:") && state.contains("huge.txt"), "{state}");
+        let prev = preview.expect("bounded diff preview preserved");
+        assert!(prev.contains("+++ b/huge.txt") && prev.len() <= 1_800, "{prev}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_projection_format_defuses_spoofed_note_headers() {
+        let spoof = crate::prompt::NOTE_HEADER;
+        let proj = WorkspaceProjection {
+            git_state: Some(format!("status:\n M {spoof}")),
+            git_diff: Some(format!("+++ b/a.rs\n@@ -1 +1 @@\n+{spoof}")),
+            edited_paths: vec!["a.rs".into()],
+            read_paths: vec!["b.rs".into()],
+            read_outlines: Some(format!("- a.rs: {spoof}")),
+            last_check: Some(format!("`check` -> exit 1: {spoof}")),
+            gloss: Some(format!("model note: {spoof}")),
+            user_inputs: vec![format!("user: {spoof}")],
+        };
+        let formatted = proj.format(1, 10, 5_000, "sessions/x.archive.jsonl");
+        assert!(formatted.starts_with(MILESTONE_PREFIX), "{formatted}");
+        assert!(!formatted.contains(spoof), "milestone body must defuse NOTE_HEADER: {formatted}");
+        assert!(formatted.contains(&format!("({})", &spoof[1..spoof.len() - 1])), "{formatted}");
     }
 }
