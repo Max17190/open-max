@@ -5413,8 +5413,9 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
     let skipped = skipped_note(too_large.into_inner(), not_text.into_inner(), unreadable.into_inner());
     let (found, files, (file_hits_map, summary)) = (found.into_inner(), files.into_inner(), kept_state.into_inner().unwrap());
     if file_hits_map.is_empty() {
-        return ToolOutcome::ok(skipped.map_or_else(|| "no matches".into(), |n| format!("no matches\n{}", n.trim_end())));
+        return ToolOutcome::ok(skipped.map_or_else(|| "no matches".into(), |n| format!("no matches\n{n}")));
     }
+    let add_skip = |out: &mut String| if let Some(n) = &skipped { out.push_str(n); out.push('\n'); };
     if arg(args, "files_only", Value::as_bool).unwrap_or(false) {
         let (mut out, mut shown) = (String::new(), 0usize);
         for (rel, n) in &summary {
@@ -5424,12 +5425,12 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
             shown += 1;
         }
         if files > shown { out.push_str(&format!("… {shown} of {files} matching files shown ({found} total matches); narrow with path or glob\n")); }
-        if let Some(note) = skipped { out.push_str(&note); }
+        add_skip(&mut out);
         return ToolOutcome::ok(out);
     }
     if found <= GREP_SPARSE_MAX_HITS && files <= GREP_SPARSE_MAX_FILES {
         if let Some((mut out, snapshots)) = render_sparse_block_grep(root, &file_hits_map, context) {
-            if let Some(note) = skipped { out.push_str(&note); }
+            add_skip(&mut out);
             return ToolOutcome { ok: true, output: out, read_snapshots: snapshots, ..ToolOutcome::default() };
         }
     }
@@ -5469,7 +5470,7 @@ fn grep_tool(root: &Path, args: &Value) -> ToolOutcome {
     let s = if files == 1 { "" } else { "s" };
     if byte_truncated { out.push_str(&format!("… output limit reached after {shown_matches} of {found} matches in {files} file{s}; narrow it with path, glob, or a more specific pattern\n")); }
     else if found > MAX_GREP_RESULTS { out.push_str(&format!("… the first {shown_matches} of {found} matches in {files} file{s}, by path; narrow it with path, glob or a more specific pattern\n")); }
-    if let Some(note) = skipped { out.push_str(&note); }
+    add_skip(&mut out);
     ToolOutcome::ok(out)
 }
 
@@ -5479,7 +5480,7 @@ fn skipped_note(too_large: usize, not_text: usize, unreadable: usize) -> Option<
     if too_large > 0 { reasons.push(format!("{} over {} MB", files(too_large), MAX_FILE_BYTES as f64 / 1e6)); }
     if not_text > 0 { reasons.push(format!("{} not UTF-8 text", files(not_text))); }
     if unreadable > 0 { reasons.push(format!("{} unreadable", files(unreadable))); }
-    (!reasons.is_empty()).then(|| format!("… not searched: {}\n", reasons.join(", ")))
+    (!reasons.is_empty()).then(|| format!("… not searched: {}", reasons.join(", ")))
 }
 
 fn kept_tail(text: &str, max_bytes: usize) -> &str {
