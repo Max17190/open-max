@@ -347,72 +347,69 @@ def _run_with_timeout(
     )
 
 
-_KILL_NON_PID1_SCRIPT = r'''
-self=$$
-i=0
-while [ "$i" -lt 20 ]; do
-  found=0
-  for p in /proc/[0-9]*; do
-    pid=${p#/proc/}
-    [ "$pid" = "1" ] && continue
-    [ "$pid" = "$self" ] && continue
-    [ -r "$p/status" ] || continue
-    state=""
-    while IFS= read -r line; do
-      case "$line" in
-        State:*) state=$line; break ;;
-      esac
-    done < "$p/status" 2>/dev/null || continue
-    case "$state" in
-      *"Z ("*|*"X ("*) continue ;;
-    esac
-    kill -STOP "$pid" 2>/dev/null || true
-    found=1
-  done
-  for p in /proc/[0-9]*; do
-    pid=${p#/proc/}
-    [ "$pid" = "1" ] && continue
-    [ "$pid" = "$self" ] && continue
-    [ -r "$p/status" ] || continue
-    state=""
-    while IFS= read -r line; do
-      case "$line" in
-        State:*) state=$line; break ;;
-      esac
-    done < "$p/status" 2>/dev/null || continue
-    case "$state" in
-      *"Z ("*|*"X ("*) continue ;;
-    esac
-    kill -9 "$pid" 2>/dev/null || true
-  done
-  [ "$found" -eq 0 ] && exit 0
-  i=$((i + 1))
-  sleep 0.05 2>/dev/null || sleep 1
-done
-exit 1
-'''
-
-
-def _terminate_container_processes(container: str) -> None:
-    """SIGSTOP+SIGKILL every live non-PID-1 process inside `container` before grading."""
+def _count_container_processes(container: str) -> int:
+    """Count live processes in `container` from the host via `docker top` (no in-container exec)."""
     proc = subprocess.run(
-        ["docker", "exec", "-u", "0", container, "sh", "-c", _KILL_NON_PID1_SCRIPT],
+        ["docker", "top", container, "-o", "pid"],
         capture_output=True,
         text=True,
         check=False,
     )
     if proc.returncode != 0:
-        # Fallback without `-u 0` for restricted runtimes; still fail closed if processes survive.
         proc = subprocess.run(
-            ["docker", "exec", container, "sh", "-c", _KILL_NON_PID1_SCRIPT],
+            ["docker", "top", container],
             capture_output=True,
             text=True,
             check=False,
         )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"failed to terminate all non-PID-1 processes in {container} before grading: "
+            f"failed to inspect running processes in {container}: "
             f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return max(0, len(lines) - 1)
+
+
+def _terminate_container_processes(container: str) -> None:
+    """Atomically SIGKILL the container PID namespace and restart ONLY PID 1 before grading.
+
+    `docker stop -t 0` sends SIGKILL to the entire container cgroup/PID namespace at the kernel
+    level while preserving the writable overlayfs layer (workspace + /tmp). `docker start` then
+    restarts only PID 1 cleanly, and host-side `docker top` confirms zero non-PID-1 processes.
+    """
+    stop_proc = subprocess.run(
+        ["docker", "stop", "-t", "0", container],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if stop_proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to stop container {container} before grading: "
+            f"{(stop_proc.stderr or stop_proc.stdout).strip()}"
+        )
+    start_proc = subprocess.run(
+        ["docker", "start", container],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if start_proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to restart container {container} before grading: "
+            f"{(start_proc.stderr or start_proc.stdout).strip()}"
+        )
+    _wait_container_running(container)
+    deadline = time.monotonic() + 2.0
+    proc_count = _count_container_processes(container)
+    while proc_count == 0 and time.monotonic() < deadline:
+        time.sleep(0.05)
+        proc_count = _count_container_processes(container)
+    if proc_count != 1:
+        raise RuntimeError(
+            f"expected exactly 1 process (PID 1) in {container} after kernel-level restart, "
+            f"found {proc_count}"
         )
 
 
@@ -627,7 +624,7 @@ def _run_single_trial(
         for host_p, container_p, ro in invocation.mounts:
             mode = "ro" if ro else "rw"
             agent_cmd.extend(["-v", f"{host_p}:{container_p}:{mode}"])
-        agent_cmd.extend([image, "sh", "-c", "exec sleep 8640000"])
+        agent_cmd.extend([image, "sleep", "8640000"])
 
         proc = subprocess.run(agent_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -667,9 +664,10 @@ def _run_single_trial(
             timeout_secs=effective_timeout,
             stop_event=registry.stop_event,
         )
-        # Unconditionally terminate ALL non-PID-1 processes (including detached background code)
-        # before revoking token or copying hidden /tests into the container.
-        _terminate_container_processes(agent_name)
+
+        # 5. STRICTLY revoke trial token immediately on agent exit/timeout BEFORE teardown or /tests copy.
+        ledger_summary = meter.revoke_trial(trial_id)
+        token_revoked_at = float(ledger_summary.get("revoked_at") or time.time())
 
         (trial_dir / "agent.stdout.log").write_text(
             _scrub_text(agent_stdout, secrets_to_mask), encoding="utf-8"
@@ -678,11 +676,10 @@ def _run_single_trial(
             _scrub_text(agent_stderr, secrets_to_mask), encoding="utf-8"
         )
 
-        # 5. STRICTLY revoke trial token BEFORE copying tests/ and grading.
-        ledger_summary = meter.revoke_trial(trial_id)
-        token_revoked_at = float(ledger_summary.get("revoked_at") or time.time())
-
-        # 6. Clear /tests and /logs/verifier, copy tests/ or verify.sh AFTER revocation, and grade.
+        # 6. Atomically kill the entire agent PID namespace (`docker stop -t 0`) and restart ONLY
+        #    PID 1 (`docker start`) while `relay_name` stays running, then wipe /tests and
+        #    /logs/verifier before copying hidden tests and grading.
+        _terminate_container_processes(agent_name)
         _prepare_verifier_dirs(agent_name)
         tests_copied_at = time.time()
         if task.fmt == "harbor" and task.tests_dir is not None:

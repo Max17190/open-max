@@ -8,6 +8,7 @@ import hmac
 import http.client
 import http.server
 import json
+import math
 from pathlib import Path
 import re
 import secrets
@@ -223,6 +224,7 @@ class SseUsageTracker:
         self._buf = bytearray()
         self.usage = TokenUsage()
         self.saw_usage = False
+        self.saw_final_usage = False
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
@@ -262,6 +264,7 @@ class SseUsageTracker:
             if parsed is not None:
                 self.usage = parsed
                 self.saw_usage = True
+                self.saw_final_usage = True
         return self.usage
 
     def _process_sse_event(self, raw_event: bytes) -> None:
@@ -290,17 +293,20 @@ class SseUsageTracker:
                     if parsed is not None:
                         self.usage = parsed
                         self.saw_usage = True
+                        self.saw_final_usage = True
             elif "usage" in obj and isinstance(obj["usage"], dict):
                 parsed = parse_usage_object(obj["usage"], "responses")
                 if parsed is not None:
                     self.usage = parsed
                     self.saw_usage = True
+                    self.saw_final_usage = True
         elif self.wire_api == "chat":
             if isinstance(obj.get("usage"), dict):
                 parsed = parse_usage_object(obj["usage"], "chat")
                 if parsed is not None:
                     self.usage = parsed
                     self.saw_usage = True
+                    self.saw_final_usage = True
         elif self.wire_api == "anthropic":
             ev_type = obj.get("type")
             if ev_type == "message_start":
@@ -326,6 +332,7 @@ class SseUsageTracker:
                             delta_usage.get("cache_creation_input_tokens")
                         )
                     self.saw_usage = True
+                    self.saw_final_usage = True
 
 
 def _build_upstream_path(upstream_base_path: str, trial_subpath: str) -> str:
@@ -395,23 +402,60 @@ class TrialLedger:
         }
 
 
+DEFAULT_RESERVE_OUTPUT_TOKENS = 16_384
+
+
 def _estimate_request_reserve_usd(
     body_obj: Any,
     raw_body: bytes,
     price: Optional[ModelPrice],
 ) -> float:
-    """Conservative in-flight spend reservation estimate from prompt size and max output tokens."""
+    """Conservative in-flight spend reservation estimate from prompt size and output bound."""
     if price is None:
         return 0.0
-    est_input = max(1, len(raw_body) // 3)
-    est_output = 4096
+    est_input = max(1, math.ceil(len(raw_body) / 3))
+    est_output = DEFAULT_RESERVE_OUTPUT_TOKENS
     if isinstance(body_obj, dict):
-        for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"):
-            val = _as_int(body_obj.get(key))
-            if val > 0:
-                est_output = val
-                break
+        positive_caps = [
+            val
+            for key in ("max_output_tokens", "max_completion_tokens", "max_tokens")
+            if (val := _as_int(body_obj.get(key))) > 0
+        ]
+        if positive_caps:
+            est_output = max(positive_caps)
     return compute_cost_usd(price, est_input, 0, est_output)
+
+
+def _estimate_fallback_usage(request_bytes: int, response_bytes: int) -> TokenUsage:
+    """Conservative token fallback when usage telemetry is absent on disconnect or upstream error."""
+    est_input = max(1, math.ceil(max(0, request_bytes) / 4))
+    est_output = math.ceil(max(0, response_bytes) / 4) if response_bytes > 0 else 0
+    return TokenUsage(
+        uncached_input_tokens=est_input,
+        output_tokens=est_output,
+    )
+
+
+def _resolve_partial_usage(
+    tracker: Optional[SseUsageTracker],
+    request_bytes: int,
+    response_bytes: int,
+    *,
+    require_response_bytes: bool,
+    status_2xx: bool,
+    estimate_source: str,
+) -> Tuple[TokenUsage, bool, Optional[str]]:
+    """Resolve billed usage after client disconnect or upstream error without dropping cost."""
+    usage = tracker.finish() if tracker is not None else TokenUsage()
+    if tracker is not None and tracker.saw_final_usage:
+        return usage, False, None
+    if tracker is not None and tracker.saw_usage:
+        est_out = math.ceil(max(0, response_bytes) / 4) if response_bytes > 0 else 0
+        usage.output_tokens = max(usage.output_tokens, est_out)
+        return usage, True, estimate_source
+    if status_2xx and (response_bytes > 0 or not require_response_bytes):
+        return _estimate_fallback_usage(request_bytes, response_bytes), True, estimate_source
+    return usage, False, None
 
 
 class MeterProxy:
@@ -430,7 +474,7 @@ class MeterProxy:
         bind_port: int = 0,
         upstream_timeout_secs: float = 300.0,
         require_price: bool = False,
-        disconnect_drain_secs: float = 2.0,
+        disconnect_drain_secs: float = 5.0,
     ) -> None:
         parsed = urllib.parse.urlsplit(upstream_base_url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -465,6 +509,7 @@ class MeterProxy:
         self._seq = 0
         self._total_cost_usd = 0.0
         self._reserved_usd = 0.0
+        self._active_reservations = 0
         self._trials: Dict[str, TrialLedger] = {}
         self._known_secrets: List[str] = [self.admin_token]
         if self._upstream_api_key:
@@ -738,18 +783,24 @@ class MeterProxy:
         resp: http.client.HTTPResponse,
         tracker: SseUsageTracker,
     ) -> int:
-        """Briefly drain remaining upstream SSE bytes on client disconnect so usage is preserved."""
+        """Drain remaining upstream SSE bytes on client disconnect so trailing usage is captured."""
         drained = 0
-        max_bytes = 4 * 1024 * 1024
+        max_bytes = 8 * 1024 * 1024
         deadline = time.monotonic() + self.disconnect_drain_secs
-        try:
-            if conn.sock is not None:
-                conn.sock.settimeout(min(0.5, self.disconnect_drain_secs))
-        except Exception:
-            pass
-        while time.monotonic() < deadline and drained < max_bytes:
+        raw_fp = getattr(resp, "fp", None)
+        raw_io = getattr(raw_fp, "raw", None)
+        sock = conn.sock or getattr(raw_io, "_sock", None)
+        while drained < max_bytes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            if sock is not None:
+                try:
+                    sock.settimeout(max(0.05, remaining))
+                except Exception:
+                    pass
             try:
-                chunk = resp.readline()
+                chunk = resp.readline(min(65536, max_bytes - drained))
             except Exception:
                 break
             if not chunk:
@@ -757,6 +808,15 @@ class MeterProxy:
             drained += len(chunk)
             tracker.feed(chunk)
         return drained
+
+    def _release_reservation_locked(self, amount: float) -> None:
+        if amount <= 0.0:
+            return
+        self._active_reservations = max(0, self._active_reservations - 1)
+        if self._active_reservations == 0:
+            self._reserved_usd = 0.0
+        else:
+            self._reserved_usd = max(0.0, self._reserved_usd - amount)
 
     def _record_request(
         self,
@@ -777,6 +837,7 @@ class MeterProxy:
         error_type: Optional[str],
         count_as_post_exit: bool = False,
         usage_missing: bool = False,
+        cost_source_override: Optional[str] = None,
         release_reservation_usd: float = 0.0,
     ) -> None:
         price = self._resolve_request_price(meta.get("model"))
@@ -787,7 +848,9 @@ class MeterProxy:
             usage.output_tokens,
             usage.cache_write_tokens,
         )
-        if usage_missing:
+        if cost_source_override is not None:
+            cost_source = cost_source_override if price is not None else "unpriced"
+        elif usage_missing:
             cost_source = "usage_missing"
         elif price is not None:
             cost_source = price.source
@@ -797,8 +860,7 @@ class MeterProxy:
         with self._lock:
             self._seq += 1
             seq = self._seq
-            if release_reservation_usd > 0.0:
-                self._reserved_usd = max(0.0, self._reserved_usd - release_reservation_usd)
+            self._release_reservation_locked(release_reservation_usd)
             self._total_cost_usd += cost
             cum_cost = self._total_cost_usd
             ledger = self._trials.get(trial_id)
@@ -897,15 +959,13 @@ class MeterProxy:
                     est_usd = _estimate_request_reserve_usd(body_obj, raw_body, req_price)
                     committed = self._total_cost_usd + self._reserved_usd
                     if committed >= self.cap_usd or (
-                        self._reserved_usd > 0.0
-                        and est_usd > 0.0
-                        and committed + est_usd > self.cap_usd
+                        committed > 0.0 and committed + est_usd > self.cap_usd
                     ):
                         over_cap = True
-                    else:
-                        remaining = self.cap_usd - committed
-                        reserve_usd = min(remaining, est_usd) if est_usd > 0.0 else 0.0
+                    elif est_usd > 0.0:
+                        reserve_usd = est_usd
                         self._reserved_usd += reserve_usd
+                        self._active_reservations += 1
 
         if not token_ok:
             elapsed = (time.monotonic() - t0) * 1000.0
@@ -1052,7 +1112,10 @@ class MeterProxy:
 
         target_path = _build_upstream_path(self.upstream_base_path, subpath)
         conn: Optional[http.client.HTTPConnection] = None
+        resp: Optional[http.client.HTTPResponse] = None
         tracker: Optional[SseUsageTracker] = None
+        upstream_status: Optional[int] = None
+        resp_encoding = ""
         ttft_ms: Optional[float] = None
         response_bytes = 0
         reserved_this_req = reserve_usd
@@ -1076,6 +1139,7 @@ class MeterProxy:
             conn.request(method, target_path, body=forward_body or None, headers=upstream_headers)
             resp = conn.getresponse()
             status = resp.status
+            upstream_status = status
             resp_content_type = resp.getheader("Content-Type", "")
             resp_encoding = (resp.getheader("Content-Encoding") or "").lower()
             is_sse = "text/event-stream" in resp_content_type.lower()
@@ -1151,11 +1215,18 @@ class MeterProxy:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     client_disconnected = True
 
-            usage = tracker.finish()
             elapsed = (time.monotonic() - t0) * 1000.0
             rel = reserved_this_req
             reserved_this_req = 0.0
             if client_disconnected:
+                usage, usage_missing, cost_source_override = _resolve_partial_usage(
+                    tracker,
+                    len(forward_body),
+                    response_bytes,
+                    require_response_bytes=False,
+                    status_2xx=(200 <= status < 300),
+                    estimate_source="disconnect_estimate",
+                )
                 self._record_request(
                     trial_id=trial_id,
                     arm=arm,
@@ -1171,11 +1242,13 @@ class MeterProxy:
                     request_bytes=len(forward_body),
                     response_bytes=response_bytes,
                     error_type="client_disconnected",
-                    usage_missing=False,
+                    usage_missing=usage_missing,
+                    cost_source_override=cost_source_override,
                     release_reservation_usd=rel,
                 )
             else:
-                usage_missing = status == 200 and not tracker.saw_usage
+                usage = tracker.finish()
+                usage_missing = status == 200 and not tracker.saw_final_usage
                 self._record_request(
                     trial_id=trial_id,
                     arm=arm,
@@ -1206,7 +1279,18 @@ class MeterProxy:
         except Exception as exc:
             elapsed = (time.monotonic() - t0) * 1000.0
             safe_msg = self._scrub(str(exc))
-            observed_usage = tracker.finish() if tracker is not None else TokenUsage()
+            if isinstance(exc, http.client.IncompleteRead) and exc.partial:
+                response_bytes += len(exc.partial)
+                if tracker is not None and resp_encoding != "gzip":
+                    tracker.feed(exc.partial)
+            observed_usage, usage_missing, cost_source_override = _resolve_partial_usage(
+                tracker,
+                len(forward_body),
+                response_bytes,
+                require_response_bytes=(upstream_status is None),
+                status_2xx=(upstream_status is None or 200 <= upstream_status < 300),
+                estimate_source="upstream_error_estimate",
+            )
             rel = reserved_this_req
             reserved_this_req = 0.0
             self._record_request(
@@ -1224,7 +1308,8 @@ class MeterProxy:
                 request_bytes=len(forward_body),
                 response_bytes=response_bytes,
                 error_type="upstream_connection_error",
-                usage_missing=False,
+                usage_missing=usage_missing,
+                cost_source_override=cost_source_override,
                 release_reservation_usd=rel,
             )
             if not response_headers_sent and not client_disconnected:
@@ -1239,8 +1324,13 @@ class MeterProxy:
         finally:
             if reserved_this_req > 0.0:
                 with self._lock:
-                    self._reserved_usd = max(0.0, self._reserved_usd - reserved_this_req)
+                    self._release_reservation_locked(reserved_this_req)
                 reserved_this_req = 0.0
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             if conn is not None:
                 try:
                     conn.close()

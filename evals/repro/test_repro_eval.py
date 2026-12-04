@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -36,7 +37,13 @@ from evals.repro.adapters import (
     validate_arm_effort,
 )
 from evals.repro.cli import infer_upstream_and_wire, main as cli_main
-from evals.repro.meter import MeterProxy, MockUpstreamServer, _TRIAL_PATH_RE
+from evals.repro.meter import (
+    DEFAULT_RESERVE_OUTPUT_TOKENS,
+    MeterProxy,
+    MockUpstreamServer,
+    _TRIAL_PATH_RE,
+    _estimate_request_reserve_usd,
+)
 from evals.repro.prices import (
     compute_cost_usd,
     parse_price_override,
@@ -44,10 +51,10 @@ from evals.repro.prices import (
     resolve_price,
 )
 from evals.repro.runner import (
-    _KILL_NON_PID1_SCRIPT,
     _CleanupRegistry,
     _compute_verification_outcome,
     _copy_minimal_workspace,
+    _count_container_processes,
     _prepare_verifier_dirs,
     _terminate_container_processes,
     make_trial_id,
@@ -816,26 +823,79 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             self.assertIn("mkdir -p /tests /logs/verifier", script)
             self.assertLess(script.index("rm -rf /tests /logs/verifier"), script.index("mkdir -p /tests /logs/verifier"))
 
-    # #2: Terminate ALL non-PID-1 processes unconditionally via /proc SIGSTOP+SIGKILL before copying /tests.
+    # #2: Kernel-level PID-namespace teardown via `docker stop -t 0` + `docker start` + host `docker top`.
     def test_fix2_terminate_all_non_pid1_processes_unconditionally(self) -> None:
-        self.assertIn("/proc/[0-9]*", _KILL_NON_PID1_SCRIPT)
-        self.assertIn("kill -STOP", _KILL_NON_PID1_SCRIPT)
-        self.assertIn("kill -9", _KILL_NON_PID1_SCRIPT)
-        self.assertNotIn("pkill", _KILL_NON_PID1_SCRIPT)
+        calls: list[list[str]] = []
 
-        # Succeeds cleanly when docker exec returns 0.
-        with mock.patch("evals.repro.runner.subprocess.run") as mock_run:
-            mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:3] == ["docker", "stop", "-t"]:
+                return subprocess.CompletedProcess(cmd, 0, "repro-agent-test\n", "")
+            if cmd[:2] == ["docker", "start"]:
+                return subprocess.CompletedProcess(cmd, 0, "repro-agent-test\n", "")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+            if cmd[:2] == ["docker", "top"]:
+                return subprocess.CompletedProcess(cmd, 0, "PID\n42424\n", "")
+            raise AssertionError(f"unexpected docker command: {cmd}")
+
+        with mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_run):
             _terminate_container_processes("repro-agent-test")
-            cmd = mock_run.call_args[0][0]
-            self.assertIn("repro-agent-test", cmd)
-            self.assertIn(_KILL_NON_PID1_SCRIPT, cmd)
 
-        # Fails closed if surviving processes cannot be killed.
-        with mock.patch("evals.repro.runner.subprocess.run") as mock_run:
-            mock_run.return_value = subprocess.CompletedProcess([], 1, "", "survivor")
+        self.assertEqual(calls[0], ["docker", "stop", "-t", "0", "repro-agent-test"])
+        self.assertEqual(calls[1], ["docker", "start", "repro-agent-test"])
+        self.assertEqual(
+            calls[2],
+            ["docker", "inspect", "--format", "{{.State.Running}}", "repro-agent-test"],
+        )
+        self.assertEqual(calls[3], ["docker", "top", "repro-agent-test", "-o", "pid"])
+        # Zero in-container `docker exec` calls during process teardown.
+        self.assertFalse(any(len(c) >= 2 and c[1] == "exec" for c in calls))
+
+        # Fails closed if `docker stop -t 0` fails.
+        with mock.patch(
+            "evals.repro.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, "", "stop failed"),
+        ):
             with self.assertRaises(RuntimeError):
                 _terminate_container_processes("repro-agent-test")
+
+        # Fails closed if `docker start` fails.
+        def fail_start(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["docker", "stop"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "start failed")
+
+        with mock.patch("evals.repro.runner.subprocess.run", side_effect=fail_start):
+            with self.assertRaises(RuntimeError):
+                _terminate_container_processes("repro-agent-test")
+
+        # Fails closed if host-side `docker top` observes any extra non-PID-1 process after restart.
+        def extra_proc(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+            if cmd[:2] == ["docker", "top"]:
+                return subprocess.CompletedProcess(cmd, 0, "PID\n42424\n42425\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("evals.repro.runner.subprocess.run", side_effect=extra_proc):
+            with self.assertRaises(RuntimeError) as ctx:
+                _terminate_container_processes("repro-agent-test")
+            self.assertIn("found 2", str(ctx.exception))
+
+        # `_count_container_processes` falls back from `-o pid` to plain `docker top` cleanly.
+        def fallback_top(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if "-o" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "unsupported flag")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "UID PID PPID C STIME TTY TIME CMD\nroot 100 99 0 00:00 ? 00:00:00 sleep 8640000\n",
+                "",
+            )
+
+        with mock.patch("evals.repro.runner.subprocess.run", side_effect=fallback_top):
+            self.assertEqual(_count_container_processes("repro-agent-test"), 1)
 
     # #3: Bundle portable Node runtime + ld-linux + wrappers for npm-based rivals.
     def test_fix3_rival_bundles_portable_node_runtime(self) -> None:
@@ -1399,6 +1459,499 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             self.assertEqual(inv.env["MY_URL"], "http://127.0.0.1:18080/t/t-inline/v1")
             self.assertEqual(inv.env["TAGS"], "a,b,c")
             self.assertIn("echo 'gpt-6.1,ok'", inv.command[-1])
+
+    # #4b: Strict hard cap across N=8 concurrent calls, omitted max_tokens default (16_384), and zero under-reservation.
+    def test_fix4_strict_cap_eight_concurrent_and_no_sequential_under_reservation(self) -> None:
+        price = parse_price_override("100.0,10.0,100.0")
+        raw_omitted = json.dumps({"model": "gpt-6.1", "input": "hello world"}).encode("utf-8")
+        est_omitted = _estimate_request_reserve_usd(
+            {"model": "gpt-6.1", "input": "hello world"}, raw_omitted, price
+        )
+        expected_in = (len(raw_omitted) + 2) // 3
+        self.assertEqual(DEFAULT_RESERVE_OUTPUT_TOKENS, 16_384)
+        self.assertAlmostEqual(
+            est_omitted,
+            compute_cost_usd(price, expected_in, 0, 16_384),
+            places=9,
+        )
+        # Conflicting max token fields take the conservative maximum.
+        est_multi = _estimate_request_reserve_usd(
+            {"model": "gpt-6.1", "max_tokens": 10, "max_output_tokens": 500},
+            raw_omitted,
+            price,
+        )
+        self.assertAlmostEqual(
+            est_multi,
+            compute_cost_usd(price, expected_in, 0, 500),
+            places=9,
+        )
+
+        # (a) N=8 concurrent requests with explicit max_output_tokens=200 (est_usd ~ $0.022) at cap_usd=$0.05.
+        # Exactly 2 concurrent calls fit ($0.044 <= $0.05); the other 6 MUST receive HTTP 402.
+        admitted_count = 0
+        admitted_lock = threading.Lock()
+        two_in_flight = threading.Event()
+        release_upstream = threading.Event()
+
+        def slow_cap_responder(
+            _path: str, _wire: str, _hdrs: dict, body: dict
+        ) -> tuple[int, str, list[bytes]]:
+            nonlocal admitted_count
+            with admitted_lock:
+                admitted_count += 1
+                if admitted_count >= 2:
+                    two_in_flight.set()
+            release_upstream.wait(timeout=5.0)
+            payload = {
+                "id": "resp_cap8",
+                "model": body.get("model", "gpt-6.1"),
+                "usage": {
+                    "input_tokens": 80,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 100,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            }
+            return 200, "application/json", [json.dumps(payload).encode("utf-8")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            secret = "sk-cap8-concurrent-secret-1234567890"
+            with MockUpstreamServer(expected_api_key=secret, custom_responder=slow_cap_responder) as upstream:
+                with MeterProxy(
+                    upstream_base_url=upstream.base_url,
+                    upstream_api_key=secret,
+                    out_dir=out_dir,
+                    wire_api="responses",
+                    price=price,
+                    cap_usd=0.05,
+                ) as meter:
+                    tok = meter.register_trial("t-cap8", "openmax", "task-cap8")
+                    req_body = {"model": "gpt-6.1", "max_output_tokens": 200, "input": "hello"}
+                    headers = {"Authorization": f"Bearer {tok}"}
+                    barrier = threading.Barrier(8)
+
+                    def _fire() -> int:
+                        barrier.wait(timeout=5.0)
+                        st, _ = _http_post(meter.port, "/t/t-cap8/v1/responses", req_body, headers)
+                        return st
+
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        futs = [pool.submit(_fire) for _ in range(8)]
+                        self.assertTrue(two_in_flight.wait(timeout=5.0))
+                        # Let the remaining 6 threads hit the proxy and fail fast with 402 while 2 are in flight.
+                        deadline = time.monotonic() + 5.0
+                        while sum(1 for f in futs if f.done()) < 6 and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        release_upstream.set()
+                        statuses = [f.result() for f in futs]
+
+                    self.assertEqual(statuses.count(200), 2, statuses)
+                    self.assertEqual(statuses.count(402), 6, statuses)
+                    self.assertEqual(len(upstream.received_requests), 2)
+                    self.assertLessEqual(meter.total_cost_usd, 0.05)
+                    self.assertAlmostEqual(meter.total_cost_usd, 0.036, places=6)
+                    self.assertEqual(meter.reserved_usd, 0.0)
+
+                    # Sequential call when spent=$0.036, reserved=$0.0, est=$0.022 ($0.058 > $0.05) MUST return 402.
+                    st_seq, body_seq = _http_post(meter.port, "/t/t-cap8/v1/responses", req_body, headers)
+                    self.assertEqual(st_seq, 402)
+                    self.assertIn(b"budget_exceeded", body_seq)
+                    self.assertEqual(len(upstream.received_requests), 2)
+                    self.assertLessEqual(meter.total_cost_usd, 0.05)
+
+        # (b) N=8 concurrent calls with OMITTED max_output_tokens (default 16_384 reservation > cap_usd):
+        # At most 1 call starts on a $0.00 ledger; ALL 7 concurrent calls receive HTTP 402!
+        one_started = threading.Event()
+        release_one = threading.Event()
+
+        def slow_omitted_responder(
+            _path: str, _wire: str, _hdrs: dict, body: dict
+        ) -> tuple[int, str, list[bytes]]:
+            one_started.set()
+            release_one.wait(timeout=5.0)
+            payload = {
+                "id": "resp_omit",
+                "model": body.get("model", "gpt-6.1"),
+                "usage": {
+                    "input_tokens": 50,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 50,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            }
+            return 200, "application/json", [json.dumps(payload).encode("utf-8")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            secret = "sk-cap8-omitted-secret-1234567890"
+            # $1/1M in, $2/1M out -> 16_384 default output reserve ~ $0.0328 > cap_usd=$0.02.
+            low_price = parse_price_override("1.0,0.1,2.0")
+            with MockUpstreamServer(expected_api_key=secret, custom_responder=slow_omitted_responder) as upstream:
+                with MeterProxy(
+                    upstream_base_url=upstream.base_url,
+                    upstream_api_key=secret,
+                    out_dir=out_dir,
+                    wire_api="responses",
+                    price=low_price,
+                    cap_usd=0.02,
+                ) as meter:
+                    tok = meter.register_trial("t-omit", "openmax", "task-omit")
+                    req_body = {"model": "gpt-6.1", "input": "hello"}
+                    headers = {"Authorization": f"Bearer {tok}"}
+                    barrier = threading.Barrier(8)
+
+                    def _fire_omitted() -> int:
+                        barrier.wait(timeout=5.0)
+                        st, _ = _http_post(meter.port, "/t/t-omit/v1/responses", req_body, headers)
+                        return st
+
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        futs = [pool.submit(_fire_omitted) for _ in range(8)]
+                        self.assertTrue(one_started.wait(timeout=5.0))
+                        deadline = time.monotonic() + 5.0
+                        while sum(1 for f in futs if f.done()) < 7 and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        release_one.set()
+                        statuses = [f.result() for f in futs]
+
+                    self.assertEqual(statuses.count(200), 1, statuses)
+                    self.assertEqual(statuses.count(402), 7, statuses)
+                    self.assertEqual(len(upstream.received_requests), 1)
+                    self.assertLessEqual(meter.total_cost_usd, 0.02)
+                    self.assertEqual(meter.reserved_usd, 0.0)
+
+    # #6b: Client disconnect mid-SSE WITHOUT trailing usage chunk charges conservative fallback > $0 & sets usage_missing=True.
+    def test_fix6_disconnected_client_without_trailing_usage_charges_fallback_and_marks_missing(self) -> None:
+        first_chunk_sent = threading.Event()
+        allow_second_chunk = threading.Event()
+        release_hang = threading.Event()
+
+        def no_final_usage_responses(
+            _path: str, _wire: str, _hdrs: dict, _body: dict
+        ) -> tuple[int, str, list[bytes]]:
+            ev1 = {"type": "response.output_text.delta", "delta": "first delta chunk "}
+            ev2 = {"type": "response.output_text.delta", "delta": "y" * 16384}
+            return 200, "text/event-stream", [
+                f"event: response.output_text.delta\ndata: {json.dumps(ev1)}\n\n".encode("utf-8"),
+                f"event: response.output_text.delta\ndata: {json.dumps(ev2)}\n\n".encode("utf-8"),
+            ]
+
+        class _HangingNoUsageUpstream(MockUpstreamServer):
+            def _write_response(self, handler, status, content_type, chunks):
+                handler.send_response(status)
+                handler.send_header("Content-Type", content_type)
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                try:
+                    for idx, chunk in enumerate(chunks):
+                        handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                        handler.wfile.write(chunk)
+                        handler.wfile.write(b"\r\n")
+                        handler.wfile.flush()
+                        if idx == 0:
+                            first_chunk_sent.set()
+                            allow_second_chunk.wait(timeout=3.0)
+                    # Stall past disconnect_drain_secs without ever sending response.completed!
+                    release_hang.wait(timeout=5.0)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            secret = "sk-disconnect-nousage-secret-1234567890"
+            price = parse_price_override("100.0,10.0,200.0")
+            with _HangingNoUsageUpstream(
+                expected_api_key=secret,
+                custom_responder=no_final_usage_responses,
+            ) as upstream:
+                with MeterProxy(
+                    upstream_base_url=upstream.base_url,
+                    upstream_api_key=secret,
+                    out_dir=out_dir,
+                    wire_api="responses",
+                    price=price,
+                    cap_usd=0.05,
+                    disconnect_drain_secs=0.3,
+                ) as meter:
+                    tok = meter.register_trial("t-disc-fb", "openmax", "task-disc-fb")
+                    payload = json.dumps(
+                        {
+                            "model": "gpt-6.1",
+                            "stream": True,
+                            "max_output_tokens": 200,
+                            "input": "prompt " * 200,
+                        }
+                    ).encode("utf-8")
+                    raw_req = (
+                        f"POST /t/t-disc-fb/v1/responses HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{meter.port}\r\n"
+                        f"Authorization: Bearer {tok}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(payload)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("utf-8") + payload
+
+                    sock = socket.create_connection(("127.0.0.1", meter.port), timeout=5)
+                    sock.sendall(raw_req)
+                    self.assertTrue(first_chunk_sent.wait(timeout=5.0))
+                    first_bytes = sock.recv(4096)
+                    self.assertIn(b"200", first_bytes)
+                    # Send immediate TCP RST so the proxy observes client_disconnected deterministically.
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    sock.close()
+                    allow_second_chunk.set()
+
+                    deadline = time.monotonic() + 5.0
+                    summary = meter.get_trial_summary("t-disc-fb")
+                    while summary["requests"] < 1 and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        summary = meter.get_trial_summary("t-disc-fb")
+                    release_hang.set()
+
+                    self.assertEqual(summary["requests"], 1)
+                    self.assertEqual(summary["usage_missing_count"], 1)
+                    self.assertGreater(summary["uncached_input_tokens"], 0)
+                    self.assertGreater(summary["output_tokens"], 0)
+                    self.assertGreater(summary["cost_usd"], 0.0)
+                    self.assertAlmostEqual(meter.total_cost_usd, summary["cost_usd"], places=6)
+                    self.assertEqual(meter.reserved_usd, 0.0)
+
+                    rows = [
+                        json.loads(line)
+                        for line in (out_dir / "meter-requests.jsonl").read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["status"], 499)
+                    self.assertEqual(rows[0]["error_type"], "client_disconnected")
+                    self.assertTrue(rows[0]["usage_missing"])
+                    self.assertEqual(rows[0]["cost_source"], "disconnect_estimate")
+                    self.assertGreater(rows[0]["cost_usd"], 0.0)
+
+                    # Charged fallback cost (> $0.05) enforces cap_usd on subsequent requests -> HTTP 402!
+                    st_next, _ = _http_post(
+                        meter.port,
+                        "/t/t-disc-fb/v1/responses",
+                        {"model": "gpt-6.1", "max_output_tokens": 100, "input": "after disconnect"},
+                        {"Authorization": f"Bearer {tok}"},
+                    )
+                    self.assertEqual(st_next, 402)
+
+    # #6c: Anthropic disconnect after message_start WITHOUT message_delta keeps exact input + estimates output.
+    def test_fix6_disconnected_anthropic_without_message_delta_preserves_input_and_estimates_output(self) -> None:
+        first_chunk_sent = threading.Event()
+        allow_second_chunk = threading.Event()
+
+        def truncated_anthropic_responder(
+            _path: str, _wire: str, _hdrs: dict, body: dict
+        ) -> tuple[int, str, list[bytes]]:
+            ev1 = {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_trunc",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": body.get("model", "claude-sonnet-5"),
+                    "content": [],
+                    "usage": {
+                        "input_tokens": 800,
+                        "cache_read_input_tokens": 200,
+                        "cache_creation_input_tokens": 100,
+                        "output_tokens": 1,
+                    },
+                },
+            }
+            ev2 = {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "z" * 8192},
+            }
+            return 200, "text/event-stream", [
+                f"event: message_start\ndata: {json.dumps(ev1)}\n\n".encode("utf-8"),
+                f"event: content_block_delta\ndata: {json.dumps(ev2)}\n\n".encode("utf-8"),
+            ]
+
+        class _TruncatedAnthropicUpstream(MockUpstreamServer):
+            def _write_response(self, handler, status, content_type, chunks):
+                handler.send_response(status)
+                handler.send_header("Content-Type", content_type)
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                try:
+                    for idx, chunk in enumerate(chunks):
+                        handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                        handler.wfile.write(chunk)
+                        handler.wfile.write(b"\r\n")
+                        handler.wfile.flush()
+                        if idx == 0:
+                            first_chunk_sent.set()
+                            allow_second_chunk.wait(timeout=3.0)
+                    handler.wfile.write(b"0\r\n\r\n")
+                    handler.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            secret = "sk-disc-anth-trunc-secret-1234567890"
+            price = parse_price_override("3.0,0.3,15.0,3.75")
+            with _TruncatedAnthropicUpstream(
+                expected_api_key=secret,
+                custom_responder=truncated_anthropic_responder,
+            ) as upstream:
+                with MeterProxy(
+                    upstream_base_url=upstream.base_url,
+                    upstream_api_key=secret,
+                    out_dir=out_dir,
+                    wire_api="anthropic",
+                    price=price,
+                    disconnect_drain_secs=1.0,
+                ) as meter:
+                    tok = meter.register_trial("t-anth-trunc", "openmax", "task-anth-trunc")
+                    payload = json.dumps(
+                        {
+                            "model": "claude-sonnet-5",
+                            "stream": True,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        }
+                    ).encode("utf-8")
+                    raw_req = (
+                        f"POST /t/t-anth-trunc/v1/messages HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{meter.port}\r\n"
+                        f"x-api-key: {tok}\r\n"
+                        f"anthropic-version: 2023-06-01\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(payload)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("utf-8") + payload
+
+                    sock = socket.create_connection(("127.0.0.1", meter.port), timeout=5)
+                    sock.sendall(raw_req)
+                    self.assertTrue(first_chunk_sent.wait(timeout=5.0))
+                    self.assertIn(b"200", sock.recv(4096))
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    sock.close()
+                    allow_second_chunk.set()
+
+                    deadline = time.monotonic() + 5.0
+                    summary = meter.get_trial_summary("t-anth-trunc")
+                    while summary["requests"] < 1 and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        summary = meter.get_trial_summary("t-anth-trunc")
+
+                    self.assertEqual(summary["uncached_input_tokens"], 800)
+                    self.assertEqual(summary["cached_input_tokens"], 200)
+                    self.assertEqual(summary["cache_write_tokens"], 100)
+                    self.assertGreaterEqual(summary["output_tokens"], 2000)
+                    self.assertEqual(summary["usage_missing_count"], 1)
+                    self.assertGreater(summary["cost_usd"], 0.0)
+                    rows = [
+                        json.loads(line)
+                        for line in (out_dir / "meter-requests.jsonl").read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    self.assertTrue(rows[0]["usage_missing"])
+                    self.assertEqual(rows[0]["cost_source"], "disconnect_estimate")
+
+    # #6d: Mid-stream upstream connection reset after partial SSE bytes still charges fallback cost & marks missing.
+    def test_fix6_upstream_mid_stream_connection_error_charges_partial_work(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        up_port = srv.getsockname()[1]
+
+        def _rst_upstream() -> None:
+            try:
+                conn, _ = srv.accept()
+                conn.settimeout(5.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                # Read request body bytes if Content-Length present.
+                hdr_part, rest = buf.split(b"\r\n\r\n", 1)
+                cl = 0
+                for line in hdr_part.decode("latin-1").splitlines():
+                    if line.lower().startswith("content-length:"):
+                        cl = int(line.split(":", 1)[1].strip())
+                while len(rest) < cl:
+                    more = conn.recv(4096)
+                    if not more:
+                        break
+                    rest += more
+                c1 = f'data: {{"type":"response.output_text.delta","delta":"{"w" * 2048}"}}\n\n'.encode("utf-8")
+                hdr = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                conn.sendall(hdr + f"{len(c1):x}\r\n".encode("ascii") + c1 + b"\r\n")
+                # Force abrupt TCP RST mid-stream (before chunked EOF or usage event).
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                conn.close()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_rst_upstream, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                price = parse_price_override("10.0,1.0,50.0")
+                with MeterProxy(
+                    upstream_base_url=f"http://127.0.0.1:{up_port}/v1",
+                    upstream_api_key="sk-rst-upstream-secret-1234567890",
+                    out_dir=out_dir,
+                    wire_api="responses",
+                    price=price,
+                ) as meter:
+                    tok = meter.register_trial("t-up-rst", "openmax", "task-up-rst")
+                    # Client reads until stream breaks; proxy handles upstream RST and records 502 + fallback cost.
+                    try:
+                        _http_post(
+                            meter.port,
+                            "/t/t-up-rst/v1/responses",
+                            {"model": "gpt-6.1", "stream": True, "input": "hello " * 100},
+                            {"Authorization": f"Bearer {tok}"},
+                        )
+                    except Exception:
+                        pass
+
+                    deadline = time.monotonic() + 5.0
+                    summary = meter.get_trial_summary("t-up-rst")
+                    while summary["requests"] < 1 and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        summary = meter.get_trial_summary("t-up-rst")
+
+                    self.assertEqual(summary["requests"], 1)
+                    self.assertEqual(summary["usage_missing_count"], 1)
+                    self.assertGreater(summary["uncached_input_tokens"], 0)
+                    self.assertGreater(summary["output_tokens"], 0)
+                    self.assertGreater(summary["cost_usd"], 0.0)
+                    self.assertAlmostEqual(meter.total_cost_usd, summary["cost_usd"], places=6)
+                    self.assertEqual(meter.reserved_usd, 0.0)
+
+                    rows = [
+                        json.loads(line)
+                        for line in (out_dir / "meter-requests.jsonl").read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["status"], 502)
+                    self.assertEqual(rows[0]["error_type"], "upstream_connection_error")
+                    self.assertTrue(rows[0]["usage_missing"])
+                    self.assertEqual(rows[0]["cost_source"], "upstream_error_estimate")
+                    self.assertGreater(rows[0]["cost_usd"], 0.0)
+        finally:
+            t.join(timeout=2.0)
+            srv.close()
 
 
 if __name__ == "__main__":
