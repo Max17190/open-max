@@ -830,3 +830,183 @@ async fn a_turn_start_that_cannot_create_its_session_returns_the_prompt() {
     assert_eq!(std::fs::read_to_string(dir.join("sessions/index.json")).unwrap(), "[{");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+async fn until_stopped(app: &App, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.core.is_running(id) {
+        assert!(Instant::now() < deadline, "the turn ends");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// A later turn's start that waits in attach on the store's lock, held by
+/// another process, keeps neither the running list nor the session owners
+/// from the UI thread: the running list answers and /new returns while the
+/// lock is still held. Released, the abandoned start's turn is cancelled
+/// before its request and its session released, so another process opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_while_a_later_turn_start_waits_on_the_store_lock_returns_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut app, dir, mut rx) = live_app("openmax-start-new-later");
+    answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+
+    // Another process holds the lock; a watchdog lets go of it after 10 s, so a wait on it ends and is seen.
+    let (store, released) = (Arc::new(Mutex::new(Some(hold_store(&dir)))), Arc::new(AtomicBool::new(false)));
+    let (s, r) = (store.clone(), released.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(10));
+        if s.lock().unwrap().take().is_some() { r.store(true, Ordering::SeqCst); }
+    });
+    app.handle_submit("second".into()).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app.core.is_running(&id) {
+        assert!(Instant::now() < deadline, "the start reserves its session");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(app.core.is_running(&id));
+    app.handle_submit("/new".into()).await.unwrap();
+    // The turn waits on the session map while its start lands, so the cancel is in before its request.
+    let core = app.core.clone();
+    let busy = core.sessions.lock().await;
+    let held = store.lock().unwrap().take().is_some();
+    assert!(held && !released.load(Ordering::SeqCst), "/new waited for the store's lock");
+    assert!(!app.running && app.session_id.is_none() && app.transcript.export_text().contains("new session"));
+    land_one(&mut app).await;
+    drop(busy);
+    app.settle_starts().await;
+    assert_eq!(stop_reason(&mut rx, &id).await, "cancelled");
+    until_stopped(&app, &id).await;
+    let (other, _orx) = open_max_core::state::Core::new(dir.clone()).unwrap();
+    sessions::attach(&other, &id).expect("the abandoned session is released");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Lands the next start report as the event loop would.
+async fn land_one(app: &mut App) {
+    let mut reports = app.start_rx.take().unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(30), reports.recv()).await.unwrap().unwrap();
+    app.on_start_report(report);
+    app.start_rx = Some(reports);
+}
+
+/// The stop reason of `id`'s next Done, read past the app.
+async fn stop_reason(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEventEnvelope>, id: &str) -> String {
+    let wait = async {
+        loop {
+            let env = rx.recv().await.unwrap();
+            if let AgentEvent::Done { stop_reason } = env.event {
+                if env.session_id == id { return stop_reason; }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait).await.expect("the turn ends")
+}
+
+/// /new with the session map busy, right after Enter in a session with a
+/// finished turn, still starts the new session, and the abandoned start,
+/// landing while the map stays busy, releases its session once it is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_start_landing_on_a_busy_map_releases_its_session_later() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-abandon-busy");
+    answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+
+    let core = app.core.clone();
+    let busy = core.sessions.lock().await;
+    app.handle_submit("second".into()).await.unwrap();
+    app.handle_submit("/new".into()).await.unwrap();
+    assert!(app.session_id.is_none() && !app.running && app.aux.starting.is_none());
+    land_one(&mut app).await;
+    assert_eq!(app.starts_in_flight, 1, "the release waits for the map");
+    drop(busy);
+    app.settle_starts().await;
+    let text = app.transcript.export_text();
+    assert!(text.contains("new session") && !text.contains("busy"), "{text}");
+    assert_eq!(stop_reason(&mut rx, &id).await, "cancelled");
+    until_stopped(&app, &id).await;
+    let (other, _orx) = open_max_core::state::Core::new(dir.clone()).unwrap();
+    sessions::attach(&other, &id).expect("the abandoned session is released");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// /compact or /reload while a turn's start is in flight is refused as it is
+/// once the turn runs, on a first turn and on a later one, and the turn runs.
+#[tokio::test]
+async fn compact_or_reload_while_a_turn_starts_is_refused() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-compact");
+    let bodies = answering_endpoint(&app);
+    for (n, prompt) in ["first", "second"].into_iter().enumerate() {
+        app.handle_submit(prompt.into()).await.unwrap();
+        app.handle_submit("/compact".into()).await.unwrap();
+        app.handle_submit("/reload".into()).await.unwrap();
+        assert!(app.running && !app.compacting);
+        app.settle_starts().await;
+        let id = app.session_id.clone().unwrap();
+        until_done(&mut app, &mut rx, &id).await;
+        let text = app.transcript.export_text();
+        assert_eq!(text.matches("the agent is already working in this session").count(), n + 1, "{text}");
+        assert_eq!(text.matches("a turn is in flight; run /reload after it finishes").count(), n + 1, "{text}");
+        assert!(!text.contains("compacting") && text.contains(&format!("## user\n\n{prompt}\n")), "{text}");
+        assert!(app.composer.text().is_empty() && bodies.lock().unwrap().len() == n + 1);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A turn whose Done the event loop reads before its start's report does not
+/// end until that report lands: the prompt queued meanwhile is sent after it,
+/// as the next turn, and nothing cancels it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_ending_before_its_start_lands_flushes_the_queue_after_it() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-done-first");
+    let bodies = answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+    app.handle_submit("second".into()).await.unwrap();
+    app.handle_submit("third".into()).await.unwrap();
+    assert_eq!(app.queued, ["third"]);
+    until_done(&mut app, &mut rx, &id).await;
+    assert!(app.running && app.queued == ["third"] && !app.aux.early_events.is_empty(), "the turn ended before its start landed");
+    land_one(&mut app).await;
+    assert!(app.running && app.queued.is_empty() && app.aux.starting.is_some(), "the queued prompt starts after the turn");
+    app.settle_starts().await;
+    until_done(&mut app, &mut rx, &id).await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && !text.contains("cancelled") && text.contains("## user\n\nthird\n\n## assistant\n\ndone"), "{text}");
+    assert_eq!(bodies.lock().unwrap().len(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Deleting, from /resume, the session a first turn's start just created,
+/// before the start lands, leaves the app out of that session, as deleting
+/// the current session does, and nothing writes it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_session_a_start_created_keeps_the_app_out_of_it() {
+    let (mut app, dir, _rx) = live_app("openmax-start-delete");
+    let bodies = answering_endpoint(&app);
+    app.handle_submit("hello".into()).await.unwrap();
+    let project = dir.display().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while bodies.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the started turn sends its request");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let created = sessions::list(&app.core, &project).unwrap()[0].id.clone();
+    app.handle_submit("/resume".into()).await.unwrap();
+    press(&mut app, ctrl('d')).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert!(sessions::list(&app.core, &project).unwrap().is_empty());
+    app.settle_starts().await;
+    assert!(app.session_id.is_none() && !app.aux.created_session && app.aux.starting.is_none());
+    until_stopped(&app, &created).await;
+    assert!(sessions::list(&app.core, &project).unwrap().is_empty());
+    let left: Vec<_> = std::fs::read_dir(dir.join("sessions")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert!(left.iter().all(|f| f == "index.json" || f == "index.lock"), "{left:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}

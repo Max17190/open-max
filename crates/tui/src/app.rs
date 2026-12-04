@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -338,39 +339,55 @@ struct TurnAux {
 
 /// A turn start in flight off the UI thread: the session's create when it
 /// has none yet, then agent::start_turn. Until its result arrives the app
-/// runs as in a turn; a reset drops it, which abandons the start.
+/// runs as in a turn; a reset drops it, which abandons the start. `cancel`,
+/// set by Esc or the abandon, cancels the turn as soon as it has started.
 struct Starting {
     seq: u64,
-    cancel: bool,
+    cancel: Arc<AtomicBool>,
     text: String,
     from_queue: bool,
     gate_verdict: Option<&'static str>,
     presence: Presence,
 }
 
-/// The result of a turn start: the session it created, if any, and the
-/// session whose turn started, or why none did.
+/// The result of a turn start: the session it ran in (None when its create
+/// failed), whether it created that session, and whether the turn started.
 struct Started {
     seq: u64,
-    created: Option<String>,
-    started: Result<String, String>,
+    session: Option<String>,
+    created: bool,
+    started: Result<(), String>,
+}
+
+/// What the start channel carries: a start's result, or a session an
+/// abandoned start left to release, sent once the session map is free.
+enum StartReport {
+    Started(Started),
+    Release { id: String, discard: bool },
 }
 
 fn start_off_thread(
     core: Arc<Core>,
+    (seq, cancel): (u64, Arc<AtomicBool>),
     existing: Option<String>,
     project: PathBuf,
     text: String,
-) -> (Option<String>, Result<String, String>) {
+) -> Started {
     let (id, created) = match existing {
-        Some(id) => (id, None),
+        Some(id) => (id, false),
         None => match sessions::create(&core, project.display().to_string()) {
-            Ok(meta) => (meta.id.clone(), Some(meta.id)),
-            Err(e) => return (None, Err(sessions::refusal_with_repair(&core, e))),
+            Ok(meta) => (meta.id, true),
+            Err(e) => {
+                let started = Err(sessions::refusal_with_repair(&core, e));
+                return Started { seq, session: None, created: false, started };
+            }
         },
     };
-    let started = agent::start_turn(core, id.clone(), project, text).map(|()| id);
-    (created, started)
+    let started = agent::start_turn(core.clone(), id.clone(), project, text);
+    if started.is_ok() && cancel.load(Ordering::SeqCst) {
+        core.cancel(&id);
+    }
+    Started { seq, session: Some(id), created, started }
 }
 
 #[derive(Default)]
@@ -431,10 +448,11 @@ pub struct App {
     files_tx: mpsc::UnboundedSender<Vec<String>>,
     listing_tx: mpsc::UnboundedSender<(u64, Vec<Line<'static>>, bool)>,
     listing_rx: Option<mpsc::UnboundedReceiver<(u64, Vec<Line<'static>>, bool)>>,
-    start_tx: mpsc::UnboundedSender<Started>,
-    start_rx: Option<mpsc::UnboundedReceiver<Started>>,
+    start_tx: mpsc::UnboundedSender<StartReport>,
+    start_rx: Option<mpsc::UnboundedReceiver<StartReport>>,
     start_seq: u64,
     starts_in_flight: usize,
+    deleted_while_starting: Vec<String>,
     should_quit: bool,
     dirty: Dirty,
     tail: TailState,
@@ -554,7 +572,7 @@ async fn event_loop(
     app: &mut App,
     core_rx: &mut mpsc::UnboundedReceiver<AgentEventEnvelope>,
     files_rx: &mut mpsc::UnboundedReceiver<Vec<String>>,
-    start_rx: &mut mpsc::UnboundedReceiver<Started>,
+    start_rx: &mut mpsc::UnboundedReceiver<StartReport>,
     quit: &tokio::sync::Notify,
 ) -> std::io::Result<()> {
     let quit = quit.notified();
@@ -576,8 +594,8 @@ async fn event_loop(
             biased;
             _ = &mut quit => app.should_quit = true,
             _ = &mut input.ready, if probing => probing = false,
-            Some(started) = start_rx.recv() => {
-                app.on_started(started);
+            Some(report) = start_rx.recv() => {
+                app.on_start_report(report);
                 pacer.other();
             }
             Some(ce) = core_rx.recv(), if input.events.is_empty() => {
@@ -764,6 +782,7 @@ impl App {
             start_rx: Some(start_rx),
             start_seq: 0,
             starts_in_flight: 0,
+            deleted_while_starting: Vec::new(),
             should_quit: false,
             dirty: Dirty::all(),
             tail: TailState::default(),
@@ -966,12 +985,12 @@ impl App {
     }
 
     fn reset_for_new_session(&mut self) -> bool {
+        // A start in flight may hold the store's lock in attach; its report releases the session instead.
+        let starting = self.aux.starting.is_some();
         if self.running {
-            if let Some(id) = &self.session_id {
-                self.core.cancel(id);
-            }
+            self.cancel_turn();
         }
-        if let Some(id) = &self.session_id {
+        if let Some(id) = self.session_id.as_ref().filter(|_| !starting) {
             if let Err(e) = sessions::detach(&self.core, id) {
                 self.error(&e);
                 return false;
@@ -1005,7 +1024,7 @@ impl App {
         self.transcript.follow();
         self.dirty.mark_chat();
         if let Some(id) = left {
-            if self.core.is_running(&id) {
+            if starting || self.core.is_running(&id) {
                 self.left_running.push(id);
             } else {
                 self.discard_if_empty(&id);
@@ -1958,7 +1977,12 @@ impl App {
                                 self.core.reset_session_effort();
                                 self.aux.created_session = false;
                                 self.aux.resumed_awaiting_hydration = false;
-                                self.aux.starting = None;
+                                if let Some(start) = self.aux.starting.take() {
+                                    start.cancel.store(true, Ordering::SeqCst);
+                                }
+                            } else if self.session_id.is_none() && self.aux.starting.is_some() {
+                                // It may be the session the start in flight just created.
+                                self.deleted_while_starting.push(id);
                             }
                             if panel.items.is_empty() {
                                 self.mode = Mode::Chat;
@@ -2020,12 +2044,12 @@ impl App {
     }
 
     fn fork_current(&mut self, turn: Option<&str>) {
-        let Some(parent) = self.session_id.clone() else {
-            return self.note("no session yet; nothing to fork");
-        };
         if self.running {
             return self.note("a turn is running; fork once it finishes or Esc cancels it");
         }
+        let Some(parent) = self.session_id.clone() else {
+            return self.note("no session yet; nothing to fork");
+        };
         let at = match turn.map(str::parse) {
             None => sessions::ForkAt::End,
             Some(Ok(n)) => sessions::ForkAt::Turn(n),
@@ -2114,16 +2138,20 @@ impl App {
         self.starts_in_flight += 1;
         let (seq, tx, core) = (self.start_seq, self.start_tx.clone(), self.core.clone());
         let (existing, project, prompt) = (self.session_id.clone(), self.project.clone(), text.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
         tokio::spawn(async move {
-            let start = spawn_blocking(move || start_off_thread(core, existing, project, prompt));
-            let (created, started) = start
-                .await
-                .unwrap_or_else(|e| (None, Err(format!("the turn did not start: {e}"))));
-            let _ = tx.send(Started { seq, created, started });
+            let session = existing.clone();
+            let start = spawn_blocking(move || start_off_thread(core, (seq, flag), existing, project, prompt));
+            let done = start.await.unwrap_or_else(|e| {
+                let started = Err(format!("the turn did not start: {e}"));
+                Started { seq, session, created: false, started }
+            });
+            let _ = tx.send(StartReport::Started(done));
         });
         self.aux.starting = Some(Starting {
             seq,
-            cancel: false,
+            cancel,
             text: text.clone(),
             from_queue,
             gate_verdict: self.aux.gate_verdict.take(),
@@ -2139,24 +2167,39 @@ impl App {
         self.dirty.mark_chat();
     }
 
+    fn on_start_report(&mut self, report: StartReport) {
+        match report {
+            StartReport::Started(done) => self.on_started(done),
+            StartReport::Release { id, discard } => {
+                self.starts_in_flight = self.starts_in_flight.saturating_sub(1);
+                self.release_abandoned(id, discard);
+            }
+        }
+    }
+
+    /// Lands a turn start. Events of its session wait in `early_events`
+    /// until it does, so a start's result is always seen before its turn's.
     fn on_started(&mut self, done: Started) {
         self.starts_in_flight = self.starts_in_flight.saturating_sub(1);
-        let Some(start) = self.aux.starting.take_if(|s| s.seq == done.seq) else {
-            return self.abandon_start(done);
+        let deleted = done.created
+            && done.session.as_ref().is_some_and(|id| self.deleted_while_starting.contains(id));
+        if self.starts_in_flight == 0 {
+            self.deleted_while_starting.clear();
+        }
+        let start = match self.aux.starting.take_if(|s| s.seq == done.seq) {
+            Some(start) if !deleted => start,
+            _ => return self.abandon_start(done, deleted),
         };
         let early = std::mem::take(&mut self.aux.early_events);
-        if let Some(id) = done.created {
+        if let Some(id) = done.session.clone().filter(|_| done.created) {
             self.session_id = Some(id);
             self.aux.created_session = true;
             self.aux.resumed_awaiting_hydration = false;
         }
         match done.started {
-            Ok(id) => {
-                if start.cancel {
-                    self.core.cancel(&id);
-                }
-                for env in early.into_iter().filter(|env| env.session_id == id) {
-                    self.on_agent_event(env.event);
+            Ok(()) => {
+                if let Some(id) = done.session.as_ref().filter(|_| start.cancel.load(Ordering::SeqCst)) {
+                    self.core.cancel(id);
                 }
             }
             Err(e) => {
@@ -2176,27 +2219,41 @@ impl App {
                 }
             }
         }
+        for env in early.into_iter().filter(|env| Some(&env.session_id) == done.session.as_ref()) {
+            self.on_agent_event(env.event);
+        }
         self.flush_queue_if_due();
     }
 
-    /// A start the app no longer waits for, after /new, /resume or a deleted
-    /// session: its turn is cancelled and the session released, and a session
-    /// it created is discarded when empty, once no turn runs in it.
-    fn abandon_start(&mut self, done: Started) {
-        let Some(id) = done.started.as_ref().ok().or(done.created.as_ref()).cloned() else {
+    /// A start the app no longer waits for, after /new, /resume, a quit or a
+    /// deleted session: its turn is cancelled and its session released, and
+    /// a session it created is discarded when empty, once no turn runs in it.
+    fn abandon_start(&mut self, done: Started, deleted: bool) {
+        let Some(id) = done.session else {
             return;
         };
         self.aux.early_events.retain(|env| env.session_id != id);
         if done.started.is_ok() {
             self.core.cancel(&id);
         }
+        self.release_abandoned(id, done.created && !deleted);
+    }
+
+    fn release_abandoned(&mut self, id: String, discard: bool) {
         if self.session_id.as_deref() == Some(id.as_str()) {
             return;
         }
-        if let Err(e) = sessions::detach(&self.core, &id) {
-            self.error(&e);
+        if sessions::detach(&self.core, &id).is_err() {
+            // The session map is busy: try again once it is free, not as a refusal the user would retry.
+            self.starts_in_flight += 1;
+            let (core, tx) = (self.core.clone(), self.start_tx.clone());
+            tokio::spawn(async move {
+                drop(core.sessions.lock().await);
+                let _ = tx.send(StartReport::Release { id, discard });
+            });
+            return;
         }
-        if done.created.is_some() {
+        if discard {
             if self.core.is_running(&id) {
                 self.left_running.push(id);
             } else {
@@ -2207,18 +2264,18 @@ impl App {
 
     /// On quit, a start still in flight lands as one the app no longer waits for.
     async fn abandon_starts_on_exit(&mut self) {
-        self.aux.starting = None;
+        self.drop_start();
         self.settle_starts().await;
     }
 
-    /// Waits for every turn start still in flight and settles each.
+    /// Waits for every turn start, and every release one left, still in flight and settles each.
     async fn settle_starts(&mut self) {
         let Some(mut rx) = self.start_rx.take() else {
             return;
         };
         while self.starts_in_flight > 0 {
             match rx.recv().await {
-                Some(done) => self.on_started(done),
+                Some(report) => self.on_start_report(report),
                 None => break,
             }
         }
@@ -2229,8 +2286,15 @@ impl App {
         if let Some(id) = &self.session_id {
             self.core.cancel(id);
         }
-        if let Some(start) = &mut self.aux.starting {
-            start.cancel = true;
+        if let Some(start) = &self.aux.starting {
+            start.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Abandons the start in flight, if any: it lands as one the app no longer waits for.
+    fn drop_start(&mut self) {
+        if let Some(start) = self.aux.starting.take() {
+            start.cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -2417,6 +2481,9 @@ impl App {
                 }
                 Err(e) => self.error(&sessions::refusal_with_repair(&self.core, e)),
             },
+            // A start in flight has not claimed its session yet: refuse as core would once it has.
+            "reload" if self.aux.starting.is_some() => self.error("a turn is in flight; run /reload after it finishes"),
+            "compact" if self.aux.starting.is_some() => self.error("the agent is already working in this session"),
             "reload" => match self.session_id.clone() {
                 None => self.note("no session yet; a new session always freezes the current config"),
                 Some(id) => match agent::reload_session(&self.core, &id, &self.project).await {
@@ -2672,7 +2739,11 @@ impl App {
     }
 
     async fn on_core_event(&mut self, env: AgentEventEnvelope) {
-        if self.session_id.as_deref() == Some(env.session_id.as_str()) {
+        let current = self.session_id.as_deref() == Some(env.session_id.as_str());
+        if current && self.aux.starting.is_some() {
+            // Held until the start lands: its turn's Done must not end the turn before the app knows it began.
+            self.aux.early_events.push(env);
+        } else if current {
             self.on_agent_event(env.event);
         } else if let Some(i) = self
             .left_running

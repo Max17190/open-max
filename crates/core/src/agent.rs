@@ -91,12 +91,11 @@ fn claim_session(core: &Arc<Core>, sid: &str, root: &Path, before: &str, steers:
         return Err(format!("project {} is not trusted; establish trust before {before}", root.display()));
     }
     let cancelled = Arc::new(CancelToken::default());
-    let mut running = core.running.lock().unwrap();
-    if running.contains(sid) { return Err("the agent is already working in this session".into()); }
-    sessions::attach(core, sid)?;
+    // Reserved before attach, which may wait on the store lock, so `running` is never held across that wait.
+    if !core.running.lock().unwrap().insert(sid.to_string()) { return Err("the agent is already working in this session".into()); }
+    if let Err(e) = sessions::attach(core, sid) { core.running.lock().unwrap().remove(sid); return Err(e); }
     core.cancel_flags.lock().unwrap().insert(sid.to_string(), cancelled.clone());
     if steers { core.steers.lock().unwrap().insert(sid.to_string(), Vec::new()); }
-    running.insert(sid.to_string());
     Ok(cancelled)
 }
 pub fn start_turn(core: Arc<Core>, sid: String, root: PathBuf, user_text: String) -> Result<(), String> {
@@ -128,7 +127,6 @@ fn spawn_session_work<T: Send + 'static>(
 async fn finish_session_work(core: &Core, id: &str, events: Vec<AgentEvent>) {
     let restoration = core.message_restorations.lock().unwrap().remove(id);
     if let Some(r) = restoration { let _ = r.await; }
-    sessions::settle_manifest(core, id);
     let mut state = core.sessions.lock().await;
     let mut running = core.running.lock().unwrap();
     core.cancel_flags.lock().unwrap().remove(id);
