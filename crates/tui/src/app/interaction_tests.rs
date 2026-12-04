@@ -730,6 +730,7 @@ async fn esc_while_a_turn_starts_cancels_the_turn_it_starts() {
     app.handle_submit("look into the flaky test".into()).await.unwrap();
     app.handle_submit("then fix it".into()).await.unwrap();
     assert!(app.running && app.session_id.is_none() && app.queued == ["then fix it"]);
+    assert_eq!(app.aux.starting.as_ref().map(|s| s.steers), Some(1), "the second prompt waits to steer the turn");
     press(&mut app, key(KeyCode::Esc)).await;
     drop(store);
     app.settle_starts().await;
@@ -737,7 +738,7 @@ async fn esc_while_a_turn_starts_cancels_the_turn_it_starts() {
     until_done(&mut app, &mut rx, &id).await;
     let text = app.transcript.export_text();
     assert!(!app.running && text.contains("## user\n\nlook into the flaky test\n") && text.contains("cancelled"), "{text}");
-    assert!(app.queued.is_empty() && app.composer.text() == "then fix it");
+    assert!(app.queued.is_empty() && app.aux.steered == 0 && app.composer.text() == "then fix it");
     drop(silent);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -960,6 +961,40 @@ async fn compact_or_reload_while_a_turn_starts_is_refused() {
 /// A turn whose Done the event loop reads before its start's report does not
 /// end until that report lands: the prompt queued meanwhile is sent after it,
 /// as the next turn, and nothing cancels it.
+/// A prompt entered while a turn's start is in flight steers that turn only
+/// where an Enter during the turn would have. Behind a prompt still queued
+/// it is held after it, in order, and the turn started from the queue takes
+/// neither. When the start fails it returns to the composer after the
+/// start's own prompt, steering nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_prompt_entered_while_a_turn_starts_steers_only_as_one_entered_during_it_would() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-steer-queue");
+    let bodies = answering_endpoint(&app);
+    app.queued = vec!["from the queue".into(), "still queued".into()];
+    app.send_next_queued();
+    app.handle_submit("entered while it starts".into()).await.unwrap();
+    assert_eq!(app.aux.starting.as_ref().map(|s| s.steers), Some(0));
+    app.settle_starts().await;
+    assert_eq!((app.queued.join("|").as_str(), app.aux.steered), ("still queued|entered while it starts", 0));
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+    let first = bodies.lock().unwrap()[0].clone();
+    assert!(first.contains("from the queue") && !first.contains("still queued") && !first.contains("entered while it starts"), "{first}");
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (mut app, dir, _rx) = live_app("openmax-start-steer-failed");
+    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    std::fs::write(dir.join("sessions/index.json"), "[{").unwrap();
+    app.handle_submit("keep this prompt".into()).await.unwrap();
+    app.handle_submit("and this one".into()).await.unwrap();
+    assert_eq!(app.aux.starting.as_ref().map(|s| s.steers), Some(1));
+    app.settle_starts().await;
+    assert!(!app.running && app.queued.is_empty() && app.aux.steered == 0);
+    assert_eq!(app.composer.text(), "keep this prompt\nand this one");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_ending_before_its_start_lands_flushes_the_queue_after_it() {
     let (mut app, dir, mut rx) = live_app("openmax-start-done-first");
