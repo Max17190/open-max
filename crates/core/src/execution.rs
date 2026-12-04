@@ -449,6 +449,8 @@ impl SpamWatch {
     }
     async fn wait_triggered(&self) {
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !self.triggered.load(Ordering::Acquire) { notified.await; }
     }
     fn info(&self) -> Option<(Duration, u64, String)> {
@@ -776,14 +778,26 @@ async fn combine_logs(
     for p in [stdout, stderr].into_iter().flatten() { let _ = tfs::remove_file(p).await; }
     Ok(res)
 }
+fn is_spill_entry_name(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy();
+    (n.starts_with("cmd-") && n.ends_with(".log")) || (n.starts_with(".openmax-") && n.ends_with(".tmp"))
+}
+pub(crate) fn prune_spill_dir_sync(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        if !is_spill_entry_name(&entry.file_name()) { continue; }
+        let Ok(m) = entry.metadata().and_then(|m| m.modified()) else { continue };
+        if now.duration_since(m).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 async fn prune_spill_dir(dir: &Path) {
     let Ok(mut entries) = tfs::read_dir(dir).await else { return };
     let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name();
-        let n = name.to_string_lossy();
-        let ours = (n.starts_with("cmd-") && n.ends_with(".log")) || (n.starts_with(".openmax-") && n.ends_with(".tmp"));
-        if !ours { continue; }
+        if !is_spill_entry_name(&entry.file_name()) { continue; }
         let Ok(m) = entry.metadata().await.and_then(|m| m.modified()) else { continue };
         if now.duration_since(m).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
             let _ = tfs::remove_file(entry.path()).await;
@@ -2240,6 +2254,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(70)).await;
         for _ in 0..40 { sc.push(&pat); }
         assert!(sust.info().is_some());
+        // Race-free wait_triggered: registering before notify_waiters never loses wakeup.
+        let rw = Arc::new(SpamWatch::new(tokio::time::Instant::now(), 64 * 1024, Duration::from_millis(20), Duration::from_secs(5)));
+        let rw2 = rw.clone();
+        let waiter = tokio::spawn(async move { rw2.wait_triggered().await; });
+        tokio::task::yield_now().await;
+        let mut rwc = SpamChunker::new(rw.clone());
+        for _ in 0..40 { rwc.push(&pat); }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        for _ in 0..40 { rwc.push(&pat); }
+        tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("wait_triggered lost wakeup").unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

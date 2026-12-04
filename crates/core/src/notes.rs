@@ -15,7 +15,7 @@ pub(crate) const MICRO_STEP_NOTE: &str = "[harness: 3+ single-call inspection tu
 pub(crate) const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
 pub(crate) const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
 pub(crate) const SINGLE_EDIT_BATCH_NOTE: &str = "[harness: 3+ consecutive single-file edit_file calls. Batch multi-file edits with edit_file.files[] and pass verify=\"<cmd>\" to check in the same turn.]";
-pub(crate) const SPEC_AUDIT_NOTE: &str = "[harness: before finishing, re-read the original request line by line and run one check verifying: (1) every exact format, syntax, naming, and domain requirement on your deliverables; (2) edge cases beyond any single example; (3) any previously failing tests. Fix any gap and re-verify before replying.]";
+pub(crate) const SPEC_AUDIT_NOTE: &str = "[harness: before finishing, re-read the original request line by line and run one independent check verifying: (1) every exact format, naming, boundary, API/exception, and domain constraint verbatim; (2) outputs against an independent reference or perturbed/unseen test input (never solely your own helper/inverse script); (3) any previously failing tests. Fix any gap and re-verify before replying.]";
 pub(crate) const EDIT_BASH_VERIFY_NOTE: &str = "[harness: alternating edit_file and bash turns. Pass verify=\"<cmd>\" on edit_file to edit and check in one turn.]";
 pub(crate) const BASH_EDIT_BYPASS_NOTE: &str = "[harness: 3+ workspace file edits via bash. Prefer edit_file (with edits[] / files[] and verify=\"<cmd>\") for safer, cleaner edits.]";
 pub(crate) const LONG_BASH_PACE_NOTE: &str = "[harness: long bash exploration with repeated timeouts since the last workspace edit. Apply your best validated finding to disk and run a concise end-to-end check.]";
@@ -373,6 +373,22 @@ enum ShellOp {
     CaseSemi,
     Bg,
 }
+fn strip_spill_log_paths(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("; bounded output log saved to ") { return std::borrow::Cow::Borrowed(s); }
+    let mut out = String::with_capacity(s.len());
+    for line in s.split_inclusive('\n') {
+        if let Some((head, rest)) = line.split_once("; bounded output log saved to ") {
+            if let Some((_, tail)) = rest.split_once("; tail or grep it with bash]") {
+                out.push_str(head);
+                out.push(']');
+                out.push_str(tail);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    std::borrow::Cow::Owned(out)
+}
 fn ws_digest(s: &str, exact: bool) -> [u8; 32] {
     let norm;
     let bytes = if exact { s.trim().as_bytes() } else { norm = s.split_whitespace().collect::<Vec<_>>().join(" "); norm.as_bytes() };
@@ -515,10 +531,22 @@ pub(crate) fn is_pure_file_write_cmd(cmd: &str) -> bool {
     };
     it.next().is_some_and(ok) && it.all(ok)
 }
+fn is_inline_python_edit(raw: &str, w: &str) -> bool {
+    if raw.contains("<<") { return true; }
+    let mut skip_val = false;
+    for a in seg_args(raw, w) {
+        if skip_val { skip_val = false; continue; }
+        if a == "-" { return true; }
+        if a == "-m" || a == "-W" || a == "-X" { skip_val = true; continue; }
+        if a == "--" || !a.starts_with('-') { return false; }
+        if !a.starts_with("--") && a[1..].contains('c') { return true; }
+    }
+    false
+}
 fn is_bash_file_edit(cmd: &str) -> bool {
     split_shell_segments(cmd).into_iter().any(|(raw, _)| {
         let w = cmd_head(raw).0;
-        matches!(w, "python" | "python3")
+        (matches!(w, "python" | "python3") && is_inline_python_edit(raw, w))
             || (w == "cat" && (raw.contains('>') || raw.contains("<<")))
             || (matches!(w, "sed" | "perl") && seg_args(raw, w).iter().any(|f| f.starts_with("--in-place") || (f.starts_with('-') && !f.starts_with("--") && f.contains('i'))))
     })
@@ -1099,7 +1127,8 @@ impl<'a> ClosingCheck<'a> {
             if ws_code_edit && is_bash_file_edit(&cmd) { self.st.bash_edit_streak = self.st.bash_edit_streak.saturating_add(1); }
             (self.st.bash_repeat, self.st.bash_repeat_ws) = (None, None);
         } else if !cmd.trim().is_empty() {
-            let sig = (ws_digest(&cmd, true), ws_digest(output, false), ok);
+            let norm_out = strip_spill_log_paths(output);
+            let sig = (ws_digest(&cmd, true), ws_digest(&norm_out, false), ok);
             match &mut self.st.bash_repeat {
                 Some((s, n, _)) if *s == sig => *n = n.saturating_add(1),
                 slot => *slot = Some((sig, 1, false)),
@@ -1149,7 +1178,7 @@ impl<'a> ClosingCheck<'a> {
         let s = &mut self.st;
         let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
         let failed_bash = !s.mutated.is_empty() && s.last_bash_failed && !s.asked_failure;
-        let spec_audit_due = !dirty && has_ws_edit && !s.last_bash_failed && !s.spec_audited && s.asked_cycle != Some(s.edit_cycle) && s.converge_nudged != Some(s.edit_cycle);
+        let spec_audit_due = !dirty && has_ws_edit && !s.last_bash_failed && !s.spec_audited && s.executed_rounds >= 5 && s.asked_cycle != Some(s.edit_cycle) && s.converge_nudged != Some(s.edit_cycle);
         let note = if unverified && (s.edited_after_bash || !failed_bash) {
             Some(UNVERIFIED_EDIT_NOTE.into())
         } else if failed_bash {
@@ -1667,11 +1696,19 @@ mod tests {
         assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
 
         let mut cc_spec = ClosingCheck::new(&dir);
-        cc_spec.st.executed_rounds = 3;
+        cc_spec.st.executed_rounds = 4;
         rec_edit(&mut cc_spec, "write_file", "a.txt", None, "ok");
         rec_bash(&mut cc_spec, "cargo test", true, "ok", || {});
-        assert_eq!(cc_spec.note_if_due_with_env(4, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
-        assert!(cc_spec.note_if_due_with_env(5, 20, false, None).is_none());
+        assert!(cc_spec.note_if_due_with_env(4, 20, false, None).is_none());
+        cc_spec.st.executed_rounds = 5;
+        assert_eq!(cc_spec.note_if_due_with_env(5, 20, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert!(cc_spec.note_if_due_with_env(6, 20, false, None).is_none());
+        // is_bash_file_edit flags inline patching (`python -c`, `-uc`, heredoc, `sed -i`) but not `.py` scripts (even with `-c` script args).
+        assert!(!is_bash_file_edit("python3 eval_check.py && python scripts/gen.py -c config.yaml"));
+        assert!(is_bash_file_edit("python3 -c \"open('a.txt','w').write('x')\""));
+        assert!(is_bash_file_edit("python3 -uc \"open('a.txt','w').write('x')\""));
+        assert!(is_bash_file_edit("python3 <<'EOF'\nopen('a.txt','w').write('x')\nEOF"));
+        assert!(is_bash_file_edit("sed -i 's/a/b/' a.txt"));
         fs::write(dir.join("a.txt"), "v2\n").unwrap();
         rec_edit(&mut cc_spec, "edit_file", "a.txt", None, "ok");
         fs::write(dir.join("a.txt"), "v1\n").unwrap();
@@ -1870,6 +1907,18 @@ mod tests {
             sc.observe_round(&[mk_tc("bash", serde_json::json!({"command": cmd}))]);
         }
         assert!(sc.take_loop_hint().unwrap().contains("4 consecutive single-command bash inspection calls"));
+        let mut rc = ClosingCheck::new(&dir);
+        let rep_args = serde_json::json!({"command": "cat big.txt"});
+        for i in 1..=6 {
+            let out = format!(
+                "[middle of output truncated; bounded output log saved to /tmp/cmd-logs/cmd-ok-uuid-{i}.log; tail or grep it with bash]\nsame body"
+            );
+            rc.record("bash", &rep_args, true, true, &out, None);
+            if i == 3 {
+                assert!(rc.take_loop_hint().unwrap().contains("repeated 3 times in a row"));
+            }
+        }
+        assert_eq!(rc.bash_loop_block("bash", &rep_args), Some(BASH_LOOP_BLOCK_NOTE));
         let _ = fs::remove_dir_all(&dir);
     }
 }

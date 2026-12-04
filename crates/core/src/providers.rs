@@ -154,9 +154,9 @@ pub(crate) fn reply_limits(context: usize, max_tokens: usize) -> (usize, usize) 
     let limit = max_tokens.max(1).min(context.saturating_sub(2048).max(1));
     (limit, limit.min((context / 8).max(4096)))
 }
-const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 8_192;
-pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 24_576;
-pub(crate) const THOUGHT_MAX_ASK: usize = 32_768;
+const SOFT_CHECKPOINT_FIRST_ASK_CAP: usize = 16_384;
+pub(crate) const THOUGHT_LOOP_EVICT_TOKENS: usize = 49_152;
+pub(crate) const THOUGHT_MAX_ASK: usize = 65_536;
 fn is_soft_effort(effort: Option<crate::config::ReasoningEffort>) -> bool {
     use crate::config::ReasoningEffort as E;
     matches!(effort, Some(E::Low | E::Medium | E::High | E::XHigh | E::Max))
@@ -216,8 +216,12 @@ impl CutState {
         }
         self.is_thought_loop(ceiling)
     }
-    pub fn on_uncut(&mut self, no_room: bool) {
-        let next = u32::from(self.total_cuts >= 2).max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2);
+    pub fn on_uncut(&mut self, no_room: bool, keeps_base: bool) {
+        let next = if keeps_base {
+            u32::from(self.total_cuts >= 2)
+        } else {
+            u32::from(self.total_cuts >= 2).max(u32::from(self.cuts > 1 || self.total_cuts >= 3) * 2)
+        };
         let base_raise = if no_room { 0 } else { self.base_raise.max(next) };
         *self = Self { total_cuts: self.total_cuts, base_raise, raise: base_raise, ..Self::default() };
     }
@@ -737,22 +741,28 @@ mod tests {
 
         for effort in [ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::Max] {
             let ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(effort), ..Default::default() }, dir.path()).unwrap();
-            assert_eq!((ep.max_tokens, ep.keeps_base_ask()), (8_192, true));
+            assert_eq!((ep.max_tokens, ep.keeps_base_ask()), (16_384, true));
         }
         let ep = resolve(&Settings { provider: Some("p".into()), model: "m".into(), reasoning_effort: Some(ReasoningEffort::High), ..Default::default() }, dir.path()).unwrap();
         let mut cs = CutState::default();
-        assert!(!cs.note_thought_cut(true, 8_192, ep.reply_ceiling));
+        assert!(!cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
+        cs.on_cut();
         cs.cuts = 1;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(1));
-        assert!(cs.note_thought_cut(true, 16_384, ep.reply_ceiling));
+        assert!(cs.note_thought_cut(true, 32_768, ep.reply_ceiling));
+        cs.on_cut();
         cs.cuts = 2;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), Some(2));
-        assert!(cs.note_thought_cut(true, 32_768, ep.reply_ceiling));
+        assert!(cs.note_thought_cut(true, 65_536, ep.reply_ceiling));
+        cs.on_cut();
         cs.cuts = 3;
         assert_eq!(cs.advance(&ep, 1_000, true, true, false, true), None);
-        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (32_768, 1));
-        cs.on_uncut(ep.keeps_base_ask());
-        assert_eq!((cs.raise, cs.stalled), (0, 0));
+        assert_eq!((ep.raised_limit(1_000, cs.raise), cs.stalled), (65_536, 1));
+        // After >=2 cuts with room, soft-effort promotes sticky base_raise=1 (32_768); no_room resets to 0.
+        cs.on_uncut(false, ep.keeps_base_ask());
+        assert_eq!((cs.base_raise, cs.raise, cs.stalled), (1, 1, 0));
+        cs.on_uncut(true, ep.keeps_base_ask());
+        assert_eq!((cs.base_raise, cs.raise, cs.stalled), (0, 0, 0));
 
         // Flat settings reserve formula + docs/configuration.md pin.
         for (ctx, max, want) in [(4096, 100_000, (2048, 2048)), (262_144, 262_144, (260_096, 32_768)), (1_048_576, 393_216, (393_216, 131_072))] {

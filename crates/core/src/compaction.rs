@@ -673,7 +673,8 @@ impl EpochController {
             let age = self.epoch_turns(ms, t1_end(ms));
             self.eligible(ep, s, age) && {
                 let (t1, tail, act, tail_tok, c) = self.metrics(ep, win, ms, f, est);
-                let c = if self.verified_clean { c.saturating_add(c / 2) } else { c };
+                let la = ep.prices.and_then(|p| p.long_above);
+                let c = if self.verified_clean { c.saturating_add(c / 2).min(eoq_cap(win, la, ep.compaction_tokens)) } else { c };
                 act >= c && tail > t1 && act > 0 && act.saturating_sub(tail_tok) * 2 >= act
             }
         };
@@ -801,12 +802,12 @@ fn compact_diff_preview(patch: &str) -> String {
             } else if let Some(p) = (l == "+++ /dev/null").then(|| from.take()).flatten() {
                 ls.push(clip_one_line(&format!("--- a/{p} (deleted)"), 120));
             }
-        } else if n < 4 && matches!(l.as_bytes().first(), Some(b'+' | b'-')) {
+        } else if n < 8 && matches!(l.as_bytes().first(), Some(b'+' | b'-')) {
             n += 1;
             ls.push(clip_one_line(l, 120));
         }
     }
-    cap_lines_and_bytes(&ls.join("\n"), 48, 1_800)
+    cap_lines_and_bytes(&ls.join("\n"), 72, 2_800)
 }
 async fn git_run(root: &Path, args: &str, cap: u64, dur: Duration) -> Opt<String> {
     use tokio::io::AsyncReadExt as _;
@@ -1198,9 +1199,9 @@ impl WorkspaceProjection {
             diff_at += 1;
         }
         if let Some(diff) = &self.git_diff {
-            let room = MAX_MILESTONE_BYTES.saturating_sub(used(&ls) + 38).min(1_800);
+            let room = MAX_MILESTONE_BYTES.saturating_sub(used(&ls) + 38).min(2_800);
             if room >= 64 {
-                let body = cap_lines_and_bytes(diff, 48, room);
+                let body = cap_lines_and_bytes(diff, 72, room);
                 ls.insert(diff_at, format!("Active diff:\n{body}"));
             }
         }
@@ -1948,5 +1949,21 @@ pub(crate) mod tests {
         assert_eq!(dmsgs.iter().find(|m| m.tool_call_id.as_deref() == Some("t_multi")).unwrap().content.as_deref(), Some("=== a.rs ===\n1 fn keep() {}\n[earlier read archived by compaction; re-read if needed]\n2 fn end() {}\n"));
         assert!(dmsgs.iter().all(|m| !m.content.as_deref().is_some_and(|c| c.contains(crate::tools::UNCHANGED_READ_PREFIX))));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verified_clean_boost_clamps_to_eoq_cap_long_above_and_diff_preview_keeps_hunks() {
+        let ep = frontier_endpoint(400_000, Some(crate::providers::Prices { input: 1.0, cached_input: 0.1, output: 4.0, cache_write: None, long_above: Some(200_000), long_multiplier: Some(2.0) }));
+        let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..30 { msgs.extend(tool_exchange(&format!("c{i}"), "bash", r#"{"command":"test"}"#, &"x".repeat(24_000))); }
+        let mut ec = EpochController { turns_since_fold: 30, verified_clean: true, ..Default::default() };
+        let (_, _, fold) = ec.plan(&ep, &crate::config::Settings::default(), 380_000, 1_000, 1.0, None, true, false, &msgs, &ChatMessage::estimated_tokens);
+        // act (~180k) exceeds eoq_cap(long_above=200k - 24k = 176k) even with verified_clean=true!
+        assert!(fold, "verified_clean 1.5x boost must clamp to eoq_cap (long_above - 24k)");
+
+        let mut patch = String::from("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,8 +1,8 @@ fn f()\n");
+        for i in 1..=8 { patch.push_str(&format!("+let line_{i} = {i};\n")); }
+        let prev = compact_diff_preview(&patch);
+        assert!(prev.contains("+let line_7 = 7;") && prev.contains("+let line_8 = 8;"));
     }
 }
