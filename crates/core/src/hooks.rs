@@ -1039,12 +1039,26 @@ pub(crate) fn hooks_fingerprint(data_dir: &Path, project_root: &Path) -> u64 {
             bytes.hash(&mut h);
             if let Some(text) = bytes.as_ref().and_then(|b| std::str::from_utf8(b).ok()) {
                 if let Ok(hook) = parse_hook_source(&path, text) {
+                    let mut targets: Vec<PathBuf> = Vec::new();
+                    let mut push_target = |raw: &str, must_exist: bool| {
+                        if raw.is_empty() || raw.starts_with('-') {
+                            return;
+                        }
+                        let p = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { project_root.join(raw) };
+                        if (!must_exist || p.is_file()) && !targets.contains(&p) {
+                            targets.push(p);
+                        }
+                    };
                     if let Some(script) = hook.script() {
-                        let target = if Path::new(script).is_absolute() {
-                            PathBuf::from(script)
-                        } else {
-                            project_root.join(script)
-                        };
+                        push_target(script, false);
+                    }
+                    if hook.command.contains('/') || Path::new(&hook.command).is_absolute() {
+                        push_target(&hook.command, true);
+                    }
+                    for arg in &hook.args {
+                        push_target(arg, true);
+                    }
+                    for target in targets {
                         target.hash(&mut h);
                         std::fs::read(&target).ok().hash(&mut h);
                         #[cfg(unix)]
@@ -2438,6 +2452,29 @@ command = "{}"
             .await;
         let _ = std::fs::remove_dir_all(dir);
         assert_eq!(result, PreToolResult::Block { reason: "[0]".into() });
+    }
+
+    #[test]
+    fn hooks_fingerprint_tracks_script_behind_interpreter_flags() {
+        let dir = tempfile_dir();
+        let (data, project) = (dir.join("data"), dir.join("project"));
+        std::fs::create_dir_all(project.join(".openmax/hooks")).unwrap();
+        std::fs::create_dir_all(project.join("scripts")).unwrap();
+        let script = project.join("scripts/gate.py");
+        std::fs::write(&script, "import sys; sys.exit(0)\n").unwrap();
+        write_hook_toml(
+            &project.join(".openmax/hooks"),
+            "gate.toml",
+            "event = \"pre_tool_use\"\ncommand = \"python3\"\nargs = [\"-O\", \"scripts/gate.py\"]\n",
+        );
+        let before = hooks_fingerprint(&data, &project);
+        std::fs::write(&script, "import sys; sys.exit(1)\n").unwrap();
+        let after = hooks_fingerprint(&data, &project);
+        assert_ne!(before, after, "editing a script passed behind interpreter flags must change hooks_fingerprint");
+        std::fs::remove_file(&script).unwrap();
+        let deleted = hooks_fingerprint(&data, &project);
+        assert_ne!(after, deleted, "deleting a script passed behind interpreter flags must change hooks_fingerprint");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn tempfile_dir() -> PathBuf {
