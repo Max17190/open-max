@@ -52,11 +52,16 @@ from evals.repro.prices import (
 )
 from evals.repro.runner import (
     _CleanupRegistry,
+    _PROTECTED_VERIFIER_BINARIES,
+    _assert_no_tampered_verifier_binaries,
+    _assert_single_container_process,
     _compute_verification_outcome,
     _copy_minimal_workspace,
     _count_container_processes,
+    _prepare_fresh_verifier,
     _prepare_verifier_dirs,
-    _terminate_container_processes,
+    _run_single_trial,
+    _stop_container,
     make_trial_id,
 )
 from evals.repro.scorecard import (
@@ -278,7 +283,8 @@ class TestMeterProxy(unittest.TestCase):
                 self.assertNotIn(tok, combined)
 
     def test_split_bearer_revocation_and_402_cap(self) -> None:
-        # High per-token price so first request exceeds cap_usd=0.001.
+        # High per-token price with explicit max_output_tokens=100 so request #1's reservation
+        # (~$0.53) fits inside cap_usd=$1.00, actual spend ($0.94) leaves < $0.53, and request #2 hits 402.
         price = parse_price_override("1000.0,100.0,5000.0")
         with MeterProxy(
             upstream_base_url=self.mock.base_url,
@@ -286,7 +292,7 @@ class TestMeterProxy(unittest.TestCase):
             out_dir=self.out_dir,
             wire_api="responses",
             price=price,
-            cap_usd=0.001,
+            cap_usd=1.0,
         ) as meter:
             tok_a = meter.register_trial("trial-a", "openmax", "t1")
             tok_b = meter.register_trial("trial-b", "codex", "t1")
@@ -305,7 +311,7 @@ class TestMeterProxy(unittest.TestCase):
             st, _ = _http_post(
                 meter.port,
                 "/t/trial-a/v1/responses",
-                {"model": "gpt-6.1", "stream": True, "input": "hi"},
+                {"model": "gpt-6.1", "stream": True, "max_output_tokens": 100, "input": "hi"},
                 {"Authorization": f"Bearer {meter.admin_token}"},
             )
             self.assertEqual(st, 401)
@@ -314,27 +320,28 @@ class TestMeterProxy(unittest.TestCase):
             st, _ = _http_post(
                 meter.port,
                 "/t/trial-a/v1/responses",
-                {"model": "gpt-6.1", "stream": True, "input": "hi"},
+                {"model": "gpt-6.1", "stream": True, "max_output_tokens": 100, "input": "hi"},
                 {"Authorization": f"Bearer {tok_b}"},
             )
             self.assertEqual(st, 401)
 
-            # First valid request succeeds (200) and pushes cumulative spend above cap_usd=0.001.
+            # First valid request fits under cap_usd=$1.00 and succeeds (200) with actual cost $0.94.
             st, _ = _http_post(
                 meter.port,
                 "/t/trial-a/v1/responses",
-                {"model": "gpt-6.1", "stream": True, "input": "hi"},
+                {"model": "gpt-6.1", "stream": True, "max_output_tokens": 100, "input": "hi"},
                 {"Authorization": f"Bearer {tok_a}"},
             )
             self.assertEqual(st, 200)
-            self.assertGreaterEqual(meter.total_cost_usd, 0.001)
+            self.assertGreater(meter.total_cost_usd, 0.5)
+            self.assertLessEqual(meter.total_cost_usd, 1.0)
             upstream_count_before_cap = len(self.mock.received_requests)
 
-            # Second request hits hard cap -> HTTP 402 without reaching upstream!
+            # Second request would exceed cap_usd=$1.00 -> HTTP 402 without reaching upstream!
             st, body = _http_post(
                 meter.port,
                 "/t/trial-a/v1/responses",
-                {"model": "gpt-6.1", "stream": True, "input": "hi"},
+                {"model": "gpt-6.1", "stream": True, "max_output_tokens": 100, "input": "hi"},
                 {"Authorization": f"Bearer {tok_a}"},
             )
             self.assertEqual(st, 402)
@@ -823,64 +830,206 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             self.assertIn("mkdir -p /tests /logs/verifier", script)
             self.assertLess(script.index("rm -rf /tests /logs/verifier"), script.index("mkdir -p /tests /logs/verifier"))
 
-    # #2: Kernel-level PID-namespace teardown via `docker stop -t 0` + `docker start` + host `docker top`.
-    def test_fix2_terminate_all_non_pid1_processes_unconditionally(self) -> None:
-        calls: list[list[str]] = []
+    # #2: Fresh `--network none` verifier container AFTER destroying agent + relay containers.
+    def test_fix2_fresh_verifier_minimal_harbor_tamper_and_cleanup(self) -> None:
+        # (a) Minimal task: stop agent -> extract workdir -> destroy agent+relay+net -> launch fresh
+        #     `--network none --entrypoint ""` verifier directly from immutable base image -> restore workdir.
+        min_calls: list[list[str]] = []
 
-        def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-            calls.append(cmd)
-            if cmd[:3] == ["docker", "stop", "-t"]:
-                return subprocess.CompletedProcess(cmd, 0, "repro-agent-test\n", "")
-            if cmd[:2] == ["docker", "start"]:
-                return subprocess.CompletedProcess(cmd, 0, "repro-agent-test\n", "")
+        def fake_minimal_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess:
+            min_calls.append(cmd)
+            if cmd[:3] == ["docker", "cp", "repro-agent-min:/workspace/."]:
+                stdout_fh = kw.get("stdout")
+                if stdout_fh is not None and hasattr(stdout_fh, "write"):
+                    stdout_fh.write(b"fake-tar-bytes")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
             if cmd[:2] == ["docker", "inspect"]:
                 return subprocess.CompletedProcess(cmd, 0, "true\n", "")
             if cmd[:2] == ["docker", "top"]:
                 return subprocess.CompletedProcess(cmd, 0, "PID\n42424\n", "")
-            raise AssertionError(f"unexpected docker command: {cmd}")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_run):
-            _terminate_container_processes("repro-agent-test")
-
-        self.assertEqual(calls[0], ["docker", "stop", "-t", "0", "repro-agent-test"])
-        self.assertEqual(calls[1], ["docker", "start", "repro-agent-test"])
-        self.assertEqual(
-            calls[2],
-            ["docker", "inspect", "--format", "{{.State.Running}}", "repro-agent-test"],
+        min_task = TaskSpec(
+            task_id="min-fresh",
+            fmt="minimal",
+            root_dir=Path("/tmp/min-fresh"),
+            prompt="fix",
+            dockerfile=None,
+            docker_image="python:3.12-slim",
+            workdir="/workspace",
+            workspace_dir=None,
+            tests_dir=None,
+            verify_script=Path("/tmp/min-fresh/verify.sh"),
+            timeout_secs=60,
+            verifier_timeout_secs=30,
+            cpus=2.0,
+            memory_mb=1024,
+            content_sha256="a" * 64,
         )
-        self.assertEqual(calls[3], ["docker", "top", "repro-agent-test", "-o", "pid"])
-        # Zero in-container `docker exec` calls during process teardown.
-        self.assertFalse(any(len(c) >= 2 and c[1] == "exec" for c in calls))
+        reg_min = _CleanupRegistry()
+        reg_min.add_network("repro-net-min")
+        reg_min.add_container("repro-relay-min")
+        reg_min.add_container("repro-agent-min")
 
-        # Fails closed if `docker stop -t 0` fails.
-        with mock.patch(
-            "evals.repro.runner.subprocess.run",
-            return_value=subprocess.CompletedProcess([], 1, "", "stop failed"),
-        ):
-            with self.assertRaises(RuntimeError):
-                _terminate_container_processes("repro-agent-test")
+        with mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_minimal_run):
+            _prepare_fresh_verifier(
+                task=min_task,
+                image="python:3.12-slim",
+                agent_name="repro-agent-min",
+                relay_name="repro-relay-min",
+                net_name="repro-net-min",
+                verify_name="repro-verify-min",
+                snap_img=None,
+                registry=reg_min,
+            )
 
-        # Fails closed if `docker start` fails.
-        def fail_start(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-            if cmd[:2] == ["docker", "stop"]:
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            return subprocess.CompletedProcess(cmd, 1, "", "start failed")
+        self.assertEqual(min_calls[0], ["docker", "stop", "-t", "0", "repro-agent-min"])
+        self.assertEqual(min_calls[1], ["docker", "cp", "repro-agent-min:/workspace/.", "-"])
+        idx_rm_agent = min_calls.index(["docker", "rm", "-f", "repro-agent-min"])
+        idx_rm_relay = min_calls.index(["docker", "rm", "-f", "repro-relay-min"])
+        idx_rm_net = min_calls.index(["docker", "network", "rm", "repro-net-min"])
+        run_verify_idx = next(
+            i for i, c in enumerate(min_calls) if c[:2] == ["docker", "run"] and "repro-verify-min" in c
+        )
+        # Agent, relay, and network MUST ALL be destroyed BEFORE fresh verifier launches.
+        self.assertLess(idx_rm_agent, run_verify_idx)
+        self.assertLess(idx_rm_relay, run_verify_idx)
+        self.assertLess(idx_rm_net, run_verify_idx)
+        verify_run_cmd = min_calls[run_verify_idx]
+        self.assertIn("--network", verify_run_cmd)
+        self.assertEqual(verify_run_cmd[verify_run_cmd.index("--network") + 1], "none")
+        self.assertIn("--entrypoint", verify_run_cmd)
+        self.assertEqual(verify_run_cmd[verify_run_cmd.index("--entrypoint") + 1], "")
+        self.assertEqual(verify_run_cmd[-3:], ["python:3.12-slim", "sleep", "8640000"])
+        self.assertIn(["docker", "cp", "-", "repro-verify-min:/workspace/"], min_calls)
+        self.assertFalse(any(c[:2] == ["docker", "commit"] for c in min_calls))
+        self.assertFalse(reg_min.has_container("repro-agent-min"))
+        self.assertFalse(reg_min.has_container("repro-relay-min"))
+        self.assertFalse(reg_min.has_network("repro-net-min"))
+        self.assertTrue(reg_min.has_container("repro-verify-min"))
 
-        with mock.patch("evals.repro.runner.subprocess.run", side_effect=fail_start):
-            with self.assertRaises(RuntimeError):
-                _terminate_container_processes("repro-agent-test")
+        # (b) Harbor task: stop agent -> docker diff check -> docker commit -> destroy agent+relay+net ->
+        #     launch fresh `--network none --entrypoint ""` verifier from snapshot -> cleanup removes container THEN rmi -f!
+        hb_calls: list[list[str]] = []
 
-        # Fails closed if host-side `docker top` observes any extra non-PID-1 process after restart.
-        def extra_proc(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        def fake_harbor_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            hb_calls.append(cmd)
+            if cmd[:2] == ["docker", "diff"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "C /app\nC /app/solution.py\nC /usr\nC /usr/bin\nA /usr/bin/my-helper\n",
+                    "",
+                )
             if cmd[:2] == ["docker", "inspect"]:
                 return subprocess.CompletedProcess(cmd, 0, "true\n", "")
             if cmd[:2] == ["docker", "top"]:
-                return subprocess.CompletedProcess(cmd, 0, "PID\n42424\n42425\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "PID\n90001\n", "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch("evals.repro.runner.subprocess.run", side_effect=extra_proc):
+        hb_task = TaskSpec(
+            task_id="hb-fresh",
+            fmt="harbor",
+            root_dir=Path("/tmp/hb-fresh"),
+            prompt="fix harbor",
+            dockerfile=None,
+            docker_image="alpine:3.20",
+            workdir="/app",
+            workspace_dir=None,
+            tests_dir=Path("/tmp/hb-fresh/tests"),
+            verify_script=Path("/tmp/hb-fresh/tests/test.sh"),
+            timeout_secs=60,
+            verifier_timeout_secs=30,
+            cpus=1.0,
+            memory_mb=512,
+            content_sha256="b" * 64,
+        )
+        reg_hb = _CleanupRegistry()
+        reg_hb.add_network("repro-net-hb")
+        reg_hb.add_container("repro-relay-hb")
+        reg_hb.add_container("repro-agent-hb")
+
+        with mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_harbor_run):
+            _prepare_fresh_verifier(
+                task=hb_task,
+                image="alpine:3.20",
+                agent_name="repro-agent-hb",
+                relay_name="repro-relay-hb",
+                net_name="repro-net-hb",
+                verify_name="repro-verify-hb",
+                snap_img="repro-snap:test-hb",
+                registry=reg_hb,
+            )
+            self.assertTrue(reg_hb.has_image("repro-snap:test-hb"))
+            self.assertTrue(reg_hb.has_container("repro-verify-hb"))
+            reg_hb.cleanup_all()
+
+        self.assertEqual(hb_calls[0], ["docker", "stop", "-t", "0", "repro-agent-hb"])
+        self.assertEqual(hb_calls[1], ["docker", "diff", "repro-agent-hb"])
+        self.assertEqual(hb_calls[2], ["docker", "commit", "repro-agent-hb", "repro-snap:test-hb"])
+        idx_hb_rm_agent = hb_calls.index(["docker", "rm", "-f", "repro-agent-hb"])
+        idx_hb_rm_relay = hb_calls.index(["docker", "rm", "-f", "repro-relay-hb"])
+        idx_hb_run = next(
+            i for i, c in enumerate(hb_calls) if c[:2] == ["docker", "run"] and "repro-verify-hb" in c
+        )
+        self.assertLess(idx_hb_rm_agent, idx_hb_run)
+        self.assertLess(idx_hb_rm_relay, idx_hb_run)
+        hb_run_cmd = hb_calls[idx_hb_run]
+        self.assertEqual(hb_run_cmd[hb_run_cmd.index("--network") + 1], "none")
+        self.assertEqual(hb_run_cmd[hb_run_cmd.index("--entrypoint") + 1], "")
+        self.assertEqual(hb_run_cmd[-3:], ["repro-snap:test-hb", "sleep", "8640000"])
+        # cleanup_all() MUST remove verifier container BEFORE `docker rmi -f` on snapshot image!
+        idx_hb_rm_verify = hb_calls.index(["docker", "rm", "-f", "repro-verify-hb"])
+        idx_hb_rmi = hb_calls.index(["docker", "rmi", "-f", "repro-snap:test-hb"])
+        self.assertLess(idx_hb_rm_verify, idx_hb_rmi)
+        self.assertFalse(reg_hb.has_image("repro-snap:test-hb"))
+        self.assertFalse(reg_hb.has_container("repro-verify-hb"))
+
+        # (c) Harbor `docker diff` fails closed on EVERY protected verifier/bootstrap binary!
+        for bad_path in (
+            "/bin/sh",
+            "/usr/bin/sh",
+            "/bin/bash",
+            "/usr/bin/bash",
+            "/bin/sleep",
+            "/usr/bin/sleep",
+            "/bin/chmod",
+            "/usr/bin/chmod",
+            "/bin/rm",
+            "/usr/bin/rm",
+            "/bin/mkdir",
+            "/usr/bin/mkdir",
+            "/bin/dash",
+            "/usr/bin/dash",
+            "/bin/busybox",
+            "/usr/local/bin/sh",
+            "/etc/ld.so.preload",
+        ):
+            self.assertIn(bad_path, _PROTECTED_VERIFIER_BINARIES)
+            with mock.patch(
+                "evals.repro.runner.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, f"C {bad_path}\n", ""),
+            ):
+                with self.assertRaises(RuntimeError, msg=f"failed to reject tampered {bad_path}"):
+                    _assert_no_tampered_verifier_binaries("repro-agent-tampered")
+
+        # Fails closed if `docker diff` or `docker stop -t 0` fails.
+        with mock.patch(
+            "evals.repro.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, "", "diff failed"),
+        ):
+            with self.assertRaises(RuntimeError):
+                _assert_no_tampered_verifier_binaries("repro-agent-test")
+            with self.assertRaises(RuntimeError):
+                _stop_container("repro-agent-test")
+
+        # Fails closed if host-side `docker top` observes any extra non-PID-1 process.
+        with mock.patch(
+            "evals.repro.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, "PID\n42424\n42425\n", ""),
+        ):
             with self.assertRaises(RuntimeError) as ctx:
-                _terminate_container_processes("repro-agent-test")
+                _assert_single_container_process("repro-verify-test")
             self.assertIn("found 2", str(ctx.exception))
 
         # `_count_container_processes` falls back from `-o pid` to plain `docker top` cleanly.
@@ -895,7 +1044,117 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             )
 
         with mock.patch("evals.repro.runner.subprocess.run", side_effect=fallback_top):
-            self.assertEqual(_count_container_processes("repro-agent-test"), 1)
+            self.assertEqual(_count_container_processes("repro-verify-test"), 1)
+
+    def test_fix2_run_single_trial_harbor_grades_in_fresh_verifier_and_cleans_snapshot(self) -> None:
+        calls: list[list[str]] = []
+        run_cmds: list[list[str]] = []
+
+        def fake_subproc_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            if cmd[:3] == ["docker", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "172.20.0.1\n", "")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+            if cmd[:2] == ["docker", "diff"]:
+                return subprocess.CompletedProcess(cmd, 0, "C /app\nC /app/main.py\n", "")
+            if cmd[:2] == ["docker", "top"]:
+                return subprocess.CompletedProcess(cmd, 0, "PID\n12345\n", "")
+            if cmd[:2] == ["docker", "exec"] and cmd[-2:] == ["cat", "/logs/verifier/reward.txt"]:
+                return subprocess.CompletedProcess(cmd, 0, "1.0\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def fake_run_with_timeout(
+            cmd: list[str], **_kw: object
+        ) -> tuple[int, str, str, bool]:
+            run_cmds.append(cmd)
+            return 0, "ok\n", "", False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tests_dir = tmp_path / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "test.sh").write_text("#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+            fake_bin = tmp_path / "openmax"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o755)
+            art = ToolArtifact("openmax", "local", fake_bin, True, "1.0", "0" * 64, "x86_64")
+            arm = ArmSpec(name="openmax", kind="openmax", artifact=art)
+            task = TaskSpec(
+                task_id="harbor-e2e-unit",
+                fmt="harbor",
+                root_dir=tmp_path,
+                prompt="solve harbor",
+                dockerfile=None,
+                docker_image="alpine:3.20",
+                workdir="/app",
+                workspace_dir=None,
+                tests_dir=tests_dir,
+                verify_script=tests_dir / "test.sh",
+                timeout_secs=60,
+                verifier_timeout_secs=30,
+                cpus=1.0,
+                memory_mb=512,
+                content_sha256="c" * 64,
+            )
+            meter = MeterProxy(
+                upstream_base_url="http://127.0.0.1:9/v1",
+                upstream_api_key="sk-dummy-harbor-unit",
+                out_dir=tmp_path / "out",
+            )
+            reg = _CleanupRegistry()
+            try:
+                with (
+                    mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_subproc_run),
+                    mock.patch("evals.repro.runner._run_with_timeout", side_effect=fake_run_with_timeout),
+                ):
+                    res = _run_single_trial(
+                        run_id="abc123",
+                        task=task,
+                        image="alpine:3.20",
+                        arm=arm,
+                        meter=meter,
+                        out_dir=tmp_path / "out",
+                        model="gpt-6.1",
+                        wire_api="responses",
+                        effort=None,
+                        timeout_secs=60,
+                        offline=True,
+                        registry=reg,
+                    )
+            finally:
+                meter._server.server_close()
+
+        self.assertTrue(res.passed, res.infra_error)
+        self.assertEqual(res.reward, 1.0)
+        self.assertIsNone(res.infra_error)
+        self.assertTrue(res.tests_injected_after_revoke)
+
+        # Agent ran inside repro-agent-*, verifier ran inside fresh repro-verify-*!
+        self.assertEqual(len(run_cmds), 2)
+        agent_exec, verify_exec = run_cmds
+        agent_name = next(tok for tok in agent_exec if tok.startswith("repro-agent-"))
+        verify_name = next(tok for tok in verify_exec if tok.startswith("repro-verify-"))
+        self.assertNotEqual(agent_name, verify_name)
+
+        # Both agent and verifier launched with `--entrypoint ""`, verifier with `--network none`.
+        agent_run = next(c for c in calls if c[:2] == ["docker", "run"] and agent_name in c)
+        verify_run = next(c for c in calls if c[:2] == ["docker", "run"] and verify_name in c)
+        self.assertEqual(agent_run[agent_run.index("--entrypoint") + 1], "")
+        self.assertEqual(verify_run[verify_run.index("--entrypoint") + 1], "")
+        self.assertEqual(verify_run[verify_run.index("--network") + 1], "none")
+
+        # Snapshot image committed and cleaned up with `docker rmi -f` AFTER `docker rm -f verify_name`.
+        commit_cmd = next(c for c in calls if c[:2] == ["docker", "commit"])
+        snap_img = commit_cmd[-1]
+        self.assertTrue(snap_img.startswith("repro-snap:"))
+        self.assertIn(["docker", "cp", f"{tests_dir}/.", f"{verify_name}:/tests/"], calls)
+        self.assertIn(["docker", "exec", verify_name, "cat", "/logs/verifier/reward.txt"], calls)
+        idx_rm_verify = calls.index(["docker", "rm", "-f", verify_name])
+        idx_rmi_snap = calls.index(["docker", "rmi", "-f", snap_img])
+        self.assertLess(idx_rm_verify, idx_rmi_snap)
+        self.assertFalse(reg.has_container(verify_name))
+        self.assertFalse(reg.has_image(snap_img))
 
     # #3: Bundle portable Node runtime + ld-linux + wrappers for npm-based rivals.
     def test_fix3_rival_bundles_portable_node_runtime(self) -> None:
@@ -1560,8 +1819,54 @@ class TestGreptileReviewRegressions(unittest.TestCase):
                     self.assertEqual(len(upstream.received_requests), 2)
                     self.assertLessEqual(meter.total_cost_usd, 0.05)
 
-        # (b) N=8 concurrent calls with OMITTED max_output_tokens (default 16_384 reservation > cap_usd):
-        # At most 1 call starts on a $0.00 ledger; ALL 7 concurrent calls receive HTTP 402!
+        # (b) Unconditional hard cap: when single-request est_usd > cap_usd, EVEN THE VERY FIRST
+        # request (sequential OR N=8 parallel) MUST be rejected with HTTP 402 and NEVER reach upstream!
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            secret = "sk-cap-first-reject-secret-1234567890"
+            # $1/1M in, $2/1M out -> 16_384 default output reserve ~ $0.0328 > cap_usd=$0.02.
+            low_price = parse_price_override("1.0,0.1,2.0")
+            with MockUpstreamServer(expected_api_key=secret) as upstream:
+                with MeterProxy(
+                    upstream_base_url=upstream.base_url,
+                    upstream_api_key=secret,
+                    out_dir=out_dir,
+                    wire_api="responses",
+                    price=low_price,
+                    cap_usd=0.02,
+                ) as meter:
+                    tok = meter.register_trial("t-first-402", "openmax", "task-first-402")
+                    req_body = {"model": "gpt-6.1", "input": "hello"}
+                    headers = {"Authorization": f"Bearer {tok}"}
+
+                    # Single first request on a $0.00 ledger -> HTTP 402 immediately!
+                    st_first, body_first = _http_post(
+                        meter.port, "/t/t-first-402/v1/responses", req_body, headers
+                    )
+                    self.assertEqual(st_first, 402)
+                    self.assertIn(b"budget_exceeded", body_first)
+                    self.assertEqual(len(upstream.received_requests), 0)
+                    self.assertEqual(meter.total_cost_usd, 0.0)
+                    self.assertEqual(meter.reserved_usd, 0.0)
+
+                    # N=8 parallel requests when est_usd > cap_usd -> ALL 8 return 402, 0 reach upstream!
+                    barrier_all = threading.Barrier(8)
+
+                    def _fire_over_cap() -> int:
+                        barrier_all.wait(timeout=5.0)
+                        st, _ = _http_post(meter.port, "/t/t-first-402/v1/responses", req_body, headers)
+                        return st
+
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        statuses_all = [f.result() for f in [pool.submit(_fire_over_cap) for _ in range(8)]]
+
+                    self.assertEqual(statuses_all, [402] * 8)
+                    self.assertEqual(len(upstream.received_requests), 0)
+                    self.assertEqual(meter.total_cost_usd, 0.0)
+                    self.assertEqual(meter.reserved_usd, 0.0)
+
+        # (c) N=8 parallel calls with OMITTED max_output_tokens when est_usd (~$0.0328) <= cap_usd ($0.05)
+        # < 2 * est_usd (~$0.0656): strictly 1 call admitted, ALL 7 concurrent calls get HTTP 402!
         one_started = threading.Event()
         release_one = threading.Event()
 
@@ -1585,7 +1890,6 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
             secret = "sk-cap8-omitted-secret-1234567890"
-            # $1/1M in, $2/1M out -> 16_384 default output reserve ~ $0.0328 > cap_usd=$0.02.
             low_price = parse_price_override("1.0,0.1,2.0")
             with MockUpstreamServer(expected_api_key=secret, custom_responder=slow_omitted_responder) as upstream:
                 with MeterProxy(
@@ -1594,7 +1898,7 @@ class TestGreptileReviewRegressions(unittest.TestCase):
                     out_dir=out_dir,
                     wire_api="responses",
                     price=low_price,
-                    cap_usd=0.02,
+                    cap_usd=0.05,
                 ) as meter:
                     tok = meter.register_trial("t-omit", "openmax", "task-omit")
                     req_body = {"model": "gpt-6.1", "input": "hello"}
@@ -1618,7 +1922,7 @@ class TestGreptileReviewRegressions(unittest.TestCase):
                     self.assertEqual(statuses.count(200), 1, statuses)
                     self.assertEqual(statuses.count(402), 7, statuses)
                     self.assertEqual(len(upstream.received_requests), 1)
-                    self.assertLessEqual(meter.total_cost_usd, 0.02)
+                    self.assertLessEqual(meter.total_cost_usd, 0.05)
                     self.assertEqual(meter.reserved_usd, 0.0)
 
     # #6b: Client disconnect mid-SSE WITHOUT trailing usage chunk charges conservative fallback > $0 & sets usage_missing=True.
@@ -1672,7 +1976,7 @@ class TestGreptileReviewRegressions(unittest.TestCase):
                     out_dir=out_dir,
                     wire_api="responses",
                     price=price,
-                    cap_usd=0.05,
+                    cap_usd=0.20,
                     disconnect_drain_secs=0.3,
                 ) as meter:
                     tok = meter.register_trial("t-disc-fb", "openmax", "task-disc-fb")
@@ -1730,7 +2034,7 @@ class TestGreptileReviewRegressions(unittest.TestCase):
                     self.assertEqual(rows[0]["cost_source"], "disconnect_estimate")
                     self.assertGreater(rows[0]["cost_usd"], 0.0)
 
-                    # Charged fallback cost (> $0.05) enforces cap_usd on subsequent requests -> HTTP 402!
+                    # Charged fallback cost (> $0.20) enforces cap_usd on subsequent requests -> HTTP 402!
                     st_next, _ = _http_post(
                         meter.port,
                         "/t/t-disc-fb/v1/responses",

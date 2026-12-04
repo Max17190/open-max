@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import posixpath
 import re
 import secrets
 import shlex
@@ -38,6 +39,30 @@ from evals.repro.tasks import (
 )
 
 SOCAT_IMAGE = "alpine/socat"
+
+_PROTECTED_BIN_DIRS = (
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+)
+_PROTECTED_BIN_NAMES = (
+    "sh",
+    "dash",
+    "bash",
+    "busybox",
+    "sleep",
+    "chmod",
+    "rm",
+    "mkdir",
+    "cat",
+)
+_PROTECTED_VERIFIER_BINARIES = frozenset(
+    {f"{d}/{name}" for d in _PROTECTED_BIN_DIRS for name in _PROTECTED_BIN_NAMES}
+    | {"/etc/ld.so.preload"}
+)
 
 
 @dataclass
@@ -79,11 +104,12 @@ class TrialResult:
 
 
 class _CleanupRegistry:
-    """Tracks live Docker containers, networks, and temp dirs for guaranteed cleanup."""
+    """Tracks live Docker containers, temporary snapshot images, networks, and temp dirs."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._containers: Set[str] = set()
+        self._images: Set[str] = set()
         self._networks: Set[str] = set()
         self._temp_dirs: Set[Path] = set()
         self.stop_event = threading.Event()
@@ -92,14 +118,35 @@ class _CleanupRegistry:
         with self._lock:
             self._containers.add(name)
 
+    def has_container(self, name: str) -> bool:
+        with self._lock:
+            return name in self._containers
+
     def remove_container(self, name: str) -> None:
         _docker_rm_f(name)
         with self._lock:
             self._containers.discard(name)
 
+    def add_image(self, image: str) -> None:
+        with self._lock:
+            self._images.add(image)
+
+    def has_image(self, image: str) -> bool:
+        with self._lock:
+            return image in self._images
+
+    def remove_image(self, image: str) -> None:
+        _docker_rmi_f(image)
+        with self._lock:
+            self._images.discard(image)
+
     def add_network(self, name: str) -> None:
         with self._lock:
             self._networks.add(name)
+
+    def has_network(self, name: str) -> bool:
+        with self._lock:
+            return name in self._networks
 
     def remove_network(self, name: str) -> None:
         _docker_network_rm(name)
@@ -119,16 +166,20 @@ class _CleanupRegistry:
         self.stop_event.set()
         with self._lock:
             containers = list(self._containers)
+            images = list(self._images)
             networks = list(self._networks)
             temp_dirs = list(self._temp_dirs)
         for c in containers:
             _docker_rm_f(c)
+        for img in images:
+            _docker_rmi_f(img)
         for n in networks:
             _docker_network_rm(n)
         for d in temp_dirs:
             shutil.rmtree(d, ignore_errors=True)
         with self._lock:
             self._containers.clear()
+            self._images.clear()
             self._networks.clear()
             self._temp_dirs.clear()
 
@@ -136,6 +187,15 @@ class _CleanupRegistry:
 def _docker_rm_f(name: str) -> None:
     subprocess.run(
         ["docker", "rm", "-f", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def _docker_rmi_f(image: str) -> None:
+    subprocess.run(
+        ["docker", "rmi", "-f", image],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
@@ -371,13 +431,8 @@ def _count_container_processes(container: str) -> int:
     return max(0, len(lines) - 1)
 
 
-def _terminate_container_processes(container: str) -> None:
-    """Atomically SIGKILL the container PID namespace and restart ONLY PID 1 before grading.
-
-    `docker stop -t 0` sends SIGKILL to the entire container cgroup/PID namespace at the kernel
-    level while preserving the writable overlayfs layer (workspace + /tmp). `docker start` then
-    restarts only PID 1 cleanly, and host-side `docker top` confirms zero non-PID-1 processes.
-    """
+def _stop_container(container: str) -> None:
+    """Atomically SIGKILL the container PID namespace via `docker stop -t 0`."""
     stop_proc = subprocess.run(
         ["docker", "stop", "-t", "0", container],
         capture_output=True,
@@ -389,28 +444,195 @@ def _terminate_container_processes(container: str) -> None:
             f"failed to stop container {container} before grading: "
             f"{(stop_proc.stderr or stop_proc.stdout).strip()}"
         )
-    start_proc = subprocess.run(
-        ["docker", "start", container],
+
+
+def _assert_no_tampered_verifier_binaries(container: str) -> None:
+    """Fail closed if a Harbor agent modified any core verifier/bootstrap binary."""
+    proc = subprocess.run(
+        ["docker", "diff", container],
         capture_output=True,
         text=True,
         check=False,
     )
-    if start_proc.returncode != 0:
+    if proc.returncode != 0:
         raise RuntimeError(
-            f"failed to restart container {container} before grading: "
-            f"{(start_proc.stderr or start_proc.stdout).strip()}"
+            f"failed to inspect container diff for {container}: "
+            f"{(proc.stderr or proc.stdout).strip()}"
         )
-    _wait_container_running(container)
-    deadline = time.monotonic() + 2.0
+    tampered: List[str] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        change, raw_path = parts
+        norm_path = posixpath.normpath(raw_path.strip())
+        if norm_path in _PROTECTED_VERIFIER_BINARIES or (
+            change == "D" and norm_path in _PROTECTED_BIN_DIRS
+        ):
+            tampered.append(f"{change} {norm_path}")
+    if tampered:
+        raise RuntimeError(
+            f"agent modified protected verifier path(s) in {container}: "
+            f"{', '.join(sorted(set(tampered)))}"
+        )
+
+
+def _assert_single_container_process(container: str, timeout_secs: float = 2.0) -> None:
+    """Confirm via host-side `docker top` that only PID 1 is running in `container`."""
+    deadline = time.monotonic() + timeout_secs
     proc_count = _count_container_processes(container)
     while proc_count == 0 and time.monotonic() < deadline:
         time.sleep(0.05)
         proc_count = _count_container_processes(container)
     if proc_count != 1:
         raise RuntimeError(
-            f"expected exactly 1 process (PID 1) in {container} after kernel-level restart, "
+            f"expected exactly 1 process (PID 1) in {container} before grading, "
             f"found {proc_count}"
         )
+
+
+def _start_verifier_container(
+    verify_name: str,
+    verify_image: str,
+    task: TaskSpec,
+    registry: _CleanupRegistry,
+) -> None:
+    """Launch a fresh `--network none` verifier container with `--entrypoint ""`."""
+    cmd = [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        verify_name,
+        "--network",
+        "none",
+        "--entrypoint",
+        "",
+    ]
+    if task.cpus is not None:
+        cmd.extend(["--cpus", str(task.cpus)])
+    if task.memory_mb is not None:
+        cmd.extend(["--memory", f"{task.memory_mb}m"])
+    cmd.extend([verify_image, "sleep", "8640000"])
+    registry.add_container(verify_name)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to start verifier container {verify_name}: "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    _wait_container_running(verify_name)
+    _assert_single_container_process(verify_name)
+
+
+def _extract_workdir_archive(agent_name: str, workdir: str, archive_path: Path) -> None:
+    """Stream `workdir` out of stopped `agent_name` into a host tar file."""
+    wd = workdir.rstrip("/") or "/"
+    src = f"{agent_name}:/." if wd == "/" else f"{agent_name}:{wd}/."
+    with archive_path.open("wb") as fh:
+        proc = subprocess.run(
+            ["docker", "cp", src, "-"],
+            stdout=fh,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to copy workdir {workdir!r} from {agent_name}: "
+            f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+
+
+def _restore_workdir_archive(verify_name: str, workdir: str, archive_path: Path) -> None:
+    """Reset `workdir` in fresh `verify_name` and unpack the captured workspace archive."""
+    wd = workdir.rstrip("/") or "/"
+    if wd != "/":
+        q_wd = shlex.quote(wd)
+        reset_proc = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-w",
+                "/",
+                verify_name,
+                "sh",
+                "-c",
+                f"rm -rf -- {q_wd} && mkdir -p -- {q_wd}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if reset_proc.returncode != 0:
+            raise RuntimeError(
+                f"failed to reset workdir {workdir!r} in {verify_name}: "
+                f"{reset_proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+    dst = f"{verify_name}:/" if wd == "/" else f"{verify_name}:{wd}/"
+    with archive_path.open("rb") as fh:
+        proc = subprocess.run(
+            ["docker", "cp", "-", dst],
+            stdin=fh,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to restore workdir {workdir!r} into {verify_name}: "
+            f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+
+
+def _prepare_fresh_verifier(
+    *,
+    task: TaskSpec,
+    image: str,
+    agent_name: str,
+    relay_name: str,
+    net_name: str,
+    verify_name: str,
+    snap_img: Optional[str],
+    registry: _CleanupRegistry,
+) -> None:
+    """Stop agent, destroy agent+relay+network, and launch a fresh `--network none` verifier."""
+    _stop_container(agent_name)
+    if task.fmt == "minimal":
+        tmp_ws = Path(tempfile.mkdtemp(prefix=f"repro-grade-ws-{_slug(task.task_id, 20)}-"))
+        registry.add_temp_dir(tmp_ws)
+        try:
+            ws_tar = tmp_ws / "workspace.tar"
+            _extract_workdir_archive(agent_name, task.workdir, ws_tar)
+            registry.remove_container(agent_name)
+            registry.remove_container(relay_name)
+            registry.remove_network(net_name)
+            _start_verifier_container(verify_name, image, task, registry)
+            _restore_workdir_archive(verify_name, task.workdir, ws_tar)
+        finally:
+            registry.remove_temp_dir(tmp_ws)
+        return
+
+    assert snap_img is not None
+    _assert_no_tampered_verifier_binaries(agent_name)
+    registry.add_image(snap_img)
+    commit_proc = subprocess.run(
+        ["docker", "commit", agent_name, snap_img],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if commit_proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to snapshot container {agent_name} into {snap_img}: "
+            f"{(commit_proc.stderr or commit_proc.stdout).strip()}"
+        )
+    registry.remove_container(agent_name)
+    registry.remove_container(relay_name)
+    registry.remove_network(net_name)
+    _start_verifier_container(verify_name, snap_img, task, registry)
 
 
 def _prepare_verifier_dirs(container: str) -> None:
@@ -529,6 +751,8 @@ def _run_single_trial(
     net_name = f"repro-net-{suffix}"
     relay_name = f"repro-relay-{suffix}"
     agent_name = f"repro-agent-{suffix}"
+    verify_name = f"repro-verify-{suffix}"
+    snap_img: Optional[str] = f"repro-snap:{suffix}" if task.fmt == "harbor" else None
 
     trial_dir = out_dir / "trials" / trial_id
     trial_dir.mkdir(parents=True, exist_ok=True)
@@ -554,10 +778,10 @@ def _run_single_trial(
         if offline:
             net_cmd.append("--internal")
         net_cmd.append(net_name)
+        registry.add_network(net_name)
         proc = subprocess.run(net_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"docker network create failed: {(proc.stderr or proc.stdout).strip()}")
-        registry.add_network(net_name)
 
         # 2. Start alpine/socat loopback relay targeting the host MeterProxy.
         relay_cmd = ["docker", "run", "-d", "--name", relay_name, "--network", net_name]
@@ -590,10 +814,10 @@ def _run_single_trial(
                 f"TCP:{target_host}:{meter.port}",
             ]
         )
+        registry.add_container(relay_name)
         proc = subprocess.run(relay_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"failed to start socat relay: {(proc.stderr or proc.stdout).strip()}")
-        registry.add_container(relay_name)
         _wait_container_running(relay_name)
 
         # 3. Prepare arm invocation and launch agent container sharing the relay network namespace.
@@ -626,10 +850,10 @@ def _run_single_trial(
             agent_cmd.extend(["-v", f"{host_p}:{container_p}:{mode}"])
         agent_cmd.extend([image, "sleep", "8640000"])
 
+        registry.add_container(agent_name)
         proc = subprocess.run(agent_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"failed to start agent container: {(proc.stderr or proc.stdout).strip()}")
-        registry.add_container(agent_name)
         _wait_container_running(agent_name)
 
         subprocess.run(
@@ -676,15 +900,23 @@ def _run_single_trial(
             _scrub_text(agent_stderr, secrets_to_mask), encoding="utf-8"
         )
 
-        # 6. Atomically kill the entire agent PID namespace (`docker stop -t 0`) and restart ONLY
-        #    PID 1 (`docker start`) while `relay_name` stays running, then wipe /tests and
-        #    /logs/verifier before copying hidden tests and grading.
-        _terminate_container_processes(agent_name)
-        _prepare_verifier_dirs(agent_name)
+        # 6. Stop agent, destroy agent+relay+network, and grade inside a FRESH `--network none`
+        #    verifier container (immutable base image for minimal; diff-checked snapshot for Harbor).
+        _prepare_fresh_verifier(
+            task=task,
+            image=image,
+            agent_name=agent_name,
+            relay_name=relay_name,
+            net_name=net_name,
+            verify_name=verify_name,
+            snap_img=snap_img,
+            registry=registry,
+        )
+        _prepare_verifier_dirs(verify_name)
         tests_copied_at = time.time()
         if task.fmt == "harbor" and task.tests_dir is not None:
             subprocess.run(
-                ["docker", "cp", f"{task.tests_dir}/.", f"{agent_name}:/tests/"],
+                ["docker", "cp", f"{task.tests_dir}/.", f"{verify_name}:/tests/"],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -692,7 +924,7 @@ def _run_single_trial(
             verify_target = "/tests/test.sh"
         else:
             subprocess.run(
-                ["docker", "cp", str(task.verify_script), f"{agent_name}:/tests/verify.sh"],
+                ["docker", "cp", str(task.verify_script), f"{verify_name}:/tests/verify.sh"],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -700,7 +932,7 @@ def _run_single_trial(
             verify_target = "/tests/verify.sh"
 
         subprocess.run(
-            ["docker", "exec", agent_name, "chmod", "+x", verify_target],
+            ["docker", "exec", verify_name, "chmod", "+x", verify_target],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -717,7 +949,7 @@ def _run_single_trial(
             task.workdir,
             "-e",
             "TEST_DIR=/tests",
-            agent_name,
+            verify_name,
             "sh",
             "-c",
             verify_shell,
@@ -735,7 +967,7 @@ def _run_single_trial(
         )
 
         harbor_reward = (
-            _read_harbor_reward(agent_name)
+            _read_harbor_reward(verify_name)
             if (task.fmt == "harbor" and not v_timed_out)
             else None
         )
@@ -756,9 +988,16 @@ def _run_single_trial(
         except Exception:
             pass
     finally:
-        registry.remove_container(agent_name)
-        registry.remove_container(relay_name)
-        registry.remove_network(net_name)
+        if registry.has_container(verify_name):
+            registry.remove_container(verify_name)
+        if registry.has_container(agent_name):
+            registry.remove_container(agent_name)
+        if registry.has_container(relay_name):
+            registry.remove_container(relay_name)
+        if snap_img is not None and registry.has_image(snap_img):
+            registry.remove_image(snap_img)
+        if registry.has_network(net_name):
+            registry.remove_network(net_name)
 
     wall_secs = time.monotonic() - t0
     injected_after_revoke = (

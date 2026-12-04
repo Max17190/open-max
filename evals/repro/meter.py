@@ -959,7 +959,7 @@ class MeterProxy:
                     est_usd = _estimate_request_reserve_usd(body_obj, raw_body, req_price)
                     committed = self._total_cost_usd + self._reserved_usd
                     if committed >= self.cap_usd or (
-                        committed > 0.0 and committed + est_usd > self.cap_usd
+                        est_usd > 0.0 and committed + est_usd > self.cap_usd
                     ):
                         over_cap = True
                     elif est_usd > 0.0:
