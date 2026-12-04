@@ -338,12 +338,15 @@ fn prop_cut_state_escalation_eviction_and_step_down_invariants() {
                 3 => {
                     let prev_base = cs.base_raise;
                     let no_room = rng.gen_bool();
-                    cs.on_uncut(no_room);
+                    cs.on_uncut(no_room, ep.keeps_base_ask());
                     if no_room {
                         assert_eq!((cs.base_raise, cs.raise), (0, 0));
                     } else {
                         assert!(cs.base_raise >= prev_base);
                         assert_eq!(cs.raise, cs.base_raise);
+                        if ep.keeps_base_ask() && cs.total_cuts >= 2 {
+                            assert!(cs.base_raise >= 1, "soft-effort must promote sticky base_raise after >=2 cuts");
+                        }
                     }
                     assert_eq!(cs.cuts, 0);
                 }
@@ -1297,25 +1300,25 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
     assert_eq!(caps, vec![8_192, 16_384], "Part B.1a: High-effort notes must start at 8192 and retry at 2x (16384)");
     assert!(!cut && summary.contains("Full summary:"), "got summary={summary:?}, cut={cut}");
 
-    // Part B.2: SPEC_AUDIT_NOTE fires AT MOST ONCE per edit cycle, never on RO, never <3 rounds, never under OPENMAX_CHECK.
+    // Part B.2: SPEC_AUDIT_NOTE fires AT MOST ONCE per turn, never on RO, never <5 rounds, never under OPENMAX_CHECK.
     std::fs::write(project.join("app.py"), "x = 1\n").unwrap();
     let mut cc = ClosingCheck::new(&project);
-    // Read-only Q&A (>=3 rounds, no edits) -> None.
+    // Read-only Q&A (>=5 rounds, no edits) -> None.
+    cc.st.executed_rounds = 6;
+    assert!(cc.note_if_due_full(6, 20, false, "Answered.", None).is_none());
+    // <5 rounds with edit -> None.
     cc.st.executed_rounds = 4;
-    assert!(cc.note_if_due_full(4, 20, false, "Answered.", None).is_none());
-    // <3 rounds with edit -> None.
-    cc.st.executed_rounds = 2;
     std::fs::write(project.join("app.py"), "x = 2\n").unwrap();
     cc.record("edit_file", &serde_json::json!({"path": "app.py"}), true, true, "ok", None);
     let pre = cc.before_bash("bash", &serde_json::json!({"command": "test -s app.py"}));
     cc.record("bash", &serde_json::json!({"command": "test -s app.py"}), true, true, "", pre);
-    assert!(cc.note_if_due_full(2, 20, false, "Done.", None).is_none(), "<3 rounds must skip SPEC_AUDIT_NOTE");
-    // >=3 rounds + OPENMAX_CHECK -> None.
-    cc.st.executed_rounds = 3;
-    assert!(cc.note_if_due_full(3, 20, false, "Done.", Some("1")).is_none(), "OPENMAX_CHECK must skip SPEC_AUDIT_NOTE");
-    // >=3 rounds + clean stop -> SPEC_AUDIT_NOTE ONCE, then None!
-    assert_eq!(cc.note_if_due_full(3, 20, false, "Done.", None).as_deref(), Some(SPEC_AUDIT_NOTE));
-    assert!(cc.note_if_due_full(4, 20, false, "Done.", None).is_none(), "SPEC_AUDIT_NOTE must fire at most once per cycle");
+    assert!(cc.note_if_due_full(4, 20, false, "Done.", None).is_none(), "<5 rounds must skip SPEC_AUDIT_NOTE");
+    // >=5 rounds + OPENMAX_CHECK -> None.
+    cc.st.executed_rounds = 5;
+    assert!(cc.note_if_due_full(5, 20, false, "Done.", Some("1")).is_none(), "OPENMAX_CHECK must skip SPEC_AUDIT_NOTE");
+    // >=5 rounds + clean stop -> SPEC_AUDIT_NOTE ONCE, then None!
+    assert_eq!(cc.note_if_due_full(5, 20, false, "Done.", None).as_deref(), Some(SPEC_AUDIT_NOTE));
+    assert!(cc.note_if_due_full(6, 20, false, "Done.", None).is_none(), "SPEC_AUDIT_NOTE must fire at most once per turn");
 
     // Part B.3: All 4 zero-waste runtime nudges!
     // (1) Alternating edit_file(no verify) -> bash >= 2 pairs -> EDIT_BASH_VERIFY_NOTE.

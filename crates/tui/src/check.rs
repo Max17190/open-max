@@ -3208,7 +3208,7 @@ mod tests {
         let (code, root, reqs, rec) = run_mock("vf", "Write 'two' to out.txt", r1, Some(ReasoningEffort::High)).await;
         assert_eq!((code, reqs.len()), (0, 8));
         assert_eq!(read_s(&root, "proj/out.txt"), "two\n");
-        assert_eq!((&reqs[2]["max_tokens"], &reqs[2]["reasoning_effort"]), (&json!(8_192), &json!("medium")));
+        assert_eq!((&reqs[2]["max_tokens"], &reqs[2]["reasoning_effort"]), (&json!(15_872), &json!("medium")));
         assert!(reqs[5]["messages"].to_string().contains("CMD_2"));
         assert!(rec["checker_verdict_followup"] == true && rec["checker_max_tokens"] == 16_384);
         assert!(rec["second_look_objections"] == 1 && rec["handback_recheck"][0]["passes"] == true);

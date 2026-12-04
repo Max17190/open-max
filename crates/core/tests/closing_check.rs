@@ -120,7 +120,7 @@ async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
         "edit and verify",
     )
     .await;
-    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs.len(), 4);
     assert_eq!(count_note(&events, FAILING_BASH_NOTE) + count_note(&events, UNVERIFIED_EDIT_NOTE), 0);
     assert_eq!(stop_reason(&events), "stop");
 }
@@ -204,7 +204,7 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
         "edit, verify, try, revert",
     )
     .await;
-    assert_eq!((reqs.len(), count_note(&events, UNVERIFIED_EDIT_NOTE)), (6, 0));
+    assert_eq!((reqs.len(), count_note(&events, UNVERIFIED_EDIT_NOTE)), (5, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -464,7 +464,7 @@ async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fe
         "edit and verify",
     )
     .await;
-    assert_eq!((reqs1.len(), count_note(&ev1, UNVERIFIED_EDIT_NOTE)), (5, 0));
+    assert_eq!((reqs1.len(), count_note(&ev1, UNVERIFIED_EDIT_NOTE)), (4, 0));
 
     let (reqs2, ev2) = run_one(
         &[("doc.md", "# Guide\nhello\n")],

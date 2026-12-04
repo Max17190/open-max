@@ -36,10 +36,13 @@ const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_WINDOW_OUTPUT_BYTES: usize = 10 * 1024;
 const MAX_VERIFY_OUTPUT_BYTES: usize = 4 * 1024;
 const BASH_INLINE_CAP_BYTES: usize = 8 * 1024;
-const BASH_SPILL_PREVIEW_BYTES: usize = 5 * 1024;
+const BASH_OK_INLINE_CAP_BYTES: usize = 3 * 1024;
+const BASH_SPILL_PREVIEW_BYTES: usize = 3 * 1024;
 const HEAD_SHARE_DIVISOR: usize = 4;
 const DEFAULT_READ_LINES: usize = 500;
 const LARGE_WINDOW_READ_LINES: usize = 800;
+const UNRANGED_OUTLINE_LINES: usize = 450;
+const UNRANGED_OUTLINE_BYTES: usize = 16_384;
 const MAX_READ_LINES: usize = 1_500;
 const OUTLINE_HEAD_LINES: usize = 180;
 const OUTLINE_MAX_BYTES: usize = 3 * 1024;
@@ -714,7 +717,7 @@ impl CachedFile {
     fn covered_unranged(&self, default_read_lines: usize) -> Option<String> {
         if self.active_empty()? { return Some("empty".into()); }
         if self.outlined_unranged { return Some(format!("lines 1-{} + outline", self.outlined_head_end)); }
-        if self.total_lines > default_read_lines && self.has_outline_symbols && !self.covered_full_file() {
+        if self.total_lines > default_read_lines.min(UNRANGED_OUTLINE_LINES) && self.has_outline_symbols && !self.covered_full_file() {
             return None;
         }
         self.covered_range(1, default_read_lines, default_read_lines)
@@ -733,8 +736,8 @@ impl CachedFile {
     fn update_has_outline(&mut self, outlined: bool, total: usize, file_bytes: usize, def_lines: usize, read_bytes: usize) {
         let text_b: usize = self.lines.iter().map(|l| l.len().saturating_add(1)).sum();
         self.has_outline_symbols = outlined
-            || (total > def_lines
-                && file_bytes.max(text_b) > read_bytes
+            || (total > def_lines.min(UNRANGED_OUTLINE_LINES)
+                && file_bytes.max(text_b) > read_bytes.min(UNRANGED_OUTLINE_BYTES)
                 && self.outline_spans.iter().any(|s| s.start > OUTLINE_HEAD_LINES));
     }
     fn take_bases(&mut self, push_current: bool) -> Vec<PostEditBase> {
@@ -2118,7 +2121,7 @@ fn read_single_file(
             win.limit = tail_lines;
             req
         });
-        let can_outline = !asked_win && total > def_lines && text.len() > max_bytes;
+        let can_outline = !asked_win && total > def_lines.min(UNRANGED_OUTLINE_LINES) && text.len() > max_bytes.min(UNRANGED_OUTLINE_BYTES);
         let syms = if can_outline { scan_structural_symbols(&all) } else { Vec::new() };
         let use_outline = can_outline && syms.iter().any(|s| s.start > OUTLINE_HEAD_LINES);
         if use_outline { win.max_bytes = max_bytes.saturating_sub(OUTLINE_MAX_BYTES.min(max_bytes / 3)); }
@@ -4024,15 +4027,36 @@ fn render_stream_pair(
     (text, hk)
 }
 pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) -> (String, bool) {
-    render_process_output_for(output, max_bytes, false)
+    render_process_output_for(output, max_bytes, false, None)
 }
-fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_preview: bool) -> (String, bool) {
+fn write_ok_spill_log(data_dir: &Path, output: &ProcessOutput) -> Option<PathBuf> {
+    let dir = data_dir.join("cmd-logs");
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("cmd-ok-{}.log", uuid::Uuid::new_v4()));
+    let out_b = output.stdout.rendered_bytes();
+    let err_b = output.stderr.rendered_bytes();
+    let mut buf = Vec::with_capacity(out_b.len() + err_b.len() + 16);
+    buf.extend_from_slice(&out_b);
+    if !err_b.is_empty() {
+        if !buf.is_empty() && !buf.ends_with(b"\n") { buf.push(b'\n'); }
+        buf.extend_from_slice(b"[stderr]\n");
+        buf.extend_from_slice(&err_b);
+    }
+    crate::sessions::write_atomic(&path, &buf).ok()?;
+    Some(path)
+}
+fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_preview: bool, ok_cap: Option<(usize, &Path)>) -> (String, bool) {
     let exit_ok = matches!(&output.termination, Termination::Exited(s) if s.success());
     let (stdout, stderr, label, sd, ed) = distill_streams(output, exit_ok);
-    let needs_notice = output.log_truncated || stream_was_truncated(&output.stdout) || stream_was_truncated(&output.stderr) || stdout.len() + label.len() + stderr.len() > max_bytes;
-    let spill_preview = needs_notice && !output.log_truncated && output.log_path.is_some();
+    let eff_max = if exit_ok && !full_preview { ok_cap.map_or(max_bytes, |(c, _)| max_bytes.min(c)) } else { max_bytes };
+    let needs_notice = output.log_truncated || stream_was_truncated(&output.stdout) || stream_was_truncated(&output.stderr) || stdout.len() + label.len() + stderr.len() > eff_max;
+    let extra_log = (needs_notice && exit_ok && !full_preview && output.log_path.is_none())
+        .then(|| ok_cap.and_then(|(_, d)| write_ok_spill_log(d, output)))
+        .flatten();
+    let log_path = output.log_path.as_ref().or(extra_log.as_ref());
+    let spill_preview = needs_notice && !output.log_truncated && log_path.is_some();
     let sc = if max_bytes <= BASH_INLINE_CAP_BYTES { BASH_SPILL_PREVIEW_BYTES } else { max_bytes };
-    let shown = if spill_preview && exit_ok && !full_preview { sc.min(max_bytes * 2 / 3).max(1) } else { max_bytes };
+    let shown = if spill_preview && exit_ok && !full_preview { sc.min(max_bytes * 2 / 3).min(eff_max).max(1) } else { eff_max };
     let budget = shown.saturating_sub(label.len());
     let render_streams = |b: usize| {
         render_stream_pair(output, (&stdout, sd), (&stderr, ed), label, b, false, |s, t, dist, share| {
@@ -4042,8 +4066,8 @@ fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_prev
     };
     let (mut text, mut hk) = render_streams(budget);
     let hl_budget = if exit_ok { (shown / 3).min(MAX_FAILURE_HIGHLIGHTS_BYTES) } else { (shown / 2).min(MAX_FAIL_HIGHLIGHTS_BYTES) };
-    if (spill_preview || (!exit_ok && needs_notice && output.log_path.is_some())) && hl_budget > FAILURE_HIGHLIGHTS_HEADER.len() && !preview_is_error_saturated(&text) {
-        if let Some(log_text) = output.log_path.as_ref().and_then(|p| read_spill_text(p)) {
+    if (spill_preview || (!exit_ok && needs_notice && log_path.is_some())) && hl_budget > FAILURE_HIGHLIGHTS_HEADER.len() && !preview_is_error_saturated(&text) {
+        if let Some(log_text) = log_path.and_then(|p| read_spill_text(p)) {
             if let Some(probe) = select_failure_highlights(&log_text, &text, "", hl_budget) {
                 for (reserve, cap_to_rem) in [(probe.len(), false), (hl_budget, true)] {
                     let (mut shrunk, shk) = render_streams(budget.saturating_sub(reserve));
@@ -4057,7 +4081,7 @@ fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_prev
             }
         }
     }
-    if needs_notice { text = format!("{}\n{text}", truncation_notice(output.log_path.as_ref(), hk)); }
+    if needs_notice { text = format!("{}\n{text}", truncation_notice(log_path, hk)); }
     let truncated = needs_notice || sd || ed;
     if text.trim().is_empty() { ("(no output)".into(), truncated) } else { (text, truncated) }
 }
@@ -4379,7 +4403,7 @@ async fn run_bash_process(
     else if !watched.is_empty() { bg.detached_exited.store(false, Relaxed); }
     let capped_sleep = (allow_dead_sleep_cap && watched.is_empty() && bg.detached_exited.load(Relaxed))
         .then(|| cap_bare_leading_sleep(command)).flatten();
-    if capped_sleep.is_some() { bg.detached_exited.store(false, Relaxed); }
+    if allow_dead_sleep_cap && watched.is_empty() { bg.detached_exited.store(false, Relaxed); }
     let effective = capped_sleep.as_deref().unwrap_or(command);
     let request = ProcessRequest {
         program: bash_shell().into(),
@@ -4519,19 +4543,47 @@ async fn append_verify_outcome(
         }
     }
 }
+fn is_bash_file_dump(cmd: &str) -> bool {
+    if cmd.contains('>') || cmd.contains("<<") { return false; }
+    let mut saw_dump = false;
+    for seg in cmd.split([';', '\n']).flat_map(|s| s.split("&&")) {
+        let mut words = seg.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-'));
+        let Some(first) = words.next() else { continue };
+        let head = first.rsplit('/').next().unwrap_or(first);
+        let head = if head == "env" {
+            let Some(next) = words.find(|w| !w.starts_with('-') && !w.contains('=')) else { continue };
+            next.rsplit('/').next().unwrap_or(next)
+        } else { head };
+        if head == "cd" { continue; }
+        if head == "sed" && words.any(|a| a.starts_with("--in-place") || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'))) {
+            return false;
+        }
+        if matches!(head, "cat" | "sed" | "head" | "tail" | "nl" | "awk") { saw_dump = true; }
+        else { return false; }
+    }
+    saw_dump
+}
 async fn run_bash(
     data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, cancel: Arc<CancelToken>, bg: &SessionBackground,
 ) -> ToolOutcome {
     let Some(command) = args["command"].as_str() else { return ToolOutcome::err("missing required argument: command") };
     let deadline = bash_deadline_for(args, Some(command));
     let logs = data_dir.join("cmd-logs");
-    let full = command.contains(".openmax/cmd-logs") || command.contains("/cmd-logs/") || { let s = logs.to_string_lossy(); !s.is_empty() && command.contains(s.as_ref()) };
+    let full = caps.explicit_output_bytes.is_some()
+        || command.contains("openmax --spec")
+        || command.contains(".openmax/cmd-logs")
+        || command.contains("/cmd-logs/")
+        || { let s = logs.to_string_lossy(); !s.is_empty() && command.contains(s.as_ref()) };
     let cap = if caps.explicit_output_bytes.is_some() || command.contains("openmax --spec") { caps.command_bytes } else { caps.command_bytes.min(BASH_INLINE_CAP_BYTES) };
+    let ok_cap = (!full && cap >= BASH_INLINE_CAP_BYTES).then_some((BASH_OK_INLINE_CAP_BYTES, data_dir));
     let (result, meta) = run_bash_process(data_dir, root, command, execution::timeout_secs(deadline.secs), cap, caps.idle_watch, cancel, bg, true).await;
     match result {
         Err(err) => ToolOutcome::err(format!("{}{}", process_error_text(err), oom_note_suffix(meta.oom_delta))),
         Ok(output) => {
-            let mut out = render_bash_result_with_oom(&output, deadline, cap, &bg.noted, meta.allow_wake_exit, full, meta.oom_delta, cgroup_memory_max_mib());
+            let mut out = render_bash_result_with_oom(&output, deadline, cap, &bg.noted, meta.allow_wake_exit, full, ok_cap, meta.oom_delta, cgroup_memory_max_mib());
+            if out.ok && out.process_truncated && !full && is_bash_file_dump(command) {
+                out.output.push_str("\n[tip: use read_file(files=[{path,ranges}]) for cached file reads]");
+            }
             if meta.stopped_dead_sleep && matches!(output.termination, Termination::Exited(_)) { out.output.push('\n'); out.output.push_str(STOPPED_DEAD_SLEEP_NOTE); }
             if meta.detached_exited_early { out.output.push('\n'); out.output.push_str(DETACHED_EXITED_EARLY_NOTE); }
             out
@@ -4540,22 +4592,22 @@ async fn run_bash(
 }
 #[cfg(test)]
 fn render_bash_result(o: &ProcessOutput, d: BashDeadline, cap: usize, bg: &AtomicBool, wake: bool) -> ToolOutcome {
-    render_bash_result_inner(o, d, cap, bg, wake, false).0
+    render_bash_result_inner(o, d, cap, bg, wake, false, None).0
 }
 #[allow(clippy::too_many_arguments)]
 fn render_bash_result_with_oom(
-    o: &ProcessOutput, d: BashDeadline, cap: usize, bg: &AtomicBool, wake: bool, full: bool, oom_delta: Option<u64>, limit_mib: Option<u64>,
+    o: &ProcessOutput, d: BashDeadline, cap: usize, bg: &AtomicBool, wake: bool, full: bool, ok_cap: Option<(usize, &Path)>, oom_delta: Option<u64>, limit_mib: Option<u64>,
 ) -> ToolOutcome {
-    let (mut outcome, emitted) = render_bash_result_inner(o, d, cap, bg, wake, full);
+    let (mut outcome, emitted) = render_bash_result_inner(o, d, cap, bg, wake, full, ok_cap);
     if !emitted { outcome.output.push_str(&oom_note_suffix_with_limit(oom_delta, limit_mib)); }
     outcome
 }
 fn render_bash_result_inner(
-    output: &ProcessOutput, deadline: BashDeadline, cap: usize, bg_noted: &AtomicBool, allow_wake: bool, full: bool,
+    output: &ProcessOutput, deadline: BashDeadline, cap: usize, bg_noted: &AtomicBool, allow_wake: bool, full: bool, ok_cap: Option<(usize, &Path)>,
 ) -> (ToolOutcome, bool) {
     let heading = match &output.termination {
         Termination::Cancelled => return (ToolOutcome::from_killed_process("command cancelled by user", output), false),
-        Termination::Exited(status) => return exited_outcome_inner(output, status, cap, bg_noted, allow_wake, full),
+        Termination::Exited(status) => return exited_outcome_inner(output, status, cap, bg_noted, allow_wake, full, ok_cap),
         Termination::TimedOut => deadline.timed_out_heading_for(output.silent_before_timeout, output.had_output),
         Termination::Stuck { idle, .. } if output.spam_loop.is_some() => {
             format!("[openmax: {}]", spam_loop_desc(*idle, output.spam_loop.as_ref().unwrap()))
@@ -4569,7 +4621,7 @@ fn render_bash_result_inner(
             format!("{reason} Still running then: {}. Output until the stop:", named_procs(running))
         }
     };
-    let (text, truncated) = render_process_output_for(output, cap, full);
+    let (text, truncated) = render_process_output_for(output, cap, full, None);
     let mut out = format!("{heading}\n{text}");
     if output.oom_killed { out.push_str("\n[env: oom_killed]"); }
     (ToolOutcome::from_process(false, out, output, truncated), output.oom_killed)
@@ -4589,14 +4641,15 @@ fn background_and_wake_note(output: &ProcessOutput, bg_noted: &AtomicBool) -> Op
 pub(crate) fn exited_outcome(
     output: &ProcessOutput, status: &std::process::ExitStatus, cap: usize, bg_noted: &AtomicBool, allow_wake: bool,
 ) -> ToolOutcome {
-    exited_outcome_inner(output, status, cap, bg_noted, allow_wake, false).0
+    exited_outcome_inner(output, status, cap, bg_noted, allow_wake, false, None).0
 }
 fn exited_outcome_inner(
-    output: &ProcessOutput, status: &std::process::ExitStatus, cap: usize, bg_noted: &AtomicBool, allow_wake: bool, full: bool,
+    output: &ProcessOutput, status: &std::process::ExitStatus, cap: usize, bg_noted: &AtomicBool, allow_wake: bool, full: bool, ok_cap: Option<(usize, &Path)>,
 ) -> (ToolOutcome, bool) {
     let (note, (ok, oom)) = (background_and_wake_note(output, bg_noted), exit_ok_and_oom(output, status, allow_wake));
     let reserved = note.as_ref().map_or(0, |n| n.len() + 1) + oom.map_or(0, |t| t.len() + 1);
-    let (text, truncated) = render_process_output_for(output, cap.saturating_sub(reserved).max(1), full);
+    let adj_ok = ok_cap.map(|(c, d)| (c.saturating_sub(reserved).max(1), d));
+    let (text, truncated) = render_process_output_for(output, cap.saturating_sub(reserved).max(1), full, adj_ok);
     let mut text = if ok { text } else { format!("{}\n{text}", describe_exit(status)) };
     for s in [note.as_deref(), oom].into_iter().flatten() { text.push('\n'); text.push_str(s); }
     (ToolOutcome::from_process(ok, text, output, truncated), oom.is_some())
@@ -5274,13 +5327,13 @@ mod tests {
         let mut silent_oom = rendered_output(stream(10, b"tail line\n", b"tail line\n"), empty(), None, false);
         silent_oom.termination = Termination::Exited(exit0);
         silent_oom.oom_killed = true;
-        let out = render_bash_result_with_oom(&silent_oom, dl(), 8192, &AtomicBool::new(false), false, false, Some(1), Some(4096));
+        let out = render_bash_result_with_oom(&silent_oom, dl(), 8192, &AtomicBool::new(false), false, false, None, Some(1), Some(4096));
         assert!(out.ok && !out.output.contains("[env: oom_killed]") && out.output.contains("killed 1 process(es)") && out.output.contains("4096 MiB"));
 
         let mut loud_oom = rendered_output(stream(7, b"Killed\n", b"Killed\n"), empty(), None, false);
         loud_oom.termination = Termination::Exited(exit137);
         loud_oom.oom_killed = true;
-        let out2 = render_bash_result_with_oom(&loud_oom, dl(), 8192, &AtomicBool::new(false), false, false, Some(1), Some(4096));
+        let out2 = render_bash_result_with_oom(&loud_oom, dl(), 8192, &AtomicBool::new(false), false, false, None, Some(1), Some(4096));
         assert!(!out2.ok && out2.output.contains("[env: oom_killed]") && !out2.output.contains("since the last result"));
 
         let mut spam = rendered_output(stream(20, b"retrying connection\n", b"retrying connection\n"), empty(), None, false);
@@ -5597,8 +5650,8 @@ mod tests {
                         assert_eq!(sf.ctx_sha, Some(sha256_bytes(disk.as_bytes())), "stale unranged lookup: seed={seed} step={step} {rel}");
                         let lines: Vec<&str> = disk.lines().collect();
                         let total = lines.len();
-                        let outline_eligible = total > DEFAULT_READ_LINES
-                            && disk.len() > MAX_READ_BYTES
+                        let outline_eligible = total > DEFAULT_READ_LINES.min(UNRANGED_OUTLINE_LINES)
+                            && disk.len() > MAX_READ_BYTES.min(UNRANGED_OUTLINE_BYTES)
                             && scan_structural_symbols(&lines).iter().any(|s| s.start > OUTLINE_HEAD_LINES);
                         if outline_eligible {
                             assert!(
@@ -5849,6 +5902,39 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bash_asymmetric_ok_3k_cap_spills_file_dump_tip_and_detached_exited_resets() {
+        let root = temp_project();
+        let data = root.join("data");
+        // 200 * 30 B = 6,000 B (strictly between 3 KiB ok-cap and 8 KiB fail-cap).
+        let big: String = (1..=200).map(|i| format!("line_{i:04}_payload_for_testing\n")).collect();
+        std::fs::write(root.join("big.txt"), &big).unwrap();
+        let caps = OutputCaps::from_settings(&crate::config::Settings::default(), Some(200_000));
+        let bg = SessionBackground::default();
+        // Passing 6 KiB file dump caps to ~3 KiB, spills exact de-overlapped cmd-ok-*.log, and appends read_file tip.
+        let ok = run_bash(&data, &root, &json!({"command": "cd . && /bin/cat big.txt"}), caps, Arc::new(CancelToken::default()), &bg).await;
+        assert!(ok.ok && ok.process_truncated && ok.output.len() < 4_200, "got len={}", ok.output.len());
+        let log_path = ok.output.split("bounded output log saved to ").nth(1).and_then(|r| r.split(';').next()).unwrap();
+        assert!(log_path.contains("cmd-ok-") && std::fs::read_to_string(log_path).unwrap() == big);
+        assert!(ok.output.contains("use read_file(files=[{path,ranges}])"));
+        // <= 3 KiB passing command writes ZERO orphan cmd-ok-*.log files.
+        let before_logs = std::fs::read_dir(data.join("cmd-logs")).unwrap().count();
+        let small = run_bash(&data, &root, &json!({"command": "head -n 60 big.txt"}), caps, Arc::new(CancelToken::default()), &bg).await;
+        assert!(small.ok && !small.process_truncated && std::fs::read_dir(data.join("cmd-logs")).unwrap().count() == before_logs);
+        // Failing 6 KiB command keeps full output untruncated (not clipped to 3 KiB!).
+        let fail = run_bash(&data, &root, &json!({"command": "cat big.txt; exit 1"}), caps, Arc::new(CancelToken::default()), &bg).await;
+        assert!(!fail.ok && !fail.process_truncated && fail.output.len() >= 6_000, "fail len={}", fail.output.len());
+        // is_bash_file_dump rejects writes/in-place edits and accepts prefixed read-only dumps.
+        assert!(is_bash_file_dump("cd /app && env LANG=C sed -n '1,200p' a.rs"));
+        assert!(!is_bash_file_dump("cat <<'EOF' > run.py\nprint(1)\nEOF\npython3 run.py"));
+        assert!(!is_bash_file_dump("sed -i 's/a/b/' a.py && pytest -v"));
+        // Non-sleep command clears stale detached_exited so a later sleep is not truncated.
+        bg.detached_exited.store(true, Relaxed);
+        let _ = run_bash(&data, &root, &json!({"command": "echo move on"}), caps, Arc::new(CancelToken::default()), &bg).await;
+        assert!(!bg.detached_exited.load(Relaxed));
         let _ = std::fs::remove_dir_all(root);
     }
 }

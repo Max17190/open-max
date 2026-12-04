@@ -449,6 +449,8 @@ impl SpamWatch {
     }
     async fn wait_triggered(&self) {
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !self.triggered.load(Ordering::Acquire) { notified.await; }
     }
     fn info(&self) -> Option<(Duration, u64, String)> {
@@ -2240,6 +2242,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(70)).await;
         for _ in 0..40 { sc.push(&pat); }
         assert!(sust.info().is_some());
+        // Race-free wait_triggered: registering before notify_waiters never loses wakeup.
+        let rw = Arc::new(SpamWatch::new(tokio::time::Instant::now(), 64 * 1024, Duration::from_millis(20), Duration::from_secs(5)));
+        let rw2 = rw.clone();
+        let waiter = tokio::spawn(async move { rw2.wait_triggered().await; });
+        tokio::task::yield_now().await;
+        let mut rwc = SpamChunker::new(rw.clone());
+        for _ in 0..40 { rwc.push(&pat); }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        for _ in 0..40 { rwc.push(&pat); }
+        tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("wait_triggered lost wakeup").unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

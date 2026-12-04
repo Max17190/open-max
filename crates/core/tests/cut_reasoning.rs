@@ -266,11 +266,11 @@ async fn xml_tool_call_leak_recovers_and_malformed_json_slices_error_column() {
 }
 
 #[tokio::test]
-async fn soft_checkpoint_8k_thought_cuts_step_16k_32k_evict_at_24k_and_snap_back() {
+async fn soft_checkpoint_16k_thought_cuts_step_32k_64k_evict_at_48k_and_promote_sticky_32k() {
     let (url, bodies) = recording_endpoint(vec![
-        cut_thought_reply("first-thought-anchor", 8_192),
-        cut_thought_reply("second-thought-anchor", 16_384),
-        cut_thought_reply("circular-thought-three", 32_768),
+        cut_thought_reply("first-thought-anchor", 16_384),
+        cut_thought_reply("second-thought-anchor", 32_768),
+        cut_thought_reply("circular-thought-three", 65_536),
         list_call_reply("c1"),
         done_reply("final answer"),
     ])
@@ -279,46 +279,46 @@ async fn soft_checkpoint_8k_thought_cuts_step_16k_32k_evict_at_24k_and_snap_back
     let (core, mut rx) = ws.core();
     let events = drive_turn(&core, &mut rx, "capped-ladder", &ws.project, "solve").await;
     let bodies = parse_bodies(&bodies);
-    assert_eq!(limits_of(&bodies, "max_tokens"), vec![8_192, 16_384, 32_768, 32_768, 8_192]);
+    assert_eq!(limits_of(&bodies, "max_tokens"), vec![16_384, 32_768, 65_536, 65_536, 32_768]);
 
     let req2 = bodies[1].to_string();
-    assert!(req2.contains("first-thought-anchor") && req2.contains("max_tokens (8192) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."));
-    assert!(!req2.contains("16384 tokens") && !req2.contains("8192 tokens") && !req2.contains("circular thought was not retained"));
+    assert!(req2.contains("first-thought-anchor") && req2.contains("max_tokens (16384) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."));
+    assert!(!req2.contains("32768 tokens") && !req2.contains("16384 tokens") && !req2.contains("circular thought was not retained"));
 
     let req3 = bodies[2].to_string();
     assert!(!req3.contains("first-thought-anchor") && !req3.contains("second-thought-anchor"));
     assert!(req3.contains("circular thought was not retained") && req3.contains("without emitting a tool call") && req3.contains("short script or tool call"));
-    assert!(!req3.contains("32768 tokens") && !req3.contains("65536"));
+    assert!(!req3.contains("65536 tokens") && !req3.contains("131072"));
 
     let req4 = bodies[3].to_string();
-    assert!(!req4.contains("circular-thought-three") && !req4.contains("65536"));
+    assert!(!req4.contains("circular-thought-three") && !req4.contains("131072"));
     assert_eq!(stop_reason(&events), "stop");
 
     for effort in ["high", "medium"] {
         let (url, bodies) = recording_endpoint(vec![
-            cut_thought_reply("t1", 8_192),
-            cut_thought_reply("t2", 16_384),
-            cut_thought_reply("t3", 32_768),
-            cut_thought_reply("t4", 32_768),
-            cut_thought_reply("t5", 32_768),
+            cut_thought_reply("t1", 16_384),
+            cut_thought_reply("t2", 32_768),
+            cut_thought_reply("t3", 65_536),
+            cut_thought_reply("t4", 65_536),
+            cut_thought_reply("t5", 65_536),
         ])
         .await;
         let ws = high_thinker_workspace(&url, effort);
         let (core, mut rx) = ws.core();
         let events = drive_turn(&core, &mut rx, "stalled-ladder", &ws.project, "solve").await;
-        assert_eq!(limits_of(&parse_bodies(&bodies), "max_tokens"), vec![8_192, 16_384, 32_768, 32_768], "{effort}");
+        assert_eq!(limits_of(&parse_bodies(&bodies), "max_tokens"), vec![16_384, 32_768, 65_536, 65_536], "{effort}");
         assert_eq!(stop_reason(&events), "length", "{effort}");
     }
 }
 
 #[tokio::test]
-async fn split_cut_ladder_thought_and_partial_call_step_8k_16k_32k_and_snap_back() {
+async fn split_cut_ladder_thought_and_partial_call_step_16k_32k_64k_and_promote_after_two_cuts() {
     let partial_call = json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c_cut", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"big.txt\",\"content\":\"half"}}]}}],
-        "usage": {"prompt_tokens": 100, "completion_tokens": 8_192}
+        "usage": {"prompt_tokens": 100, "completion_tokens": 16_384}
     });
     let (url, bodies) = recording_endpoint(vec![
-        cut_thought_reply("thinking...", 8_192),
+        cut_thought_reply("thinking...", 16_384),
         list_call_reply("c1"),
         partial_call.clone(),
         partial_call,
@@ -329,7 +329,8 @@ async fn split_cut_ladder_thought_and_partial_call_step_8k_16k_32k_and_snap_back
     let ws = high_thinker_workspace(&url, "high");
     let (core, mut rx) = ws.core();
     let events = drive_turn(&core, &mut rx, "split-ladder", &ws.project, "solve").await;
-    assert_eq!(limits_of(&parse_bodies(&bodies), "max_tokens"), vec![8_192, 16_384, 8_192, 16_384, 32_768, 8_192]);
+    // After 1 cut -> snaps back to 16_384; after >=2 cuts -> sticky base_raise=1 (32_768)!
+    assert_eq!(limits_of(&parse_bodies(&bodies), "max_tokens"), vec![16_384, 32_768, 16_384, 32_768, 65_536, 32_768]);
     assert_eq!(stop_reason(&events), "stop");
 }
 
