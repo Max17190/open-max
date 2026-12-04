@@ -70,6 +70,8 @@ pub struct Composer {
     wraps: usize,
     #[cfg(test)]
     char_inserts: usize,
+    #[cfg(test)]
+    steps: std::cell::Cell<usize>,
     history: Vec<String>,
     hist_idx: Option<usize>,
     stash: String,
@@ -118,6 +120,8 @@ impl Composer {
             wraps: 0,
             #[cfg(test)]
             char_inserts: 0,
+            #[cfg(test)]
+            steps: std::cell::Cell::new(0),
             history: Vec::new(),
             hist_idx: None,
             stash: String::new(),
@@ -530,27 +534,38 @@ impl Composer {
         wrap.stale_from = self.lines.len();
         #[cfg(all(test, debug_assertions))]
         {
+            let steps = self.steps.get();
             let rows = self.wrap_from_scratch(text_width);
             assert!(self.rows_from(0).eq(rows.iter().copied()), "composer wrap cache went stale");
-            assert_eq!((self.wrap.rows, self.cursor_row()), (rows.len(), self.scan_cursor_row(&rows)));
+            let (row, start, near) = self.cursor_row();
+            assert_eq!((self.wrap.rows, row), (rows.len(), self.scan_cursor_row(&rows)));
+            assert_eq!(start, rows.get(row).map_or(0, |r| r.start));
+            assert!(self.rows_near(self.scroll, near).eq(rows.iter().skip(self.scroll).copied()));
+            self.steps.set(steps);
         }
     }
 
-    // Rows from index `row` on, found by walking per-line row counts from the nearer end.
     fn rows_from(&self, row: usize) -> impl Iterator<Item = Row> + '_ {
+        self.rows_near(row, (0, 0))
+    }
+
+    // Rows from index `row` on, found by walking per-line row counts from whichever is nearest of
+    // the two ends and `near`, a line paired with the index of its first row.
+    fn rows_near(&self, row: usize, near: (usize, usize)) -> impl Iterator<Item = Row> + '_ {
         let spans = &self.wrap.lines;
-        let (mut line, mut first) = (0, 0);
-        if row >= self.wrap.rows / 2 {
-            (line, first) = (spans.len(), self.wrap.rows);
-            while line > 0 && first > row {
-                line -= 1;
-                first -= spans[line].len();
-            }
-        } else {
-            while line < spans.len() && first + spans[line].len() <= row {
-                first += spans[line].len();
-                line += 1;
-            }
+        let starts = [(0, 0), (spans.len(), self.wrap.rows), near];
+        let (mut line, mut first) = starts.into_iter().min_by_key(|s| s.1.abs_diff(row)).unwrap_or_default();
+        while line > 0 && first > row {
+            line -= 1;
+            first -= spans[line].len();
+            #[cfg(test)]
+            self.steps.set(self.steps.get() + 1);
+        }
+        while line < spans.len() && first + spans[line].len() <= row {
+            first += spans[line].len();
+            line += 1;
+            #[cfg(test)]
+            self.steps.set(self.steps.get() + 1);
         }
         spans[line..]
             .iter()
@@ -566,7 +581,8 @@ impl Composer {
             .skip(row - first)
     }
 
-    fn cursor_row(&self) -> usize {
+    // The cursor's row, the first column of that row, and its line paired with the line's first row.
+    fn cursor_row(&self) -> (usize, usize, (usize, usize)) {
         let spans = &self.wrap.lines;
         let found = spans.get(self.row).and_then(|cols| {
             cols.iter().enumerate().position(|(k, &(start, end))| {
@@ -574,14 +590,17 @@ impl Composer {
             })
         });
         let Some(k) = found else {
-            return self.wrap.rows.saturating_sub(1);
+            let start = spans.last().and_then(|cols| cols.last()).map_or(0, |s| s.0);
+            return (self.wrap.rows.saturating_sub(1), start, (spans.len(), self.wrap.rows));
         };
+        #[cfg(test)]
+        self.steps.set(self.steps.get() + self.row.min(spans.len() - self.row));
         let first = if self.row > spans.len() / 2 {
             self.wrap.rows - spans[self.row..].iter().map(Vec::len).sum::<usize>()
         } else {
             spans[..self.row].iter().map(Vec::len).sum()
         };
-        first + k
+        (first + k, spans[self.row][k].0, (self.row, first))
     }
 
     #[cfg(test)]
@@ -619,7 +638,7 @@ impl Composer {
         self.ensure_rows(text_width(width));
         let total = self.wrap.rows;
         let visible = Self::visible(total, max_h);
-        let cursor_row = self.cursor_row();
+        let (cursor_row, anchor, near) = self.cursor_row();
 
         if self.follow {
             if cursor_row < self.scroll {
@@ -632,7 +651,7 @@ impl Composer {
 
         let selection = self.selection_bounds();
         let mut out = Vec::with_capacity(visible);
-        for (seen, row) in self.rows_from(self.scroll).take(visible).enumerate() {
+        for (seen, row) in self.rows_near(self.scroll, near).take(visible).enumerate() {
             let prefix = if row.line == 0 && row.start == 0 {
                 Span::styled("❯ ", theme::ACCENT_BOLD)
             } else if seen == 0 {
@@ -673,7 +692,6 @@ impl Composer {
 
         let cursor_y = cursor_row.saturating_sub(self.scroll).min(visible - 1) as u16;
         let line = &self.lines[self.row];
-        let anchor = self.rows_from(cursor_row).next().map_or(0, |r| r.start);
         let to = char_to_byte(line, self.col);
         let from = char_to_byte(line, anchor).min(to);
         let cursor_x = (GUTTER + text::width(&line[from..to])) as u16;
@@ -1110,6 +1128,32 @@ mod tests {
         assert_eq!(c.wraps, 5000 + 11 + 5000);
     }
 
+    #[test]
+    fn a_cursor_move_walks_the_line_row_counts_once_per_frame() {
+        let draft: Vec<String> = (0..5000).map(|i| format!("line {i} of a draft long enough to wrap twice at forty columns")).collect();
+        let mut c = Composer::blank();
+        c.load(&draft.join("\n"));
+        (c.row, c.col) = (2500, 9);
+        c.render(40, 6);
+        let mut steps = Vec::new();
+        for key in [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down, KeyCode::Down, KeyCode::PageUp] {
+            match key {
+                KeyCode::PageUp => c.scroll_by(40, 6, -1000),
+                _ => press(&mut c, key),
+            }
+            let scroll = c.scroll;
+            c.steps.set(0);
+            let frame = c.render(40, 6);
+            steps.push(c.steps.get());
+            let fresh = &mut Composer::blank();
+            fresh.load(&c.text());
+            (fresh.row, fresh.col, fresh.scroll, fresh.follow) = (c.row, c.col, scroll, c.follow);
+            assert_eq!((old_render(fresh, 40, 6), fresh.scroll), (frame, c.scroll));
+        }
+        println!("MEASURE a_cursor_move_walks_the_line_row_counts_once_per_frame line steps per frame {steps:?}");
+        assert_eq!(steps, [2503, 2503, 2501, 2503, 2502, 3002]);
+    }
+
     // The composer before per-line wrapping: every lookup walks rows wrapped from scratch.
     fn old_render(c: &mut Composer, width: u16, max_h: u16) -> (Vec<Line<'static>>, u16, u16) {
         let rows = c.wrap_from_scratch(text_width(width));
@@ -1328,8 +1372,12 @@ mod tests {
                     assert_eq!(c.render(w, h), old_render(&mut r, w, h), "{at}");
                     assert_eq!((c.scroll, c.text(), c.selected_text()), (r.scroll, r.text(), r.selected_text()), "{at}");
                     let rows = c.wrap_from_scratch(text_width(w));
+                    let line = rng.below(c.lines.len());
+                    let near = [c.cursor_row().2, (line, rows.iter().position(|r| r.line == line).unwrap_or(rows.len()))];
                     for k in 0..=rows.len() + 1 {
-                        assert!(c.rows_from(k).eq(rows[k.min(rows.len())..].iter().copied()), "{at} rows from {k}");
+                        let tail = || rows[k.min(rows.len())..].iter().copied();
+                        assert!(c.rows_from(k).eq(tail()), "{at} rows from {k}");
+                        assert!(near.iter().all(|&n| c.rows_near(k, n).eq(tail())), "{at} rows from {k} near {near:?}");
                     }
                 }
                 ops += 1;
