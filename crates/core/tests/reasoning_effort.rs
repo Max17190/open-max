@@ -1,104 +1,37 @@
 #![allow(clippy::disallowed_methods)]
 mod common;
-use std::path::{Path, PathBuf};
+
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{
+    chat_sse_answer, close, drive_turn, harness_notes, parse_bodies, recording_http_script,
+    serve_requests, stop_reason, TempWorkspace, WireReply,
+};
 use open_max_core::{
     client::{ChatClient, StreamDelta},
-    config::{ReasoningEffort, Settings},
+    config::{ApprovalMode, ReasoningEffort, Settings},
     providers::{self, WireApi},
     state::CancelToken,
-    types::ChatMessage,
+    types::{AgentEvent, ChatMessage},
 };
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("openmax-effort-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Request {
-    path: String,
-    body: Vec<u8>,
-}
-
-async fn serve(replies: Vec<(u16, String)>) -> (String, tokio::task::JoinHandle<Vec<Request>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let job = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(10), async move {
-            let mut records = Vec::new();
-            for (status, reply) in replies {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                loop {
-                    let mut buffer = [0; 4096];
-                    let count = socket.read(&mut buffer).await.unwrap();
-                    assert!(count > 0);
-                    bytes.extend_from_slice(&buffer[..count]);
-                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&bytes[..end]);
-                        let length: usize = head.lines().find_map(|line| {
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                                .map(|value| value.trim().parse().unwrap())
-                        }).unwrap();
-                        if bytes.len() >= end + 4 + length {
-                            records.push(Request {
-                                path: head.split_whitespace().nth(1).unwrap().into(),
-                                body: bytes[end + 4..end + 4 + length].to_vec(),
-                            });
-                            break;
-                        }
-                    }
-                }
-                socket.write_all(format!(
-                    "HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len(),
-                ).as_bytes()).await.unwrap();
-            }
-            records
-        }).await.expect("request fixture did not finish")
-    });
-    (base, job)
-}
 
 fn completed(wire: WireApi) -> String {
     match wire {
-        WireApi::Anthropic => unreachable!("native Messages has a separate integration suite"),
-        WireApi::ChatCompletions => format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            json!({
-                "choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]
-            })
-        ),
+        WireApi::Anthropic => unreachable!(),
+        WireApi::ChatCompletions => format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})),
         WireApi::Responses => format!(
             "event: response.completed\ndata: {}\n\n",
-            json!({
-                "type":"response.completed","response":{"status":"completed","output":[{
-                    "type":"message","role":"assistant","status":"completed",
-                    "content":[{"type":"output_text","text":"ok"}]
-                }]}
-            })
+            json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}})
         ),
     }
 }
 
 fn tools() -> String {
     json!([{"type":"function","function":{"name":"inspect","description":"Read a path",
-        "parameters":{"type":"object","properties":{"path":{"type":"string"}},
-            "required":["path"],"additionalProperties":false}}}])
-    .to_string()
+        "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}]).to_string()
 }
 
 fn client(dir: &Path, base: &str, wire: WireApi, effort: Option<ReasoningEffort>) -> ChatClient {
@@ -113,14 +46,7 @@ fn client(dir: &Path, base: &str, wire: WireApi, effort: Option<ReasoningEffort>
         ..Settings::default()
     };
     if wire == WireApi::Responses {
-        std::fs::write(
-            dir.join("providers.json"),
-            json!({"providers":{"fixture":{
-                "base_url":base,"api_key":"fixture-only","wire_api":"responses"
-            }}})
-            .to_string(),
-        )
-        .unwrap();
+        std::fs::write(dir.join("providers.json"), json!({"providers":{"fixture":{"base_url":base,"api_key":"fixture-only","wire_api":"responses"}}}).to_string()).unwrap();
         settings.provider = Some("fixture".into());
     }
     let endpoint = providers::resolve(&settings, dir).unwrap();
@@ -130,87 +56,72 @@ fn client(dir: &Path, base: &str, wire: WireApi, effort: Option<ReasoningEffort>
     client
 }
 
+async fn run_checkpoint(
+    effort: Option<&str>,
+    max_tokens: usize,
+    wire: Option<&str>,
+    replies: Vec<WireReply>,
+) -> (Vec<u64>, Vec<AgentEvent>) {
+    let (url, requests) = recording_http_script(replies).await;
+    let ws = TempWorkspace::new("effort-checkpoint");
+    let mut settings = json!({"provider": "fixture", "model": "m", "max_tokens": max_tokens});
+    if let Some(level) = effort {
+        settings["reasoning_effort"] = json!(level);
+    }
+    let mut provider = json!({"base_url": url, "api_key": "fixture-key", "models": [{"id": "m", "context_tokens": 1_048_576, "max_tokens": 131_072}]});
+    if let Some(w) = wire {
+        provider["wire_api"] = json!(w);
+    }
+    ws.write_settings(settings);
+    ws.write_providers(json!({"providers": {"fixture": provider}}));
+    ws.trust(ApprovalMode::Auto);
+    let (core, mut rx, id) = ws.core_session();
+    let events = drive_turn(&core, &mut rx, &id, &ws.project, "solve").await;
+    close(&core, &id).await;
+    let field = if wire == Some("responses") { "max_output_tokens" } else { "max_tokens" };
+    let limits = parse_bodies(&requests).iter().map(|b| b[field].as_u64().unwrap()).collect();
+    (limits, events)
+}
+
 #[tokio::test]
 async fn explicit_effort_uses_each_protocol_without_changing_other_request_fields() {
     for wire in [WireApi::ChatCompletions, WireApi::Responses] {
-        let scratch = Scratch::new();
-        let levels = [
-            None,
-            Some("none"),
-            Some("minimal"),
-            Some("low"),
-            Some("medium"),
-            Some("high"),
-            Some("xhigh"),
-            Some("max"),
-        ];
-        let (base, server) = serve(levels.iter().map(|_| (200, completed(wire))).collect()).await;
-        let messages = [
-            ChatMessage::system("fixture instructions"),
-            ChatMessage::user("fixture task"),
-        ];
+        let ws = TempWorkspace::bare("effort");
+        let levels = [None, Some("none"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")];
+        let (base, server) = serve_requests(levels.iter().map(|_| (200, "text/event-stream", completed(wire))).collect(), "", usize::MAX, 10).await;
+        let messages = [ChatMessage::system("fixture instructions"), ChatMessage::user("fixture task")];
         for level in levels {
-            let effort = level.map(|value| serde_json::from_value(json!(value)).unwrap());
-            let client = client(&scratch.0, &base, wire, effort);
-            let result = tokio::time::timeout(
-                Duration::from_secs(3),
-                client.stream_chat(&messages, client.reply_reserve, &tools(), Arc::new(CancelToken::default()), |_| {}),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(result.content, "ok");
+            let effort = level.map(|v| serde_json::from_value(json!(v)).unwrap());
+            let c = client(&ws.root, &base, wire, effort);
+            let res = tokio::time::timeout(Duration::from_secs(3), c.stream_chat(&messages, c.reply_reserve, &tools(), Arc::new(CancelToken::default()), |_| {})).await.unwrap().unwrap();
+            assert_eq!(res.content, "ok");
         }
-        let records = server.await.unwrap();
         let mut default = None;
-        for (request, level) in records.into_iter().zip(levels) {
-            let mut body: Value = serde_json::from_slice(&request.body).unwrap();
-            assert_eq!(body["temperature"], 0.25);
-            assert_eq!(body["model"], "fixture-model");
+        for (req, level) in server.await.unwrap().into_iter().zip(levels) {
+            let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!((body["temperature"].as_f64(), body["model"].as_str()), (Some(0.25), Some("fixture-model")));
             match wire {
-                WireApi::Anthropic => unreachable!("native Messages has a separate integration suite"),
+                WireApi::Anthropic => unreachable!(),
                 WireApi::ChatCompletions => {
-                    assert_eq!(request.path, "/chat/completions");
+                    assert_eq!(req.path, "/chat/completions");
                     assert!(body.get("reasoning").is_none());
-                    if let Some(level) = level {
-                        assert_eq!(body["reasoning_effort"], level);
-                    } else {
-                        assert!(body.get("reasoning_effort").is_none());
-                    }
+                    assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), level);
                     body.as_object_mut().unwrap().remove("reasoning_effort");
-                    assert_eq!(
-                        body["messages"],
-                        json!([
-                            {"role":"system","content":"fixture instructions"},
-                            {"role":"user","content":"fixture task"}
-                        ])
-                    );
+                    assert_eq!(body["messages"], json!([{"role":"system","content":"fixture instructions"},{"role":"user","content":"fixture task"}]));
                     assert_eq!(body["tools"], serde_json::from_str::<Value>(&tools()).unwrap());
                     assert_eq!(body["tool_choice"], "auto");
                 }
                 WireApi::Responses => {
-                    assert_eq!(request.path, "/responses");
+                    assert_eq!(req.path, "/responses");
                     assert!(body.get("reasoning_effort").is_none());
-                    if let Some(level) = level {
-                        assert_eq!(body["reasoning"], json!({"effort":level}));
-                    } else {
-                        assert!(body.get("reasoning").is_none());
-                    }
+                    assert_eq!(body.get("reasoning"), level.map(|l| json!({"effort": l})).as_ref());
                     body.as_object_mut().unwrap().remove("reasoning");
-                    assert_eq!(
-                        body["input"][0],
-                        json!({"role":"developer","content":"fixture instructions"})
-                    );
-                    assert_eq!(body["input"][1]["type"], "additional_tools");
-                    assert_eq!(body["input"][1]["tools"][0]["name"], "inspect");
+                    assert_eq!(body["input"][0], json!({"role":"developer","content":"fixture instructions"}));
+                    assert_eq!((body["input"][1]["type"].as_str(), body["input"][1]["tools"][0]["name"].as_str()), (Some("additional_tools"), Some("inspect")));
                     assert_eq!(body["input"][2], json!({"role":"user","content":"fixture task"}));
                 }
             }
-            if let Some(default) = &default {
-                assert_eq!(&body, default);
-            } else {
-                default = Some(body);
-            }
+            if let Some(d) = &default { assert_eq!(&body, d); } else { default = Some(body); }
         }
     }
 }
@@ -218,41 +129,35 @@ async fn explicit_effort_uses_each_protocol_without_changing_other_request_field
 #[tokio::test]
 async fn retry_preserves_the_exact_request_body_and_explicit_effort() {
     for wire in [WireApi::ChatCompletions, WireApi::Responses] {
-        let scratch = Scratch::new();
-        let (base, server) = serve(vec![
-            (503, json!({"error":{"message":"temporarily unavailable"}}).to_string()),
-            (200, completed(wire)),
-        ])
+        let ws = TempWorkspace::bare("effort-retry");
+        let (base, server) = serve_requests(
+            vec![(503, "text/event-stream", json!({"error":{"message":"temporarily unavailable"}}).to_string()), (200, "text/event-stream", completed(wire))],
+            "",
+            usize::MAX,
+            10,
+        )
         .await;
-        let client = client(&scratch.0, &base, wire, Some(ReasoningEffort::High));
+        let c = client(&ws.root, &base, wire, Some(ReasoningEffort::High));
         let mut retries = 0;
-        let result = tokio::time::timeout(
+        let res = tokio::time::timeout(
             Duration::from_secs(5),
-            client.stream_chat(
-                &[ChatMessage::user("fixture task")], client.reply_reserve,
-                &tools(),
-                Arc::new(CancelToken::default()),
-                |delta| {
-                    if matches!(delta, StreamDelta::Retry { .. }) {
-                        retries += 1;
-                    }
-                },
-            ),
+            c.stream_chat(&[ChatMessage::user("fixture task")], c.reply_reserve, &tools(), Arc::new(CancelToken::default()), |d| {
+                if matches!(d, StreamDelta::Retry { .. }) { retries += 1; }
+            }),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(result.content, "ok");
-        assert_eq!(retries, 1);
-        let requests = server.await.unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].body, requests[1].body);
+        assert_eq!((res.content.as_str(), retries), ("ok", 1));
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].body, reqs[1].body);
     }
 }
 
 #[tokio::test]
 async fn incompatible_endpoint_refuses_explicit_effort_before_request_serialization() {
-    let scratch = Scratch::new();
+    let ws = TempWorkspace::bare("effort-incompat");
     let mut settings = Settings {
         base_url: "https://api.anthropic.com/v1".into(),
         api_key: Some("fixture-only".into()),
@@ -260,78 +165,36 @@ async fn incompatible_endpoint_refuses_explicit_effort_before_request_serializat
         context_tokens: Some(8192),
         ..Settings::default()
     };
-    assert!(providers::resolve(&settings, &scratch.0).is_ok());
+    assert!(providers::resolve(&settings, &ws.root).is_ok());
     settings.reasoning_effort = Some(ReasoningEffort::High);
-    assert!(matches!(
-        providers::resolve(&settings, &scratch.0),
-        Err(providers::ResolveError::ReasoningEffort(_))
-    ));
-    let mut client = ChatClient::new(settings.base_url, settings.api_key, settings.model, None, 128);
-    client.reasoning_effort = settings.reasoning_effort;
-    // Invalid tools also fail before transport if the endpoint preflight regresses.
-    let error = client
-        .stream_chat(
-            &[ChatMessage::user("fixture task")], client.reply_reserve,
-            "not-json",
-            Arc::new(CancelToken::default()),
-            |_| {},
-        )
-        .await
-        .err()
-        .unwrap();
-    assert!(error.contains("reasoning"), "{error}");
+    assert!(matches!(providers::resolve(&settings, &ws.root), Err(providers::ResolveError::ReasoningEffort(_))));
+    let mut c = ChatClient::new(settings.base_url, settings.api_key, settings.model, None, 128);
+    c.reasoning_effort = settings.reasoning_effort;
+    let err = c.stream_chat(&[ChatMessage::user("fixture task")], c.reply_reserve, "not-json", Arc::new(CancelToken::default()), |_| {}).await.err().unwrap();
+    assert!(err.contains("reasoning"), "{err}");
 }
 
 #[tokio::test]
 async fn custom_endpoint_rejections_keep_the_backend_error_without_changing_effort() {
     for wire in [WireApi::ChatCompletions, WireApi::Responses] {
-        let scratch = Scratch::new();
+        let ws = TempWorkspace::bare("effort-reject");
         let message = "fixture model does not support the requested effort";
-        let (base, server) = serve(vec![(400, json!({"error":{"message":message}}).to_string())]).await;
-        let client = client(&scratch.0, &base, wire, Some(ReasoningEffort::High));
-        let error = tokio::time::timeout(
-            Duration::from_secs(3),
-            client.stream_chat(
-                &[ChatMessage::user("fixture task")], client.reply_reserve,
-                "[]",
-                Arc::new(CancelToken::default()),
-                |_| {},
-            ),
-        )
-        .await
-        .unwrap()
-        .err()
-        .unwrap();
-        assert!(error.contains("400") && error.contains(message), "{error}");
-        let requests = server.await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(
-            if wire == WireApi::Responses {
-                &body["reasoning"]["effort"]
-            } else {
-                &body["reasoning_effort"]
-            },
-            "high"
-        );
+        let (base, server) = serve_requests(vec![(400, "text/event-stream", json!({"error":{"message":message}}).to_string())], "", usize::MAX, 10).await;
+        let c = client(&ws.root, &base, wire, Some(ReasoningEffort::High));
+        let err = tokio::time::timeout(Duration::from_secs(3), c.stream_chat(&[ChatMessage::user("fixture task")], c.reply_reserve, "[]", Arc::new(CancelToken::default()), |_| {})).await.unwrap().err().unwrap();
+        assert!(err.contains("400") && err.contains(message), "{err}");
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(if wire == WireApi::Responses { &body["reasoning"]["effort"] } else { &body["reasoning_effort"] }, "high");
     }
 }
 
 #[tokio::test]
 async fn soft_checkpoint_4k_starts_all_efforts_at_4k_and_falls_back_on_refusal() {
-    use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
-
-    let sse_ok = (
-        200u16,
-        "text/event-stream",
-        format!(
-            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            json!({"choices":[{"delta":{"content":"done"},"finish_reason":null}]}),
-            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
-        ),
-    );
+    let sse_ok = chat_sse_answer("done");
     let cut_call_4k = (
-        200u16,
+        200,
         "application/json",
         json!({
             "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"a.txt\",\"content\":\"cut"}}]}}],
@@ -339,69 +202,26 @@ async fn soft_checkpoint_4k_starts_all_efforts_at_4k_and_falls_back_on_refusal()
         })
         .to_string(),
     );
-    let refused = (
-        400u16,
-        "application/json",
-        json!({"error":{"message":"max_tokens exceeds server limit"}}).to_string(),
-    );
+    let refused = (400, "application/json", json!({"error":{"message":"max_tokens exceeds server limit"}}).to_string());
 
-    let run_case = |effort: Option<&'static str>, max_tokens: usize, replies: Vec<(u16, &'static str, String)>| async move {
-        let (url, requests) = common::recording_http_script(replies).await;
-        let scratch = Scratch::new();
-        let (data, project) = (scratch.0.join("data"), scratch.0.join("project"));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(&project).unwrap();
-        let mut settings = json!({"provider": "fixture", "model": "m", "max_tokens": max_tokens});
-        if let Some(level) = effort {
-            settings["reasoning_effort"] = json!(level);
-        }
-        sessions::write_atomic(&data.join("settings.json"), settings.to_string()).unwrap();
-        sessions::write_atomic(
-            &data.join("providers.json"),
-            json!({"providers":{"fixture":{"base_url":url,"api_key":"fixture-key","models":[{"id":"m","context_tokens":1_048_576,"max_tokens":131_072}]}}}).to_string(),
-        ).unwrap();
-        open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
-        let (core, mut rx) = Core::new(data).unwrap();
-        let id = sessions::create(&core, project.display().to_string()).unwrap().id;
-        let events = common::drive_turn(&core, &mut rx, &id, &project, "solve").await;
-        common::close(&core, &id).await;
-        let limits: Vec<u64> = requests.lock().unwrap().iter()
-            .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
-            .collect();
-        (limits, events)
-    };
-
-    // Unpinned soft efforts (Low..Max) open at the 8,192 soft checkpoint; Minimal/None stay at 4,096.
     for (effort, expected) in [
-        (Some("low"), 8_192),
-        (Some("medium"), 8_192),
-        (Some("high"), 8_192),
-        (Some("xhigh"), 8_192),
-        (Some("max"), 8_192),
-        (Some("minimal"), 4_096),
-        (None, 4_096),
+        (Some("low"), 8_192), (Some("medium"), 8_192), (Some("high"), 8_192),
+        (Some("xhigh"), 8_192), (Some("max"), 8_192), (Some("minimal"), 4_096), (None, 4_096),
     ] {
-        let (limits, events) = run_case(effort, 4_096, vec![sse_ok.clone()]).await;
+        let (limits, events) = run_checkpoint(effort, 4_096, None, vec![sse_ok.clone()]).await;
         assert_eq!(limits, vec![expected], "{effort:?}");
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+        assert_eq!(stop_reason(&events), "stop");
     }
-
-    // Explicit user pin (settings.max_tokens != 4,096) is still respected.
-    let (pinned_limits, _) = run_case(Some("high"), 12_288, vec![sse_ok.clone()]).await;
-    assert_eq!(pinned_limits, vec![12_288]);
-
-    // When a server refuses an escalated 16,384 retry with 400, Open Max falls back cleanly to 8,192.
+    assert_eq!(run_checkpoint(Some("high"), 12_288, None, vec![sse_ok.clone()]).await.0, vec![12_288]);
     for effort in [Some("low"), Some("max")] {
-        let (fallback_limits, fallback_events) = run_case(effort, 4_096, vec![cut_call_4k.clone(), refused.clone(), sse_ok.clone()]).await;
-        assert_eq!(fallback_limits, vec![8_192, 16_384, 8_192], "{effort:?}");
-        assert!(fallback_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+        let (limits, events) = run_checkpoint(effort, 4_096, None, vec![cut_call_4k.clone(), refused.clone(), sse_ok.clone()]).await;
+        assert_eq!(limits, vec![8_192, 16_384, 8_192], "{effort:?}");
+        assert_eq!(stop_reason(&events), "stop");
     }
 }
 
 #[tokio::test]
 async fn soft_checkpoint_8k_steps_to_16k_on_cut_one_then_32k_and_snaps_back_on_uncut() {
-    use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
-
     let json_reply = |body: Value| (200u16, "application/json", body.to_string());
     let cut_thought = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": "thinking..."}}],
@@ -415,163 +235,58 @@ async fn soft_checkpoint_8k_steps_to_16k_on_cut_one_then_32k_and_snaps_back_on_u
         "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"}}]}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": 50}
     }));
-    let done = json_reply(json!({
-        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
-        "usage": {"prompt_tokens": 100, "completion_tokens": 10}
-    }));
+    let done = json_reply(json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}));
 
-    let run = |effort: &'static str, replies: Vec<(u16, &'static str, String)>| async move {
-        let (url, requests) = common::recording_http_script(replies).await;
-        let scratch = Scratch::new();
-        let (data, project) = (scratch.0.join("data"), scratch.0.join("project"));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(&project).unwrap();
-        sessions::write_atomic(&data.join("settings.json"), json!({"provider": "fixture", "model": "m", "max_tokens": 4096, "reasoning_effort": effort}).to_string()).unwrap();
-        sessions::write_atomic(
-            &data.join("providers.json"),
-            json!({"providers":{"fixture":{"base_url":url,"api_key":"fixture-key","models":[{"id":"m","context_tokens":1_048_576,"max_tokens":131_072}]}}}).to_string(),
-        ).unwrap();
-        open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
-        let (core, mut rx) = Core::new(data).unwrap();
-        let id = sessions::create(&core, project.display().to_string()).unwrap().id;
-        let events = common::drive_turn(&core, &mut rx, &id, &project, "solve").await;
-        common::close(&core, &id).await;
-        let limits: Vec<u64> = requests.lock().unwrap().iter()
-            .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_tokens"].as_u64().unwrap())
-            .collect();
-        (limits, events)
-    };
-
-    // Low, Medium, and High kept pure-thought cuts:
-    // Cut #1 (8k) steps 8,192 -> 16,384 keeping reasoning (no numeric token anchor);
-    // Cut #2 (16k, cumulative 24,576 >= 24,576) evicts with action steer and steps 16,384 -> 32,768;
-    // Cut #3 (32k) keeps evicting with action steer and stays at 32,768;
-    // uncut snaps straight back to 8,192 (non-sticky!).
     for effort in ["low", "medium", "high"] {
-        let (thought_limits, thought_events) = run(effort, vec![
-            cut_thought(8_192),
-            cut_thought(16_384),
-            cut_thought(32_768),
-            ok_call.clone(),
-            done.clone(),
-        ]).await;
-        assert_eq!(thought_limits, vec![8_192, 16_384, 32_768, 32_768, 8_192], "{effort}");
-        let notes: Vec<&str> = thought_events.iter().filter_map(|e| match e {
-            AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:") => Some(text.as_str()),
-            _ => None,
-        }).collect();
+        let (limits, events) = run_checkpoint(Some(effort), 4096, None, vec![cut_thought(8_192), cut_thought(16_384), cut_thought(32_768), ok_call.clone(), done.clone()]).await;
+        assert_eq!(limits, vec![8_192, 16_384, 32_768, 32_768, 8_192], "{effort}");
+        let notes: Vec<&str> = harness_notes(&events).into_iter().filter(|t| t.starts_with("[reply cut:")).collect();
         assert_eq!(notes.len(), 3, "{effort}: {notes:?}");
-        assert!(notes[0].contains("max_tokens (8192) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."), "{effort} cut #1: {}", notes[0]);
-        assert!(!notes[0].contains("16384") && !notes[0].contains("8192 tokens"), "{effort} cut #1 must not anchor: {}", notes[0]);
-        assert!(notes[1].contains("circular thought was not retained") && notes[1].contains("short script or tool call"), "{effort} cut #2: {}", notes[1]);
-        assert!(notes[2].contains("circular thought was not retained") && notes[2].contains("short script or tool call"), "{effort} cut #3: {}", notes[2]);
-        assert!(thought_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+        assert!(notes[0].contains("max_tokens (8192) in reasoning before any tool call; emit your tool call now with minimal extra reasoning."));
+        assert!(!notes[0].contains("16384") && !notes[0].contains("8192 tokens"));
+        assert!(notes[1].contains("circular thought was not retained") && notes[1].contains("short script or tool call"));
+        assert!(notes[2].contains("circular thought was not retained") && notes[2].contains("short script or tool call"));
+        assert_eq!(stop_reason(&events), "stop");
 
-        // Cut tool call gets immediate 2x reply_room (16,384) on cut #1, then snaps back to 8,192 on uncut.
-        let (call_limits, call_events) = run(effort, vec![cut_call(8_192), ok_call.clone(), done.clone()]).await;
+        let (call_limits, call_events) = run_checkpoint(Some(effort), 4096, None, vec![cut_call(8_192), ok_call.clone(), done.clone()]).await;
         assert_eq!(call_limits, vec![8_192, 16_384, 8_192], "{effort}");
-        assert!(call_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+        assert_eq!(stop_reason(&call_events), "stop");
     }
 
-    // Non-thought cut text steps to 16,384 on cut #1, doubles 32,768 -> 65,536;
-    // switching to a kept pure-thought cut clamps back to 32,768 (never 65k/131k), and uncut snaps back to 8,192.
     let cut_text = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "x".repeat(used as usize * 4)}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": 0}}
     }));
-    let (mixed_limits, mixed_events) = run("high", vec![
-        cut_text(8_192),
-        cut_text(16_384),
-        cut_text(32_768),
-        cut_thought(65_536),
-        ok_call.clone(),
-        done.clone(),
-    ]).await;
+    let (mixed_limits, mixed_events) = run_checkpoint(Some("high"), 4096, None, vec![cut_text(8_192), cut_text(16_384), cut_text(32_768), cut_thought(65_536), ok_call.clone(), done.clone()]).await;
     assert_eq!(mixed_limits, vec![8_192, 16_384, 32_768, 65_536, 32_768, 8_192]);
-    assert!(mixed_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    assert_eq!(stop_reason(&mixed_events), "stop");
 
-    // Hidden reasoning (>70% reasoning tokens, no returned reasoning field) with a short saved text fragment
-    // steps 8,192 -> 16,384 -> 32,768, stays capped at 32,768, and snaps back to 8,192 on uncut.
-    let cut_hidden_thought_with_text = |used: u64| json_reply(json!({
+    let cut_hidden = |used: u64| json_reply(json!({
         "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Checking..."}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": used, "completion_tokens_details": {"reasoning_tokens": used.saturating_sub(10)}}
     }));
-    let (hidden_limits, hidden_events) = run("high", vec![
-        cut_hidden_thought_with_text(8_192),
-        cut_hidden_thought_with_text(16_384),
-        cut_hidden_thought_with_text(32_768),
-        ok_call,
-        done,
-    ]).await;
+    let (hidden_limits, hidden_events) = run_checkpoint(Some("high"), 4096, None, vec![cut_hidden(8_192), cut_hidden(16_384), cut_hidden(32_768), ok_call, done]).await;
     assert_eq!(hidden_limits, vec![8_192, 16_384, 32_768, 32_768, 8_192]);
-    assert!(hidden_events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    assert_eq!(stop_reason(&hidden_events), "stop");
 }
 
 #[tokio::test]
 async fn high_effort_unkept_thought_escalates_on_cut_one_with_honest_note_and_snaps_back() {
-    use open_max_core::{config::ApprovalMode, sessions, state::Core, types::AgentEvent};
-
     let sse = |ev: Value| (200u16, "text/event-stream", format!("data: {ev}\n\n"));
     let cut_unkept = |used: u64| sse(json!({
         "type": "response.incomplete",
-        "response": {
-            "status": "incomplete",
-            "incomplete_details": {"reason": "max_output_tokens"},
-            "output": [],
-            "usage": {"input_tokens": 100, "output_tokens": used, "output_tokens_details": {"reasoning_tokens": used - 1}}
-        }
+        "response": {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": [], "usage": {"input_tokens": 100, "output_tokens": used, "output_tokens_details": {"reasoning_tokens": used - 1}}}
     }));
-    let ok_call = sse(json!({
-        "type": "response.completed",
-        "response": {
-            "status": "completed",
-            "output": [{"type": "function_call", "call_id": "call_1", "name": "list_dir", "arguments": "{\"path\":\".\"}"}],
-            "usage": {"input_tokens": 100, "output_tokens": 50}
-        }
-    }));
-    let done = sse(json!({
-        "type": "response.completed",
-        "response": {
-            "status": "completed",
-            "output": [{"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "done"}]}],
-            "usage": {"input_tokens": 100, "output_tokens": 10}
-        }
-    }));
+    let ok_call = sse(json!({"type": "response.completed", "response": {"status": "completed", "output": [{"type": "function_call", "call_id": "call_1", "name": "list_dir", "arguments": "{\"path\":\".\"}"}], "usage": {"input_tokens": 100, "output_tokens": 50}}}));
+    let done = sse(json!({"type": "response.completed", "response": {"status": "completed", "output": [{"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "done"}]}], "usage": {"input_tokens": 100, "output_tokens": 10}}}));
 
-    let (url, requests) = common::recording_http_script(vec![
-        cut_unkept(8_192),
-        cut_unkept(16_384),
-        cut_unkept(32_768),
-        ok_call,
-        done,
-    ]).await;
-    let scratch = Scratch::new();
-    let (data, project) = (scratch.0.join("data"), scratch.0.join("project"));
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::create_dir_all(&project).unwrap();
-    sessions::write_atomic(&data.join("settings.json"), json!({"provider": "fixture", "model": "m", "max_tokens": 4096, "reasoning_effort": "high"}).to_string()).unwrap();
-    sessions::write_atomic(
-        &data.join("providers.json"),
-        json!({"providers":{"fixture":{"base_url":url,"api_key":"fixture-key","wire_api":"responses","models":[{"id":"m","context_tokens":1_048_576,"max_tokens":131_072}]}}}).to_string(),
-    ).unwrap();
-    open_max_core::trust::grant_trust(&data, &project, ApprovalMode::Auto).unwrap();
-    let (core, mut rx) = Core::new(data).unwrap();
-    let id = sessions::create(&core, project.display().to_string()).unwrap().id;
-    let events = common::drive_turn(&core, &mut rx, &id, &project, "solve").await;
-    common::close(&core, &id).await;
-
-    let limits: Vec<u64> = requests.lock().unwrap().iter()
-        .map(|b| serde_json::from_str::<Value>(b).unwrap()["max_output_tokens"].as_u64().unwrap())
-        .collect();
+    let (limits, events) = run_checkpoint(Some("high"), 4096, Some("responses"), vec![cut_unkept(8_192), cut_unkept(16_384), cut_unkept(32_768), ok_call, done]).await;
     assert_eq!(limits, vec![8_192, 16_384, 32_768, 32_768, 8_192]);
-    let notes: Vec<&str> = events.iter().filter_map(|e| match e {
-        AgentEvent::HarnessNote { text, .. } if text.starts_with("[reply cut:") => Some(text.as_str()),
-        _ => None,
-    }).collect();
+    let notes: Vec<&str> = harness_notes(&events).into_iter().filter(|t| t.starts_with("[reply cut:")).collect();
     assert_eq!(notes, vec![
         "[reply cut: it reached max_tokens (8192) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
         "[reply cut: it reached max_tokens (16384) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
         "[reply cut: it reached max_tokens (32768) in reasoning before any tool call and was not retained; skip long deliberation and emit your tool call now.]",
     ]);
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    assert_eq!(stop_reason(&events), "stop");
 }
