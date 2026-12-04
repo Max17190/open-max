@@ -173,7 +173,7 @@ fn the_note_holds_only_what_changed_since_the_prompt() {
     );
     assert!(note.contains("Removed: wordfreq\n") && note.contains(&format!("Removed: {}\n", shown[0])), "{note}");
     assert!(!note.contains(&hidden[0]), "a memory that only entered the index is not a change: {note}");
-    assert!(note.contains("AGENTS.md changed after the system prompt was built"), "{note}");
+    assert!(note.contains("AGENTS.md changed: read_file AGENTS.md."), "{note}");
     assert_eq!(components.iter().map(|(_, c)| c).sum::<usize>(), note.len(), "the components price every byte");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -234,7 +234,7 @@ fn an_agents_md_edit_past_the_prompt_cap_is_noticed() {
     assert!(prompt.contains("[AGENTS.md cut: ") && !prompt.contains("Fridays"), "the edit lands past the cap");
     std::fs::write(project.join("AGENTS.md"), format!("{head}Never deploy on Fridays.\n")).unwrap();
     let note = note_against(&first, &data, &project).0.unwrap_or_default();
-    assert!(note.contains("AGENTS.md changed after the system prompt was built"), "{note}");
+    assert!(note.contains("AGENTS.md changed: read_file AGENTS.md."), "{note}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -382,14 +382,14 @@ async fn a_session_without_a_current_manifest_rebuilds_its_prompt_once() {
 
     let sent = sent(&bodies.lock().unwrap());
     let rebuilt = &sent[0].prompt;
-    assert!(rebuilt.starts_with("You are Open Max, an expert coding agent") && rebuilt.contains("- release: cut a release —"), "{rebuilt}");
+    assert!(rebuilt.starts_with("Open Max at ") && rebuilt.contains("- release: cut a release —"), "{rebuilt}");
     assert!(sent[0].tools.contains("\"name\":\"wordfreq\""), "and the tools array: {}", sent[0].tools);
     assert_eq!(&sent[1].prompt, rebuilt, "the second sitting sends the rebuilt bytes");
     assert_eq!(sent[1].tools, sent[0].tools, "and the same tools array");
     assert!(!sent[1].last.contains(NOTE_HEADER), "with nothing changed: {}", sent[1].last);
     assert_eq!(&sent[2].prompt, rebuilt, "an AGENTS.md edit leaves the prompt as it is");
     let (_, note) = sent[2].last.split_once(&note_marker()).expect("and rides the note");
-    assert!(note.contains("AGENTS.md changed after the system prompt was built: read_file AGENTS.md"), "{note}");
+    assert!(note.contains("AGENTS.md changed: read_file AGENTS.md."), "{note}");
     assert!(sent[3].prompt.contains("Run the tests first."), "a lost manifest rebuilds the prompt from disk: {}", sent[3].prompt);
     assert!(sessions.join(format!("{id}.manifest.json")).exists(), "and saves it again");
     let _ = std::fs::remove_dir_all(dir);
