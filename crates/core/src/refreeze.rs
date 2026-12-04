@@ -1,106 +1,55 @@
-//! How a new generation of extension files enters a live session. Every
-//! path captures one immutable generation of extension bytes and activates
-//! it, both off the runtime thread, then installs it with `apply_freeze`:
-//! the turn-start check closes create-then-use across turns, the
-//! between-iterations check closes it within one, and `/reload` is the one
-//! user act that also starts a new prompt. The two automatic paths keep the
-//! prompt and the tools array the session sends, so the cached prefix
-//! survives them, and each leaves a receipt for the model and a `Refrozen`
-//! event for the screen.
-
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::notes::append_and_emit_note;
 use crate::prompt::{session_context, trailing_note, PromptBreakdown};
-use crate::registry::{ExtensionSnapshot, Registry};
+use crate::registry::{ExtensionSnapshot, ExternalTool, Registry, ToolKind};
 use crate::sessions;
 use crate::state::{Core, SessionData};
 use crate::transcript::{ensure_session_hydrated, land_deferred_resume_edits};
 use crate::types::{AgentEvent, ChatMessage};
 
-/// Re-freeze a live session's registry, system prompt, and tools array from
-/// the current on-disk config. This is the one user act that starts a new
-/// prefix, the deliberate cache break behind `/reload`: the changes the note
-/// carried move into a new prompt and tools array, and the note empties,
-/// without losing the conversation to `/new`. A tool or skill change needs
-/// none of it to be usable; the automatic refreezes carry it in the note.
-/// Returns the newly frozen registry's tool and skill counts, the capability
-/// files that changed (as `Refrozen::changes`), and what each new or changed
-/// external tool runs (as `Refrozen::runs`).
 pub async fn reload_session(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
+    core: &Arc<Core>, session_id: &str, project_root: &Path,
 ) -> Result<(usize, usize, Vec<String>, Vec<(String, String)>), String> {
     if !crate::trust::is_trusted(&core.data_dir, project_root)? {
-        return Err(format!(
-            "project {} is not trusted; establish trust before reloading it",
-            project_root.display()
-        ));
+        return Err(format!("project {} is not trusted; establish trust before reloading it", project_root.display()));
     }
     if core.is_running(session_id) {
         return Err("a turn is in flight; run /reload after it finishes".into());
     }
     sessions::attach(core, session_id)?;
     let snapshot = capture(core, project_root).await.map_err(|e| format!("reload discovery failed: {e}"))?;
-    // Activation reads the memory store, so it stays off the runtime thread
-    // like the capture above.
     let mut registry = tokio::task::spawn_blocking(move || Registry::from_snapshot(snapshot))
-        .await
-        .map_err(|e| format!("reload discovery failed: {e}"))?;
-    let (prompt, note, breakdown) = session_context(project_root, &mut registry, crate::prompt::agents_md_cap(&core.settings.lock().unwrap(), &core.data_dir));
-
+        .await.map_err(|e| format!("reload discovery failed: {e}"))?;
+    let cap = crate::prompt::agents_md_cap(&core.settings.lock().unwrap(), &core.data_dir);
+    let (prompt, note, breakdown) = session_context(project_root, &mut registry, cap);
     ensure_session_hydrated(core, session_id, project_root).await?;
-
     let counts = (registry.tools.len(), registry.skills.len());
-    let (changes, runs) = {
-        let mut sessions_map = core.sessions.lock().await;
-        let data = sessions_map
-            .get_mut(session_id)
-            .ok_or_else(|| "session state is unavailable; try /new".to_string())?;
-        // A turn that slipped past the running check owns the transcript
-        // (mem::take leaves it empty); refuse rather than clobber.
-        if data.messages.is_empty() {
-            return Err("a turn is in flight; run /reload after it finishes".into());
-        }
-        let changes = generation_changes(&data.registry, &registry, project_root);
-        let runs = tool_runs(&data.registry, &registry);
-        apply_freeze(core, session_id, data, Arc::new(registry), Some(prompt), note.map(Arc::from), breakdown);
-        (changes, runs)
-    };
+    let mut sessions_map = core.sessions.lock().await;
+    let data = sessions_map.get_mut(session_id).ok_or_else(|| "session state is unavailable; try /new".to_string())?;
+    if data.messages.is_empty() {
+        return Err("a turn is in flight; run /reload after it finishes".into());
+    }
+    let (changes, runs) = (generation_changes(&data.registry, &registry, project_root), tool_runs(&data.registry, &registry));
+    apply_freeze(core, session_id, data, Arc::new(registry), Some(prompt), note.map(Arc::from), breakdown);
     Ok((counts.0, counts.1, changes, runs))
 }
 
-/// Install a rebuilt registry, its note, and what they cost into a live
-/// session and persist the manifest. Shared by /reload and both automatic
-/// refreezes. Only /reload passes a `prompt`: then messages[0] is replaced
-/// and the transcript rewritten, since its first line changed. The automatic
-/// refreezes leave the prompt and the transcript alone, so the cached prefix
-/// survives them.
 fn apply_freeze(
-    core: &Arc<Core>,
-    session_id: &str,
-    data: &mut SessionData,
-    registry: Arc<Registry>,
-    prompt: Option<String>,
-    note: Option<Arc<str>>,
-    breakdown: PromptBreakdown,
+    core: &Arc<Core>, session_id: &str, data: &mut SessionData,
+    registry: Arc<Registry>, prompt: Option<String>, note: Option<Arc<str>>, breakdown: PromptBreakdown,
 ) {
     let rewrite = prompt.is_some();
-    match prompt {
-        Some(prompt) if data.messages.first().is_some_and(|m| m.role == "system") => {
+    if let Some(prompt) = prompt {
+        if data.messages.first().is_some_and(|m| m.role == "system") {
             data.messages[0] = ChatMessage::system(prompt);
+        } else {
+            data.messages.insert(0, ChatMessage::system(prompt));
         }
-        // Hydration guarantees system-at-0; this is for callers that
-        // assembled messages by other means.
-        Some(prompt) => data.messages.insert(0, ChatMessage::system(prompt)),
-        None => {}
     }
-    data.registry = registry;
-    data.trailing_note = note;
-    data.prompt_breakdown = Arc::new(breakdown);
+    (data.registry, data.trailing_note, data.prompt_breakdown) = (registry, note, Arc::new(breakdown));
     sessions::save_manifest(core, session_id, &data.registry.to_manifest());
     if rewrite {
         data.persisted_count = sessions::PERSISTED_STALE;
@@ -109,300 +58,145 @@ fn apply_freeze(
     }
 }
 
-/// Capture the extension generation on disk now, off the runtime thread:
-/// the capture reads, hashes and parses every capability file.
 async fn capture(core: &Core, project_root: &Path) -> Result<ExtensionSnapshot, tokio::task::JoinError> {
     let (root, dd) = (project_root.to_path_buf(), core.data_dir.clone());
     tokio::task::spawn_blocking(move || crate::registry::capture_extensions(&dd, &root)).await
 }
 
-/// The generation an automatic refreeze installs: the captured one unless
-/// `sent` froze it, activated off the runtime thread like the capture, as
-/// activation reads the memory store. A refreeze swaps the generation, never
-/// the prefix: the new registry keeps the tools array and the record of the
-/// prompt the session sends, and the note is the difference from them.
-async fn next_generation(snapshot: ExtensionSnapshot, sent: &Registry, project_root: &Path) -> Option<(Registry, Option<Arc<str>>, Vec<(String, usize)>)> {
-    if snapshot.fingerprint() == sent.ext_fingerprint {
-        return None;
-    }
+async fn next_generation(
+    snapshot: ExtensionSnapshot, sent: &Registry, project_root: &Path,
+) -> Option<(Registry, Option<Arc<str>>, Vec<(String, usize)>)> {
+    if snapshot.fingerprint == sent.ext_fingerprint { return None; }
     let mut registry = tokio::task::spawn_blocking(move || Registry::from_snapshot(snapshot)).await.ok()?;
     registry.keep_prompt_of(sent);
     let (note, rows) = trailing_note(project_root, &registry);
     Some((registry, note.map(Arc::from), rows))
 }
 
-/// One receipt body for both refreeze sites: what changed, what did NOT
-/// load (with the parse reason, so a broken write is never mistaken for a
-/// live capability), and which tool names became callable.
 fn refreeze_receipt_text(
-    changes: &[String],
-    added: &AddedTools,
-    broken: &[(std::path::PathBuf, String)],
-    shadowed_skills: &[(String, Vec<std::path::PathBuf>, std::path::PathBuf, bool)],
-    project_root: &Path,
+    changes: &[String], added: &AddedTools, broken: &[(PathBuf, String)],
+    shadowed_skills: &[(String, Vec<PathBuf>, PathBuf, bool)], project_root: &Path,
 ) -> String {
-    let what = if changes.is_empty() {
-        "extension files changed".to_string()
-    } else {
-        changes.join("; ")
-    };
+    let rel = |p: &Path| p.strip_prefix(project_root).unwrap_or(p).display().to_string();
+    let what = if changes.is_empty() { "extension files changed".into() } else { changes.join("; ") };
     let mut note = format!("[extension refreeze: {what}.");
     if !broken.is_empty() {
-        let listed: Vec<String> = broken
-            .iter()
-            .map(|(path, reason)| {
-                let shown = path.strip_prefix(project_root).unwrap_or(path);
-                format!("{} ({reason})", shown.display())
-            })
-            .collect();
-        note.push_str(&format!(
-            " NOT loaded: {} — not callable until fixed; verify with bash: openmax --check.",
-            listed.join("; ")
-        ));
+        let listed: Vec<_> = broken.iter().map(|(p, r)| format!("{} ({r})", rel(p))).collect();
+        note.push_str(&format!(" NOT loaded: {} — not callable until fixed; verify with bash: openmax --check.", listed.join("; ")));
     }
     if !shadowed_skills.is_empty() {
-        // Two files in one directory declaring one skill name collapse to
-        // whichever sorts last, silently; --check names it, but the write
-        // that caused it deserves the truth in ITS receipt, or the author
-        // reads the index line and assumes the older file is what loaded.
-        let listed: Vec<String> = shadowed_skills
-            .iter()
-            .map(|(name, displaced, winner, winner_indexed)| {
-                let winner = winner.strip_prefix(project_root).unwrap_or(winner);
-                let declarers = displaced
-                    .iter()
-                    .map(|p| p.strip_prefix(project_root).unwrap_or(p).display().to_string())
-                    .chain(std::iter::once(winner.display().to_string()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if *winner_indexed {
-                    format!(
-                        "'{name}' is declared by {declarers}; only {} is indexed",
-                        winner.display()
-                    )
-                } else {
-                    // The winner itself fell past the skill cap: claiming it
-                    // is indexed would send the author hunting for an index
-                    // line that does not exist.
-                    format!(
-                        "'{name}' is declared by {declarers}; {} wins the name but the index has no room for its line (the skill cap or the byte budget; openmax --check names which), so no file of this name is indexed",
-                        winner.display()
-                    )
-                }
-            })
-            .collect();
-        note.push_str(&format!(
-            " Skill name collision: {} — rename one and verify with bash: openmax --check.",
-            listed.join("; ")
-        ));
+        let listed: Vec<_> = shadowed_skills.iter().map(|(name, displaced, winner, indexed)| {
+            let w = rel(winner);
+            let decl = displaced.iter().map(|p| rel(p)).chain(std::iter::once(w.clone())).collect::<Vec<_>>().join(", ");
+            if *indexed {
+                format!("'{name}' is declared by {decl}; only {w} is indexed")
+            } else {
+                format!("'{name}' is declared by {decl}; {w} wins the name but the index has no room for its line (the skill cap or the byte budget; openmax --check names which), so no file of this name is indexed")
+            }
+        }).collect();
+        note.push_str(&format!(" Skill name collision: {} — rename one and verify with bash: openmax --check.", listed.join("; ")));
     }
     if !added.added.is_empty() {
-        note.push_str(&format!(
-            " New tools callable from your next step: {}.",
-            added.added.join(", ")
-        ));
+        note.push_str(&format!(" New tools callable from your next step: {}.", added.added.join(", ")));
     }
     if let Some(memory) = &added.memory {
-        let parts: Vec<String> = ["indexed", "updated", "dropped"]
-            .into_iter()
-            .zip(memory)
-            .filter(|(_, stems)| !stems.is_empty())
-            .map(|(label, stems)| format!("{label}: {}", stems.join(", ")))
-            .collect();
+        let parts: Vec<_> = ["indexed", "updated", "dropped"].into_iter().zip(memory)
+            .filter(|(_, s)| !s.is_empty()).map(|(l, s)| format!("{l}: {}", s.join(", "))).collect();
         if !parts.is_empty() {
-            // Only a refreeze some other change caused gets here: a memory
-            // write alone never refreezes, so the clause credits the rebuild,
-            // never the write.
-            note.push_str(&format!(
-                " Memory index rebuilt with this refreeze ({}).",
-                parts.join("; ")
-            ));
+            note.push_str(&format!(" Memory index rebuilt with this refreeze ({}).", parts.join("; ")));
         }
     }
     note.push(']');
-    // One receipt is one line. Every clause above interpolates author-
-    // controlled text somewhere - a broken manifest's path and its parse
-    // reason, a skill collision's declarer paths - and this note is a
-    // user-role transcript message the model reads as the human's own words.
-    // Flattening the assembled note enforces the contract for every clause at
-    // once, so a clause added later inherits it instead of reopening the class.
     crate::text::one_line(&note)
 }
 
-/// Names the incoming generation adds and the memory index delta folded into
-/// the rebuilt index.
 #[derive(Default)]
-struct AddedTools {
-    added: Vec<String>,
-    /// Memory index delta (added, updated, removed stems), when both
-    /// generations know their memory files. Memory is not in the fingerprint,
-    /// so this is what a refreeze caused by something else (a tool or skill
-    /// change) folds into the rebuilt index.
-    memory: Option<[Vec<String>; 3]>,
-}
+struct AddedTools { added: Vec<String>, memory: Option<[Vec<String>; 3]> }
 
-fn classify_added_tools(old_registry: &Registry, new_registry: &Registry) -> AddedTools {
-    let memory = match (&old_registry.memory_files, &new_registry.memory_files) {
-        (Some(old), Some(new)) => {
-            let [before, after] = [old, new].map(|files| files.iter().map(|(stem, hash)| (stem.as_str(), *hash)).collect());
+fn classify_added_tools(old: &Registry, new: &Registry) -> AddedTools {
+    let memory = match (&old.memory_files, &new.memory_files) {
+        (Some(o), Some(n)) => {
+            let [before, after] = [o, n].map(|f| f.iter().map(|(s, h)| (s.as_str(), *h)).collect());
             Some(changed_keys(&before, &after).map(|stems| stems.into_iter().map(str::to_string).collect()))
         }
         _ => None,
     };
-    let added = new_or_changed_tools(old_registry, new_registry)
-        .filter(|&(_, _, is_added)| is_added)
-        .map(|(name, _, _)| name.to_string())
-        .collect();
+    let added = new_or_changed_tools(old, new).filter(|&(_, _, is_added)| is_added).map(|(n, _, _)| n.to_string()).collect();
     AddedTools { added, memory }
 }
 
-/// Each external tool of the incoming generation whose manifest bytes the
-/// outgoing one does not carry under its name, in the incoming order: true
-/// when the outgoing generation has no tool of that name (added), false when
-/// it carried other bytes (changed). A name is a built-in in every registry
-/// or in none, as `Registry::assemble` drops an external tool that takes
-/// one, so the added ones are every tool the model does not know it has.
-fn new_or_changed_tools<'a>(
-    old: &'a Registry,
-    new: &'a Registry,
-) -> impl Iterator<Item = (&'a str, &'a crate::registry::ExternalTool, bool)> + 'a {
+fn new_or_changed_tools<'a>(old: &'a Registry, new: &'a Registry) -> impl Iterator<Item = (&'a str, &'a ExternalTool, bool)> + 'a {
     new.tools.iter().filter_map(move |spec| {
-        let crate::registry::ToolKind::External(ext) = &spec.kind else { return None };
-        match old.get(&spec.name).map(|before| &before.kind) {
-            Some(crate::registry::ToolKind::External(before)) if before.source_sha256 == ext.source_sha256 => None,
+        let ToolKind::External(ext) = &spec.kind else { return None };
+        match old.get(&spec.name).map(|b| &b.kind) {
+            Some(ToolKind::External(before)) if before.source_sha256 == ext.source_sha256 => None,
             before => Some((spec.name.as_str(), ext, before.is_none())),
         }
     })
 }
 
-/// Each external tool the incoming generation adds or whose manifest bytes
-/// changed, with the command line it runs, for `Refrozen::runs` and the
-/// `/reload` note. In auto nothing stops such a tool before its first call,
-/// so the screen is where a person sees what it runs. Nothing the model
-/// reads carries this line: an automatic refreeze's receipt, which rides
-/// every later request, names the changed file and any newly callable tool,
-/// never the command.
 fn tool_runs(old: &Registry, new: &Registry) -> Vec<(String, String)> {
-    new_or_changed_tools(old, new).map(|(name, ext, _)| (name.to_string(), ext.command_line())).collect()
+    new_or_changed_tools(old, new).map(|(n, ext, _)| (n.to_string(), ext.command_line())).collect()
 }
 
-/// What the incoming generation changes against the outgoing one, a line per
-/// capability file: `<path> added`, `<path> modified`, or `<path> removed`,
-/// so the action space never changes without a receipt saying where. Read
-/// off the two registries, so it costs no disk access. When both came from a
-/// capture, every file either read is compared by the hash of the bytes it
-/// read: a SKILL.md body edit, a broken manifest, and a manifest the tool cap
-/// keeps out of the prompt are all named. A resumed session's manifest
-/// carries those hashes too. One written before they were kept does not, so
-/// that one comparison falls back to what it does carry: a loaded tool by
-/// its content hash and an indexed skill by the index line the prompt shows
-/// for it. A file the new
-/// capture read or failed to read is still on disk, so it is never called
-/// removed: the receipt's NOT-loaded clause names one it could not read.
 fn generation_changes(old: &Registry, new: &Registry, project_root: &Path) -> Vec<String> {
     #[derive(PartialEq)]
-    enum Identity<'a> {
-        /// The hash of the bytes a capture read.
-        Read(u64),
-        /// A loaded tool's manifest content hash.
-        Tool(&'a str),
-        /// An indexed skill's name and description.
-        Skill(&'a str, &'a str),
-    }
-    fn read(files: &std::collections::HashMap<std::path::PathBuf, u64>) -> BTreeMap<&Path, Identity<'_>> {
-        files.iter().map(|(path, hash)| (path.as_path(), Identity::Read(*hash))).collect()
-    }
-    fn loaded(registry: &Registry) -> BTreeMap<&Path, Identity<'_>> {
-        let tools = registry.tools.iter().filter_map(|spec| match &spec.kind {
-            crate::registry::ToolKind::External(ext) => {
-                Some((ext.source_path.as_path(), Identity::Tool(&ext.source_sha256)))
-            }
-            crate::registry::ToolKind::Builtin => None,
+    enum Id<'a> { Read(u64), Tool(&'a str), Skill(&'a str, &'a str) }
+    fn loaded(r: &Registry) -> BTreeMap<&Path, Id<'_>> {
+        let tools = r.tools.iter().filter_map(|s| match &s.kind {
+            ToolKind::External(e) => Some((e.source_path.as_path(), Id::Tool(&e.source_sha256))),
+            ToolKind::Builtin => None,
         });
-        let skills = registry
-            .skills
-            .iter()
-            .map(|skill| (skill.path.as_path(), Identity::Skill(&skill.name, &skill.description)));
+        let skills = r.skills.iter().map(|s| (s.path.as_path(), Id::Skill(&s.name, &s.description)));
         tools.chain(skills).collect()
     }
     let (before, after) = match (&old.read_paths, &new.read_paths) {
-        (Some(old_read), Some(new_read)) => (read(old_read), read(new_read)),
+        (Some(o), Some(n)) => (
+            o.iter().map(|(p, h)| (p.as_path(), Id::Read(*h))).collect(),
+            n.iter().map(|(p, h)| (p.as_path(), Id::Read(*h))).collect(),
+        ),
         _ => (loaded(old), loaded(new)),
     };
     let [added, modified, removed] = changed_keys(&before, &after);
-    let still_on_disk = |path: &Path| {
-        new.read_paths.as_ref().is_some_and(|read| read.contains_key(path))
-            || new.broken.iter().any(|(broken, _)| broken == path)
+    let still_on_disk = |p: &Path| {
+        new.read_paths.as_ref().is_some_and(|r| r.contains_key(p)) || new.broken.iter().any(|(b, _)| b == p)
     };
-    let mut changes: Vec<(&Path, &str)> = added.into_iter().map(|path| (path, "added")).collect();
-    changes.extend(modified.into_iter().map(|path| (path, "modified")));
-    changes.extend(removed.into_iter().filter(|path| !still_on_disk(path)).map(|path| (path, "removed")));
+    let mut changes: Vec<(&Path, &str)> = added.into_iter().map(|p| (p, "added"))
+        .chain(modified.into_iter().map(|p| (p, "modified")))
+        .chain(removed.into_iter().filter(|p| !still_on_disk(p)).map(|p| (p, "removed")))
+        .collect();
     changes.sort();
-    changes
-        .into_iter()
-        .map(|(path, kind)| {
-            let shown = path.strip_prefix(project_root).unwrap_or(path);
-            // The path is the agent's own filename and this line leads the
-            // receipt, so it flattens where it is built.
-            crate::text::one_line(&format!("{} {kind}", shown.display()))
-        })
+    changes.into_iter()
+        .map(|(p, k)| crate::text::one_line(&format!("{} {k}", p.strip_prefix(project_root).unwrap_or(p).display())))
         .collect()
 }
 
-/// What `after` changes against `before`, each in key order: the keys it
-/// adds, the keys both hold with different values, and the keys it drops.
-/// Both deltas the receipt names come from here: the capability files,
-/// keyed by path, and the memory index, keyed by stem.
 fn changed_keys<K: Ord + Copy, V: PartialEq>(before: &BTreeMap<K, V>, after: &BTreeMap<K, V>) -> [Vec<K>; 3] {
     let mut changed: [Vec<K>; 3] = Default::default();
-    for (&key, value) in after {
-        match before.get(&key) {
-            None => changed[0].push(key),
-            Some(previous) if previous != value => changed[1].push(key),
+    for (&k, v) in after {
+        match before.get(&k) {
+            None => changed[0].push(k),
+            Some(prev) if prev != v => changed[1].push(k),
             Some(_) => {}
         }
     }
-    changed[2] = before.keys().copied().filter(|key| !after.contains_key(key)).collect();
+    changed[2] = before.keys().copied().filter(|k| !after.contains_key(k)).collect();
     changed
 }
 
-/// What one automatic refreeze reports, computed against the outgoing
-/// generation while it is still current: the receipt the model reads, and
-/// the Refrozen event a frontend shows, the only one of the two that says
-/// what each new or changed tool runs.
-fn refreeze_receipts(project_root: &Path, old: &Registry, new: &Registry) -> (String, AgentEvent) {
-    let added = classify_added_tools(old, new);
-    let (changes, runs) = (generation_changes(old, new, project_root), tool_runs(old, new));
-    let receipt = refreeze_receipt_text(&changes, &added, &new.broken, &new.shadowed_skills, project_root);
+fn refreeze_receipts(root: &Path, old: &Registry, new: &Registry) -> (String, AgentEvent) {
+    let (added, changes, runs) = (classify_added_tools(old, new), generation_changes(old, new, root), tool_runs(old, new));
+    let receipt = refreeze_receipt_text(&changes, &added, &new.broken, &new.shadowed_skills, root);
     (receipt, AgentEvent::Refrozen { tools: new.tools.len(), skills: new.skills.len(), changes, runs })
 }
 
-/// The self-modification loop closes here: at turn start, capture one immutable
-/// generation of extension bytes. If its fingerprint no longer matches the
-/// session's registry, activate that exact generation and rebuild the note.
-/// The prompt and the tools array stay as they are, so the cached prefix
-/// survives; a tool the agent wrote last turn runs on this one, through the
-/// bash line the note gives it, without /new or /reload.
-pub(crate) async fn refreeze_if_extensions_changed(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-) -> Option<String> {
+pub(crate) async fn refreeze_if_extensions_changed(core: &Arc<Core>, session_id: &str, project_root: &Path) -> Option<String> {
     let snapshot = capture(core, project_root).await.ok()?;
-    let sent = {
-        let sessions_map = core.sessions.lock().await;
-        sessions_map
-            .get(session_id)
-            .filter(|d| !d.messages.is_empty())
-            .map(|d| d.registry.clone())
-    }?;
+    let sent = core.sessions.lock().await.get(session_id).filter(|d| !d.messages.is_empty()).map(|d| d.registry.clone())?;
     let (registry, note, rows) = next_generation(snapshot, &sent, project_root).await?;
     let (receipt, refrozen) = {
-        let mut sessions_map = core.sessions.lock().await;
-        match sessions_map.get_mut(session_id) {
-            // Re-check under the lock: this turn owns `running`, so nothing
-            // else mutates the session, but stay defensive about empty
-            // (taken) state.
+        let mut map = core.sessions.lock().await;
+        match map.get_mut(session_id) {
             Some(data) if !data.messages.is_empty() && data.registry.ext_fingerprint != registry.ext_fingerprint => {
                 let receipts = refreeze_receipts(project_root, &data.registry, &registry);
                 let breakdown = data.prompt_breakdown.with_note(rows);
@@ -413,34 +207,12 @@ pub(crate) async fn refreeze_if_extensions_changed(
         }
     };
     core.send_agent(session_id, refrozen);
-    // The Refrozen event reaches the UI; the returned receipt is for the
-    // MODEL. The caller appends it to the turn's transcript, closing the
-    // same gap #184 closed mid-turn: an extension installed by a human
-    // between turns was announced on screen and invisible to the model.
     Some(receipt)
 }
 
-/// The mid-turn half of the self-modification loop. The turn-start check
-/// closes create-then-use across turns; this closes it within one turn:
-/// called between iterations after a mutating call executed, it captures one
-/// immutable extension generation, and if the fingerprint moved it swaps the
-/// turn's registry and note, installs the new generation into the session
-/// (the next turn-start check must compare against it), and persists the
-/// manifest. messages[0] and the tools array do not change, so the request
-/// that follows reuses every cached byte; the receipt rides the last tool
-/// result, which is not on disk yet, so the save that follows only appends.
-/// The install passes `apply_freeze` no prompt, so it leaves the session's
-/// `data.messages` alone, empty while the turn owns the transcript; this
-/// turn holds `running`, so nothing else mutates the session.
-///
-/// Returns true when a new generation was activated.
 pub(crate) async fn refreeze_between_iterations(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    registry: &mut Arc<Registry>,
-    note: &mut Option<Arc<str>>,
-    messages: &mut [ChatMessage],
+    core: &Arc<Core>, session_id: &str, project_root: &Path,
+    registry: &mut Arc<Registry>, note: &mut Option<Arc<str>>, messages: &mut [ChatMessage],
 ) -> bool {
     let Ok(snapshot) = capture(core, project_root).await else { return false };
     let Some((new_registry, new_note, rows)) = next_generation(snapshot, registry, project_root).await else { return false };
@@ -450,37 +222,17 @@ pub(crate) async fn refreeze_between_iterations(
         let breakdown = data.prompt_breakdown.with_note(rows);
         apply_freeze(core, session_id, data, new_registry.clone(), None, new_note.clone(), breakdown);
     }
-    *registry = new_registry;
-    *note = new_note;
-    // The Refrozen event below reaches the UI, not the model, and the eval
-    // showed exactly that gap: an agent authored a valid tool, three
-    // refreezes fired, and it still ran the script by hand because nothing
-    // in its transcript said the tool was callable. Ride the receipt on this
-    // iteration's last tool result, where the model reads next. One line,
-    // only when extension bytes actually changed.
+    (*registry, *note) = (new_registry, new_note);
     append_and_emit_note(core, session_id, messages, &receipt);
     core.send_agent(session_id, refrozen);
     true
 }
 
-/// Rebuild the turn's and the session's note with memory read from disk now,
-/// after an iteration whose file tools wrote a memory: the generation, the
-/// prompt, and the tools array stay as they are, and nothing is announced,
-/// as a memory write never refreezes. The scan reads the memory store, so it
-/// runs off the runtime thread like an activation's.
 pub(crate) async fn refresh_note_after_memory_write(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    registry: &Arc<Registry>,
-    note: &mut Option<Arc<str>>,
+    core: &Arc<Core>, session_id: &str, project_root: &Path, registry: &Arc<Registry>, note: &mut Option<Arc<str>>,
 ) {
     let (root, generation) = (project_root.to_path_buf(), registry.clone());
-    let Ok((fresh, rows)) =
-        tokio::task::spawn_blocking(move || crate::prompt::note_after_memory_write(&root, &generation)).await
-    else {
-        return;
-    };
+    let Ok((fresh, rows)) = tokio::task::spawn_blocking(move || crate::prompt::note_after_memory_write(&root, &generation)).await else { return };
     let fresh: Option<Arc<str>> = fresh.map(Arc::from);
     if let Some(data) = core.sessions.lock().await.get_mut(session_id) {
         data.trailing_note = fresh.clone();

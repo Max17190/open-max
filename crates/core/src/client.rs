@@ -1,27 +1,19 @@
-//! Streaming HTTP client for Chat Completions, Responses, and native Messages.
-//! Serializes request bodies once before retries; enforces HTTPS for remote credentials and same-origin redirects.
-
 pub(crate) mod anthropic;
 mod responses;
-
 use std::collections::HashMap;
 use std::sync::Arc;
-
+use std::time::Duration;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
-use serde_json::Value;
-
+use serde_json::{json, value::RawValue, Value};
 use crate::config::ReasoningEffort;
+use crate::providers::{self, WireApi};
+use crate::state::CancelToken;
 use crate::types::{ChatMessage, ToolCall, ToolCallFunction};
-
-/// `/chat/completions` request body serialized once per call with frozen `RawValue` tool schemas and compat flags.
 #[derive(Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: WireMessages<'a>,
-    // Omitted unless configured: some models reject any value but their own
-    // default, and a server fills in its default when the field is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,22 +30,17 @@ struct ChatCompletionRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
 }
-
 #[derive(Serialize)]
 struct StreamOptions {
     include_usage: bool,
 }
-
-/// Wire transcript: trims tool-call text, gates reasoning on `reasoning_origin`, and adds `cache_control` marks.
 struct WireMessages<'a> {
     messages: &'a [ChatMessage],
     origin: &'a str,
     marks: bool,
     prefer_reasoning_details: bool,
-    /// Whether the endpoint reads images (see `ChatClient::images`).
     images: bool,
 }
-
 #[derive(Deserialize)]
 struct ReasoningTextBlock<'a> {
     #[serde(default, borrow, rename = "type")]
@@ -61,7 +48,6 @@ struct ReasoningTextBlock<'a> {
     #[serde(default, borrow)]
     text: std::borrow::Cow<'a, str>,
 }
-
 pub(crate) fn details_repeat_plaintext(
     raw: &RawValue,
     mut remaining: &str,
@@ -71,87 +57,48 @@ pub(crate) fn details_repeat_plaintext(
     if remaining.is_empty() || raw.len() > MAX_RESPONSE_BYTES {
         return false;
     }
-    // Compare blocks in order without assembling another copy of the text.
-    let Ok(blocks) = serde_json::from_str::<Vec<&RawValue>>(raw) else {
-        return false;
-    };
+    let Ok(blocks) = serde_json::from_str::<Vec<&RawValue>>(raw) else { return false };
     for block in blocks {
-        // A named Rust struct can deserialize from a JSON array, but a
-        // reasoning block has to be an object on this wire.
-        let raw = block.get().trim_start();
-        if !raw.starts_with('{') {
+        let s = block.get().trim_start();
+        if !s.starts_with('{') {
             return false;
         }
-        let Ok(block) = serde_json::from_str::<ReasoningTextBlock<'_>>(raw) else {
-            return false;
-        };
-        match block.kind.as_ref() {
-            "reasoning.text" if allow_other_blocks || !block.text.is_empty() => {}
+        let Ok(b) = serde_json::from_str::<ReasoningTextBlock<'_>>(s) else { return false };
+        match b.kind.as_ref() {
+            "reasoning.text" if allow_other_blocks || !b.text.is_empty() => {}
             _ if allow_other_blocks => continue,
             _ => return false,
         }
-        let Some(tail) = remaining.strip_prefix(block.text.as_ref()) else {
-            return false;
-        };
+        let Some(tail) = remaining.strip_prefix(b.text.as_ref()) else { return false };
         remaining = tail;
     }
     remaining.is_empty()
 }
-
-fn chat_replay(message: &ChatMessage, origin: &str, prefer_details: bool) -> (bool, bool) {
-    let replay = message.reasoning_origin.as_deref() == Some(origin);
-    let mut plaintext = [
-        message.reasoning_content.as_deref(),
-        message.reasoning.as_deref(),
-    ]
-    .into_iter()
-    .flatten();
+fn chat_replay(m: &ChatMessage, origin: &str, prefer_details: bool) -> (bool, bool) {
+    let replay = m.reasoning_origin.as_deref() == Some(origin);
+    let mut pt = [m.reasoning_content.as_deref(), m.reasoning.as_deref()].into_iter().flatten();
     let repeated = replay
         && prefer_details
-        && plaintext.next().is_some_and(|text| {
-            plaintext.all(|other| other == text)
-                && message
-                    .reasoning_details
-                    .as_deref()
-                    .is_some_and(|raw| details_repeat_plaintext(raw, text, true))
+        && pt.next().is_some_and(|t| {
+            pt.all(|o| o == t)
+                && m.reasoning_details.as_deref().is_some_and(|r| details_repeat_plaintext(r, t, true))
         });
     (replay, replay && !repeated)
 }
-
-/// True for an assistant turn that would serialize empty (no text, calls, or replayed reasoning).
-pub(crate) fn blank_on_wire(message: &ChatMessage, replay: bool) -> bool {
-    message.role == "assistant"
-        && message.content.as_deref().is_none_or(|c| c.trim().is_empty())
-        && message.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
+pub(crate) fn blank_on_wire(m: &ChatMessage, replay: bool) -> bool {
+    m.role == "assistant"
+        && m.content.as_deref().is_none_or(|c| c.trim().is_empty())
+        && m.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
         && !(replay
-            && (message.reasoning_content.is_some()
-                || message.reasoning.is_some()
-                || message.reasoning_details.is_some()))
+            && (m.reasoning_content.is_some() || m.reasoning.is_some() || m.reasoning_details.is_some()))
 }
-
-/// Compact label for one tool message's images on the Chat Completions wire.
 fn image_label(m: &ChatMessage) -> &str {
-    let first = m
-        .content
-        .as_deref()
-        .and_then(|s| s.lines().next())
-        .unwrap_or("")
-        .trim();
-    let clean = first
-        .strip_suffix(", shown to you as an image")
-        .unwrap_or(first);
-    let end = clean
-        .char_indices()
-        .nth(120)
-        .map_or(clean.len(), |(i, _)| i);
+    let first = m.content.as_deref().and_then(|s| s.lines().next()).unwrap_or("").trim();
+    let clean = first.strip_suffix(", shown to you as an image").unwrap_or(first);
+    let end = clean.char_indices().nth(120).map_or(clean.len(), |(i, _)| i);
     let label = clean[..end].trim();
-    if label.is_empty() {
-        m.tool_call_id.as_deref().unwrap_or("tool result")
-    } else {
-        label
-    }
+    if label.is_empty() { m.tool_call_id.as_deref().unwrap_or("tool result") } else { label }
 }
-
 impl Serialize for WireMessages<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let sent: Vec<&ChatMessage> = self
@@ -159,23 +106,22 @@ impl Serialize for WireMessages<'_> {
             .iter()
             .filter(|m| !blank_on_wire(m, m.reasoning_origin.as_deref() == Some(self.origin)))
             .collect();
-        let last = sent.len().saturating_sub(1);
-        let mut run = 0; // Where the current run of tool results began.
+        let (last, mut run) = (sent.len().saturating_sub(1), 0);
         serializer.collect_seq(sent.iter().enumerate().flat_map(|(at, m)| {
             let (replay, plain) = chat_replay(m, self.origin, self.prefer_reasoning_details);
-            // Emit tool-result images in a trailing user message (which takes the tail cache mark).
             if m.role != "tool" { run = at + 1; }
-            let ends_run = m.role == "tool" && sent.get(at + 1).is_none_or(|next| next.role != "tool");
-            let images: Vec<(&str, &crate::types::Image)> = sent[run..=at].iter()
+            let ends_run = m.role == "tool" && sent.get(at + 1).is_none_or(|n| n.role != "tool");
+            let images: Vec<(&str, &crate::types::Image)> = sent[run..=at]
+                .iter()
                 .filter(|_| self.images && ends_run)
                 .flat_map(|m| {
-                    let fallback = image_label(m);
-                    m.images.iter().flatten().map(move |img| (img.label.as_deref().filter(|l| !l.is_empty()).unwrap_or(fallback), img))
+                    let fb = image_label(m);
+                    m.images.iter().flatten().map(move |img| (img.label.as_deref().filter(|l| !l.is_empty()).unwrap_or(fb), img))
                 })
                 .collect();
             let mark = self.marks && ((at == last && images.is_empty()) || m.role == "system");
             let text_mark = mark && matches!(m.role.as_str(), "system" | "user");
-            let message = WireMessage {
+            let msg = WireMessage {
                 role: &m.role,
                 content: wire_text(m).map(|text| WireContent { text, mark: text_mark }),
                 tool_calls: m.tool_calls.as_deref().map(|calls| WireToolCalls { calls, replay }),
@@ -183,44 +129,38 @@ impl Serialize for WireMessages<'_> {
                 reasoning_content: m.reasoning_content.as_deref().filter(|_| plain),
                 reasoning: m.reasoning.as_deref().filter(|_| plain),
                 reasoning_details: m.reasoning_details.as_deref().filter(|_| replay),
-                cache_control: (mark && !text_mark).then(|| serde_json::json!({"type": "ephemeral"})),
+                cache_control: (mark && !text_mark).then(|| json!({"type": "ephemeral"})),
             };
-            let images = (!images.is_empty()).then(|| {
-                let parts = images.iter().enumerate().flat_map(|(idx, (label, image))| [
-                    serde_json::json!({"type": "text", "text": format!("Image {}: {label}", idx + 1)}),
-                    serde_json::json!({"type": "image_url", "image_url": {"url": image.data_url()}}),
+            let imgs = (!images.is_empty()).then(|| {
+                let parts = images.iter().enumerate().flat_map(|(idx, (lbl, img))| [
+                    json!({"type": "text", "text": format!("Image {}: {lbl}", idx + 1)}),
+                    json!({"type": "image_url", "image_url": {"url": img.data_url()}}),
                 ]);
-                let text = serde_json::json!({"type": "text", "text": "The images the tool results above returned."});
-                let mut content: Vec<Value> = std::iter::once(text).chain(parts).collect();
+                let hdr = json!({"type": "text", "text": "The images the tool results above returned."});
+                let mut content: Vec<Value> = std::iter::once(hdr).chain(parts).collect();
                 if self.marks && at == last {
-                    content.last_mut().unwrap()["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                    content.last_mut().unwrap()["cache_control"] = json!({"type": "ephemeral"});
                 }
-                WireItem::Images(serde_json::json!({"role": "user", "content": content}))
+                WireItem::Images(json!({"role": "user", "content": content}))
             });
-            std::iter::once(WireItem::Message(message)).chain(images)
+            std::iter::once(WireItem::Message(msg)).chain(imgs)
         }))
     }
 }
-
-/// A message on the Chat Completions wire, or the user message that carries
-/// a run of tool results' images.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum WireItem<'a> {
     Message(WireMessage<'a>),
     Images(Value),
 }
-
-/// Outgoing message text: trims trailing separator whitespace on tool-calling replies to preserve prefix-cache hits.
-fn wire_text(message: &ChatMessage) -> Option<&str> {
-    let text = message.content.as_deref()?;
-    if message.role != "assistant" || message.tool_calls.as_deref().is_none_or(<[_]>::is_empty) {
+fn wire_text(m: &ChatMessage) -> Option<&str> {
+    let text = m.content.as_deref()?;
+    if m.role != "assistant" || m.tool_calls.as_deref().is_none_or(<[_]>::is_empty) {
         return Some(text);
     }
-    Some(text.trim_end()).filter(|text| !text.is_empty())
+    Some(text.trim_end()).filter(|t| !t.is_empty())
 }
-
-/// Wire message matching `ChatMessage` field order so unmarked messages keep identical bytes.
+// Field order matches `ChatMessage` for prefix-cache byte stability.
 #[derive(Serialize)]
 struct WireMessage<'a> {
     role: &'a str,
@@ -239,33 +179,26 @@ struct WireMessage<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_control: Option<Value>,
 }
-
-/// Wire content: plain text, or one `cache_control` text part when marked and non-empty.
 struct WireContent<'a> {
     text: &'a str,
     mark: bool,
 }
-
 impl Serialize for WireContent<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         if self.mark && !self.text.is_empty() {
-            serializer.collect_seq([serde_json::json!({"type": "text", "text": self.text, "cache_control": {"type": "ephemeral"}})])
+            s.collect_seq([json!({"type": "text", "text": self.text, "cache_control": {"type": "ephemeral"}})])
         } else {
-            serializer.serialize_str(self.text)
+            s.serialize_str(self.text)
         }
     }
 }
-
-/// One message's tool calls on the wire, each carrying its `extra_content`
-/// only when `replay` says the receiver produced it.
 struct WireToolCalls<'a> {
     calls: &'a [ToolCall],
     replay: bool,
 }
-
 impl Serialize for WireToolCalls<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.calls.iter().map(|c| WireToolCall {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.calls.iter().map(|c| WireToolCall {
             id: &c.id,
             kind: &c.kind,
             function: &c.function,
@@ -273,9 +206,6 @@ impl Serialize for WireToolCalls<'_> {
         }))
     }
 }
-
-/// One tool call on the wire. Fields, order, and skip rules follow
-/// `ToolCall`, so a call without `extra_content` keeps its exact bytes.
 #[derive(Serialize)]
 struct WireToolCall<'a> {
     id: &'a str,
@@ -285,9 +215,6 @@ struct WireToolCall<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     extra_content: Option<&'a RawValue>,
 }
-
-/// Serialize the Chat Completions body once, embedding the frozen `tools_wire`
-/// bytes via `RawValue` and applying provider compat, origin, and cache-mark rules.
 fn serialize_chat_request_body(
     client: &ChatClient,
     messages: &[ChatMessage],
@@ -295,8 +222,6 @@ fn serialize_chat_request_body(
     tools_wire: &str,
 ) -> Result<Vec<u8>, String> {
     let include_tools = !tools_wire.is_empty() && tools_wire != "[]";
-    // Borrow the frozen wire as RawValue: validation only, no Value rebuild.
-    // Serialize writes these exact bytes into the body.
     let tools: Option<&RawValue> = include_tools
         .then(|| serde_json::from_str(tools_wire))
         .transpose()
@@ -316,76 +241,43 @@ fn serialize_chat_request_body(
         max_tokens: (!completion).then_some(limit),
         max_completion_tokens: completion.then_some(limit),
         stream: true,
-        stream_options: client.send_stream_options.then_some(StreamOptions {
-            include_usage: true,
-        }),
+        stream_options: client.send_stream_options.then_some(StreamOptions { include_usage: true }),
         tools,
         tool_choice: include_tools.then_some("auto"),
     };
     serde_json::to_vec(&req).map_err(|e| format!("failed to serialize chat request: {e}"))
 }
-
-/// Incremental output from a streaming completion.
 pub enum StreamDelta {
     Content(String),
     Reasoning(String),
-    /// Emitted before each retry backoff (everything streamed on the failed attempt is void).
-    Retry {
-        attempt: u32,
-        max_attempts: u32,
-        reason: String,
-    },
-    /// What the server reported for an attempt about to be sent again: paid
-    /// for, so the caller charges it, but never the size of this reply.
+    Retry { attempt: u32, max_attempts: u32, reason: String },
     Usage(Usage),
     ThoughtRepresentationRefused,
 }
-
-/// `finish_reason` for an EOF before `[DONE]` or a finish chunk (distinct from `stop`).
 pub const TRUNCATED: &str = "truncated";
-
-// Bound wire input, including reasoning, unterminated lines, and tool arguments.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 128;
-/// Default idle silence limit before ending an attempt; overridden by `idle_timeout_secs`.
-const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-
-/// How long a Chat Completions stream is waited for after its finish, for the usage chunk and `[DONE]`.
-const FINISHED_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Reads what is left of a body after the reply's last event, beside the turn and for at most a second. A body read
-/// to its end gives its connection back for the next request; one dropped unread closes it, and the next opens a new one.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const FINISHED_GRACE: Duration = Duration::from_secs(5);
 fn drain(mut stream: impl futures_util::Stream + Send + Unpin + 'static) {
-    tokio::spawn(tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        async move { while stream.next().await.is_some() {} },
-    ));
+    tokio::spawn(tokio::time::timeout(Duration::from_secs(1), async move {
+        while stream.next().await.is_some() {}
+    }));
 }
-
 #[derive(Default)]
 pub struct CompletionResult {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
-    /// Reply reasoning under the server's key (at most one set; stamped with `origin`).
     pub reasoning_content: Option<String>,
     pub reasoning: Option<String>,
-    /// Opaque structured reasoning/output items for same-origin replay (omitted when empty).
     pub reasoning_details: Option<Box<RawValue>>,
-    /// The server's reason, or `cancelled` (we stopped reading) or
-    /// [`TRUNCATED`] (the server stopped writing without ever finishing).
     pub finish_reason: String,
-    /// Server-reported token accounting, when the backend provides it.
     pub usage: Option<Usage>,
-    /// True when the protocol (Responses / native Messages) verified every call
-    /// in `tool_calls` completed before a `max_tokens` cut, so all kept calls run.
     pub calls_complete: bool,
     pub dropped_cut_tool_use: bool,
     pub dropped_cut_thinking: bool,
 }
-
 impl CompletionResult {
-    /// A Chat Completions refusal comes in its own field. Its text is the reply only when the model wrote none,
-    /// and a reply that then stopped with no call ends as `refusal`: its own end, not a cut or an empty reply.
     fn take_refusal(&mut self, refusal: String, on_delta: &mut impl FnMut(StreamDelta)) {
         if self.content.is_empty() && !refusal.is_empty() {
             if self.tool_calls.is_empty() && self.finish_reason == "stop" {
@@ -395,77 +287,49 @@ impl CompletionResult {
             self.content = refusal;
         }
     }
-
     pub(crate) fn hit_output_cap(&self, limit: usize) -> bool {
-        // Some servers report tool_calls even when the arguments hit the cap, and some send no usage: a last call
-        // whose JSON stops before it closes is cut whatever was reported (blank is a call with no arguments).
         self.finish_reason == "length"
-            || self
-                .usage
-                .is_some_and(|u| u.completion_tokens == limit as u64)
+            || self.usage.is_some_and(|u| u.completion_tokens == limit as u64)
             || self.tool_calls.last().is_some_and(|c| {
                 !c.function.arguments.trim().is_empty()
-                    && serde_json::from_str::<Value>(&c.function.arguments)
-                        .is_err_and(|e| e.is_eof())
+                    && serde_json::from_str::<Value>(&c.function.arguments).is_err_and(|e| e.is_eof())
             })
     }
-
-    /// Whether this reply stopped below the limit, past half of it, within one token of where an earlier one did
-    /// (its reasoning count, else its output): a cap the provider applies without reporting it. Remembers the count.
     pub(crate) fn repeats_a_stop(&self, stops: &mut Vec<u64>, limit: usize) -> bool {
         let Some(n) = self
             .usage
             .map(|u| u.reasoning_tokens.unwrap_or(u.completion_tokens))
             .filter(|&n| n.saturating_mul(2) >= limit as u64 && n < limit as u64)
-        else {
-            return false;
-        };
+        else { return false };
         stops.push(n);
         stops[..stops.len() - 1].iter().any(|&c| c.abs_diff(n) <= 1)
     }
-
     pub(crate) fn empty_reply_error(&self) -> String {
-        let output = self
-            .usage
-            .map(|u| format!(" after {} output tokens", u.completion_tokens))
-            .unwrap_or_default();
-        format!("the model's reply had no text and no tool call (finish_reason {}{output}), so the turn ended without an answer", self.finish_reason)
+        let out = self.usage.map(|u| format!(" after {} output tokens", u.completion_tokens)).unwrap_or_default();
+        format!("the model's reply had no text and no tool call (finish_reason {}{out}), so the turn ended without an answer", self.finish_reason)
     }
-
     fn normalize_empty_tool_arguments(mut self, limit: usize) -> Self {
-        // Fill `{}` for completed no-arg calls, but leave a cap-cut last call blank so dispatch rejects it.
-        let complete = self
-            .tool_calls
-            .len()
-            .saturating_sub(usize::from(self.hit_output_cap(limit)));
-        for call in self.tool_calls.iter_mut().take(complete) {
-            if call.function.arguments.trim().is_empty() {
-                call.function.arguments = "{}".into();
+        let complete = self.tool_calls.len().saturating_sub(usize::from(self.hit_output_cap(limit)));
+        for c in self.tool_calls.iter_mut().take(complete) {
+            if c.function.arguments.trim().is_empty() {
+                c.function.arguments = "{}".into();
             }
         }
         self
     }
 }
-
-/// Server-reported token usage (`completion_tokens` counts against output cap; `output_tokens` is billed).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: Option<u64>,
-    /// The reasoning inside `output_tokens`, when the server reports it.
     pub reasoning_tokens: Option<u64>,
-    /// The prompt written to the cache, inside `prompt_tokens`, when the server reports it: priced apart from both
-    /// fresh and cached input, so it is kept apart too.
     pub cache_write_tokens: Option<u64>,
 }
-
-/// Streaming client for Chat Completions, Responses, and native Messages APIs,
-/// including compatible local servers, cloud gateways, and private proxies.
 #[derive(Clone)]
 pub struct ChatClient {
-    wire_api: crate::providers::WireApi,
+    wire_api: WireApi,
     chatgpt: Option<crate::chatgpt::Connection>,
     pub base_url: String,
     pub api_key: Option<String>,
@@ -477,48 +341,28 @@ pub struct ChatClient {
     pub use_max_completion_tokens: bool,
     pub send_stream_options: bool,
     prefer_reasoning_details: bool,
-    /// Whether the endpoint reads images: when not, a stored tool result's
-    /// images stay in the session and only its text goes out.
     pub(crate) images: bool,
-    /// How long the endpoint may send nothing before an attempt ends.
-    idle_timeout: std::time::Duration,
-    /// Why the settings key was withheld from this endpoint, for a 401 to
-    /// report (see `ActiveEndpoint::key_hint`).
+    idle_timeout: Duration,
     key_hint: Option<String>,
-    /// The prompt cache key of the conversation this client serves (see
-    /// `for_conversation`).
     cache_key: Option<String>,
-    pub(crate) reply_bounds: (usize, usize), // The longest reply and the window: bound a notes reply asked again higher.
+    pub(crate) reply_bounds: (usize, usize),
     http: reqwest::Client,
 }
-
 #[derive(Default)]
 struct PartialToolCall {
-    // The streamed `index` that opened this call, if the server sent one.
     index: Option<u64>,
     id: String,
     name: String,
-    // Pieces equal to `name` held back since it last grew: a repeat of the
-    // whole name unless a different piece follows them.
     name_repeats: usize,
     arguments: String,
     extra_content: Option<Box<RawValue>>,
 }
-
 #[derive(Deserialize)]
 struct StreamChunk {
-    // A failure line may carry no choices at all, or `choices: null`.
     choices: Option<Vec<StreamChoice>>,
-    // Sent on the final chunk when the request asks for it via stream_options.
-    // Kept untyped and read by [`parse_usage`]: a count typed as a float
-    // (`12.0`) failed the whole chunk, and the reply text beside it.
     usage: Option<Value>,
-    // A failure the server reports after its 200 has gone out: alone on its
-    // line, or beside a choice that ends with finish_reason `error`.
     error: Option<Value>,
 }
-
-/// Parse token usage from any wire (`prompt_tokens`/`input_tokens`, adding Messages cache tokens and billed reasoning).
 fn parse_usage(usage: &Value) -> Option<Usage> {
     if !usage.is_object() { return None; }
     let count = |key: &str| {
@@ -546,47 +390,34 @@ fn parse_usage(usage: &Value) -> Option<Usage> {
             .into_iter().find_map(count),
     })
 }
-
 #[derive(Deserialize)]
 struct StreamChoice {
     finish_reason: Option<String>,
-    // Some servers omit `delta` entirely on the final finish_reason chunk,
-    // and some send it as null.
     delta: Option<StreamDeltaJson>,
-    // Whole JSON reply arriving through the stream path (no `delta`); re-parsed whole below.
     message: Option<serde::de::IgnoredAny>,
-    // A failure can ride the choice instead of the chunk.
     error: Option<Value>,
 }
-
 #[derive(Deserialize, Default)]
 struct StreamDeltaJson {
     content: Option<String>,
     reasoning_content: Option<String>,
     reasoning: Option<String>,
-    // Kept untyped, so an entry of a shape this client does not expect
-    // cannot fail the whole chunk and the content beside it.
     reasoning_details: Option<Value>,
     tool_calls: Option<Vec<ToolCallDelta>>,
     refusal: Option<String>,
 }
-
 #[derive(Deserialize)]
 struct ToolCallDelta {
     index: Option<u64>,
     id: Option<String>,
     function: Option<ToolCallFnDelta>,
-    // Opaque: any JSON value parses, so it cannot fail the chunk either.
     extra_content: Option<Box<RawValue>>,
 }
-
 #[derive(Deserialize)]
 struct ToolCallFnDelta {
     name: Option<String>,
-    // A string on the wire, but some gateways send the object itself.
     arguments: Option<Value>,
 }
-
 impl ChatClient {
     pub fn new(
         base_url: String,
@@ -595,24 +426,17 @@ impl ChatClient {
         temperature: Option<f32>,
         reply_reserve: usize,
     ) -> Self {
-        // Process-global HTTP pool so per-turn ChatClient rebuilds reuse TCP/TLS connections.
         static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        let http = HTTP
-            .get_or_init(|| {
-                let builder = reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    // No overall timeout: local generations can legitimately
-                    // take minutes. `stream_chat` ends an attempt on silence.
-                    .redirect(reqwest::redirect::Policy::custom(same_server_redirect));
-                // Tests talk to stub servers on loopback, which a developer's
-                // proxy variables must not reroute (see [`through_proxy`]).
-                #[cfg(test)]
-                let builder = builder.no_proxy();
-                builder.build().expect("failed to build http client")
-            })
-            .clone();
+        let http = HTTP.get_or_init(|| {
+            let b = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::custom(same_server_redirect));
+            #[cfg(test)]
+            let b = b.no_proxy();
+            b.build().expect("failed to build http client")
+        }).clone();
         Self {
-            wire_api: crate::providers::WireApi::ChatCompletions,
+            wire_api: WireApi::ChatCompletions,
             chatgpt: None,
             base_url,
             api_key,
@@ -632,16 +456,12 @@ impl ChatClient {
             http,
         }
     }
-
-    /// Build a client from a resolved multi-provider endpoint.
-    pub fn from_endpoint(ep: &crate::providers::ActiveEndpoint) -> Self {
+    pub fn from_endpoint(ep: &providers::ActiveEndpoint) -> Self {
         Self {
             wire_api: ep.wire_api,
             reasoning_effort: ep.reasoning_effort,
             chatgpt: ep.chatgpt.clone(),
-            idle_timeout: ep.idle_timeout_secs.map_or(IDLE_TIMEOUT, |secs| {
-                std::time::Duration::from_secs(secs.max(1))
-            }),
+            idle_timeout: ep.idle_timeout_secs.map_or(IDLE_TIMEOUT, |s| Duration::from_secs(s.max(1))),
             key_hint: ep.key_hint.clone(),
             headers: ep.headers.clone(),
             use_max_completion_tokens: ep.compat.use_max_completion_tokens,
@@ -649,340 +469,173 @@ impl ChatClient {
             prefer_reasoning_details: ep.compat.prefer_reasoning_details,
             images: ep.image_input,
             reply_bounds: (ep.reply_ceiling, ep.context_tokens),
-            ..Self::new(
-                ep.base_url.clone(),
-                ep.api_key.clone(),
-                ep.model.clone(),
-                ep.temperature,
-                ep.reply_reserve,
-            )
+            ..Self::new(ep.base_url.clone(), ep.api_key.clone(), ep.model.clone(), ep.temperature, ep.reply_reserve)
         }
     }
-
-    /// Key requests by a hash of the conversation's root session id so forks
-    /// and rewinds share cache entries (`prompt_cache_key` on Responses, or
-    /// `cache_route` header on matching Chat Completions providers).
     pub fn for_conversation(mut self, root: &str) -> Self {
         let mut key = crate::text::sha256_hex(format!("prompt cache\n{root}").as_bytes());
         key.truncate(16);
         self.cache_key = Some(key);
         self
     }
-
     fn prefers_reasoning_details(&self) -> bool {
-        self.wire_api == crate::providers::WireApi::ChatCompletions
-            && (self.prefer_reasoning_details
-                || crate::providers::url_host(&self.base_url).as_deref() == Some("openrouter.ai"))
+        self.wire_api == WireApi::ChatCompletions
+            && (self.prefer_reasoning_details || providers::url_host(&self.base_url).as_deref() == Some("openrouter.ai"))
     }
-
-    /// Key calibration by the replay format as well as the route. Changing
-    /// a proxy's compatibility setting changes the estimate, but stored
-    /// reasoning still belongs to the same endpoint.
-    pub(crate) fn message_estimator<'a>(
-        &self,
-        origin: &'a str,
-    ) -> (String, impl Fn(&ChatMessage) -> usize + 'a) {
-        let chat = self.wire_api == crate::providers::WireApi::ChatCompletions;
-        let prefer_details = self.prefers_reasoning_details();
-        let ratio_origin = if prefer_details {
-            format!("{origin}:details")
-        } else {
-            origin.to_owned()
-        };
-        let images = self.images;
-        // A stored image an endpoint does not read is not sent, so not counted.
-        let estimate = move |message: &ChatMessage| {
-            let (replay, plain) = if chat {
-                chat_replay(message, origin, prefer_details)
-            } else {
-                (message.reasoning_origin.as_deref() == Some(origin), false)
-            };
-            let tokens = message.estimated_tokens_with_replay(replay, plain);
-            if images {
-                tokens
-            } else {
-                tokens - message.image_tokens()
-            }
+    pub(crate) fn message_estimator<'a>(&self, origin: &'a str) -> (String, impl Fn(&ChatMessage) -> usize + 'a) {
+        let (chat, prefer, images) = (self.wire_api == WireApi::ChatCompletions, self.prefers_reasoning_details(), self.images);
+        let ratio_origin = if prefer { format!("{origin}:details") } else { origin.to_owned() };
+        let estimate = move |m: &ChatMessage| {
+            let (replay, plain) = if chat { chat_replay(m, origin, prefer) } else { (m.reasoning_origin.as_deref() == Some(origin), false) };
+            m.estimated_tokens_with_replay(replay, plain) - if images { 0 } else { m.image_tokens() }
         };
         (ratio_origin, estimate)
     }
-
-    /// Sticky cache-routing header for Chat Completions (`providers::CACHE_ROUTES`), unless provider headers override it.
     fn cache_route(&self) -> Option<(&'static str, &str)> {
-        let (.., name) = crate::providers::CACHE_ROUTES
-            .iter()
-            .find(|(host, prefix, _)| {
-                crate::providers::serves(&self.base_url, &self.model, host, prefix)
-            })?;
-        let own = self
-            .headers
-            .iter()
-            .any(|(header, _)| header.eq_ignore_ascii_case(name));
-        (self.wire_api == crate::providers::WireApi::ChatCompletions && !own)
-            .then_some((*name, self.cache_key.as_deref()?))
+        let (.., name) = providers::CACHE_ROUTES.iter().find(|(h, p, _)| providers::serves(&self.base_url, &self.model, h, p))?;
+        let own = self.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(name));
+        (self.wire_api == WireApi::ChatCompletions && !own).then_some((*name, self.cache_key.as_deref()?))
     }
-
     fn request_headers(&self, key: Option<&str>, beta: Option<&str>) -> Vec<(String, String)> {
-        let (mut out, mut betas) = (Vec::<(String, String)>::new(), Vec::<&str>::new());
-        let eq = str::eq_ignore_ascii_case;
+        let (mut out, mut betas, eq) = (Vec::<(String, String)>::new(), Vec::<&str>::new(), str::eq_ignore_ascii_case);
         let has = |v: &[(String, String)], k| v.iter().any(|(n, _)| eq(n, k));
         let user = self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
         for (n, v) in user.chain(beta.map(|b| ("anthropic-beta", b))) {
             if eq(n, "anthropic-beta") {
                 for p in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if !betas.iter().any(|x| eq(x, p)) {
-                        betas.push(p);
-                    }
+                    if !betas.iter().any(|x| eq(x, p)) { betas.push(p); }
                 }
             } else if !((eq(n, "content-type") || eq(n, "authorization")) && has(&out, n)) {
                 out.push((n.into(), v.into()));
             }
         }
-        let msg = self.wire_api == crate::providers::WireApi::Anthropic;
-        let bearer = !msg && !has(&out, "authorization");
+        let msg = self.wire_api == WireApi::Anthropic;
         let extra = [
             (!has(&out, "content-type")).then(|| ("content-type", "application/json".into())),
             key.filter(|_| msg).map(|k| ("x-api-key", k.into())),
-            key.filter(|_| bearer)
-                .map(|k| ("authorization", format!("Bearer {k}"))),
-            (msg && !has(&out, "anthropic-version"))
-                .then(|| ("anthropic-version", "2023-06-01".into())),
+            key.filter(|_| !msg && !has(&out, "authorization")).map(|k| ("authorization", format!("Bearer {k}"))),
+            (msg && !has(&out, "anthropic-version")).then(|| ("anthropic-version", "2023-06-01".into())),
             (!betas.is_empty()).then(|| ("anthropic-beta", betas.join(","))),
             self.cache_route().map(|(n, v)| (n, v.into())),
         ];
         out.extend(extra.into_iter().flatten().map(|(k, v)| (k.into(), v)));
         out
     }
-
-    /// True when this Chat Completions route requires explicit `cache_control` marks (`providers::CACHE_MARKS`).
     fn cache_marks(&self) -> bool {
-        let host = crate::providers::url_host(&self.base_url);
+        let host = providers::url_host(&self.base_url);
         let model = self.model.trim_start_matches('~').to_ascii_lowercase();
-        self.wire_api == crate::providers::WireApi::ChatCompletions
-            && crate::providers::CACHE_MARKS
-                .iter()
-                .any(|(h, prefix)| host.as_deref() == Some(*h) && model.starts_with(prefix))
+        self.wire_api == WireApi::ChatCompletions
+            && providers::CACHE_MARKS.iter().any(|(h, p)| host.as_deref() == Some(*h) && model.starts_with(p))
     }
-
-    /// Top-level effort and mid-conversation `(index, level)` updates for routes in `providers::EFFORT_UPDATES`.
     pub(crate) fn wire_reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.reasoning_effort.filter(|&e| {
-            !(e == ReasoningEffort::None && self.model.to_ascii_lowercase().contains("ergo"))
-        })
+        self.reasoning_effort.filter(|&e| !(e == ReasoningEffort::None && self.model.to_ascii_lowercase().contains("ergo")))
     }
-
-    pub(crate) fn effort_plan(
-        &self,
-        messages: &[ChatMessage],
-    ) -> (Option<ReasoningEffort>, Vec<(usize, ReasoningEffort)>) {
-        let (current, model, origin) = (
-            (self.wire_reasoning_effort(), Vec::new()),
-            self.model
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase(),
-            self.origin(),
-        );
+    pub(crate) fn effort_plan(&self, messages: &[ChatMessage]) -> (Option<ReasoningEffort>, Vec<(usize, ReasoningEffort)>) {
+        let current = (self.wire_reasoning_effort(), Vec::new());
+        let model = self.model.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
         if self.chatgpt.is_some()
-            || !crate::providers::EFFORT_UPDATES
-                .iter()
-                .any(|(wire, prefix)| *wire == self.wire_api && model.starts_with(prefix))
+            || !providers::EFFORT_UPDATES.iter().any(|(w, p)| *w == self.wire_api && model.starts_with(p))
         {
             return current;
         }
+        let origin = self.origin();
         let mut chosen = messages.iter().enumerate().filter_map(|(i, m)| {
             let (level, route) = m.effort.as_deref()?.split_once(' ')?;
-            let answered = messages[i + 1..]
-                .iter()
-                .find(|m| m.effort.is_some() || m.role == "assistant")
-                .is_none_or(|m| m.role == "assistant");
-            Some((
-                i,
-                ReasoningEffort::parse(level)
-                    .ok()
-                    .filter(|_| route == origin && answered)?,
-            ))
+            let answered = messages[i + 1..].iter().find(|m| m.effort.is_some() || m.role == "assistant").is_none_or(|m| m.role == "assistant");
+            Some((i, ReasoningEffort::parse(level).ok().filter(|_| route == origin && answered)?))
         });
-        let Some((_, opening)) = chosen.next() else {
-            return current;
-        };
+        let Some((_, opening)) = chosen.next() else { return current };
         let (mut running, mut changes) = (opening, Vec::new());
         for (i, effort) in chosen {
-            if effort == running {
-                continue;
-            }
+            if effort == running { continue; }
             let Some(level) = effort else { return current };
             changes.push((i, level));
             running = effort;
         }
-        if running == self.reasoning_effort {
-            (opening, changes)
-        } else {
-            current
-        }
+        if running == self.reasoning_effort { (opening, changes) } else { current }
     }
-
     fn endpoint(&self) -> String {
-        format!(
-            "{}/{}",
-            self.base_url.trim_end_matches('/'),
-            match self.wire_api {
-                crate::providers::WireApi::ChatCompletions => "chat/completions",
-                crate::providers::WireApi::Responses => "responses",
-                crate::providers::WireApi::Anthropic => "messages",
-            }
-        )
+        let suffix = match self.wire_api {
+            WireApi::ChatCompletions => "chat/completions",
+            WireApi::Responses => "responses",
+            WireApi::Anthropic => "messages",
+        };
+        format!("{}/{suffix}", self.base_url.trim_end_matches('/'))
     }
-
-    /// True when the request sends any credential (ChatGPT auth, API key, credential header, or URL userinfo).
     fn sends_credential(&self) -> bool {
         self.chatgpt.is_some()
-            || self.api_key.as_deref().is_some_and(|key| !key.is_empty())
-            || self
-                .headers
-                .iter()
-                .any(|(name, _)| is_credential_header(name))
-            || reqwest::Url::parse(self.base_url.trim())
-                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+            || self.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            || self.headers.iter().any(|(n, _)| is_credential_header(n))
+            || reqwest::Url::parse(self.base_url.trim()).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
     }
-
-    /// Effort and route stamp for `effort_plan`.
     pub(crate) fn effort_stamp(&self) -> String {
-        format!(
-            "{} {}",
-            self.reasoning_effort
-                .map_or("default", ReasoningEffort::as_str),
-            self.origin()
-        )
+        format!("{} {}", self.reasoning_effort.map_or("default", ReasoningEffort::as_str), self.origin())
     }
-
-    /// Whether this route supports mid-conversation effort updates without changing top-level effort.
     pub(crate) fn supports_effort_updates(&self) -> bool {
-        crate::providers::route_supports_effort_updates(
-            self.wire_api,
-            &self.model,
-            self.chatgpt.is_some(),
-        )
+        providers::route_supports_effort_updates(self.wire_api, &self.model, self.chatgpt.is_some())
     }
-
-    /// Build a cache-safe `Low`-effort client and notes transcript for `summarize_compaction`
-    /// on `EFFORT_UPDATES`-capable endpoints when current effort is above `Low`.
-    /// Returns `None` if downgrading would alter the top-level effort or any earlier update.
-    pub(crate) fn low_effort_notes(
-        &self,
-        sent: &[ChatMessage],
-    ) -> Option<(Self, Vec<ChatMessage>)> {
+    pub(crate) fn low_effort_notes(&self, sent: &[ChatMessage]) -> Option<(Self, Vec<ChatMessage>)> {
         use ReasoningEffort::{High, Low, Max, Medium, XHigh};
         if !self.supports_effort_updates()
             || !matches!(self.reasoning_effort, Some(Medium | High | XHigh | Max))
-            || !crate::providers::effort_levels(&self.base_url, self.wire_api, &self.model)
-                .contains(&"low")
+            || !providers::effort_levels(&self.base_url, self.wire_api, &self.model).contains(&"low")
         {
             return None;
         }
-        let orig_notes = crate::compaction::notes_messages(self, sent);
-        let orig_plan = self.effort_plan(&orig_notes);
+        let orig_plan = self.effort_plan(&crate::compaction::notes_messages(self, sent));
         let mut low = self.clone();
         low.reasoning_effort = Some(Low);
         let low_notes = crate::compaction::notes_messages(&low, sent);
         let low_plan = low.effort_plan(&low_notes);
-        let prior = |changes: &[(usize, ReasoningEffort)]| -> Vec<_> {
-            changes
-                .iter()
-                .copied()
-                .filter(|(i, _)| *i < sent.len())
-                .collect()
-        };
-        (low_plan.0 == orig_plan.0 && prior(&low_plan.1) == prior(&orig_plan.1))
-            .then_some((low, low_notes))
+        let prior = |cs: &[(usize, ReasoningEffort)]| -> Vec<_> { cs.iter().copied().filter(|(i, _)| *i < sent.len()).collect() };
+        (low_plan.0 == orig_plan.0 && prior(&low_plan.1) == prior(&orig_plan.1)).then_some((low, low_notes))
     }
-
-    /// 16-hex-char hash of route (normalized base_url, model, wire, credential,
-    /// and headers) so opaque reasoning only returns to the endpoint that made it.
     pub fn origin(&self) -> String {
-        let mut key = format!(
-            "{}\n{}\n{}",
-            self.base_url.trim_end_matches('/'),
-            self.model,
-            self.api_key.as_deref().unwrap_or("")
-        );
-        if self.wire_api == crate::providers::WireApi::Responses {
-            key.push_str("\nresponses");
+        let mut key = format!("{}\n{}\n{}", self.base_url.trim_end_matches('/'), self.model, self.api_key.as_deref().unwrap_or(""));
+        match self.wire_api {
+            WireApi::Responses => key.push_str("\nresponses"),
+            WireApi::Anthropic => key.push_str("\nanthropic"),
+            WireApi::ChatCompletions => {}
         }
-        if self.wire_api == crate::providers::WireApi::Anthropic {
-            key.push_str("\nanthropic");
-        }
-        if let Some(auth) = &self.chatgpt {
-            key.push_str(&format!("\n{}", auth.identity));
-        }
-        for (name, value) in &self.headers {
-            key.push_str(&format!("\n{}:{value}", name.to_ascii_lowercase()));
-        }
+        if let Some(auth) = &self.chatgpt { key.push_str(&format!("\n{}", auth.identity)); }
+        for (n, v) in &self.headers { key.push_str(&format!("\n{}:{v}", n.to_ascii_lowercase())); }
         let mut origin = crate::text::sha256_hex(key.as_bytes());
         origin.truncate(16);
         origin
     }
-
-    /// Stream a completion (or parse one-shot JSON) up to `limit` tokens using frozen `tools_wire`.
     pub async fn stream_chat(
         &self,
         messages: &[ChatMessage],
         limit: usize,
         tools_wire: &str,
-        cancelled: Arc<crate::state::CancelToken>,
+        cancelled: Arc<CancelToken>,
         mut on_delta: impl FnMut(StreamDelta),
     ) -> Result<CompletionResult, String> {
-        crate::providers::validate_reasoning_effort(
-            &self.base_url,
-            self.wire_api,
-            &self.model,
-            self.reasoning_effort,
-        )?;
-        if self.wire_api == crate::providers::WireApi::Anthropic {
-            let keys = self
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("x-api-key"))
-                .count();
-            if keys > usize::from(self.api_key.is_none()) {
-                return Err("native Messages requires one API key source".into());
-            }
+        providers::validate_reasoning_effort(&self.base_url, self.wire_api, &self.model, self.reasoning_effort)?;
+        if self.wire_api == WireApi::Anthropic
+            && self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("x-api-key")).count() > usize::from(self.api_key.is_none())
+        {
+            return Err("native Messages requires one API key source".into());
         }
         if self.chatgpt.is_some()
-            && (self.wire_api != crate::providers::WireApi::Responses
-                || self.base_url != crate::chatgpt::API
-                || !self.headers.is_empty()
-                || self.api_key.is_some())
+            && (self.wire_api != WireApi::Responses || self.base_url != crate::chatgpt::API || !self.headers.is_empty() || self.api_key.is_some())
         {
             return Err("ChatGPT credentials require the fixed OpenAI endpoint without custom credentials or headers".into());
         }
         if self.sends_credential() {
-            if let Some(refusal) = plain_http_refusal(&self.base_url) {
-                return Err(refusal);
-            }
+            if let Some(refusal) = plain_http_refusal(&self.base_url) { return Err(refusal); }
         }
-        // Serialize once before retries so every attempt sends identical bytes.
-        let (body, anthropic_prefix) = if self.wire_api == crate::providers::WireApi::Anthropic {
-            let (b, p) = anthropic::serialize_with_prefix(self, messages, limit, tools_wire)?;
-            (b, Some(p))
-        } else if self.wire_api == crate::providers::WireApi::Responses {
-            (responses::serialize(self, messages, limit, tools_wire)?, None)
-        } else {
-            (serialize_chat_request_body(self, messages, limit, tools_wire)?, None)
+        let (body, anthropic_prefix) = match self.wire_api {
+            WireApi::Anthropic => {
+                let (b, p) = anthropic::serialize_with_prefix(self, messages, limit, tools_wire)?;
+                (b, Some(p))
+            }
+            WireApi::Responses => (responses::serialize(self, messages, limit, tools_wire)?, None),
+            WireApi::ChatCompletions => (serialize_chat_request_body(self, messages, limit, tools_wire)?, None),
         };
-        // Native Messages takes an effort change as history under its beta.
-        let beta = (self.wire_api == crate::providers::WireApi::Anthropic
-            && !self.effort_plan(messages).1.is_empty())
-        .then_some(crate::providers::EFFORT_BETA);
-
-        let mut attempt = 0u32;
-        // Attempts in a row that never reached the endpoint; any other
-        // outcome, including a later transport fault, resets it.
-        let mut unreached = 0u32;
-        // Replies cut after their text began.
-        let mut cuts = 0u32;
-        let mut budget = MAX_ATTEMPTS;
+        let beta = (self.wire_api == WireApi::Anthropic && !self.effort_plan(messages).1.is_empty())
+            .then_some(providers::EFFORT_BETA);
+        let (mut attempt, mut unreached, mut cuts, mut budget) = (0u32, 0u32, 0u32, MAX_ATTEMPTS);
         macro_rules! retry {
             ($last:expr, $msg:expr, $wait:expr) => {
                 if !resend_after(attempt, $last, $msg, $wait, &cancelled, &mut on_delta).await {
@@ -993,41 +646,27 @@ impl ChatClient {
         loop {
             attempt += 1;
             let access = if let Some(auth) = &self.chatgpt {
-                tokio::select! {
-                    result = auth.access() => Some(result?),
-                    _ = cancelled.cancelled() => return Ok(cancelled_response()),
-                }
+                tokio::select! { r = auth.access() => Some(r?), _ = cancelled.cancelled() => return Ok(cancelled_response()) }
             } else {
                 None
             };
-            let key = access
-                .as_deref()
-                .or(self.api_key.as_deref())
-                .filter(|key| !key.is_empty());
-            let req = self.request_headers(key, beta).into_iter().fold(
-                self.http.post(self.endpoint()).body(body.clone()),
-                |req, (n, v)| req.header(n, v),
-            );
-            // Keep cancellation responsive during long prompt prefill; only full `idle_timeout` silence aborts.
-            let send_result = tokio::select! {
+            let key = access.as_deref().or(self.api_key.as_deref()).filter(|k| !k.is_empty());
+            let req = self.request_headers(key, beta).into_iter()
+                .fold(self.http.post(self.endpoint()).body(body.clone()), |r, (n, v)| r.header(n, v));
+            let send = tokio::select! {
                 r = tokio::time::timeout(self.idle_timeout, req.send()) => r,
                 _ = cancelled.cancelled() => return Ok(cancelled_response()),
             };
-            let resp = match send_result {
+            let resp = match send {
                 Ok(Ok(r)) => r,
-                // Wedged upstream (no status line within idle_timeout): retry like any pre-body transport fault.
                 Err(_) => {
                     unreached = 0;
                     let msg = format!("request failed: {}", silence(self.idle_timeout));
-                    if attempt < budget {
-                        retry!(budget, &msg, backoff(attempt, None));
-                        continue;
-                    }
+                    if attempt < budget { retry!(budget, &msg, backoff(attempt, None)); continue; }
                     return Err(msg);
                 }
                 Ok(Err(e)) => {
                     unreached = if e.is_connect() || e.is_timeout() { unreached + 1 } else { 0 };
-                    // Cap retry announcement at UNREACHED_ATTEMPTS consecutive connect/timeout failures.
                     let last = if unreached == 0 { budget } else { budget.min(attempt + UNREACHED_ATTEMPTS - unreached) };
                     let (msg, repair) = never_connected(&e, e.url().is_some_and(through_proxy))
                         .unwrap_or_else(|| (format!("request failed: {}", describe_transport(&e)), ""));
@@ -1040,309 +679,192 @@ impl ChatClient {
             };
             unreached = 0;
             let status = resp.status();
-            // The server's wait governs a resend whether it refused the request by status or failed
-            // it inside a 200. An ask past the cap outlasts any wait this turn takes, so is not resent.
             let asked = retry_after_secs(resp.headers());
-            let beyond_cap = asked.filter(|&secs| secs > RETRY_AFTER_CAP_SECS);
+            let beyond_cap = asked.filter(|&s| s > RETRY_AFTER_CAP_SECS);
             if !status.is_success() {
                 let code = status.as_u16();
-                let request_id = header_str(&resp, "x-request-id").map(str::to_string);
+                let req_id = header_str(&resp, "x-request-id").map(str::to_string);
                 let body = match read_body(resp, &cancelled, self.idle_timeout).await {
-                    Ok(Some(body)) => body,
+                    Ok(Some(b)) => b,
                     Ok(None) => return Ok(cancelled_response()),
-                    Err(_)
-                        if (is_gateway_status(code) || matches!(code, 408 | 429))
-                            && !cancelled.is_cancelled() =>
-                    {
-                        Vec::new()
-                    }
+                    Err(_) if (is_gateway_status(code) || matches!(code, 408 | 429)) && !cancelled.is_cancelled() => Vec::new(),
                     Err(e) => return Err(format!("backend returned {status}: {e}")),
                 };
                 let text = String::from_utf8_lossy(&body);
-                let message = if self.wire_api == crate::providers::WireApi::Responses {
-                    responses::http_failure(&text, request_id.as_deref())
+                let message = if self.wire_api == WireApi::Responses {
+                    responses::http_failure(&text, req_id.as_deref())
                 } else {
                     describe_backend(&text)
                 };
                 if matches!(code, 400 | 422)
                     && (thought_requires_text(&message)
-                        || serde_json::from_str::<Value>(&text)
-                            .ok()
-                            .is_some_and(|body| {
-                                body["error"]["metadata"]["raw"]
-                                    .as_str()
-                                    .is_some_and(thought_requires_text)
-                            }))
+                        || serde_json::from_str::<Value>(&text).ok().is_some_and(|b| b["error"]["metadata"]["raw"].as_str().is_some_and(thought_requires_text)))
                 {
                     let origin = self.origin();
-                    if messages.iter().any(|m| {
-                        m.reasoning_origin.as_deref() == Some(&origin)
-                            && blank_on_wire(m, false)
-                            && !blank_on_wire(m, true)
-                    }) {
+                    if messages.iter().any(|m| m.reasoning_origin.as_deref() == Some(&origin) && blank_on_wire(m, false) && !blank_on_wire(m, true)) {
                         on_delta(StreamDelta::ThoughtRepresentationRefused);
                     }
                 }
                 let mut err = format!("backend returned {status}: {message}");
-                if let Some(hint) = temperature_hint(self.temperature, &message) {
-                    err.push_str(&hint);
-                }
-                if code == 401 {
-                    if let Some(hint) = &self.key_hint {
-                        err.push_str(hint);
-                    }
-                }
-                let exhausted = quota_exhausted(&text)
-                    || (self.wire_api == crate::providers::WireApi::Responses
-                        && responses::plan_limit(&text));
-                if code == 429 && !exhausted {
-                    budget = budget.max(RATE_LIMIT_ATTEMPTS);
-                } else if is_gateway_status(code) {
-                    budget = budget.max(GATEWAY_ATTEMPTS);
-                }
+                if let Some(h) = temperature_hint(self.temperature, &message) { err.push_str(&h); }
+                if code == 401 { if let Some(h) = &self.key_hint { err.push_str(h); } }
+                let exhausted = quota_exhausted(&text) || (self.wire_api == WireApi::Responses && responses::plan_limit(&text));
+                if code == 429 && !exhausted { budget = budget.max(RATE_LIMIT_ATTEMPTS); }
+                else if is_gateway_status(code) { budget = budget.max(GATEWAY_ATTEMPTS); }
                 if attempt < budget && is_retryable_status(code) && !exhausted && beyond_cap.is_none() {
                     retry!(budget, &err, backoff(attempt, asked));
                     continue;
                 }
                 return Err(naming_wait(err, beyond_cap));
             }
-            let is_json = self.wire_api == crate::providers::WireApi::ChatCompletions
-                && header_str(&resp, "content-type").is_some_and(|ct| ct.contains("application/json"));
-
-            // Some servers ignore `stream` and return a complete JSON body.
-            if is_json {
+            if self.wire_api == WireApi::ChatCompletions
+                && header_str(&resp, "content-type").is_some_and(|ct| ct.contains("application/json"))
+            {
                 let Some(body) = read_body(resp, &cancelled, self.idle_timeout).await? else {
                     return Ok(cancelled_response());
                 };
-                let v: Value =
-                    serde_json::from_slice(&body).map_err(|e| format!("bad JSON response: {e}"))?;
-                // HTTP 200 carrying an error payload (nothing streamed yet): apply standard retry rules.
+                let v: Value = serde_json::from_slice(&body).map_err(|e| format!("bad JSON response: {e}"))?;
                 let choice = &v["choices"][0];
                 let error = [&v["error"], &choice["error"]].into_iter().find(|e| !e.is_null());
                 if error.is_some() || choice["finish_reason"] == "error" {
-                    let failure = server_failure(error.unwrap_or(&Value::Null), &String::from_utf8_lossy(&body));
-                    budget = failure.budget(budget);
-                    if failure.retryable && attempt < budget && beyond_cap.is_none() {
-                        retry!(budget, &failure.message, backoff(attempt, asked));
+                    let f = server_failure(error.unwrap_or(&Value::Null), &String::from_utf8_lossy(&body));
+                    budget = f.budget(budget);
+                    if f.retryable && attempt < budget && beyond_cap.is_none() {
+                        retry!(budget, &f.message, backoff(attempt, asked));
                         continue;
                     }
-                    return Err(naming_wait(failure.message, beyond_cap));
+                    return Err(naming_wait(f.message, beyond_cap));
                 }
-                return parse_complete_response(&v, &mut on_delta)
-                    .map(|reply| reply.normalize_empty_tool_arguments(limit));
+                return parse_complete_response(&v, &mut on_delta).map(|r| r.normalize_empty_tool_arguments(limit));
             }
-
             let mut streamed_partial = false;
             let (reply, unfinished) = match self.wire_api {
-                crate::providers::WireApi::Anthropic => {
-                    let (mut reply, unfinished) = Box::pin(anthropic::read(
-                        resp,
-                        &cancelled,
-                        self.idle_timeout,
-                        &mut on_delta,
-                        &mut streamed_partial,
-                    ))
-                    .await;
-                    if let Some(prefix) = &anthropic_prefix {
-                        anthropic::stamp_prefix(&mut reply, prefix)?;
-                    }
-                    (reply, unfinished)
+                WireApi::Anthropic => {
+                    let (mut r, u) = Box::pin(anthropic::read(resp, &cancelled, self.idle_timeout, &mut on_delta, &mut streamed_partial)).await;
+                    if let Some(p) = &anthropic_prefix { anthropic::stamp_prefix(&mut r, p)?; }
+                    (r, u)
                 }
-                crate::providers::WireApi::Responses => {
-                    Box::pin(responses::read(
-                        resp,
-                        &cancelled,
-                        self.idle_timeout,
-                        &mut on_delta,
-                        &mut streamed_partial,
-                    ))
-                    .await
-                }
-                crate::providers::WireApi::ChatCompletions => {
-                    read_sse(resp, &cancelled, self.idle_timeout, &mut on_delta).await
-                }
+                WireApi::Responses => Box::pin(responses::read(resp, &cancelled, self.idle_timeout, &mut on_delta, &mut streamed_partial)).await,
+                WireApi::ChatCompletions => read_sse(resp, &cancelled, self.idle_timeout, &mut on_delta).await,
             };
-            // Empty replies use the full retry budget; streams that already emitted
-            // content, tool calls, or non-empty reasoning are capped at CUT_RETRIES.
-            if let Some(Unfinished::Failed(f)) = &unfinished {
-                budget = f.budget(budget);
-            }
+            if let Some(Unfinished::Failed(f)) = &unfinished { budget = f.budget(budget); }
             let partial = streamed_partial
                 || !reply.content.is_empty()
                 || !reply.tool_calls.is_empty()
-                || reply
-                    .reasoning_content
-                    .as_deref()
-                    .is_some_and(|s| !s.is_empty())
+                || reply.reasoning_content.as_deref().is_some_and(|s| !s.is_empty())
                 || reply.reasoning.as_deref().is_some_and(|s| !s.is_empty())
                 || reply.reasoning_details.is_some();
-            let restartable = !partial && attempt < budget;
-            let cut = partial && attempt < budget && cuts < CUT_RETRIES;
-            let (again, cut_last) = (
-                " and is asked for again from its start",
-                budget.min(attempt + CUT_RETRIES - cuts),
-            );
+            let (restartable, cut) = (!partial && attempt < budget, partial && attempt < budget && cuts < CUT_RETRIES);
+            let (again, cut_last) = (" and is asked for again from its start", budget.min(attempt + CUT_RETRIES - cuts));
             let (reason, wait, last) = match unfinished {
-                // The network cut it: the server's headers never spoke to that.
-                Some(Unfinished::Interrupted(reason) | Unfinished::Silent(reason))
-                    if restartable =>
-                {
-                    (reason, backoff(attempt, None), budget)
-                }
-                Some(Unfinished::Silent(reason)) if cut && reply.content.is_empty() => {
-                    (reason, backoff(attempt, None), cut_last)
-                }
-                Some(Unfinished::Interrupted(reason)) if cut => (
-                    format!("the reply was cut short ({reason}){again}"),
-                    backoff(attempt, None),
-                    cut_last,
-                ),
-                Some(Unfinished::Failed(failure))
-                    if failure.retryable && restartable && beyond_cap.is_none() =>
-                {
-                    (failure.message, backoff(attempt, asked), budget)
-                }
-                Some(Unfinished::Failed(f)) if f.retryable && cut && beyond_cap.is_none() => (
-                    format!("the reply failed partway ({}){again}", f.message),
-                    backoff(attempt, asked),
-                    cut_last,
-                ),
-                // Never a truncated reply: the server said this one failed,
-                // and a tool call it carried must not run.
-                Some(Unfinished::Failed(failure)) => {
-                    return Err(naming_wait(failure.message, beyond_cap))
-                }
+                Some(Unfinished::Interrupted(r) | Unfinished::Silent(r)) if restartable => (r, backoff(attempt, None), budget),
+                Some(Unfinished::Silent(r)) if cut && reply.content.is_empty() => (r, backoff(attempt, None), cut_last),
+                Some(Unfinished::Interrupted(r)) if cut => (format!("the reply was cut short ({r}){again}"), backoff(attempt, None), cut_last),
+                Some(Unfinished::Failed(f)) if f.retryable && restartable && beyond_cap.is_none() => (f.message, backoff(attempt, asked), budget),
+                Some(Unfinished::Failed(f)) if f.retryable && cut && beyond_cap.is_none() => (format!("the reply failed partway ({}){again}", f.message), backoff(attempt, asked), cut_last),
+                Some(Unfinished::Failed(f)) => return Err(naming_wait(f.message, beyond_cap)),
                 _ => return Ok(reply.normalize_empty_tool_arguments(limit)),
             };
             cuts += u32::from(cut);
-            if let Some(usage) = reply.usage {
-                on_delta(StreamDelta::Usage(usage));
-            }
+            if let Some(usage) = reply.usage { on_delta(StreamDelta::Usage(usage)); }
             retry!(last, &reason, wait);
         }
     }
 }
-
-/// Why a stream ended without the reply it promised.
-enum Unfinished {
-    /// The network ended the stream before the server did: EOF with no
-    /// terminator, or a read error before one.
+pub(super) enum Unfinished {
     Interrupted(String),
-    /// Nothing arrived for the idle interval: this client's own deadline,
-    /// which a reply cut by it after its text began would only meet again.
     Silent(String),
-    /// The server reported a failure inside the stream.
     Failed(ServerFailure),
 }
-
-/// Failure reported inside a 200 response rather than as an HTTP status.
 #[derive(Default)]
-struct ServerFailure {
-    message: String,
-    /// Rate limit, overload, or transient server fault worth retrying.
-    retryable: bool,
-    /// Non-quota rate limit (429 / rate_limit): given [`RATE_LIMIT_ATTEMPTS`].
-    limited: bool,
-    /// Transient gateway error (502/503/504/522/524): given [`GATEWAY_ATTEMPTS`].
-    gateway: bool,
+pub(super) struct ServerFailure {
+    pub(super) message: String,
+    pub(super) retryable: bool,
+    pub(super) limited: bool,
+    pub(super) gateway: bool,
 }
-
 impl ServerFailure {
-    pub(super) fn fatal(message: String) -> Self {
-        Self {
-            message,
-            ..Self::default()
-        }
-    }
+    pub(super) fn fatal(message: String) -> Self { Self { message, ..Self::default() } }
     fn budget(&self, b: u32) -> u32 {
-        let b = b.max(u32::from(self.limited) * RATE_LIMIT_ATTEMPTS);
-        b.max(u32::from(self.gateway) * GATEWAY_ATTEMPTS)
+        b.max(u32::from(self.limited) * RATE_LIMIT_ATTEMPTS).max(u32::from(self.gateway) * GATEWAY_ATTEMPTS)
     }
 }
-
-/// Extract provider error message from an `error` object/string, falling back to `raw`.
+pub(super) fn fatal(msg: impl Into<String>) -> Option<Unfinished> {
+    Some(Unfinished::Failed(ServerFailure::fatal(msg.into())))
+}
+pub(super) fn append_request_id(msg: &mut String, id: Option<&str>) {
+    if let Some(id) = id { msg.push_str(&format!(" (request ID: {})", truncate(id, 120))); }
+}
+pub(super) fn make_tool_call(id: String, name: String, arguments: String, extra_content: Option<Box<RawValue>>) -> ToolCall {
+    ToolCall { id, kind: "function".into(), function: ToolCallFunction { name, arguments }, extra_content }
+}
+pub(super) enum SseFeed { Fed, Cancelled, OverLimit, Ended(Unfinished) }
+pub(super) async fn feed_sse<S, B, E>(
+    stream: &mut S,
+    events: &mut SseEvents,
+    cancelled: &CancelToken,
+    idle: Duration,
+    received: &mut usize,
+    eof_msg: &str,
+) -> SseFeed
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    let next = tokio::select! {
+        c = tokio::time::timeout(idle, stream.next()) => c,
+        _ = cancelled.cancelled() => return SseFeed::Cancelled,
+    };
+    let Ok(Some(Ok(chunk))) = next else {
+        return SseFeed::Ended(if next.is_err() {
+            Unfinished::Silent(silence(idle))
+        } else {
+            Unfinished::Interrupted(eof_msg.into())
+        });
+    };
+    let bytes = chunk.as_ref();
+    if bytes.len() > MAX_RESPONSE_BYTES - *received { return SseFeed::OverLimit; }
+    *received += bytes.len();
+    events.feed(bytes);
+    SseFeed::Fed
+}
 fn server_failure(error: &Value, raw: &str) -> ServerFailure {
     let code = &error["code"];
-    // A numeric code, sometimes sent as a string, is an HTTP status.
     let status = code.as_u64().or_else(|| code.as_str()?.parse().ok());
-    // Only the code and type tell an exhausted quota from a rate limit: a
-    // per-minute limit's message can say "quota" too, and is worth a retry.
     let kinds = || [code, &error["type"]].into_iter().filter_map(Value::as_str);
-    let quota = kinds().any(|kind| kind.contains("quota"));
-    let message = error["message"]
-        .as_str()
-        .or(error.as_str())
-        .map_or_else(|| describe_backend(raw), |m| truncate(m, 600));
-    let msg_lower = message.to_ascii_lowercase();
-    let msg_rate_limited = status.is_none()
-        && !quota
-        && !msg_lower.contains("insufficient_quota")
-        && (msg_lower.contains("rate limit reached") || msg_lower.contains("too many requests"));
-    let retryable = !quota
-        && match status {
-            // Resent exactly when that status would be: a 501 inside a 200
-            // is no more worth a retry than a 501 status.
-            Some(status) => u16::try_from(status).is_ok_and(is_retryable_status),
-            None => {
-                msg_rate_limited
-                    || kinds().any(|kind| {
-                        ["rate_limit", "overloaded", "server_error"]
-                            .iter()
-                            .any(|k| kind.contains(k))
-                    })
-            }
-        };
-    let limited = retryable
-        && (status == Some(429)
-            || msg_rate_limited
-            || kinds().any(|kind| kind.contains("rate_limit")));
-    let gateway =
-        retryable && status.is_some_and(|s| u16::try_from(s).is_ok_and(is_gateway_status));
+    let quota = kinds().any(|k| k.contains("quota"));
+    let message = error["message"].as_str().or(error.as_str()).map_or_else(|| describe_backend(raw), |m| truncate(m, 600));
+    let low = message.to_ascii_lowercase();
+    let msg_rl = status.is_none() && !quota && !low.contains("insufficient_quota")
+        && (low.contains("rate limit reached") || low.contains("too many requests"));
+    let retryable = !quota && match status {
+        Some(s) => u16::try_from(s).is_ok_and(is_retryable_status),
+        None => msg_rl || kinds().any(|k| ["rate_limit", "overloaded", "server_error"].iter().any(|w| k.contains(w))),
+    };
+    let limited = retryable && (status == Some(429) || msg_rl || kinds().any(|k| k.contains("rate_limit")));
+    let gateway = retryable && status.is_some_and(|s| u16::try_from(s).is_ok_and(is_gateway_status));
     let code = match code {
         Value::Null => String::new(),
-        // Without the quotes a JSON string would print with.
-        Value::String(code) => format!(" ({code})"),
-        code => format!(" ({code})"),
+        Value::String(c) => format!(" ({c})"),
+        c => format!(" ({c})"),
     };
-    ServerFailure {
-        message: format!("backend reported an error{code}: {message}"),
-        retryable,
-        limited,
-        gateway,
-    }
+    ServerFailure { message: format!("backend reported an error{code}: {message}"), retryable, limited, gateway }
 }
-
-/// Parse an SSE stream to completion; returns `Some(reason)` only for retryable mid-stream faults.
 async fn read_sse(
     resp: reqwest::Response,
-    cancelled: &crate::state::CancelToken,
-    idle: std::time::Duration,
+    cancelled: &CancelToken,
+    idle: Duration,
     on_delta: &mut impl FnMut(StreamDelta),
 ) -> (CompletionResult, Option<Unfinished>) {
     let (mut content, mut refusal, mut finish_reason) = (String::new(), String::new(), String::from("stop"));
-    // One buffer per key, so the reply goes back under the key that carried
-    // it. `None` until the server sends that key as a string, even an empty one.
     let (mut reasoning_content, mut reasoning): (Option<String>, Option<String>) = (None, None);
-    // Empty until the server sends `reasoning_details` with an entry in it.
     let (mut reasoning_details, mut open_details, mut partials) = (Vec::<Value>::new(), OpenDetails::new(), Vec::<PartialToolCall>::new());
-    // Did the server ever say it was done (a `[DONE]` line or a
-    // finish_reason chunk)? Without one, the stream ending means the
-    // connection dropped mid-answer, not that the model finished.
     let (mut saw_terminator, mut finish_deadline, mut usage) = (false, None::<tokio::time::Instant>, None::<Usage>);
-    // Byte buffer: chunks can split multi-byte UTF-8 sequences, so text
-    // conversion only happens on complete lines ('\n' is never part of a
-    // multi-byte sequence).
     let (mut buf, mut stream, mut received, mut scanned) = (Vec::<u8>::new(), resp.bytes_stream(), 0usize, 0usize);
-    // Set when something outside this client ended the stream unfinished:
-    // the network cut it, or the server reported a failure in it.
-    let mut unfinished: Option<Unfinished> = None;
-
+    let mut unfinished = None;
     'outer: loop {
-        // After the finish only the usage chunk and `[DONE]` are due, and they come at once: a server that sends
-        // neither and holds the stream open (even with keepalive comments) is waited for until one fixed deadline,
-        // not for the whole idle interval.
         let wait = match finish_deadline {
-            Some(deadline) => match deadline.checked_duration_since(tokio::time::Instant::now()) {
+            Some(d) => match d.checked_duration_since(tokio::time::Instant::now()) {
                 Some(left) if !left.is_zero() => left,
                 _ => break,
             },
@@ -1350,14 +872,8 @@ async fn read_sse(
         };
         let next = tokio::select! {
             c = tokio::time::timeout(wait, stream.next()) => c,
-            _ = cancelled.cancelled() => {
-                finish_reason = "cancelled".into();
-                break;
-            }
+            _ = cancelled.cancelled() => { finish_reason = "cancelled".into(); break; }
         };
-        // Not a byte, not even a keepalive comment, for the whole idle
-        // interval: the connection failed as surely as a cut, and ends the
-        // same way. After the server finished, the reply stands.
         let Ok(next) = next else {
             if !saw_terminator {
                 finish_reason = TRUNCATED.into();
@@ -1366,236 +882,145 @@ async fn read_sse(
             break;
         };
         let Some(chunk) = next else {
-            if !saw_terminator {
-                unfinished = Some(Unfinished::Interrupted(
-                    "the stream ended before the reply finished".into(),
-                ));
-            }
+            if !saw_terminator { unfinished = Some(Unfinished::Interrupted("the stream ended before the reply finished".into())); }
             break;
         };
         let chunk = match chunk {
-            Ok(chunk) if chunk.len() <= MAX_RESPONSE_BYTES - received => chunk,
-            Ok(_) => {
-                saw_terminator = false;
-                finish_reason = TRUNCATED.into();
-                break;
-            }
-            // Cut after finish_reason arrived (e.g. before `[DONE]`): keep the completed reply.
+            Ok(c) if c.len() <= MAX_RESPONSE_BYTES - received => c,
+            Ok(_) => { (saw_terminator, finish_reason) = (false, TRUNCATED.into()); break; }
             Err(_) if saw_terminator => break,
             Err(e) => {
                 finish_reason = TRUNCATED.into();
-                // Stream body error (truncated chunk/connection): eligible for retry.
                 unfinished = Some(Unfinished::Interrupted(describe_transport(&e)));
                 break;
             }
         };
         received += chunk.len();
         buf.extend_from_slice(&chunk);
-
         let mut cursor = 0usize;
         while let Some(rel) = buf[scanned..].iter().position(|&b| b == b'\n') {
             let pos = scanned + rel;
             let line = buf[cursor..pos].trim_ascii();
-            cursor = pos + 1;
-            scanned = cursor;
-            if line.is_empty() || line.first() == Some(&b':') {
-                continue;
-            }
-            let Some(data) = data_line(line) else {
-                continue;
-            };
+            (cursor, scanned) = (pos + 1, pos + 1);
+            if line.is_empty() || line.first() == Some(&b':') { continue; }
+            let Some(data) = data_line(line) else { continue };
             if data == b"[DONE]" {
                 saw_terminator = true;
                 drain(stream);
                 break 'outer;
             }
             let chunk = match serde_json::from_slice::<StreamChunk>(data) {
-                Ok(chunk) => chunk,
-                // After the server finished, only the usage or `[DONE]` was
-                // still due: the reply stands.
+                Ok(c) => c,
                 Err(_) if saw_terminator => break 'outer,
-                // Unparseable SSE chunk: abort attempt (never splice around missing deltas).
                 Err(e) => {
                     finish_reason = TRUNCATED.into();
-                    unfinished = Some(Unfinished::Interrupted(format!(
-                        "the stream carried a line this client cannot read: {e}"
-                    )));
+                    unfinished = Some(Unfinished::Interrupted(format!("the stream carried a line this client cannot read: {e}")));
                     break 'outer;
                 }
             };
-            if let Some(u) = chunk.usage.as_ref().and_then(parse_usage) {
-                usage = Some(u);
-            }
+            if let Some(u) = chunk.usage.as_ref().and_then(parse_usage) { usage = Some(u); }
             let mut choice = chunk.choices.unwrap_or_default().into_iter().next();
             let error = chunk.error.or_else(|| choice.as_mut()?.error.take());
-            // finish_reason `error` ends the stream, but not as a reply. With no error beside it to name
-            // a status or type, it says nothing about the request: it is resent as a stream the network cut.
-            if error.is_some()
-                || choice
-                    .as_ref()
-                    .is_some_and(|c| c.finish_reason.as_deref() == Some("error"))
-            {
-                let bare = || {
-                    Unfinished::Interrupted(
-                        "the server ended the stream with finish_reason error and no error".into(),
-                    )
-                };
-                unfinished = Some(error.map_or_else(bare, |error| {
-                    Unfinished::Failed(server_failure(&error, &String::from_utf8_lossy(data)))
-                }));
+            if error.is_some() || choice.as_ref().is_some_and(|c| c.finish_reason.as_deref() == Some("error")) {
+                unfinished = Some(error.map_or_else(
+                    || Unfinished::Interrupted("the server ended the stream with finish_reason error and no error".into()),
+                    |err| Unfinished::Failed(server_failure(&err, &String::from_utf8_lossy(data))),
+                ));
                 break 'outer;
             }
-            // The usage-bearing final chunk has an empty choices array. After the finish it ends the reply: only
-            // `[DONE]` may follow, and a server that holds the stream open without it would hold the turn.
             let Some(choice) = choice else {
-                if saw_terminator && chunk.usage.is_some_and(|u| u.is_object()) {
-                    drain(stream);
-                    break 'outer;
-                }
+                if saw_terminator && chunk.usage.is_some_and(|u| u.is_object()) { drain(stream); break 'outer; }
                 continue;
             };
-            // Non-streaming JSON body arriving on the SSE path before any deltas: parse whole.
-            if choice.delta.is_none()
-                && choice.message.is_some()
-                && content.is_empty()
-                && partials.is_empty()
-            {
-                let whole = serde_json::from_slice::<Value>(data)
-                    .map_err(|e| format!("bad JSON response: {e}"));
+            if choice.delta.is_none() && choice.message.is_some() && content.is_empty() && partials.is_empty() {
+                let whole = serde_json::from_slice::<Value>(data).map_err(|e| format!("bad JSON response: {e}"));
                 match whole.and_then(|v| parse_complete_response(&v, on_delta)) {
                     Ok(reply) => return (reply, None),
-                    // Refused as the labeled body is, and not resent: the same
-                    // body would come back.
-                    Err(message) => {
-                        unfinished = Some(Unfinished::Failed(ServerFailure::fatal(message)));
-                        break 'outer;
-                    }
+                    Err(msg) => { unfinished = fatal(msg); break 'outer; }
                 }
             }
-
             if let Some(reason) = choice.finish_reason {
-                // Servers that end a stream here and never send `[DONE]`
-                // are still finished: this is a terminator too.
                 saw_terminator = true;
-                finish_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + idle.min(FINISHED_GRACE));
+                finish_deadline.get_or_insert_with(|| tokio::time::Instant::now() + idle.min(FINISHED_GRACE));
                 finish_reason = reason;
             }
             let delta = choice.delta.unwrap_or_default();
-            if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
+            if let Some(text) = delta.content.filter(|t| !t.is_empty()) {
                 content.push_str(&text);
                 on_delta(StreamDelta::Content(text));
             }
-            // Shown once the reply is over, and only if it has no text.
             refusal.push_str(delta.refusal.as_deref().unwrap_or_default());
-            // Reasoning models surface thinking under different keys.
-            if let Some(text) = &delta.reasoning_content {
-                reasoning_content
-                    .get_or_insert_with(String::new)
-                    .push_str(text);
-            }
-            if let Some(text) = &delta.reasoning {
-                reasoning.get_or_insert_with(String::new).push_str(text);
-            }
-            if let Some(text) = delta
-                .reasoning_content
-                .or(delta.reasoning)
-                .filter(|text| !text.is_empty())
-            {
-                on_delta(StreamDelta::Reasoning(text));
+            if let Some(t) = &delta.reasoning_content { reasoning_content.get_or_insert_with(String::new).push_str(t); }
+            if let Some(t) = &delta.reasoning { reasoning.get_or_insert_with(String::new).push_str(t); }
+            if let Some(t) = delta.reasoning_content.or(delta.reasoning).filter(|t| !t.is_empty()) {
+                on_delta(StreamDelta::Reasoning(t));
             }
             if let Some(Value::Array(parts)) = delta.reasoning_details {
-                for part in parts {
-                    merge_reasoning_detail(&mut reasoning_details, &mut open_details, part);
-                }
+                for p in parts { merge_reasoning_detail(&mut reasoning_details, &mut open_details, p); }
             }
-            if let Some(calls) = delta.tool_calls {
-                for tc in calls {
-                    let (name, args) = tc.function.map_or((None, None), |f| (f.name, f.arguments));
-                    let id = tc.id.filter(|id| !id.is_empty());
-                    let name = name.filter(|name| !name.is_empty());
-                    let Some(at) = tool_slot(
-                        &mut partials,
-                        tc.index,
-                        id.as_deref(),
-                        name.as_deref(),
-                        args.as_ref(),
-                    ) else {
-                        saw_terminator = false;
-                        finish_reason = TRUNCATED.into();
-                        break 'outer;
-                    };
-                    let call = &mut partials[at];
-                    // Keep first id; defer duplicate-name pieces so repeated full names aren't doubled.
-                    if let Some(id) = id.filter(|_| call.id.is_empty()) {
-                        call.id = id;
+            for tc in delta.tool_calls.into_iter().flatten() {
+                let (name, args) = tc.function.map_or((None, None), |f| (f.name, f.arguments));
+                let (id, name) = (tc.id.filter(|s| !s.is_empty()), name.filter(|s| !s.is_empty()));
+                let Some(at) = tool_slot(&mut partials, tc.index, id.as_deref(), name.as_deref(), args.as_ref()) else {
+                    (saw_terminator, finish_reason) = (false, TRUNCATED.into());
+                    break 'outer;
+                };
+                let call = &mut partials[at];
+                if let Some(id) = id.filter(|_| call.id.is_empty()) { call.id = id; }
+                match name {
+                    Some(n) if n == call.name => call.name_repeats += 1,
+                    Some(n) => {
+                        call.name.push_str(&call.name.repeat(std::mem::take(&mut call.name_repeats)));
+                        call.name.push_str(&n);
                     }
-                    match name {
-                        Some(name) if name == call.name => call.name_repeats += 1,
-                        Some(name) => {
-                            let held = call.name.repeat(std::mem::take(&mut call.name_repeats));
-                            call.name.push_str(&held);
-                            call.name.push_str(&name);
-                        }
-                        None => {}
-                    }
-                    match args {
-                        Some(Value::String(args)) => call.arguments.push_str(&args),
-                        // Sent as a JSON value rather than its text, the
-                        // arguments come whole.
-                        Some(args) => call.arguments = args.to_string(),
-                        None => {}
-                    }
-                    if let Some(extra) = tc.extra_content {
-                        call.extra_content = Some(extra);
-                    }
+                    None => {}
                 }
+                match args {
+                    Some(Value::String(a)) => call.arguments.push_str(&a),
+                    Some(a) => call.arguments = a.to_string(),
+                    None => {}
+                }
+                if let Some(extra) = tc.extra_content { call.extra_content = Some(extra); }
             }
         }
-        if cursor == buf.len() {
-            buf.clear();
-        } else if cursor > 0 {
-            buf.drain(..cursor);
-        }
+        if cursor == buf.len() { buf.clear(); } else if cursor > 0 { buf.drain(..cursor); }
         scanned = buf.len();
     }
-
-    // Unfinished non-cancelled stream: mark truncated instead of defaulting to "stop".
-    if !saw_terminator && finish_reason != "cancelled" {
-        finish_reason = TRUNCATED.into();
+    if !saw_terminator && finish_reason != "cancelled" { finish_reason = TRUNCATED.into(); }
+    let reasoning_details = (!reasoning_details.is_empty())
+        .then(|| serde_json::value::to_raw_value(&reasoning_details).ok())
+        .flatten();
+    let (result, empty_tc) = finish_chat_result(
+        content, refusal, partials, reasoning_content, reasoning, reasoning_details, finish_reason, usage, on_delta,
+    );
+    if empty_tc && unfinished.is_none() {
+        unfinished = fatal("backend ended the reply with finish_reason tool_calls but sent no tool call");
     }
-    let tool_calls = finalize_tool_calls(partials);
-    if !tool_calls.is_empty() && finish_reason == "stop" {
-        finish_reason = "tool_calls".into();
-    }
-    // Reject empty `tool_calls` finish (no usable call and no text) instead of treating it as a normal answer.
-    if tool_calls.is_empty()
-        && content.is_empty()
-        && finish_reason == "tool_calls"
-        && unfinished.is_none()
-    {
-        unfinished = Some(Unfinished::Failed(ServerFailure::fatal(
-            "backend ended the reply with finish_reason tool_calls but sent no tool call".into(),
-        )));
-    }
-    let (reasoning_content, reasoning) = reasoning_fields(reasoning_content, reasoning);
-    let reasoning_details = Some(reasoning_details)
-        .filter(|d| !d.is_empty())
-        .and_then(|d| serde_json::value::to_raw_value(&d).ok());
-    let mut result = CompletionResult {
-        content, tool_calls, reasoning_content, reasoning, reasoning_details,
-        finish_reason, usage, ..Default::default()
-    };
-    result.take_refusal(refusal, on_delta);
     (result, unfinished)
 }
-
-/// O(1) index of the latest `reasoning_details` entry per `(index, field)` during streaming.
+#[allow(clippy::too_many_arguments)]
+fn finish_chat_result(
+    content: String,
+    refusal: String,
+    partials: Vec<PartialToolCall>,
+    rc: Option<String>,
+    r: Option<String>,
+    reasoning_details: Option<Box<RawValue>>,
+    mut finish_reason: String,
+    usage: Option<Usage>,
+    on_delta: &mut impl FnMut(StreamDelta),
+) -> (CompletionResult, bool) {
+    let tool_calls = finalize_tool_calls(partials);
+    if !tool_calls.is_empty() && finish_reason == "stop" { finish_reason = "tool_calls".into(); }
+    let empty_tc = tool_calls.is_empty() && content.is_empty() && finish_reason == "tool_calls";
+    let (reasoning_content, reasoning) = reasoning_fields(rc, r);
+    let mut result = CompletionResult {
+        content, tool_calls, reasoning_content, reasoning, reasoning_details, finish_reason, usage, ..Default::default()
+    };
+    result.take_refusal(refusal, on_delta);
+    (result, empty_tc)
+}
 type OpenDetails = HashMap<(u64, &'static str), usize>;
-
-/// Fold one streamed `reasoning_details` part into `details`: text/summary parts
-/// with matching `index` and non-conflicting `id` append into the latest entry;
-/// encrypted or unindexed parts stay separate.
 fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part: Value) {
     let text_key = match part["type"].as_str() {
         Some("reasoning.text") => "text",
@@ -1603,8 +1028,6 @@ fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part
         _ => { details.push(part); return; }
     };
     let Some(index) = part["index"].as_u64() else { details.push(part); return; };
-    // The entry's `index` and `type` are never null or empty, so merging
-    // never changes them: the entry stays under the key it was opened with.
     let continued = open.get(&(index, text_key)).map(|&at| &mut details[at])
         .filter(|e| e["id"].is_null() || part["id"].is_null() || e["id"] == part["id"]);
     let Some(Value::Object(entry)) = continued else {
@@ -1613,53 +1036,30 @@ fn merge_reasoning_detail(details: &mut Vec<Value>, open: &mut OpenDetails, part
         return;
     };
     let Value::Object(part) = part else { return };
-    for (key, value) in part {
-        match entry.get_mut(&key) {
-            Some(Value::String(held)) if key == text_key => { if let Value::String(more) = value { held.push_str(&more); } }
+    for (k, v) in part {
+        match entry.get_mut(&k) {
+            Some(Value::String(held)) if k == text_key => if let Value::String(more) = v { held.push_str(&more); },
             Some(held) if !held.is_null() && held.as_str() != Some("") => {}
-            _ => { entry.insert(key, value); }
+            _ => { entry.insert(k, v); }
         }
     }
 }
-
-/// Pick one reasoning key to echo back (presence beats text; prefer non-empty, else `reasoning_content`).
-fn reasoning_fields(
-    reasoning_content: Option<String>,
-    reasoning: Option<String>,
-) -> (Option<String>, Option<String>) {
-    let has_text = |key: &Option<String>| key.as_deref().is_some_and(|t| !t.is_empty());
-    if has_text(&reasoning_content) || (reasoning_content.is_some() && !has_text(&reasoning)) {
-        (reasoning_content, None)
-    } else {
-        (None, reasoning)
-    }
+fn reasoning_fields(rc: Option<String>, r: Option<String>) -> (Option<String>, Option<String>) {
+    let non_empty = |k: &Option<String>| k.as_deref().is_some_and(|t| !t.is_empty());
+    if non_empty(&rc) || (rc.is_some() && !non_empty(&r)) { (rc, None) } else { (None, r) }
 }
-
 fn cancelled_response() -> CompletionResult {
-    CompletionResult {
-        finish_reason: "cancelled".into(),
-        ..CompletionResult::default()
-    }
+    CompletionResult { finish_reason: "cancelled".into(), ..Default::default() }
 }
-
-async fn read_body(
-    resp: reqwest::Response,
-    cancelled: &crate::state::CancelToken,
-    idle: std::time::Duration,
-) -> Result<Option<Vec<u8>>, String> {
-    let mut body = Vec::new();
-    let mut stream = resp.bytes_stream();
+async fn read_body(resp: reqwest::Response, cancelled: &CancelToken, idle: Duration) -> Result<Option<Vec<u8>>, String> {
+    let (mut body, mut stream) = (Vec::new(), resp.bytes_stream());
     loop {
         let next = tokio::select! {
             _ = cancelled.cancelled() => return Ok(None),
-            next = tokio::time::timeout(idle, stream.next()) => next,
+            n = tokio::time::timeout(idle, stream.next()) => n,
         };
-        let Ok(next) = next else {
-            return Err(format!("response body failed: {}", silence(idle)));
-        };
-        let Some(chunk) = next else {
-            return Ok(Some(body));
-        };
+        let Ok(next) = next else { return Err(format!("response body failed: {}", silence(idle))); };
+        let Some(chunk) = next else { return Ok(Some(body)); };
         let chunk = chunk.map_err(|e| format!("response body failed: {e}"))?;
         if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
             return Err(format!("response exceeded {MAX_RESPONSE_BYTES} bytes"));
@@ -1667,27 +1067,19 @@ async fn read_body(
         body.extend_from_slice(&chunk);
     }
 }
-
-/// Strip a leaked leading `<think>…</think>` block (including unterminated cut blocks) from assistant content.
 pub(crate) fn strip_leading_think(content: &str) -> Option<String> {
     let trimmed = content.trim_start();
     for (open, close) in [("<think>", "</think>"), ("<thinking>", "</thinking>")] {
         if let Some(body) = trimmed.strip_prefix(open) {
-            let rest = match body.find(close) {
-                Some(i) => &body[i + close.len()..],
-                None => "",
-            };
+            let rest = body.find(close).map_or("", |i| &body[i + close.len()..]);
             return Some(rest.trim_start().to_string());
         }
     }
     None
 }
-
-/// Extract payload from an SSE `data:` line or bare JSON line (ignoring empty/control fields).
 pub(super) fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
     resp.headers().get(name).and_then(|v| v.to_str().ok())
 }
-
 pub(super) fn image_content_parts(
     text: &str,
     text_type: &str,
@@ -1695,44 +1087,36 @@ pub(super) fn image_content_parts(
     mk_img: impl Fn(&crate::types::Image) -> Value,
 ) -> Value {
     Value::Array(
-        std::iter::once(serde_json::json!({"type": text_type, "text": text}))
-            .chain(imgs.iter().enumerate().flat_map(|(idx, img)| {
+        std::iter::once(json!({"type": text_type, "text": text}))
+            .chain(imgs.iter().enumerate().flat_map(|(i, img)| {
                 let lbl = (imgs.len() >= 2).then(|| img.label.as_deref().filter(|l| !l.is_empty())).flatten()
-                    .map(|l| serde_json::json!({"type": text_type, "text": format!("Image {}: {l}", idx + 1)}));
+                    .map(|l| json!({"type": text_type, "text": format!("Image {}: {l}", i + 1)}));
                 lbl.into_iter().chain(std::iter::once(mk_img(img)))
             }))
             .collect(),
     )
 }
-
 fn data_line(line: &[u8]) -> Option<&[u8]> {
     match line.strip_prefix(b"data:") {
-        Some(data) => Some(data.trim_ascii()).filter(|data| !data.is_empty()),
+        Some(d) => Some(d.trim_ascii()).filter(|d| !d.is_empty()),
         None => matches!(line.first(), Some(b'{' | b'[')).then_some(line),
     }
 }
-
-/// The events of an SSE stream however its chunks split them, for the
-/// Responses and native Messages readers.
 #[derive(Default)]
-struct SseEvents {
+pub(super) struct SseEvents {
     buffer: Vec<u8>,
     cursor: usize,
     data: Vec<u8>,
     single: Option<(usize, usize)>,
     clear_data: bool,
 }
-
 impl SseEvents {
     fn feed(&mut self, chunk: &[u8]) {
         if self.cursor == self.buffer.len() { self.buffer.clear(); } else if self.cursor > 0 { self.buffer.drain(..self.cursor); }
         self.cursor = 0;
         self.buffer.extend_from_slice(chunk);
     }
-
-    /// Yield the next completed event's payload, borrowing directly from
-    /// `buffer` for single-line events and reusing `data` for multi-line ones.
-    fn next_event(&mut self) -> Option<&[u8]> {
+    pub(super) fn next_event(&mut self) -> Option<&[u8]> {
         if std::mem::take(&mut self.clear_data) { self.data.clear(); }
         while let Some(rel) = self.buffer[self.cursor..].iter().position(|&b| b == b'\n') {
             let (start, pos) = (self.cursor, self.cursor + rel);
@@ -1757,71 +1141,51 @@ impl SseEvents {
         None
     }
 }
-
-fn parse_complete_response(
-    v: &Value,
-    on_delta: &mut impl FnMut(StreamDelta),
-) -> Result<CompletionResult, String> {
+fn parse_complete_response(v: &Value, on_delta: &mut impl FnMut(StreamDelta)) -> Result<CompletionResult, String> {
     let Some(choice) = v["choices"].get(0) else {
-        return Err(format!(
-            "response had no choices: {}",
-            truncate(&v.to_string(), 400)
-        ));
+        return Err(format!("response had no choices: {}", truncate(&v.to_string(), 400)));
     };
     let msg = &choice["message"];
     let content = msg["content"].as_str().unwrap_or("").to_string();
-    if !content.is_empty() {
-        on_delta(StreamDelta::Content(content.clone()));
-    }
+    if !content.is_empty() { on_delta(StreamDelta::Content(content.clone())); }
     let mut partials = Vec::new();
     if let Some(calls) = msg["tool_calls"].as_array() {
-        if calls.len() > MAX_TOOL_CALLS {
-            return Err(format!("response exceeded {MAX_TOOL_CALLS} tool calls"));
-        }
+        if calls.len() > MAX_TOOL_CALLS { return Err(format!("response exceeded {MAX_TOOL_CALLS} tool calls")); }
         for tc in calls {
             partials.push(PartialToolCall {
-                id: tc["id"].as_str().unwrap_or("").to_string(),
-                name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
+                id: tc["id"].as_str().unwrap_or("").into(),
+                name: tc["function"]["name"].as_str().unwrap_or("").into(),
                 arguments: match &tc["function"]["arguments"] {
-                    Value::String(args) => args.clone(),
+                    Value::String(a) => a.clone(),
                     Value::Null => String::new(),
-                    args => args.to_string(),
+                    a => a.to_string(),
                 },
                 extra_content: opaque(&tc["extra_content"]),
-                ..PartialToolCall::default()
+                ..Default::default()
             });
         }
     }
-    let tool_calls = finalize_tool_calls(partials);
-    let finish_reason = choice["finish_reason"]
-        .as_str()
-        .unwrap_or(if tool_calls.is_empty() { "stop" } else { "tool_calls" })
-        .to_string();
-    // Reject empty `tool_calls` finish on non-streaming JSON bodies just like the stream parser.
-    if tool_calls.is_empty() && content.is_empty() && finish_reason == "tool_calls" {
+    let finish_reason = choice["finish_reason"].as_str().unwrap_or("stop").to_string();
+    let reasoning_details = Some(&msg["reasoning_details"]).filter(|d| d.as_array().is_some_and(|a| !a.is_empty())).and_then(opaque);
+    let (result, empty_tc) = finish_chat_result(
+        content,
+        msg["refusal"].as_str().unwrap_or_default().into(),
+        partials,
+        msg["reasoning_content"].as_str().map(str::to_string),
+        msg["reasoning"].as_str().map(str::to_string),
+        reasoning_details,
+        finish_reason,
+        parse_usage(&v["usage"]),
+        on_delta,
+    );
+    if empty_tc {
         return Err("backend ended the reply with finish_reason tool_calls but sent no tool call".into());
     }
-    let text = |key: &str| msg[key].as_str().map(str::to_string);
-    let (reasoning_content, reasoning) = reasoning_fields(text("reasoning_content"), text("reasoning"));
-    let reasoning_details = Some(&msg["reasoning_details"]).filter(|d| d.as_array().is_some_and(|a| !a.is_empty())).and_then(opaque);
-    let mut result = CompletionResult {
-        content, tool_calls, reasoning_content, reasoning, reasoning_details,
-        finish_reason, usage: parse_usage(&v["usage"]), ..Default::default()
-    };
-    result.take_refusal(msg["refusal"].as_str().unwrap_or_default().to_string(), on_delta);
     Ok(result)
 }
-
-/// A value from a one-shot reply, kept to send back; null is absent. It is
-/// encoded once, here, from the parsed reply, and goes out as stored.
-fn opaque(value: &Value) -> Option<Box<RawValue>> {
-    if value.is_null() {
-        return None;
-    }
-    serde_json::value::to_raw_value(value).ok()
+fn opaque(v: &Value) -> Option<Box<RawValue>> {
+    (!v.is_null()).then(|| serde_json::value::to_raw_value(v).ok()).flatten()
 }
-
-/// Locate or open the partial tool call that a streamed delta continues (`None` past `MAX_TOOL_CALLS`).
 fn tool_slot(
     partials: &mut Vec<PartialToolCall>,
     index: Option<u64>,
@@ -1829,60 +1193,34 @@ fn tool_slot(
     name: Option<&str>,
     args: Option<&Value>,
 ) -> Option<usize> {
-    if index.is_some_and(|index| index >= MAX_TOOL_CALLS as u64) {
-        return None;
-    }
+    if index.is_some_and(|i| i >= MAX_TOOL_CALLS as u64) { return None; }
     let latest = match index {
-        Some(index) => partials
-            .iter()
-            .rposition(|call| call.index.unwrap_or(0) == index),
-        // A server that sends no index can still interleave the pieces of
-        // parallel calls, each marked with its call's id.
-        None => id
-            .and_then(|id| partials.iter().rposition(|call| call.id == id))
-            .or(partials.len().checked_sub(1)),
+        Some(i) => partials.iter().rposition(|c| c.index.unwrap_or(0) == i),
+        None => id.and_then(|id| partials.iter().rposition(|c| c.id == id)).or(partials.len().checked_sub(1)),
     };
-    if let Some(at) =
-        latest.filter(|&at| !starts_call(&partials[at], index.is_some(), id, name, args))
-    {
+    if let Some(at) = latest.filter(|&at| !starts_call(&partials[at], index.is_some(), id, name, args)) {
         return Some(at);
     }
-    if partials.len() >= MAX_TOOL_CALLS {
-        return None;
-    }
-    partials.push(PartialToolCall {
-        index,
-        ..PartialToolCall::default()
-    });
+    if partials.len() >= MAX_TOOL_CALLS { return None; }
+    partials.push(PartialToolCall { index, ..Default::default() });
     Some(partials.len() - 1)
 }
-
-/// True when a named tool-call delta begins a new call (different id, or complete JSON object after a complete call).
-fn starts_call(
-    call: &PartialToolCall,
-    indexed: bool,
-    id: Option<&str>,
-    name: Option<&str>,
-    args: Option<&Value>,
-) -> bool {
-    if name.is_none() || call.name.is_empty() {
-        return false;
-    }
-    let complete = |args: &str| serde_json::from_str::<serde::de::IgnoredAny>(args).is_ok();
+fn starts_call(call: &PartialToolCall, indexed: bool, id: Option<&str>, name: Option<&str>, args: Option<&Value>) -> bool {
+    if name.is_none() || call.name.is_empty() { return false; }
+    let complete = |a: &str| serde_json::from_str::<serde::de::IgnoredAny>(a).is_ok();
     match id {
         Some(id) if !call.id.is_empty() => id != call.id,
         _ if indexed => false,
         _ => {
             let whole = match args {
-                Some(Value::String(args)) => args.trim_start().starts_with('{') && complete(args),
-                Some(args) => args.is_object(),
+                Some(Value::String(a)) => a.trim_start().starts_with('{') && complete(a),
+                Some(a) => a.is_object(),
                 None => false,
             };
             whole && complete(&call.arguments)
         }
     }
 }
-
 fn finalize_tool_calls(mut partials: Vec<PartialToolCall>) -> Vec<ToolCall> {
     partials.retain(|p| !p.name.is_empty());
     let mut taken: std::collections::HashSet<_> = partials.iter().map(|p| p.id.clone()).collect();
@@ -1894,304 +1232,134 @@ fn finalize_tool_calls(mut partials: Vec<PartialToolCall>) -> Vec<ToolCall> {
             let (pre, start) = if p.id.is_empty() { ("call", i) } else { (p.id.as_str(), 1) };
             (start..).map(|k| format!("{pre}_{k}")).find(|c| taken.insert(c.clone())).unwrap()
         };
-        ToolCall {
-            id,
-            kind: "function".into(),
-            function: ToolCallFunction { name: p.name, arguments: p.arguments },
-            extra_content: p.extra_content,
-        }
+        make_tool_call(id, p.name, p.arguments, p.extra_content)
     }).collect()
 }
-
-/// Walk `reqwest::Error`'s source chain to surface actionable transport causes.
 fn describe_transport(e: &reqwest::Error) -> String {
     use std::error::Error;
-    let mut out = e.to_string();
-    let mut source = e.source();
-    while let Some(cause) = source {
-        let text = cause.to_string();
-        // Wrappers often restate their child verbatim; keep the chain short.
-        if !out.contains(&text) {
-            out.push_str(": ");
-            out.push_str(&text);
-        }
-        source = cause.source();
+    let (mut out, mut src) = (e.to_string(), e.source());
+    while let Some(c) = src {
+        let t = c.to_string();
+        if !out.contains(&t) { out.push_str(": "); out.push_str(&t); }
+        src = c.source();
     }
     truncate(&out, 600)
 }
-
-/// Shorten a direct connect failure to server, cause, and repair hint; returns
-/// None for post-connect faults or proxied requests so their full chain stays.
 fn never_connected(e: &reqwest::Error, proxied: bool) -> Option<(String, &'static str)> {
     use std::error::Error;
-    if !e.is_connect() || proxied {
-        return None;
-    }
-    let chain = || std::iter::successors(e.source(), |&cause| cause.source());
-    // An io::Error's source() skips the error it wraps, and the kind can sit
-    // on one wrapped inside another (the TLS connector wraps the
-    // handshake's InvalidData as Other), so look through the wrapping.
-    let io_kind = |kind| {
-        chain().any(|c| {
-            std::iter::successors(c.downcast_ref::<std::io::Error>(), |io| {
-                io.get_ref()?.downcast_ref()
-            })
-            .any(|io| io.kind() == kind)
-        })
-    };
-    // The innermost cause, which names what failed in its own words.
-    let innermost = || {
-        truncate(
-            &chain()
-                .last()
-                .map_or_else(|| e.to_string(), |c| c.to_string()),
-            600,
-        )
-    };
+    if !e.is_connect() || proxied { return None; }
+    let chain = || std::iter::successors(e.source(), |&c| c.source());
+    let io_kind = |kind| chain().any(|c| {
+        std::iter::successors(c.downcast_ref::<std::io::Error>(), |io| io.get_ref()?.downcast_ref()).any(|io| io.kind() == kind)
+    });
+    let innermost = || truncate(&chain().last().map_or_else(|| e.to_string(), ToString::to_string), 600);
     let (cause, repair) = if e.is_timeout() {
-        ("timed out".to_string(), "nothing answered; check that the host is up and that base_url names it (openmax --spec settings)")
+        ("timed out".into(), "nothing answered; check that the host is up and that base_url names it (openmax --spec settings)")
     } else if io_kind(std::io::ErrorKind::ConnectionRefused) {
-        ("connection refused".to_string(), "nothing is listening there; start the server or fix base_url (openmax --spec settings)")
+        ("connection refused".into(), "nothing is listening there; start the server or fix base_url (openmax --spec settings)")
     } else if chain().any(|c| c.to_string() == "dns error") {
-        // Strip generic system lookup prefix while keeping the underlying resolver reason.
         let why = innermost();
-        let why = why
-            .strip_prefix("failed to lookup address information: ")
-            .unwrap_or(&why);
-        (
-            format!("DNS lookup failed: {why}"),
-            "fix the host in base_url or check the network (openmax --spec settings)",
-        )
+        let why = why.strip_prefix("failed to lookup address information: ").unwrap_or(&why);
+        (format!("DNS lookup failed: {why}"), "fix the host in base_url or check the network (openmax --spec settings)")
     } else if io_kind(std::io::ErrorKind::InvalidData) {
-        // How the TLS layer reports a handshake it could not complete: a
-        // certificate it does not trust, or a server not speaking TLS.
         (format!("TLS handshake failed: {}", innermost()), "")
     } else {
         (innermost(), "")
     };
-    let server = e
-        .url()
-        .and_then(|url| {
-            Some(format!(
-                "{}:{}",
-                url.host_str()?,
-                url.port_or_known_default()?
-            ))
-        })
-        .unwrap_or_else(|| "base_url".to_string());
+    let server = e.url()
+        .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)))
+        .unwrap_or_else(|| "base_url".into());
     Some((format!("cannot connect to {server} ({cause})"), repair))
 }
-
-/// True when the shared HTTP client routes `url` through an env-configured proxy (no-op in test builds).
 fn through_proxy(url: &reqwest::Url) -> bool {
-    if cfg!(test) {
-        return false;
-    }
-    match url.as_str().parse() {
-        Ok(uri) => hyper_util::client::proxy::matcher::Matcher::from_system()
-            .intercept(&uri)
-            .is_some(),
-        Err(_) => true,
-    }
+    !cfg!(test) && url.as_str().parse().map_or(true, |u| hyper_util::client::proxy::matcher::Matcher::from_system().intercept(&u).is_some())
 }
-
-/// OpenAI-compatible servers wrap failures in `{"error": {"message": ...}}`.
-/// Show that message; fall back to the raw body for servers that do not.
 fn describe_backend(body: &str) -> String {
     let parsed = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
-    let error = &parsed["error"];
-    let message = error.get("message").unwrap_or(error).as_str();
-    truncate(message.unwrap_or(body), 600)
+    let err = &parsed["error"];
+    truncate(err.get("message").unwrap_or(err).as_str().unwrap_or(body), 600)
 }
-
-fn thought_requires_text(message: &str) -> bool {
-    message.contains(
-        "content items of type 'thinking' must be followed by content items of type 'text'",
-    )
+fn thought_requires_text(m: &str) -> bool {
+    m.contains("content items of type 'thinking' must be followed by content items of type 'text'")
 }
-
-/// Hint when a server rejects a configured `temperature` (older settings saved 0.2).
-fn temperature_hint(sent: Option<f32>, message: &str) -> Option<String> {
+fn temperature_hint(sent: Option<f32>, m: &str) -> Option<String> {
     let sent = sent?;
-    message.to_ascii_lowercase().contains("temperature").then(|| {
-        format!(
-            " (settings.json sets temperature {sent}; older versions wrote 0.2 there on every save, so if you did not choose it, delete the key and the server's default applies)"
-        )
+    m.to_ascii_lowercase().contains("temperature").then(|| {
+        format!(" (settings.json sets temperature {sent}; older versions wrote 0.2 there on every save, so if you did not choose it, delete the key and the server's default applies)")
     })
 }
-
 pub fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..crate::text::floor_char_boundary(s, max)])
-    }
+    if s.len() <= max { s.to_string() } else { format!("{}…", &s[..crate::text::floor_char_boundary(s, max)]) }
 }
-
-/// Standard transient retry budget (~1 min with exponential backoff up to `BACKOFF_CAP`).
 const MAX_ATTEMPTS: u32 = 8;
-/// Extended retry budget (~2.5-3 min) for transient gateway restarts (502, 503, 504).
 const GATEWAY_ATTEMPTS: u32 = 14;
-/// Extended retry budget (~5 min) for non-quota rate limits (429).
 const RATE_LIMIT_ATTEMPTS: u32 = 20;
-/// Consecutive pre-connect failures before giving up early.
 const UNREACHED_ATTEMPTS: u32 = 3;
-/// Maximum retries once a stream has already emitted content, tool calls, or reasoning.
 const CUT_RETRIES: u32 = 2;
-
 #[cfg(not(test))]
-const BACKOFF_UNIT: std::time::Duration = std::time::Duration::from_secs(1);
+const BACKOFF_UNIT: Duration = Duration::from_secs(1);
 #[cfg(test)]
-const BACKOFF_UNIT: std::time::Duration = std::time::Duration::from_millis(1);
+const BACKOFF_UNIT: Duration = Duration::from_millis(1);
 const BACKOFF_CAP: u32 = 16;
-/// Longest Retry-After wait honored (seconds); longer waits fail immediately.
 const RETRY_AFTER_CAP_SECS: u64 = 60;
-
-/// Transient statuses worth retrying: request timeouts, rate limits (excluding exhausted quotas),
-/// and upstream 5xx/gateway/overload errors.
-fn is_retryable_status(code: u16) -> bool {
-    matches!(code, 408 | 429 | 500 | 502..=504 | 520 | 522 | 524 | 529)
-}
-
-/// Transient gateway/upstream-restart statuses given [`GATEWAY_ATTEMPTS`].
-fn is_gateway_status(code: u16) -> bool {
-    matches!(code, 502..=504 | 522 | 524)
-}
-
-/// True when a 429 body indicates exhausted quota (`insufficient_quota`) rather than a retryable rate limit.
+fn is_retryable_status(c: u16) -> bool { matches!(c, 408 | 429 | 500 | 502..=504 | 520 | 522 | 524 | 529) }
+fn is_gateway_status(c: u16) -> bool { matches!(c, 502..=504 | 522 | 524) }
 fn quota_exhausted(body: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    let Some(error) = v.get("error") else {
-        return false;
-    };
-    ["code", "type"]
-        .iter()
-        .any(|key| error.get(key).and_then(Value::as_str) == Some("insufficient_quota"))
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    let Some(err) = v.get("error") else { return false };
+    ["code", "type"].iter().any(|k| err.get(k).and_then(Value::as_str) == Some("insufficient_quota"))
 }
-
-/// A Retry-After header in delta-seconds. The HTTP-date form is left to the
-/// backoff: honoring it means trusting this clock to agree with the server's.
 fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()
 }
-
-/// Exponential backoff after 1-based `attempt`, raised to `asked` (capped at
-/// `RETRY_AFTER_CAP_SECS`) plus up to 25% jitter. Debug builds honor `OPENMAX_TEST_BACKOFF_UNIT_MS`.
-fn backoff(attempt: u32, asked: Option<u64>) -> std::time::Duration {
+fn backoff(attempt: u32, asked: Option<u64>) -> Duration {
     let set = cfg!(all(debug_assertions, not(test)))
-        .then(|| {
-            std::env::var("OPENMAX_TEST_BACKOFF_UNIT_MS")
-                .ok()?
-                .parse()
-                .ok()
-        })
+        .then(|| std::env::var("OPENMAX_TEST_BACKOFF_UNIT_MS").ok()?.parse().ok())
         .flatten();
-    let unit = set.map_or(BACKOFF_UNIT, std::time::Duration::from_millis);
-    let floor = unit
-        .saturating_mul(1u32 << attempt.saturating_sub(1).min(8))
-        .min(unit * BACKOFF_CAP);
+    let unit = set.map_or(BACKOFF_UNIT, Duration::from_millis);
+    let floor = unit.saturating_mul(1u32 << attempt.saturating_sub(1).min(8)).min(unit * BACKOFF_CAP);
     let asked = unit.saturating_mul(asked.unwrap_or(0).min(RETRY_AFTER_CAP_SECS) as u32);
-    let draw =
-        std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), attempt);
+    let draw = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), attempt);
     floor.max(asked) + floor.mul_f64(draw as f64 / u64::MAX as f64 / 4.0)
 }
-
-/// Why an attempt ended when the endpoint sent nothing for `idle`.
-fn silence(idle: std::time::Duration) -> String {
-    format!("the endpoint sent nothing for {}s", idle.as_secs_f64())
-}
-
-/// Refuse credentials over plain HTTP to non-loopback hosts (0.0.0.0 / :: allowed as local).
+fn silence(idle: Duration) -> String { format!("the endpoint sent nothing for {}s", idle.as_secs_f64()) }
 fn plain_http_refusal(base_url: &str) -> Option<String> {
     let url = reqwest::Url::parse(base_url.trim()).ok()?;
-    if url.scheme() != "http" {
-        return None;
-    }
-    let host = url.host_str()?;
-    (!crate::providers::is_loopback_host(host, true)).then(|| {
-        format!(
-            "refusing to send credentials over plain http to {host}, where anyone on the network path can read them: use an https base_url, or a loopback address (127.0.0.1, ::1, or localhost) for a server on this machine. A server that needs no key works over http once none is configured for it (api_key, api_key_env, OPENMAX_API_KEY, a credential header such as Authorization or X-API-Key, or user:password in the base_url)"
-        )
+    let host = (url.scheme() == "http").then(|| url.host_str()).flatten()?;
+    (!providers::is_loopback_host(host, true)).then(|| {
+        format!("refusing to send credentials over plain http to {host}, where anyone on the network path can read them: use an https base_url, or a loopback address (127.0.0.1, ::1, or localhost) for a server on this machine. A server that needs no key works over http once none is configured for it (api_key, api_key_env, OPENMAX_API_KEY, a credential header such as Authorization or X-API-Key, or user:password in the base_url)")
     })
 }
-
-/// True for credential-bearing header names (Authorization, Cookie, key/token/secret/password/credential).
 pub fn is_credential_header(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    [
-        "auth",
-        "key",
-        "token",
-        "secret",
-        "password",
-        "credential",
-        "cookie",
-    ]
-    .iter()
-    .any(|word| name.contains(word))
+    let n = name.to_ascii_lowercase();
+    ["auth", "key", "token", "secret", "password", "credential", "cookie"].iter().any(|w| n.contains(w))
 }
-
-/// Follow redirects only within the original scheme, host, and port so custom
-/// credential headers (like X-API-Key) and request bodies never leak to another
-/// server or drop onto plain HTTP.
 fn same_server_redirect(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
-    let server = |url: &reqwest::Url| {
-        (
-            url.scheme().to_string(),
-            url.host_str().map(str::to_string),
-            url.port_or_known_default(),
-        )
-    };
+    let server = |u: &reqwest::Url| (u.scheme().to_string(), u.host_str().map(str::to_string), u.port_or_known_default());
     let next = server(attempt.url());
-    let to = attempt.url().origin().ascii_serialization();
     if attempt.previous().len() > 10 {
-        // The default policy's limit, for a server that redirects to itself.
         attempt.error("too many redirects")
     } else if attempt.previous().first().map(server) == Some(next) {
-        // The first previous URL is the one the request was sent to.
         attempt.follow()
     } else {
-        attempt.error(format!(
-            "refusing to follow a redirect to {to}, a server other than the one base_url names: a request and its credentials go only to that server, by scheme, host, and port. If {to} is the endpoint, point base_url at it"
-        ))
+        let to = attempt.url().origin().ascii_serialization();
+        attempt.error(format!("refusing to follow a redirect to {to}, a server other than the one base_url names: a request and its credentials go only to that server, by scheme, host, and port. If {to} is the endpoint, point base_url at it"))
     }
 }
-
-/// `err`, naming the server's wait when that is past
-/// [`RETRY_AFTER_CAP_SECS`]: why it was not resent, and when to try again.
 fn naming_wait(mut err: String, beyond_cap: Option<u64>) -> String {
-    if let Some(secs) = beyond_cap {
-        err.push_str(&format!(" (the server asks for a retry after {secs}s)"));
-    }
+    if let Some(s) = beyond_cap { err.push_str(&format!(" (the server asks for a retry after {s}s)")); }
     err
 }
-
-/// Emit retry announcement and sleep `wait`, returning `false` immediately if cancelled.
 async fn resend_after(
     attempt: u32,
     last: u32,
     reason: &str,
-    wait: std::time::Duration,
-    cancelled: &crate::state::CancelToken,
+    wait: Duration,
+    cancelled: &CancelToken,
     on_delta: &mut impl FnMut(StreamDelta),
 ) -> bool {
-    on_delta(StreamDelta::Retry {
-        attempt: attempt + 1,
-        max_attempts: last,
-        reason: reason.to_string(),
-    });
-    tokio::select! {
-        _ = tokio::time::sleep(wait) => true,
-        _ = cancelled.cancelled() => false,
-    }
+    on_delta(StreamDelta::Retry { attempt: attempt + 1, max_attempts: last, reason: reason.to_string() });
+    tokio::select! { _ = tokio::time::sleep(wait) => true, _ = cancelled.cancelled() => false }
 }
 
 #[cfg(test)]

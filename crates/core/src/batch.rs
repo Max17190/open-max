@@ -1,10 +1,3 @@
-//! Concurrent read-only batches. A run of two or more consecutive calls
-//! that need no card (a registered tool that does not mutate and that no
-//! permission rule asks about or denies) runs at once, at most
-//! `max_parallel_tools` at a time, and its replies land in the order the model
-//! sent the calls. Every other call takes the serial path in `agent::run_loop`,
-//! the one place a card can be raised.
-
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,9 +5,7 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use serde_json::Value;
 
-use crate::agent::{
-    count_usage, end_call, refresh_approval_policy_canonical, TurnUsage, POLICY_CHANGED_DURING_HOOK,
-};
+use crate::agent::{count_usage, end_call, refresh_approval_policy_canonical, TurnUsage, POLICY_CHANGED_DURING_HOOK};
 use crate::config::ApprovalMode;
 use crate::hooks::{Hooks, PreToolResult};
 use crate::notes::report_hook_failures;
@@ -24,64 +15,28 @@ use crate::state::{CancelToken, Core};
 use crate::tools;
 use crate::types::{AgentEvent, ChatMessage, ToolCall};
 
-/// One consecutive run of tool calls: `[start, end)`; `concurrent` when length >= 2
-/// and every call in the run is batchable.
-pub(crate) struct ToolCallSegment {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) concurrent: bool,
-}
+pub(crate) struct ToolCallSegment { pub(crate) start: usize, pub(crate) end: usize, pub(crate) concurrent: bool }
 
-/// Split tool calls into maximal consecutive runs that are eligible for concurrent
-/// read-only execution. Single-call runs and non-batchable calls use the serial path.
-pub(crate) fn partition_concurrent_runs<F>(tool_calls: &[ToolCall], is_batchable: F) -> Vec<ToolCallSegment>
-where
-    F: Fn(&ToolCall) -> bool,
-{
-    let mut segments = Vec::new();
-    let mut i = 0;
-    while i < tool_calls.len() {
-        if !is_batchable(&tool_calls[i]) {
-            segments.push(ToolCallSegment { start: i, end: i + 1, concurrent: false });
+pub(crate) fn partition_concurrent_runs<F: Fn(&ToolCall) -> bool>(calls: &[ToolCall], is_batchable: F) -> Vec<ToolCallSegment> {
+    let (mut segments, mut i) = (Vec::new(), 0);
+    while i < calls.len() {
+        let start = i;
+        if !is_batchable(&calls[i]) {
             i += 1;
+            segments.push(ToolCallSegment { start, end: i, concurrent: false });
             continue;
         }
-        let start = i;
-        i += 1;
-        while i < tool_calls.len() && is_batchable(&tool_calls[i]) {
-            i += 1;
-        }
-        let end = i;
-        segments.push(ToolCallSegment {
-            start,
-            end,
-            concurrent: end - start >= 2,
-        });
+        while i < calls.len() && is_batchable(&calls[i]) { i += 1; }
+        segments.push(ToolCallSegment { start, end: i, concurrent: i - start >= 2 });
     }
     segments
 }
 
-pub(crate) fn batchable_call(
-    call: &ToolCall,
-    registry: &Registry,
-    permissions: &TurnPermissions,
-) -> bool {
+pub(crate) fn batchable_call(call: &ToolCall, registry: &Registry, permissions: &TurnPermissions) -> bool {
     let name = call.function.name.as_str();
-    if name.is_empty() {
-        return false;
-    }
-    let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else {
-        return false;
-    };
-    if registry.get(name).is_none() || registry.is_mutating(name) {
-        return false;
-    }
-    // Ask needs the serial path so the approval UI runs; Deny stays serial for
-    // a single clear error path (batch still handles Deny if it ever arrives).
-    match crate::tools::evaluate_permissions(permissions, name, &args) {
-        PermissionDecision::Ask | PermissionDecision::Deny { .. } => false,
-        PermissionDecision::Allow | PermissionDecision::Default => true,
-    }
+    let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else { return false };
+    !name.is_empty() && registry.get(name).is_some() && !registry.is_mutating(name)
+        && matches!(tools::evaluate_permissions(permissions, name, &args), PermissionDecision::Allow | PermissionDecision::Default)
 }
 
 pub(crate) struct ReadonlyBatchCtx<'a> {
@@ -89,7 +44,6 @@ pub(crate) struct ReadonlyBatchCtx<'a> {
     pub(crate) session_id: &'a str,
     pub(crate) registry: &'a Arc<Registry>,
     pub(crate) project_root: &'a Path,
-    /// `project_root` as the turn resolved it once, so a mode read walks no path.
     pub(crate) canonical_root: &'a Path,
     pub(crate) caps: tools::OutputCaps,
     pub(crate) cancelled: Arc<CancelToken>,
@@ -97,158 +51,92 @@ pub(crate) struct ReadonlyBatchCtx<'a> {
     pub(crate) permissions: &'a mut TurnPermissions,
     pub(crate) policy_mode: &'a mut ApprovalMode,
     pub(crate) parallelism: usize,
-    /// Turn-local usage accumulator, flushed once at turn end.
     pub(crate) usage: &'a std::sync::Mutex<TurnUsage>,
-    /// Set when any call in the batch actually executes.
     pub(crate) executed: &'a mut bool,
-    /// Set when any executed call in the batch fails.
     pub(crate) failed: &'a mut bool,
-    /// In-turn cache of unchanged text-only `read_file` results.
     pub(crate) read_cache: &'a mut tools::ReadCache,
 }
 
-pub(crate) fn parallel_tool_limit(configured: usize) -> usize {
-    configured.clamp(1, 32)
+pub(crate) fn parallel_tool_limit(configured: usize) -> usize { configured.clamp(1, 32) }
+
+pub(crate) async fn collect_bounded<F: Future>(futures: Vec<F>, parallelism: usize) -> Vec<F::Output> {
+    let mut done: Vec<_> = futures_util::stream::iter(
+        futures.into_iter().enumerate().map(|(i, f)| async move { (i, f.await) }),
+    ).buffer_unordered(parallel_tool_limit(parallelism)).collect().await;
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, o)| o).collect()
 }
 
-pub(crate) async fn collect_bounded<F>(futures: Vec<F>, parallelism: usize) -> Vec<F::Output>
-where
-    F: Future,
-{
-    let mut completed: Vec<_> = futures_util::stream::iter(
-        futures
-            .into_iter()
-            .enumerate()
-            .map(|(index, future)| async move { (index, future.await) }),
-    )
-    .buffer_unordered(parallel_tool_limit(parallelism))
-    .collect()
-    .await;
-    completed.sort_unstable_by_key(|(index, _)| *index);
-    completed.into_iter().map(|(_, output)| output).collect()
-}
-
-/// Returns true when the user cancelled mid-gate so the turn should stop
-/// before more tools run (matches the serial tool path).
-pub(crate) async fn execute_readonly_batch(
-    ctx: &mut ReadonlyBatchCtx<'_>,
-    calls: &[ToolCall],
-    messages: &mut Vec<ChatMessage>,
-) -> bool {
-    let mut parsed: Vec<Value> = Vec::with_capacity(calls.len());
-    let mut blocked: Vec<Option<tools::ToolOutcome>> = Vec::with_capacity(calls.len());
+pub(crate) async fn execute_readonly_batch(ctx: &mut ReadonlyBatchCtx<'_>, calls: &[ToolCall], messages: &mut Vec<ChatMessage>) -> bool {
+    let (mut parsed, mut blocked) = (Vec::with_capacity(calls.len()), Vec::with_capacity(calls.len()));
     for call in calls {
         let name = call.function.name.as_str();
-        // batchable_call already validated the JSON; Null (impossible) would
-        // just surface as a missing-argument tool error.
         let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
         parsed.push(args.clone());
-        ctx.core.send_agent(ctx.session_id, AgentEvent::ToolStart {
-            call_id: call.id.clone(),
-            name: name.into(),
-            args: args.clone(),
-        });
-        // hooks pre → permissions. approval_mode is skipped because
-        // batchable_call excludes mutating tools.
+        ctx.core.send_agent(ctx.session_id, AgentEvent::ToolStart { call_id: call.id.clone(), name: name.into(), args: args.clone() });
         let mode = *ctx.policy_mode;
-        let pre = crate::tools::pre_tool_use_checked(ctx.hooks, ctx.session_id, name, &args, ctx.project_root, &ctx.cancelled).await;
+        let pre = tools::pre_tool_use_checked(ctx.hooks, ctx.session_id, name, &args, ctx.project_root, &ctx.cancelled).await;
         refresh_approval_policy_canonical(ctx.core, ctx.session_id, ctx.project_root, ctx.canonical_root, ctx.policy_mode, ctx.hooks, ctx.permissions, messages).await;
         if mode != *ctx.policy_mode && !matches!(pre, PreToolResult::Cancelled) {
-            // Nothing has executed. Refuse the batch without replaying hooks,
-            // which may have side effects even for a non-mutating tool.
-            for (index, pending) in calls.iter().enumerate() {
+            for (index, p) in calls.iter().enumerate() {
                 if index >= parsed.len() {
                     ctx.core.send_agent(ctx.session_id, AgentEvent::ToolStart {
-                        call_id: pending.id.clone(),
-                        name: pending.function.name.clone(),
-                        args: serde_json::from_str(&pending.function.arguments).unwrap_or(Value::Null),
+                        call_id: p.id.clone(), name: p.function.name.clone(),
+                        args: serde_json::from_str(&p.function.arguments).unwrap_or(Value::Null),
                     });
                 }
-                end_call(ctx.core, ctx.session_id, &pending.id, &tools::ToolOutcome::err(POLICY_CHANGED_DURING_HOOK), messages);
+                end_call(ctx.core, ctx.session_id, &p.id, &tools::ToolOutcome::err(POLICY_CHANGED_DURING_HOOK), messages);
             }
             return false;
         }
         let block = match pre {
             PreToolResult::Block { reason } => Some(tools::ToolOutcome::err(reason)),
             PreToolResult::Cancelled => {
-                // Close every ToolStart already emitted in this batch so the
-                // transcript stays well-formed, then stop the turn.
                 for prior in calls.iter().take(parsed.len()) {
-                    ctx.core.send_agent(ctx.session_id, AgentEvent::ToolEnd { call_id: prior.id.clone(), ok: false, output: "cancelled".into(), duration_ms: None });
-                    messages.push(ChatMessage::tool(prior.id.clone(), "cancelled".to_string()));
+                    ctx.core.send_agent(ctx.session_id, AgentEvent::ToolEnd {
+                        call_id: prior.id.clone(), ok: false, output: "cancelled".into(), duration_ms: None,
+                    });
+                    messages.push(ChatMessage::tool(prior.id.clone(), "cancelled"));
                 }
                 return true;
             }
-            PreToolResult::Allow => match crate::tools::evaluate_permissions(ctx.permissions, name, &args) {
+            PreToolResult::Allow => match tools::evaluate_permissions(ctx.permissions, name, &args) {
                 PermissionDecision::Deny { reason } => Some(tools::ToolOutcome::err(reason)),
-                // Ask is excluded from batching (see batchable_call); if it
-                // still lands here outside auto, refuse the batch call.
-                PermissionDecision::Ask if ctx.core.approval_mode_canonical(ctx.canonical_root) != ApprovalMode::Auto => Some(
-                    tools::ToolOutcome::err("permission rule requires approval; re-run outside a concurrent batch"),
-                ),
-                // Allow/Default: readonly batch tools are non-mutating.
-                PermissionDecision::Allow | PermissionDecision::Default | PermissionDecision::Ask => None,
+                PermissionDecision::Ask if ctx.core.approval_mode_canonical(ctx.canonical_root) != ApprovalMode::Auto => {
+                    Some(tools::ToolOutcome::err("permission rule requires approval; re-run outside a concurrent batch"))
+                }
+                _ => None,
             },
         };
         blocked.push(block);
     }
 
-    let cached: Vec<Option<tools::StampedReadHit>> = calls
-        .iter()
-        .zip(parsed.iter())
-        .zip(blocked.iter())
-        .map(|((call, args), block)| {
-            block.is_none().then(|| ctx.read_cache.lookup_stamped_all(call.function.name.as_str(), args)).flatten()
-        })
-        .collect();
     let data_dir = &ctx.core.data_dir;
-    let futures: Vec<_> = calls
-        .iter()
-        .zip(parsed.iter())
-        .zip(blocked.iter())
-        .zip(cached)
-        .map(|(((call, args), block), hit)| {
-            let name = call.function.name.clone();
-            let args = args.clone();
-            let root = ctx.project_root.to_path_buf();
-            let cancel = ctx.cancelled.clone();
-            let registry = ctx.registry.clone();
-            let caps = ctx.caps;
-            let blocked_outcome = block.clone();
-            async move {
-                if let Some(outcome) = blocked_outcome {
-                    return (outcome, false);
-                }
-                if let Some((stamps, outcome)) = hit {
-                    if stamps.iter().all(|(canon, stamp)| tools::file_matches_stamp(canon, *stamp)) {
-                        return (outcome, true);
-                    }
-                }
-                (registry.execute(&name, &args, data_dir, &root, caps, cancel).await, true)
+    let futures: Vec<_> = (0..calls.len()).map(|i| {
+        let (call, args) = (&calls[i], parsed[i].clone());
+        let hit = blocked[i].is_none().then(|| ctx.read_cache.lookup_stamped_all(&call.function.name, &args)).flatten();
+        let (name, root, cancel, registry, caps, blocked_outcome) = (
+            call.function.name.clone(), ctx.project_root.to_path_buf(), ctx.cancelled.clone(),
+            ctx.registry.clone(), ctx.caps, blocked[i].clone(),
+        );
+        async move {
+            if let Some(outcome) = blocked_outcome { return (outcome, false); }
+            if let Some((stamps, outcome)) = hit {
+                if stamps.iter().all(|(c, s)| tools::file_matches_stamp(c, *s)) { return (outcome, true); }
             }
-        })
-        .collect();
+            (registry.execute(&name, &args, data_dir, &root, caps, cancel).await, true)
+        }
+    }).collect();
     let outcomes = collect_bounded(futures, ctx.parallelism).await;
 
     for (i, (call, (mut outcome, ran))) in calls.iter().zip(outcomes).enumerate() {
-        let name = call.function.name.as_str();
-        let args = &parsed[i];
         if ran {
+            let (name, args) = (call.function.name.as_str(), &parsed[i]);
             ctx.read_cache.observe(name, args, &mut outcome, false);
             *ctx.executed = true;
             *ctx.failed |= !outcome.ok;
             count_usage(ctx.usage, ctx.registry, ctx.project_root, name, args, outcome.ok);
-            let failures = ctx
-                .hooks
-                .post_tool_use(
-                    ctx.session_id,
-                    name,
-                    args,
-                    ctx.project_root,
-                    &outcome,
-                    &ctx.cancelled,
-                )
-                .await;
+            let failures = ctx.hooks.post_tool_use(ctx.session_id, name, args, ctx.project_root, &outcome, &ctx.cancelled).await;
             report_hook_failures(ctx.core, ctx.session_id, failures);
         }
         end_call(ctx.core, ctx.session_id, &call.id, &outcome, messages);

@@ -1,5 +1,3 @@
-//! Context-window compaction and Monotonic Two-Tier EOQ Epoch Ledger.
-
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -18,7 +16,7 @@ pub(crate) const DIGEST_PREFIX: &str = "[context note:";
 pub(crate) const MILESTONE_PREFIX: &str = "[epoch milestone ";
 pub(crate) const EPOCH_FRONTIER_WINDOW: usize = 32_768;
 pub(crate) const EOQ_MIN_TOKENS: usize = 80_000;
-pub(crate) const EOQ_LARGE_MIN_TOKENS: usize = 180_000;
+pub(crate) const EOQ_LARGE_MIN_TOKENS: usize = 120_000;
 pub(crate) const EOQ_MAX_TOKENS: usize = 320_000;
 pub(crate) const EOQ_WORKSET_FLOOR_TOKENS: usize = 160_000;
 pub(crate) const EOQ_WORKSET_READ_TOKENS: usize = 25_000;
@@ -389,7 +387,6 @@ impl RequestSpend {
         self.add_out(ct as usize);
     }
 }
-
 #[derive(Clone, Copy)]
 pub(crate) struct CompactionCtx<'a> {
     pub(crate) core: &'a Arc<Core>,
@@ -404,7 +401,6 @@ pub(crate) struct CompactionCtx<'a> {
     pub(crate) keep: usize,
     pub(crate) waited: bool,
 }
-
 async fn trailing_note(ctx: &Ctx<'_>) -> Opt<Arc<str>> {
     ctx.core.sessions.lock().await.get(ctx.session_id).and_then(|d| d.trailing_note.clone())
 }
@@ -503,9 +499,6 @@ pub(crate) async fn compact_messages(
     let (rec, em) = (d.to_record(text), (!force).then_some((total, st)));
     commit_compacted(ctx, msgs, cand, &d.dropped, &rec, slot, em).await
 }
-
-// === Bet 1: Monotonic Two-Tier EOQ Epoch Ledger & Deterministic WorkspaceProjection ===
-
 pub(crate) fn tier1_end(msgs: &[Msg], head: usize) -> usize {
     let mut i = head.min(msgs.len());
     while msgs.get(i).is_some_and(is_milestone_message) {
@@ -622,10 +615,10 @@ impl EpochController {
         let aged = (rd < EOQ_WORKSET_READ_TOKENS && age >= EPOCH_AGED_LOW_RD_TURNS) || age >= EPOCH_AGED_TURNS;
         let active_ws = rd >= EOQ_WORKSET_READ_TOKENS && age < EPOCH_AGED_TURNS;
         let eff_rd = if aged { 0.0 } else { rd as f64 };
-        let lo_cap = if ep.context_tokens >= 512_000 {
-            EOQ_LARGE_MIN_TOKENS
-        } else if active_ws {
+        let lo_cap = if active_ws {
             EOQ_WORKSET_FLOOR_TOKENS
+        } else if ep.context_tokens >= 512_000 {
+            EOQ_LARGE_MIN_TOKENS
         } else {
             EOQ_MIN_TOKENS
         };
@@ -852,7 +845,6 @@ async fn git_workspace_summary(root: &Path) -> Opt<(String, Opt<String>)> {
     };
     Some((state, (!p.is_empty()).then_some(p)))
 }
-
 fn fmt_bytes(n: u64) -> String {
     match n {
         0..=1023 => format!("{n} B"),
@@ -1547,7 +1539,6 @@ pub(crate) fn to_estimate(t: usize, f: f64) -> usize {
 pub(crate) fn to_real(e: usize, f: f64) -> usize {
     (e as f64 * f).round() as usize
 }
-
 #[cfg(test)]
 fn enforce_budget(ms: &mut Vec<Msg>, b: usize, k: usize, st: usize, g: usize, e: Est<'_>) -> Opt<CompactionDigest> {
     let total = st + sum_tok(ms, e);
@@ -4899,9 +4890,9 @@ pub(crate) mod tests {
 
     #[test]
     fn eoq_threshold_formula_and_default_cache_ratio() {
-        assert_eq!((EOQ_MIN_TOKENS, EOQ_LARGE_MIN_TOKENS, EOQ_MAX_TOKENS), (80_000, 180_000, 320_000));
+        assert_eq!((EOQ_MIN_TOKENS, EOQ_LARGE_MIN_TOKENS, EOQ_MAX_TOKENS), (80_000, 120_000, 320_000));
         // On <512k windows (>=256k), modest inputs clamp to EOQ_MIN_TOKENS (80_000);
-        // on >=512k windows, the safe large-context floor is EOQ_LARGE_MIN_TOKENS (180_000).
+        // on >=512k windows, the safe large-context floor is EOQ_LARGE_MIN_TOKENS (120_000).
         assert_eq!(
             eoq_threshold(5.0, 5_000.0, 4_000.0, 0.0, 400_000, None),
             EOQ_MIN_TOKENS
@@ -4942,12 +4933,12 @@ pub(crate) mod tests {
             with_reads > base,
             "active read risk should raise C*: base={base}, with_reads={with_reads}"
         );
-        assert_eq!((base, with_reads), (EOQ_LARGE_MIN_TOKENS, 195_448));
+        assert_eq!((base, with_reads), (178_326, 195_448));
     }
 
     #[test]
     fn eoq_threshold_is_monotonic_in_cache_ratio_and_caps_at_240k() {
-        // Modest delta stays at EOQ_MIN_TOKENS (80k) on <512k windows and EOQ_LARGE_MIN_TOKENS (180k) on >=512k.
+        // Modest delta stays at EOQ_MIN_TOKENS (80k) on <512k windows and EOQ_LARGE_MIN_TOKENS (120k) on >=512k.
         for (r, d, rd) in [(2.0, 2_000.0, 30_000.0), (5.0, 2_000.0, 30_000.0)] {
             assert_eq!(eoq_threshold(r, 22_000.0, d, rd, 400_000, None), EOQ_MIN_TOKENS);
             assert_eq!(eoq_threshold(r, 22_000.0, d, rd, 1_000_000, None), EOQ_LARGE_MIN_TOKENS);
@@ -5226,8 +5217,8 @@ pub(crate) mod tests {
         c0.folds = 2;
         let (_, _, _, _, t2) = c0.metrics(&glm_ep, 980_000, &msgs_190k, 1.0, &ChatMessage::estimated_tokens);
         assert_eq!(t0, EOQ_LARGE_MIN_TOKENS);
-        assert_eq!(t1, 198_000, "Fold 1 scales 1.10x to 198k");
-        assert_eq!(t2, 217_800, "Fold 2 scales 1.10^2 to 217.8k");
+        assert_eq!(t1, 132_000, "Fold 1 scales 1.10x to 132k");
+        assert_eq!(t2, 145_200, "Fold 2 scales 1.10^2 to 145.2k");
 
         let msgs = msgs_190k;
         let mut small_ctrl = EpochController { turns_since_fold: EPOCH_FIRST_COOLDOWN_TURNS, ..Default::default() };
@@ -5490,14 +5481,14 @@ pub(crate) mod tests {
             "active SWE working set must NOT prematurely fold at ~130k before turn 50"
         );
 
-        // Once the same heavy-read session ages to >= 50 turns, >=512k keeps 180k large floor (never drops to 80k!),
+        // Once the same heavy-read session ages to >= 50 turns, >=512k keeps 120k large floor (never drops to 80k!),
         // while a mid-window (<512k) aged epoch drops to 80k and folds cleanly!
         ctrl.turns_since_fold = EPOCH_AGED_TURNS;
         let (_, _, _, _, c_aged_mega) = ctrl.metrics(&luna_ep, 980_000, &read_130k, 1.0, est);
-        assert_eq!(c_aged_mega, EOQ_LARGE_MIN_TOKENS, ">=512k never drops EOQ floor below 180k even when aged");
+        assert_eq!(c_aged_mega, EOQ_LARGE_MIN_TOKENS, ">=512k never drops EOQ floor below 120k even when aged");
         assert!(
-            !ctrl.plan(&luna_ep, &settings, 980_000, 100, 1.0, None, true, false, &read_130k, est).2,
-            "large-context (>=512k) resists premature fold at ~130k (< 180k floor)"
+            ctrl.plan(&luna_ep, &settings, 980_000, 100, 1.0, None, true, false, &read_130k, est).2,
+            "aged (>=50t) large-context (>=512k) folds cleanly at ~130k (>= 120k floor)"
         );
         let mid_luna = frontier_endpoint(
             400_000,
@@ -5510,7 +5501,7 @@ pub(crate) mod tests {
             "aged mid-window (<512k) folds cleanly at ~130k"
         );
 
-        // Low-read bash loop aged to >= 40 turns folds cleanly at 80k on <512k windows, while >=512k keeps 180k floor!
+        // Low-read bash loop aged to >= 40 turns folds cleanly at 80k on <512k windows, while >=512k keeps 120k floor!
         let mut bash_90k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..12 {
             bash_90k.extend(tool_exchange(
@@ -5532,10 +5523,10 @@ pub(crate) mod tests {
         );
         assert!(
             !ctrl.plan(&luna_ep, &settings, 980_000, 100, 1.0, None, true, false, &bash_90k, est).2,
-            ">=512k never folds at ~90k (<180k large floor)"
+            ">=512k never folds at ~90k (<120k large floor)"
         );
 
-        // Verified-clean post-verify state multiplies EOQ threshold by 1.5x (180k -> 270k), suppressing late folds!
+        // Verified-clean post-verify state multiplies EOQ threshold by 1.5x (e.g. 120k -> 180k), suppressing late folds!
         let mut bash_210k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..21 {
             bash_210k.extend(tool_exchange(&format!("v{i}"), "bash", r#"{"command":"pytest"}"#, &"v".repeat(40_000)));

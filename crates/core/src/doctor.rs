@@ -1,132 +1,72 @@
-//! `openmax --check`: validate every extension surface and say why a file
-//! would be ignored, instead of the silent skip the agent loop does. This is
-//! how the agent verifies its own self-modifications (run it via bash after
-//! writing an extension file) and how a human debugs a hook that "does
-//! nothing" or a permissions file that fails closed.
-//!
-//! A file is ignored for more reasons than being unparseable. It can sit at a
-//! path nothing reads, lose its name to a file in another tier, or name a tool
-//! that does not exist. Those are reported as warnings rather than errors:
-//! each is legitimate in some project, so none of them fails the run.
-
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::tools;
+use crate::config::{self, ApprovalMode, Settings};
+use crate::hooks::{self, HookEvent};
+use crate::providers::{self, WireApi};
+use crate::registry::{self, ToolKind};
+use crate::{memory, permissions, prompt, sessions, skills, templates, tools, trust};
 
 #[derive(Debug)]
-pub enum Status {
-    /// Loaded and live. Holds a short summary (name, event, rule count).
-    Ok(String),
-    /// Loads, but will not do what it looks like: a file at a path nothing
-    /// reads, a definition another tier overrides, a rule that cannot match.
-    Warn(String),
-    /// The agent loop ignores this file or fails closed on it.
-    Err(String),
-}
-
+pub enum Status { Ok(String), Warn(String), Err(String) }
 impl Status {
     pub fn summary(&self) -> &str {
-        match self {
-            Status::Ok(s) | Status::Warn(s) | Status::Err(s) => s,
-        }
+        match self { Status::Ok(s) | Status::Warn(s) | Status::Err(s) => s }
     }
-
-    /// Stable machine-readable discriminator for `--check --json`.
     pub fn as_str(&self) -> &'static str {
-        match self {
-            Status::Ok(_) => "ok",
-            Status::Warn(_) => "warn",
-            Status::Err(_) => "err",
-        }
+        match self { Status::Ok(_) => "ok", Status::Warn(_) => "warn", Status::Err(_) => "err" }
     }
 }
 
 #[derive(Debug)]
-pub struct Finding {
-    /// Surface: tool, skill, template, hook, permissions, providers, or path.
-    pub kind: &'static str,
-    pub path: PathBuf,
-    pub status: Status,
+pub struct Finding { pub kind: &'static str, pub path: PathBuf, pub status: Status }
+impl Finding {
+    fn ok(kind: &'static str, path: PathBuf, msg: impl Into<String>) -> Self {
+        Self { kind, path, status: Status::Ok(msg.into()) }
+    }
+    fn warn(kind: &'static str, path: PathBuf, msg: impl Into<String>) -> Self {
+        Self { kind, path, status: Status::Warn(msg.into()) }
+    }
+    fn err(kind: &'static str, path: PathBuf, msg: impl Into<String>) -> Self {
+        Self { kind, path, status: Status::Err(msg.into()) }
+    }
 }
 
-pub fn has_errors(findings: &[Finding]) -> bool {
-    findings.iter().any(|f| matches!(f.status, Status::Err(_)))
-}
+pub fn has_errors(findings: &[Finding]) -> bool { findings.iter().any(|f| matches!(f.status, Status::Err(_))) }
+pub fn has_warnings(findings: &[Finding]) -> bool { findings.iter().any(|f| matches!(f.status, Status::Warn(_))) }
 
-pub fn has_warnings(findings: &[Finding]) -> bool {
-    findings.iter().any(|f| matches!(f.status, Status::Warn(_)))
-}
-
-/// How a memory's ok row says its line is not in the frozen index.
 const MEMORY_NOT_INDEXED: &str = "faded from the index";
 
-/// The default `--check` text report: the findings it prints as rows, in
-/// report order, and one line counting the rest. The report is read by the
-/// agent that just wrote an extension and stays in that session's transcript,
-/// re-sent with every later request, so a row that only confirms a file
-/// loaded is counted instead of printed. A file with any warn or err row keeps
-/// all of its rows: its ok row finishes its story ("3 rules, 1 inert until
-/// approved" after the inert warning). A hook's row prints even when ok: in
-/// auto mode, where no approval receipt is printed, it is the only report of
-/// what the hook enforces (its event, and whether it gates), and a turn_end
-/// observer written as a completion gate reads as healthy everywhere else.
 pub fn default_report(findings: &[Finding]) -> (Vec<&Finding>, Option<String>) {
-    let flagged: Vec<&Path> = findings
-        .iter()
-        .filter(|f| !matches!(f.status, Status::Ok(_)))
-        .map(|f| f.path.as_path())
-        .collect();
-    let mut rows = Vec::new();
-    let mut counted: Vec<(&str, Vec<&Path>)> = Vec::new();
-    // A memory's ok row says whether its line is in the index. The count keeps
-    // the "not", so the default report still says when a note is missing from
-    // the index the agent reads.
-    let mut not_indexed = 0;
-    for finding in findings {
-        if !matches!(finding.status, Status::Ok(_))
-            || finding.kind == "hook"
-            || flagged.contains(&finding.path.as_path())
-        {
-            rows.push(finding);
+    let flagged: Vec<&Path> = findings.iter().filter(|f| !matches!(f.status, Status::Ok(_))).map(|f| f.path.as_path()).collect();
+    let (mut rows, mut counted, mut not_indexed) = (Vec::new(), Vec::<(&str, Vec<&Path>)>::new(), 0usize);
+    for f in findings {
+        if !matches!(f.status, Status::Ok(_)) || f.kind == "hook" || flagged.contains(&f.path.as_path()) {
+            rows.push(f);
             continue;
         }
-        if finding.kind == "memory" && finding.status.summary().contains(MEMORY_NOT_INDEXED) {
-            not_indexed += 1;
-        }
-        match counted.iter_mut().find(|(kind, _)| *kind == finding.kind) {
-            Some((_, paths)) if paths.contains(&finding.path.as_path()) => {}
-            Some((_, paths)) => paths.push(&finding.path),
-            None => counted.push((finding.kind, vec![&finding.path])),
+        if f.kind == "memory" && f.status.summary().contains(MEMORY_NOT_INDEXED) { not_indexed += 1; }
+        match counted.iter_mut().find(|(k, _)| *k == f.kind) {
+            Some((_, paths)) if paths.contains(&f.path.as_path()) => {}
+            Some((_, paths)) => paths.push(&f.path),
+            None => counted.push((f.kind, vec![&f.path])),
         }
     }
-    if counted.is_empty() {
-        return (rows, None);
-    }
-    let counts: Vec<String> = counted
-        .into_iter()
-        .map(|(kind, paths)| match (kind, paths.len()) {
-            ("memory", n) => {
-                let noun = if n == 1 { "memory" } else { "memories" };
-                match not_indexed {
-                    0 => format!("{n} {noun}"),
-                    k => format!("{n} {noun} ({k} not in the index)"),
-                }
-            }
-            // Surfaces named after their file: settings, providers, permissions.
-            (kind, 1) if kind.ends_with('s') => format!("1 {kind} file"),
-            (kind, n) if kind.ends_with('s') => format!("{n} {kind} files"),
-            (kind, 1) => format!("1 {kind}"),
-            (kind, n) => format!("{n} {kind}s"),
-        })
-        .collect();
+    if counted.is_empty() { return (rows, None); }
+    let counts: Vec<String> = counted.into_iter().map(|(kind, paths)| match (kind, paths.len()) {
+        ("memory", n) => {
+            let noun = if n == 1 { "memory" } else { "memories" };
+            if not_indexed == 0 { format!("{n} {noun}") } else { format!("{n} {noun} ({not_indexed} not in the index)") }
+        }
+        (k, 1) if k.ends_with('s') => format!("1 {k} file"),
+        (k, n) if k.ends_with('s') => format!("{n} {k} files"),
+        (k, 1) => format!("1 {k}"),
+        (k, n) => format!("{n} {k}s"),
+    }).collect();
     (rows, Some(format!("ok: {} (openmax --check --all lists them)", counts.join(", "))))
 }
 
-/// How the `--check` text report names `path`: relative to `root` when under
-/// it, and unchanged otherwise (outside `root`, `root` itself, or when `root`
-/// is `/`). A relative path starting with `-` gets `./` so no command reads it
-/// as an option.
 pub fn report_path(path: &Path, root: &Path) -> PathBuf {
     match path.strip_prefix(root) {
         Ok(rest) if root.parent().is_none() || rest.as_os_str().is_empty() => path.to_path_buf(),
@@ -136,250 +76,117 @@ pub fn report_path(path: &Path, root: &Path) -> PathBuf {
     }
 }
 
-/// Validate all extension files for a project (global + project dirs).
-/// Missing dirs and files contribute nothing; an empty report means an empty
-/// (and healthy) configuration.
-pub fn check(project_root: &Path, data_dir: &Path) -> Vec<Finding> {
-    check_with(project_root, data_dir, false)
-}
+pub fn check(project_root: &Path, data_dir: &Path) -> Vec<Finding> { check_with(project_root, data_dir, false) }
+pub fn check_for_report(project_root: &Path, data_dir: &Path) -> Vec<Finding> { check_with(project_root, data_dir, true) }
 
-/// The same findings for the `--check` text report: where this module writes
-/// a file's path into a message (a repair command's argument, the file that
-/// shadows this one, the script whose bytes changed), it names the file by
-/// [`report_path`]. Nothing a message quotes changes, because that can be
-/// author bytes (a manifest line in a parse error) that must read exactly as
-/// they are in the file, and a reason relayed whole from a loader (the hook
-/// loader's fail-closed summary) prints as the loader wrote it.
-pub fn check_for_report(project_root: &Path, data_dir: &Path) -> Vec<Finding> {
-    check_with(project_root, data_dir, true)
-}
-
-/// A finding plus the identity a loader would file it under, used to work out
-/// which of two files with the same identity actually wins.
 type Entry = (Finding, Option<String>);
 
-#[cfg(test)]
-pub(crate) fn check_at(project_root: &Path, data_dir: &Path) -> Vec<Finding> {
-    check(project_root, data_dir)
-}
-
 fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Finding> {
-    let shown = |path: &Path| match for_report {
-        true => report_path(path, project_root),
-        false => path.to_path_buf(),
-    };
+    let shown = |p: &Path| if for_report { report_path(p, project_root) } else { p.to_path_buf() };
     let mut findings = Vec::new();
-    let default = crate::config::load(data_dir).map(|s| s.approval_mode).unwrap_or(crate::config::ApprovalMode::Ask);
-    let mode = match crate::trust::approval_mode(data_dir, project_root, default) {
-        Ok(mode) => mode,
-        Err(reason) => {
-            findings.push(Finding { kind: "trust", path: data_dir.join("trust.json"), status: Status::Err(reason) });
-            crate::config::ApprovalMode::Ask
-        }
+    let default = config::load(data_dir).map_or(ApprovalMode::Ask, |s| s.approval_mode);
+    let mode = match trust::approval_mode(data_dir, project_root, default) {
+        Ok(m) => m,
+        Err(r) => { findings.push(Finding::err("trust", data_dir.join("trust.json"), r)); ApprovalMode::Ask }
     };
 
-    let mut tools_found: Vec<Entry> = Vec::new();
-    let mut tool_meta: Vec<(String, PathBuf)> = Vec::new();
-    // Deferred to after shadowing and the cap: a file the loader never reaches
-    // has no runtime behavior to describe. Indices into `tools_found`.
-    let mut tool_clamps: Vec<(usize, String)> = Vec::new();
-    for dir in crate::registry::external_tool_dirs(data_dir, project_root) {
+    let (mut tools_found, mut tool_meta, mut tool_clamps) = (Vec::<Entry>::new(), Vec::new(), Vec::new());
+    for dir in registry::external_tool_dirs(data_dir, project_root) {
         for path in files_with_extension(&dir, "toml") {
-            // One read per file. Every claim in this file's findings has to
-            // come from one generation of its bytes: a second read for the
-            // clamp diagnostic is an interval a rewrite can split, and the
-            // report would then describe two files that never existed at once.
-            let (source, parsed) = read_and_parse(&path, crate::registry::parse_tool_source);
             let mut id = None;
-            let status = match parsed {
-                Ok(spec) if tools::TOOL_NAMES.contains(&spec.name.as_str()) => {
-                    Status::Err(format!("'{}' shadows a built-in tool and is ignored", spec.name))
+            let status = match read_and_parse(&path, registry::parse_tool_source) {
+                Ok((_, s)) if tools::TOOL_NAMES.contains(&s.name.as_str()) => {
+                    Status::Err(format!("'{}' shadows a built-in tool and is ignored", s.name))
                 }
-                Ok(spec) => {
-                    id = Some(spec.name.clone());
-                    tool_meta.push((spec.name.clone(), path.clone()));
-                    if let Some(reason) = source.as_deref().ok().and_then(|text| {
-                        clamped_reason(
-                            text,
-                            ("timeout_secs", " seconds"),
-                            "tool",
-                            crate::registry::MIN_TIMEOUT_SECS,
-                            crate::registry::MAX_TIMEOUT_SECS,
-                        )
-                    }) {
-                        tool_clamps.push((tools_found.len(), reason));
+                Ok((text, s)) => {
+                    id = Some(s.name.clone());
+                    tool_meta.push((s.name.clone(), path.clone()));
+                    if let Some(r) = clamped_reason(&text, ("timeout_secs", " seconds"), "tool", registry::MIN_TIMEOUT_SECS, registry::MAX_TIMEOUT_SECS) {
+                        tool_clamps.push((tools_found.len(), r));
                     }
-                    if let Some(reason) = source
-                        .as_deref()
-                        .ok()
-                        .and_then(|text| tool_description_gap(text, &spec.name))
-                    {
-                        tool_clamps.push((tools_found.len(), reason));
+                    if let Some(r) = tool_description_gap(&text, &s.name) {
+                        tool_clamps.push((tools_found.len(), r));
                     }
-                    let external = match &spec.kind {
-                        crate::registry::ToolKind::External(ext) => Some(ext.clone()),
-                        crate::registry::ToolKind::Builtin => None,
+                    let missing = match &s.kind {
+                        ToolKind::External(ext) => missing_target_reason(&ext.command, &ext.args, project_root),
+                        ToolKind::Builtin => None,
                     };
-                    let missing = external
-                        .as_ref()
-                        .and_then(|ext| missing_target_reason(&ext.command, &ext.args, project_root));
                     match missing {
-                        Some((_, reason)) => Status::Warn(reason),
-                        None if mode == crate::config::ApprovalMode::Readonly && spec.mutating => {
-                            Status::Warn(format!("tool '{}' is mutating and disabled in readonly", spec.name))
-                        }
-                        None => Status::Ok(format!("tool '{}'", spec.name)),
+                        Some((_, r)) => Status::Warn(r),
+                        None if mode == ApprovalMode::Readonly && s.mutating => Status::Warn(format!("tool '{}' is mutating and disabled in readonly", s.name)),
+                        None => Status::Ok(format!("tool '{}'", s.name)),
                     }
                 }
-                Err(reason) => Status::Err(reason),
+                Err(r) => Status::Err(r),
             };
             tools_found.push((Finding { kind: "tool", path, status }, id));
         }
     }
-    // Later directories overwrite earlier ones by name, so the last file to
-    // claim a name is the live one.
     let tool_shadows = mark_shadowed(&mut tools_found, false, &shown);
-    let tool_capped = mark_beyond_cap(
-        &mut tools_found,
-        crate::registry::MAX_EXTERNAL_TOOLS,
-        &tool_shadows,
-        |_| true,
-        "tool cap",
-    );
-    // Rules and hook filters resolve against what actually loads, so the
-    // known-tool set is the entries the loader keeps: a rule naming a
-    // beyond-cap tool is as dead as one naming a typo, but a warned entry is
-    // still live - a tool whose command does not exist yet, or whose code
-    // awaits re-approval, loads all the same, so a rule naming it matches.
-    let external_names: Vec<String> = tools_found
-        .iter()
-        .filter(|(f, id)| id.is_some() && !matches!(f.status, Status::Err(_)))
-        .filter_map(|(_, id)| id.clone())
+    let tool_capped = mark_beyond_cap(&mut tools_found, registry::MAX_EXTERNAL_TOOLS, &tool_shadows, |_| true, "tool cap");
+    let known_tools: Vec<String> = tools::TOOL_NAMES.iter().map(|s| (*s).to_string())
+        .chain(tools_found.iter().filter(|(f, _)| !matches!(f.status, Status::Err(_))).filter_map(|(_, id)| id.clone()))
         .collect();
     let tool_extras = clamp_findings("tool", &tools_found, tool_clamps, &tool_shadows, &tool_capped);
     findings.extend(tools_found.into_iter().map(|(f, _)| f));
     findings.extend(tool_extras);
 
-    let mut skills_found: Vec<Entry> = Vec::new();
-    let mut skill_meta: Vec<(String, String, PathBuf)> = Vec::new();
-    // Deferred like the tool clamps, for the same reason: what the index line
-    // fails to say only matters for a skill that has an index line at all.
-    // Indices into `skills_found`.
-    let mut skill_notes: Vec<(usize, String)> = Vec::new();
-    for dir in crate::skills::skill_dirs(data_dir, project_root) {
+    let (mut skills_found, mut skill_meta, mut skill_notes) = (Vec::<Entry>::new(), Vec::new(), Vec::new());
+    for dir in skills::skill_dirs(data_dir, project_root) {
         for entry in sorted_dir_entries(&dir) {
             if entry.is_file() {
-                if entry.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
-                    continue;
+                if !entry.file_name().is_some_and(name_is_hidden) {
+                    findings.push(Finding::warn("path", entry, "a skill is a directory holding a SKILL.md, so this file is not read"));
                 }
-                findings.push(Finding {
-                    kind: "path",
-                    path: entry,
-                    status: Status::Warn(
-                        "a skill is a directory holding a SKILL.md, so this file is not read"
-                            .into(),
-                    ),
-                });
                 continue;
             }
             let path = entry.join("SKILL.md");
             if !path.is_file() {
                 if !dir_is_empty(&entry) {
-                    // Case-insensitive filesystems resolve skill.md here and
-                    // case-sensitive ones do not, so the same repo loads this
-                    // skill on one machine and silently drops it on another.
-                    let status = if let Some(found) = miscased_skill_file(&entry) {
-                        Status::Warn(format!(
-                            "no skill loads from here: SKILL.md is not spelled exactly, but {} is",
-                            found.file_name().unwrap_or_default().to_string_lossy()
-                        ))
+                    let msg = if let Some(found) = miscased_skill_file(&entry) {
+                        format!("no skill loads from here: SKILL.md is not spelled exactly, but {} is", found.file_name().unwrap_or_default().to_string_lossy())
                     } else if let Some(deep) = nested_skill_md(&entry) {
-                        // A correctly-spelled SKILL.md sits below, not at the
-                        // top. The registry joins SKILL.md one level down only,
-                        // so calling this a spelling mistake sends the author
-                        // renaming a file that is already named right.
-                        Status::Warn(format!(
-                            "no skill loads from here: a skill's SKILL.md sits at the top of its \
-                             directory, but the only one is deeper, at {}",
-                            deep.display()
-                        ))
+                        format!("no skill loads from here: a skill's SKILL.md sits at the top of its directory, but the only one is deeper, at {}", deep.display())
                     } else {
-                        Status::Warn(
-                            "no skill loads from here: SKILL.md is not spelled exactly".into(),
-                        )
+                        "no skill loads from here: SKILL.md is not spelled exactly".into()
                     };
-                    findings.push(Finding { kind: "path", path: entry, status });
+                    findings.push(Finding::warn("path", entry, msg));
                 }
                 continue;
             }
             let mut id = None;
-            // One read per file, like the tool loop: the description the spec
-            // clamps and the description the author wrote have to come from
-            // one generation of the bytes, or the report compares two files.
-            let (source, parsed) = read_and_parse(&path, crate::skills::parse_skill_source);
-            let status = match parsed {
-                Ok(s) => {
+            let status = match read_and_parse(&path, skills::parse_skill_source) {
+                Ok((text, s)) => {
                     id = Some(s.name.clone());
-                    skill_meta.push((s.name.clone(), s.description.clone(), path.clone()));
-                    if let Some(reason) = source
-                        .as_deref()
-                        .ok()
-                        .and_then(|text| skill_description_gap(text, &s.name))
-                    {
-                        skill_notes.push((skills_found.len(), reason));
-                    }
-                    // The dir listing, not the resolved path: on a
-                    // case-folding filesystem `SKILL.md` resolves to a file
-                    // spelled otherwise and the skill loads here, so the
-                    // miscase branch below - the only warning about it - can
-                    // never fire on exactly the machines where the skill
-                    // still works. It vanishes on the first case-sensitive
-                    // checkout instead.
+                    skill_meta.push((s.name.clone(), path.clone()));
+                    if let Some(r) = skill_description_gap(&text, &s.name) { skill_notes.push((skills_found.len(), r)); }
                     if let Some(found) = miscased_skill_file(&entry) {
-                        let found =
-                            found.file_name().unwrap_or_default().to_string_lossy().to_string();
-                        let exact = std::fs::read_dir(&entry)
-                            .ok()
-                            .is_some_and(|rd| rd.flatten().any(|e| e.file_name() == "SKILL.md"));
+                        let found = found.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let exact = fs::read_dir(&entry).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name() == "SKILL.md"));
                         let reason = if exact {
-                            format!(
-                                "'{}' also holds {found}, which is never read and collides with SKILL.md on a case-folding filesystem; keep exactly one",
-                                s.name
-                            )
+                            format!("'{}' also holds {found}, which is never read and collides with SKILL.md on a case-folding filesystem; keep exactly one", s.name)
                         } else {
-                            format!(
-                                "'{}' loads from {found} because this filesystem folds case; a case-sensitive checkout drops the skill silently, so rename it SKILL.md",
-                                s.name
-                            )
+                            format!("'{}' loads from {found} because this filesystem folds case; a case-sensitive checkout drops the skill silently, so rename it SKILL.md", s.name)
                         };
                         skill_notes.push((skills_found.len(), reason));
                     }
-                    if let Some(reason) = agent_skills_name_issue(&s.name) {
-                        skill_notes.push((skills_found.len(), reason));
-                    }
+                    if let Some(r) = agent_skills_name_issue(&s.name) { skill_notes.push((skills_found.len(), r)); }
                     Status::Ok(format!("skill '{}'", s.name))
                 }
-                Err(reason) => Status::Err(reason),
+                Err(r) => Status::Err(r),
             };
             skills_found.push((Finding { kind: "skill", path, status }, id));
         }
     }
     let skill_shadows = mark_shadowed(&mut skills_found, false, &shown);
-    mark_beyond_cap(&mut skills_found, crate::skills::MAX_SKILLS, &skill_shadows, |_| true, "skill cap");
-    // The index byte cap drops whole lines from the frozen prompt: a skill
-    // past it parses fine, but the model never sees its name, so nothing can
-    // ever invoke it. Reproduce the exact accounting the prompt uses, and
-    // name each dropped skill rather than let it read as healthy.
-    let indexed = crate::skills::discover(data_dir, project_root);
-    for (name, chars) in crate::prompt::skill_index_costs(project_root, &indexed) {
-        if chars > 0 {
-            continue;
-        }
-        for (f, id) in skills_found.iter_mut() {
+    mark_beyond_cap(&mut skills_found, skills::MAX_SKILLS, &skill_shadows, |_| true, "skill cap");
+    for (name, chars) in prompt::skill_index_costs(project_root, &skills::discover(data_dir, project_root)) {
+        if chars > 0 { continue; }
+        for (f, id) in &mut skills_found {
             if id.as_deref() == Some(name.as_str()) && matches!(f.status, Status::Ok(_)) {
                 f.status = Status::Warn(format!(
                     "'{name}' parses but is not in the frozen skills index: the {}-byte index budget fills before it, so the model cannot see or invoke it; shorten earlier descriptions or delete skills",
-                    crate::prompt::MAX_SKILLS_BYTES
+                    prompt::MAX_SKILLS_BYTES
                 ));
             }
         }
@@ -387,25 +194,17 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     apply_ok_notes(&mut skills_found, skill_notes);
     findings.extend(skills_found.into_iter().map(|(f, _)| f));
 
-    let mut templates_found: Vec<Entry> = Vec::new();
-    let mut template_notes: Vec<(usize, String)> = Vec::new();
-    for dir in crate::templates::template_dirs(data_dir, project_root) {
+    let (mut templates_found, mut template_notes) = (Vec::<Entry>::new(), Vec::new());
+    for dir in templates::template_dirs(data_dir, project_root) {
         for path in files_with_extension(&dir, "md") {
             let mut id = None;
-            let (source, parsed) = read_and_parse(&path, crate::templates::parse_template_source);
-            let status = match parsed {
-                Ok(t) => {
+            let status = match read_and_parse(&path, templates::parse_template_source) {
+                Ok((text, t)) => {
                     id = Some(t.name.clone());
-                    if let Some(reason) = source
-                        .as_deref()
-                        .ok()
-                        .and_then(|text| template_description_gap(text, &t.name))
-                    {
-                        template_notes.push((templates_found.len(), reason));
-                    }
+                    if let Some(r) = template_description_gap(&text, &t.name) { template_notes.push((templates_found.len(), r)); }
                     Status::Ok(format!("template /{}", t.name))
                 }
-                Err(reason) => Status::Err(reason),
+                Err(r) => Status::Err(r),
             };
             templates_found.push((Finding { kind: "template", path, status }, id));
         }
@@ -414,1262 +213,577 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     apply_ok_notes(&mut templates_found, template_notes);
     findings.extend(templates_found.into_iter().map(|(f, _)| f));
 
-    let known_tools = known_tool_names(&external_names);
-    let mut hooks_found: Vec<Entry> = Vec::new();
-    // Aligned with hooks_found: the parsed event of each Ok entry.
-    let mut hook_events: Vec<Option<&'static str>> = Vec::new();
-    let mut hook_extras: Vec<Finding> = Vec::new();
-    // Indices into `hooks_found`, emitted only for the entries that load.
-    let mut hook_clamps: Vec<(usize, String)> = Vec::new();
-    for dir in crate::hooks::hook_dirs(data_dir, project_root) {
+    let (mut hooks_found, mut hook_events, mut hook_extras, mut hook_clamps) =
+        (Vec::<Entry>::new(), Vec::<Option<&'static str>>::new(), Vec::new(), Vec::new());
+    for dir in hooks::hook_dirs(data_dir, project_root) {
         for path in files_with_extension(&dir, "toml") {
-            // Hooks resolve by file stem, and the first stem to appear claims
-            // it whether or not the file parses.
-            let id = path.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
-            // One read, for the same reason as the tool loop above.
-            let (source, parsed) = read_and_parse(&path, crate::hooks::parse_hook_source);
-            let status = match parsed {
-                Ok(h) => {
-                    if let Some(filter) = h.tool_filter.as_deref() {
-                        if let Some(reason) = unknown_tool_reason(
-                            filter,
-                            &known_tools,
-                            &path,
-                            project_root,
-                            "this hook never runs",
-                        ) {
-                            hook_extras.push(Finding {
-                                kind: "hook",
-                                path: path.clone(),
-                                status: Status::Warn(reason),
-                            });
-                        }
+            let id = path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
+            let status = match read_and_parse(&path, hooks::parse_hook_source) {
+                Ok((text, h)) => {
+                    if let Some(r) = h.tool_filter.as_deref().and_then(|f| unknown_tool_reason(f, &known_tools, &path, project_root, "this hook never runs")) {
+                        hook_extras.push(Finding::warn("hook", path.clone(), r));
                     }
-                    if let Some(mut reason) = source.as_deref().ok().and_then(|text| {
-                        clamped_reason(
-                            text,
-                            ("timeout_secs", " seconds"),
-                            "hook",
-                            crate::hooks::MIN_TIMEOUT_SECS,
-                            crate::hooks::max_timeout_secs(h.event, h.blocking),
-                        )
-                    }) {
-                        // A gate that times out blocks, so the clamp decides
-                        // when this file starts refusing calls. Asked of the
-                        // hook, not of its event: a blocking turn_end refuses
-                        // on the same terms.
+                    let max_t = hooks::max_timeout_secs(h.event, h.blocking);
+                    if let Some(mut r) = clamped_reason(&text, ("timeout_secs", " seconds"), "hook", hooks::MIN_TIMEOUT_SECS, max_t) {
                         if h.gates() {
-                            reason.push_str("; a gate that times out blocks");
-                        } else if h.event == crate::hooks::HookEvent::TurnEnd {
-                            reason.push_str(&format!("; with `blocking = true`, a completion gate may set up to {}", crate::tools::BASH_MAX_TIMEOUT_SECS));
+                            r.push_str("; a gate that times out blocks");
+                        } else if h.event == HookEvent::TurnEnd {
+                            r.push_str(&format!("; with `blocking = true`, a completion gate may set up to {}", tools::BASH_MAX_TIMEOUT_SECS));
                         }
-                        hook_clamps.push((hooks_found.len(), reason));
+                        hook_clamps.push((hooks_found.len(), r));
                     }
-                    let most = crate::hooks::MAX_TURN_END_CONTINUATIONS as u64;
-                    if let Some(reason) = source.as_deref().ok().and_then(|text| clamped_reason(text, ("max_refusals", ""), "gate's max_refusals", 1, most)) {
-                        hook_clamps.push((hooks_found.len(), reason));
+                    if let Some(r) = clamped_reason(&text, ("max_refusals", ""), "gate's max_refusals", 1, hooks::MAX_TURN_END_CONTINUATIONS as u64) {
+                        hook_clamps.push((hooks_found.len(), r));
                     }
                     hook_events.push(Some(h.event.as_str()));
                     match missing_target_reason(&h.command, &h.args, project_root) {
-                        Some((problem, reason)) => {
-                            Status::Warn(format!("{reason}; {}", problem.repair(&h.command)))
+                        Some((repair, reason)) => Status::Warn(format!("{reason}; {repair}")),
+                        None if h.event == HookEvent::TurnEnd && !h.blocking => {
+                            Status::Ok("hook on turn_end (observer: exit status is ignored; `blocking = true` gates completion)".into())
                         }
-                        None if h.event == crate::hooks::HookEvent::TurnEnd && !h.blocking => {
-                            Status::Ok(
-                                "hook on turn_end (observer: exit status is ignored; `blocking = true` gates completion)"
-                                    .to_string(),
-                            )
-                        }
-                        None => Status::Ok(format!(
-                            "hook on {}",
-                            crate::hooks::shape_name(h.event.as_str(), h.blocking)
-                        )),
+                        None => Status::Ok(format!("hook on {}", hooks::shape_name(h.event.as_str(), h.blocking))),
                     }
                 }
-                Err(reason) => {
-                    hook_events.push(None);
-                    Status::Err(reason)
-                }
+                Err(r) => { hook_events.push(None); Status::Err(r) }
             };
             hooks_found.push((Finding { kind: "hook", path, status }, id));
         }
     }
-    // First stem wins, and a shadowed file is never loaded: the runtime does
-    // not fail closed on one, so neither does this.
     let hook_shadows = mark_shadowed(&mut hooks_found, true, &shown);
-    let mut hook_capped = std::collections::HashSet::new();
-    for event in crate::hooks::HookEvent::ALL {
-        let event = event.as_str();
+    let mut hook_capped = HashSet::new();
+    for event in HookEvent::ALL {
+        let ev = event.as_str();
         hook_capped.extend(mark_beyond_cap(
-            &mut hooks_found,
-            crate::hooks::MAX_HOOKS_PER_EVENT,
-            &hook_shadows,
-            |i| hook_events.get(i).copied().flatten() == Some(event),
-            &format!("{event} hook cap"),
+            &mut hooks_found, hooks::MAX_HOOKS_PER_EVENT, &hook_shadows,
+            |i| hook_events.get(i).copied().flatten() == Some(ev), &format!("{ev} hook cap"),
         ));
     }
-    let hooks = crate::hooks::Hooks::discover_for_mode(project_root, data_dir, mode);
-    if let Some(reason) = hooks.fail_closed_reason() {
-        hook_extras.push(Finding {
-            kind: "hook",
-            path: project_root.join(".openmax/hooks"),
-            status: Status::Err(reason),
-        });
+    if let Some(r) = hooks::Hooks::discover_for_mode(project_root, data_dir, mode).fail_closed_reason() {
+        hook_extras.push(Finding::err("hook", project_root.join(".openmax/hooks"), r));
     }
-    hook_extras.extend(clamp_findings(
-        "hook",
-        &hooks_found,
-        hook_clamps,
-        &hook_shadows,
-        &hook_capped,
-    ));
+    hook_extras.extend(clamp_findings("hook", &hooks_found, hook_clamps, &hook_shadows, &hook_capped));
     findings.extend(hooks_found.into_iter().map(|(f, _)| f));
     findings.extend(hook_extras);
 
-    for path in crate::permissions::permission_files(data_dir, project_root) {
-        let Some(result) = crate::permissions::check_file_for_mode(&path, data_dir, mode) else {
-            continue;
-        };
+    for path in permissions::permission_files(data_dir, project_root) {
+        let Some(result) = permissions::check_file_for_mode(&path, data_dir, mode) else { continue };
         match result {
             Ok((rule_tools, ignored_verdict)) => {
                 for (i, tool) in rule_tools.iter().enumerate() {
-                    if let Some(reason) = unknown_tool_reason(
-                        tool,
-                        &known_tools,
-                        &path,
-                        project_root,
-                        &format!("rule {} never matches", i + 1),
-                    ) {
-                        findings.push(Finding {
-                            kind: "permissions",
-                            path: path.clone(),
-                            status: Status::Warn(reason),
-                        });
+                    if let Some(r) = unknown_tool_reason(tool, &known_tools, &path, project_root, &format!("rule {} never matches", i + 1)) {
+                        findings.push(Finding::warn("permissions", path.clone(), r));
                     }
                 }
-                let mut ignored = 0;
-                if let Some((reason, dropped)) = ignored_verdict {
-                    ignored = dropped;
-                    let reason = match for_report {
-                        true => reason
-                            .strip_prefix(&format!("{}: ", path.display()))
-                            .unwrap_or(&reason)
-                            .to_string(),
-                        false => reason,
-                    };
-                    findings.push(Finding {
-                        kind: "permissions",
-                        path: path.clone(),
-                        status: Status::Warn(reason),
-                    });
-                }
+                let ignored = match ignored_verdict {
+                    Some((reason, dropped)) => {
+                        let reason = if for_report {
+                            reason.strip_prefix(&format!("{}: ", path.display())).unwrap_or(&reason).to_string()
+                        } else { reason };
+                        findings.push(Finding::warn("permissions", path.clone(), reason));
+                        dropped
+                    }
+                    None => 0,
+                };
                 let summary = if ignored > 0 {
                     format!("{} rules, {ignored} global allow(s) ignored outside auto", rule_tools.len())
-                } else {
-                    format!("{} rules", rule_tools.len())
-                };
-                findings.push(Finding {
-                    kind: "permissions",
-                    path,
-                    status: Status::Ok(summary),
-                });
+                } else { format!("{} rules", rule_tools.len()) };
+                findings.push(Finding::ok("permissions", path, summary));
             }
-            Err(reason) => {
-                findings.push(Finding { kind: "permissions", path, status: Status::Err(reason) })
-            }
+            Err(r) => findings.push(Finding::err("permissions", path, r)),
         }
     }
 
-    let path = crate::providers::providers_path(data_dir);
-    if let Some(result) = crate::providers::check_file(&path) {
+    let path = providers::providers_path(data_dir);
+    if let Some(result) = providers::check_file(&path) {
         match result {
             Ok((n, unknown_keys)) => {
-                // A typo'd key deserializes cleanly and configures nothing,
-                // which is exactly the silence this command exists to break.
-                for reason in unknown_keys {
-                    findings.push(Finding {
-                        kind: "providers",
-                        path: path.clone(),
-                        status: Status::Warn(reason),
-                    });
-                }
-                findings.push(Finding {
-                    kind: "providers",
-                    path,
-                    status: Status::Ok(format!("{n} providers")),
-                });
+                for r in unknown_keys { findings.push(Finding::warn("providers", path.clone(), r)); }
+                findings.push(Finding::ok("providers", path, format!("{n} providers")));
             }
-            Err(reason) => {
-                findings.push(Finding { kind: "providers", path, status: Status::Err(reason) })
-            }
+            Err(r) => findings.push(Finding::err("providers", path, r)),
         }
     }
 
-    // settings.json is launch-read and fail-closed: a file that will refuse
-    // the next launch (exit 2) must be named by the one command whose job is
-    // to say what is wrong before a launch finds out. The drift receipt tells
-    // the agent to fix it; this is how the agent (or a human) confirms it did.
-    let settings_path = crate::config::settings_path(data_dir);
+    let settings_path = config::settings_path(data_dir);
     if settings_path.exists() {
-        match crate::config::load(data_dir) {
-            // A file that parses can still refuse every turn: no endpoint, no
-            // model, or no context window resolves. Say so here, where the
-            // reader is looking, rather than at the first prompt.
-            Ok(settings) => findings.push(Finding {
-                kind: "settings",
-                path: settings_path,
-                status: match crate::providers::resolve(&settings, data_dir) {
-                    Ok(endpoint) => {
-                        let entry = endpoint.provider.as_ref().and_then(|p| crate::providers::load_providers(data_dir).remove(p)).and_then(|p| p.models.into_iter().find(|m| m.id == endpoint.model)?.max_tokens);
-                        let chosen = settings.max_tokens != crate::config::Settings::default().max_tokens;
-                        let from = if chosen { "settings" } else if entry.is_some_and(|e| e <= endpoint.max_tokens) { "the model entry" } else if endpoint.chatgpt.is_some() { "the default, a local reserve on this route" } else if endpoint.wire_api == crate::providers::WireApi::ChatCompletions || entry.is_some() { "the default" } else { "" };
-                        let source = if entry.is_some() { "the model entry" } else if endpoint.reports_cuts && endpoint.reply_ceiling > 4 * crate::config::Settings::default().max_tokens { "a quarter of the window" } else { "four times the default" };
-                        let raised = if endpoint.reply_ceiling > endpoint.max_tokens { format!(", raised up to {} ({source}) while replies are cut in a row", endpoint.reply_ceiling) } else { String::new() };
-                        let row = format!("model {} via {}, {}-token window, reply limit max_tokens = {}", endpoint.model, endpoint.provider.as_deref().unwrap_or("base_url"), endpoint.context_tokens, endpoint.max_tokens);
-                        if !from.is_empty() { Status::Ok(format!("{row} from {from}{raised}; read at launch, not hot (openmax --spec settings)")) }
-                        else { Status::Warn(format!("{row}, the default{raised}: a reply longer than the limit, its reasoning included, is cut, and once the limit can grow no further, four more cuts in a row before any tool call end the turn; set max_tokens on the model's providers.json entry to its documented output maximum, the most a reply may be raised to (4096 counts as chosen only on the entry, since every settings save writes 4096 when it is unset); read at launch, not hot (openmax --spec settings)")) }
+        let status = match config::load(data_dir) {
+            Ok(settings) => match providers::resolve(&settings, data_dir) {
+                Ok(ep) => {
+                    let default_max = Settings::default().max_tokens;
+                    let entry = ep.provider.as_ref()
+                        .and_then(|p| providers::load_providers(data_dir).remove(p))
+                        .and_then(|p| p.models.into_iter().find(|m| m.id == ep.model)?.max_tokens);
+                    let from = if settings.max_tokens != default_max { "settings" }
+                        else if entry.is_some_and(|e| e <= ep.max_tokens) { "the model entry" }
+                        else if ep.chatgpt.is_some() { "the default, a local reserve on this route" }
+                        else if ep.wire_api == WireApi::ChatCompletions || entry.is_some() { "the default" }
+                        else { "" };
+                    let source = if entry.is_some() { "the model entry" }
+                        else if ep.reports_cuts && ep.reply_ceiling > 4 * default_max { "a quarter of the window" }
+                        else { "four times the default" };
+                    let raised = if ep.reply_ceiling > ep.max_tokens {
+                        format!(", raised up to {} ({source}) while replies are cut in a row", ep.reply_ceiling)
+                    } else { String::new() };
+                    let row = format!(
+                        "model {} via {}, {}-token window, reply limit max_tokens = {}",
+                        ep.model, ep.provider.as_deref().unwrap_or("base_url"), ep.context_tokens, ep.max_tokens
+                    );
+                    if !from.is_empty() {
+                        Status::Ok(format!("{row} from {from}{raised}; read at launch, not hot (openmax --spec settings)"))
+                    } else {
+                        Status::Warn(format!("{row}, the default{raised}: a reply longer than the limit, its reasoning included, is cut, and once the limit can grow no further, four more cuts in a row before any tool call end the turn; set max_tokens on the model's providers.json entry to its documented output maximum, the most a reply may be raised to (4096 counts as chosen only on the entry, since every settings save writes 4096 when it is unset); read at launch, not hot (openmax --spec settings)"))
                     }
-                    Err(reason) => Status::Warn(format!(
-                        "parses, but every turn will refuse until this resolves: {}; read at launch, not hot (openmax --spec settings)",
-                        reason.to_string().lines().next().unwrap_or_default().trim_end_matches('.')
-                    )),
-                },
-            }),
-            Err(reason) => findings.push(Finding {
-                kind: "settings",
-                path: settings_path,
-                status: Status::Err(format!(
-                    "{reason}; the next launch will refuse to start (exit 2) until this parses"
+                }
+                Err(r) => Status::Warn(format!(
+                    "parses, but every turn will refuse until this resolves: {}; read at launch, not hot (openmax --spec settings)",
+                    r.to_string().lines().next().unwrap_or_default().trim_end_matches('.')
                 )),
-            }),
-        }
+            },
+            Err(r) => Status::Err(format!("{r}; the next launch will refuse to start (exit 2) until this parses")),
+        };
+        findings.push(Finding { kind: "settings", path: settings_path, status });
     }
 
-    // A damaged session index refuses every new session and every
-    // `--continue`, in every project, until it is moved aside. Only damage
-    // is a finding: a healthy index is state, not configuration. Moving it
-    // is the whole repair (a missing index is an empty store), but only
-    // with openmax closed: a running session's entry leaves with the file.
-    // One claimed while the index was healthy keeps saving, so its later
-    // history is written but listed nowhere (invisible to `--continue`,
-    // `/resume`, and `--recall`); one claimed over the damage, or claimed
-    // again later, has its saves dropped. The target is a name not yet
-    // taken, so a second incident never overwrites the copy an earlier one
-    // moved aside. That name is only free when this prints; `-n` keeps it
-    // so when the command runs later (rerun from shell history, or copied
-    // from an older `--check`), and a skipped move leaves the index
-    // damaged, so the next `--check` names a free target again.
-    // `-n` skips without a word and exits 0, so the command checks that the
-    // index left and, when it did not, says so and exits nonzero: a silent
-    // skip, or a zero status a script checks, reads as a done repair while
-    // every session still refuses.
-    if let Some((path, reason)) = crate::sessions::index_damage(data_dir) {
+    if let Some((path, reason)) = sessions::index_damage(data_dir) {
         let mut aside = path.with_extension("json.damaged");
         let mut n = 1;
-        while std::fs::symlink_metadata(&aside).is_ok() {
+        while fs::symlink_metadata(&aside).is_ok() {
             n += 1;
             aside = path.with_extension(format!("json.damaged-{n}"));
         }
         let index = shell_quote(&path);
-        findings.push(Finding {
-            kind: "sessions",
-            status: Status::Err(format!(
-                "{reason}; close every openmax, then move it aside to start a new index: mv -n {index} {} && test ! -e {index} || {{ echo 'the index was not moved; run openmax --check again'; false; }}",
-                shell_quote(&aside)
-            )),
-            path,
-        });
+        findings.push(Finding::err(
+            "sessions", path,
+            format!("{reason}; close every openmax, then move it aside to start a new index: mv -n {index} {} && test ! -e {index} || {{ echo 'the index was not moved; run openmax --check again'; false; }}", shell_quote(&aside)),
+        ));
     }
 
     findings.extend(memory_findings(project_root));
     findings.extend(unread_paths(project_root));
     findings.extend(global_unread_paths(data_dir));
     findings.extend(hygiene_findings(project_root, data_dir, &tool_meta, &skill_meta));
-    // An untrusted project runs no session, so its rows were graded in the
-    // settings default, not the mode a grant records: said once, first.
-    let flagged = findings.iter().any(|f| !matches!(f.status, Status::Ok(_)));
-    if flagged && crate::trust::is_trusted(data_dir, project_root) == Ok(false) {
-        let reason = format!("this project is not trusted, so these rows were graded in {} mode, the settings default; `{}` trusts it in auto mode", mode.as_str(), trust_command(project_root));
-        findings.insert(0, Finding { kind: "trust", path: project_root.to_path_buf(), status: Status::Warn(reason) });
+    if findings.iter().any(|f| !matches!(f.status, Status::Ok(_))) && trust::is_trusted(data_dir, project_root) == Ok(false) {
+        findings.insert(0, Finding::warn(
+            "trust", project_root.to_path_buf(),
+            format!("this project is not trusted, so these rows were graded in {} mode, the settings default; `{}` trusts it in auto mode", mode.as_str(), trust_command(project_root)),
+        ));
     }
     findings
 }
 
-/// POSIX single-quoting for paths printed in copyable shell commands.
-pub fn shell_quote(path: &std::path::Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
-}
+pub fn shell_quote(path: &Path) -> String { format!("'{}'", path.to_string_lossy().replace('\'', "'\\''")) }
+pub fn trust_command(project: &Path) -> String { format!("cd {} && openmax --trust-project", shell_quote(project)) }
+fn name_is_hidden(name: &std::ffi::OsStr) -> bool { name.to_string_lossy().starts_with('.') }
 
-/// The printed trust grant for `project`.
-pub fn trust_command(project: &std::path::Path) -> String {
-    format!("cd {} && openmax --trust-project", shell_quote(project))
-}
-
-/// Memory files are data, not capabilities, so nothing here is an Err: a file
-/// the index ignores is a Warn naming the reason and the fix, and a live one
-/// is an Ok saying whether the index currently shows it (a Warn when it shows
-/// it clipped). The check answers the question the agent actually has after
-/// A directory entry is hidden when its name begins with a dot byte. Uses
-/// to_string_lossy, not to_str, so a name whose bytes after the dot are not
-/// valid UTF-8 is still recognized as hidden rather than treated as visible,
-/// matching the skill scan's `.DS_Store` exemption.
-fn name_is_hidden(name: &std::ffi::OsStr) -> bool {
-    name.to_string_lossy().starts_with('.')
-}
-
-/// Any `.md` file at any depth under `dir`. A memory subdirectory that holds
-/// one is notes the flat scan will never index, which is worth naming; an
-/// empty or note-free subdir is left alone as it costs nothing.
 fn dir_has_md(dir: &Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else { return false };
-    // Skip hidden entries the way the skill scan skips `.DS_Store`: a
-    // markdown file inside an editor's `.obsidian/` cache or a nested
-    // `.git` is not a memory note the author lost.
-    rd.flatten()
-        .map(|entry| entry.path())
-        .filter(|path| !path.file_name().is_some_and(name_is_hidden))
-        .any(|path| match path.is_dir() {
-            true => dir_has_md(&path),
-            false => path.extension().is_some_and(|e| e == "md"),
-        })
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    rd.flatten().map(|e| e.path()).filter(|p| !p.file_name().is_some_and(name_is_hidden))
+        .any(|p| if p.is_dir() { dir_has_md(&p) } else { p.extension().is_some_and(|e| e == "md") })
 }
 
-/// writing a memory: will a future session see this, as written?
 fn memory_findings(project_root: &Path) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let dir = project_root.join(crate::memory::MEMORY_DIR);
-    let Some((root, target)) = crate::memory::project_memory_dir(project_root) else {
-        if dir.is_dir() {
-            findings.push(Finding {
-                kind: "memory",
-                path: dir,
-                status: Status::Warn("memory directory must resolve inside the project".into()),
-            });
-        }
+    let dir = project_root.join(memory::MEMORY_DIR);
+    let Some((root, target)) = memory::project_memory_dir(project_root) else {
+        if dir.is_dir() { findings.push(Finding::warn("memory", dir, "memory directory must resolve inside the project")); }
         return findings;
     };
-    let Ok(read_dir) = std::fs::read_dir(target) else {
-        return findings;
-    };
-    let scan = crate::memory::scan(project_root, crate::memory::unix_now());
-    for entry in read_dir.flatten() {
+    let Ok(rd) = fs::read_dir(target) else { return findings };
+    let scan = memory::scan(project_root, memory::unix_now());
+    for entry in rd.flatten() {
         let path = dir.join(entry.file_name());
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-        let target = crate::memory::local_path(&root, &entry.path());
-        if let Some(target) = target.as_ref().filter(|path| path.is_dir()) {
-            // Memory is flat: the scan indexes only top-level `.md` files, so
-            // notes tucked into a subfolder are silently never read. Name that
-            // rather than pass it in a clean bill of health. A dotfile dir (a
-            // stray `.git`, an editor cache) is noise and stays skipped.
+        let target = memory::local_path(&root, &entry.path());
+        if let Some(target) = target.as_ref().filter(|p| p.is_dir()) {
             if !name.starts_with('.') && dir_has_md(target) {
-                findings.push(Finding {
-                    kind: "memory",
-                    path,
-                    status: Status::Warn(format!(
-                        "memory is flat: .md notes under {name}/ are never indexed; \
-                         move them directly into .openmax/memory/"
-                    )),
-                });
+                findings.push(Finding::warn("memory", path, format!("memory is flat: .md notes under {name}/ are never indexed; move them directly into .openmax/memory/")));
             }
             continue;
         }
-        if name.starts_with('.') {
-            continue;
-        }
+        if name.starts_with('.') { continue; }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-        let is_local_file = target.is_some_and(|path| path.is_file());
-        if let Some(memory) = scan.entries.iter().find(|e| e.name == stem && is_local_file) {
-            let visibility = if memory.in_index {
+        let is_local_file = target.is_some_and(|p| p.is_file());
+        if let Some(m) = scan.entries.iter().find(|e| e.name == stem && is_local_file) {
+            let vis = if m.in_index {
                 "indexed at the next prompt freeze (session start, /reload, or any refreeze); a running session sees it once its prefix rebuilds".to_string()
-            } else {
-                format!("{MEMORY_NOT_INDEXED} (unused; a read_file revives it)")
-            };
-            // Indexed under a first line the index had to cut is still a
-            // degraded index line: the future session it was written for reads
-            // the clip, not the sentence, so the cut is worth a warning.
-            let status = if memory.description_clipped() {
+            } else { format!("{MEMORY_NOT_INDEXED} (unused; a read_file revives it)") };
+            let status = if m.description_clipped() {
                 Status::Warn(format!(
-                    "memory '{stem}' is {visibility}, but its first line runs past the {}-char index cap: the line a future session reads is clipped there, so keep it a one-line summary and put the rest in the body",
-                    crate::memory::MAX_DESCRIPTION_CHARS
+                    "memory '{stem}' is {vis}, but its first line runs past the {}-char index cap: the line a future session reads is clipped there, so keep it a one-line summary and put the rest in the body",
+                    memory::MAX_DESCRIPTION_CHARS
                 ))
-            } else {
-                Status::Ok(format!("memory '{stem}' — {visibility}"))
-            };
+            } else { Status::Ok(format!("memory '{stem}' — {vis}")) };
             findings.push(Finding { kind: "memory", path, status });
             continue;
         }
         let reason = if path.extension().and_then(|e| e.to_str()) != Some("md") {
-            "only .md files are memories; this file is never indexed".to_string()
-        } else if !stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            || stem.is_empty()
-            || stem.len() > 64
-        {
-            "memory names are 1-64 chars of [a-z0-9-]; rename it to be indexed".to_string()
+            "only .md files are memories; this file is never indexed"
+        } else if !stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') || stem.is_empty() || stem.len() > 64 {
+            "memory names are 1-64 chars of [a-z0-9-]; rename it to be indexed"
         } else if !is_local_file {
-            "memory must resolve to a regular file inside the project".to_string()
+            "memory must resolve to a regular file inside the project"
         } else {
-            "no describable first line; give it one non-empty line to be indexed".to_string()
+            "no describable first line; give it one non-empty line to be indexed"
         };
-        findings.push(Finding { kind: "memory", path, status: Status::Warn(reason) });
+        findings.push(Finding::warn("memory", path, reason));
     }
     findings
 }
 
-/// One declared example and what running it proved. `path` is the tool file
-/// that declared it.
 #[derive(Debug)]
-pub struct ExampleVerdict {
-    pub tool: String,
-    pub path: PathBuf,
-    pub result: Result<(), String>,
-}
-
-/// Newline-separated stack of project roots whose examples are already running.
+pub struct ExampleVerdict { pub tool: String, pub path: PathBuf, pub result: Result<(), String> }
 const RUN_EXAMPLES_STACK: &str = "OPENMAX_RUN_EXAMPLES";
-
-/// Characters of a failing example's output kept in its verdict.
 const EXAMPLE_DETAIL_CHARS: usize = 2_000;
 
-/// `--check --run-examples`: prove each tool with an `[example]` actually
-/// runs, through the exact spawn path a session uses (stdin JSON, timeout,
-/// output caps) and behind the session's hooks, permissions, and approval mode.
 pub async fn run_examples(
-    project_root: &Path,
-    data_dir: &Path,
-    report: impl FnMut(&ExampleVerdict),
+    project_root: &Path, data_dir: &Path, report: impl FnMut(&ExampleVerdict),
 ) -> Result<Vec<ExampleVerdict>, String> {
     let stack = std::env::var(RUN_EXAMPLES_STACK).unwrap_or_default();
     run_examples_within(project_root, data_dir, &stack, report).await
 }
 
-/// `stack` is taken as an argument rather than read here so the recursion
-/// guard is testable without racing other tests over one process-wide var.
 async fn run_examples_within(
-    project_root: &Path,
-    data_dir: &Path,
-    stack: &str,
-    mut report: impl FnMut(&ExampleVerdict),
+    project_root: &Path, data_dir: &Path, stack: &str, mut report: impl FnMut(&ExampleVerdict),
 ) -> Result<Vec<ExampleVerdict>, String> {
-    use crate::config::ApprovalMode;
     use crate::hooks::PreToolResult;
     use crate::permissions::PermissionDecision;
-    use crate::registry::{Registry, ToolKind};
-
-    let root_key = std::fs::canonicalize(project_root)
-        .unwrap_or_else(|_| project_root.to_path_buf())
-        .display()
-        .to_string();
-    if stack.lines().any(|root| root == root_key) {
-        return Err(format!(
-            "examples for {root_key} are already running in a parent process; an example must not invoke openmax --run-examples"
-        ));
+    let root_key = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()).display().to_string();
+    if stack.lines().any(|r| r == root_key) {
+        return Err(format!("examples for {root_key} are already running in a parent process; an example must not invoke openmax --run-examples"));
     }
-    if !crate::trust::is_trusted(data_dir, project_root)? {
-        return Err(format!(
-            "project {} is not trusted; inspect it, then trust it once from a terminal with `{}`",
-            project_root.display(),
-            trust_command(project_root)
-        ));
+    if !trust::is_trusted(data_dir, project_root)? {
+        return Err(format!("project {} is not trusted; inspect it, then trust it once from a terminal with `{}`", project_root.display(), trust_command(project_root)));
     }
-    let settings = crate::config::load(data_dir)?;
-    let window = crate::providers::resolve(&settings, data_dir).ok().map(|endpoint| endpoint.context_tokens);
-    let caps = crate::tools::OutputCaps::from_settings(&settings, window);
-    let mode = crate::trust::approval_mode(data_dir, project_root, settings.approval_mode)?;
-    let hooks = crate::hooks::Hooks::discover_for_mode(project_root, data_dir, mode);
-    let permissions = crate::permissions::Permissions::discover_for_mode(project_root, data_dir, mode);
+    let settings = config::load(data_dir)?;
+    let window = providers::resolve(&settings, data_dir).ok().map(|e| e.context_tokens);
+    let caps = tools::OutputCaps::from_settings(&settings, window);
+    let mode = trust::approval_mode(data_dir, project_root, settings.approval_mode)?;
+    let hooks = hooks::Hooks::discover_for_mode(project_root, data_dir, mode);
+    let perms = permissions::Permissions::discover_for_mode(project_root, data_dir, mode);
     let agent_spawned = std::env::var_os("OPENMAX_SESSION").is_some();
-
-    let registry = Registry::build(data_dir, project_root);
+    let registry = registry::Registry::build(data_dir, project_root);
     let cancel = std::sync::Arc::new(crate::state::CancelToken::default());
     watch_cancel_signals(cancel.clone());
     let outer = std::env::var_os(RUN_EXAMPLES_STACK);
-    std::env::set_var(
-        RUN_EXAMPLES_STACK,
-        match stack.is_empty() {
-            true => root_key,
-            false => format!("{stack}\n{root_key}"),
-        },
-    );
-
+    std::env::set_var(RUN_EXAMPLES_STACK, if stack.is_empty() { root_key } else { format!("{stack}\n{root_key}") });
     let mut results = Vec::new();
     for spec in &registry.tools {
         let ToolKind::External(ext) = &spec.kind else { continue };
         let Some(example) = &ext.example else { continue };
-        let gate_err: Option<String> = match hooks
-            .pre_tool_use("check", &spec.name, &example.args, project_root, &cancel)
-            .await
-        {
+        let gate_err = match hooks.pre_tool_use("check", &spec.name, &example.args, project_root, &cancel).await {
             PreToolResult::Block { reason } => Some(format!("blocked by pre_tool_use: {reason}")),
             PreToolResult::Cancelled => Some("cancelled".into()),
-            PreToolResult::Allow => match permissions.evaluate(&spec.name, &example.args) {
+            PreToolResult::Allow => match perms.evaluate(&spec.name, &example.args) {
                 PermissionDecision::Deny { reason } => Some(reason),
-                PermissionDecision::Ask if mode != ApprovalMode::Auto => Some(
-                    "permission rule requires human approval of this tool; examples cannot prompt (change the rule to effect = \"allow\" to run it unattended)"
-                        .into(),
-                ),
-                PermissionDecision::Allow | PermissionDecision::Default | PermissionDecision::Ask => {
-                    if spec.mutating {
-                        match mode {
-                            ApprovalMode::Readonly => {
-                                Some("approval_mode is readonly; mutating tools are disabled".into())
-                            }
-                            ApprovalMode::Ask if agent_spawned => Some(
-                                "approval_mode is ask and this process was started from an agent session; ask the user to run openmax --check --run-examples"
-                                    .into(),
-                            ),
-                            ApprovalMode::Ask | ApprovalMode::Auto => None,
-                        }
-                    } else {
-                        None
-                    }
+                PermissionDecision::Ask if mode != ApprovalMode::Auto => {
+                    Some("permission rule requires human approval of this tool; examples cannot prompt (change the rule to effect = \"allow\" to run it unattended)".into())
                 }
+                _ if spec.mutating && mode == ApprovalMode::Readonly => Some("approval_mode is readonly; mutating tools are disabled".into()),
+                _ if spec.mutating && mode == ApprovalMode::Ask && agent_spawned => {
+                    Some("approval_mode is ask and this process was started from an agent session; ask the user to run openmax --check --run-examples".into())
+                }
+                _ => None,
             },
         };
         let result = match gate_err {
             Some(reason) => Err(reason),
-            None => {
-                let outcome = registry
-                    .execute(&spec.name, &example.args, data_dir, project_root, caps, cancel.clone())
-                    .await;
-                example_verdict(&outcome, example)
-            }
+            None => example_verdict(&registry.execute(&spec.name, &example.args, data_dir, project_root, caps, cancel.clone()).await, example),
         };
-        let verdict = ExampleVerdict {
-            tool: spec.name.clone(),
-            path: ext.source_path.clone(),
-            result,
-        };
+        let verdict = ExampleVerdict { tool: spec.name.clone(), path: ext.source_path.clone(), result };
         report(&verdict);
         results.push(verdict);
-        if cancel.is_cancelled() {
-            break;
-        }
+        if cancel.is_cancelled() { break; }
     }
     match outer {
-        Some(value) => std::env::set_var(RUN_EXAMPLES_STACK, value),
+        Some(v) => std::env::set_var(RUN_EXAMPLES_STACK, v),
         None => std::env::remove_var(RUN_EXAMPLES_STACK),
     }
     Ok(results)
 }
 
-fn example_verdict(
-    outcome: &crate::tools::ToolOutcome,
-    example: &crate::registry::ToolExample,
-) -> Result<(), String> {
-    if !outcome.ok {
-        return Err(format!("example run failed; got:\n{}", detail(&outcome.output)));
-    }
-    let Some(pattern) = &example.expect_regex else {
-        return Ok(());
-    };
-    // Tool parsing rejects a pattern that does not parse; one that parses can
-    // still be past the compiler's size limit, and is named as that, not as
-    // a mismatch. The match sees the output trimmed the same way `detail`
-    // prints it: `$` is end of text, so against raw output `^[0-9]+$` never
-    // matches `echo 63`, and the verdict would print `63` as the output it
-    // rejected.
-    let re = regex::Regex::new(pattern)
-        .map_err(|e| crate::text::one_line(&format!("example.expect_regex does not compile: {e}")))?;
-    if re.is_match(outcome.output.trim_end()) {
-        return Ok(());
-    }
-    Err(format!(
-        "want expect_regex {pattern:?}, got:\n{}",
-        detail(&outcome.output)
-    ))
+fn example_verdict(outcome: &tools::ToolOutcome, example: &registry::ToolExample) -> Result<(), String> {
+    if !outcome.ok { return Err(format!("example run failed; got:\n{}", detail(&outcome.output))); }
+    let Some(pat) = &example.expect_regex else { return Ok(()) };
+    let re = regex::Regex::new(pat).map_err(|e| crate::text::one_line(&format!("example.expect_regex does not compile: {e}")))?;
+    if re.is_match(outcome.output.trim_end()) { Ok(()) } else { Err(format!("want expect_regex {pat:?}, got:\n{}", detail(&outcome.output))) }
 }
-
-/// The tail of a failing example's output, indented under its verdict line.
-/// A nonzero exit renders as `exit code N` followed by the output, so a
-/// first-line summary is structurally guaranteed to drop the diagnostic.
 fn detail(output: &str) -> String {
     let text = output.trim_end();
-    if text.is_empty() {
-        return "        (no output)".to_string();
-    }
-    let start = text
-        .char_indices()
-        .rev()
-        .take(EXAMPLE_DETAIL_CHARS)
-        .last()
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let mut lines = Vec::new();
-    if start > 0 {
-        lines.push("        ...".to_string());
-    }
-    lines.extend(text[start..].lines().map(|line| format!("        {line}")));
+    if text.is_empty() { return "        (no output)".into(); }
+    let start = text.char_indices().rev().take(EXAMPLE_DETAIL_CHARS).last().map_or(0, |(i, _)| i);
+    let mut lines = if start > 0 { vec!["        ...".into()] } else { Vec::new() };
+    lines.extend(text[start..].lines().map(|l| format!("        {l}")));
     lines.join("\n")
 }
 
-/// A signal killing the checker must not orphan the example's process tree:
-/// `kill_on_drop` never runs when the parent dies from a signal, and every
-/// child is in its own process group. Cancelling instead routes the kill
-/// through the normal termination path, which signals the whole group.
 #[cfg(unix)]
 fn watch_cancel_signals(cancel: std::sync::Arc<crate::state::CancelToken>) {
     use tokio::signal::unix::{signal, SignalKind};
-    let (Ok(mut interrupt), Ok(mut terminate)) =
-        (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
-    else {
-        return;
-    };
+    let (Ok(mut interrupt), Ok(mut terminate)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) else { return };
     tokio::spawn(async move {
         let mut fired = false;
         loop {
-            tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-            }
-            if fired {
-                // The operator insisting: stop waiting for the group to die,
-                // but kill it on the way out, since exit runs no destructor.
-                crate::execution::kill_process_groups();
-                std::process::exit(130);
-            }
+            tokio::select! { _ = interrupt.recv() => {} _ = terminate.recv() => {} }
+            if fired { crate::execution::kill_process_groups(); std::process::exit(130); }
             fired = true;
             cancel.cancel();
         }
     });
 }
-
 #[cfg(not(unix))]
 fn watch_cancel_signals(_: std::sync::Arc<crate::state::CancelToken>) {}
 
-/// Skill-library hygiene: extensions the usage record says are pure prompt
-/// tax. Warnings only - the agent (or human) judges and deletes; nothing is
-/// pruned automatically.
-fn hygiene_findings(
-    project_root: &Path,
-    data_dir: &Path,
-    tools: &[(String, PathBuf)],
-    skills: &[(String, String, PathBuf)],
-) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    /// Enough recorded calls to judge non-use as signal rather than youth.
+fn hygiene_findings(project_root: &Path, data_dir: &Path, tools: &[(String, PathBuf)], skills: &[(String, PathBuf)]) -> Vec<Finding> {
     const MIN_SIGNAL_CALLS: u64 = 50;
-    if let Ok(usage) = crate::sessions::load_extension_usage(data_dir, project_root) {
-        if usage.total_calls >= MIN_SIGNAL_CALLS {
-            for (name, path) in tools {
-                if usage.tools.get(name).map(|e| e.calls).unwrap_or(0) == 0 {
-                    findings.push(Finding {
-                        kind: "tool",
-                        path: path.clone(),
-                        status: Status::Warn(format!(
-                            "'{name}' was never called across {} recorded calls; its schema is pure prompt tax - consider deleting it",
-                            usage.total_calls
-                        )),
-                    });
-                }
-            }
-            for (name, _, path) in skills {
-                if usage.skills.get(name).map(|e| e.calls).unwrap_or(0) == 0 {
-                    findings.push(Finding {
-                        kind: "skill",
-                        path: path.clone(),
-                        status: Status::Warn(format!(
-                            "'{name}' was never read across {} recorded calls; consider deleting or merging it",
-                            usage.total_calls
-                        )),
-                    });
-                }
+    let Ok(usage) = sessions::load_extension_usage(data_dir, project_root) else { return Vec::new() };
+    if usage.total_calls < MIN_SIGNAL_CALLS { return Vec::new(); }
+    let mut findings = Vec::new();
+    for (kind, entries, map, verb, tail) in [
+        ("tool", tools, &usage.tools, "called", "; its schema is pure prompt tax - consider deleting it"),
+        ("skill", skills, &usage.skills, "read", "; consider deleting or merging it"),
+    ] {
+        for (name, path) in entries {
+            if map.get(name).map_or(0, |e| e.calls) == 0 {
+                findings.push(Finding::warn(kind, path.clone(), format!("'{name}' was never {verb} across {} recorded calls{tail}", usage.total_calls)));
             }
         }
     }
     findings
 }
 
-/// Every tool name this project can actually call: the built-ins plus every
-/// external tool that parsed, in either tier.
-fn known_tool_names(external: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = tools::TOOL_NAMES.iter().map(|s| s.to_string()).collect();
-    names.extend(external.iter().cloned());
-    names
+fn unknown_tool_reason(tool: &str, known: &[String], path: &Path, project_root: &Path, consequence: &str) -> Option<String> {
+    if !path.starts_with(project_root) || known.iter().any(|k| k == tool) { return None; }
+    let hint = known.iter().find(|k| near(k, tool)).map_or(String::new(), |k| format!(", did you mean '{k}'"));
+    Some(format!("no tool named '{tool}' exists in this project, so {consequence}{hint}"))
 }
 
-/// Why a `tool` field naming `tool` will never match, if it will not.
-///
-/// Rules are matched by exact name, so a typo is silent: a deny that never
-/// fires reads exactly like a deny that never had to. Only project files are
-/// checked. A global file is shared across projects and may legitimately name
-/// a tool defined in a different one, and a project file may legitimately name
-/// a tool the agent has not written yet, which is why this warns.
-fn unknown_tool_reason(
-    tool: &str,
-    known: &[String],
-    path: &Path,
-    project_root: &Path,
-    consequence: &str,
-) -> Option<String> {
-    if !path.starts_with(project_root) || known.iter().any(|k| k == tool) {
-        return None;
-    }
-    let hint = known
-        .iter()
-        .find(|k| near(k, tool))
-        .map(|k| format!(", did you mean '{k}'"))
-        .unwrap_or_default();
-    Some(format!(
-        "no tool named '{tool}' exists in this project, so {consequence}{hint}"
-    ))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CommandProblem {
-    Absent,
-    NotExecutable,
-    NotOnPath,
-}
-
-impl CommandProblem {
-    fn repair(self, command: &str) -> String {
-        match self {
-            Self::Absent => "create it".into(),
-            Self::NotExecutable => format!("run `chmod +x {}`", shell_quote(Path::new(command.trim()))),
-            Self::NotOnPath => "install it".into(),
-        }
-    }
-}
-
-/// Why `command` will not spawn from this checkout, if it will not. A path
-/// (contains '/') resolves against the project root, exactly as the runtime
-/// spawns it; a bare name resolves on PATH. This warns rather than errors:
-/// check-time and run-time environments legitimately differ (CI without the
-/// tool installed, a script the agent writes next).
-pub(crate) fn missing_command_reason(
-    command: &str,
-    project_root: &Path,
-) -> Option<(CommandProblem, String)> {
+pub(crate) fn missing_command_reason(command: &str, project_root: &Path) -> Option<(String, String)> {
     let command = command.trim();
-    if command.is_empty() {
-        return None; // the parser already errors on this
-    }
+    if command.is_empty() { return None; }
     if command.contains('/') {
-        let path = if Path::new(command).is_absolute() {
-            PathBuf::from(command)
-        } else {
-            project_root.join(command)
-        };
+        let path = if Path::new(command).is_absolute() { PathBuf::from(command) } else { project_root.join(command) };
         if !path.is_file() {
-            return Some((
-                CommandProblem::Absent,
-                format!("command '{command}' does not exist from the project root"),
-            ));
+            return Some(("create it".into(), format!("command '{command}' does not exist from the project root")));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let executable = std::fs::metadata(&path)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false);
-            if !executable {
-                return Some((
-                    CommandProblem::NotExecutable,
-                    format!("command '{command}' exists but is not executable"),
-                ));
+            if !fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
+                return Some((format!("run `chmod +x {}`", shell_quote(Path::new(command))), format!("command '{command}' exists but is not executable")));
             }
         }
         return None;
     }
-    let found = std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| dir.join(command).is_file())
-    });
-    (!found).then(|| {
-        (
-            CommandProblem::NotOnPath,
-            format!("command '{command}' is not on PATH"),
-        )
-    })
+    let found = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(command).is_file()));
+    (!found).then(|| ("install it".into(), format!("command '{command}' is not on PATH")))
 }
-
-fn missing_target_reason(command: &str, args: &[String], project_root: &Path) -> Option<(CommandProblem, String)> {
-    missing_command_reason(command, project_root)
-        .or_else(|| missing_script_reason(command, args, project_root))
+fn missing_target_reason(command: &str, args: &[String], project_root: &Path) -> Option<(String, String)> {
+    missing_command_reason(command, project_root).or_else(|| {
+        let script = hooks::missing_interpreter_script(command, args, project_root)?;
+        Some(("create it".into(), format!("command '{}' runs '{script}', which does not exist from the project root", command.trim())))
+    })
 }
 
 fn apply_ok_notes(entries: &mut [Entry], notes: Vec<(usize, String)>) {
-    for (i, reason) in notes {
-        if matches!(entries[i].0.status, Status::Ok(_)) {
-            entries[i].0.status = Status::Warn(reason);
-        }
+    for (i, r) in notes {
+        if matches!(entries[i].0.status, Status::Ok(_)) { entries[i].0.status = Status::Warn(r); }
     }
 }
-
-fn missing_script_reason(
-    command: &str,
-    args: &[String],
-    project_root: &Path,
-) -> Option<(CommandProblem, String)> {
-    let script = crate::hooks::missing_interpreter_script(command, args, project_root)?;
-    Some((
-        CommandProblem::Absent,
-        format!(
-            "command '{}' runs '{script}', which does not exist from the project root",
-            command.trim()
-        ),
-    ))
+fn clamp_findings(kind: &'static str, entries: &[Entry], clamps: Vec<(usize, String)>, shadowed: &HashSet<usize>, capped: &HashSet<usize>) -> Vec<Finding> {
+    clamps.into_iter().filter(|(i, _)| !shadowed.contains(i) && !capped.contains(i))
+        .map(|(i, r)| Finding::warn(kind, entries[i].0.path.clone(), r)).collect()
 }
-
-/// The clamp warnings for the entries that survived shadowing and the cap. A
-/// file the loader never reaches describes no runtime behavior: it is reported
-/// as shadowed or capped, and a second line about a timeout it will never
-/// serve would read as if it ran.
-fn clamp_findings(
-    kind: &'static str,
-    entries: &[Entry],
-    clamps: Vec<(usize, String)>,
-    shadowed: &std::collections::HashSet<usize>,
-    capped: &std::collections::HashSet<usize>,
-) -> Vec<Finding> {
-    clamps
-        .into_iter()
-        .filter(|(i, _)| !shadowed.contains(i) && !capped.contains(i))
-        .map(|(i, reason)| Finding {
-            kind,
-            path: entries[i].0.path.clone(),
-            status: Status::Warn(reason),
-        })
-        .collect()
-}
-
-/// Why the `key` value this file asks for is not the one it gets, if it is
-/// not. Both loaders clamp out-of-range values and say nothing, which for a
-/// gate is a policy change rather than a detail: a gate that times out blocks,
-/// so an author who wrote 600 is enforcing a 60-second budget. Takes the bytes
-/// the caller already parsed, never a path: the parsed spec carries only the
-/// clamped number, and reading the file again to recover the written one would
-/// let a rewrite between the two reads produce a report of two generations.
 fn clamped_reason(text: &str, (key, unit): (&str, &str), what: &str, min: u64, max: u64) -> Option<String> {
-    let written = toml::from_str::<toml::Value>(text)
-        .ok()?
-        .as_table()?
-        .get(key)?
-        .as_integer()?;
-    // A value outside i64, or below zero, never parses into the spec at all,
-    // so anything reaching here is a number the loader accepted and clamped.
-    let effective = written.clamp(min as i64, max as i64);
-    (written != effective).then(|| {
-        format!(
-            "{key} = {written} is outside the documented {min}..{max} range, so this {what} is clamped to {effective}{unit}, not {written}"
-        )
-    })
+    let written = toml::from_str::<toml::Value>(text).ok()?.as_table()?.get(key)?.as_integer()?;
+    let eff = written.clamp(min as i64, max as i64);
+    (written != eff).then(|| format!("{key} = {written} is outside the documented {min}..{max} range, so this {what} is clamped to {eff}{unit}, not {written}"))
 }
 
-/// What a skill's line in the frozen index will not say. The description is
-/// the only text of a skill that ever reaches the model, so a skill without
-/// one is indexed under a bare name that cannot say when to use it, and one
-/// written past the cap is cut there, usually losing the "when" at the end.
-/// Both load, and neither is visible in the file, which is why `--check` has
-/// to say it. Takes the bytes the caller already parsed, for the same reason
-/// the timeout clamp does.
-/// Why the description this tool wrote is not the one the schema shows, when
-/// it is not. Same contract as `skill_description_gap`: the schema line is
-/// the model's only knowledge of an external tool, and both the clamp and an
-/// empty string decide silently what that line can say.
+fn desc_cap(written: &str, cap: usize, prefix: &str, field: &str, where_: &str, tail: &str) -> Option<String> {
+    let chars = written.chars().count();
+    (chars > cap).then(|| format!("'{prefix}' has a {chars}-char `{field}`, past the {cap}-char cap: {where_} shows the first {cap} chars and cuts the rest{tail}"))
+}
 fn tool_description_gap(text: &str, name: &str) -> Option<String> {
-    let written = crate::registry::raw_description(text)?;
-    if written.trim().is_empty() {
-        return Some(format!(
-            "'{name}' has an empty `description`: the schema line is the model's only knowledge of this tool, and it says nothing"
-        ));
+    let w = registry::raw_description(text)?;
+    if w.trim().is_empty() {
+        return Some(format!("'{name}' has an empty `description`: the schema line is the model's only knowledge of this tool, and it says nothing"));
     }
-    let cap = crate::registry::MAX_EXTERNAL_DESC_CHARS;
-    let chars = written.chars().count();
-    (chars > cap).then(|| {
-        format!(
-            "'{name}' has a {chars}-char `description`, past the {cap}-char cap: the schema shows the first {cap} chars and cuts the rest, so whatever the tail says never reaches the model"
-        )
-    })
+    desc_cap(&w, registry::MAX_EXTERNAL_DESC_CHARS, name, "description", "the schema", ", so whatever the tail says never reaches the model")
 }
-
-/// The same gap for a template's popup line. An absent description is legal
-/// here - the human invoking /name already knows what they installed - so
-/// only the silent clamp is worth a line.
 fn template_description_gap(text: &str, name: &str) -> Option<String> {
-    let written = crate::templates::raw_description(text)?;
-    let cap = crate::templates::MAX_TEMPLATE_DESC_CHARS;
-    let chars = written.chars().count();
-    (chars > cap).then(|| {
-        format!(
-            "'/{name}' has a {chars}-char `description:`, past the {cap}-char cap: the completion popup shows the first {cap} chars and cuts the rest"
-        )
-    })
+    let w = templates::raw_description(text)?;
+    desc_cap(&w, templates::MAX_TEMPLATE_DESC_CHARS, &format!("/{name}"), "description:", "the completion popup", "")
 }
-
 fn skill_description_gap(text: &str, name: &str) -> Option<String> {
-    let written = crate::skills::raw_description(text);
-    if written.as_deref().is_none_or(|w| w.trim().is_empty()) {
-        // A key that is present but empty (a bare `description:`, or a
-        // `>`/`|` block header with nothing indented under it) reads the
-        // same to the index as no key at all, and is named as what it is.
-        let how = if written.is_some() { "an empty" } else { "no" };
-        return Some(format!(
-            "'{name}' has {how} `description:`, so its line in the frozen skills index is a bare name: the index line cannot say when to use it, and the model has nothing else to go on"
-        ));
+    let w = skills::raw_description(text);
+    if w.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        let how = if w.is_some() { "an empty" } else { "no" };
+        return Some(format!("'{name}' has {how} `description:`, so its line in the frozen skills index is a bare name: the index line cannot say when to use it, and the model has nothing else to go on"));
     }
-    let written = written.unwrap_or_default();
-    let cap = crate::skills::MAX_SKILL_DESC_CHARS;
-    let chars = written.chars().count();
-    (chars > cap).then(|| {
-        format!(
-            "'{name}' has a {chars}-char `description:`, past the {cap}-char cap: the frozen skills index shows the first {cap} chars and cuts the rest, so whatever the tail says (often the \"when\") never reaches the model"
-        )
-    })
+    desc_cap(&w.unwrap_or_default(), skills::MAX_SKILL_DESC_CHARS, name, "description:", "the frozen skills index", ", so whatever the tail says (often the \"when\") never reaches the model")
 }
 
-/// Mark files a loader never reaches because another file claims the same
-/// identity. `first_wins` mirrors the loader: hooks keep the first file to
-/// claim a stem, while tools, skills, and templates let a later directory
-/// overwrite an earlier one. Both orders resolve to the project tier, since
-/// each surface lists its directories so the project file is the winner.
-/// Returns the shadowed indices: the loader deduplicates before it caps, so
-/// the cap ranking below needs to know which entries never held a slot.
-fn mark_shadowed(
-    entries: &mut [Entry],
-    first_wins: bool,
-    shown: &dyn Fn(&Path) -> PathBuf,
-) -> std::collections::HashSet<usize> {
-    let mut winner: HashMap<String, usize> = HashMap::new();
+fn mark_shadowed(entries: &mut [Entry], first_wins: bool, shown: &dyn Fn(&Path) -> PathBuf) -> HashSet<usize> {
+    let mut winner = HashMap::new();
     for (i, (_, id)) in entries.iter().enumerate() {
         let Some(id) = id else { continue };
-        if first_wins && winner.contains_key(id) {
-            continue;
-        }
+        if first_wins && winner.contains_key(id) { continue; }
         winner.insert(id.clone(), i);
     }
-    let shadowed: Vec<(usize, String, PathBuf)> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (_, id))| {
-            let id = id.as_ref()?;
-            let w = *winner.get(id)?;
-            (w != i).then(|| (i, id.clone(), entries[w].0.path.clone()))
-        })
-        .collect();
-    let mut indices = std::collections::HashSet::new();
-    for (i, id, winner_path) in shadowed {
+    let shadowed: Vec<_> = entries.iter().enumerate().filter_map(|(i, (_, id))| {
+        let id = id.as_ref()?;
+        let w = *winner.get(id)?;
+        (w != i).then(|| (i, id.clone(), entries[w].0.path.clone()))
+    }).collect();
+    let mut indices = HashSet::new();
+    for (i, id, wpath) in shadowed {
         indices.insert(i);
         let kind = entries[i].0.kind;
-        entries[i].0.status = Status::Warn(format!(
-            "shadowed by {}, where {kind} '{id}' resolves",
-            shown(&winner_path).display()
-        ));
+        entries[i].0.status = Status::Warn(format!("shadowed by {}, where {kind} '{id}' resolves", shown(&wpath).display()));
     }
     indices
 }
-
-/// Mark entries the loader's cap drops. The loader counts every parsed,
-/// deduplicated definition against its cap - a tool whose command is missing
-/// still occupies a slot - so the ranking is the parsed winners whatever
-/// their status, and it reproduces exactly which files never load. `shadowed`
-/// excludes the entries deduplication already dropped; `in_scope` restricts
-/// the ranking further (hooks cap per event, and only parsed files hold an
-/// event); `what` names the cap in the message. Returns the indices it marked,
-/// because nothing else --check says about a file that never loads is true.
 fn mark_beyond_cap(
-    entries: &mut [Entry],
-    cap: usize,
-    shadowed: &std::collections::HashSet<usize>,
-    in_scope: impl Fn(usize) -> bool,
-    what: &str,
-) -> std::collections::HashSet<usize> {
-    let mut live: Vec<(String, usize)> = entries
-        .iter()
-        .enumerate()
-        .filter(|(i, (_, id))| id.is_some() && !shadowed.contains(i) && in_scope(*i))
-        .map(|(i, (_, id))| (id.clone().unwrap(), i))
+    entries: &mut [Entry], cap: usize, shadowed: &HashSet<usize>, in_scope: impl Fn(usize) -> bool, what: &str,
+) -> HashSet<usize> {
+    let mut live: Vec<_> = entries.iter().enumerate()
+        .filter(|(i, _)| !shadowed.contains(i) && in_scope(*i))
+        .filter_map(|(i, (_, id))| id.clone().map(|id| (id, i)))
         .collect();
     live.sort();
-    let mut marked = std::collections::HashSet::new();
+    let mut marked = HashSet::new();
     for (id, i) in live.into_iter().skip(cap) {
         marked.insert(i);
-        entries[i].0.status = Status::Err(format!(
-            "'{id}' is beyond the {cap}-file {what} and never loads: consolidate or delete files"
-        ));
+        entries[i].0.status = Status::Err(format!("'{id}' is beyond the {cap}-file {what} and never loads: consolidate or delete files"));
     }
     marked
 }
 
-/// Directories the project tier is actually read from, as (parent, child).
-/// `memory` is the lone singular name here; its four siblings are plural, so
-/// the natural miswrite is the plural `memories`, which `near` cannot reach
-/// (see `is_regular_plural`).
-const PROJECT_DIRS: &[(&str, &str)] = &[
-    (".openmax", "tools"),
-    (".openmax", "hooks"),
-    (".openmax", "memory"),
-    (".agents", "skills"),
-    (".agents", "prompts"),
-];
-
-/// Files that legitimately sit directly under a project config directory.
-const LOOSE_FILES: &[(&str, &str)] = &[(".openmax", "permissions.toml")];
-
-/// The global tier is flat: every surface sits directly under the data dir
-/// (`~/.openmax/{tools,hooks,skills,prompts}`), with no `.openmax`/`.agents`
-/// split and no memory tier. The data dir also holds legitimate non-extension
-/// files and dirs (settings.json, ledger/, sessions/), so the global net flags
-/// only a near-miss of these names or a wrong-extension file inside one, never
-/// a loose file.
+const PROJECT_DIRS: &[(&str, &str)] = &[(".openmax", "tools"), (".openmax", "hooks"), (".openmax", "memory"), (".agents", "skills"), (".agents", "prompts")];
 const GLOBAL_DIRS: &[&str] = &["tools", "hooks", "skills", "prompts"];
-
-/// Config-shaped extensions that suggest a file was meant to be read. Scripts
-/// are deliberately absent: a tool TOML normally sits beside the program it
-/// runs, and flagging that would be noise.
 const CONFIG_EXTENSIONS: &[&str] = &["yaml", "yml", "json", "ini", "cfg", "conf", "txt"];
 
-/// Extension files sitting where nothing reads them.
+fn wrong_ext_for(dir: &Path, child: &str, dir_label: &str) -> Vec<Finding> {
+    let Some(want) = (match child { "tools" | "hooks" => Some("toml"), "prompts" => Some("md"), _ => None }) else { return Vec::new() };
+    sorted_dir_entries(dir).into_iter()
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e != want && (CONFIG_EXTENSIONS.contains(&e) || e == "toml" || near(e, want))))
+        .map(|path| Finding::warn("path", path, format!("not read; {dir_label} is read as .{want} only")))
+        .collect()
+}
+
 fn unread_paths(project_root: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
-    for parent_name in [".openmax", ".agents"] {
-        for path in sorted_dir_entries(&project_root.join(parent_name)) {
+    for parent in [".openmax", ".agents"] {
+        for path in sorted_dir_entries(&project_root.join(parent)) {
             let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
             let name = name.as_str();
-            let canonical = PROJECT_DIRS.iter().any(|(p, c)| *p == parent_name && *c == name);
             if path.is_file() {
-                if !LOOSE_FILES.iter().any(|(p, f)| *p == parent_name && *f == name)
-                    && path.extension().is_some_and(|e| e == "toml" || e == "md")
-                {
-                    out.push(Finding {
-                        kind: "path",
-                        path,
-                        status: Status::Warn(format!(
-                            "nothing reads files directly in {parent_name}/; \
-                             run openmax --spec tools (or skills, prompts, hooks, \
-                             permissions, memory) for where each surface lives"
-                        )),
-                    });
+                if (parent, name) != (".openmax", "permissions.toml") && path.extension().is_some_and(|e| e == "toml" || e == "md") {
+                    out.push(Finding::warn("path", path, format!("nothing reads files directly in {parent}/; run openmax --spec tools (or skills, prompts, hooks, permissions, memory) for where each surface lives")));
                 }
-                continue;
-            }
-            if canonical {
-                if let Some(want) = expected_surface_ext(name) {
-                    out.extend(wrong_extension_in(&path, want, &format!("{parent_name}/{name}/")));
+            } else if PROJECT_DIRS.contains(&(parent, name)) {
+                out.extend(wrong_ext_for(&path, name, &format!("{parent}/{name}/")));
+            } else if !dir_is_empty(&path) {
+                if let Some((other, _)) = PROJECT_DIRS.iter().find(|(p, c)| *c == name && *p != parent) {
+                    out.push(Finding::warn("path", path, format!("not read; {name} live in {other}/{name}/")));
+                } else if let Some((_, c)) = PROJECT_DIRS.iter().find(|(p, c)| *p == parent && (near(c, name) || is_regular_plural(c, name))) {
+                    out.push(Finding::warn("path", path, format!("not read; did you mean {parent}/{c}/")));
                 }
-                continue;
-            }
-            if dir_is_empty(&path) { continue; }
-            if let Some((other, _)) = PROJECT_DIRS.iter().find(|(p, c)| *c == name && *p != parent_name) {
-                out.push(Finding { kind: "path", path, status: Status::Warn(format!("not read; {name} live in {other}/{name}/")) });
-            } else if let Some((_, c)) = PROJECT_DIRS
-                .iter()
-                .find(|(p, c)| *p == parent_name && (near(c, name) || is_regular_plural(c, name)))
-            {
-                out.push(Finding { kind: "path", path, status: Status::Warn(format!("not read; did you mean {parent_name}/{c}/")) });
             }
         }
     }
     out
 }
 
-fn expected_surface_ext(child: &str) -> Option<&'static str> {
-    match child {
-        "tools" | "hooks" => Some("toml"),
-        "prompts" => Some("md"),
-        _ => None,
-    }
-}
-
-/// Files in a read directory whose extension is a config format other than `want` or a near-miss.
-fn wrong_extension_in(dir: &Path, want: &str, dir_label: &str) -> Vec<Finding> {
-    sorted_dir_entries(dir)
-        .into_iter()
-        .filter(|p| p.is_file())
-        .filter(|p| {
-            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                e != want && (CONFIG_EXTENSIONS.contains(&e) || e == "toml" || near(e, want))
-            })
-        })
-        .map(|path| Finding {
-            kind: "path",
-            path,
-            status: Status::Warn(format!("not read; {dir_label} is read as .{want} only")),
-        })
-        .collect()
-}
-
-/// Global-tier version of `unread_paths`: flags near-miss surface dirs and wrong-extension files.
 fn global_unread_paths(data_dir: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
     for path in sorted_dir_entries(data_dir) {
         if !path.is_dir() { continue; }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if let Some(canon) = GLOBAL_DIRS.iter().find(|c| **c == name) {
-            if let Some(want) = expected_surface_ext(canon) {
-                out.extend(wrong_extension_in(&path, want, &format!("the global {canon}/")));
+        if let Some(&canon) = GLOBAL_DIRS.iter().find(|&&c| c == name) {
+            out.extend(wrong_ext_for(&path, canon, &format!("the global {canon}/")));
+        } else if !dir_is_empty(&path) {
+            if let Some(canon) = GLOBAL_DIRS.iter().find(|c| near(c, name)) {
+                out.push(Finding::warn("path", path, format!("not read; did you mean the global {canon}/")));
             }
-            continue;
-        }
-        if dir_is_empty(&path) { continue; }
-        if let Some(canon) = GLOBAL_DIRS.iter().find(|c| near(c, name)) {
-            out.push(Finding {
-                kind: "path",
-                path,
-                status: Status::Warn(format!("not read; did you mean the global {canon}/")),
-            });
         }
     }
     out
 }
 
-/// How a skill's frontmatter `name` departs from the Agent Skills naming rules
-/// (agentskills.io/specification: 1 to 64 characters, lowercase letters,
-/// digits, and hyphens only, no leading or trailing hyphen, no consecutive
-/// hyphens). Open Max indexes by the frontmatter name and loads the skill
-/// regardless; a standard skills consumer will not load a name that breaks
-/// these, so a violation is worth a portability advisory. The spec's
-/// name-matches-parent-directory rule is deliberately NOT checked: Open Max
-/// indexes by the frontmatter name by design, so name != dir is a first-class
-/// shape here (its own fixtures use it), and warning on it would fight the
-/// documented model rather than flag a portability defect.
 fn agent_skills_name_issue(name: &str) -> Option<String> {
-    let mut issues: Vec<&str> = Vec::new();
     let len = name.chars().count();
-    if len == 0 || len > 64 {
-        issues.push("must be 1 to 64 characters");
-    }
-    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-        issues.push("may hold only lowercase letters, digits, and hyphens");
-    }
-    if name.starts_with('-') || name.ends_with('-') {
-        issues.push("must not start or end with a hyphen");
-    }
-    if name.contains("--") {
-        issues.push("must not contain consecutive hyphens");
-    }
-    if issues.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "skill name '{name}' is not a portable Agent Skills name ({}); Open Max loads it, \
-         but a standard skills consumer will not",
+    let issues: Vec<&str> = [
+        (len == 0 || len > 64, "must be 1 to 64 characters"),
+        (!name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'), "may hold only lowercase letters, digits, and hyphens"),
+        (name.starts_with('-') || name.ends_with('-'), "must not start or end with a hyphen"),
+        (name.contains("--"), "must not contain consecutive hyphens"),
+    ].into_iter().filter_map(|(bad, msg)| bad.then_some(msg)).collect();
+    (!issues.is_empty()).then(|| format!(
+        "skill name '{name}' is not a portable Agent Skills name ({}); Open Max loads it, but a standard skills consumer will not",
         issues.join("; ")
     ))
 }
 
-/// A SKILL.md that only differs by case, which no filesystem guarantees to
-/// resolve the same way.
 fn miscased_skill_file(dir: &Path) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    rd.flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n != "SKILL.md" && n.eq_ignore_ascii_case("SKILL.md"))
-        })
+    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n != "SKILL.md" && n.eq_ignore_ascii_case("SKILL.md"))
+    })
 }
-
-fn dir_is_empty(dir: &Path) -> bool {
-    std::fs::read_dir(dir).map(|mut rd| rd.next().is_none()).unwrap_or(true)
-}
-
-/// A correctly-spelled `SKILL.md` nested below `dir` (the caller has already
-/// ruled out one at the top). The registry joins `SKILL.md` exactly one level
-/// under the skills root, so a deeper one is a skill placed a level too far
-/// down, not a misspelling. The path is returned relative to `dir` for the
-/// message, and dot-prefixed entries are skipped so an editor cache never
-/// stands in for the real file.
+fn dir_is_empty(dir: &Path) -> bool { fs::read_dir(dir).map_or(true, |mut rd| rd.next().is_none()) }
 fn nested_skill_md(dir: &Path) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    for entry in rd.flatten() {
+    for entry in fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.starts_with('.') {
-            continue;
-        }
+        if name.starts_with('.') { continue; }
         if path.is_dir() {
-            if let Some(found) = nested_skill_md(&path) {
-                return Some(PathBuf::from(name).join(found));
-            }
-        } else if name == "SKILL.md" {
-            return Some(PathBuf::from(name));
-        }
+            if let Some(found) = nested_skill_md(&path) { return Some(PathBuf::from(name).join(found)); }
+        } else if name == "SKILL.md" { return Some(PathBuf::from(name)); }
     }
     None
 }
 
-/// One edit apart, counting an adjacent swap as one edit: a dropped plural, a
-/// doubled letter, a single mistyped or transposed character. Shared with the
-/// providers validator, which suggests near-miss keys the same way.
 pub(crate) fn near(a: &str, b: &str) -> bool {
-    if a == b {
-        return false;
-    }
+    if a == b { return false; }
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let (long, short) = if a.len() >= b.len() { (&a, &b) } else { (&b, &a) };
-    if long.len() - short.len() > 1 {
-        return false;
-    }
+    if long.len() - short.len() > 1 { return false; }
     let (mut i, mut j, mut edited) = (0, 0, false);
     while i < long.len() && j < short.len() {
-        if long[i] == short[j] {
-            i += 1;
-            j += 1;
-            continue;
-        }
-        if edited {
-            return false;
-        }
+        if long[i] == short[j] { i += 1; j += 1; continue; }
+        if edited { return false; }
         edited = true;
         if long.len() == short.len() {
-            if i + 1 < long.len() && long[i] == short[j + 1] && long[i + 1] == short[j] {
-                i += 2;
-                j += 2;
-                continue;
-            }
-            i += 1;
-            j += 1;
-        } else {
-            i += 1;
-        }
+            let step = if i + 1 < long.len() && long[i] == short[j + 1] && long[i + 1] == short[j] { 2 } else { 1 };
+            i += step; j += step;
+        } else { i += 1; }
     }
     true
 }
-
-/// Is `candidate` the regular English plural of the singular directory name
-/// `singular`? `near` already pairs a singular canonical dir with a simple
-/// `+s` plural, because that is one trailing edit (tools/tool). It cannot
-/// bridge `y -> ies`, which is three edits, so a `memory` dir written
-/// `memories` (the plural its four sibling surfaces all use) would otherwise
-/// slip through with no diagnostic. This names that one class of miswrite.
 fn is_regular_plural(singular: &str, candidate: &str) -> bool {
     let plural = match singular.strip_suffix('y') {
-        // English pluralizes `y` to `ies` only after a consonant (memory ->
-        // memories, not day -> daies); every other `y` word just takes `s`.
         Some(stem) if stem.ends_with(|c: char| !"aeiou".contains(c)) => format!("{stem}ies"),
-        _ if singular.ends_with(['s', 'x', 'z']) || singular.ends_with("ch") || singular.ends_with("sh") => {
-            format!("{singular}es")
-        }
+        _ if singular.ends_with(['s', 'x', 'z']) || singular.ends_with("ch") || singular.ends_with("sh") => format!("{singular}es"),
         _ => format!("{singular}s"),
     };
     candidate == plural
 }
-
-/// A manifest's text and what `parse` made of it, from one read: an
-/// unreadable file parses as an error naming why.
-fn read_and_parse<T>(path: &Path, parse: fn(&Path, &str) -> Result<T, String>) -> (std::io::Result<String>, Result<T, String>) {
-    let source = std::fs::read_to_string(path);
-    let parsed = match &source {
-        Ok(text) => parse(path, text),
-        Err(e) => Err(format!("unreadable: {e}")),
-    };
-    (source, parsed)
+fn read_and_parse<T>(path: &Path, parse: fn(&Path, &str) -> Result<T, String>) -> Result<(String, T), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    parse(path, &text).map(|v| (text, v))
 }
-
 fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     paths.sort();
     paths
 }
-
 fn files_with_extension(dir: &Path, ext: &str) -> Vec<PathBuf> {
-    sorted_dir_entries(dir)
-        .into_iter()
-        .filter(|p| p.extension().is_some_and(|e| e == ext) && p.is_file())
-        .collect()
+    sorted_dir_entries(dir).into_iter().filter(|p| p.extension().is_some_and(|e| e == ext) && p.is_file()).collect()
 }
+
+#[cfg(test)]
+pub(crate) fn check_at(project_root: &Path, data_dir: &Path) -> Vec<Finding> { check(project_root, data_dir) }
 
 #[cfg(test)]
 mod tests {

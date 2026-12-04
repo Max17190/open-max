@@ -1,388 +1,183 @@
-//! Project memory: `.openmax/memory/<name>.md`, one durable fact per file,
-//! written by the agent with the file tools it already has.
-//!
-//! The harness ranks memories for a bounded prompt index using recency and
-//! frequency of observed file-tool access. Old entries leave the index but
-//! stay on disk for search. Content, writing, and deletion belong to the
-//! user and agent: missing access events do not establish that a fact is
-//! obsolete, and the log does not observe bash, grep, or external tools.
-//!
-//! Activation is ACT-R's base-level learning rule, the rational-analysis fit
-//! to human forgetting (Anderson & Schooler 1991): each past access at age
-//! `t` hours contributes `t^-0.5`, and activation is the log of the sum, so
-//! recency and frequency trade off in one number and one use of an old memory
-//! revives it. Activation only ranks, though; the index gates on the age of
-//! the most recent use, because the power-law sum lets `n` accesses outlast a
-//! single-access activation floor for `n^2` floor-ages, and a fact leaned on
-//! hourly for a week would otherwise spend decades in the index. Events come
-//! from the file's mtime plus an append-only access log the turn loop feeds
-//! (reads and writes of memory paths by the file tools). Everything is
-//! computed lazily at scan time from timestamps; there is no background
-//! process to schedule or crash.
-
+use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-/// Project-relative home of memory files; global memories deliberately do not
-/// exist (a fact useful across projects belongs in the project that proves it).
+pub use crate::sessions::unix_now;
+
 pub const MEMORY_DIR: &str = ".openmax/memory";
-/// The access log lives beside the memories it scores, agent-inspectable like
-/// everything else: `grep` it to see what you actually recall.
 const ACCESS_LOG: &str = ".access.jsonl";
-
-/// Index budget in the frozen prompt. Skills pay ~3000 bytes for capability
-/// discovery; memory pays half that for fact discovery, and the bodies load
-/// on demand via read_file.
 pub const MAX_MEMORY_BYTES: usize = 1_500;
-/// One line per memory: past this the first line is a summary, not an essay.
 pub(crate) const MAX_DESCRIPTION_CHARS: usize = 160;
-/// Names are slugs so index lines, log lines, and paths stay unambiguous.
 const MAX_NAME_CHARS: usize = 64;
-
-/// A memory whose most recent use is older than this many days drops out of
-/// the index: still on disk, still greppable, no longer spending prompt
-/// bytes. This is an index policy, not an estimate of a fact's useful life.
 pub const INDEX_FLOOR_DAYS: f64 = 21.0;
-
-/// ACT-R base-level activation: `ln(sum(t_hours^-d))` with d = 0.5. Ages are
-/// clamped to one hour so a just-written memory contributes exactly 1.0 and
-/// the power law starts after the first hour, not at a division by zero.
+// ACT-R base-level learning decay exponent.
 const DECAY_EXPONENT: f64 = 0.5;
 
 fn activation(ages_hours: &[f64]) -> f64 {
-    let sum: f64 = ages_hours.iter().map(|t| t.max(1.0).powf(-DECAY_EXPONENT)).sum();
-    sum.ln()
+    ages_hours.iter().map(|t| t.max(1.0).powf(-DECAY_EXPONENT)).sum::<f64>().ln()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AccessRecord {
     pub name: String,
     pub ts: u64,
-    /// `read` | `write`; legacy `gc` records delimit earlier file lifetimes.
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
-
 #[derive(Clone, Debug)]
 pub struct MemoryEntry {
     pub name: String,
     pub description: String,
-    /// Project-relative path, as the index line shows it.
     pub path: String,
     pub activation: f64,
-    /// Age in hours of the most recent event; the index floor gates on this,
-    /// not on activation, so frequency raises rank, never index lifespan.
     pub last_event_hours: u64,
-    /// Reads and writes of this file the access log holds, so a viewer can
-    /// say how often it was used without reading the log again.
     pub uses: usize,
-    /// True when the entry made it into the injected index.
     pub in_index: bool,
 }
-
 impl MemoryEntry {
-    /// True when the first line was longer than the index cap, so the line a
-    /// future session reads is a cut of what the author wrote. Read off the
-    /// description the scan already built (past the cap it is exactly the cap
-    /// plus the ellipsis), never a second read of the file.
-    pub fn description_clipped(&self) -> bool {
-        self.description.chars().count() > MAX_DESCRIPTION_CHARS
-    }
+    pub fn description_clipped(&self) -> bool { self.description.chars().count() > MAX_DESCRIPTION_CHARS }
 }
-
 #[derive(Clone, Debug, Default)]
-pub struct MemoryScan {
-    /// Every valid memory on disk, strongest first.
-    pub entries: Vec<MemoryEntry>,
-    /// Valid memories the index excluded (faded or over the byte budget).
-    pub omitted: usize,
-}
+pub struct MemoryScan { pub entries: Vec<MemoryEntry>, pub omitted: usize }
 
-fn memory_dir(project_root: &Path) -> PathBuf {
-    project_root.join(MEMORY_DIR)
-}
-
-/// The canonical project and memory roots. A symlinked store may live
-/// anywhere inside the project.
 pub(crate) fn project_memory_dir(project_root: &Path) -> Option<(PathBuf, PathBuf)> {
-    let dir = memory_dir(project_root).canonicalize().ok()?;
-    let root = project_root.canonicalize().ok()?;
+    let (dir, root) = (project_root.join(MEMORY_DIR).canonicalize().ok()?, project_root.canonicalize().ok()?);
     dir.starts_with(&root).then_some((root, dir))
 }
-
-/// Resolve a memory entry as the file tools would: its target must stay
-/// inside the canonical project root.
 pub(crate) fn local_path(root: &Path, path: &Path) -> Option<PathBuf> {
     let target = path.canonicalize().ok()?;
-    // Canonicalization can strip a trailing slash required by a symlink target.
     (target.starts_with(root) && (path == target || path.metadata().is_ok())).then_some(target)
 }
-
-pub use crate::sessions::unix_now;
-
 fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_NAME_CHARS
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    !name.is_empty() && name.len() <= MAX_NAME_CHARS && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
-
-/// First non-empty line, leading markdown heading markers stripped, truncated
-/// on a char boundary. The description is the memory's entire cost in future
-/// prompts, so it is held to one line no matter what the body does.
 fn description_of(text: &str) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    // The first line is author-controlled body text, and `str::lines` splits
-    // only on `\n`: an interior carriage return, escape, or line separator
-    // would otherwise ride the memory index line (one per fact) in the frozen
-    // prompt and the receipt. Flatten it to one line, then strip a leading
-    // markdown heading marker.
-    let line = crate::text::one_line(line);
+    let line = crate::text::one_line(text.lines().map(str::trim).find(|l| !l.is_empty())?);
     let line = line.trim_start_matches('#').trim();
-    if line.is_empty() {
-        return None;
-    }
+    if line.is_empty() { return None; }
     let mut out: String = line.chars().take(MAX_DESCRIPTION_CHARS).collect();
-    if line.chars().count() > MAX_DESCRIPTION_CHARS {
-        out.push('…');
-    }
+    if line.chars().count() > MAX_DESCRIPTION_CHARS { out.push('…'); }
     Some(out)
 }
 
-/// Append access events, one line each, deduplicated by (name, kind) within
-/// the call. Best-effort: memory scoring must never fail a turn.
 pub fn record_accesses(project_root: &Path, events: &[(String, String)]) {
-    if events.is_empty() {
-        return;
-    }
-    if !memory_dir(project_root).is_dir() {
-        return;
-    }
-    let ts = unix_now();
-    let mut lines = String::new();
-    let mut seen: Vec<(&str, &str)> = Vec::new();
+    if events.is_empty() || !project_root.join(MEMORY_DIR).is_dir() { return; }
+    let (ts, mut lines, mut seen) = (unix_now(), String::new(), Vec::new());
     for (name, kind) in events {
-        if !valid_name(name) || seen.iter().any(|(n, k)| n == name && k == kind) {
-            continue;
-        }
+        if !valid_name(name) || seen.iter().any(|&(n, k)| n == name && k == kind) { continue; }
         seen.push((name, kind));
-        let record =
-            AccessRecord { name: name.clone(), ts, kind: kind.clone(), sha256: None, description: None };
-        if let Ok(line) = serde_json::to_string(&record) {
-            lines.push_str(&line);
-            lines.push('\n');
-        }
+        let rec = AccessRecord { name: name.clone(), ts, kind: kind.clone(), sha256: None, description: None };
+        if let Ok(line) = serde_json::to_string(&rec) { lines.push_str(&line); lines.push('\n'); }
     }
-    if lines.is_empty() {
-        return;
-    }
-    let Ok(path) = crate::tools::resolve(project_root, &format!("{MEMORY_DIR}/{ACCESS_LOG}")) else {
-        return;
-    };
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    if lines.is_empty() { return; }
+    let Ok(path) = crate::tools::resolve(project_root, &format!("{MEMORY_DIR}/{ACCESS_LOG}")) else { return };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let Ok(mut file) = options.open(path) else { return };
-    if file.metadata().is_ok_and(|meta| meta.is_file()) {
-        let _ = file.write_all(lines.as_bytes());
-    }
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(path) else { return };
+    if file.metadata().is_ok_and(|m| m.is_file()) { let _ = file.write_all(lines.as_bytes()); }
 }
 
-/// The file tools' view of a call against the memory directory, for the turn
-/// loop: `read_file` of a memory path is a recall, `write_file`/`edit_file`
-/// is a reinforcement. Paths are matched the way the tools resolve them -
-/// `subdir/../.openmax/memory/x.md` and an absolute path inside the project
-/// are the same access - or an actively used memory would starve and fade.
 pub fn access_of(tool: &str, path: &str, project_root: &Path) -> Option<(String, String)> {
-    let kind = match tool {
-        "read_file" => "read",
-        "write_file" | "edit_file" => "write",
-        _ => return None,
-    };
+    let kind = match tool { "read_file" => "read", "write_file" | "edit_file" => "write", _ => return None };
     let normalized = normalize(path, project_root)?;
     let name = normalized.strip_prefix(".openmax/memory/")?.strip_suffix(".md")?;
-    if !valid_name(name) {
-        return None;
-    }
-    Some((name.to_string(), kind.to_string()))
+    valid_name(name).then(|| (name.into(), kind.into()))
 }
-
-/// Lexically resolve `.`/`..` and strip an absolute project prefix, without
-/// touching the filesystem: the dispatcher classifies calls after the tool
-/// already ran, it never re-resolves them. A path that walks above its root
-/// is not a memory access (the tools reject it anyway).
 fn normalize(path: &str, project_root: &Path) -> Option<String> {
     let p = Path::new(path);
-    let rel = p.strip_prefix(project_root).unwrap_or(p);
-    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
-    for comp in rel.components() {
+    let mut parts = Vec::new();
+    for comp in p.strip_prefix(project_root).unwrap_or(p).components() {
         match comp {
             std::path::Component::Normal(s) => parts.push(s),
-            std::path::Component::ParentDir => {
-                parts.pop()?;
-            }
+            std::path::Component::ParentDir => { parts.pop()?; }
             std::path::Component::CurDir => {}
             _ => return None,
         }
     }
-    let joined: PathBuf = parts.iter().collect();
-    joined.to_str().map(str::to_string)
+    parts.iter().collect::<PathBuf>().to_str().map(str::to_string)
 }
-
 fn load_log(path: &Path) -> Vec<AccessRecord> {
-    let Ok((mut file, _)) = crate::tools::open_regular(path) else {
-        return Vec::new();
-    };
+    let Ok((mut file, _)) = crate::tools::open_regular(path) else { return Vec::new() };
     let mut text = String::new();
-    if file.read_to_string(&mut text).is_err() {
-        return Vec::new();
-    }
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+    if file.read_to_string(&mut text).is_err() { return Vec::new(); }
+    text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// Score one memory file into an index entry from ALREADY-READ content, or
-/// None if it has no describable first line.
-fn entry_from(
-    name: &str,
-    text: &str,
-    mtime: Option<std::time::SystemTime>,
-    log: &[AccessRecord],
-    now: u64,
-) -> Option<MemoryEntry> {
-    // A file with no describable first line is skipped, not guessed at:
-    // openmax --check names it and the fix (write a first line).
+fn entry_from(name: &str, text: &str, mtime: Option<std::time::SystemTime>, log: &[AccessRecord], now: u64) -> Option<MemoryEntry> {
     let description = description_of(text)?;
-    // One physical act, one event: a write_file produces both an mtime and a
-    // logged write at the same instant, and summing them would add a permanent
-    // ln(2) of activation, outranking every honest single-event peer. Ages
-    // bucket to whole hours (matching the one-hour clamp in `activation`), and
-    // buckets deduplicate.
-    let mut hour_buckets: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    if let Some(mtime) = mtime {
-        let ts = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(now);
-        hour_buckets.insert((now.saturating_sub(ts) / 3600).max(1));
+    let mut buckets = BTreeSet::new();
+    if let Some(m) = mtime {
+        let ts = m.duration_since(UNIX_EPOCH).map_or(now, |d| d.as_secs());
+        buckets.insert((now.saturating_sub(ts) / 3600).max(1));
     }
-    // A gc tombstone is a horizon: a name reused after deletion starts fresh
-    // instead of inheriting the dead namesake's access history.
+    // `gc` tombstone delimits earlier lifetimes of a reused name.
     let horizon = log.iter().filter(|r| r.name == name && r.kind == "gc").map(|r| r.ts).max();
     let mut uses = 0;
-    for record in
-        log.iter().filter(|r| r.name == name && r.kind != "gc" && horizon.is_none_or(|h| r.ts > h))
-    {
-        hour_buckets.insert((now.saturating_sub(record.ts) / 3600).max(1));
+    for r in log.iter().filter(|r| r.name == name && r.kind != "gc" && horizon.is_none_or(|h| r.ts > h)) {
+        buckets.insert((now.saturating_sub(r.ts) / 3600).max(1));
         uses += 1;
     }
-    if hour_buckets.is_empty() {
-        hour_buckets.insert(1);
-    }
-    let last_event_hours = hour_buckets.first().copied().unwrap_or(1);
-    let ages: Vec<f64> = hour_buckets.into_iter().map(|h| h as f64).collect();
+    if buckets.is_empty() { buckets.insert(1); }
+    let last_event_hours = buckets.first().copied().unwrap_or(1);
+    let ages: Vec<f64> = buckets.into_iter().map(|h| h as f64).collect();
     Some(MemoryEntry {
-        name: name.to_string(),
-        description,
-        path: format!("{MEMORY_DIR}/{name}.md"),
-        activation: activation(&ages),
-        last_event_hours,
-        uses,
-        in_index: false,
+        name: name.into(), description, path: format!("{MEMORY_DIR}/{name}.md"),
+        activation: activation(&ages), last_event_hours, uses, in_index: false,
     })
 }
 
-/// Rank entries strongest-first and greedily fill the index under the byte
-/// budget, evicting the weakest surfaced entries until the lines plus the
-/// omission trailer fit the cap.
 fn fill_index(mut entries: Vec<MemoryEntry>) -> MemoryScan {
-    entries.sort_by(|a, b| {
-        b.activation.partial_cmp(&a.activation).unwrap_or(std::cmp::Ordering::Equal).then(a.name.cmp(&b.name))
-    });
-    // Entries unused past the floor age are never eligible, however high their
-    // activation ranks them.
-    let index_floor_hours = INDEX_FLOOR_DAYS * 24.0;
-    let mut spent = 0usize;
-    let mut omitted = 0usize;
-    for entry in entries.iter_mut() {
-        let line = index_line(entry);
-        if entry.last_event_hours as f64 <= index_floor_hours
-            && spent + line.len() <= MAX_MEMORY_BYTES
-        {
+    entries.sort_by(|a, b| b.activation.partial_cmp(&a.activation).unwrap_or(std::cmp::Ordering::Equal).then(a.name.cmp(&b.name)));
+    let floor_hours = INDEX_FLOOR_DAYS * 24.0;
+    let (mut spent, mut omitted) = (0usize, 0usize);
+    for entry in &mut entries {
+        let len = index_line(entry).len();
+        if entry.last_event_hours as f64 <= floor_hours && spent + len <= MAX_MEMORY_BYTES {
             entry.in_index = true;
-            spent += line.len();
-        } else {
-            omitted += 1;
-        }
+            spent += len;
+        } else { omitted += 1; }
     }
-    // The omission trailer spends the same budget the lines do: evict the
-    // weakest surfaced entries until lines plus trailer fit the cap, so the
-    // documented budget is what the prompt actually pays.
     while omitted > 0 && spent + trailer_line(omitted).len() > MAX_MEMORY_BYTES {
         let Some(last_in) = entries.iter_mut().rev().find(|e| e.in_index) else { break };
-        let line_len = index_line(last_in).len();
         last_in.in_index = false;
-        spent -= line_len;
+        spent -= index_line(last_in).len();
         omitted += 1;
     }
     MemoryScan { entries, omitted }
 }
 
-/// Scan the project memory directory, strongest entries first. Read each
-/// file and its timestamp together so the index and receipt agree.
 pub fn scan(project_root: &Path, now: u64) -> MemoryScan {
     #[cfg(test)]
     scan_test::wait(project_root);
-
-    let Some((root, dir)) = project_memory_dir(project_root) else {
-        return MemoryScan::default();
-    };
-    let Ok(read_dir) = std::fs::read_dir(&dir) else {
-        return MemoryScan::default();
-    };
-    let log = local_path(&root, &dir.join(ACCESS_LOG)).map(|path| load_log(&path)).unwrap_or_default();
-    let mut entries: Vec<MemoryEntry> = Vec::new();
-    for dirent in read_dir.flatten() {
+    let Some((root, dir)) = project_memory_dir(project_root) else { return MemoryScan::default() };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return MemoryScan::default() };
+    let log = local_path(&root, &dir.join(ACCESS_LOG)).map(|p| load_log(&p)).unwrap_or_default();
+    let mut entries = Vec::new();
+    for dirent in rd.flatten() {
         let path = dirent.path();
         let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-        if path.extension().and_then(|e| e.to_str()) != Some("md") || !valid_name(name) {
-            continue;
-        }
+        if path.extension().and_then(|e| e.to_str()) != Some("md") || !valid_name(name) { continue; }
         let Some(target) = local_path(&root, &path) else { continue };
         let Some((bytes, mtime)) = read_coherent(&target) else { continue };
         let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-        if let Some(entry) = entry_from(name, text, mtime, &log, now) {
-            entries.push(entry);
-        }
+        if let Some(entry) = entry_from(name, text, mtime, &log, now) { entries.push(entry); }
     }
     fill_index(entries)
 }
 
-/// One read of the memory directory producing the frozen index section and
-/// the receipt identities from the SAME selection. The index is the
-/// describable, unfaded, in-budget subset of the valid-named `.md` files.
-/// Memory is not in the extension fingerprint: every freeze reads it, but a
-/// memory write never causes one.
-pub struct MemoryFreeze {
-    pub section: IndexSection,
-    pub identities: Vec<(String, u64)>,
-    /// (name, index line, indexed) for every valid memory the scan read,
-    /// strongest first, so a session can tell a memory that changed from one
-    /// that only moved in or out of the index.
-    pub lines: Vec<(String, String, bool)>,
-}
+pub struct MemoryFreeze { pub section: IndexSection, pub identities: Vec<(String, u64)>, pub lines: Vec<(String, String, bool)> }
+pub type IndexSection = Option<(String, Vec<(String, usize)>)>;
 
-/// Read a memory file's bytes and its mtime as ONE coherent generation. An
-/// in-place write to the inode can replace the bytes between reading the mtime
-/// and the body (either order), pairing one generation's content with
-/// another's timestamp. Read mtime, then bytes, then mtime again; if it moved,
-/// the file changed mid-read - retry so the pair always matches.
-/// Skip entries that are still changing after eight attempts.
+// Retry while mtime shifts mid-read so content and mtime come from one generation.
 fn read_coherent(path: &Path) -> Option<(Vec<u8>, Option<std::time::SystemTime>)> {
     for _ in 0..8 {
         let (mut file, meta) = crate::tools::open_regular(path).ok()?;
@@ -390,74 +185,39 @@ fn read_coherent(path: &Path) -> Option<(Vec<u8>, Option<std::time::SystemTime>)
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
         let after = file.metadata().and_then(|m| m.modified()).ok();
-        if before == after {
-            return Some((bytes, after));
-        }
+        if before == after { return Some((bytes, after)); }
     }
-    // The file is being rewritten faster than it can be read coherently
-    // (pathological sub-read churn): SKIP it this freeze rather than return an
-    // incoherent body/mtime pair. It re-enters the index on the next freeze
-    // once writes settle.
     None
 }
-
 pub fn freeze_snapshot(project_root: &Path, now: u64) -> MemoryFreeze {
     let scan = scan(project_root, now);
     let (section, identities) = section_and_identities(&scan);
     let lines = scan.entries.iter().map(|e| (e.name.clone(), index_line(e), e.in_index)).collect();
     MemoryFreeze { section, identities, lines }
 }
+fn trailer_line(omitted: usize) -> String { format!("… {omitted} more (ls {MEMORY_DIR})\n") }
+fn index_line(entry: &MemoryEntry) -> String { format!("- {}: {} — {}\n", entry.name, entry.description, entry.path) }
 
-fn trailer_line(omitted: usize) -> String {
-    format!("… {omitted} more (ls {MEMORY_DIR})\n")
-}
-
-fn index_line(entry: &MemoryEntry) -> String {
-    format!("- {}: {} — {}\n", entry.name, entry.description, entry.path)
-}
-
-/// One scan producing BOTH the rendered index section (for the frozen prompt)
-/// AND the receipt identities (for the refreeze receipt), so the two can
-/// never disagree - a memory changed between two separate scans could make
-/// the receipt claim a fact live that the next prompt then omits.
-/// (rendered index section, per-name byte breakdown) or None when empty.
-pub type IndexSection = Option<(String, Vec<(String, usize)>)>;
-
-/// The rendered index section and receipt identities for a completed scan.
-/// Shared by `index_and_identities` (fresh scan) and `freeze_snapshot`
-/// (one coherent read per file) so both outputs describe the same selection.
 fn section_and_identities(scan: &MemoryScan) -> (IndexSection, Vec<(String, u64)>) {
-    use std::hash::{Hash, Hasher};
-    let shown: Vec<&MemoryEntry> = scan.entries.iter().filter(|e| e.in_index).collect();
-    let identities: Vec<(String, u64)> = shown
-        .iter()
-        .map(|e| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            index_line(e).hash(&mut h);
-            (e.name.clone(), h.finish())
-        })
-        .collect();
-    let section = if shown.is_empty() {
-        None
-    } else {
-        let mut out = String::new();
-        let mut breakdown = Vec::new();
-        for entry in &shown {
-            let line = index_line(entry);
-            breakdown.push((entry.name.clone(), line.len()));
-            out.push_str(&line);
-        }
-        if scan.omitted > 0 {
-            out.push_str(&trailer_line(scan.omitted));
-        }
-        Some((out, breakdown))
-    };
-    (section, identities)
+    let (mut out, mut breakdown, mut identities) = (String::new(), Vec::new(), Vec::new());
+    for entry in scan.entries.iter().filter(|e| e.in_index) {
+        let line = index_line(entry);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        line.hash(&mut h);
+        identities.push((entry.name.clone(), h.finish()));
+        breakdown.push((entry.name.clone(), line.len()));
+        out.push_str(&line);
+    }
+    if identities.is_empty() { return (None, identities); }
+    if scan.omitted > 0 { out.push_str(&trailer_line(scan.omitted)); }
+    (Some((out, breakdown)), identities)
 }
 
-/// A fresh scan's section and identities, for tests that compare a
-/// snapshot against what a plain scan would render, or that read the
-/// section a scan renders, None when nothing qualifies.
+#[cfg(test)]
+fn memory_dir(project_root: &Path) -> PathBuf {
+    project_root.join(MEMORY_DIR)
+}
+
 #[cfg(test)]
 fn index_and_identities(project_root: &Path, now: u64) -> (IndexSection, Vec<(String, u64)>) {
     section_and_identities(&scan(project_root, now))

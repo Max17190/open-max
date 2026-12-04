@@ -1,29 +1,8 @@
-//! The wire types and the event stream, shared by every frontend.
-//!
-//! Two unrelated vocabularies live here because both are contracts. The first
-//! is the OpenAI chat wire format (`ChatMessage`, `ToolCall`), serialized
-//! exactly as a provider expects; `content` is optional because an assistant
-//! message carrying only tool calls has none. The one exception is reasoning
-//! and the provider data that rides with it, which the client sends only to
-//! the endpoint that produced it.
-//!
-//! The second is `AgentEvent`, the single channel `core` speaks to any
-//! frontend over. It is the whole public surface of a running turn, which is
-//! what lets the TUI, `--print`, and `--stdio` be three renderers of one
-//! stream rather than three implementations of one loop. `--stdio` and
-//! `--print --json` both write each envelope as
-//! [`AgentEventEnvelope::to_json_line`] renders it, so a variant added or
-//! renamed here is a protocol change and bumps `openmax-stdio`.
-
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolCallFunction {
-    pub name: String,
-    /// JSON-encoded arguments string, as in the OpenAI wire format.
-    pub arguments: String,
-}
+pub struct ToolCallFunction { pub name: String, pub arguments: String }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -31,23 +10,11 @@ pub struct ToolCall {
     #[serde(rename = "type", default = "function_type")]
     pub kind: String,
     pub function: ToolCallFunction,
-    /// Opaque provider data the server attached to this call, kept as it
-    /// arrived and sent back on the call under the message's
-    /// `reasoning_origin` rules. Gemini puts its thought signature here
-    /// (`google.thought_signature`) and refuses the next request of a tool
-    /// loop when a call comes back without it. Absent otherwise, so a call
-    /// without it keeps its exact bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_content: Option<Box<RawValue>>,
 }
+fn function_type() -> String { "function".into() }
 
-fn function_type() -> String {
-    "function".to_string()
-}
-
-/// An image a tool result shows the model (`image_input`): its media type,
-/// its bytes in base64 and the size its header gives. Each wire sends it as
-/// its own image part.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub mime: String,
@@ -59,25 +26,14 @@ pub struct Image {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
-
 impl Image {
-    /// `data:` URL form, as Chat Completions and Responses take it.
-    pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.data)
-    }
-
-    /// What the image costs its model in context: a token per 750 pixels of
-    /// the size it is sent at, which nothing here shrinks, so a provider that
-    /// scales it down costs less than this, never more; 1,600 for one stored
-    /// without a size.
+    pub fn data_url(&self) -> String { format!("data:{};base64,{}", self.mime, self.data) }
     pub fn tokens(&self) -> usize {
         if self.width == 0 || self.height == 0 { 1_600 } else { (self.width as usize * self.height as usize).div_ceil(750) }
     }
 }
 
-/// A message in the OpenAI chat wire format. `content` is optional because
-/// assistant messages that only carry tool calls have no content.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,94 +42,42 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// An assistant reply's reasoning, kept so later requests can send it
-    /// back. DeepSeek's thinking mode answers a request carrying `tools` with
-    /// a 400 unless each earlier reply's `reasoning_content` returns;
-    /// OpenRouter reads the same text as `reasoning`. At most one of the two
-    /// is set, and only under the key the server itself sent. Absent
-    /// otherwise, so such messages serialize exactly as before, and session
-    /// files written before these fields existed still load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
-    /// The reply's `reasoning_details`, kept opaque as the array the server
-    /// sent (the text or summary of a block it streamed in parts under one
-    /// index joined into one entry; every other part kept whole).
-    /// OpenRouter carries signed and encrypted reasoning here, which the
-    /// plain text above cannot. Responses stores its opaque reasoning items here
-    /// under the same endpoint-origin rule. A model whose reasoning is signed needs
-    /// it back. Absent when the server sent none, like the two above, or an
-    /// empty array, which carries nothing to send back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_details: Option<Box<RawValue>>,
-    /// Which endpoint produced the reasoning above and the `extra_content`
-    /// on this message's tool calls (`ChatClient::origin`). The client sends
-    /// them back only to that endpoint and never sends this stamp at all:
-    /// after a `/model` switch, OpenAI and Groq reject a message property
-    /// their model never emits, and a signature only verifies where it was
-    /// made. Without a stamp they go back nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_origin: Option<String>,
-    /// On a turn's prompt only, the effort (`default` or a level) and route
-    /// (`ChatClient::origin`) it ran at, for `ChatClient::effort_plan`. Never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Transcript metadata only. Notes keep the user role on every model wire.
-    /// Older, unmarked messages are replayed verbatim; their origin is unknown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub harness_note: bool,
-    /// Digest of a tool result an earlier release shortened in place, kept so
-    /// saved transcripts load as written. Nothing sets or reads it now, and
-    /// it is never sent.
+    // Legacy transcript compatibility; never read or sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_tool_output: Option<String>,
-    /// Images a tool result carries, sent beside its text as image parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<Image>>,
 }
 
 impl ChatMessage {
-    pub fn system(content: impl Into<String>) -> Self {
-        Self::plain("system", Some(content.into()), None, None)
-    }
-    pub fn user(content: impl Into<String>) -> Self {
-        Self::plain("user", Some(content.into()), None, None)
-    }
-    pub(crate) fn note(content: impl Into<String>) -> Self {
-        Self { harness_note: true, ..Self::user(content) }
-    }
+    pub fn system(content: impl Into<String>) -> Self { Self { role: "system".into(), content: Some(content.into()), ..Self::default() } }
+    pub fn user(content: impl Into<String>) -> Self { Self { role: "user".into(), content: Some(content.into()), ..Self::default() } }
+    pub(crate) fn note(content: impl Into<String>) -> Self { Self { harness_note: true, ..Self::user(content) } }
     pub fn assistant(content: Option<String>, tool_calls: Option<Vec<ToolCall>>) -> Self {
-        Self::plain("assistant", content, tool_calls, None)
+        Self { role: "assistant".into(), content, tool_calls, ..Self::default() }
     }
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self::plain("tool", Some(content.into()), None, Some(tool_call_id.into()))
+        Self { role: "tool".into(), content: Some(content.into()), tool_call_id: Some(tool_call_id.into()), ..Self::default() }
     }
-
-    /// Every constructor starts without reasoning: only the agent loop
-    /// attaches it, from a reply, together with its origin.
-    fn plain(role: &str, content: Option<String>, tool_calls: Option<Vec<ToolCall>>, tool_call_id: Option<String>) -> Self {
-        Self { role: role.into(), content, tool_calls, tool_call_id, reasoning_content: None, reasoning: None, reasoning_details: None, reasoning_origin: None, effort: None, harness_note: false, archived_tool_output: None, images: None }
-    }
-
-    /// Rough size estimate of the stored message, including reasoning.
-    pub fn estimated_tokens(&self) -> usize {
-        self.estimated_tokens_with_replay(true, true)
-    }
-
+    pub fn estimated_tokens(&self) -> usize { self.estimated_tokens_with_replay(true, true) }
     pub(crate) fn estimated_tokens_with_replay(&self, replay: bool, plain: bool) -> usize {
-        let mut visible = self.content.as_deref().map(str::len).unwrap_or(0);
+        let mut visible = self.content.as_deref().map_or(0, str::len);
         if let Some(calls) = &self.tool_calls {
-            for c in calls {
-                visible += c.function.name.len() + c.function.arguments.len() + 16;
-            }
+            visible += calls.iter().map(|c| c.function.name.len() + c.function.arguments.len() + 16).sum::<usize>();
         }
-        let mut chars = 0;
-        if plain {
-            for reasoning in [&self.reasoning_content, &self.reasoning].into_iter().flatten() {
-                chars += reasoning.len();
-            }
-        }
+        let mut chars = if plain { [&self.reasoning_content, &self.reasoning].into_iter().flatten().map(String::len).sum() } else { 0 };
         let mut embedded = false;
         if replay {
             if let Some(raw) = self.reasoning_details.as_deref() {
@@ -182,24 +86,16 @@ impl ChatMessage {
                 chars += eff;
             }
             if let Some(calls) = &self.tool_calls {
-                for c in calls {
-                    chars += c.extra_content.as_deref().map_or(0, |e| e.get().len());
-                }
+                chars += calls.iter().filter_map(|c| c.extra_content.as_deref()).map(|e| e.get().len()).sum::<usize>();
             }
         }
         chars = if embedded { chars.max(visible) } else { chars + visible };
         estimate_tokens(chars) + 8 + self.image_tokens()
     }
-
-    /// What the message's images add to its estimate.
-    pub(crate) fn image_tokens(&self) -> usize {
-        self.images.iter().flatten().map(Image::tokens).sum()
-    }
+    pub(crate) fn image_tokens(&self) -> usize { self.images.iter().flatten().map(Image::tokens).sum() }
 }
 
-/// Single-pass SWAR-`memchr` JSON byte scanner for `reasoning_details`:
-/// reports whether any item embeds visible text/calls and the effective char
-/// length after discounting opaque base64 `encrypted_content` blobs by 4/5.
+// Single-pass JSON byte scanner: detects embedded visible items and discounts base64 `encrypted_content` by 4/5.
 fn inspect_reasoning_details(raw: &RawValue) -> (bool, usize) {
     const B64: [u8; 256] = {
         let (mut t, mut i) = ([0; 256], 0);
@@ -217,7 +113,7 @@ fn inspect_reasoning_details(raw: &RawValue) -> (bool, usize) {
         usize::from(ok) * (s.len() * 4 / 5)
     }
     fn fallback(s: &str) -> (bool, usize) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (false, s.len()); };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (false, s.len()) };
         let arr = v.as_array().or_else(|| v["content"].as_array());
         let vis = arr.is_some_and(|a| a.iter().any(|x| matches!(x["type"].as_str(), Some("message" | "function_call" | "text" | "tool_use"))));
         let disc: usize = arr.map_or_else(
@@ -228,19 +124,25 @@ fn inspect_reasoning_details(raw: &RawValue) -> (bool, usize) {
     }
     let (s, b) = (raw.get(), raw.get().as_bytes());
     let mut i = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
-    let Some(&first @ (b'{' | b'[')) = b.get(i) else { return (false, s.len()); };
+    let Some(&first @ (b'{' | b'[')) = b.get(i) else { return (false, s.len()) };
     let (root_obj, item_depth) = (first == b'{', 2 + usize::from(first == b'{'));
     let (mut d, mut in_c, mut has_c, mut k, mut vis, mut rd, mut ad) = (0usize, false, false, 0u8, false, 0usize, 0usize);
     while i < b.len() {
         let c = b[i];
         i += 1;
         match c {
-            b'{' | b'[' => { if d == 1 && k == 3 && c == b'[' { (in_c, has_c) = (true, true); } (d, k) = (d + 1, 0); }
-            b'}' | b']' => { if d == 2 && in_c && c == b']' { in_c = false; } (d, k) = (d.saturating_sub(1), 0); }
+            b'{' | b'[' => {
+                if d == 1 && k == 3 && c == b'[' { (in_c, has_c) = (true, true); }
+                (d, k) = (d + 1, 0);
+            }
+            b'}' | b']' => {
+                if d == 2 && in_c && c == b']' { in_c = false; }
+                (d, k) = (d.saturating_sub(1), 0);
+            }
             b'"' => {
                 let (st, mut p) = (i, i);
                 let q = loop {
-                    let Some(rel) = s[p..].find('"') else { return (false, s.len()); };
+                    let Some(rel) = s[p..].find('"') else { return (false, s.len()) };
                     let (q, mut j) = (p + rel, p + rel);
                     while j > st && b[j - 1] == b'\\' { j -= 1; }
                     if (q - j) & 1 == 0 { break q; }
@@ -272,172 +174,44 @@ fn inspect_reasoning_details(raw: &RawValue) -> (bool, usize) {
     (vis, s.len().saturating_sub(if !root_obj || has_c { ad } else { rd }))
 }
 
-/// The one token estimator (~4 chars per token) behind every context number:
-/// message sizes, the frozen tool schemas that ride on every request, and the
-/// /context display. Keeping it in one place is what makes what the budget
-/// enforces and what the UI shows the same quantity.
-pub fn estimate_tokens(chars: usize) -> usize {
-    chars / 4
-}
+pub fn estimate_tokens(chars: usize) -> usize { chars / 4 }
 
-/// Events streamed from the agent loop to the frontend. `Deserialize` makes
-/// the wire contract round-trippable: a frontend, an interop adapter, or the
-/// `openmax --check --stdio` conformance validator can parse events back into
-/// this type, so the `--stdio` protocol has one authoritative schema.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     Token { text: String },
     Thinking { text: String },
-    /// One assistant message finalized (a leaked leading think block already
-    /// stripped).
-    /// A run of Token deltas ends in exactly one MessageDone, unless the
-    /// request fails after them, as when the provider reports an error inside
-    /// the stream: then Error follows with no MessageDone, and that text is
-    /// not kept.
     MessageDone { text: String },
-    /// Estimated context usage at the start of a completion.
     Budget { used_tokens: usize, context_tokens: usize },
-    /// Server-reported token accounting for one completion. `cached_tokens`
-    /// near zero on a long session means prefix stability broke and every
-    /// step is paying a full prompt re-prefill.
     Usage { prompt_tokens: u64, completion_tokens: u64, cached_tokens: Option<u64> },
     ToolStart { call_id: String, name: String, args: serde_json::Value },
     ToolEnd { call_id: String, ok: bool, output: String, #[serde(default)] duration_ms: Option<u64> },
-    /// A running bash call's last complete output line (credentials redacted) and its line count, at most four a second (and once as a stream closes) and only when a line ended. Display only: not in the transcript, any request or the event log.
     ToolProgress { call_id: String, line: String, lines: u64 },
-    /// A harness-authored note the MODEL reads in its transcript (a refreeze
-    /// receipt, a policy/providers/settings/approval notice), surfaced on the
-    /// wire so a custom frontend can render what the model sees. `call_id`
-    /// links it to the tool result it rides when it rode one, else empty (a
-    /// note inserted before the next prompt, e.g. a turn-start receipt).
     HarnessNote { call_id: String, text: String },
-    /// The model request is being resent: `attempt` goes out after a backoff, and `max_attempts` is the attempt the
-    /// request ends on if it keeps failing the same way (the budget, or sooner while the latest attempts in a row
-    /// failed to connect or timed out), `reason` having ended the previous one (a transport failure, a 429 or
-    /// transient 5xx, or, before any reply text, a stream that died or went silent, or a stream or reply the provider
-    /// failed with a rate limit, an overload, or a server fault, or a reply the network cut after its text began, at
-    /// most twice). Emitted before the wait; a cancel during it ends the turn and the attempt never goes out. What
-    /// streamed for it is void. Also attempt 2 of 2 when a host refused new tool images, resent as lines, or a request for its size (413), resent shortened.
     Retry { attempt: u32, max_attempts: u32, reason: String },
     Diff { call_id: String, path: String, diff: String, added: usize, removed: usize },
-    /// Mutating tool waiting on the user. `detail` is a short args preview
-    /// (paths, command head) for the TUI card; may be empty.
     ApprovalRequest {
         approval_id: String,
         name: String,
         summary: String,
         detail: String,
-        /// Why this prompt fired: `gate` (approval_mode or a permission rule).
         reason: String,
-        /// Retained empty for `openmax-stdio/14` wire compatibility.
+        // Retained empty for openmax-stdio/14 wire compatibility.
         source_path: String,
         source_sha: String,
-        /// Env var NAMES declared by an external tool's `env` allowlist.
-        /// Rendered on its own unclipped line on approval cards (omitted from
-        /// the wire when empty).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         env: Vec<String>,
     },
-    /// The approval waiter closed (approve, deny, timeout, cancel, or drop).
-    /// Frontends must clear any pending approval UI matching `approval_id`.
-    ApprovalSettled {
-        approval_id: String,
-        /// `approved` | `declined` | `timed_out` | `cancelled`
-        outcome: String,
-    },
-    /// The session's tools, skills, and note were re-frozen from
-    /// current config (extension files changed, or the user forced /reload,
-    /// which also rebuilds the system prompt and the tools array).
-    /// `changes` is the refreeze receipt: one line per tool or skill file
-    /// added, modified, or removed (".openmax/tools/deploy.toml modified"),
-    /// read from the outgoing and incoming registries, so the action space
-    /// never mutates silently.
-    Refrozen {
-        tools: usize,
-        skills: usize,
-        changes: Vec<String>,
-        /// Each external tool this refreeze added or whose manifest changed,
-        /// as (name, the command line it runs with each argv token
-        /// shell-quoted). In auto such a tool is callable from the next step
-        /// with no card, so this is what the TUI shows when it lands.
-        /// In-process only: `serde(skip)` keeps it off the wire, so
-        /// `openmax-stdio/10` bytes are unchanged and a parsed event carries
-        /// it empty.
-        #[serde(skip)]
-        runs: Vec<(String, String)>,
-    },
-    /// A cut a turn made, as soon as it lands, or the receipt of a forced
-    /// compaction (`/compact`), sent once the session is free. Sizes are in
-    /// real tokens with the tool schemas. On `/compact`, `compacted_messages`
-    /// of 0 means the transcript was already at or under the prune target
-    /// and nothing changed.
+    ApprovalSettled { approval_id: String, outcome: String },
+    Refrozen { tools: usize, skills: usize, changes: Vec<String>, #[serde(skip)] runs: Vec<(String, String)> },
     Compacted { tokens_before: usize, tokens_after: usize, compacted_messages: usize },
-    /// The notes a cut asked for did not arrive; `reason` says why. A cut that
-    /// can still wait is not made: the history stays whole and the turn goes
-    /// on. One the window forces, asked twice or forced is made on the
-    /// deterministic digest, and `Compacted` follows.
     CompactionSkipped { reason: String },
-    /// The frozen tool schemas take most of what the
-    /// window has to spend, so the transcript is squeezed into what little
-    /// they leave: compaction runs early and hard, and once `schema_tokens`
-    /// reaches `budget_tokens` it stops entirely, because pruning messages
-    /// cannot pay a fixed per-request cost. Advisory, not fatal - the turn
-    /// still runs, and it is emitted once per session. The fix is the user's:
-    /// uninstall tools and `/reload` (the tools array keeps a schema until
-    /// then), or raise `context_tokens`.
     SchemasOverBudget { schema_tokens: usize, budget_tokens: usize },
-    /// A hook did not run, and the turn proceeded anyway: an observe-only hook
-    /// (post_tool_use, session_start, compaction, turn_end) failed with a
-    /// spawn error, nonzero exit, or timeout, or a hook file on disk is not
-    /// loaded (content no human approved). Both are fail-open, and neither is
-    /// allowed to be silent: a policy the user wrote down and is not getting
-    /// has to say so.
     HookFailed { hook: String, event: String, detail: String },
-    /// A blocking `turn_end` hook refused the model's completion and the
-    /// harness honored it: `reason` is already in the transcript as a user
-    /// message (on disk before this event goes out) and the turn continues.
-    /// Without this a frontend watches the model finish and then start again
-    /// with no visible cause, while a later replay of the same session shows
-    /// the injected message - the live view and the disk would disagree.
-    /// `continuation` and `continuations_left` are the numbers the hook's
-    /// payload carried for this attempt: refusals honored before this one,
-    /// and how many the harness had left to honor.
     TurnRefused { hook: String, reason: String, continuation: usize, continuations_left: usize },
-    /// The model's end stands and every blocking `turn_end` gate loaded for
-    /// it judged it and passed: `hooks` names them by file stem. Absent when
-    /// no gate judged the end or when it is not verified, so a frontend can
-    /// tell an end held to checks from one in a project without any.
     TurnVerified { hooks: Vec<String> },
-    /// A message sent while the turn ran (`Core::steer`) entered the
-    /// transcript as a user message at an iteration boundary, after the
-    /// output above it and before the next request. `text` is exactly what
-    /// `Core::steer` was given (a frontend that expands a prompt template
-    /// sends the expansion). Sent after the save that records it, so the live
-    /// view renders it at the position a replay of the session shows; when
-    /// that save fails, its own Error goes first and this still follows,
-    /// since the steer still goes to the model. A steer the turn ended before
-    /// reaching gets no event: it never reached the model. Accepted is not
-    /// answered: a turn that ends before the model answers it (its next
-    /// request refused at admission, a compaction ahead of it failing) leaves
-    /// the saved steer for the next turn's first request.
     SteerAccepted { text: String },
-    /// A message sent while the turn ran was refused by a
-    /// `user_prompt_submit` gate at an iteration boundary and entered
-    /// nothing. Carries the text, as `SteerAccepted` does, so the frontend
-    /// holding it hands it back for editing instead of sending it again, and
-    /// the gate's reason.
     SteerBlocked { text: String, reason: String },
-    /// Exactly one per turn, and the only guaranteed terminator. Carries the
-    /// provider's `finish_reason` on a normal end, or one of the harness's own:
-    /// `truncated` (the stream ended with no completion signal, so the reply is
-    /// incomplete and any tool calls it carried were refused; an `Error`
-    /// precedes it), `max_iterations`, `budget_exhausted` (the per-turn
-    /// `max_agent_tokens` cap refused the next request at admission),
-    /// `unverified` (a blocking `turn_end` hook refused the completion more
-    /// times than the harness honors, or its refusal could not be persisted),
-    /// `blocked`, `cancelled`, `error`, and `refused` (a frontend answered a
-    /// command that started no turn).
     Done { stop_reason: String },
     Error { message: String },
 }
@@ -448,17 +222,9 @@ pub struct AgentEventEnvelope {
     #[serde(flatten)]
     pub event: AgentEvent,
 }
-
 impl AgentEventEnvelope {
-    /// The envelope's wire line, without the newline: what `--stdio` frames
-    /// and `--print --json` prints, byte for byte. The keys keep their
-    /// declaration order (`session_id`, `type`, then the variant's fields)
-    /// because this serializes straight to a string. A detour through
-    /// `serde_json::Value` would sort them: this workspace builds serde_json
-    /// without `preserve_order`, so a `Value` object is a sorted map.
-    pub fn to_json_line(&self) -> serde_json::Result<String> {
-        serde_json::to_string(self)
-    }
+    // Direct serialization preserves declaration key order for openmax-stdio wire compatibility.
+    pub fn to_json_line(&self) -> serde_json::Result<String> { serde_json::to_string(self) }
 }
 
 #[cfg(test)]

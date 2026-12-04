@@ -1,97 +1,38 @@
-//! Optional declarative permission rules from `permissions.toml`.
-//! Empty discovery is free: missing files mean zero behavior change.
-//! Order: hooks pre → permissions → approval_mode → execute → hooks post.
-
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Result of evaluating permission rules against a tool call.
+use crate::config::ApprovalMode;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PermissionDecision {
-    /// No rule matched; existing approval_mode logic applies.
-    Default,
-    Allow,
-    Deny { reason: String },
-    Ask,
+pub enum PermissionDecision { Default, Allow, Deny { reason: String }, Ask }
+
+fn restrictiveness(d: &PermissionDecision) -> u8 {
+    match d { PermissionDecision::Deny { .. } => 3, PermissionDecision::Ask => 2, PermissionDecision::Default => 1, PermissionDecision::Allow => 0 }
 }
 
-/// Rank for composing two decisions: the higher one governs. `Allow` sits
-/// below `Default` because it removes a gate the default path would apply.
-fn restrictiveness(decision: &PermissionDecision) -> u8 {
-    match decision {
-        PermissionDecision::Deny { .. } => 3,
-        PermissionDecision::Ask => 2,
-        PermissionDecision::Default => 1,
-        PermissionDecision::Allow => 0,
-    }
-}
-
-/// The rules in force while a turn runs: the freshest discovery, floored by
-/// every discovery the turn has already seen.
-///
-/// A mutating call's edit must narrow policy immediately - "install the
-/// guard, then prove it" is the natural task shape, and the proof must not
-/// run unguarded. The same reload must not work in reverse, and not only
-/// for the turn-start rules: a deny that appeared mid-turn (a human editing
-/// the file while the agent runs) must not vanish because a later mutation
-/// rewrote the file without it. So every snapshot the turn observed keeps
-/// voting, each call takes the most restrictive answer, and relaxations
-/// arrive with the next turn's fresh discovery. Snapshots are one small
-/// parsed file each, bounded by the turn's iteration cap.
-pub struct TurnPermissions {
-    /// Turn-start discovery first, then one entry per reload, newest last.
-    observed: Vec<Permissions>,
-}
+pub struct TurnPermissions { observed: Vec<Permissions> }
 
 impl TurnPermissions {
-    pub fn new(turn_start: Permissions) -> Self {
-        Self { observed: vec![turn_start] }
-    }
+    pub fn new(turn_start: Permissions) -> Self { Self { observed: vec![turn_start] } }
+    pub fn reload(&mut self, current: Permissions) { self.observed.push(current); }
 
-    /// Record a fresh discovery for the rest of the turn.
-    pub fn reload(&mut self, current: Permissions) {
-        self.observed.push(current);
-    }
-
-    /// The decision in force: the most restrictive answer any observed
-    /// snapshot gives, the newest such snapshot supplying the wording. Every
-    /// snapshot keeps its own fail-closed and repair-carve-out behavior, so
-    /// a file broken at any point does not lose its one repair path here.
+    // Most restrictive decision across all observed snapshots; newest wins ties.
     pub fn evaluate(&self, tool: &str, args: &Value) -> PermissionDecision {
-        let mut snapshots = self.observed.iter().enumerate();
-        let (_, first) = snapshots.next().expect("a turn always has its start discovery");
-        let mut decision = first.evaluate(tool, args);
-        let mut rank = restrictiveness(&decision);
-        let mut winner_idx = 0usize;
-        for (idx, snapshot) in snapshots {
-            let candidate = snapshot.evaluate(tool, args);
-            let candidate_rank = restrictiveness(&candidate);
-            if candidate_rank >= rank {
-                rank = candidate_rank;
-                decision = candidate;
-                winner_idx = idx;
-            }
+        let (mut decision, mut rank, mut winner) = (PermissionDecision::Allow, 0u8, 0usize);
+        for (idx, snap) in self.observed.iter().enumerate() {
+            let cand = snap.evaluate(tool, args);
+            let r = restrictiveness(&cand);
+            if idx == 0 || r >= rank { (decision, rank, winner) = (cand, r, idx); }
         }
-        // A deny rendered from a snapshot that is no longer the newest is
-        // stale wording: the file was malformed earlier this turn and floors
-        // the rest of it, but the reason quotes a generation that no longer
-        // exists on disk - a deny citing a broken regex the author already
-        // fixed. If the newest snapshot no longer denies, say so.
         let newest = self.observed.len() - 1;
-        if winner_idx < newest {
+        if winner < newest {
             if let PermissionDecision::Deny { reason } = &mut decision {
-                let newest_ok = !matches!(
-                    self.observed[newest].evaluate(tool, args),
-                    PermissionDecision::Deny { .. }
-                );
-                if newest_ok {
+                if !matches!(self.observed[newest].evaluate(tool, args), PermissionDecision::Deny { .. }) {
                     reason.push_str(
-                        " (this denies from a permissions snapshot observed earlier this turn; \
-                         the file on disk is valid now and applies from the next turn - within a \
-                         turn policy only narrows)",
+                        " (this denies from a permissions snapshot observed earlier this turn; the file on disk is valid now and applies from the next turn - within a turn policy only narrows)",
                     );
                 }
             }
@@ -101,91 +42,54 @@ impl TurnPermissions {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Effect {
-    Allow,
-    Deny,
-    Ask,
-}
+enum Effect { Allow, Deny, Ask }
 
 #[derive(Clone, Debug)]
 struct Rule {
     effect: Effect,
     tool: String,
-    /// Compiled optional arg filter. Invalid patterns are dropped at load.
     arg_regex: Option<Regex>,
     deny_path_regex: Option<Regex>,
-    /// Where this rule was written: the 1-based `[[rules]]` position as the
-    /// file spells it, and the file it came from. Carried from load so a deny
-    /// can point at one rule instead of at the policy as a whole.
     index: usize,
     source: PathBuf,
 }
 
-/// Permission rules for the current project. Loaded once per agent turn.
 #[derive(Clone, Debug, Default)]
 pub struct Permissions {
     rules: Vec<Rule>,
-    /// True when an existing permissions file could not be parsed. Evaluate
-    /// then denies every tool so a broken policy cannot fail open.
-    fail_closed: bool,
     fail_closed_reason: Option<String>,
-    /// The file that failed to parse, and the root that project-relative tool
-    /// paths resolve against. Rewriting exactly that file stays reachable so a
-    /// single bad rule cannot lock every repair out of the session.
     invalid_path: Option<PathBuf>,
     project_root: PathBuf,
-    /// Global allow rules ignored outside auto mode, as one line per file.
     notices: Vec<String>,
 }
 
-/// Reject unknown top-level keys so `[rule]` / `[[rule]]` typos cannot load as empty policy.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PermissionsFile {
-    #[serde(default)]
-    rules: Vec<RuleFile>,
-}
+struct PermissionsFile { #[serde(default)] rules: Vec<RuleFile> }
 
-/// Reject unknown keys so a misspelled `arg_regex` cannot silently widen an allow.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuleFile {
-    effect: String,
-    tool: String,
-    #[serde(default)]
-    arg_regex: Option<String>,
-}
+struct RuleFile { effect: String, tool: String, #[serde(default)] arg_regex: Option<String> }
 
-enum FileLoad {
-    Missing,
-    Ok(Vec<Rule>),
-    /// File exists but is unusable; caller must fail closed.
-    Invalid(String),
-}
+enum FileLoad { Missing, Ok(Vec<Rule>), Invalid(String) }
 
 impl Permissions {
-    /// Discover rules under project `.openmax/permissions.toml` then global
-    /// `~/.openmax/permissions.toml`. Project rules are listed first so they win.
     pub fn discover(project_root: &Path, data_dir: &Path) -> Self {
         Self::from_files(project_root, &permission_files(data_dir, project_root), data_dir)
     }
-
-    pub fn discover_for_mode(project_root: &Path, data_dir: &Path, mode: crate::config::ApprovalMode) -> Self {
+    pub fn discover_for_mode(project_root: &Path, data_dir: &Path, mode: ApprovalMode) -> Self {
         Self::from_files_for_mode(project_root, &permission_files(data_dir, project_root), data_dir, mode)
     }
-
     fn from_files(project_root: &Path, paths: &[PathBuf], data_dir: &Path) -> Self {
-        Self::from_files_for_mode(project_root, paths, data_dir, crate::config::ApprovalMode::Ask)
+        Self::from_files_for_mode(project_root, paths, data_dir, ApprovalMode::Ask)
     }
-
-    fn from_files_for_mode(project_root: &Path, paths: &[PathBuf], data_dir: &Path, mode: crate::config::ApprovalMode) -> Self {
-        let mut rules = Vec::new();
-        let mut notices = Vec::new();
+    fn from_files_for_mode(project_root: &Path, paths: &[PathBuf], data_dir: &Path, mode: ApprovalMode) -> Self {
+        let (mut rules, mut notices) = (Vec::new(), Vec::new());
         for path in paths {
             match load_file(path) {
                 FileLoad::Missing => {}
                 FileLoad::Ok(mut loaded) => {
-                    if mode != crate::config::ApprovalMode::Auto {
+                    if mode != ApprovalMode::Auto {
                         if let Some((notice, _)) = drop_global_allows(&mut loaded, path, data_dir) {
                             notices.push(notice);
                         }
@@ -194,138 +98,55 @@ impl Permissions {
                 }
                 FileLoad::Invalid(reason) => {
                     return Self {
-                        rules: Vec::new(),
-                        fail_closed: true,
-                        fail_closed_reason: Some(format!(
-                            "permissions file {}: {reason}",
-                            display_source(path, project_root, home_dir().as_deref())
-                        )),
+                        fail_closed_reason: Some(format!("permissions file {}: {reason}", display_source(path, project_root, home_dir().as_deref()))),
                         invalid_path: Some(path.clone()),
                         project_root: project_root.to_path_buf(),
-                        notices: Vec::new(),
+                        ..Self::default()
                     };
                 }
             }
         }
-        Self {
-            rules,
-            fail_closed: false,
-            fail_closed_reason: None,
-            invalid_path: None,
-            project_root: project_root.to_path_buf(),
-            notices,
-        }
+        Self { rules, project_root: project_root.to_path_buf(), notices, ..Self::default() }
     }
+    pub fn notices(&self) -> &[String] { &self.notices }
+    pub fn fail_closed_reason(&self) -> Option<&str> { self.fail_closed_reason.as_deref() }
 
-    /// Global allow rules ignored outside auto mode.
-    pub fn notices(&self) -> &[String] {
-        &self.notices
-    }
-
-    /// The fail-closed reason when this policy file is malformed, else None.
-    /// Surfaced on the writing call so a mutation that bricks the policy for
-    /// the rest of the turn is loud, not a silent wall of denies.
-    pub fn fail_closed_reason(&self) -> Option<&str> {
-        if self.fail_closed {
-            self.fail_closed_reason.as_deref()
-        } else {
-            None
-        }
-    }
-
-    /// True when this call is a rewrite of the very file that is failing
-    /// closed. The broken file expresses no enforceable policy, and the agent
-    /// is told to write this file, so leaving one path open keeps a typo from
-    /// being unrecoverable from inside the session. It grants nothing on its
-    /// own: the caller still applies `approval_mode`, so an interactive user
-    /// approves the repair and `readonly` still refuses it.
-    ///
-    /// Only the project file is reachable this way, and deliberately so. The
-    /// global file lives outside the project root, where the built-in file
-    /// tools cannot write even under a healthy policy; reaching it needs
-    /// `bash`, and exempting `bash` here would leave no gate at all. A broken
-    /// global policy is a user-authored config error, so it is fixed the same
-    /// way it was written: from the shell, guided by the path in the deny
-    /// reason and by `openmax --check`.
+    // Only write_file/edit_file (never read_file) can repair a malformed project permissions file.
     fn repairs_invalid_policy(&self, tool: &str, args: &Value) -> bool {
-        // Only write_file/edit_file. read_file is deliberately NOT here: a
-        // policy that denies READING this file may be protecting secrets or
-        // config stored in it, and exempting read_file would let a caller who
-        // can edit but not read append malformed TOML - forcing fail-closed -
-        // and then read the whole file back through the carve-out. Repair
-        // never needs a read: the file is agent-writable, so
-        // the fix is to write the intended policy, and a file only a human can
-        // read is repaired from the shell (guided by openmax --check), exactly
-        // as the global file already is.
-        if !matches!(tool, "write_file" | "edit_file") {
-            return false;
-        }
-        let Some(invalid) = &self.invalid_path else {
-            return false;
-        };
-        let Some(raw) = args["path"].as_str() else {
-            return false;
-        };
-        // Compare resolved paths so `./x/../permissions.toml` and symlinked
-        // roots can neither dodge nor spoof the match, and require the result
-        // to sit inside the project, so `../` cannot walk out to the global
-        // file that the file tools would refuse to write anyway.
-        let (Ok(candidate), Ok(invalid), Ok(root)) = (
-            self.project_root.join(raw).canonicalize(),
-            invalid.canonicalize(),
-            self.project_root.canonicalize(),
-        ) else {
-            return false;
-        };
-        candidate == invalid && candidate.starts_with(&root)
+        if !matches!(tool, "write_file" | "edit_file") { return false; }
+        let (Some(invalid), Some(raw)) = (&self.invalid_path, args["path"].as_str()) else { return false };
+        let (Ok(cand), Ok(inv), Ok(root)) = (self.project_root.join(raw).canonicalize(), invalid.canonicalize(), self.project_root.canonicalize()) else { return false };
+        cand == inv && cand.starts_with(&root)
     }
 
-    /// First matching rule wins. Missing rules → [`PermissionDecision::Default`].
     pub fn evaluate(&self, tool: &str, args: &Value) -> PermissionDecision {
-        if self.fail_closed {
-            if self.repairs_invalid_policy(tool, args) {
-                return PermissionDecision::Default;
-            }
-            return PermissionDecision::Deny {
-                reason: self.fail_closed_reason.clone().unwrap_or_else(|| {
-                    "permissions.toml is malformed; failing closed".into()
-                }),
-            };
+        if let Some(reason) = &self.fail_closed_reason {
+            return if self.repairs_invalid_policy(tool, args) { PermissionDecision::Default } else { PermissionDecision::Deny { reason: reason.clone() } };
         }
         let mut haystacks = None;
         for rule in &self.rules {
-            if rule.tool != tool {
-                continue;
-            }
+            if rule.tool != tool { continue; }
             if let Some(re) = &rule.arg_regex {
                 let haystacks = haystacks.get_or_insert_with(|| arg_haystacks(&self.project_root, tool, args));
                 let path_re = rule.deny_path_regex.as_ref().unwrap_or(re);
                 if !haystacks.iter().any(|arg| match arg {
-                    RuleArgument::Text(text) => re.is_match(text),
-                    RuleArgument::RelativePath(path) => {
-                        (!matches!(tool, "grep" | "glob") || rule.effect != Effect::Allow) && path_re.is_match(path)
-                    }
-                    RuleArgument::AbsolutePath(path) => rule.effect == Effect::Deny && path_re.is_match(path),
-                    RuleArgument::OriginalPath(path) => rule.effect != Effect::Allow && re.is_match(path),
+                    RuleArgument::Text(t) => re.is_match(t),
+                    RuleArgument::RelativePath(p) => (!matches!(tool, "grep" | "glob") || rule.effect != Effect::Allow) && path_re.is_match(p),
+                    RuleArgument::AbsolutePath(p) => rule.effect == Effect::Deny && path_re.is_match(p),
+                    RuleArgument::OriginalPath(p) => rule.effect != Effect::Allow && re.is_match(p),
                 }) {
                     continue;
                 }
             }
             return match rule.effect {
                 Effect::Allow => PermissionDecision::Allow,
+                Effect::Ask => PermissionDecision::Ask,
                 Effect::Deny => PermissionDecision::Deny {
-                    // Which rule, not just which tool: the two files merge into
-                    // one list, so with several rules installed an overbroad
-                    // regex is otherwise undebuggable from the message alone.
-                    // The pattern itself stays out - it can be long, and the
-                    // file plus the index is enough to go read it.
                     reason: format!(
                         "permission rule denied tool {tool} (rule {} in {})",
-                        rule.index,
-                        display_source(&rule.source, &self.project_root, home_dir().as_deref())
+                        rule.index, display_source(&rule.source, &self.project_root, home_dir().as_deref())
                     ),
                 },
-                Effect::Ask => PermissionDecision::Ask,
             };
         }
         PermissionDecision::Default
@@ -334,30 +155,17 @@ impl Permissions {
 
 fn is_global_permissions(path: &Path, data_dir: &Path) -> bool {
     let global = data_dir.join("permissions.toml");
-    if path == global {
-        return true;
-    }
-    match (path.canonicalize(), global.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    path == global || matches!((path.canonicalize(), global.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Drop `allow` rules from global `~/.openmax/permissions.toml` outside `auto`
-/// mode so an edit made in one project cannot silently grant authority in
-/// another project running in `ask` or `readonly` mode (ADR 0021).
+// ADR 0021: global allow rules only apply in auto mode.
 fn drop_global_allows(rules: &mut Vec<Rule>, path: &Path, data_dir: &Path) -> Option<(String, usize)> {
-    if !is_global_permissions(path, data_dir) || !rules.iter().any(|r| r.effect == Effect::Allow) {
-        return None;
-    }
+    if !is_global_permissions(path, data_dir) || !rules.iter().any(|r| r.effect == Effect::Allow) { return None; }
     let before = rules.len();
     rules.retain(|r| r.effect != Effect::Allow);
     let dropped = before - rules.len();
     Some((
-        format!(
-            "{}: {dropped} global allow rule(s) ignored outside auto mode; global allow rules only apply in auto mode",
-            path.display()
-        ),
+        format!("{}: {dropped} global allow rule(s) ignored outside auto mode; global allow rules only apply in auto mode", path.display()),
         dropped,
     ))
 }
@@ -365,176 +173,97 @@ fn drop_global_allows(rules: &mut Vec<Rule>, path: &Path, data_dir: &Path) -> Op
 type IgnoredGlobalAllows = Option<(String, usize)>;
 
 #[cfg(test)]
-pub(crate) fn check_file(
-    path: &Path,
-    data_dir: &Path,
-) -> Option<Result<(Vec<String>, IgnoredGlobalAllows), String>> {
-    check_file_for_mode(path, data_dir, crate::config::ApprovalMode::Ask)
+pub(crate) fn check_file(path: &Path, data_dir: &Path) -> Option<Result<(Vec<String>, IgnoredGlobalAllows), String>> {
+    check_file_for_mode(path, data_dir, ApprovalMode::Ask)
 }
-
 pub(crate) fn check_file_for_mode(
-    path: &Path,
-    data_dir: &Path,
-    mode: crate::config::ApprovalMode,
+    path: &Path, data_dir: &Path, mode: ApprovalMode,
 ) -> Option<Result<(Vec<String>, IgnoredGlobalAllows), String>> {
     match load_file(path) {
         FileLoad::Missing => None,
         FileLoad::Ok(mut rules) => {
-            let tools: Vec<String> = rules.iter().map(|r| r.tool.clone()).collect();
-            let ignored = (mode != crate::config::ApprovalMode::Auto)
-                .then(|| drop_global_allows(&mut rules, path, data_dir))
-                .flatten();
+            let tools = rules.iter().map(|r| r.tool.clone()).collect();
+            let ignored = (mode != ApprovalMode::Auto).then(|| drop_global_allows(&mut rules, path, data_dir)).flatten();
             Some(Ok((tools, ignored)))
         }
         FileLoad::Invalid(reason) => Some(Err(reason)),
     }
 }
-
 pub(crate) fn permission_files(data_dir: &Path, project_root: &Path) -> Vec<PathBuf> {
     vec![project_root.join(".openmax/permissions.toml"), data_dir.join("permissions.toml")]
 }
-
-/// Every fail-closed reason this loader produces, flattened to one line.
-/// Both of the interesting ones are multi-line BY CONSTRUCTION and quote the
-/// author's own bytes back: `toml::de::Error` renders a caret block around the
-/// offending source line, and `regex::Error` echoes the pattern. The reason is
-/// read BARE by the model - as the `Deny` reason on every tool call and inside
-/// the mid-turn `permissions fail-closed: {reason}` policy note - so it is
-/// neutralized here, at the one place the loader mints it, rather than at each
-/// of the surfaces that render it.
-fn invalid(reason: String) -> FileLoad {
-    FileLoad::Invalid(crate::text::one_line(&reason))
-}
+fn invalid(reason: String) -> FileLoad { FileLoad::Invalid(crate::text::one_line(&reason)) }
 
 fn load_file(path: &Path) -> FileLoad {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileLoad::Missing,
         Err(e) => return invalid(format!("unreadable ({e}); failing closed")),
     };
-    // A regular file, or a link that resolves to one. Anything else that
-    // exists, a directory or a dangling link included, fails closed instead
-    // of reading as no file.
-    let regular_file = metadata.is_file() || (metadata.is_symlink() && path.is_file());
-    if !regular_file {
+    if !(meta.is_file() || (meta.is_symlink() && path.is_file())) {
         return invalid("not a readable regular file; failing closed".into());
     }
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) => {
-            return invalid(format!("unreadable ({e}); failing closed"));
-        }
+        Err(e) => return invalid(format!("unreadable ({e}); failing closed")),
     };
-    // Empty file is an intentional no-op, not a parse failure.
-    if text.trim().is_empty() {
-        return FileLoad::Ok(Vec::new());
-    }
+    if text.trim().is_empty() { return FileLoad::Ok(Vec::new()); }
     let file: PermissionsFile = match toml::from_str(&text) {
         Ok(f) => f,
-        Err(e) => {
-            return invalid(format!("is malformed ({e}); failing closed"));
-        }
+        Err(e) => return invalid(format!("is malformed ({e}); failing closed")),
     };
     let mut rules = Vec::with_capacity(file.rules.len());
-    // Rules are numbered as they are written, not as they survive: the human
-    // fixing this counts `[[rules]]` blocks down the file, so a skipped one
-    // must not shift every number after it.
     for (i, raw) in file.rules.into_iter().enumerate() {
-        let index = i + 1;
-        let tool = raw.tool.trim().to_string();
-        if tool.is_empty() {
-            continue;
-        }
+        let (index, tool) = (i + 1, raw.tool.trim().to_string());
+        if tool.is_empty() { continue; }
         let effect = match raw.effect.trim() {
             "allow" => Effect::Allow,
             "deny" => Effect::Deny,
             "ask" => Effect::Ask,
-            // Naming the rule and the legal spellings is the whole message:
-            // without the index two identical typos read identically, and
-            // without the list a case error looks like a mystery.
-            other => {
-                return invalid(format!(
-                    "rule {index} has unknown effect {other:?}: expected \"allow\", \"deny\", or \"ask\"; failing closed"
-                ));
-            }
+            other => return invalid(format!("rule {index} has unknown effect {other:?}: expected \"allow\", \"deny\", or \"ask\"; failing closed")),
         };
         let (arg_regex, deny_path_regex) = match raw.arg_regex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => (None, None),
             Some(pat) => match Regex::new(pat).and_then(|re| {
-                // A case variant can name the same target on a case-insensitive volume.
                 let deny_path = effect == Effect::Deny
                     && matches!(tool.as_str(), "read_file" | "write_file" | "edit_file" | "list_dir" | "grep" | "glob");
                 let path_re = deny_path.then(|| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?;
                 Ok((Some(re), path_re))
             }) {
-                Ok(regexes) => regexes,
-                // The regex engine's own caret block pinpoints the character;
-                // this only has to say which rule it is under.
-                Err(e) => {
-                    return invalid(format!(
-                        "rule {index} has invalid arg_regex ({e}); failing closed"
-                    ));
-                }
+                Ok(pair) => pair,
+                Err(e) => return invalid(format!("rule {index} has invalid arg_regex ({e}); failing closed")),
             },
         };
-        rules.push(Rule {
-            effect,
-            tool,
-            arg_regex,
-            deny_path_regex,
-            index,
-            source: path.to_path_buf(),
-        });
+        rules.push(Rule { effect, tool, arg_regex, deny_path_regex, index, source: path.to_path_buf() });
     }
     FileLoad::Ok(rules)
 }
 
-/// How a rule's file is named back to whoever reads the message: relative to
-/// the project for the project file, `~`-spelled for the global one, absolute
-/// when it is neither. The two files merge into one evaluated list, so the
-/// tier is part of the answer to "which rule denied this", and both spellings
-/// are ones a shell will take when the fix has to happen there.
 fn display_source(path: &Path, project_root: &Path, home: Option<&Path>) -> String {
-    if let Ok(rel) = path.strip_prefix(project_root) {
-        return rel.display().to_string();
-    }
-    if let Some(rel) = home.and_then(|home| path.strip_prefix(home).ok()) {
-        return format!("~/{}", rel.display());
-    }
+    if let Ok(rel) = path.strip_prefix(project_root) { return rel.display().to_string(); }
+    if let Some(rel) = home.and_then(|h| path.strip_prefix(h).ok()) { return format!("~/{}", rel.display()); }
     path.display().to_string()
 }
+fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from) }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
+enum RuleArgument { Text(String), RelativePath(String), AbsolutePath(String), OriginalPath(String) }
 
-enum RuleArgument {
-    Text(String),
-    RelativePath(String),
-    AbsolutePath(String),
-    OriginalPath(String),
-}
-
-/// Match the target that `tools::resolve` finds, including a directory's
-/// form with a trailing `/` so path-prefix rules also match the directory.
-/// Denies can also match an absolute target. Denies and asks keep matching
-/// the supplied spelling so existing rules continue to apply.
 fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
-    let arg = |key: &str| args[key].as_str().unwrap_or_default().to_string();
+    let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
     let resolved = |path: String| match (crate::tools::resolve(root, &path), root.canonicalize()) {
         (Ok(abs), Ok(root)) if abs.starts_with(&root) => {
             let rel = abs.strip_prefix(&root).unwrap_or(&abs);
             let rel = if rel.as_os_str().is_empty() { Path::new(".") } else { rel }.display();
-            let mut arguments = vec![
+            let mut out = vec![
                 RuleArgument::RelativePath(rel.to_string()),
                 RuleArgument::AbsolutePath(abs.display().to_string()),
                 RuleArgument::OriginalPath(path),
             ];
             if abs.is_dir() {
-                arguments.push(RuleArgument::RelativePath(format!("{rel}/")));
-                arguments.push(RuleArgument::AbsolutePath(format!("{}/", abs.display().to_string().trim_end_matches('/'))));
+                out.push(RuleArgument::RelativePath(format!("{rel}/")));
+                out.push(RuleArgument::AbsolutePath(format!("{}/", abs.display().to_string().trim_end_matches('/'))));
             }
-            arguments
+            out
         }
         _ => vec![RuleArgument::Text(path)],
     };
@@ -542,14 +271,13 @@ fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
         "bash" => vec![RuleArgument::Text(arg("command"))],
         "write_file" | "edit_file" | "read_file" | "list_dir" => resolved(arg("path")),
         "grep" | "glob" => {
-            let mut arguments = resolved(arg("path"));
-            let pat = arg("pattern");
+            let (mut out, pat) = (resolved(arg("path")), arg("pattern"));
             if tool == "glob" {
                 let norm = crate::tools::normalize_pattern(&pat);
-                if !norm.is_empty() { arguments.push(RuleArgument::RelativePath(norm.to_string())); }
+                if !norm.is_empty() { out.push(RuleArgument::RelativePath(norm.into())); }
             }
-            arguments.push(RuleArgument::Text(pat));
-            arguments
+            out.push(RuleArgument::Text(pat));
+            out
         }
         _ => vec![RuleArgument::Text(serde_json::to_string(args).unwrap_or_default())],
     }

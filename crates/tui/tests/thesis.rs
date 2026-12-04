@@ -830,7 +830,10 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // the frozen prompt prefix, lowering baseline to 41,437.
     // ADR 0021 retires exact-byte content approvals, the hash-chained ledger,
     // and sandboxed example probing, lowering baseline to 38,224.
-    const BASELINE: usize = 38_224;
+    // Wave-4 core runtime & subsystems purge/simplification (+ DEV calibrations
+    // for 120k large-context EOQ, once-per-turn SPEC_AUDIT_NOTE, and Linux child
+    // oom_score_adj protection) lowers baseline to 32,819.
+    const BASELINE: usize = 32_819;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
@@ -1029,7 +1032,8 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
     // and `observe_prompt`/`falsify` plumbing, lowering the baseline to 2,208.
     // ADR 0021 retires exact-byte content approvals and ledger recording from
     // `agent.rs` (merged with Apex v8), lowering the baseline to 2,042.
-    const BASELINE: usize = 2_042;
+    // Wave-4 core runtime purge & simplification lowers the baseline to 1,590.
+    const BASELINE: usize = 1_590;
     const MARGIN: usize = 27;
     const RATCHET: usize = BASELINE + MARGIN;
     const LOOP: &str = "crates/core/src/agent.rs";

@@ -1,41 +1,10 @@
-//! Neutralizing author-controlled text before it renders into a trusted,
-//! line- or clause-structured surface.
-//!
-//! A capability file's declared `name`, its `description`, a parse-failure
-//! reason quoting either, and filesystem paths are all bytes the agent or a
-//! third party wrote (a cloned repo's filenames feed the layout map; its
-//! `.agents/skills` and `.openmax/tools` feed the indices and their receipts).
-//! Those strings are interpolated into surfaces the model and the human trust
-//! to describe what is installed: the frozen system prompt (one entry per
-//! line), refreeze receipts and policy notices (user-role messages the model
-//! reads as the human's own words), and `openmax --check` rows (one verdict
-//! per line). A raw newline, carriage return, or escape sequence in any of
-//! them lets the content forge a second line, a second clause, or a terminal
-//! repaint, so a file can make the harness lie about itself. That is the exact
-//! failure the separation of capability from authority exists to prevent, so
-//! the value has to be neutralized at the boundary, not trusted to be clean.
-//!
-//! This is the one place that decision lives, so every authored-text
-//! interpolation can route through it and a new surface inherits the rule
-//! instead of reintroducing the class.
-
-/// Collapse every character that could break out of a single line of display
-/// to one space: the C0 and C1 control characters (newline, carriage return,
-/// tab, ESC, and the rest of Unicode category Cc, which `char::is_control`
-/// reports), plus the Unicode line and paragraph separators U+2028 and U+2029,
-/// which are line breaks to a renderer but are not control characters. Every
-/// printable character and the string's length are preserved, so a validator
-/// downstream (a charset or length check, e.g. the Agent Skills portability
-/// warning) still sees a faithful, if flattened, value. The result is exactly
-/// one line: an interpolated value can never leave its own line, its own
-/// receipt clause, or its own `--check` row.
 pub fn one_line(s: &str) -> String {
     if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return s.to_owned();
     }
     s.chars()
         .map(|c| {
-            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
                 ' '
             } else {
                 c
@@ -44,8 +13,6 @@ pub fn one_line(s: &str) -> String {
         .collect()
 }
 
-/// The largest char boundary of `s` at or below `at`, clamped to its length:
-/// where a byte budget can cut a string without splitting a character.
 pub(crate) fn floor_char_boundary(s: &str, at: usize) -> usize {
     let mut end = at.min(s.len());
     while !s.is_char_boundary(end) {
@@ -54,7 +21,6 @@ pub(crate) fn floor_char_boundary(s: &str, at: usize) -> usize {
     end
 }
 
-/// The smallest char boundary of `s` at or above `at`, clamped to its length.
 pub(crate) fn ceil_char_boundary(s: &str, at: usize) -> usize {
     let mut start = at.min(s.len());
     while !s.is_char_boundary(start) {
@@ -63,20 +29,20 @@ pub(crate) fn ceil_char_boundary(s: &str, at: usize) -> usize {
     start
 }
 
-/// Lowercase hex, two digits per byte, into one allocation.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(2 * bytes.len());
-    bytes.iter().for_each(|b| out.extend([DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]].map(char::from)));
+    for b in bytes {
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 15)] as char);
+    }
     out
 }
 
-/// SHA-256 hex digest using `ring`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
-/// Per-project storage key derived from the canonical project root bytes.
 pub fn project_key(project_root: &std::path::Path) -> String {
     let canonical = project_root
         .canonicalize()

@@ -1,22 +1,8 @@
-//! Skills: progressive disclosure. Only a skill's name and one-line
-//! description are ever resident in the system prompt (~15 tokens each); the
-//! model reads the full SKILL.md body on demand with read_file. This is the
-//! structural answer to adding capability without taxing every prefill.
-//!
-//! Discovery: `~/.openmax/skills/<name>/SKILL.md` (global), then the
-//! project's `.agents/skills/<name>/SKILL.md` — the emerging cross-harness
-//! convention — with the project winning on name collision. A SKILL.md
-//! carries `---`-delimited frontmatter with `name:` and `description:`;
-//! only those two keys are read (bare, single- or double-quoted, or a `>`/`|`
-//! block scalar for the description), so no YAML dependency is needed.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Skills beyond this count stop being "a small index" and start being a
-/// prompt tax; the sorted head wins and the trailer says what was dropped.
 pub const MAX_SKILLS: usize = 50;
 pub const MAX_SKILL_DESC_CHARS: usize = 200;
 
@@ -24,17 +10,13 @@ pub const MAX_SKILL_DESC_CHARS: usize = 200;
 pub struct SkillSpec {
     pub name: String,
     pub description: String,
-    /// SKILL.md location, so the model can read_file the full body.
     pub path: PathBuf,
 }
 
-/// Discover skills for a project: global first, project overwrites on name
-/// collision. Malformed skill files are skipped, never fatal.
 pub fn discover(data_dir: &Path, project_root: &Path) -> Vec<SkillSpec> {
     discover_in(&skill_dirs(data_dir, project_root))
 }
 
-/// Global then project skill dirs; later dirs win on name collision.
 pub(crate) fn skill_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
     [
         data_dir.join("skills"),
@@ -43,7 +25,7 @@ pub(crate) fn skill_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
 }
 
 pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<SkillSpec> {
-    let mut by_name: HashMap<String, SkillSpec> = HashMap::new();
+    let mut by_name = HashMap::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         let mut skill_files: Vec<PathBuf> = entries
@@ -64,10 +46,6 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<SkillSpec> {
     skills
 }
 
-/// Pull `name:` and `description:` out of the frontmatter block. Values may
-/// be bare, single-quoted, or double-quoted; anything more exotic belongs in
-/// the body.
-/// Errors are ignored by discovery and surfaced verbatim by `openmax --check`.
 pub(crate) fn parse_skill_md(path: &Path) -> Result<SkillSpec, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     parse_skill_source(path, &text)
@@ -77,88 +55,51 @@ pub(crate) fn parse_skill_source(path: &Path, text: &str) -> Result<SkillSpec, S
     let body = text
         .strip_prefix("---")
         .ok_or("missing `---` frontmatter block at the top")?;
-    let end = body
-        .find("\n---")
-        .ok_or("frontmatter never closes with `---`")?;
-    let mut name = None;
-    for line in body[..end].lines() {
-        // Only a key at the block's top level (no leading indentation) is the
-        // skill's key. An indented `name:` is someone else's data: a field of
-        // a nested map like the standard `metadata:` block, or a line inside
-        // a description block scalar (whose content is always indented past
-        // its key). Matching those let a nested key silently steal the
-        // skill's identity while --check certified the file ok.
-        if line.trim_start().len() != line.len() {
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("name:") {
-            // The name is an identity rendered into the skills index (one line
-            // each), the collision clause of a refreeze receipt (a user-role
-            // message), and `/context`. A control character in it would forge
-            // a second line, clause, or row, so it is flattened to one line
-            // here; length and every printable character survive, so the
-            // Agent Skills portability warning still sees the real name.
-            name = Some(crate::text::one_line(&unquote(v.trim())));
-        }
-    }
-    let name = name
+    let end = body.find("\n---").ok_or("frontmatter never closes with `---`")?;
+    let block = &body[..end];
+    let name = block
+        .lines()
+        .filter(|line| line.trim_start().len() == line.len())
+        .filter_map(|line| line.strip_prefix("name:"))
+        .map(|v| crate::text::one_line(&unquote(v.trim())))
+        .next_back()
         .filter(|n| !n.is_empty())
         .ok_or("frontmatter has no non-empty `name:`")?;
-    let mut description = raw_description(text).unwrap_or_default();
+    let mut description = frontmatter_descriptions(block).pop().unwrap_or_default();
     if description.chars().count() > MAX_SKILL_DESC_CHARS {
         description = description.chars().take(MAX_SKILL_DESC_CHARS).collect::<String>() + "…";
     }
     Ok(SkillSpec { name, description, path: path.to_path_buf() })
 }
 
-/// The `description:` exactly as the frontmatter wrote it, before the index
-/// cap clamps it. `openmax --check` reads it from the same bytes the parse
-/// used, so a report can say the written line is longer than the indexed one
-/// without a second read of the file.
 pub(crate) fn raw_description(text: &str) -> Option<String> {
     let body = text.strip_prefix("---")?;
     let end = body.find("\n---")?;
-    // The last `description:` key wins, as it always has for SKILL.md.
     frontmatter_descriptions(&body[..end]).pop()
 }
 
-/// Every top-level `description:` value of one frontmatter block, in order,
-/// each folded to a single line. Four spellings are read: a bare value, a
-/// single-quoted value (`''` is an escaped quote), a double-quoted value,
-/// and a YAML block scalar (`>` folded or `|` literal, with an optional
-/// `-`/`+` chomping indicator and an optional explicit indentation digit),
-/// whose value is the indented lines that follow. Multi-line values fold to
-/// one line because the index line is one line; the frontmatter's `>` says
-/// the author meant that too. Anything more exotic (flow mappings, anchors)
-/// reads as its literal spelling. An INDENTED `description:` is someone
-/// else's data (a nested map's field, like the standard `metadata:` block)
-/// and never one of these values. Callers pick first or last; each surface
-/// keeps the choice it always made.
 pub(crate) fn frontmatter_descriptions(block: &str) -> Vec<String> {
     let lines: Vec<&str> = block.lines().collect();
     let mut descriptions = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        let indent = line.len() - line.trim_start().len();
         i += 1;
-        if indent > 0 {
+        if line.len() != line.trim_start().len() {
             continue;
         }
-        let Some(value) = line.trim().strip_prefix("description:") else {
+        let Some(value) = line.strip_prefix("description:").map(str::trim) else {
             continue;
         };
-        let value = value.trim();
-        if let Some(explicit) = block_scalar_indent(value) {
-            // The value is the run of lines at the block's indentation or
-            // deeper: the explicit digit when the header gives one, else the
-            // depth of the first non-blank line, which YAML infers the same
-            // way. Either way that depth must exceed the key's, and the first
-            // non-blank line shallower than it ends the block, so under- or
-            // unevenly indented text never populates the index. Blank lines
-            // inside the run are allowed.
-            let mut min_indent = explicit.map(|n| indent + n);
-            let mut parts: Vec<&str> = Vec::new();
+        let raw;
+        let (mut parts, mut continuations) = if let Some(explicit) = block_scalar_indent(value) {
+            (Vec::new(), Some(explicit))
+        } else {
+            raw = unquote(value);
+            let literal = value.starts_with(['"', '\'', '>', '|']);
+            (vec![raw.as_str()], (!literal).then_some(Some(1)))
+        };
+        if let Some(ref mut min_indent) = continuations {
             while i < lines.len() {
                 let next = lines[i];
                 if next.trim().is_empty() {
@@ -167,67 +108,18 @@ pub(crate) fn frontmatter_descriptions(block: &str) -> Vec<String> {
                 }
                 let next_indent = next.len() - next.trim_start().len();
                 let floor = *min_indent.get_or_insert(next_indent);
-                if next_indent < floor || next_indent <= indent {
+                if next_indent == 0 || next_indent < floor {
                     break;
                 }
                 parts.push(next.trim());
                 i += 1;
             }
-            descriptions.push(crate::text::one_line(&parts.join(" ")));
-        } else {
-            // A PLAIN scalar folds its continuation lines too: YAML joins any
-            // following run that is indented deeper than the key, and every
-            // standard consumer reads the whole thing. Taking only the first
-            // line silently indexed a different description than the file
-            // states, and the index line is what a model reads to decide
-            // whether to open the skill at all. The run ends at the first
-            // non-blank line no deeper than the key, so a sibling key never
-            // joins the value. A quoted value is a single token by
-            // definition and takes no continuation.
-            let raw = unquote(value);
-            // A quoted value is one token by definition. A value that OPENS
-            // like a block-scalar header but is not a legal one (`>0`, a zero
-            // indent digit) stays literal and takes no continuation either:
-            // folding there would silently rescue a malformed header instead
-            // of leaving it visibly wrong.
-            let literal = value.starts_with('"')
-                || value.starts_with('\'')
-                || value.starts_with('>')
-                || value.starts_with('|');
-            let mut parts: Vec<&str> = vec![&raw];
-            if !literal {
-                while i < lines.len() {
-                    let next = lines[i];
-                    // A blank line inside a plain scalar is a fold, not an
-                    // end: YAML keeps reading while the following lines stay
-                    // deeper than the key. Breaking here dropped everything
-                    // after the first blank, which is the same truncation
-                    // this change exists to remove, one paragraph in. The
-                    // block-scalar branch above already skips blanks; these
-                    // two loops answer the same question and must agree.
-                    if next.trim().is_empty() {
-                        i += 1;
-                        continue;
-                    }
-                    let next_indent = next.len() - next.trim_start().len();
-                    if next_indent <= indent {
-                        break;
-                    }
-                    parts.push(next.trim());
-                    i += 1;
-                }
-            }
-            descriptions.push(crate::text::one_line(&parts.join(" ")));
         }
+        descriptions.push(crate::text::one_line(&parts.join(" ")));
     }
     descriptions
 }
 
-/// A one-line frontmatter value with its quotes removed. A single-quoted
-/// scalar reads the way YAML reads it (`''` is one literal quote, and a
-/// double quote inside is literal); read verbatim, `name: 'pdf'` indexed as
-/// `'pdf'`, quotes and all, and never collided with a bare `pdf`. Any other
-/// value has its surrounding double quotes trimmed, as it always has.
 fn unquote(value: &str) -> String {
     match value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
         Some(inner) => inner.replace("''", "'"),
@@ -235,30 +127,17 @@ fn unquote(value: &str) -> String {
     }
 }
 
-/// Whether a value is a YAML block scalar header (`>` or `|`, optionally
-/// followed by a chomping indicator (`-`, `+`) and/or an explicit indentation
-/// digit, in either order): the spellings that reach frontmatter in
-/// practice. `Some(None)` for a header without a digit, `Some(Some(n))` for
-/// one with, `None` for anything else.
 fn block_scalar_indent(value: &str) -> Option<Option<usize>> {
-    let mut chars = value.chars();
-    if !matches!(chars.next(), Some('>') | Some('|')) {
-        return None;
+    let rest = value.strip_prefix('>').or_else(|| value.strip_prefix('|'))?;
+    let (mut chomp, mut digit) = (false, None);
+    for c in rest.chars() {
+        match c {
+            '-' | '+' if !chomp => chomp = true,
+            '1'..='9' if digit.is_none() => digit = Some((c as u8 - b'0') as usize),
+            _ => return None,
+        }
     }
-    let rest: Vec<char> = chars.collect();
-    if rest.len() > 2
-        || !rest.iter().all(|c| matches!(c, '-' | '+') || c.is_ascii_digit())
-        || rest.iter().filter(|c| matches!(c, '-' | '+')).count() > 1
-        || rest.iter().filter(|c| c.is_ascii_digit()).count() > 1
-    {
-        return None;
-    }
-    let digit = rest.iter().find_map(|c| c.to_digit(10)).map(|d| d as usize);
-    // `>0` is not a header (YAML requires 1-9); read it as a plain value.
-    match digit {
-        Some(0) => None,
-        other => Some(other),
-    }
+    Some(digit)
 }
 
 #[cfg(test)]

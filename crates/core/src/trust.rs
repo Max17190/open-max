@@ -1,16 +1,9 @@
-//! Persistent trust decisions for project roots.
-//!
-//! An agent session can execute `bash`, project-local tools, and hooks with
-//! the user's host authority. Trust is therefore resolved before any turn or
-//! repository behavior starts, not after extension processes load.
-//! Decisions are exact canonical paths in `~/.openmax/trust.json`.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::config::ApprovalMode;
-
 use serde::{Deserialize, Serialize};
+
+use crate::config::ApprovalMode;
 
 const TRUST_VERSION: u32 = 1;
 
@@ -38,73 +31,35 @@ pub(crate) fn trust_path(data_dir: &Path) -> PathBuf {
     data_dir.join("trust.json")
 }
 
-fn trust_lock_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("trust.lock")
-}
-
 fn canonical_project(project_root: &Path) -> Result<PathBuf, String> {
-    std::fs::canonicalize(project_root).map_err(|e| {
-        format!(
-            "cannot resolve project root {} for trust: {e}",
-            project_root.display()
-        )
-    })
+    std::fs::canonicalize(project_root)
+        .map_err(|e| format!("cannot resolve project root {} for trust: {e}", project_root.display()))
 }
 
 fn load(data_dir: &Path) -> Result<TrustFile, String> {
     let path = trust_path(data_dir);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(TrustFile::default());
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TrustFile::default()),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     let file: TrustFile =
         serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
     if file.version != TRUST_VERSION {
-        return Err(format!(
-            "unsupported trust file version {} in {}",
-            file.version,
-            path.display()
-        ));
+        return Err(format!("unsupported trust file version {} in {}", file.version, path.display()));
     }
     Ok(file)
 }
 
-/// True only when the exact canonical project root was trusted previously.
-/// Malformed trust state is an error so callers fail closed.
 pub fn is_trusted(data_dir: &Path, project_root: &Path) -> Result<bool, String> {
     let canonical = canonical_project(project_root)?;
-    // A trusted root covers its subtree: the agent already holds full
-    // authority inside that root, so a worktree or subdirectory of it (the
-    // delegation case) is not a widening. Comparison is component-wise on
-    // canonical paths, so /a/b never covers /a/bc.
-    Ok(load(data_dir)?
-        .projects
-        .iter()
-        .any(|p| canonical == *p || canonical.starts_with(p)))
+    Ok(load(data_dir)?.projects.iter().any(|p| canonical.starts_with(p)))
 }
 
-/// Persist trust for the exact canonical project root and record no mode, so
-/// it runs under an enclosing root's saved choice or the settings value: the
-/// state of a project trusted before trust grants recorded a mode. A human
-/// trust grant goes through [`grant_trust`].
 pub fn trust_project(data_dir: &Path, project_root: &Path) -> Result<PathBuf, String> {
     Ok(grant(data_dir, project_root, None)?.0)
 }
 
-/// The human trust grant (the interactive prompt and `--trust-project`):
-/// persist trust for the exact canonical project root and, in the same
-/// write, save `mode` as its approval mode. A settings default cannot carry
-/// that choice, because every settings save writes the whole file and so
-/// most settings files already say `ask` without the user choosing it.
-///
-/// Only a root that gains trust here gets a mode. One already covered by
-/// trust keeps what governs it now (its own or an enclosing saved choice,
-/// else the settings value): granting again must not overwrite a choice the
-/// user made since, and a project trusted before grants recorded a mode keeps
-/// its behavior. Returns the canonical root and the mode recorded, if any.
 pub fn grant_trust(
     data_dir: &Path,
     project_root: &Path,
@@ -134,42 +89,41 @@ fn grant(
     Ok((canonical, recorded))
 }
 
-/// The saved choices of trusted roots: a process's snapshot at launch, and
-/// what `Core::refresh_saved_approval_modes` reads back later. A running
-/// process takes a choice read later only where it is stricter than its own
-/// (see `state::ProjectModes`); only a frontend's explicit selection loosens
-/// the live mode.
 pub(crate) fn approval_modes(data_dir: &Path) -> Result<BTreeMap<PathBuf, ApprovalMode>, String> {
     let file = load(data_dir)?;
-    Ok(file.approval_modes.into_iter().filter(|(root, _)| {
-        file.projects.iter().any(|trusted| root.starts_with(trusted))
-    }).collect())
+    Ok(file
+        .approval_modes
+        .into_iter()
+        .filter(|(root, _)| file.projects.iter().any(|trusted| root.starts_with(trusted)))
+        .collect())
 }
 
-/// The choice governing `canonical`: its own saved entry, else the nearest
-/// enclosing root's. Trust already covers a root's subtree, so a child started
-/// in a worktree or subdirectory (the delegation case) must run under the
-/// same mode, not fall back to the default where a headless child declines
-/// every approval. A nested root's explicit choice still wins. Ancestors are
-/// component-wise, so /a/bc never takes the choice saved for /a/b. `modes`
-/// must come from [`approval_modes`], which keeps trusted roots only.
-pub(crate) fn nearest_approval_mode(modes: &BTreeMap<PathBuf, ApprovalMode>, canonical: &Path) -> Option<ApprovalMode> {
+pub(crate) fn nearest_approval_mode(
+    modes: &BTreeMap<PathBuf, ApprovalMode>,
+    canonical: &Path,
+) -> Option<ApprovalMode> {
     canonical.ancestors().find_map(|root| modes.get(root).copied())
 }
 
-/// Resolve a fresh process's mode, also used by the diagnostic CLI.
-pub(crate) fn approval_mode(data_dir: &Path, project_root: &Path, default: ApprovalMode) -> Result<ApprovalMode, String> {
+pub(crate) fn approval_mode(
+    data_dir: &Path,
+    project_root: &Path,
+    default: ApprovalMode,
+) -> Result<ApprovalMode, String> {
     let canonical = canonical_project(project_root)?;
     Ok(nearest_approval_mode(&approval_modes(data_dir)?, &canonical).unwrap_or(default))
 }
 
-/// Save an explicit choice for one canonical project, which its
-/// subdirectories without a choice of their own follow, without changing the
-/// default for other projects or granting any content approvals. Returns the
-/// canonical root and whether the choice is new: the one saved writes nothing.
-pub fn set_approval_mode(data_dir: &Path, project_root: &Path, mode: ApprovalMode) -> Result<(PathBuf, bool), String> {
+pub fn set_approval_mode(
+    data_dir: &Path,
+    project_root: &Path,
+    mode: ApprovalMode,
+) -> Result<(PathBuf, bool), String> {
     if std::env::var_os("OPENMAX_SESSION").is_some() {
-        return Err("approval mode changes require a human-controlled frontend; this process was started by an agent".into());
+        return Err(
+            "approval mode changes require a human-controlled frontend; this process was started by an agent"
+                .into(),
+        );
     }
     let canonical = canonical_project(project_root)?;
     let mut saved = false;
@@ -183,10 +137,13 @@ pub fn set_approval_mode(data_dir: &Path, project_root: &Path, mode: ApprovalMod
     Ok((canonical, saved))
 }
 
-fn update(data_dir: &Path, change: impl FnOnce(&mut TrustFile) -> Result<(), String>) -> Result<(), String> {
+fn update(
+    data_dir: &Path,
+    change: impl FnOnce(&mut TrustFile) -> Result<(), String>,
+) -> Result<(), String> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
-    let lock_path = trust_lock_path(data_dir);
+    let lock_path = data_dir.join("trust.lock");
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -194,7 +151,6 @@ fn update(data_dir: &Path, change: impl FnOnce(&mut TrustFile) -> Result<(), Str
         .write(true)
         .open(&lock_path)
         .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-    // Released on every return, refusals included (see `FileLock`).
     let _lock = crate::sessions::FileLock::wait(lock)
         .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
 
@@ -202,12 +158,15 @@ fn update(data_dir: &Path, change: impl FnOnce(&mut TrustFile) -> Result<(), Str
     let before = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
     change(&mut file)?;
     let json = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
-    // A change that changes nothing (granting a listed root again) writes
-    // nothing: the replace costs two disk syncs on the way to the first frame.
     if json != before {
         crate::sessions::write_atomic(&trust_path(data_dir), json)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn trust_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("trust.lock")
 }
 
 #[cfg(test)]

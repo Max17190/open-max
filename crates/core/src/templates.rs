@@ -1,36 +1,20 @@
-//! Prompt templates: reusable markdown prompts the user invokes as `/name
-//! args` in the composer. The file body becomes the user message after
-//! argument substitution ($ARGUMENTS, $1..$9), so a template is pure message
-//! content: it never touches the frozen system prompt or tool schemas, and it
-//! is re-read at every invocation. Zero prompt tax when none exist.
-//!
-//! Discovery: `~/.openmax/prompts/<name>.md` (global), then the project's
-//! `.agents/prompts/<name>.md`, project winning on name collision. The file
-//! stem is the command name; an optional `---` frontmatter block may carry a
-//! one-line `description:` for the completion popup.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Same ceiling as skills: past this the popup is noise, not an index.
 pub const MAX_TEMPLATES: usize = 50;
 pub const MAX_TEMPLATE_DESC_CHARS: usize = 200;
 
 #[derive(Clone, Debug)]
 pub struct TemplateSpec {
-    /// The slash-command name (the file stem).
     pub name: String,
     pub description: String,
     pub path: PathBuf,
 }
 
-/// Discover templates for a project: global first, project overwrites on
-/// name collision. Malformed or oddly named files are skipped, never fatal.
 pub fn discover(data_dir: &Path, project_root: &Path) -> Vec<TemplateSpec> {
     discover_in(&template_dirs(data_dir, project_root))
 }
 
-/// Global then project template dirs; later dirs win on name collision.
 pub(crate) fn template_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
     [
         data_dir.join("prompts"),
@@ -39,7 +23,7 @@ pub(crate) fn template_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2
 }
 
 pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<TemplateSpec> {
-    let mut by_name: HashMap<String, TemplateSpec> = HashMap::new();
+    let mut by_name = HashMap::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         let mut paths: Vec<PathBuf> = entries
@@ -60,74 +44,51 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<TemplateSpec> {
     templates
 }
 
-/// Expand a composer invocation (`name args...`, no leading slash) against
-/// the discovered templates. Returns the substituted user message, or None
-/// when no template matches the head token.
 pub fn expand_invocation(data_dir: &Path, project_root: &Path, input: &str) -> Option<String> {
     let input = input.trim_start();
-    let (head, args) = match input.find(char::is_whitespace) {
-        Some(i) => (&input[..i], input[i..].trim()),
-        None => (input, ""),
-    };
+    let (head, args) = input
+        .find(char::is_whitespace)
+        .map_or((input, ""), |i| (&input[..i], input[i..].trim()));
     if head.is_empty() {
         return None;
     }
     let spec = resolve(data_dir, project_root, head)?;
-    // Re-read at invocation time: templates are message content, not frozen
-    // session state, so an edit applies to the very next use.
     let text = std::fs::read_to_string(&spec.path).ok()?;
-    Some(substitute(body_of(&text), args))
+    let body = split_frontmatter(&text).ok().flatten().map_or(text.as_str(), |(_, b)| b);
+    Some(substitute(body, args))
 }
 
-/// Expand a whole submitted line (`/name args...`). Some only when the line
-/// is a slash line naming a template; the front end decides what a None
-/// means (the TUI treats it as a slash command, the others as literal text).
 pub fn expand_slash_line(data_dir: &Path, project_root: &Path, text: &str) -> Option<String> {
     expand_invocation(data_dir, project_root, text.strip_prefix('/')?)
 }
 
-/// Expand a leading `/name args` line into its template body, or return the
-/// input unchanged when it is not a slash line or names no template. The
-/// expansion is single-pass: a body that itself starts with `/` is message
-/// content, not another invocation. Every front end that has no slash
-/// commands of its own (`--print`, `--stdio`) submits through this.
 pub fn expand_user_input(data_dir: &Path, project_root: &Path, text: &str) -> String {
     expand_slash_line(data_dir, project_root, text).unwrap_or_else(|| text.to_string())
 }
 
-/// Resolve one template by name with a direct path probe, project first.
-/// Never goes through the capped discovery list: MAX_TEMPLATES bounds the
-/// popup index, not which templates can be invoked.
 fn resolve(data_dir: &Path, project_root: &Path, name: &str) -> Option<TemplateSpec> {
     if !valid_name(name) {
         return None;
     }
-    let dirs = [
-        project_root.join(".agents").join("prompts"),
-        data_dir.join("prompts"),
-    ];
-    dirs.iter()
+    template_dirs(data_dir, project_root)
+        .into_iter()
+        .rev()
         .map(|dir| dir.join(format!("{name}.md")))
         .filter(|path| path.is_file())
         .find_map(|path| parse_template(&path).ok())
 }
 
-/// Command-name discipline mirrors external tools: boring names only.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Errors are ignored by discovery and surfaced verbatim by `openmax --check`.
 pub(crate) fn parse_template(path: &Path) -> Result<TemplateSpec, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     parse_template_source(path, &text)
 }
 
-/// The same parse from bytes the caller already read, so a diagnostic
-/// computed beside it (the raw description a cap will clamp) describes the
-/// same generation of the file as the parse itself.
 pub(crate) fn parse_template_source(path: &Path, text: &str) -> Result<TemplateSpec, String> {
     let name = path
         .file_stem()
@@ -135,68 +96,43 @@ pub(crate) fn parse_template_source(path: &Path, text: &str) -> Result<TemplateS
         .map(str::to_string)
         .ok_or("file stem is not valid UTF-8")?;
     if !valid_name(&name) {
-        // The stem failed the charset check, which is exactly the case where it
-        // may carry a control character, and this reason is an `openmax --check`
-        // row. Flatten the value where it is quoted back.
         let shown = crate::text::one_line(&name);
         return Err(format!(
             "invalid template name '{shown}': 1-64 chars of [a-zA-Z0-9_-] required (the stem becomes /{shown})"
         ));
     }
-    // A block that opens with `---` and never closes is refused by name, the
-    // way SKILL.md refuses it: the fence and every key under it would
-    // otherwise be expanded into the user's message as body text, which is
-    // exactly what the author meant them not to be.
-    if text.starts_with("---") && frontmatter_end(text).is_none() {
-        return Err("frontmatter never closes with `---`".into());
-    }
-    if body_of(text).trim().is_empty() {
+    let (fm, body) = match split_frontmatter(text)? {
+        Some((fm, body)) => (Some(fm), body),
+        None => (None, text),
+    };
+    if body.trim().is_empty() {
         return Err("template body is empty".into());
     }
-    let mut description = raw_description(text).unwrap_or_default();
+    let mut description = fm
+        .and_then(|b| crate::skills::frontmatter_descriptions(b).into_iter().next())
+        .unwrap_or_default();
     if description.chars().count() > MAX_TEMPLATE_DESC_CHARS {
-        description =
-            description.chars().take(MAX_TEMPLATE_DESC_CHARS).collect::<String>() + "…";
+        description = description.chars().take(MAX_TEMPLATE_DESC_CHARS).collect::<String>() + "…";
     }
     Ok(TemplateSpec { name, description, path: path.to_path_buf() })
 }
 
-/// Offset of the closing `---` within the text that follows the opening one,
-/// or None when there is no frontmatter block to speak of.
-fn frontmatter_end(text: &str) -> Option<usize> {
-    text.strip_prefix("---")?.find("\n---")
-}
-
-/// The template body: everything after an optional `---` frontmatter block.
-fn body_of(text: &str) -> &str {
-    let Some(rest) = text.strip_prefix("---") else { return text };
-    let Some(end) = frontmatter_end(text) else { return text };
+fn split_frontmatter(text: &str) -> Result<Option<(&str, &str)>, String> {
+    let Some(rest) = text.strip_prefix("---") else { return Ok(None) };
+    let end = rest.find("\n---").ok_or("frontmatter never closes with `---`")?;
     let after = &rest[end + 4..];
-    after.strip_prefix('\n').unwrap_or(after)
+    Ok(Some((&rest[..end], after.strip_prefix('\n').unwrap_or(after))))
 }
 
-/// The `description:` exactly as the frontmatter wrote it, before the popup
-/// cap clamps it. `openmax --check` reads it from the same bytes the parse
-/// used, so a report can say the written line is longer than the shown one
-/// without a second read of the file (mirrors `skills::raw_description`).
-/// Same reader as SKILL.md (`skills::frontmatter_descriptions`): bare,
-/// single- or double-quoted, or a `>`/`|` block scalar folded to one line.
-/// Templates keep the first `description:` key, as they always have.
 pub(crate) fn raw_description(text: &str) -> Option<String> {
-    let rest = text.strip_prefix("---")?;
-    let end = frontmatter_end(text)?;
-    crate::skills::frontmatter_descriptions(&rest[..end]).into_iter().next()
+    let (fm, _) = split_frontmatter(text).ok()??;
+    crate::skills::frontmatter_descriptions(fm).into_iter().next()
 }
 
-/// Substitute `$ARGUMENTS` (the raw argument string) and `$1`..`$9`
-/// (whitespace-split positionals; missing ones become empty). `$$` escapes a
-/// literal dollar (so `$$5` survives as `$5`). A template with no
-/// placeholders gets the arguments appended after a blank line, so plain
-/// prompt files still accept input.
 fn substitute(body: &str, args: &str) -> String {
     let positional: Vec<&str> = args.split_whitespace().collect();
     let mut out = String::with_capacity(body.len() + args.len());
-    let mut used_placeholder = false;
+    let mut used = false;
     let mut chars = body.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if c != '$' {
@@ -207,36 +143,25 @@ fn substitute(body: &str, args: &str) -> String {
         if rest.starts_with('$') {
             out.push('$');
             chars.next();
-            continue;
-        }
-        if rest.starts_with("ARGUMENTS") {
+        } else if rest.starts_with("ARGUMENTS") {
             out.push_str(args);
-            used_placeholder = true;
+            used = true;
             for _ in 0.."ARGUMENTS".len() {
                 chars.next();
             }
-            continue;
-        }
-        let mut digit = None;
-        if let Some((_, d)) = chars.peek().copied() {
-            if ('1'..='9').contains(&d) {
-                // `$12` stays literal: only single-digit positionals exist.
-                let after = rest[1..].chars().next();
-                if !after.is_some_and(|a| a.is_ascii_digit()) {
-                    digit = Some(d as usize - '0' as usize);
-                }
-            }
-        }
-        match digit {
-            Some(n) => {
-                out.push_str(positional.get(n - 1).copied().unwrap_or(""));
-                used_placeholder = true;
-                chars.next();
-            }
-            None => out.push('$'),
+        } else if let Some((_, d @ '1'..='9')) = chars
+            .peek()
+            .copied()
+            .filter(|(_, d)| matches!(d, '1'..='9') && !rest[1..].starts_with(|a: char| a.is_ascii_digit()))
+        {
+            out.push_str(positional.get((d as usize) - ('1' as usize)).copied().unwrap_or(""));
+            used = true;
+            chars.next();
+        } else {
+            out.push('$');
         }
     }
-    if !used_placeholder && !args.is_empty() {
+    if !used && !args.is_empty() {
         out = format!("{}\n\n{args}", out.trim_end());
     }
     out
@@ -453,5 +378,11 @@ mod tests {
         let twice = parse_template(&root.join("twice.md")).unwrap();
         assert_eq!(twice.description, "first description");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dollar_before_unicode_does_not_panic_and_stays_literal() {
+        assert_eq!(substitute("price $é and $1", "foo"), "price $é and foo");
+        assert_eq!(substitute("$€", "bar"), "$€\n\nbar");
     }
 }

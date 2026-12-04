@@ -420,15 +420,15 @@ async fn epoch_fold_archives_dropped_exchanges_losslessly_and_names_recall_archi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lean_eoq_curve_folds_both_r5_and_r10_cleanly_at_170k_past_cooldown() {
-    let (_, ev0, tr0, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 28_000), vec![edit_reply("e0", "work.txt", "ok\n", 172_000), text_reply("done", 172_500)]).await;
+    let (_, ev0, tr0, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 18_000), vec![edit_reply("e0", "work.txt", "ok\n", 110_000), text_reply("done", 110_500)]).await;
     assert_eq!((compacted_count(&ev0), milestones(&tr0).len()), (0, 0));
 
-    let seeded = seed_exchanges(24, 32_000);
+    let seeded = seed_exchanges(24, 28_000);
     for (prices, label) in [
         (json!({"input": 1.0, "cached_input": 0.2, "output": 3.0}), "r=5"),
         (json!({"input": 2.5, "cached_input": 0.25, "output": 10.0}), "r=10"),
     ] {
-        let replies = vec![edit_reply("e1", "work.txt", "ok\n", 192_000), text_reply("Changed: work.txt.", 192_500), text_reply("done", 55_000)];
+        let replies = vec![edit_reply("e1", "work.txt", "ok\n", 172_000), text_reply("Changed: work.txt.", 172_500), text_reply("done", 55_000)];
         let (reqs, ev, tr, _) = run_turn(RunOpts { prices: Some(prices), ..Default::default() }, &[], seeded.clone(), replies).await;
         assert_eq!((reqs.len(), compacted_count(&ev), milestones(&tr).len()), (3, 1, 1), "{label}");
     }
@@ -437,11 +437,11 @@ async fn lean_eoq_curve_folds_both_r5_and_r10_cleanly_at_170k_past_cooldown() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_verify_clean_state_suppresses_late_eoq_fold_until_1_5x_threshold() {
     let replies = vec![
-        edit_reply("e1", "work.txt", "ok\n", 160_000),
-        tool_reply("v1", "bash", json!({"command": "test -s work.txt"}), 208_000),
-        text_reply("done", 208_500),
+        edit_reply("e1", "work.txt", "ok\n", 110_000),
+        tool_reply("v1", "bash", json!({"command": "test -s work.txt"}), 156_000),
+        text_reply("done", 156_500),
     ];
-    let (reqs, ev, tr, _) = run_turn(RunOpts::default(), &[], seed_exchanges(26, 32_000), replies).await;
+    let (reqs, ev, tr, _) = run_turn(RunOpts::default(), &[], seed_exchanges(26, 24_000), replies).await;
     assert_eq!((reqs.len(), compacted_count(&ev), milestones(&tr).len()), (3, 0, 0));
 }
 
