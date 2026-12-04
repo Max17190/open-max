@@ -152,6 +152,7 @@ pub(crate) struct ProcessOutput {
     pub oom_killed: bool,
     pub silent_before_timeout: Option<Duration>,
     pub had_output: bool,
+    pub spam_loop: Option<(u64, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -385,6 +386,230 @@ impl Progress {
     }
 }
 
+const SPAM_CHUNK_BYTES: usize = 1024;
+const SPAM_WINDOW_CHUNKS: usize = 32;
+const SPAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const SPAM_MIN_ELAPSED_SECS: u64 = 15;
+const SPAM_GAP_RESET_SECS: u64 = 5;
+
+fn fnv1a_64(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn chunk_spam_signature(chunk: &[u8]) -> (u64, u64) {
+    let raw = fnv1a_64(0xcbf29ce484222325, chunk);
+    let line_sig = chunk
+        .iter()
+        .position(|&b| b == b'\n')
+        .zip(chunk.iter().rposition(|&b| b == b'\n'))
+        .filter(|&(first, last)| last > first && last - first > SPAM_CHUNK_BYTES / 2)
+        .and_then(|(first, last)| {
+            let mut uniq: Vec<&[u8]> = Vec::with_capacity(16);
+            for raw_line in chunk[first + 1..last].split(|&b| b == b'\n') {
+                let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                if line.is_empty() || uniq.contains(&line) {
+                    continue;
+                }
+                if uniq.len() == 16 {
+                    return None;
+                }
+                uniq.push(line);
+            }
+            if uniq.is_empty() {
+                return None;
+            }
+            uniq.sort_unstable();
+            let mut h = fnv1a_64(0xcbf29ce484222325, b"L");
+            for line in uniq {
+                h = fnv1a_64(h, line);
+                h = fnv1a_64(h, b"\n");
+            }
+            Some(h)
+        });
+    (line_sig.unwrap_or(raw), raw)
+}
+
+fn extract_spam_sample(chunk: &[u8]) -> String {
+    let slice = chunk
+        .iter()
+        .position(|&b| b == b'\n')
+        .zip(chunk.iter().rposition(|&b| b == b'\n'))
+        .filter(|&(first, last)| last > first)
+        .and_then(|(first, last)| {
+            chunk[first + 1..last]
+                .split(|&b| b == b'\n')
+                .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+                .find(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
+        })
+        .unwrap_or(chunk);
+    let raw = String::from_utf8_lossy(&slice[..slice.len().min(256)]);
+    let one = crate::text::one_line(raw.trim()).replace('"', "'");
+    if one.is_empty() { "(whitespace)".into() } else { crate::client::truncate(&one, 60) }
+}
+
+struct SpamWatchState {
+    ring: std::collections::VecDeque<(u64, u64)>,
+    last_chunk_at: Duration,
+    streak_started: Option<Duration>,
+    repeated_bytes: u64,
+    fired: Option<(Duration, u64, String)>,
+}
+
+struct SpamWatch {
+    started: tokio::time::Instant,
+    min_bytes: u64,
+    min_elapsed: Duration,
+    gap_reset: Duration,
+    disabled: bool,
+    triggered: AtomicBool,
+    state: Mutex<SpamWatchState>,
+    notify: tokio::sync::Notify,
+}
+
+impl SpamWatch {
+    #[cfg(test)]
+    fn new(started: tokio::time::Instant, min_bytes: u64, min_elapsed: Duration, gap_reset: Duration) -> Self {
+        Self::with_disabled(started, min_bytes, min_elapsed, gap_reset, false)
+    }
+
+    fn with_disabled(
+        started: tokio::time::Instant,
+        min_bytes: u64,
+        min_elapsed: Duration,
+        gap_reset: Duration,
+        disabled: bool,
+    ) -> Self {
+        Self {
+            started,
+            min_bytes,
+            min_elapsed,
+            gap_reset,
+            disabled,
+            triggered: AtomicBool::new(false),
+            state: Mutex::new(SpamWatchState {
+                ring: std::collections::VecDeque::with_capacity(SPAM_WINDOW_CHUNKS),
+                last_chunk_at: Duration::ZERO,
+                streak_started: None,
+                repeated_bytes: 0,
+                fired: None,
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn observe_chunk(&self, chunk: &[u8]) {
+        if self.disabled || self.triggered.load(Ordering::Relaxed) {
+            return;
+        }
+        let elapsed = self.started.elapsed();
+        let (sig, raw) = chunk_spam_signature(chunk);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.fired.is_some() {
+            return;
+        }
+        if !s.ring.is_empty() && elapsed.saturating_sub(s.last_chunk_at) > self.gap_reset {
+            s.ring.clear();
+            s.repeated_bytes = 0;
+            s.streak_started = None;
+        }
+        s.last_chunk_at = elapsed;
+        if s.ring.len() == SPAM_WINDOW_CHUNKS {
+            s.ring.pop_front();
+        }
+        s.ring.push_back((sig, raw));
+        if s.ring.len() < SPAM_WINDOW_CHUNKS {
+            return;
+        }
+        let sig_hits = s.ring.iter().filter(|&&(x, _)| x == sig).count();
+        let repetitive = if sig_hits * 10 > SPAM_WINDOW_CHUNKS * 9 {
+            true
+        } else if s.ring.iter().filter(|&&(_, r)| r == raw).count() >= 2 {
+            let mut uniq_raw = [0u64; SPAM_WINDOW_CHUNKS];
+            let mut n_uniq = 0usize;
+            for &(_, r) in &s.ring {
+                if !uniq_raw[..n_uniq].contains(&r) {
+                    uniq_raw[n_uniq] = r;
+                    n_uniq += 1;
+                }
+            }
+            (SPAM_WINDOW_CHUNKS - n_uniq) * 10 > SPAM_WINDOW_CHUNKS * 9
+        } else {
+            false
+        };
+        if repetitive {
+            let streak_start = *s.streak_started.get_or_insert(elapsed);
+            let add = if s.repeated_bytes == 0 {
+                (SPAM_WINDOW_CHUNKS * SPAM_CHUNK_BYTES) as u64
+            } else {
+                SPAM_CHUNK_BYTES as u64
+            };
+            s.repeated_bytes = s.repeated_bytes.saturating_add(add);
+            if s.repeated_bytes >= self.min_bytes && elapsed.saturating_sub(streak_start) >= self.min_elapsed {
+                s.fired = Some((elapsed, s.repeated_bytes, extract_spam_sample(chunk)));
+                self.triggered.store(true, Ordering::Release);
+                drop(s);
+                self.notify.notify_waiters();
+            }
+        } else {
+            s.repeated_bytes = 0;
+            s.streak_started = None;
+        }
+    }
+
+    async fn wait_triggered(&self) {
+        let notified = self.notify.notified();
+        if self.triggered.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+
+    fn info(&self) -> Option<(Duration, u64, String)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).fired.clone()
+    }
+}
+
+struct SpamChunker {
+    watch: Arc<SpamWatch>,
+    buf: [u8; SPAM_CHUNK_BYTES],
+    len: usize,
+}
+
+impl SpamChunker {
+    fn new(watch: Arc<SpamWatch>) -> Self {
+        Self { watch, buf: [0u8; SPAM_CHUNK_BYTES], len: 0 }
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        if self.watch.triggered.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.len > 0 {
+            let take = bytes.len().min(SPAM_CHUNK_BYTES - self.len);
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
+            if self.len == SPAM_CHUNK_BYTES {
+                self.watch.observe_chunk(&self.buf);
+                self.len = 0;
+            }
+        }
+        while bytes.len() >= SPAM_CHUNK_BYTES {
+            self.watch.observe_chunk(&bytes[..SPAM_CHUNK_BYTES]);
+            bytes = &bytes[SPAM_CHUNK_BYTES..];
+        }
+        if !bytes.is_empty() {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.len = bytes.len();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drain_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     capture: CaptureSpec,
@@ -393,8 +618,10 @@ async fn drain_stream<R: AsyncRead + Unpin>(
     progress: Option<Arc<Progress>>,
     output_bytes: Option<Arc<AtomicU64>>,
     activity: Option<(tokio::time::Instant, Arc<AtomicU64>)>,
+    spam: Option<Arc<SpamWatch>>,
 ) -> io::Result<FinishedStream> {
     let (mut buffered, mut chunk, mut mid, mut due) = (StreamCapture::new(capture, name), [0_u8; READ_CHUNK_BYTES], false, None);
+    let mut spam_chunker = spam.map(SpamChunker::new);
     loop {
         tokio::select! {
             biased;
@@ -407,6 +634,7 @@ async fn drain_stream<R: AsyncRead + Unpin>(
                 }
                 if let Some(c) = &output_bytes { c.fetch_add(count as u64, Ordering::Relaxed); }
                 if let Some((started, last_ms)) = &activity { last_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed); }
+                if let Some(sc) = &mut spam_chunker { sc.push(&chunk[..count]); }
                 buffered.push(&chunk[..count]).await;
                 due = progress.as_ref().and_then(|p| p.saw(&chunk[..count], &mut mid, false));
             }
@@ -586,8 +814,17 @@ pub(crate) async fn run_process_watching(
     let stdout = child.stdout.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stdout pipe unavailable")))?;
     let stderr = child.stderr.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stderr pipe unavailable")))?;
     let (drain_stop, output_bytes, last_output_ms, progress) = (Arc::new(CancelToken::default()), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), progress.map(Arc::new));
-    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone(), Some(output_bytes.clone()), Some((started, last_output_ms.clone()))));
-    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress, Some(output_bytes.clone()), Some((started, last_output_ms.clone()))));
+    let spam_disabled = std::env::var("OPENMAX_DISABLE_SPAM_WATCH")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let spam_watch = Arc::new(SpamWatch::with_disabled(
+        started,
+        SPAM_MIN_BYTES,
+        timeout_secs(SPAM_MIN_ELAPSED_SECS),
+        timeout_secs(SPAM_GAP_RESET_SECS),
+        spam_disabled,
+    ));
+    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone(), Some(output_bytes.clone()), Some((started, last_output_ms.clone())), Some(spam_watch.clone())));
+    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress, Some(output_bytes.clone()), Some((started, last_output_ms.clone())), Some(spam_watch.clone())));
     let stdin_task = match request.stdin {
         StdinMode::Null => None,
         StdinMode::Bytes(bytes) => child.stdin.take().map(|mut stdin| tokio::spawn(async move {
@@ -598,8 +835,8 @@ pub(crate) async fn run_process_watching(
             }
         })),
     };
-    let (termination, left_running, mut detached_pids, woke_sleep) =
-        supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit, &output_bytes).await?;
+    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop) =
+        supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit, &output_bytes, &spam_watch).await?;
     group.settled();
     let elapsed_at_end = started.elapsed();
     if let Some(tag) = call_tag.as_deref() { detached_pids.extend(detached_with_tag(tag, leader_start)); }
@@ -620,7 +857,7 @@ pub(crate) async fn run_process_watching(
     let log_path = combine_logs(&request.capture.spill_dir, stdout.spill_path, stderr.spill_path, &stdout.stream, &stderr.stream, force_combined).await?;
     Ok(ProcessOutput {
         termination, stdout: stdout.stream, stderr: stderr.stream, log_path, log_truncated,
-        left_running, woke_sleep, detached_pids, oom_killed, silent_before_timeout, had_output,
+        left_running, woke_sleep, detached_pids, oom_killed, silent_before_timeout, had_output, spam_loop,
     })
 }
 
@@ -707,6 +944,9 @@ async fn append_file(target: &mut tokio::fs::File, path: &Path) -> io::Result<()
     Ok(())
 }
 
+type SupervisedResult = (Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>, Option<(u64, String)>);
+
+#[allow(clippy::too_many_arguments)]
 async fn supervise_child(
     child: &mut Child,
     pid: Option<u32>,
@@ -715,7 +955,8 @@ async fn supervise_child(
     cancel: &CancelToken,
     wake_on_exit: Vec<(u32, u64)>,
     output_bytes: &AtomicU64,
-) -> Result<(Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>), ProcessError> {
+    spam_watch: &SpamWatch,
+) -> Result<SupervisedResult, ProcessError> {
     let stuck = async {
         let Some(pid) = pid else { return std::future::pending::<(Duration, Vec<String>, bool)>().await };
         match (idle_watch, memory) {
@@ -754,23 +995,29 @@ async fn supervise_child(
         }
         std::future::pending::<()>().await
     };
-    let termination = tokio::select! {
+    let (termination, spam_loop) = tokio::select! {
         result = child.wait() => {
             let status = result.map_err(ProcessError::Wait)?;
             let woke = match woke_sleep.load(Ordering::Acquire) { 0 => None, sig => Some(sig) };
             let (left, detached) = stop_what_was_left_running(pid).await;
-            return Ok((Termination::Exited(status), left, detached, woke));
+            return Ok((Termination::Exited(status), left, detached, woke, None));
         }
-        _ = cancel.cancelled() => Termination::Cancelled,
-        _ = tokio::time::sleep(timeout) => Termination::TimedOut,
-        (idle, running, after_memory_kill) = stuck => Termination::Stuck { idle, running, after_memory_kill },
+        _ = cancel.cancelled() => (Termination::Cancelled, None),
+        _ = tokio::time::sleep(timeout) => (Termination::TimedOut, None),
+        (idle, running, after_memory_kill) = stuck => (Termination::Stuck { idle, running, after_memory_kill }, None),
+        _ = spam_watch.wait_triggered() => {
+            let (elapsed, bytes, sample) = spam_watch.info().unwrap_or_else(|| (spam_watch.started.elapsed(), 0, String::new()));
+            (Termination::Stuck { idle: elapsed, running: Vec::new(), after_memory_kill: false }, Some((bytes, sample)))
+        }
         _ = watch_detached => unreachable!(),
     };
-    if let (Some(leader), Termination::TimedOut | Termination::Stuck { .. }) = (pid, &termination) {
-        flush_trailing_filter(leader, cancel).await;
+    if spam_loop.is_none() {
+        if let (Some(leader), Termination::TimedOut | Termination::Stuck { .. }) = (pid, &termination) {
+            flush_trailing_filter(leader, cancel).await;
+        }
     }
     terminate_process_group(child, pid).await?;
-    Ok((termination, None, Vec::new(), None))
+    Ok((termination, None, Vec::new(), None, spam_loop))
 }
 
 async fn wait_for_memory_kill(path: &Path, before: u64) {
@@ -1761,13 +2008,14 @@ mod tests {
         let pid = child.id();
         let cancel = CancelToken::default();
         let output_bytes = AtomicU64::new(0);
+        let spam = SpamWatch::new(tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5));
         let supervise = supervise_child(&mut child, pid, Duration::from_secs(10),
-            (IdleWatch::AfterMemoryKill, Some((counter.clone(), 3))), &cancel, Vec::new(), &output_bytes);
+            (IdleWatch::AfterMemoryKill, Some((counter.clone(), 3))), &cancel, Vec::new(), &output_bytes, &spam);
         tokio::pin!(supervise);
         assert!(tokio::time::timeout(Duration::from_secs(1), &mut supervise).await.is_err());
         assert!(dir.join("fifo").exists());
         set(4);
-        let (termination, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
+        let (termination, _, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
         assert!(matches!(termination, Termination::Stuck { after_memory_kill: true, running, .. }
             if running.iter().any(|name| name.starts_with("cat ("))));
         group.settled();
@@ -1800,6 +2048,7 @@ mod tests {
         let pid = child.id();
         let cancel = CancelToken::default();
         let output_bytes = AtomicU64::new(0);
+        let spam = SpamWatch::new(tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5));
         let supervise = supervise_child(
             &mut child,
             pid,
@@ -1808,11 +2057,12 @@ mod tests {
             &cancel,
             Vec::new(),
             &output_bytes,
+            &spam,
         );
         tokio::pin!(supervise);
         assert!(tokio::time::timeout(Duration::from_millis(200), &mut supervise).await.is_err());
         std::fs::write(&counter, "oom_kill 6\n").unwrap();
-        let (termination, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
+        let (termination, _, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
         assert!(matches!(termination, Termination::Stuck { after_memory_kill: true, running, .. }
             if running.iter().any(|name| name.starts_with("cat ("))));
         group.settled();
@@ -3260,6 +3510,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         writer.write_all(b"partial").await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4314,6 +4565,96 @@ mod tests {
         }
         assert!(matches!(bg.termination, Termination::Exited(_)), "detached daemon must exit cleanly");
         assert!(elapsed < Duration::from_secs(3), "detached daemon holding pipes must not hang bash: {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spam_watchdog_terminates_repetitive_loop_cleanly_without_orphans_and_ignores_unique_output() {
+        let _second = short_seconds(Duration::from_millis(20));
+        let dir = std::env::temp_dir().join(format!("openmax-spam-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("grandchild.pid");
+        let cancel = Arc::new(CancelToken::default());
+
+        // 1. Real child + grandchild spamming a 29-byte non-power-of-2 line (> 4 MiB over >= 300ms scaled).
+        let mut spam_req = request(
+            "sh",
+            &[
+                "-c",
+                "sleep 60 & echo $! > \"$1\"; exec yes 'retrying connection to server'",
+                "--",
+                pidfile.to_str().unwrap(),
+            ],
+        );
+        spam_req.cwd = dir.clone();
+        spam_req.timeout = Duration::from_secs(15);
+        let t0 = std::time::Instant::now();
+        let out = run_process(spam_req, cancel.clone()).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "spam watchdog must kill well under timeout: {elapsed:?}");
+        assert!(
+            matches!(out.termination, Termination::Stuck { after_memory_kill: false, .. }),
+            "expected Stuck termination for spam loop"
+        );
+        let (bytes, sample) = out.spam_loop.expect("spam_loop metadata must be set");
+        assert!(bytes >= SPAM_MIN_BYTES, "bytes={bytes}");
+        assert!(sample.contains("retrying connection to server"), "sample={sample:?}");
+
+        // Grandchild in the same process group must be completely dead (zero orphans).
+        let gc_pid: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        let wait_dead = std::time::Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(gc_pid as libc::pid_t, 0) == 0 } && std::time::Instant::now() < wait_dead {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_ne!(unsafe { libc::kill(gc_pid as libc::pid_t, 0) }, 0, "grandchild {gc_pid} survived spam kill");
+
+        // 2. Non-spam process emitting > 4 MiB of unique lines over > min_elapsed completes cleanly.
+        let mut unique_req = request(
+            "sh",
+            &[
+                "-c",
+                "awk 'BEGIN{for(i=1;i<=60000;i++) printf \"compile unit %06d/mod_%06d.rs ok\\n\", i, i}'; sleep 0.35; awk 'BEGIN{for(i=60001;i<=120000;i++) printf \"compile unit %06d/mod_%06d.rs ok\\n\", i, i}'",
+            ],
+        );
+        unique_req.cwd = dir.clone();
+        unique_req.timeout = Duration::from_secs(15);
+        let uniq = run_process(unique_req, cancel).await.unwrap();
+        assert!(uniq.spam_loop.is_none(), "unique output must not trigger spam watchdog: {:?}", uniq.spam_loop);
+        assert!(matches!(uniq.termination, Termination::Exited(s) if s.success()));
+        assert!(uniq.stdout.total_bytes >= SPAM_MIN_BYTES, "unique bytes={}", uniq.stdout.total_bytes);
+
+        // 3. Brief repeated-output burst after 20s of compute must NOT trigger SpamWatch (streak duration < min_elapsed),
+        //    whereas a sustained period-3 repetitive streak exceeding min_elapsed DOES trigger it.
+        let burst = Arc::new(SpamWatch::new(
+            tokio::time::Instant::now() - Duration::from_secs(20),
+            64 * 1024,
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+        ));
+        let mut burst_chunker = SpamChunker::new(burst.clone());
+        let pat = b"abc".repeat(400);
+        for _ in 0..80 {
+            burst_chunker.push(&pat);
+        }
+        assert!(burst.info().is_none(), "brief burst after long compute must not trigger spam watchdog");
+
+        let sustained = Arc::new(SpamWatch::new(
+            tokio::time::Instant::now(),
+            64 * 1024,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        ));
+        let mut chunker = SpamChunker::new(sustained.clone());
+        for _ in 0..40 {
+            chunker.push(&pat);
+        }
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        for _ in 0..40 {
+            chunker.push(&pat);
+        }
+        assert!(sustained.info().is_some(), "sustained newline-free period-3 spam must trigger");
 
         let _ = std::fs::remove_dir_all(dir);
     }

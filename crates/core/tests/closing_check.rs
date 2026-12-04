@@ -250,9 +250,10 @@ async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
             "write_file",
             json!({ "path": "a.txt", "content": "v2\n" }),
         ),
-        call("c2", "bash", json!({ "command": "true" })),
+        call("c2", "bash", json!({ "command": "test -s a.txt" })),
         call("c3", "bash", json!({ "command": "exit 1" })),
         text("verified and clean"),
+        text("spec audit confirmed"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -268,8 +269,8 @@ async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
 
     assert_eq!(
         bodies.len(),
-        4,
-        "post-pass empty exit-1 probe should not trigger an extra turn"
+        5,
+        "post-pass empty exit-1 probe should not trigger FAILING_BASH_NOTE (3 tool rounds + 1-shot spec audit + stop)"
     );
     let closing_notes: Vec<&str> = events
         .iter()
@@ -305,7 +306,7 @@ async fn real_failure_after_passing_bash_and_edit_after_failure_trigger_expected
             "write_file",
             json!({ "path": "a.txt", "content": "v2\n" }),
         ),
-        call("c2", "bash", json!({ "command": "true" })),
+        call("c2", "bash", json!({ "command": "test -s a.txt" })),
         call(
             "c3",
             "bash",
@@ -460,7 +461,7 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
             "write_file",
             json!({ "path": "a.txt", "content": "v2\n" }),
         ),
-        call("ok", "bash", json!({ "command": "true" })),
+        call("ok", "bash", json!({ "command": "test -s a.txt" })),
         call(
             "e1",
             "edit_file",
@@ -472,6 +473,7 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
             json!({ "path": "a.txt", "old_string": "v3", "new_string": "v2" }),
         ),
         text("reverted to verified state"),
+        text("spec audit confirmed"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -484,8 +486,8 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
     let _ = std::fs::remove_dir_all(dir);
 
     assert_eq!(
-        reqs, 5,
-        "SHA-256 match with verified state skips closing check (4 rounds + stop)"
+        reqs, 6,
+        "SHA-256 match with verified state skips UNVERIFIED_EDIT_NOTE (4 rounds + 1-shot spec audit + stop)"
     );
     assert!(!events.iter().any(
         |e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)
@@ -517,7 +519,7 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
             json!({ "path": "a.txt", "old_string": "v2", "new_string": "v3" }),
         ),
         text("done without testing"),
-        call("t1_4", "bash", json!({ "command": "true" })),
+        call("t1_4", "bash", json!({ "command": "test -s a.txt" })),
         text("verified t1"),
         // Turn 2
         call("t2_1", "read_file", json!({ "path": "a.txt" })),
@@ -539,7 +541,7 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
         call(
             "t3_3",
             "bash",
-            json!({ "command": "echo v5 > a.txt && true" }),
+            json!({ "command": "echo v5 > a.txt && test -s a.txt" }),
         ),
         text("edited and verified in one call"),
     ])
@@ -685,30 +687,23 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
             .unwrap()
     };
 
-    fn strip_rev(s: &str) -> &str {
-        if s.starts_with("[rev:") {
-            s.split_once('\n').map(|(_, rest)| rest).unwrap_or(s)
-        } else {
-            s
-        }
-    }
-    assert!(reply("r1").starts_with("[rev:") && strip_rev(reply("r1")) == "1 alpha\n2 beta\n3 gamma\n", "{}", reply("r1"));
+    assert_eq!(reply("r1"), "1 alpha\n2 beta\n3 gamma\n");
     assert_eq!(
         reply("r2"),
         "[unchanged: a.txt (lines 1-3) is already in context above; edit directly or pass a different offset/limit]"
     );
     assert!(
-        strip_rev(reply("r3")).starts_with("2 beta\n3 gamma\n"),
+        reply("r3").starts_with("2 beta\n3 gamma\n"),
         "narrow targeted read (<= 60 lines) must return exact requested lines verbatim: {}",
         reply("r3")
     );
     assert!(
-        strip_rev(reply("rc1")).starts_with("1 l1\n2 l2\n"),
+        reply("rc1").starts_with("1 l1\n2 l2\n"),
         "partial read returns lines 1-2: {}",
         reply("rc1")
     );
     assert!(
-        strip_rev(reply("rc2")).starts_with("2 l2\n3 l3\n4 l4\n"),
+        reply("rc2").starts_with("2 l2\n3 l3\n4 l4\n"),
         "extending window past cached end must return full text: {}",
         reply("rc2")
     );
@@ -718,7 +713,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         reply("r4")
     );
     assert_eq!(
-        strip_rev(reply("r5")),
+        reply("r5"),
         "1 alpha\n2 BETA\n3 gamma\n",
         "edit must invalidate cache"
     );
@@ -728,7 +723,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         reply("br_a")
     );
     assert_eq!(
-        strip_rev(reply("br_b1")),
+        reply("br_b1"),
         "1 one\n2 two\n",
         "first batch read of b.txt returns full text"
     );
@@ -743,7 +738,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         reply("r6")
     );
     assert_eq!(
-        strip_rev(reply("r7")),
+        reply("r7"),
         "1 ONE\n2 two\n",
         "bash file modification must invalidate via SHA-256"
     );
@@ -826,11 +821,7 @@ async fn post_compaction_reread_returns_full_contents_again() {
             .and_then(|m| m["content"].as_str())
             .map(str::to_string)
     };
-    assert!(
-        reply_in(1, "r_a1").as_deref().is_some_and(|s| s.starts_with("[rev:") && s.ends_with("]\n1 keep me\n")),
-        "{:?}",
-        reply_in(1, "r_a1")
-    );
+    assert_eq!(reply_in(1, "r_a1").as_deref(), Some("1 keep me\n"));
     assert!(
         reply_in(2, "r_a2")
             .as_deref()
@@ -840,9 +831,9 @@ async fn post_compaction_reread_returns_full_contents_again() {
     );
     let last_idx = reqs.len() - 1;
     let r_a3 = reply_in(last_idx, "r_a3");
-    assert!(
-        r_a3.as_deref()
-            .is_some_and(|s| s.starts_with("[rev:") && s.ends_with("]\n1 keep me\n") && !s.contains("[unchanged:")),
+    assert_eq!(
+        r_a3.as_deref(),
+        Some("1 keep me\n"),
         "post-compaction read must return full contents again: {r_a3:?}"
     );
 }
@@ -1103,8 +1094,9 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
         call("e1", "edit_file", json!({ "path": "note.txt", "old_string": "v1", "new_string": "v2" })),
         // 8th call runs again after workspace edit!
         call("f8_unblocked", "bash", json!({ "command": failing_cmd })),
-        call("ok", "bash", json!({ "command": "true" })),
+        call("ok", "bash", json!({ "command": "test -s note.txt" })),
         text("recovered cleanly"),
+        text("spec audit confirmed"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -1116,7 +1108,7 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
     let reqs = bodies.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir);
 
-    assert_eq!(reqs, 11);
+    assert_eq!(reqs, 12);
     assert_eq!(
         exec_lines, 7,
         "f1..f6 (6 spawns) + f7 blocked locally (0 spawns!) + f8 unblocked after edit (1 spawn) = 7"
@@ -1151,8 +1143,9 @@ async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fe
     let (url1, bodies1) = recording_endpoint(vec![
         call("r1", "read_file", json!({ "path": "app.txt" })),
         call("w1", "write_file", json!({ "path": "app.txt", "content": "v2\n" })),
-        call("v1", "bash", json!({ "command": "echo '=== verify ==='\ntrue" })),
+        call("v1", "bash", json!({ "command": "echo '=== verify ==='\ntest -s app.txt" })),
         text("verified cleanly"),
+        text("spec audit confirmed"),
     ])
     .await;
     configure(&data1, &proj1, &url1);
@@ -1162,7 +1155,7 @@ async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fe
     let reqs1 = bodies1.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir1);
 
-    assert_eq!(reqs1, 4, "multi-line verify script must verify without extra wakeup");
+    assert_eq!(reqs1, 5, "multi-line verify script clears dirty (3 rounds + 1-shot spec audit + stop)");
     assert!(
         !ev1.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)),
         "no spurious UNVERIFIED_EDIT_NOTE after multi-line verify"

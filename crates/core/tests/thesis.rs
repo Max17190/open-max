@@ -200,9 +200,7 @@ async fn frozen_prefix_case(gate: &str, responses: bool) {
     let system_path_free = system.len() - root.len();
     let bytes = system_path_free + tools.len() + note.len();
     const TARGET_TOKENS: usize = 700;
-    const PATH_ALLOWANCE_TOKENS: usize = 10;
-    const BYTES_PER_TOKEN_TENTHS: usize = 44;
-    let cap = if responses { 3046 } else { (TARGET_TOKENS - PATH_ALLOWANCE_TOKENS) * BYTES_PER_TOKEN_TENTHS / 10 };
+    let cap = if responses { 2874 } else { 2850 };
     println!(
         "MEASURE {gate} {bytes} path-free bytes = {system_path_free} messages[0] without the {}-byte project path + {} \
          tools + {} execution policy note; cap {cap} bytes, the {TARGET_TOKENS}-token target's calibration",
@@ -234,11 +232,11 @@ async fn frozen_prefix_case(gate: &str, responses: bool) {
         system.contains("without repeating file contents"),
         "the closing summary must not echo files back:\n{system}"
     );
-    let tools_line = system.lines().find(|line| line.starts_with("Tools: ")).unwrap_or_default();
+    let tools_line = system.lines().nth(1).unwrap_or_default();
     for tool in ["bash", "read_file", "edit_file", "write_file"] {
         assert!(tools_line.contains(tool), "the prompt names what {tool} is for:\n{system}");
     }
-    assert!(tools_line.contains("chain steps"), "bash steps share a command:\n{system}");
+    assert!(tools_line.contains("chain bash"), "bash steps share a command:\n{system}");
     // No rule makes a read or a check a per-step obligation.
     for rule in ["Read code before changing it", "verify by build or test"] {
         assert!(!system.contains(rule), "the rules must not ask for a per-step {rule:?}:\n{system}");

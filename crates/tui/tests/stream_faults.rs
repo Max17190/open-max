@@ -2077,15 +2077,14 @@ fn a_steer_sent_with_a_mode_change_is_judged_by_the_new_mode() {
     assert_eq!(disk.last().unwrap().1, Some("steered"), "{disk:?}");
 }
 
-/// A mode chosen after a user message was saved, and before the request
-/// carrying it is answered, is narrated after that message, never ahead of
-/// it: a save appends from the persisted length, so a note put ahead of a
-/// saved message writes that message to disk a second time. Two such
-/// messages: a steer, with the mode chosen while the request carrying it is
-/// held, and a `turn_end` refusal, with the mode chosen while the refusing
-/// hook runs. Either way the disk holds the message once: what the last
-/// request carried, then the note when it came after that request, then the
-/// reply.
+/// A mode chosen after a user message was saved never inserts a policy notice
+/// ahead of it (which would duplicate the saved message on disk) or between a
+/// sent request and its in-flight reply (which would mutate the KV/Anthropic
+/// prefix before the reply). When chosen while the request carrying a steer is
+/// in flight, the disk holds the exact sent prefix followed directly by the
+/// reply (leaving the new mode to be narrated after the reply / next turn);
+/// when chosen while a refusing `turn_end` hook runs before request 2, request
+/// 2 carries the refusal followed by the policy note and then the reply.
 #[test]
 fn a_mode_change_after_a_saved_user_message_writes_it_once() {
     const ASK: &str = r#"{"cmd":"approval_mode","mode":"ask"}"#;
@@ -2134,13 +2133,12 @@ fn a_mode_change_after_a_saved_user_message_writes_it_once() {
         let disk: Vec<(Option<&str>, Option<&str>)> = saved.iter().map(|m| (Some(m.role.as_str()), m.content.as_deref())).collect();
         assert_eq!(disk.iter().filter(|m| m.1 == Some(saved_text)).count(), 1, "{case}: the saved message is on disk once: {disk:?}");
         let note = |m: &(Option<&str>, Option<&str>)| m.1.is_some_and(|c| c.starts_with("[execution policy: ask"));
-        let after = &disk[disk.len() - 2..];
         if case == "steer" {
-            // Chosen while request 2 was held: request 2 ends on the steer,
-            // and the note follows it on disk, ahead of the reply.
+            // Chosen while request 2 was held: never mutate the sent prefix ahead
+            // of the in-flight reply (CE-1 prefix & signed-thinking invariant).
             assert_eq!(sent.last().unwrap().1, Some(saved_text), "{sent:?}");
-            assert_eq!(disk[..disk.len() - 2], sent[..], "{disk:?}");
-            assert!(note(&after[0]), "{disk:?}");
+            assert_eq!(disk[..disk.len() - 1], sent[..], "{disk:?}");
+            assert!(!disk.iter().any(note), "mid-stream flip must not inject a note ahead of the reply: {disk:?}");
         } else {
             // Chosen while the hook ran: request 2 carries the refusal, then
             // the note.
@@ -2148,7 +2146,7 @@ fn a_mode_change_after_a_saved_user_message_writes_it_once() {
             assert!(note(&sent[at + 1]), "{sent:?}");
             assert_eq!(disk[..disk.len() - 1], sent[..], "{disk:?}");
         }
-        assert_eq!(after[1].1, Some("steered"), "{case}: {disk:?}");
+        assert_eq!(disk.last().unwrap().1, Some("steered"), "{case}: {disk:?}");
     }
 }
 

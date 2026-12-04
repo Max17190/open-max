@@ -9089,9 +9089,7 @@ fn one_edit_call_carries_several_replacements_end_to_end() {
         .collect();
     assert_eq!(ends.len(), 3, "{stdout}");
     assert!(
-        ends[0].0
-            && ends[0].1.starts_with("edited app.toml (+3 −2) [rev:")
-            && ends[0].1.ends_with("] L2, L6-7"),
+        ends[0].0 && ends[0].1 == "edited app.toml (+3 −2) L2, L6-7",
         "{:?}",
         ends[0]
     );
