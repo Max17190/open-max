@@ -2411,7 +2411,7 @@ fn wrap_lines_into(
     }
 }
 
-fn hanging_indent(text: &str, width: usize) -> usize {
+pub(crate) fn hanging_indent(text: &str, width: usize) -> usize {
     let rest = text.trim_start_matches([' ', '\t']);
     let leading: usize = text.as_bytes()[..text.len() - rest.len()]
         .iter()

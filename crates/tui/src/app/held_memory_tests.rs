@@ -73,3 +73,41 @@ fn a_long_reply_holds_at_most_390_bytes_a_line() {
     assert!(storm_peak <= STORM_BOUND, "storm {storm_peak} > {STORM_BOUND}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_streaming_reply_holds_one_wrapped_copy_of_itself() {
+    use open_max_core::types::AgentEvent;
+    const LINES: usize = 20_000;
+    const BOUND: f64 = 10.0;
+    let (mut app, dir) = app_fixture();
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    app.insert_user_block("find why settlement books a late retry twice, and fix it");
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let reply = long_reply(LINES);
+    let text = reply.len() as f64;
+    let (before, _) = crate::heap_bytes();
+    crate::reset_heap_peak();
+    let mut from = 0;
+    while from < reply.len() {
+        let mut to = (from + 4_000).min(reply.len());
+        while !reply.is_char_boundary(to) {
+            to += 1;
+        }
+        app.on_agent_event(AgentEvent::Token { text: reply[from..to].to_string() });
+        terminal.draw(|f| app.draw(f)).unwrap();
+        from = to;
+    }
+    let (streamed, peak) = crate::heap_bytes();
+    let (streamed, peak) = ((streamed - before) as f64, (peak - before) as f64);
+    app.on_agent_event(AgentEvent::MessageDone { text: reply.clone() });
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let done = (crate::heap_bytes().0 - before) as f64;
+    println!(
+        "MEASURE a_streaming_reply_holds_one_wrapped_copy_of_itself {LINES} lines, {:.2} MB of text: peak while streaming {:.2} MB ({:.1}x the text), held at the stream's end {:.2} MB ({:.1}x), held once done {:.2} MB ({:.1}x)",
+        text / 1e6, peak / 1e6, peak / text, streamed / 1e6, streamed / text, done / 1e6, done / text
+    );
+    // The reply's text, its rendered lines and their wrapped rows; the tail's two clones of the rows held 13.7x.
+    assert!(peak <= BOUND * text, "streaming the reply peaked at {:.1}x its text", peak / text);
+    assert!(streamed <= BOUND * text, "the streamed reply held {:.1}x its text", streamed / text);
+    let _ = std::fs::remove_dir_all(dir);
+}

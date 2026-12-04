@@ -285,17 +285,34 @@ struct ToolMeta {
     started: Instant,
 }
 
+// The live tail's rows are the thinking peek, the reply's rows where StreamingMarkdown holds them, then the status rows.
 #[derive(Default)]
 struct TailState {
-    stream_wrapped: Vec<Line<'static>>,
-    stream_stable_len: usize,
     stream_md: markdown::StreamingMarkdown,
     thinking_wrapped: Vec<Line<'static>>,
     thinking_source: String,
     width: u16,
-    content_len: usize,
-    stable_len: usize,
-    buf: Vec<Line<'static>>,
+    status: Vec<Line<'static>>,
+}
+
+impl TailState {
+    fn parts(&self) -> [&[Line<'static>]; 4] {
+        let (complete, partial) = self.stream_md.rows();
+        [&self.thinking_wrapped, complete, partial, &self.status]
+    }
+
+    fn len(&self) -> usize {
+        self.parts().iter().map(|part| part.len()).sum()
+    }
+
+    fn rows(&self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
+        let mut at = 0;
+        self.parts().into_iter().flat_map(move |part| {
+            let (lo, hi) = (from.saturating_sub(at).min(part.len()), to.saturating_sub(at).min(part.len()));
+            at += part.len();
+            &part[lo..hi.max(lo)]
+        })
+    }
 }
 
 #[derive(Default)]
@@ -3351,8 +3368,9 @@ impl App {
             .chat_line_map
             .resize(sticky_rows + history_rows + tail_rows, None);
         let tail_from = start.max(hist_len) - hist_len;
-        for (row, line) in self.tail.buf[tail_from..tail_from + tail_rows]
-            .iter()
+        for (row, line) in self
+            .tail
+            .rows(tail_from, tail_from + tail_rows)
             .enumerate()
         {
             paint_line(
@@ -3393,32 +3411,20 @@ impl App {
         let t = &mut self.tail;
         let width_changed = width != t.width;
         let prose_width = width.saturating_sub(2).max(8);
-        let prev_stream_stable = t.stream_stable_len;
-        let prev_thinking_len = t.thinking_wrapped.len();
         if width_changed {
             t.width = width;
             t.thinking_source.clear();
         }
-        let (mut stream_changed, mut stream_reset) = (false, false);
         if self.stream_text.is_empty() {
-            if t.stream_md.text_len() != 0 || !t.stream_wrapped.is_empty() {
+            if t.stream_md.text_len() != 0 {
                 t.stream_md.clear();
-                t.stream_wrapped.clear();
-                t.stream_stable_len = 0;
-                (stream_changed, stream_reset) = (true, true);
             }
         } else if width_changed || t.stream_md.text_len() != self.stream_text.len() {
-            stream_reset = width_changed || self.stream_text.len() < t.stream_md.text_len();
             t.stream_md.update(&self.stream_text, prose_width);
-            let stable = if stream_reset { 0 } else { t.stream_stable_len };
-            t.stream_stable_len = t.stream_md.sync_into(&mut t.stream_wrapped, stable);
-            stream_changed = true;
         }
 
-        let mut thinking_changed = false;
         if self.show_thinking && !self.thinking_tail.is_empty() {
             if self.thinking_tail != t.thinking_source {
-                thinking_changed = true;
                 t.thinking_source = self.thinking_tail.clone();
                 let raw: Vec<Line<'static>> = self
                     .thinking_tail
@@ -3426,42 +3432,20 @@ impl App {
                     .map(|l| Line::from(Span::styled(l.to_string(), theme::DIM_ITALIC)))
                     .collect();
                 t.thinking_wrapped = wrap_lines(&raw, prose_width);
+                for line in &mut t.thinking_wrapped {
+                    line.spans.insert(0, Span::styled("◌ ", DIM));
+                }
             }
         } else if !t.thinking_wrapped.is_empty() || !t.thinking_source.is_empty() {
-            thinking_changed = true;
             t.thinking_wrapped.clear();
             t.thinking_source.clear();
         }
 
-        if stream_changed || thinking_changed {
-            let can_sync_suffix = stream_changed
-                && !thinking_changed
-                && !stream_reset
-                && t.stable_len == prev_thinking_len + prev_stream_stable
-                && t.buf.len() >= t.stable_len;
-            if can_sync_suffix {
-                t.buf.truncate(t.stable_len);
-                t.buf
-                    .extend(t.stream_wrapped[prev_stream_stable..].iter().cloned());
-            } else {
-                t.buf.clear();
-                t.buf
-                    .extend(t.thinking_wrapped.iter().cloned().map(|mut line| {
-                        line.spans.insert(0, Span::styled("◌ ", DIM));
-                        line
-                    }));
-                t.buf.extend(t.stream_wrapped.iter().cloned());
-            }
-            t.stable_len = t.thinking_wrapped.len() + t.stream_stable_len;
-            t.content_len = t.buf.len();
-        } else {
-            t.buf.truncate(t.content_len);
-        }
-
+        t.status.clear();
         if let Some((name, summary)) = &self.aux.running_tool {
-            t.buf.push(tool_card::running_line(name, summary));
+            t.status.push(tool_card::running_line(name, summary));
             if let Some((_, line, lines)) = &self.aux.tool_progress {
-                t.buf
+                t.status
                     .push(tool_card::progress_line(line, *lines, width as usize));
             }
         }
@@ -3487,12 +3471,12 @@ impl App {
                 });
             }
             meta.push_str(" · esc to cancel");
-            self.tail.buf.push(Line::from(vec![
+            self.tail.status.push(Line::from(vec![
                 Span::styled(SPINNER[self.spinner_i].to_string(), ACCENT),
                 Span::styled(meta, DIM),
             ]));
         }
-        self.tail.buf.len()
+        self.tail.len()
     }
 
     fn tok_per_sec(&self) -> f64 {
@@ -4277,6 +4261,8 @@ mod interaction_tests;
 #[cfg(test)]
 mod screen_tests;
 #[cfg(test)]
+mod streaming_tail_tests;
+#[cfg(test)]
 mod thesis_frames;
 
 #[cfg(test)]
@@ -4796,7 +4782,7 @@ mod tests {
             (app.stream_text, oracle.stream_text, oracle.tail.width) = (text.into(), text.into(), 0);
             app.rebuild_tail(w);
             oracle.rebuild_tail(w);
-            assert_eq!(app.tail.buf, oracle.tail.buf);
+            assert!(app.tail.rows(0, usize::MAX).eq(oracle.tail.rows(0, usize::MAX)));
         }
         let _ = fs::remove_dir_all(odir);
 
