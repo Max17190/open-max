@@ -63,6 +63,7 @@ _PROTECTED_VERIFIER_BINARIES = frozenset(
     {f"{d}/{name}" for d in _PROTECTED_BIN_DIRS for name in _PROTECTED_BIN_NAMES}
     | {"/etc/ld.so.preload"}
 )
+_SKIPPED_VOLUME_DESTS = ("/tests", "/logs/verifier", "/opt/eval-tools")
 
 
 @dataclass
@@ -186,7 +187,7 @@ class _CleanupRegistry:
 
 def _docker_rm_f(name: str) -> None:
     subprocess.run(
-        ["docker", "rm", "-f", name],
+        ["docker", "rm", "-fv", name],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
@@ -447,7 +448,7 @@ def _stop_container(container: str) -> None:
 
 
 def _assert_no_tampered_verifier_binaries(container: str) -> None:
-    """Fail closed if a Harbor agent modified any core verifier/bootstrap binary."""
+    """Fail closed if an agent modified any core verifier/bootstrap binary."""
     proc = subprocess.run(
         ["docker", "diff", container],
         capture_output=True,
@@ -528,10 +529,63 @@ def _start_verifier_container(
     _assert_single_container_process(verify_name)
 
 
-def _extract_workdir_archive(agent_name: str, workdir: str, archive_path: Path) -> None:
-    """Stream `workdir` out of stopped `agent_name` into a host tar file."""
-    wd = workdir.rstrip("/") or "/"
-    src = f"{agent_name}:/." if wd == "/" else f"{agent_name}:{wd}/."
+def _is_skipped_volume_dest(dest: str) -> bool:
+    if not dest or dest == "/":
+        return True
+    return any(dest == skip or dest.startswith(f"{skip}/") for skip in _SKIPPED_VOLUME_DESTS)
+
+
+def _inspect_volume_mounts(container: str) -> List[str]:
+    """Return sorted volume mount destinations on `container`, skipping harness paths."""
+    proc = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .Mounts}}", container],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to inspect mounts for {container}: "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    raw = proc.stdout.strip()
+    if not raw or raw == "null":
+        return []
+    try:
+        mounts = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"failed to parse mounts JSON for {container}: {exc}") from exc
+    if not isinstance(mounts, list):
+        return []
+    dests: Set[str] = set()
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            continue
+        if mount.get("Type") != "volume":
+            continue
+        if mount.get("RW") is False:
+            continue
+        raw_dest = mount.get("Destination")
+        if not isinstance(raw_dest, str) or not raw_dest.strip():
+            continue
+        norm_dest = posixpath.normpath(raw_dest.strip())
+        if _is_skipped_volume_dest(norm_dest):
+            continue
+        dests.add(norm_dest)
+    return sorted(dests, key=lambda p: (p.count("/"), p))
+
+
+def _export_container_dir_tar(
+    container: str,
+    container_dir: str,
+    archive_path: Path,
+) -> bool:
+    """Stream `container_dir` out of stopped `container` into a host tar file.
+
+    Returns False when `docker cp` reports the path does not exist; raises on other errors.
+    """
+    norm_dir = posixpath.normpath(container_dir)
+    src = f"{container}:/." if norm_dir == "/" else f"{container}:{norm_dir}/."
     with archive_path.open("wb") as fh:
         proc = subprocess.run(
             ["docker", "cp", src, "-"],
@@ -540,38 +594,62 @@ def _extract_workdir_archive(agent_name: str, workdir: str, archive_path: Path) 
             check=False,
         )
     if proc.returncode != 0:
+        archive_path.unlink(missing_ok=True)
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        err_low = err.lower()
+        if (
+            "could not find the file" in err_low
+            or "no such file or directory" in err_low
+            or "no such container:path" in err_low
+        ):
+            return False
         raise RuntimeError(
-            f"failed to copy workdir {workdir!r} from {agent_name}: "
-            f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            f"failed to export directory {norm_dir!r} from {container}: {err}"
+        )
+    return True
+
+
+def _assert_volume_archive_no_tampered_binaries(dest: str, archive_path: Path) -> None:
+    """Fail closed if a volume mount overlapping a protected dir contains a protected binary."""
+    norm_dest = posixpath.normpath(dest)
+    if not any(
+        p == norm_dest or p.startswith(f"{norm_dest}/")
+        for p in _PROTECTED_VERIFIER_BINARIES
+    ):
+        return
+    tampered: List[str] = []
+    with tarfile.open(archive_path, mode="r:*") as tf:
+        for member in tf.getmembers():
+            rel = member.name.lstrip("/")
+            full = posixpath.normpath(posixpath.join(norm_dest, rel))
+            if full in _PROTECTED_VERIFIER_BINARIES:
+                tampered.append(full)
+    if tampered:
+        raise RuntimeError(
+            f"volume {norm_dest!r} contains protected verifier path(s): "
+            f"{', '.join(sorted(set(tampered)))}"
         )
 
 
-def _restore_workdir_archive(verify_name: str, workdir: str, archive_path: Path) -> None:
-    """Reset `workdir` in fresh `verify_name` and unpack the captured workspace archive."""
-    wd = workdir.rstrip("/") or "/"
-    if wd != "/":
-        q_wd = shlex.quote(wd)
-        reset_proc = subprocess.run(
-            [
-                "docker",
-                "exec",
-                "-w",
-                "/",
-                verify_name,
-                "sh",
-                "-c",
-                f"rm -rf -- {q_wd} && mkdir -p -- {q_wd}",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            check=False,
+def _restore_volume_archive(verify_name: str, dest: str, archive_path: Path) -> None:
+    """Clear `dest` contents inside `verify_name` and unpack the captured volume archive."""
+    norm_dest = posixpath.normpath(dest)
+    if norm_dest == "/":
+        raise RuntimeError("refusing to clear/restore root filesystem as a volume")
+    q_dest = shlex.quote(norm_dest)
+    clear_script = f"rm -rf -- {q_dest}/* {q_dest}/.[!.]* {q_dest}/..?* 2>/dev/null || true"
+    reset_proc = subprocess.run(
+        ["docker", "exec", "-u", "0", "-w", "/", verify_name, "sh", "-c", clear_script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if reset_proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to clear volume {norm_dest!r} in {verify_name}: "
+            f"{reset_proc.stderr.decode('utf-8', errors='replace').strip()}"
         )
-        if reset_proc.returncode != 0:
-            raise RuntimeError(
-                f"failed to reset workdir {workdir!r} in {verify_name}: "
-                f"{reset_proc.stderr.decode('utf-8', errors='replace').strip()}"
-            )
-    dst = f"{verify_name}:/" if wd == "/" else f"{verify_name}:{wd}/"
+    dst = f"{verify_name}:{norm_dest}/"
     with archive_path.open("rb") as fh:
         proc = subprocess.run(
             ["docker", "cp", "-", dst],
@@ -582,7 +660,7 @@ def _restore_workdir_archive(verify_name: str, workdir: str, archive_path: Path)
         )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"failed to restore workdir {workdir!r} into {verify_name}: "
+            f"failed to restore volume {norm_dest!r} into {verify_name}: "
             f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
         )
 
@@ -590,49 +668,56 @@ def _restore_workdir_archive(verify_name: str, workdir: str, archive_path: Path)
 def _prepare_fresh_verifier(
     *,
     task: TaskSpec,
-    image: str,
     agent_name: str,
     relay_name: str,
     net_name: str,
     verify_name: str,
-    snap_img: Optional[str],
+    snap_img: str,
     registry: _CleanupRegistry,
 ) -> None:
-    """Stop agent, destroy agent+relay+network, and launch a fresh `--network none` verifier."""
+    """Stop agent, snapshot container + volumes, destroy agent+relay+network, and launch `--network none` verifier."""
     _stop_container(agent_name)
-    if task.fmt == "minimal":
-        tmp_ws = Path(tempfile.mkdtemp(prefix=f"repro-grade-ws-{_slug(task.task_id, 20)}-"))
-        registry.add_temp_dir(tmp_ws)
-        try:
-            ws_tar = tmp_ws / "workspace.tar"
-            _extract_workdir_archive(agent_name, task.workdir, ws_tar)
-            registry.remove_container(agent_name)
-            registry.remove_container(relay_name)
-            registry.remove_network(net_name)
-            _start_verifier_container(verify_name, image, task, registry)
-            _restore_workdir_archive(verify_name, task.workdir, ws_tar)
-        finally:
-            registry.remove_temp_dir(tmp_ws)
-        return
-
-    assert snap_img is not None
     _assert_no_tampered_verifier_binaries(agent_name)
-    registry.add_image(snap_img)
-    commit_proc = subprocess.run(
-        ["docker", "commit", agent_name, snap_img],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if commit_proc.returncode != 0:
-        raise RuntimeError(
-            f"failed to snapshot container {agent_name} into {snap_img}: "
-            f"{(commit_proc.stderr or commit_proc.stdout).strip()}"
+
+    volume_dests = _inspect_volume_mounts(agent_name)
+    tmp_vol_dir: Optional[Path] = None
+    captured_volumes: List[Tuple[str, Path]] = []
+    try:
+        if volume_dests:
+            tmp_vol_dir = Path(
+                tempfile.mkdtemp(prefix=f"repro-vols-{_slug(task.task_id, 20)}-")
+            )
+            registry.add_temp_dir(tmp_vol_dir)
+            for idx, dest in enumerate(volume_dests):
+                tar_path = tmp_vol_dir / f"vol-{idx}.tar"
+                if _export_container_dir_tar(agent_name, dest, tar_path):
+                    _assert_volume_archive_no_tampered_binaries(dest, tar_path)
+                    captured_volumes.append((dest, tar_path))
+
+        registry.add_image(snap_img)
+        commit_proc = subprocess.run(
+            ["docker", "commit", agent_name, snap_img],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-    registry.remove_container(agent_name)
-    registry.remove_container(relay_name)
-    registry.remove_network(net_name)
-    _start_verifier_container(verify_name, snap_img, task, registry)
+        if commit_proc.returncode != 0:
+            raise RuntimeError(
+                f"failed to snapshot container {agent_name} into {snap_img}: "
+                f"{(commit_proc.stderr or commit_proc.stdout).strip()}"
+            )
+
+        registry.remove_container(agent_name)
+        registry.remove_container(relay_name)
+        registry.remove_network(net_name)
+
+        _start_verifier_container(verify_name, snap_img, task, registry)
+
+        for dest, tar_path in captured_volumes:
+            _restore_volume_archive(verify_name, dest, tar_path)
+    finally:
+        if tmp_vol_dir is not None:
+            registry.remove_temp_dir(tmp_vol_dir)
 
 
 def _prepare_verifier_dirs(container: str) -> None:
@@ -640,8 +725,13 @@ def _prepare_verifier_dirs(container: str) -> None:
     script = (
         "chmod -R u+rwx /tests /logs/verifier 2>/dev/null || true; "
         "if [ -L /logs ] || { [ -e /logs ] && [ ! -d /logs ]; }; then rm -f /logs; fi && "
-        "rm -rf /tests /logs/verifier && "
-        "mkdir -p /tests /logs/verifier"
+        "(rm -rf /tests /logs/verifier 2>/dev/null || "
+        "(rm -rf -- /tests/* /tests/.[!.]* /tests/..?* "
+        "/logs/verifier/* /logs/verifier/.[!.]* /logs/verifier/..?* 2>/dev/null || true)) && "
+        "mkdir -p /tests /logs/verifier && "
+        "for _f in /tests/* /tests/.[!.]* /tests/..?* "
+        "/logs/verifier/* /logs/verifier/.[!.]* /logs/verifier/..?*; do "
+        "if [ -e \"$_f\" ] || [ -L \"$_f\" ]; then exit 1; fi; done"
     )
     proc = subprocess.run(
         ["docker", "exec", container, "sh", "-c", script],
@@ -752,7 +842,7 @@ def _run_single_trial(
     relay_name = f"repro-relay-{suffix}"
     agent_name = f"repro-agent-{suffix}"
     verify_name = f"repro-verify-{suffix}"
-    snap_img: Optional[str] = f"repro-snap:{suffix}" if task.fmt == "harbor" else None
+    snap_img = f"repro-snap:{suffix}"
 
     trial_dir = out_dir / "trials" / trial_id
     trial_dir.mkdir(parents=True, exist_ok=True)
@@ -900,11 +990,10 @@ def _run_single_trial(
             _scrub_text(agent_stderr, secrets_to_mask), encoding="utf-8"
         )
 
-        # 6. Stop agent, destroy agent+relay+network, and grade inside a FRESH `--network none`
-        #    verifier container (immutable base image for minimal; diff-checked snapshot for Harbor).
+        # 6. Stop agent, snapshot container + volumes, destroy agent+relay+network, and grade
+        #    inside a FRESH `--network none` verifier container.
         _prepare_fresh_verifier(
             task=task,
-            image=image,
             agent_name=agent_name,
             relay_name=relay_name,
             net_name=net_name,
@@ -994,7 +1083,7 @@ def _run_single_trial(
             registry.remove_container(agent_name)
         if registry.has_container(relay_name):
             registry.remove_container(relay_name)
-        if snap_img is not None and registry.has_image(snap_img):
+        if registry.has_image(snap_img):
             registry.remove_image(snap_img)
         if registry.has_network(net_name):
             registry.remove_network(net_name)

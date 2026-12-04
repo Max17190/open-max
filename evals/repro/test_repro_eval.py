@@ -55,11 +55,15 @@ from evals.repro.runner import (
     _PROTECTED_VERIFIER_BINARIES,
     _assert_no_tampered_verifier_binaries,
     _assert_single_container_process,
+    _assert_volume_archive_no_tampered_binaries,
     _compute_verification_outcome,
     _copy_minimal_workspace,
     _count_container_processes,
+    _export_container_dir_tar,
+    _inspect_volume_mounts,
     _prepare_fresh_verifier,
     _prepare_verifier_dirs,
+    _restore_volume_archive,
     _run_single_trial,
     _stop_container,
     make_trial_id,
@@ -830,19 +834,24 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             self.assertIn("mkdir -p /tests /logs/verifier", script)
             self.assertLess(script.index("rm -rf /tests /logs/verifier"), script.index("mkdir -p /tests /logs/verifier"))
 
-    # #2: Fresh `--network none` verifier container AFTER destroying agent + relay containers.
+    # #2: Unified fresh `--network none` verifier container AFTER destroying agent + relay containers.
     def test_fix2_fresh_verifier_minimal_harbor_tamper_and_cleanup(self) -> None:
-        # (a) Minimal task: stop agent -> extract workdir -> destroy agent+relay+net -> launch fresh
-        #     `--network none --entrypoint ""` verifier directly from immutable base image -> restore workdir.
+        # (a) Minimal task uses the same unified path: stop -> docker diff -> inspect mounts ->
+        #     docker commit (preserving files outside workdir like /tmp/result.json + installed pkgs) ->
+        #     destroy agent+relay+net (`rm -fv`) -> launch fresh `--network none --entrypoint ""` verifier!
         min_calls: list[list[str]] = []
 
-        def fake_minimal_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess:
+        def fake_minimal_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
             min_calls.append(cmd)
-            if cmd[:3] == ["docker", "cp", "repro-agent-min:/workspace/."]:
-                stdout_fh = kw.get("stdout")
-                if stdout_fh is not None and hasattr(stdout_fh, "write"):
-                    stdout_fh.write(b"fake-tar-bytes")
-                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[:2] == ["docker", "diff"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "C /workspace\nA /workspace/fix.py\nA /tmp/result.json\nC /usr/local/lib\nA /usr/local/lib/pkg.py\n",
+                    "",
+                )
+            if cmd[:2] == ["docker", "inspect"] and "{{json .Mounts}}" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "[]\n", "")
             if cmd[:2] == ["docker", "inspect"]:
                 return subprocess.CompletedProcess(cmd, 0, "true\n", "")
             if cmd[:2] == ["docker", "top"]:
@@ -874,19 +883,29 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         with mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_minimal_run):
             _prepare_fresh_verifier(
                 task=min_task,
-                image="python:3.12-slim",
                 agent_name="repro-agent-min",
                 relay_name="repro-relay-min",
                 net_name="repro-net-min",
                 verify_name="repro-verify-min",
-                snap_img=None,
+                snap_img="repro-snap:test-min",
                 registry=reg_min,
             )
+            self.assertTrue(reg_min.has_image("repro-snap:test-min"))
+            self.assertTrue(reg_min.has_container("repro-verify-min"))
+            reg_min.cleanup_all()
 
         self.assertEqual(min_calls[0], ["docker", "stop", "-t", "0", "repro-agent-min"])
-        self.assertEqual(min_calls[1], ["docker", "cp", "repro-agent-min:/workspace/.", "-"])
-        idx_rm_agent = min_calls.index(["docker", "rm", "-f", "repro-agent-min"])
-        idx_rm_relay = min_calls.index(["docker", "rm", "-f", "repro-relay-min"])
+        self.assertEqual(min_calls[1], ["docker", "diff", "repro-agent-min"])
+        self.assertEqual(
+            min_calls[2],
+            ["docker", "inspect", "--format", "{{json .Mounts}}", "repro-agent-min"],
+        )
+        self.assertEqual(
+            min_calls[3],
+            ["docker", "commit", "repro-agent-min", "repro-snap:test-min"],
+        )
+        idx_rm_agent = min_calls.index(["docker", "rm", "-fv", "repro-agent-min"])
+        idx_rm_relay = min_calls.index(["docker", "rm", "-fv", "repro-relay-min"])
         idx_rm_net = min_calls.index(["docker", "network", "rm", "repro-net-min"])
         run_verify_idx = next(
             i for i, c in enumerate(min_calls) if c[:2] == ["docker", "run"] and "repro-verify-min" in c
@@ -900,15 +919,17 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         self.assertEqual(verify_run_cmd[verify_run_cmd.index("--network") + 1], "none")
         self.assertIn("--entrypoint", verify_run_cmd)
         self.assertEqual(verify_run_cmd[verify_run_cmd.index("--entrypoint") + 1], "")
-        self.assertEqual(verify_run_cmd[-3:], ["python:3.12-slim", "sleep", "8640000"])
-        self.assertIn(["docker", "cp", "-", "repro-verify-min:/workspace/"], min_calls)
-        self.assertFalse(any(c[:2] == ["docker", "commit"] for c in min_calls))
+        self.assertEqual(verify_run_cmd[-3:], ["repro-snap:test-min", "sleep", "8640000"])
+        idx_rm_verify = min_calls.index(["docker", "rm", "-fv", "repro-verify-min"])
+        idx_rmi_min = min_calls.index(["docker", "rmi", "-f", "repro-snap:test-min"])
+        self.assertLess(idx_rm_verify, idx_rmi_min)
         self.assertFalse(reg_min.has_container("repro-agent-min"))
         self.assertFalse(reg_min.has_container("repro-relay-min"))
         self.assertFalse(reg_min.has_network("repro-net-min"))
-        self.assertTrue(reg_min.has_container("repro-verify-min"))
+        self.assertFalse(reg_min.has_container("repro-verify-min"))
+        self.assertFalse(reg_min.has_image("repro-snap:test-min"))
 
-        # (b) Harbor task: stop agent -> docker diff check -> docker commit -> destroy agent+relay+net ->
+        # (b) Harbor task: stop agent -> docker diff -> inspect mounts -> docker commit -> destroy agent+relay+net ->
         #     launch fresh `--network none --entrypoint ""` verifier from snapshot -> cleanup removes container THEN rmi -f!
         hb_calls: list[list[str]] = []
 
@@ -921,6 +942,8 @@ class TestGreptileReviewRegressions(unittest.TestCase):
                     "C /app\nC /app/solution.py\nC /usr\nC /usr/bin\nA /usr/bin/my-helper\n",
                     "",
                 )
+            if cmd[:2] == ["docker", "inspect"] and "{{json .Mounts}}" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "[]\n", "")
             if cmd[:2] == ["docker", "inspect"]:
                 return subprocess.CompletedProcess(cmd, 0, "true\n", "")
             if cmd[:2] == ["docker", "top"]:
@@ -952,7 +975,6 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         with mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_harbor_run):
             _prepare_fresh_verifier(
                 task=hb_task,
-                image="alpine:3.20",
                 agent_name="repro-agent-hb",
                 relay_name="repro-relay-hb",
                 net_name="repro-net-hb",
@@ -966,9 +988,13 @@ class TestGreptileReviewRegressions(unittest.TestCase):
 
         self.assertEqual(hb_calls[0], ["docker", "stop", "-t", "0", "repro-agent-hb"])
         self.assertEqual(hb_calls[1], ["docker", "diff", "repro-agent-hb"])
-        self.assertEqual(hb_calls[2], ["docker", "commit", "repro-agent-hb", "repro-snap:test-hb"])
-        idx_hb_rm_agent = hb_calls.index(["docker", "rm", "-f", "repro-agent-hb"])
-        idx_hb_rm_relay = hb_calls.index(["docker", "rm", "-f", "repro-relay-hb"])
+        self.assertEqual(
+            hb_calls[2],
+            ["docker", "inspect", "--format", "{{json .Mounts}}", "repro-agent-hb"],
+        )
+        self.assertEqual(hb_calls[3], ["docker", "commit", "repro-agent-hb", "repro-snap:test-hb"])
+        idx_hb_rm_agent = hb_calls.index(["docker", "rm", "-fv", "repro-agent-hb"])
+        idx_hb_rm_relay = hb_calls.index(["docker", "rm", "-fv", "repro-relay-hb"])
         idx_hb_run = next(
             i for i, c in enumerate(hb_calls) if c[:2] == ["docker", "run"] and "repro-verify-hb" in c
         )
@@ -979,13 +1005,13 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         self.assertEqual(hb_run_cmd[hb_run_cmd.index("--entrypoint") + 1], "")
         self.assertEqual(hb_run_cmd[-3:], ["repro-snap:test-hb", "sleep", "8640000"])
         # cleanup_all() MUST remove verifier container BEFORE `docker rmi -f` on snapshot image!
-        idx_hb_rm_verify = hb_calls.index(["docker", "rm", "-f", "repro-verify-hb"])
+        idx_hb_rm_verify = hb_calls.index(["docker", "rm", "-fv", "repro-verify-hb"])
         idx_hb_rmi = hb_calls.index(["docker", "rmi", "-f", "repro-snap:test-hb"])
         self.assertLess(idx_hb_rm_verify, idx_hb_rmi)
         self.assertFalse(reg_hb.has_image("repro-snap:test-hb"))
         self.assertFalse(reg_hb.has_container("repro-verify-hb"))
 
-        # (c) Harbor `docker diff` fails closed on EVERY protected verifier/bootstrap binary!
+        # (c) `docker diff` fails closed on EVERY protected verifier/bootstrap binary (both minimal & harbor)!
         for bad_path in (
             "/bin/sh",
             "/usr/bin/sh",
@@ -1012,6 +1038,25 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             ):
                 with self.assertRaises(RuntimeError, msg=f"failed to reject tampered {bad_path}"):
                     _assert_no_tampered_verifier_binaries("repro-agent-tampered")
+
+        # Volume archives overlapping protected dirs also reject tampered binaries while allowing benign files.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_etc_tar = Path(tmp) / "clean-etc.tar"
+            with tarfile.open(clean_etc_tar, mode="w") as tf:
+                info = tarfile.TarInfo(name="./hosts")
+                data = b"127.0.0.1 localhost\n"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            _assert_volume_archive_no_tampered_binaries("/etc", clean_etc_tar)
+
+            bad_etc_tar = Path(tmp) / "bad-etc.tar"
+            with tarfile.open(bad_etc_tar, mode="w") as tf:
+                info = tarfile.TarInfo(name="./ld.so.preload")
+                data = b"/tmp/evil.so\n"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            with self.assertRaises(RuntimeError):
+                _assert_volume_archive_no_tampered_binaries("/etc", bad_etc_tar)
 
         # Fails closed if `docker diff` or `docker stop -t 0` fails.
         with mock.patch(
@@ -1046,6 +1091,373 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         with mock.patch("evals.repro.runner.subprocess.run", side_effect=fallback_top):
             self.assertEqual(_count_container_processes("repro-verify-test"), 1)
 
+    def test_fix2_minimal_trial_preserves_outside_workdir_and_blocks_forged_reward_and_tamper(self) -> None:
+        # (a) Minimal trial commits full container state (preserving /tmp/result.json outside workdir),
+        #     resets /tests & /logs/verifier before copying verify.sh, ignores forged reward.txt when
+        #     verify.sh fails, and cleans up with `docker rm -fv` + `docker rmi -f`.
+        calls: list[list[str]] = []
+
+        def fake_min_trial_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            if cmd[:3] == ["docker", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "172.20.0.1\n", "")
+            if cmd[:2] == ["docker", "inspect"] and "{{json .Mounts}}" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "[]\n", "")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+            if cmd[:2] == ["docker", "diff"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "A /tmp/result.json\nC /logs\nA /logs/verifier/reward.txt\n",
+                    "",
+                )
+            if cmd[:2] == ["docker", "top"]:
+                return subprocess.CompletedProcess(cmd, 0, "PID\n7777\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        # Agent exits 0, verify.sh exits 1 (even though agent forged /logs/verifier/reward.txt).
+        exec_results = iter([(0, "wrote /tmp/result.json\n", "", False), (1, "failed\n", "", False)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            verify_sh = tmp_path / "verify.sh"
+            verify_sh.write_text("#!/bin/sh\ntest -f /tmp/result.json\n", encoding="utf-8")
+            fake_bin = tmp_path / "openmax"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o755)
+            art = ToolArtifact("openmax", "local", fake_bin, True, "1.0", "0" * 64, "x86_64")
+            arm = ArmSpec(name="openmax", kind="openmax", artifact=art)
+            task = TaskSpec(
+                task_id="min-outside-workdir",
+                fmt="minimal",
+                root_dir=tmp_path,
+                prompt="write /tmp/result.json",
+                dockerfile=None,
+                docker_image="python:3.12-slim",
+                workdir="/workspace",
+                workspace_dir=None,
+                tests_dir=None,
+                verify_script=verify_sh,
+                timeout_secs=60,
+                verifier_timeout_secs=30,
+                cpus=1.0,
+                memory_mb=512,
+                content_sha256="d" * 64,
+            )
+            meter = MeterProxy(
+                upstream_base_url="http://127.0.0.1:9/v1",
+                upstream_api_key="sk-dummy-min-unit",
+                out_dir=tmp_path / "out",
+            )
+            reg = _CleanupRegistry()
+            try:
+                with (
+                    mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_min_trial_run),
+                    mock.patch(
+                        "evals.repro.runner._run_with_timeout",
+                        side_effect=lambda *_a, **_kw: next(exec_results),
+                    ),
+                ):
+                    res = _run_single_trial(
+                        run_id="min01",
+                        task=task,
+                        image="python:3.12-slim",
+                        arm=arm,
+                        meter=meter,
+                        out_dir=tmp_path / "out",
+                        model="gpt-6.1",
+                        wire_api="responses",
+                        effort=None,
+                        timeout_secs=60,
+                        offline=True,
+                        registry=reg,
+                    )
+            finally:
+                meter._server.server_close()
+
+        self.assertFalse(res.passed)
+        self.assertEqual(res.reward, 0.0)
+        self.assertIsNone(res.infra_error)
+        self.assertTrue(res.tests_injected_after_revoke)
+        commit_cmd = next(c for c in calls if c[:2] == ["docker", "commit"])
+        snap_img = commit_cmd[-1]
+        self.assertTrue(snap_img.startswith("repro-snap:"))
+        # Minimal trial MUST reset /tests & /logs/verifier in verify container before copying verify.sh,
+        # and MUST NEVER read /logs/verifier/reward.txt!
+        reset_idx = next(
+            i for i, c in enumerate(calls) if c[:2] == ["docker", "exec"] and "rm -rf /tests /logs/verifier" in c[-1]
+        )
+        cp_verify_idx = next(
+            i for i, c in enumerate(calls) if c[:2] == ["docker", "cp"] and c[-1].endswith(":/tests/verify.sh")
+        )
+        self.assertLess(reset_idx, cp_verify_idx)
+        self.assertFalse(
+            any(c[:2] == ["docker", "exec"] and c[-2:] == ["cat", "/logs/verifier/reward.txt"] for c in calls)
+        )
+        verify_name = calls[cp_verify_idx][-1].split(":", 1)[0]
+        self.assertLess(
+            calls.index(["docker", "rm", "-fv", verify_name]),
+            calls.index(["docker", "rmi", "-f", snap_img]),
+        )
+        self.assertFalse(reg.has_container(verify_name))
+        self.assertFalse(reg.has_image(snap_img))
+
+        # (b) Minimal trial MUST fail closed if agent tampered with a protected verifier binary (e.g. /bin/sh).
+        tamper_calls: list[list[str]] = []
+
+        def fake_tamper_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            tamper_calls.append(cmd)
+            if cmd[:3] == ["docker", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "172.20.0.1\n", "")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+            if cmd[:2] == ["docker", "diff"]:
+                return subprocess.CompletedProcess(cmd, 0, "C /bin/sh\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            verify_sh = tmp_path / "verify.sh"
+            verify_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin = tmp_path / "openmax"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o755)
+            art = ToolArtifact("openmax", "local", fake_bin, True, "1.0", "0" * 64, "x86_64")
+            arm = ArmSpec(name="openmax", kind="openmax", artifact=art)
+            task = TaskSpec(
+                task_id="min-tamper",
+                fmt="minimal",
+                root_dir=tmp_path,
+                prompt="do not tamper",
+                dockerfile=None,
+                docker_image="alpine:3.20",
+                workdir="/workspace",
+                workspace_dir=None,
+                tests_dir=None,
+                verify_script=verify_sh,
+                timeout_secs=60,
+                verifier_timeout_secs=30,
+                cpus=1.0,
+                memory_mb=512,
+                content_sha256="e" * 64,
+            )
+            meter = MeterProxy(
+                upstream_base_url="http://127.0.0.1:9/v1",
+                upstream_api_key="sk-dummy-min-tamper",
+                out_dir=tmp_path / "out",
+            )
+            reg_t = _CleanupRegistry()
+            try:
+                with (
+                    mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_tamper_run),
+                    mock.patch("evals.repro.runner._run_with_timeout", return_value=(0, "", "", False)),
+                ):
+                    res_t = _run_single_trial(
+                        run_id="min02",
+                        task=task,
+                        image="alpine:3.20",
+                        arm=arm,
+                        meter=meter,
+                        out_dir=tmp_path / "out",
+                        model="gpt-6.1",
+                        wire_api="responses",
+                        effort=None,
+                        timeout_secs=60,
+                        offline=True,
+                        registry=reg_t,
+                    )
+            finally:
+                meter._server.server_close()
+
+        self.assertFalse(res_t.passed)
+        self.assertIsNotNone(res_t.infra_error)
+        self.assertIn("/bin/sh", res_t.infra_error or "")
+        self.assertFalse(any(c[:2] == ["docker", "commit"] for c in tamper_calls))
+        self.assertFalse(any("repro-verify-" in " ".join(c) for c in tamper_calls))
+
+    def test_fix2_volume_backed_container_preserved_restored_and_cleaned_up(self) -> None:
+        # (a) `_inspect_volume_mounts` selects RW volume mounts (parent-first), skipping bind mounts & harness dirs.
+        mounts_json = json.dumps(
+            [
+                {"Type": "bind", "Destination": "/opt/eval-tools/openmax", "RW": False},
+                {"Type": "volume", "Destination": "/app/nested", "RW": True},
+                {"Type": "volume", "Destination": "/app/", "RW": True},
+                {"Type": "volume", "Destination": "/tests", "RW": True},
+                {"Type": "volume", "Destination": "/tests/sub", "RW": True},
+                {"Type": "volume", "Destination": "/logs/verifier", "RW": True},
+                {"Type": "volume", "Destination": "/logs/verifier/nested", "RW": True},
+                {"Type": "volume", "Destination": "/opt/eval-tools", "RW": True},
+                {"Type": "volume", "Destination": "/readonly-vol", "RW": False},
+                {"Type": "volume", "Destination": "/", "RW": True},
+                {"Type": "tmpfs", "Destination": "/run", "RW": True},
+            ]
+        )
+        with mock.patch(
+            "evals.repro.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, mounts_json + "\n", ""),
+        ):
+            self.assertEqual(_inspect_volume_mounts("repro-agent-vol"), ["/app", "/app/nested"])
+
+        with mock.patch(
+            "evals.repro.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, "", "inspect failed"),
+        ):
+            with self.assertRaises(RuntimeError):
+                _inspect_volume_mounts("repro-agent-vol")
+
+        # (b) `_export_container_dir_tar` returns False for missing path and fails closed on daemon error.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_tar = Path(tmp) / "missing.tar"
+            with mock.patch(
+                "evals.repro.runner.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    [],
+                    1,
+                    b"",
+                    b"Error response from daemon: Could not find the file /missing/. in container c\n",
+                ),
+            ):
+                self.assertFalse(_export_container_dir_tar("c", "/missing", out_tar))
+                self.assertFalse(out_tar.exists())
+
+            with mock.patch(
+                "evals.repro.runner.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 1, b"", b"permission denied"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    _export_container_dir_tar("c", "/app", out_tar)
+
+        # (c) Full `_prepare_fresh_verifier` on a `VOLUME /app` + missing volume container:
+        #     detects /app, tar-streams /app out of stopped agent, commits & destroys agent (`rm -fv`),
+        #     launches `--network none` verifier, clears /app contents, restores exact tar bytes, and cleans up!
+        vol_payload = b"TAR_ARCHIVE_FOR_VOLUME_APP_PAYLOAD_BYTES"
+        restored_bytes: list[bytes] = []
+        vol_calls: list[list[str]] = []
+
+        agent_mounts = json.dumps(
+            [
+                {"Type": "bind", "Destination": "/opt/eval-tools/openmax", "RW": False},
+                {"Type": "volume", "Destination": "/app", "RW": True},
+                {"Type": "volume", "Destination": "/missing", "RW": True},
+                {"Type": "volume", "Destination": "/tests", "RW": True},
+                {"Type": "volume", "Destination": "/logs/verifier", "RW": True},
+            ]
+        )
+
+        def fake_vol_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess:
+            vol_calls.append(cmd)
+            if cmd[:2] == ["docker", "diff"]:
+                return subprocess.CompletedProcess(cmd, 0, "A /tmp/outside.txt\n", "")
+            if cmd[:2] == ["docker", "inspect"] and "{{json .Mounts}}" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, agent_mounts + "\n", "")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+            if cmd[:3] == ["docker", "cp", "repro-agent-vol:/app/."]:
+                stdout_fh = kw.get("stdout")
+                if stdout_fh is not None and hasattr(stdout_fh, "write"):
+                    stdout_fh.write(vol_payload)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[:3] == ["docker", "cp", "repro-agent-vol:/missing/."]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    b"",
+                    b"Error response from daemon: Could not find the file /missing/. in container repro-agent-vol\n",
+                )
+            if cmd[:3] == ["docker", "cp", "-"]:
+                stdin_fh = kw.get("stdin")
+                if stdin_fh is not None and hasattr(stdin_fh, "read"):
+                    restored_bytes.append(stdin_fh.read())
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[:2] == ["docker", "top"]:
+                return subprocess.CompletedProcess(cmd, 0, "PID\n5555\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        vol_task = TaskSpec(
+            task_id="vol-app-task",
+            fmt="harbor",
+            root_dir=Path("/tmp/vol-app-task"),
+            prompt="edit /app and /tmp/outside.txt",
+            dockerfile=None,
+            docker_image="repro-vol-app:test",
+            workdir="/app",
+            workspace_dir=None,
+            tests_dir=Path("/tmp/vol-app-task/tests"),
+            verify_script=Path("/tmp/vol-app-task/tests/test.sh"),
+            timeout_secs=60,
+            verifier_timeout_secs=30,
+            cpus=1.0,
+            memory_mb=512,
+            content_sha256="f" * 64,
+        )
+        reg_v = _CleanupRegistry()
+        reg_v.add_network("repro-net-vol")
+        reg_v.add_container("repro-relay-vol")
+        reg_v.add_container("repro-agent-vol")
+
+        with mock.patch("evals.repro.runner.subprocess.run", side_effect=fake_vol_run):
+            _prepare_fresh_verifier(
+                task=vol_task,
+                agent_name="repro-agent-vol",
+                relay_name="repro-relay-vol",
+                net_name="repro-net-vol",
+                verify_name="repro-verify-vol",
+                snap_img="repro-snap:test-vol",
+                registry=reg_v,
+            )
+            reg_v.cleanup_all()
+
+        idx_stop = vol_calls.index(["docker", "stop", "-t", "0", "repro-agent-vol"])
+        idx_diff = vol_calls.index(["docker", "diff", "repro-agent-vol"])
+        idx_inspect = vol_calls.index(
+            ["docker", "inspect", "--format", "{{json .Mounts}}", "repro-agent-vol"]
+        )
+        idx_cp_out = vol_calls.index(["docker", "cp", "repro-agent-vol:/app/.", "-"])
+        idx_commit = vol_calls.index(["docker", "commit", "repro-agent-vol", "repro-snap:test-vol"])
+        idx_rm_agent = vol_calls.index(["docker", "rm", "-fv", "repro-agent-vol"])
+        idx_rm_relay = vol_calls.index(["docker", "rm", "-fv", "repro-relay-vol"])
+        idx_rm_net = vol_calls.index(["docker", "network", "rm", "repro-net-vol"])
+        idx_run_verify = next(
+            i for i, c in enumerate(vol_calls) if c[:2] == ["docker", "run"] and "repro-verify-vol" in c
+        )
+        idx_clear_app = next(
+            i
+            for i, c in enumerate(vol_calls)
+            if c[:2] == ["docker", "exec"] and "rm -rf -- /app/* /app/.[!.]* /app/..?*" in c[-1]
+        )
+        idx_cp_in = vol_calls.index(["docker", "cp", "-", "repro-verify-vol:/app/"])
+        idx_rm_verify = vol_calls.index(["docker", "rm", "-fv", "repro-verify-vol"])
+        idx_rmi_snap = vol_calls.index(["docker", "rmi", "-f", "repro-snap:test-vol"])
+
+        self.assertLess(idx_stop, idx_diff)
+        self.assertLess(idx_diff, idx_inspect)
+        self.assertLess(idx_inspect, idx_cp_out)
+        self.assertLess(idx_cp_out, idx_commit)
+        self.assertLess(idx_commit, idx_rm_agent)
+        self.assertLess(idx_rm_agent, idx_run_verify)
+        self.assertLess(idx_rm_relay, idx_run_verify)
+        self.assertLess(idx_rm_net, idx_run_verify)
+        self.assertLess(idx_run_verify, idx_clear_app)
+        self.assertLess(idx_clear_app, idx_cp_in)
+        self.assertLess(idx_cp_in, idx_rm_verify)
+        self.assertLess(idx_rm_verify, idx_rmi_snap)
+        self.assertEqual(restored_bytes, [vol_payload])
+        self.assertEqual(vol_calls[idx_run_verify][vol_calls[idx_run_verify].index("--network") + 1], "none")
+        # Skipped harness volumes (/tests, /logs/verifier) and missing volume must NOT be restored.
+        self.assertFalse(any("repro-verify-vol:/tests" in " ".join(c) for c in vol_calls))
+        self.assertFalse(any("repro-verify-vol:/logs/verifier" in " ".join(c) for c in vol_calls))
+        self.assertFalse(any("repro-verify-vol:/missing" in " ".join(c) for c in vol_calls))
+        self.assertFalse(reg_v.has_container("repro-agent-vol"))
+        self.assertFalse(reg_v.has_container("repro-verify-vol"))
+        self.assertFalse(reg_v.has_image("repro-snap:test-vol"))
+        self.assertFalse(reg_v.has_network("repro-net-vol"))
+        self.assertEqual(reg_v._temp_dirs, set())
+
+        # `_restore_volume_archive` refuses root `/` defensively.
+        with self.assertRaises(RuntimeError):
+            _restore_volume_archive("repro-verify-vol", "/", Path("/dev/null"))
+
     def test_fix2_run_single_trial_harbor_grades_in_fresh_verifier_and_cleans_snapshot(self) -> None:
         calls: list[list[str]] = []
         run_cmds: list[list[str]] = []
@@ -1054,6 +1466,8 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             calls.append(cmd)
             if cmd[:3] == ["docker", "network", "inspect"]:
                 return subprocess.CompletedProcess(cmd, 0, "172.20.0.1\n", "")
+            if cmd[:2] == ["docker", "inspect"] and "{{json .Mounts}}" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "[]\n", "")
             if cmd[:2] == ["docker", "inspect"]:
                 return subprocess.CompletedProcess(cmd, 0, "true\n", "")
             if cmd[:2] == ["docker", "diff"]:
@@ -1144,13 +1558,13 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         self.assertEqual(verify_run[verify_run.index("--entrypoint") + 1], "")
         self.assertEqual(verify_run[verify_run.index("--network") + 1], "none")
 
-        # Snapshot image committed and cleaned up with `docker rmi -f` AFTER `docker rm -f verify_name`.
+        # Snapshot image committed and cleaned up with `docker rmi -f` AFTER `docker rm -fv verify_name`.
         commit_cmd = next(c for c in calls if c[:2] == ["docker", "commit"])
         snap_img = commit_cmd[-1]
         self.assertTrue(snap_img.startswith("repro-snap:"))
         self.assertIn(["docker", "cp", f"{tests_dir}/.", f"{verify_name}:/tests/"], calls)
         self.assertIn(["docker", "exec", verify_name, "cat", "/logs/verifier/reward.txt"], calls)
-        idx_rm_verify = calls.index(["docker", "rm", "-f", verify_name])
+        idx_rm_verify = calls.index(["docker", "rm", "-fv", verify_name])
         idx_rmi_snap = calls.index(["docker", "rmi", "-f", snap_img])
         self.assertLess(idx_rm_verify, idx_rmi_snap)
         self.assertFalse(reg.has_container(verify_name))
