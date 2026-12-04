@@ -1,4 +1,3 @@
-//! Named OpenAI-compatible providers (`~/.openmax/providers.json`); missing file falls back to flat settings.
 use crate::config::Settings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -6,9 +5,6 @@ use std::path::{Path, PathBuf};
 mod setup;
 pub use setup::{edit_catalog, read_catalog};
 
-fn default_compaction_tokens(context_tokens: usize) -> usize {
-    context_tokens.saturating_mul(4) / 5
-}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompatFlags {
@@ -325,11 +321,10 @@ fn check_providers_text(text: &str) -> Result<(usize, Vec<String>), String> {
             bail(m.max_tokens == Some(0), format!("provider '{n}' model '{id}' has zero max_tokens"))?;
         }
     }
-    Ok((file.providers.len(), unknown_key_warnings(text)))
+    Ok((file.providers.len(), unknown_key_warnings(&raw)))
 }
-fn unknown_key_warnings(text: &str) -> Vec<String> {
+fn unknown_key_warnings(val: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else { return out };
     let Some(top) = val.as_object() else { return out };
     let mut chk = |obj: &serde_json::Map<String, serde_json::Value>, known: &str, place: &str| {
         for key in obj.keys().filter(|k| !known.split('|').any(|n| n == *k)) {
@@ -480,7 +475,7 @@ pub fn resolve_endpoint(settings: &Settings, data_dir: &Path) -> Result<ActiveEn
     Ok(ActiveEndpoint {
         wire_api, chatgpt, provider, base_url, api_key, headers, model: model.to_string(),
         context_tokens, max_tokens, reply_reserve, reply_room, reply_ceiling, reports_cuts,
-        compaction_tokens: settings.compaction_tokens.or_else(|| me.and_then(|m| m.compaction_tokens)).unwrap_or_else(|| default_compaction_tokens(context_tokens)),
+        compaction_tokens: settings.compaction_tokens.or_else(|| me.and_then(|m| m.compaction_tokens)).unwrap_or_else(|| context_tokens.saturating_mul(4) / 5),
         temperature: (!compat.omit_temperature).then_some(settings.temperature).flatten(),
         reasoning_effort: settings.reasoning_effort, compat, idle_timeout_secs, key_hint,
         image_input: settings.image_input.unwrap_or(me.is_some_and(|m| m.image_input)),

@@ -1,35 +1,12 @@
-//! `settings.json`: the resolved configuration for a data dir.
-//!
-//! Parsing is strict and fail-closed. An unknown key, an unparseable value, or
-//! an unrecognized `approval_mode` is an error that stops the run, never a
-//! silent fallback to a default. The reason is asymmetric risk: a typo in
-//! `approval_mode` that quietly became `auto` would hand the agent authority
-//! the user believed they had withheld, and they would not find out until
-//! something ran.
-//!
-//! For the same reason there is no default endpoint. An empty `base_url` is a
-//! hard resolve error rather than a guess at localhost, so a misconfigured
-//! install fails at startup instead of silently talking to whatever happens to
-//! be listening. There is no default context window either: the harness
-//! never queries one, and a guess compacts a large model early or lets a
-//! small one fail for length, so a missing `context_tokens` is a resolve
-//! error that names where to set it.
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Execution policy for tools and extensions. Parsed strictly: an unrecognized value is a
-/// configuration error, never a silent fallback, because a typo here would
-/// otherwise weaken the approval gate the user asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApprovalMode {
-    /// Skip confirmation and extension content grants; retain deny rules and validation.
     Auto,
-    /// Prompt for mutating tools and permission `ask` rules.
     Ask,
-    /// Block mutating tools and calls requiring approval.
     Readonly,
 }
 
@@ -51,9 +28,7 @@ impl ApprovalMode {
         }
     }
 
-    /// Whichever of the two lets the agent do less: readonly, then ask, then
-    /// auto. Spelled out rather than derived from the variant order, so
-    /// reordering the variants cannot quietly loosen a running gate.
+    // Explicit rather than derived from discriminant order so reordering cannot loosen gates.
     pub fn stricter(self, other: Self) -> Self {
         match (self, other) {
             (ApprovalMode::Readonly, _) | (_, ApprovalMode::Readonly) => ApprovalMode::Readonly,
@@ -63,24 +38,40 @@ impl ApprovalMode {
     }
 }
 
-/// Explicit provider request setting. Absence leaves the model's default intact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ReasoningEffort { None, Minimal, Low, Medium, High, XHigh, Max }
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
 
 impl ReasoningEffort {
-    pub const LEVELS: [&'static str; 8] = ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    pub const LEVELS: [&'static str; 8] =
+        ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
     pub fn parse(value: &str) -> Result<Option<Self>, String> {
-        if value == "default" { return Ok(None); }
-        serde_json::from_value(serde_json::Value::String(value.into())).map(Some)
-            .map_err(|_| format!("invalid reasoning effort {value:?}; choose {}", Self::LEVELS.join(", ")))
+        if value == "default" {
+            return Ok(None);
+        }
+        serde_json::from_value(serde_json::Value::String(value.into())).map(Some).map_err(|_| {
+            format!("invalid reasoning effort {value:?}; choose {}", Self::LEVELS.join(", "))
+        })
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::None => "none", Self::Minimal => "minimal", Self::Low => "low", Self::Medium => "medium",
-            Self::High => "high", Self::XHigh => "xhigh", Self::Max => "max",
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 }
@@ -88,104 +79,46 @@ impl ReasoningEffort {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Named provider from `providers.json`. When set and found, supplies
-    /// base_url, credentials, and headers; flat fields remain the fallback.
     #[serde(default)]
     pub provider: Option<String>,
-    /// OpenAI-compatible base URL. There is no default endpoint: an empty
-    /// value is a hard resolve error, never a silent localhost fallback.
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
     pub approval_mode: ApprovalMode,
-    /// The model's context window in tokens. No default: the harness never
-    /// queries the server, and a guessed window is wrong in one direction or
-    /// the other (too small compacts a large model's history early, too large
-    /// lets a small model's requests fail for length). Required at resolve
-    /// unless the named provider's model entry supplies it.
     pub context_tokens: Option<usize>,
     pub max_tokens: usize,
-    /// Sent only when set; unset leaves sampling to the server's default.
-    /// Some models accept nothing else: OpenAI's reasoning models reject any
-    /// temperature but 1. Skipped when unset so a settings save never pins a
-    /// value the user did not choose.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// Byte cap for bash/external tool output before truncation with
-    /// spill-to-file. Unset means the tuned built-in default.
     pub max_output_bytes: Option<usize>,
-    /// read_file shows an image file (PNG, JPEG, GIF, WebP, up to 5 MiB) to
-    /// the model as an image. Unset follows the model entry's `image_input`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_input: Option<bool>,
-    /// Base64 bytes of images one request carries: past it, the oldest a tool
-    /// returned before the latest reply become lines, down to half of it.
-    /// Unset is 16 MiB (`compaction::IMAGE_BYTES`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_bytes: Option<usize>,
-    /// Global compaction ceiling for transcript plus frozen tool schemas.
-    /// Unset uses the active model's ceiling or the built-in default.
-    /// The ceiling is floored at 20,000 tokens, capped by the window budget,
-    /// and falls back to that budget when an automatic prune cannot reach its target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_tokens: Option<usize>,
-    /// The most an automatic cut keeps of the newest exchanges, its note
-    /// included, in tokens. Unset keeps 20,000. Floored at 4,000, and a cut
-    /// still keeps at most a quarter of its trigger.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_keep_tokens: Option<usize>,
-    /// Maximum number of priced cliff compactions per turn when the active
-    /// model has declared or built-in default `prices`. Unset defaults to 3; 0 disables them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_max_resets: Option<u32>,
-    /// Ceiling on the tokens one turn may spend across the agent requests it
-    /// makes, counted as a provider bills them: prompt plus completion, with
-    /// cached prompt tokens at full value, because what this bounds is the
-    /// work a turn may ask for and not what it happened to cost. Enforced at
-    /// admission: a request goes out only when what the turn has spent plus
-    /// the request's own estimated size still fits, so the ceiling refuses
-    /// the request it cannot afford instead of the one after it. The reply
-    /// side is not reserved. Output tokens and input-estimation error can
-    /// exceed the cap; a request whose estimate cannot fit is withheld.
-    /// Compaction summaries share this ceiling. When a summary cannot fit,
-    /// compaction keeps its deterministic digest and makes no summary request.
-    /// None means no ceiling.
     pub max_agent_tokens: Option<usize>,
-    /// Runtime-only cumulative completion-token cap and shared atomic counter
-    /// across one or more turns (used by `--second-look` hand-backs). Enforced
-    /// before every request (`spent < limit`) and by clamping each request's
-    /// `max_tokens` to the remaining allowance (`limit - spent`).
     #[serde(skip)]
     pub max_agent_output_tokens: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
-    /// Cap on agent tool/model iterations per turn (main loop).
     #[serde(default = "default_max_agent_iterations")]
     pub max_agent_iterations: usize,
-    /// Maximum number of read-only tool calls admitted concurrently.
-    /// Runtime code clamps configured values to 1..=32.
     #[serde(default = "default_max_parallel_tools")]
     pub max_parallel_tools: usize,
-    /// A soft budget of model requests per turn, told to the model in notes
-    /// in the history: at the turn's start, then as its requests reach 50,
-    /// 75, 90 and 100 percent of it. Guidance only: it never ends a turn or
-    /// changes a limit. Unset or 0 adds no note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_budget: Option<usize>,
-    /// That budget set from the turn's pace, unless `request_budget` is set (0 included): this many times the requests sent when a command first runs after a file change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_budget_cycles: Option<f64>,
-    /// Bytes of `AGENTS.md` a new session carries; unset scales with the window (`prompt::agents_md_cap`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents_md_bytes: Option<usize>,
-    /// Seconds a bash command's processes may use no CPU and read or write nothing before it is stopped as stuck; unset watches only after a memory kill; 0 is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stuck_command_secs: Option<u64>,
 }
 
-/// A change across several files with its tests routinely takes more than
-/// fifty tool rounds, so the default leaves room for that and still ends a
-/// turn that never stops calling tools.
 fn default_max_agent_iterations() -> usize {
     300
 }
@@ -228,25 +161,6 @@ pub fn settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("settings.json")
 }
 
-/// Settings keys given on the command line. `--base-url`, `--api-key`,
-/// `--model` and `--context-tokens` each name the key of the same name, and
-/// `--provider` picks a providers.json endpoint. One rule decides what each
-/// of the four does, so the first run configures an install with no file
-/// written by hand, and no later run rewrites it by accident:
-///
-/// - a key settings.json leaves unset (no file, an empty `base_url` or
-///   `model`, no `api_key` or `context_tokens`) is written to the file;
-/// - a key the file sets to another value is overridden for this run only;
-/// - a flag equal to the file's value changes nothing.
-///
-/// A key is written only when the run uses the endpoint settings.json
-/// selects. `--base-url` names the flat endpoint, so beside a
-/// `settings.provider` it sets that provider aside for the run, a
-/// `--base-url` other than the one the file sets is another server, and a
-/// `--provider` other than the file's picks another endpoint; then every
-/// flag is for this run only, because a key written for one endpoint would
-/// configure the other (a key for one server sent to another). An override stays the run's through every save the
-/// session makes ([`RunOnly`]). `--max-agent-tokens` and `--max-agent-iterations` bound one run, even at the file's value: never written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyFlags {
     pub provider: Option<String>,
@@ -259,35 +173,22 @@ pub struct KeyFlags {
     pub max_agent_iterations: Option<usize>,
 }
 
-/// What [`KeyFlags::apply`] did, by settings key, in field order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
-    /// Keys the file left unset, now set in it: the caller saves it.
     pub written: Vec<&'static str>,
-    /// Keys set for this run only, to a value the file does not hold.
     pub overridden: Vec<&'static str>,
-    /// Whether this run sends no settings key: `--base-url` names another
-    /// server than the file's `base_url`, whose credential the file's
-    /// `api_key` is, and no `--api-key` gives the run its own. `api_key` is
-    /// then among `overridden`, so no save drops the file's key.
     pub withheld_key: bool,
 }
 
-/// The provider `provider` names, or None for the flat endpoint.
 fn selected(provider: &Option<String>) -> Option<&str> {
     provider.as_deref().map(str::trim).filter(|p| !p.is_empty())
 }
 
 impl KeyFlags {
-    /// Why a value cannot be used, naming its flag, or None. Checked before
-    /// anything runs, so a placeholder pasted unchanged from the installer
-    /// or the first-run error (`--base-url URL --model MODEL --api-key
-    /// '$MY_API_KEY' --context-tokens TOKENS`) is refused instead of written,
-    /// and so is a key read from a variable this environment does not set,
-    /// which would configure no key.
     pub fn problem(&self) -> Option<String> {
         if let Some(url) = &self.base_url {
-            let http = reqwest::Url::parse(url.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+            let http =
+                reqwest::Url::parse(url.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
             if !http {
                 return Some(format!(
                     "--base-url takes the http or https root of the model server's API, such as http://127.0.0.1:11434/v1 (got '{url}')"
@@ -302,9 +203,6 @@ impl KeyFlags {
         if self.model.as_deref() == Some("MODEL") {
             return Some("--model takes the model id the server expects, not the placeholder MODEL".into());
         }
-        // Past the empty check above, a key expands to nothing only as a
-        // `$NAME` whose variable is unset (a literal and a `$$` escape always
-        // expand).
         if let Some(key) = self.api_key.as_deref().filter(|k| crate::providers::expand_secret(k).is_none()) {
             return Some(format!(
                 "--api-key '{key}' reads an environment variable that is not set here: export it first, or leave --api-key out for a server that checks no key"
@@ -313,17 +211,18 @@ impl KeyFlags {
         if self.context_tokens == Some(0) {
             return Some("--context-tokens takes the model's context window, a positive number of tokens".into());
         }
-        if let Some(flag) = [("--max-agent-tokens", self.max_agent_tokens), ("--max-agent-iterations", self.max_agent_iterations)].iter().find(|(_, v)| *v == Some(0)) {
-            return Some(format!("{} takes a positive number", flag.0));
+        if let Some((flag, _)) = [
+            ("--max-agent-tokens", self.max_agent_tokens),
+            ("--max-agent-iterations", self.max_agent_iterations),
+        ]
+        .iter()
+        .find(|(_, v)| *v == Some(0))
+        {
+            return Some(format!("{flag} takes a positive number"));
         }
         None
     }
 
-    /// Why these flags cannot configure the endpoint this run uses, given
-    /// settings.json as read at launch, or None. `--api-key` sets the key
-    /// for `base_url`, which a provider's requests never carry to another
-    /// server, so beside the provider settings.json selects it is refused,
-    /// as it is beside `--provider`, rather than written and never sent.
     pub fn conflict(&self, file: &Settings) -> Option<String> {
         if self.api_key.is_none() || self.base_url.is_some() {
             return None;
@@ -334,9 +233,6 @@ impl KeyFlags {
         ))
     }
 
-    /// Apply the flags to `file`, settings.json as read at launch: fill in
-    /// it each key it leaves unset, for the caller to save, and return the
-    /// settings this run uses, which carry every flag.
     pub fn apply(&self, file: &mut Settings) -> (Settings, Applied) {
         let mut run = file.clone();
         let mut applied = Applied::default();
@@ -349,13 +245,13 @@ impl KeyFlags {
         if !same_provider {
             applied.overridden.push("provider");
         }
-        let same_server = self.base_url.as_ref().is_none_or(|url| file.base_url.trim().is_empty() || file.base_url == *url);
+        let same_server = self
+            .base_url
+            .as_ref()
+            .is_none_or(|url| file.base_url.trim().is_empty() || file.base_url == *url);
         let write = same_provider && same_server;
         let blank = |v: &String| v.trim().is_empty();
         place(&mut applied, "base_url", self.base_url.clone(), write, blank, &mut file.base_url, &mut run.base_url);
-        // The file's api_key is the credential for the server its base_url
-        // names (scheme, host and port), so a --base-url for another server
-        // does not carry it there. One just written is the file's server.
         let withheld = self.api_key.is_none()
             && file.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
             && self.base_url.as_ref().is_some_and(|url| !crate::providers::same_server(url, &file.base_url));
@@ -370,25 +266,28 @@ impl KeyFlags {
             &mut run.api_key,
         );
         place(&mut applied, "model", self.model.clone(), write, blank, &mut file.model, &mut run.model);
+        place(&mut applied, "context_tokens", self.context_tokens.map(Some), write, Option::is_none, &mut file.context_tokens, &mut run.context_tokens);
         place(
             &mut applied,
-            "context_tokens",
-            self.context_tokens.map(Some),
+            "reasoning_effort",
+            self.reasoning_effort.filter(|v| *v != file.reasoning_effort),
             write,
             Option::is_none,
-            &mut file.context_tokens,
-            &mut run.context_tokens,
+            &mut file.reasoning_effort,
+            &mut run.reasoning_effort,
         );
-        place(&mut applied, "reasoning_effort", self.reasoning_effort.filter(|value| *value != file.reasoning_effort), write, Option::is_none,
-            &mut file.reasoning_effort, &mut run.reasoning_effort);
-        if let Some(cap) = self.max_agent_tokens { run.max_agent_tokens = Some(cap); applied.overridden.push("max_agent_tokens"); }
-        if let Some(cap) = self.max_agent_iterations { run.max_agent_iterations = cap; applied.overridden.push("max_agent_iterations"); }
+        if let Some(cap) = self.max_agent_tokens {
+            run.max_agent_tokens = Some(cap);
+            applied.overridden.push("max_agent_tokens");
+        }
+        if let Some(cap) = self.max_agent_iterations {
+            run.max_agent_iterations = cap;
+            applied.overridden.push("max_agent_iterations");
+        }
         (run, applied)
     }
 }
 
-/// One key of [`KeyFlags::apply`]: written to `file` when `write` and the
-/// file leaves it `unset`, otherwise overridden in `run` when it differs.
 fn place<T: Clone + PartialEq>(
     applied: &mut Applied,
     key: &'static str,
@@ -408,21 +307,15 @@ fn place<T: Clone + PartialEq>(
     *run = value;
 }
 
-/// The keys the command line overrode for this run only, with settings.json
-/// as launch left it and the settings the run started with. Every save
-/// serializes Settings whole, so without this a `/model` or `/provider` save
-/// would write the run's endpoint over the file's.
 #[derive(Clone, Debug)]
 pub struct RunOnly {
     file: Settings,
     run: Settings,
     pub(crate) keys: Vec<&'static str>,
-    /// The run's effort before the first session-only change, including CLI overrides.
     session_effort: Option<Option<ReasoningEffort>>,
 }
 
 impl RunOnly {
-    /// The overrides [`KeyFlags::apply`] reported, or None when there are none.
     pub fn new(file: Settings, run: Settings, applied: &Applied) -> Option<Self> {
         (!applied.overridden.is_empty()).then(|| RunOnly {
             file,
@@ -433,7 +326,8 @@ impl RunOnly {
     }
 
     pub(crate) fn holds_endpoint(&self, settings: &Settings) -> bool {
-        self.keys.contains(&"provider") || (selected(&settings.provider).is_none() && self.keys.contains(&"base_url"))
+        self.keys.contains(&"provider")
+            || (selected(&settings.provider).is_none() && self.keys.contains(&"base_url"))
     }
 
     pub(crate) fn hold_session_effort(held: &mut Option<RunOnly>, live: &Settings) {
@@ -464,15 +358,6 @@ impl RunOnly {
         (saved, next)
     }
 
-    /// What a save of `settings` writes, and the overrides that hold after
-    /// it. An overridden key still at the run's value is written as the
-    /// file holds it; one the session set to another value is written as
-    /// the session set it, and is the session's from then on. While the run
-    /// talks to another server than the file selects (the command line's
-    /// provider, or with no provider its base_url), a model picked is that
-    /// server's, so the file keeps its own model as well. A provider the
-    /// session switched to is the session's endpoint, so its model is saved
-    /// with it: the file's model may be one that provider does not serve.
     pub fn save(&self, settings: &Settings) -> (Settings, RunOnly) {
         let mut saved = settings.clone();
         let mut next = RunOnly { keys: Vec::new(), ..self.clone() };
@@ -504,40 +389,27 @@ impl RunOnly {
     }
 }
 
-/// Load settings. A missing file means defaults; a file that exists but does
-/// not parse is a hard error. Falling back to defaults on malformed input
-/// would silently discard the user's endpoint and approval policy.
 pub fn load(data_dir: &Path) -> Result<Settings, String> {
     let path = settings_path(data_dir);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Settings::default());
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     let settings: Settings = serde_json::from_str(&text)
         .map_err(|e| format!("invalid settings file {}: {e}", path.display()))?;
-    // Registries built from here on tell the model read_file shows images.
+    // Primes provider image_input cache for registries built later.
     let _ = crate::providers::resolve(&settings, data_dir);
     Ok(settings)
 }
 
-/// Save settings outside a running session, without loading project trust.
 pub fn save(data_dir: &Path, settings: &Settings) -> Result<(), String> {
     save_bytes(data_dir, settings).map(|_| ())
 }
 
-/// Write settings.json and return the exact bytes written. In a session,
-/// `Core::save_settings` fingerprints what it wrote rather than
-/// re-reading a path something else may have replaced in the meantime, so a
-/// session's own save is never mistaken for external drift. Nothing outside
-/// the core writes settings.json.
 pub(crate) fn save_bytes(data_dir: &Path, settings: &Settings) -> Result<Vec<u8>, String> {
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    let destination = settings_path(data_dir);
-    crate::sessions::write_atomic(&destination, json.clone())?;
-    // Endpoint resolution is cached; force a re-read after settings change.
+    crate::sessions::write_atomic(&settings_path(data_dir), json.clone())?;
     crate::providers::invalidate_providers_cache();
     Ok(json.into_bytes())
 }

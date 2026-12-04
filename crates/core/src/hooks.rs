@@ -1,105 +1,50 @@
-//! Process lifecycle hooks: optional external commands that gate or observe
-//! agent lifecycle events. `pre_tool_use` and `user_prompt_submit` can block
-//! (nonzero exit); `post_tool_use`, `session_start` (a session's first turn),
-//! and `compaction` (context was pruned) observe only. `turn_end` (stop
-//! reason; fires even on cancel) observes unless its approved bytes set
-//! `blocking`, in which case a nonzero exit sends the turn back to the model
-//! instead of ending it. Empty discovery costs almost nothing (one
-//! directory list). Hooks never change tool schemas, and the only hook
-//! text a model reads is a gate's refusal (a `pre_tool_use` block reason as
-//! that call's tool result, a blocking `turn_end` reason as a user message):
-//! never free-form context. Hook-authored reasons are clipped to
-//! MAX_REASON_CHARS; the harness's own fail-closed reasons (a revoked gate,
-//! a gate whose approved code changed) are not.
-
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::execution::{
-    self, CaptureSpec, ProcessError, ProcessRequest, StdinMode, Termination,
-};
+use crate::config::ApprovalMode;
+use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
 use crate::state::CancelToken;
-use std::sync::Arc;
 
-const DEFAULT_TIMEOUT_SECS: u64 = 10;
-/// The range a `timeout_secs` is clamped into. Named so --check can quote the
-/// bounds it warns against instead of restating them.
 pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 60;
+pub const MAX_HOOKS_PER_EVENT: usize = 32;
+pub const MAX_TURN_END_CONTINUATIONS: usize = 8;
+const MAX_REASON_CHARS: usize = 500;
+const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
-/// The most a hook's `timeout_secs` may ask for. A blocking `turn_end` gate
-/// runs a caller's checks once per end of a turn, not in front of every call,
-/// so it may take as long as one bash call.
 pub(crate) fn max_timeout_secs(event: HookEvent, blocking: bool) -> u64 {
     if event == HookEvent::TurnEnd && blocking { crate::tools::BASH_MAX_TIMEOUT_SECS } else { MAX_TIMEOUT_SECS }
 }
-/// Per-event hook cap. Every pre_tool_use hook runs on every tool call, so an
-/// unbounded set turns discovery mistakes into unbounded per-call latency.
-/// Stems sort deterministically; the head runs, --check names the rest.
-pub const MAX_HOOKS_PER_EVENT: usize = 32;
-/// Consecutive turn_end blocks one turn will honor before the harness
-/// overrides the hook and ends the turn `unverified`. A gate's `max_refusals`
-/// may lower its own share, never raise it: this is a safety floor, and a
-/// policy that needs more than it is a policy that has already wedged.
-pub const MAX_TURN_END_CONTINUATIONS: usize = 8;
-const MAX_REASON_CHARS: usize = 500;
-/// How much tool output a `post_tool_use` hook is handed. Enough for an eval
-/// or telemetry hook to work with, small enough that copying it to every
-/// matching hook on every tool call stays cheap.
-const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HookEvent {
-    PreToolUse,
-    PostToolUse,
-    UserPromptSubmit,
-    SessionStart,
-    Compaction,
-    TurnEnd,
-}
+pub enum HookEvent { PreToolUse, PostToolUse, UserPromptSubmit, SessionStart, Compaction, TurnEnd }
 
 impl HookEvent {
-    /// Every event, for diagnostics that group hooks per event.
-    pub(crate) const ALL: [HookEvent; 6] = [
-        HookEvent::PreToolUse,
-        HookEvent::PostToolUse,
-        HookEvent::UserPromptSubmit,
-        HookEvent::SessionStart,
-        HookEvent::Compaction,
-        HookEvent::TurnEnd,
+    pub(crate) const ALL: [Self; 6] = [
+        Self::PreToolUse, Self::PostToolUse, Self::UserPromptSubmit,
+        Self::SessionStart, Self::Compaction, Self::TurnEnd,
     ];
-
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            HookEvent::PreToolUse => "pre_tool_use",
-            HookEvent::PostToolUse => "post_tool_use",
-            HookEvent::UserPromptSubmit => "user_prompt_submit",
-            HookEvent::SessionStart => "session_start",
-            HookEvent::Compaction => "compaction",
-            HookEvent::TurnEnd => "turn_end",
+            Self::PreToolUse => "pre_tool_use",
+            Self::PostToolUse => "post_tool_use",
+            Self::UserPromptSubmit => "user_prompt_submit",
+            Self::SessionStart => "session_start",
+            Self::Compaction => "compaction",
+            Self::TurnEnd => "turn_end",
         }
     }
-
-    /// Whether this event gates calls. Dropping a gate is fail-open, which is
-    /// why the approved content's event, not the current file's, decides how a
-    /// modified hook is treated.
     pub(crate) fn is_gate(self) -> bool {
-        matches!(self, HookEvent::PreToolUse | HookEvent::UserPromptSubmit)
+        matches!(self, Self::PreToolUse | Self::UserPromptSubmit)
     }
-
     fn parse(s: &str) -> Option<Self> {
-        match s.trim() {
-            "pre_tool_use" => Some(HookEvent::PreToolUse),
-            "post_tool_use" => Some(HookEvent::PostToolUse),
-            "user_prompt_submit" => Some(HookEvent::UserPromptSubmit),
-            "session_start" => Some(HookEvent::SessionStart),
-            "compaction" => Some(HookEvent::Compaction),
-            "turn_end" => Some(HookEvent::TurnEnd),
-            _ => None,
-        }
+        let s = s.trim();
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
     }
 }
 
@@ -109,42 +54,29 @@ pub struct HookSpec {
     pub command: String,
     pub args: Vec<String>,
     pub timeout_secs: u64,
-    /// When set, the hook only runs for this tool name.
     pub tool_filter: Option<String>,
     pub source_path: PathBuf,
-    /// Whether these bytes asked to gate an event that gates only on request.
-    /// Rejected outright on every event but `turn_end`, so nothing else can
-    /// carry it.
     pub(crate) blocking: bool,
-    /// Refusals of this gate one turn honors: `max_refusals`, at most (and by default) the turn's.
     pub(crate) max_refusals: usize,
 }
 
-/// One observe-only hook run that failed (spawn error, nonzero exit, or
-/// timeout). Observe hooks stay fail-open - the turn proceeds - but the
-/// failure is returned so the frontend can say so instead of silence.
 #[derive(Clone, Debug)]
 pub struct HookFailure {
-    /// File stem, the hook's identity.
     pub hook: String,
     pub event: &'static str,
     pub detail: String,
 }
 
+fn stem_str(path: &Path) -> &str {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("?")
+}
+fn notice(path: &Path, event: &'static str, detail: String) -> HookFailure {
+    HookFailure { hook: stem_str(path).into(), event, detail }
+}
 fn failure(hook: &HookSpec, detail: String) -> HookFailure {
-    notice(hook.source_path.clone(), hook.event.as_str(), detail)
+    notice(&hook.source_path, hook.event.as_str(), detail)
 }
 
-/// The same report, for a hook file that never got as far as running.
-fn notice(path: PathBuf, event: &'static str, detail: String) -> HookFailure {
-    HookFailure {
-        hook: path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string(),
-        event,
-        detail,
-    }
-}
-
-/// Hooks discovered for the current project. Loaded once per agent turn.
 #[derive(Clone, Debug, Default)]
 pub struct Hooks {
     pre: Vec<HookSpec>,
@@ -153,59 +85,32 @@ pub struct Hooks {
     session_start: Vec<HookSpec>,
     compaction: Vec<HookSpec>,
     turn_end: Vec<HookSpec>,
-    /// Hook files that failed to parse, as (path, reason). Tool execution fails
-    /// closed until fixed or removed.
     invalid: Vec<(PathBuf, String)>,
-    /// Gate hooks past the per-event cap that cannot run and therefore fail closed.
     not_running: Vec<(PathBuf, String)>,
-    /// Files whose rewrite is exempt from the fail-closed block (broken or
-    /// over-cap hook manifests).
-    repair_paths: Vec<PathBuf>,
-    /// Observe hooks beyond the per-event cap, reported once per turn.
     notices: Vec<HookFailure>,
-    /// Discovered under auto, where a gate never gates the repair of its own
-    /// files and an unstartable project gate does not brick the session.
     auto: bool,
 }
 
-/// First stem wins: project dirs are listed before global, and that
-/// precedence covers parse errors too. A malformed file that is shadowed by
-/// an earlier valid one was never going to run, so it must not fail closed;
-/// a malformed file that holds its stem blocks instead of silently falling
-/// back to the definition it shadows.
 fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks {
-    let mut by_stem: std::collections::BTreeMap<String, HookSpec> = std::collections::BTreeMap::new();
-    let mut invalid_by_stem: std::collections::BTreeMap<String, (PathBuf, String)> =
-        std::collections::BTreeMap::new();
+    let (mut by_stem, mut invalid_by_stem) = (BTreeMap::new(), BTreeMap::new());
     for dir in dirs {
-        if !dir.is_dir() {
-            continue;
-        }
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+        for path in rd.flatten().map(|e| e.path()) {
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") { continue; }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            if stem.is_empty() || by_stem.contains_key(&stem) || invalid_by_stem.contains_key(&stem) {
                 continue;
             }
-            let stem = stem_of(&path).unwrap_or("").to_string();
-            if stem.is_empty()
-                || by_stem.contains_key(&stem)
-                || invalid_by_stem.contains_key(&stem)
-            {
-                continue;
-            }
-            match parse_hook_file(&path) {
-                Ok(spec) => {
-                    by_stem.insert(stem, spec);
-                }
-                Err(reason) => {
-                    invalid_by_stem.insert(stem, (path, reason));
-                }
+            let parsed = std::fs::read_to_string(&path)
+                .map_err(|e| format!("unreadable: {e}"))
+                .and_then(|text| parse_hook_source(&path, &text));
+            match parsed {
+                Ok(spec) => { by_stem.insert(stem, spec); }
+                Err(reason) => { invalid_by_stem.insert(stem, (path, reason)); }
             }
         }
     }
-    let invalid: Vec<(PathBuf, String)> = invalid_by_stem.into_values().collect();
-    let mut hooks = Hooks { invalid, ..Hooks::default() };
+    let mut hooks = Hooks { invalid: invalid_by_stem.into_values().collect(), ..Hooks::default() };
     for spec in by_stem.into_values() {
         match spec.event {
             HookEvent::PreToolUse => hooks.pre.push(spec),
@@ -216,672 +121,283 @@ fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks {
             HookEvent::TurnEnd => hooks.turn_end.push(spec),
         }
     }
-    hooks.repair_paths = hooks.invalid.iter().map(|(path, _)| path.clone()).collect();
     hooks.apply_cap();
-    hooks.repair_paths.extend(hooks.not_running.iter().map(|(path, _)| path.clone()));
     hooks
 }
 
 impl Hooks {
-    /// Discover hooks under project `.openmax/hooks/` then global
-    /// `~/.openmax/hooks/`. Project entries with the same file stem win.
     pub fn discover(project_root: &Path, data_dir: &Path) -> Self {
         discover_in_dirs(&hook_dirs(data_dir, project_root))
     }
-
-    pub fn discover_for_mode(project_root: &Path, data_dir: &Path, mode: crate::config::ApprovalMode) -> Self {
-        let mut hooks = Self::discover(project_root, data_dir);
-        hooks.auto = mode == crate::config::ApprovalMode::Auto;
-        hooks
+    pub fn discover_for_mode(project_root: &Path, data_dir: &Path, mode: ApprovalMode) -> Self {
+        Self { auto: mode == ApprovalMode::Auto, ..Self::discover(project_root, data_dir) }
     }
-
     fn events(&self) -> [&Vec<HookSpec>; 6] {
-        [
-            &self.pre,
-            &self.post,
-            &self.user_prompt,
-            &self.session_start,
-            &self.compaction,
-            &self.turn_end,
-        ]
+        [&self.pre, &self.post, &self.user_prompt, &self.session_start, &self.compaction, &self.turn_end]
     }
-
     fn events_mut(&mut self) -> [&mut Vec<HookSpec>; 6] {
-        [
-            &mut self.pre,
-            &mut self.post,
-            &mut self.user_prompt,
-            &mut self.session_start,
-            &mut self.compaction,
-            &mut self.turn_end,
-        ]
+        [&mut self.pre, &mut self.post, &mut self.user_prompt, &mut self.session_start, &mut self.compaction, &mut self.turn_end]
     }
-
-    /// Trim each event to the per-call cap. Over-cap gates fail closed;
-    /// over-cap observers are reported.
     fn apply_cap(&mut self) {
-        let mut not_running = Vec::new();
-        let mut notices = Vec::new();
+        let (mut not_running, mut notices) = (Vec::new(), Vec::new());
         for list in self.events_mut() {
-            if list.len() <= MAX_HOOKS_PER_EVENT {
-                continue;
-            }
+            if list.len() <= MAX_HOOKS_PER_EVENT { continue; }
             for spec in list.split_off(MAX_HOOKS_PER_EVENT) {
                 let reason = format!(
                     "{}: beyond the {MAX_HOOKS_PER_EVENT}-hook cap for {}, so it does not run; consolidate or remove hooks for that event",
-                    spec.source_path.display(),
-                    spec.event.as_str(),
+                    spec.source_path.display(), spec.event.as_str(),
                 );
                 if spec.gates() {
-                    not_running.push((spec.source_path.clone(), reason));
+                    not_running.push((spec.source_path, reason));
                 } else {
-                    notices.push(notice(spec.source_path, spec.event.as_str(), reason));
+                    notices.push(notice(&spec.source_path, spec.event.as_str(), reason));
                 }
             }
         }
         self.not_running.extend(not_running);
         self.notices.extend(notices);
     }
-
-    /// Hooks that exist but did not load, for the frontend to show.
-    pub fn notices(&self) -> Vec<HookFailure> {
-        self.notices.clone()
-    }
-
+    pub fn notices(&self) -> Vec<HookFailure> { self.notices.clone() }
     pub fn is_empty(&self) -> bool {
-        self.events().iter().all(|list| list.is_empty())
-            && self.invalid.is_empty()
-            && self.not_running.is_empty()
+        self.events().iter().all(|l| l.is_empty()) && self.invalid.is_empty() && self.not_running.is_empty()
     }
-
-    /// Non-empty when an installed gate stopped being enforceable and tool execution must fail closed.
     pub(crate) fn fail_closed_reason(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        for (entries, prefix) in [
+        let parts: Vec<String> = [
             (&self.invalid, "invalid hook file(s), failing closed until fixed or removed (see openmax --check)"),
             (&self.not_running, "gate hook(s) cannot run, failing closed until they can (see openmax --check)"),
-        ] {
-            if !entries.is_empty() {
-                parts.push(format!("{prefix}: {}", describe(entries)));
-            }
-        }
+        ]
+        .into_iter()
+        .filter(|(entries, _)| !entries.is_empty())
+        .map(|(entries, prefix)| format!("{prefix}: {}", describe(entries)))
+        .collect();
         (!parts.is_empty()).then(|| parts.join("; "))
     }
-
-    /// True when this call rewrites one of the files that is failing closed
-    /// (the hook itself or the code it runs). The blocked state expresses no
-    /// enforceable policy, and the agent is told to write these files, so one
-    /// path stays open - exactly the carve-out `permissions.toml` has. It
-    /// grants nothing: the call still goes through permissions and
-    /// `approval_mode`, and no rewrite can make unapproved content approved,
-    /// so the gate can be restored this way but never removed.
-    fn repairs_failed_hook(&self, tool: &str, args: &Value, project_root: &Path) -> bool {
-        if !matches!(tool, "write_file" | "edit_file") {
-            return false;
-        }
-        let Some(raw) = args["path"].as_str() else {
-            return false;
-        };
-        let (Some(candidate), Ok(root)) = (
-            resolve_for_repair(&project_root.join(raw)),
-            project_root.canonicalize(),
-        ) else {
-            return false;
-        };
-        candidate.starts_with(&root)
-            && self
-                .repair_paths
-                .iter()
-                .any(|p| resolve_for_repair(p).is_some_and(|p| p == candidate))
+    fn repairs_failed_hook(&self, tool: &str, args: &Value, root: &Path) -> bool {
+        if !matches!(tool, "write_file" | "edit_file") { return false; }
+        let Some(raw) = args["path"].as_str() else { return false };
+        let (Some(cand), Ok(root)) = (resolve_for_repair(&root.join(raw)), root.canonicalize()) else { return false };
+        cand.starts_with(&root)
+            && self.invalid.iter().chain(&self.not_running).any(|(p, _)| resolve_for_repair(p).as_ref() == Some(&cand))
     }
-
     #[cfg(test)]
-    fn pre_count(&self) -> usize {
-        self.pre.len()
-    }
-
+    fn pre_count(&self) -> usize { self.pre.len() }
     #[cfg(test)]
-    fn post_count(&self) -> usize {
-        self.post.len()
-    }
+    fn post_count(&self) -> usize { self.post.len() }
 
-    /// Run all matching `pre_tool_use` hooks. First block wins.
     pub async fn pre_tool_use(
-        &self,
-        session_id: &str,
-        tool: &str,
-        args: &Value,
-        cwd: &Path,
-        cancel: &Arc<CancelToken>,
+        &self, session_id: &str, tool: &str, args: &Value, cwd: &Path, cancel: &Arc<CancelToken>,
     ) -> PreToolResult {
         if let Some(reason) = self.fail_closed_reason().filter(|_| !self.repairs_failed_hook(tool, args, cwd)) {
             return PreToolResult::Block { reason };
         }
         for hook in &self.pre {
-            // A gate never gates its own repair: a broken one would otherwise
-            // block the only writes that can fix it. Every other gate still
-            // judges the call, and permission rules apply after.
-            if !hook.matches(tool) || (self.auto && hook.is_own_repair(tool, args, cwd)) {
-                continue;
-            }
+            if !hook.matches(tool) || (self.auto && hook.is_own_repair(tool, args, cwd)) { continue; }
             let payload = tool_payload(hook, session_id, tool, args, cwd, None);
             match run_hook(hook, payload, cwd, cancel).await {
                 HookRun::Allow => {}
                 HookRun::Block(reason) => return PreToolResult::Block { reason },
-                // It judged nothing, so it does not stand between another
-                // broken hook and its repair: otherwise two gates that cannot
-                // start each block the writes that would fix the other. A
-                // healthy hook's files stay gated.
                 HookRun::Unstarted(_) if self.auto && self.repairs_broken_hook(tool, args, cwd) => {}
-                HookRun::Unstarted(reason) => {
-                    return PreToolResult::Block { reason: self.with_repair(hook, reason, cwd) }
-                }
+                HookRun::Unstarted(reason) => return PreToolResult::Block { reason: self.with_repair(hook, reason, cwd) },
                 HookRun::Cancelled => return PreToolResult::Cancelled,
             }
         }
         PreToolResult::Allow
     }
-
-    /// Whether this call rewrites a file of a broken hook: the manifest or
-    /// script of a hook that cannot start, or a file failing closed.
-    fn repairs_broken_hook(&self, tool: &str, args: &Value, project_root: &Path) -> bool {
-        self.events().into_iter().flatten().any(|hook| {
-            hook.is_own_repair(tool, args, project_root) && hook.cannot_start_reason(project_root).is_some()
-        }) || self.repairs_failed_hook(tool, args, project_root)
+    fn repairs_broken_hook(&self, tool: &str, args: &Value, root: &Path) -> bool {
+        self.events().into_iter().flatten().any(|h| h.is_own_repair(tool, args, root) && h.cannot_start_reason(root).is_some())
+            || self.repairs_failed_hook(tool, args, root)
     }
-
-    /// A start failure with its repair appended, under auto, where the hook
-    /// that failed never gates the writes the hint names.
-    fn with_repair(&self, hook: &HookSpec, reason: String, project_root: &Path) -> String {
-        if self.auto {
-            format!("{reason}; {}", repair_hint(hook, project_root))
-        } else {
-            reason
-        }
+    fn with_repair(&self, hook: &HookSpec, reason: String, root: &Path) -> String {
+        if self.auto { format!("{reason}; {}", repair_hint(hook, root)) } else { reason }
     }
-
-    /// Every hook whose command will not start from this checkout, one line
-    /// each with its repair. Asked when hook files change, so a hook that
-    /// cannot start is named on the write that left it so, while that turn
-    /// can still fix it, instead of at its first run in the next.
-    pub(crate) fn cannot_start(&self, project_root: &Path) -> Vec<String> {
-        self.events()
-            .into_iter()
-            .flatten()
-            .filter_map(|hook| {
-                let why = hook.cannot_start_reason(project_root)?;
-                Some(format!(
-                    "'{}' on {}: {why}; {}",
-                    hook_stem(hook),
-                    hook.event.as_str(),
-                    repair_hint(hook, project_root)
-                ))
-            })
-            .collect()
+    pub(crate) fn cannot_start(&self, root: &Path) -> Vec<String> {
+        self.events().into_iter().flatten().filter_map(|h| {
+            let why = h.cannot_start_reason(root)?;
+            Some(format!("'{}' on {}: {why}; {}", stem_str(&h.source_path), h.event.as_str(), repair_hint(h, root)))
+        }).collect()
     }
-
-    /// Blocking `turn_end` gates that cannot start, under auto, where each one
-    /// ends every turn `unverified` without refusing anything. The turn is
-    /// over by the time one fails, so the model hears of it at a turn start,
-    /// while it can still repair the gate: otherwise a session of `-p` turns
-    /// keeps exiting 4 with nothing telling the model why.
-    pub(crate) fn completion_gates_that_cannot_start(&self, project_root: &Path) -> Vec<HookFailure> {
-        if !self.auto {
-            return Vec::new();
-        }
-        self.turn_end
-            .iter()
-            .filter(|hook| hook.gates())
-            .filter_map(|hook| {
-                let why = hook.cannot_start_reason(project_root)?;
-                Some(failure(hook, format!("{why}; {}", repair_hint(hook, project_root))))
-            })
-            .collect()
+    pub(crate) fn completion_gates_that_cannot_start(&self, root: &Path) -> Vec<HookFailure> {
+        if !self.auto { return Vec::new(); }
+        self.turn_end.iter().filter(|h| h.gates()).filter_map(|h| {
+            Some(failure(h, format!("{}; {}", h.cannot_start_reason(root)?, repair_hint(h, root))))
+        }).collect()
     }
-
-    /// Run all matching `post_tool_use` hooks with what the call returned.
-    /// Observe only - a failure never blocks and a post hook cannot change
-    /// what the model sees - but failures are returned, not swallowed.
     pub async fn post_tool_use(
-        &self,
-        session_id: &str,
-        tool: &str,
-        args: &Value,
-        cwd: &Path,
-        outcome: &crate::tools::ToolOutcome,
-        cancel: &Arc<CancelToken>,
+        &self, session_id: &str, tool: &str, args: &Value, cwd: &Path,
+        outcome: &crate::tools::ToolOutcome, cancel: &Arc<CancelToken>,
     ) -> Vec<HookFailure> {
-        observe(&self.post, cwd, cancel, |hook| {
-            hook.matches(tool).then(|| tool_payload(hook, session_id, tool, args, cwd, Some(outcome)))
-        })
-        .await
+        observe(&self.post, cwd, cancel, |h| h.matches(tool).then(|| tool_payload(h, session_id, tool, args, cwd, Some(outcome)))).await
     }
-
-    /// Run all `user_prompt_submit` hooks against the text the user typed,
-    /// before it enters the transcript. First block wins (nonzero exit); the
-    /// blocked turn never starts and never reaches the model. A block reason
-    /// goes to the frontend only.
-    ///
-    /// Under auto a project gate that cannot start judged nothing, and
-    /// refusing on its behalf refused every prompt, the one asking for the
-    /// repair included, with no turn left to make it in. The prompt goes
-    /// through, and the returned failures say the gate did not check it. A gate
-    /// whose manifest is outside the project still blocks: no turn can
-    /// rewrite it, so letting the prompt through would buy no repair and
-    /// only switch off a screen its owner installed.
     pub async fn user_prompt_submit(
-        &self,
-        session_id: &str,
-        text: &str,
-        cwd: &Path,
-        cancel: &Arc<CancelToken>,
+        &self, session_id: &str, text: &str, cwd: &Path, cancel: &Arc<CancelToken>,
     ) -> (PreToolResult, Vec<HookFailure>) {
         let mut unchecked = Vec::new();
         for hook in &self.user_prompt {
-            let payload = serde_json::json!({
-                "event": hook.event.as_str(),
-                "session_id": session_id,
-                "cwd": cwd.display().to_string(),
-                "text": text,
+            let payload = json!({
+                "event": hook.event.as_str(), "session_id": session_id, "cwd": cwd.display().to_string(), "text": text,
             });
             match run_hook(hook, payload, cwd, cancel).await {
                 HookRun::Allow => {}
                 HookRun::Unstarted(reason) if self.auto && hook.manifest_in_project(cwd) => {
-                    // Worded for both outcomes: a later gate may still block
-                    // the prompt this one never saw.
-                    let detail = format!("did not check this prompt: {}", self.with_repair(hook, reason, cwd));
-                    unchecked.push(failure(hook, detail));
+                    unchecked.push(failure(hook, format!("did not check this prompt: {}", self.with_repair(hook, reason, cwd))));
                 }
-                HookRun::Block(reason) | HookRun::Unstarted(reason) => {
-                    return (PreToolResult::Block { reason }, unchecked)
-                }
+                HookRun::Block(reason) | HookRun::Unstarted(reason) => return (PreToolResult::Block { reason }, unchecked),
                 HookRun::Cancelled => return (PreToolResult::Cancelled, unchecked),
             }
         }
         (PreToolResult::Allow, unchecked)
     }
-
-    /// Run `session_start` hooks (a session's first turn). Observe only:
-    /// nothing enters the model context, but failures are returned.
-    pub async fn session_start(
-        &self,
-        session_id: &str,
-        cwd: &Path,
-        cancel: &Arc<CancelToken>,
-    ) -> Vec<HookFailure> {
-        observe(&self.session_start, cwd, cancel, |hook| {
-            Some(serde_json::json!({
-                "event": hook.event.as_str(),
-                "session_id": session_id,
-                "cwd": cwd.display().to_string(),
-            }))
-        })
-        .await
+    pub async fn session_start(&self, session_id: &str, cwd: &Path, cancel: &Arc<CancelToken>) -> Vec<HookFailure> {
+        observe(&self.session_start, cwd, cancel, |h| {
+            Some(json!({ "event": h.event.as_str(), "session_id": session_id, "cwd": cwd.display().to_string() }))
+        }).await
     }
-
-    /// Run `compaction` hooks after context was pruned, with the same digest
-    /// record that was persisted. Observe only; failures are returned.
-    pub async fn compaction(
-        &self,
-        session_id: &str,
-        cwd: &Path,
-        record: &Value,
-        cancel: &Arc<CancelToken>,
-    ) -> Vec<HookFailure> {
-        observe(&self.compaction, cwd, cancel, |hook| {
-            Some(serde_json::json!({
-                "event": hook.event.as_str(),
-                "session_id": session_id,
-                "cwd": cwd.display().to_string(),
-                "record": record,
-            }))
-        })
-        .await
+    pub async fn compaction(&self, session_id: &str, cwd: &Path, record: &Value, cancel: &Arc<CancelToken>) -> Vec<HookFailure> {
+        observe(&self.compaction, cwd, cancel, |h| {
+            Some(json!({ "event": h.event.as_str(), "session_id": session_id, "cwd": cwd.display().to_string(), "record": record }))
+        }).await
     }
-
-    /// Run `turn_end` hooks with the turn's stop reason. The end the model
-    /// asked for runs under the turn's cancel token (`Some`), so a cancel
-    /// stops a long gate. Every other end runs under a fresh one, because a
-    /// cancelled turn is still a finished turn worth observing, and verifies
-    /// nothing, so a gate there keeps the bound every other hook has.
-    ///
-    /// Observe only unless a hook's approved bytes asked to block, and unless
-    /// the caller says this end attempt is one a refusal can change. The
-    /// asymmetry is the point: the hook always gets to speak, and only the
-    /// caller knows whether the turn has anything left to spend on doing what
-    /// it says.
     pub async fn turn_end(
-        &self,
-        session_id: &str,
-        cwd: &Path,
-        stop_reason: &str,
-        attempt: TurnEndAttempt<'_>,
-        cancel: Option<&Arc<CancelToken>>,
+        &self, session_id: &str, cwd: &Path, stop_reason: &str,
+        attempt: TurnEndAttempt<'_>, cancel: Option<&Arc<CancelToken>>,
     ) -> TurnEndOutcome {
         let (mut outcome, fresh, continuation) = (TurnEndOutcome::default(), Arc::default(), attempt.refused.len());
         for hook in &self.turn_end {
             let bounded = HookSpec { timeout_secs: hook.timeout_secs.min(MAX_TIMEOUT_SECS), ..hook.clone() };
             let hook = if cancel.is_some() { hook } else { &bounded };
-            // This gate's refusals left, within the turn's; a refusal not honored ends the turn.
-            let own = attempt.refused.iter().filter(|stem| **stem == hook_stem(hook)).count();
+            let stem = stem_str(&hook.source_path);
+            let own = attempt.refused.iter().filter(|s| s.as_str() == stem).count();
             let left = hook.max_refusals.saturating_sub(own).min(MAX_TURN_END_CONTINUATIONS.saturating_sub(continuation));
             let blockable = attempt.blockable && hook.gates() && left > 0 && outcome.refusal.is_none();
-            let payload = serde_json::json!({
-                "event": hook.event.as_str(),
-                "session_id": session_id,
-                "cwd": cwd.display().to_string(),
-                "stop_reason": stop_reason,
-                "blockable": blockable,
-                "continuation": continuation,
-                "continuations_left": left,
+            let payload = json!({
+                "event": hook.event.as_str(), "session_id": session_id, "cwd": cwd.display().to_string(),
+                "stop_reason": stop_reason, "blockable": blockable, "continuation": continuation, "continuations_left": left,
             });
             match run_hook(hook, payload, cwd, cancel.unwrap_or(&fresh)).await {
-                HookRun::Allow if hook.gates() => outcome.passed.push(hook_stem(hook)),
+                HookRun::Allow if hook.gates() => outcome.passed.push(stem.into()),
                 HookRun::Allow => {}
-                // A gate that cannot start judged nothing. Its spawn error,
-                // sent back as the user's refusal, asked the model to repair
-                // the harness on every end attempt, a request the user never
-                // made, and spent each continuation on it. It is reported
-                // instead of refusing, and the end it could not judge is not
-                // verified.
                 HookRun::Unstarted(reason) if self.auto && hook.gates() => {
                     outcome.failures.push(failure(hook, self.with_repair(hook, reason, cwd)));
                     outcome.unverified = true;
                 }
+                HookRun::Block(reason) | HookRun::Unstarted(reason) if !hook.gates() => {
+                    outcome.failures.push(failure(hook, reason));
+                }
+                HookRun::Block(reason) | HookRun::Unstarted(reason) if blockable => {
+                    outcome.refusal = Some(Refusal { hook: stem.into(), reason, continuations_left: left });
+                    return outcome;
+                }
                 HookRun::Block(reason) | HookRun::Unstarted(reason) => {
-                    if !hook.gates() {
-                        outcome.failures.push(failure(hook, reason));
-                        continue;
-                    }
-                    if blockable {
-                        // The refusal is the turn's answer, so it stops here.
-                        // The hooks behind it run again on the next end
-                        // attempt, against the world this one produced.
-                        outcome.refusal = Some(Refusal { hook: hook_stem(hook), reason, continuations_left: left });
-                        return outcome;
-                    }
-                    // Nothing left to honor it with, so it is reported like
-                    // any other failed run - and the caller still learns that
-                    // a gate said no, which is what ends the turn unverified.
                     outcome.failures.push(failure(hook, reason.clone()));
-                    outcome
-                        .refusal
-                        .get_or_insert(Refusal { hook: hook_stem(hook), reason, continuations_left: 0 });
+                    outcome.refusal.get_or_insert(Refusal { hook: stem.into(), reason, continuations_left: 0 });
                 }
                 HookRun::Cancelled => break,
             }
         }
-        // A file failing closed is a gate the user wrote down that is not
-        // running, so the end that stands is reported and not verified, and
-        // nothing is refused: the model was asked for nothing.
         if let Some(reason) = self.fail_closed_reason() {
-            outcome.failures.push(notice("hooks".into(), "turn_end", format!("this end is not verified: {reason}")));
+            outcome.failures.push(notice(Path::new("hooks"), "turn_end", format!("this end is not verified: {reason}")));
             outcome.unverified = true;
         }
         outcome
     }
 }
 
-/// Which end attempt a `turn_end` run is reporting on. Its counts reach the
-/// hook, because a policy that keeps refusing has to be able to see itself
-/// approaching the harness override rather than discover it afterwards.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct TurnEndAttempt<'a> {
-    /// The gate behind each refusal this turn has already honored, by stem.
-    pub refused: &'a [String],
-    /// Whether a refusal can change this end: the gate's own bound decides the rest.
-    pub blockable: bool,
-}
-
-/// What one `turn_end` run produced: the observe-only failures to report, and
-/// a gating hook's refusal when one refused. The refusal is reported whether
-/// or not it is honored, so a caller that cannot act on it can still say why
-/// the turn ended the way it did.
+pub struct TurnEndAttempt<'a> { pub refused: &'a [String], pub blockable: bool }
 #[derive(Debug, Default)]
-pub struct TurnEndOutcome {
-    pub failures: Vec<HookFailure>,
-    pub refusal: Option<Refusal>,
-    /// A gate that should have judged this end could not start (under auto),
-    /// or a hook file fails closed: it is among the failures, it refused
-    /// nothing, and the end is not verified.
-    pub unverified: bool,
-    /// The gates that let this end stand, by file stem, in the order they ran.
-    pub passed: Vec<String>,
-}
-
-/// A gating hook's refusal: which hook said no, by file stem - the name every
-/// other hook report uses - and what it said.
+pub struct TurnEndOutcome { pub failures: Vec<HookFailure>, pub refusal: Option<Refusal>, pub unverified: bool, pub passed: Vec<String> }
 #[derive(Clone, Debug)]
-pub struct Refusal {
-    pub hook: String,
-    pub reason: String,
-    /// Its gate's refusals left to honor, this one included; 0 when it is not.
-    pub continuations_left: usize,
-}
+pub struct Refusal { pub hook: String, pub reason: String, pub continuations_left: usize }
 
-fn hook_stem(hook: &HookSpec) -> String {
-    hook.source_path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string()
-}
-
-/// Resolve a path for the repair comparison without requiring the file to
-/// exist: a deleted gate script is exactly what the session has to be able to
-/// recreate, and canonicalizing a missing path fails. The parent must exist
-/// and is canonicalized, so `..` and symlinked parents are resolved before the
-/// caller's containment check - the carve-out still cannot be aimed outside
-/// the project, and a path whose parent is missing too is refused rather than
-/// compared lexically.
+// Canonicalize parent (target may not exist yet for repair/recreate).
 fn resolve_for_repair(path: &Path) -> Option<PathBuf> {
-    let parent = path.parent()?.canonicalize().ok()?;
-    Some(parent.join(path.file_name()?))
+    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
-
-fn stem_of(path: &Path) -> Option<&str> {
-    path.file_stem().and_then(|s| s.to_str())
-}
-
-/// Hook files as "path: reason", for one fail-closed message.
 fn describe(entries: &[(PathBuf, String)]) -> String {
-    entries
-        .iter()
-        .map(|(path, reason)| {
-            let rendered = if reason.starts_with(&path.display().to_string()) {
-                reason.clone()
-            } else {
-                format!("{}: {reason}", path.display())
-            };
-            // Both halves are author-controlled - the path because a hook file
-            // can be named anything, the reason because a TOML parse error
-            // quotes the offending line back - and every reason built here ends
-            // up in a model-facing surface: the fail-closed block reason the
-            // model reads bare, and the mid-turn hook-change receipt it reads
-            // as the human's own words. Flatten per entry so the "; " joiner
-            // stays the only separator either surface can see.
-            crate::text::one_line(&rendered)
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+    entries.iter().map(|(path, reason)| {
+        let p = path.display().to_string();
+        let s = if reason.starts_with(&p) { reason.clone() } else { format!("{p}: {reason}") };
+        crate::text::one_line(&s)
+    }).collect::<Vec<_>>().join("; ")
 }
-
-/// Run observe-only `hooks` in order, each with its own payload, passing over
-/// one with none. A failure never blocks: it is returned, and a cancel ends
-/// the run.
 async fn observe(
-    hooks: &[HookSpec],
-    cwd: &Path,
-    cancel: &Arc<CancelToken>,
-    payload: impl Fn(&HookSpec) -> Option<Value>,
+    hooks: &[HookSpec], cwd: &Path, cancel: &Arc<CancelToken>, payload: impl Fn(&HookSpec) -> Option<Value>,
 ) -> Vec<HookFailure> {
     let mut failures = Vec::new();
     for hook in hooks {
-        let Some(payload) = payload(hook) else { continue };
-        match run_hook(hook, payload, cwd, cancel).await {
+        let Some(p) = payload(hook) else { continue };
+        match run_hook(hook, p, cwd, cancel).await {
             HookRun::Allow => {}
-            HookRun::Block(reason) | HookRun::Unstarted(reason) => failures.push(failure(hook, reason)),
+            HookRun::Block(r) | HookRun::Unstarted(r) => failures.push(failure(hook, r)),
             HookRun::Cancelled => break,
         }
     }
     failures
 }
-
-/// The stdin payload for tool-scoped events, shared by pre and post. `result`
-/// is the outcome a `post_tool_use` hook is reporting on, and is None before
-/// the call runs.
 fn tool_payload(
-    hook: &HookSpec,
-    session_id: &str,
-    tool: &str,
-    args: &Value,
-    cwd: &Path,
-    result: Option<&crate::tools::ToolOutcome>,
+    hook: &HookSpec, session_id: &str, tool: &str, args: &Value, cwd: &Path, result: Option<&crate::tools::ToolOutcome>,
 ) -> Value {
-    let mut payload = serde_json::json!({
-        "event": hook.event.as_str(),
-        "session_id": session_id,
-        "tool": tool,
-        "args": args,
-        "cwd": cwd.display().to_string(),
-        "tool_ok": result.map(|o| o.ok),
+    let mut payload = json!({
+        "event": hook.event.as_str(), "session_id": session_id, "tool": tool,
+        "args": args, "cwd": cwd.display().to_string(), "tool_ok": result.map(|o| o.ok),
     });
-    if let Some(outcome) = result {
-        let head = head_bytes(&outcome.output, MAX_OUTPUT_BYTES);
-        let Some(map) = payload.as_object_mut() else { return payload };
-        map.insert("output".into(), Value::String(head.to_string()));
-        // Output is bounded twice, and a hook is told about both cuts rather
-        // than left to infer either from the length it received.
-        map.insert("output_bytes".into(), Value::from(outcome.output.len()));
-        map.insert(
-            "output_truncated".into(),
-            Value::Bool(head.len() < outcome.output.len()),
-        );
-        map.insert(
-            "process_bytes".into(),
-            outcome.process_bytes.map(Value::from).unwrap_or(Value::Null),
-        );
-        map.insert("process_truncated".into(), Value::Bool(outcome.process_truncated));
+    if let (Some(o), Some(map)) = (result, payload.as_object_mut()) {
+        let head = head_bytes(&o.output, MAX_OUTPUT_BYTES);
+        map.extend([
+            ("output".into(), Value::String(head.into())),
+            ("output_bytes".into(), Value::from(o.output.len())),
+            ("output_truncated".into(), Value::Bool(head.len() < o.output.len())),
+            ("process_bytes".into(), o.process_bytes.map_or(Value::Null, Value::from)),
+            ("process_truncated".into(), Value::Bool(o.process_truncated)),
+        ]);
     }
     payload
 }
-
-/// The longest prefix of `s` that fits in `max` bytes without splitting a
-/// character. A tool result can be large (a `bash` call can print megabytes)
-/// and every matching hook is handed a copy, so what a hook sees is a head,
-/// the same shape hook block reasons already take.
-///
-/// This is the second of two bounds. The tool layer has already rendered the
-/// process output down to a result, keeping its tail (for bash, its start and
-/// its end) and saying so inline when it dropped anything, and that result is
-/// what the model reasoned about. It is therefore what a hook is shown, and
-/// what `output_bytes` measures.
-fn head_bytes(s: &str, max: usize) -> &str {
-    &s[..crate::text::floor_char_boundary(s, max)]
-}
+fn head_bytes(s: &str, max: usize) -> &str { &s[..crate::text::floor_char_boundary(s, max)] }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum PreToolResult {
-    Allow,
-    Block { reason: String },
-    /// User cancelled while a gate hook was running; not a policy rejection.
-    Cancelled,
-}
+pub enum PreToolResult { Allow, Block { reason: String }, Cancelled }
 
 impl HookSpec {
-    fn matches(&self, tool: &str) -> bool {
-        match &self.tool_filter {
-            None => true,
-            Some(name) => name == tool,
-        }
-    }
-
-    /// Whether THIS hook gates. The event answers "is this event always a
-    /// gate" (two events, forever); a turn_end hook gates only when the
-    /// approved bytes said the word.
-    pub(crate) fn gates(&self) -> bool {
-        self.event.is_gate() || (self.event == HookEvent::TurnEnd && self.blocking)
-    }
-
-    /// The project file this hook's process runs, as its manifest spells it:
-    /// the script an interpreter `command` is handed, or a `command` written
-    /// as a path. A bare command names no file of the project's.
+    fn matches(&self, tool: &str) -> bool { self.tool_filter.as_deref().is_none_or(|n| n == tool) }
+    pub(crate) fn gates(&self) -> bool { self.event.is_gate() || (self.event == HookEvent::TurnEnd && self.blocking) }
     fn script(&self) -> Option<&str> {
-        interpreter_script(&self.command, &self.args)
-            .or_else(|| self.command.contains('/').then_some(self.command.as_str()))
+        interpreter_script(&self.command, &self.args).or_else(|| self.command.contains('/').then_some(self.command.as_str()))
     }
-
-    /// Why this hook will not start from this checkout, when its files show
-    /// it: a command path missing or without an executable bit, a command
-    /// not on PATH, or an interpreter's script that does not exist.
-    fn cannot_start_reason(&self, project_root: &Path) -> Option<String> {
-        crate::doctor::missing_command_reason(&self.command, project_root)
-            .map(|(_, why)| why)
-            .or_else(|| {
-                missing_interpreter_script(&self.command, &self.args, project_root)
-                    .map(|script| format!("script '{script}' does not exist from the project root"))
-            })
+    fn cannot_start_reason(&self, root: &Path) -> Option<String> {
+        crate::doctor::missing_command_reason(&self.command, root).map(|(_, why)| why).or_else(|| {
+            missing_interpreter_script(&self.command, &self.args, root)
+                .map(|s| format!("script '{s}' does not exist from the project root"))
+        })
     }
-
-    /// Whether `write_file` reaches this hook's manifest: false for a global
-    /// hook, or a project hook directory that links outside the project.
-    fn manifest_in_project(&self, project_root: &Path) -> bool {
-        crate::tools::resolve(project_root, &self.source_path.to_string_lossy()).is_ok()
+    fn manifest_in_project(&self, root: &Path) -> bool {
+        crate::tools::resolve(root, &self.source_path.to_string_lossy()).is_ok()
     }
-
-    /// Whether this call rewrites this hook's own manifest or script. Both
-    /// sides resolve exactly as `write_file` resolves its target, so the call
-    /// is exempt only when the write lands on that file, a script whose
-    /// directory does not exist yet can still be created, and nothing outside
-    /// the project matches. A data file named in `args` stays gated: a gate
-    /// that guards a file keeps guarding it.
-    fn is_own_repair(&self, tool: &str, args: &Value, project_root: &Path) -> bool {
-        if !matches!(tool, "write_file" | "edit_file") {
-            return false;
-        }
-        let resolve = |path: &str| crate::tools::resolve(project_root, path).ok();
-        let Some(target) = args["path"].as_str().and_then(resolve) else {
-            return false;
-        };
+    fn is_own_repair(&self, tool: &str, args: &Value, root: &Path) -> bool {
+        if !matches!(tool, "write_file" | "edit_file") { return false; }
+        let resolve = |p: &str| crate::tools::resolve(root, p).ok();
+        let Some(target) = args["path"].as_str().and_then(resolve) else { return false };
         let manifest = self.source_path.to_string_lossy();
-        std::iter::once(manifest.as_ref())
-            .chain(self.script())
-            .any(|own| resolve(own).is_some_and(|own| own == target))
+        std::iter::once(manifest.as_ref()).chain(self.script()).any(|own| resolve(own).as_ref() == Some(&target))
     }
 }
 
-/// What repairs a hook that cannot start, in the terms the agent acts on.
-/// Only files inside the project are named: one outside is past the reach of
-/// `write_file`, and naming it would send the agent at a write that is
-/// refused. Under auto a `pre_tool_use` gate never gates the writes named
-/// here. A file `write_file` creates is not executable, which is how most of
-/// these hooks came to be, so a hook that runs a project script directly is
-/// pointed at the form that needs no executable bit.
-fn repair_hint(hook: &HookSpec, project_root: &Path) -> String {
-    let writable = |path: &str| crate::tools::resolve(project_root, path).is_ok();
-    let manifest = hook.source_path.strip_prefix(project_root).unwrap_or(&hook.source_path);
-    let manifest_open = hook.manifest_in_project(project_root);
-    let script = hook.script().filter(|script| writable(script));
-    // A script run as the command needs an executable bit no write can give
-    // it, so writing it repairs the hook only when the manifest can change
-    // too; a script an interpreter runs is repaired by writing it alone.
-    let runs_directly = script.is_some_and(|script| script == hook.command);
+fn repair_hint(hook: &HookSpec, root: &Path) -> String {
+    let manifest = hook.source_path.strip_prefix(root).unwrap_or(&hook.source_path);
+    let manifest_open = hook.manifest_in_project(root);
+    let script = hook.script().filter(|s| crate::tools::resolve(root, s).is_ok());
+    let runs_directly = script.is_some_and(|s| s == hook.command);
     let files = match (manifest_open, script) {
-        (true, Some(script)) => format!("{} or {script}", manifest.display()),
+        (true, Some(s)) => format!("{} or {s}", manifest.display()),
         (true, None) => manifest.display().to_string(),
-        (false, Some(script)) if !runs_directly => script.to_string(),
-        (false, _) => {
-            return format!(
-                "{} is outside the project, where write_file and edit_file do not reach",
-                hook.source_path.display()
-            )
-        }
+        (false, Some(s)) if !runs_directly => s.to_string(),
+        (false, _) => return format!("{} is outside the project, where write_file and edit_file do not reach", hook.source_path.display()),
     };
     let mut hint = format!("repair it with write_file or edit_file on {files}");
-    if !manifest_open {
-        hint.push_str(&format!(" ({} is outside the project)", hook.source_path.display()));
-    }
-    if hook.event == HookEvent::PreToolUse {
-        hint.push_str(", which skip this hook");
-    }
+    if !manifest_open { hint.push_str(&format!(" ({} is outside the project)", hook.source_path.display())); }
+    if hook.event == HookEvent::PreToolUse { hint.push_str(", which skip this hook"); }
     if let Some(script) = script.filter(|_| runs_directly) {
-        let interpreter = match Path::new(script).extension().and_then(|e| e.to_str()) {
+        let interp = match Path::new(script).extension().and_then(|e| e.to_str()) {
             Some("py") => "python3",
             Some("js" | "mjs") => "node",
             Some("rb") => "ruby",
@@ -890,104 +406,40 @@ fn repair_hint(hook: &HookSpec, project_root: &Path) -> String {
             _ => "sh",
         };
         hint.push_str(&format!(
-            "; write_file creates files without the executable bit, so run the script through its interpreter: command = \"{interpreter}\", args = [\"{script}\"]"
+            "; write_file creates files without the executable bit, so run the script through its interpreter: command = \"{interp}\", args = [\"{script}\"]"
         ));
     }
     hint
 }
 
-/// The script an interpreter-style `command` is handed, as its manifest
-/// spells it, when nothing is there to run. The interpreter would start,
-/// fail to open it, and exit nonzero, which reads as the hook refusing when
-/// it never ran. Whatever is there is left to the interpreter (`python3` runs
-/// a directory holding `__main__.py`). A shell that also looks for a bare
-/// script name on PATH finds one there, so that one is not missing: a hook
-/// that would run must never be reported as one that cannot. `openmax
-/// --check` asks the same question, so its warning and the runtime agree.
 pub(crate) fn missing_interpreter_script<'a>(command: &str, args: &'a [String], cwd: &Path) -> Option<&'a str> {
     missing_interpreter_script_on(command, args, cwd, || {
-        std::env::var_os("PATH").map(|paths| std::env::split_paths(&paths).collect()).unwrap_or_default()
+        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default()
     })
 }
-
-const INTERPRETERS: [&str; 12] = [
-    "sh", "bash", "zsh", "dash", "ksh", "python", "python3", "node", "ruby", "perl", "deno", "bun",
-];
-
-const SCRIPT_EXTENSIONS: [&str; 8] = ["py", "sh", "bash", "js", "mjs", "ts", "rb", "pl"];
-
-/// The script file an interpreter-style command will run, when its argv names
-/// one: the leading positional argument shaped like a script file, with no
-/// preceding option.
 pub(crate) fn interpreter_script<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
-    let stem = Path::new(command.trim()).file_name()?.to_string_lossy().to_string();
-    if !INTERPRETERS.iter().any(|i| stem == *i) {
-        return None;
-    }
-    for arg in args {
-        let arg = arg.trim();
-        if arg.is_empty() {
-            continue;
-        }
-        if arg.starts_with('-') {
-            return None;
-        }
-        return Path::new(arg)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e))
-            .then_some(arg);
-    }
-    None
+    let stem = Path::new(command.trim()).file_name()?.to_string_lossy();
+    const INTERPS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "python", "python3", "node", "ruby", "perl", "deno", "bun"];
+    const EXTS: &[&str] = &["py", "sh", "bash", "js", "mjs", "ts", "rb", "pl"];
+    if !INTERPS.iter().any(|&i| stem == i) { return None; }
+    let arg = args.iter().map(|a| a.trim()).find(|a| !a.is_empty())?;
+    (!arg.starts_with('-') && Path::new(arg).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.contains(&e))).then_some(arg)
 }
-
-/// Shells that look for a bare script name on PATH when the working
-/// directory has none. `zsh` and the language interpreters do not.
-const SHELLS_SEARCHING_PATH: [&str; 4] = ["sh", "bash", "ksh", "dash"];
-
-/// `missing_interpreter_script` against an explicit PATH, so a test can
-/// supply one without touching the process environment.
 fn missing_interpreter_script_on<'a>(
-    command: &str,
-    args: &'a [String],
-    cwd: &Path,
-    path_dirs: impl FnOnce() -> Vec<PathBuf>,
+    command: &str, args: &'a [String], cwd: &Path, path_dirs: impl FnOnce() -> Vec<PathBuf>,
 ) -> Option<&'a str> {
     let script = interpreter_script(command, args)?;
-    if cwd.join(script).exists() {
-        return None;
-    }
-    let shell = Path::new(command.trim())
-        .file_name()
-        .is_some_and(|name| SHELLS_SEARCHING_PATH.iter().any(|shell| name == *shell));
-    let on_path = shell && !script.contains('/') && path_dirs().iter().any(|dir| dir.join(script).is_file());
+    if cwd.join(script).exists() { return None; }
+    let shell = Path::new(command.trim()).file_name().is_some_and(|n| ["sh", "bash", "ksh", "dash"].iter().any(|&s| n == s));
+    let on_path = shell && !script.contains('/') && path_dirs().iter().any(|d| d.join(script).is_file());
     (!on_path).then_some(script)
 }
-
-/// How a hook shape reads in a diagnostic. `turn_end` gates only when its
-/// bytes ask to, so the word is part of the name there and a demotion message
-/// that dropped it would name two different shapes identically.
 pub(crate) fn shape_name(event: &str, blocking: bool) -> String {
-    if blocking {
-        format!("blocking {event}")
-    } else {
-        event.to_string()
-    }
+    if blocking { format!("blocking {event}") } else { event.into() }
 }
 
-enum HookRun {
-    Allow,
-    Block(String),
-    /// The hook's process never ran: its command could not be spawned as
-    /// written (see `unstartable_as_written`), or the script its interpreter
-    /// is handed is not there. That is not a verdict, so each event decides
-    /// what a missing one means.
-    Unstarted(String),
-    Cancelled,
-}
+enum HookRun { Allow, Block(String), Unstarted(String), Cancelled }
 
-/// Unknown keys are rejected so a misspelled `tool` filter cannot silently
-/// widen a hook to every call.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HookFile {
@@ -997,76 +449,48 @@ struct HookFile {
     args: Vec<String>,
     #[serde(default = "default_timeout")]
     timeout_secs: u64,
-    /// Optional tool name filter.
     #[serde(default)]
     tool: Option<String>,
-    /// Opt-in for the one event that can gate either way. Explicit because a
-    /// hook that can end a turn is authority, and authority is never inferred
-    /// from an exit code a hook already had.
     #[serde(default)]
     blocking: bool,
     max_refusals: Option<usize>,
 }
-
-fn default_timeout() -> u64 {
-    DEFAULT_TIMEOUT_SECS
-}
+fn default_timeout() -> u64 { 10 }
 
 pub(crate) fn hook_dirs(data_dir: &Path, project_root: &Path) -> Vec<PathBuf> {
     vec![project_root.join(".openmax/hooks"), data_dir.join("hooks")]
 }
 
-/// Content identity of every hook manifest on disk (paths + bytes), for the
-/// mid-turn "you just wrote a hook" receipt: hooks are outside the
-/// extension fingerprint (they are discovered per turn), so a write to
-/// one otherwise gets no receipt at all until the next turn's policy notice
-/// - a whole turn in which the agent may believe its gate is live.
+// Hashes hook manifests plus referenced script/command/arg files and execute bits (ADR 0021).
 pub(crate) fn hooks_fingerprint(data_dir: &Path, project_root: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for dir in hook_dirs(data_dir, project_root) {
         dir.hash(&mut h);
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "toml"))
-            .collect();
+        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "toml")).collect();
         files.sort();
         for path in files {
             path.hash(&mut h);
             let bytes = std::fs::read(&path).ok();
             bytes.hash(&mut h);
-            if let Some(text) = bytes.as_ref().and_then(|b| std::str::from_utf8(b).ok()) {
-                if let Ok(hook) = parse_hook_source(&path, text) {
-                    let mut targets: Vec<PathBuf> = Vec::new();
-                    let mut push_target = |raw: &str, must_exist: bool| {
-                        if raw.is_empty() || raw.starts_with('-') {
-                            return;
-                        }
-                        let p = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { project_root.join(raw) };
-                        if (!must_exist || p.is_file()) && !targets.contains(&p) {
-                            targets.push(p);
-                        }
-                    };
-                    if let Some(script) = hook.script() {
-                        push_target(script, false);
-                    }
-                    if hook.command.contains('/') || Path::new(&hook.command).is_absolute() {
-                        push_target(&hook.command, true);
-                    }
-                    for arg in &hook.args {
-                        push_target(arg, true);
-                    }
-                    for target in targets {
-                        target.hash(&mut h);
-                        std::fs::read(&target).ok().hash(&mut h);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            std::fs::metadata(&target).ok().map(|m| m.permissions().mode() & 0o111 != 0).hash(&mut h);
-                        }
-                    }
+            let Some(Ok(hook)) = bytes.as_ref().and_then(|b| std::str::from_utf8(b).ok()).map(|t| parse_hook_source(&path, t)) else { continue };
+            let mut targets = Vec::new();
+            let mut push = |raw: &str, must_exist: bool| {
+                if raw.is_empty() || raw.starts_with('-') { return; }
+                let p = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { project_root.join(raw) };
+                if (!must_exist || p.is_file()) && !targets.contains(&p) { targets.push(p); }
+            };
+            if let Some(script) = hook.script() { push(script, false); }
+            if hook.command.contains('/') || Path::new(&hook.command).is_absolute() { push(&hook.command, true); }
+            for arg in &hook.args { push(arg, true); }
+            for target in targets {
+                target.hash(&mut h);
+                std::fs::read(&target).ok().hash(&mut h);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::metadata(&target).ok().map(|m| m.permissions().mode() & 0o111 != 0).hash(&mut h);
                 }
             }
         }
@@ -1074,15 +498,8 @@ pub(crate) fn hooks_fingerprint(data_dir: &Path, project_root: &Path) -> u64 {
     h.finish()
 }
 
-/// Errors are ignored by discovery and surfaced verbatim by `openmax --check`.
-pub(crate) fn parse_hook_file(path: &Path) -> Result<HookSpec, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
-    parse_hook_source(path, &text)
-}
-
 pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, String> {
-    let file: HookFile =
-        toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "hooks"))?;
+    let file: HookFile = toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "hooks"))?;
     let event = HookEvent::parse(&file.event).ok_or_else(|| {
         format!(
             "unknown event '{}': expected pre_tool_use, post_tool_use, user_prompt_submit, session_start, compaction, or turn_end",
@@ -1090,9 +507,7 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
         )
     })?;
     let command = file.command.trim().to_string();
-    if command.is_empty() {
-        return Err("command is empty".into());
-    }
+    if command.is_empty() { return Err("command is empty".into()); }
     if file.blocking && event != HookEvent::TurnEnd {
         return Err(format!(
             "blocking is only meaningful on turn_end: '{}' either always gates (pre_tool_use, user_prompt_submit) or never does",
@@ -1102,55 +517,29 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
     if file.max_refusals.is_some() && !file.blocking {
         return Err("max_refusals bounds a completion gate's refusals: it needs event = \"turn_end\" and blocking = true".into());
     }
-    let tool_filter = file
-        .tool
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
     Ok(HookSpec {
         event,
         command,
         args: file.args,
         timeout_secs: file.timeout_secs.clamp(MIN_TIMEOUT_SECS, max_timeout_secs(event, file.blocking)),
-        tool_filter,
+        tool_filter: file.tool.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
         source_path: path.to_path_buf(),
         blocking: file.blocking,
         max_refusals: file.max_refusals.unwrap_or(MAX_TURN_END_CONTINUATIONS).clamp(1, MAX_TURN_END_CONTINUATIONS),
     })
 }
 
-/// Whether a spawn failed because of what the hook's files say: no such
-/// command (ENOENT, ENOTDIR), no permission to execute it (EACCES), or a file
-/// the system cannot execute (ENOEXEC). A write can fix those, so they are a
-/// hook that cannot start. Any other spawn error is the host's: EPERM is
-/// policy, and running out of processes or descriptors or catching a script
-/// mid-write passes. A gate those hit blocks as before: under auto a prompt
-/// gate that cannot start lets the prompt through, which must never follow
-/// from host policy or a moment of resource pressure.
 fn unstartable_as_written(e: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENOEXEC))
-    }
-    #[cfg(not(unix))]
-    {
-        e.kind() == std::io::ErrorKind::NotFound
-    }
+    #[cfg(unix)] { matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENOEXEC)) }
+    #[cfg(not(unix))] { e.kind() == std::io::ErrorKind::NotFound }
 }
 
-async fn run_hook(
-    hook: &HookSpec,
-    payload: Value,
-    cwd: &Path,
-    cancel: &Arc<CancelToken>,
-) -> HookRun {
-    if cancel.is_cancelled() {
-        return HookRun::Cancelled;
-    }
+async fn run_hook(hook: &HookSpec, payload: Value, cwd: &Path, cancel: &Arc<CancelToken>) -> HookRun {
+    if cancel.is_cancelled() { return HookRun::Cancelled; }
     if let Some(script) = missing_interpreter_script(&hook.command, &hook.args, cwd) {
         return HookRun::Unstarted(format!(
             "failed to start hook '{}' ({}): script '{script}' does not exist",
-            hook.command,
-            hook.source_path.display()
+            hook.command, hook.source_path.display()
         ));
     }
     let request = ProcessRequest {
@@ -1159,65 +548,34 @@ async fn run_hook(
         cwd: cwd.to_path_buf(),
         stdin: StdinMode::json_line(&payload),
         timeout: Duration::from_secs(hook.timeout_secs),
-        idle_watch: crate::execution::IdleWatch::Off,
-        capture: CaptureSpec {
-            // Hook block reasons keep their beginning and are character-capped
-            // below. Four bytes per character covers valid UTF-8.
-            head_bytes: MAX_REASON_CHARS * 4,
-            tail_bytes: 0,
-            spill_dir: None,
-            spill_bytes_per_stream: 0,
-            redraws: false,
-        },
+        idle_watch: IdleWatch::Off,
+        capture: CaptureSpec { head_bytes: MAX_REASON_CHARS * 4, tail_bytes: 0, spill_dir: None, spill_bytes_per_stream: 0, redraws: false },
         env_allowlist: None,
         self_link: false,
         env: Vec::new(),
     };
-
     match execution::run_process(request, cancel.clone()).await {
         Err(ProcessError::Spawn(e)) => {
-            let reason = format!(
-                "failed to start hook '{}' ({}): {e}",
-                hook.command,
-                hook.source_path.display()
-            );
-            if unstartable_as_written(&e) {
-                HookRun::Unstarted(reason)
-            } else {
-                HookRun::Block(reason)
-            }
+            let reason = format!("failed to start hook '{}' ({}): {e}", hook.command, hook.source_path.display());
+            if unstartable_as_written(&e) { HookRun::Unstarted(reason) } else { HookRun::Block(reason) }
         }
-        Err(ProcessError::Wait(e)) => {
-            HookRun::Block(format!("hook '{}' failed: {e}", hook.source_path.display()))
-        }
+        Err(ProcessError::Wait(e)) => HookRun::Block(format!("hook '{}' failed: {e}", hook.source_path.display())),
         Ok(output) => match output.termination {
             Termination::Cancelled => HookRun::Cancelled,
-            Termination::TimedOut | Termination::Stuck { .. } => HookRun::Block(format!(
-                "hook '{}' timed out after {}s",
-                hook.source_path.display(),
-                hook.timeout_secs
-            )),
+            Termination::TimedOut | Termination::Stuck { .. } => {
+                HookRun::Block(format!("hook '{}' timed out after {}s", hook.source_path.display(), hook.timeout_secs))
+            }
+            Termination::Exited(status) if status.success() => HookRun::Allow,
             Termination::Exited(status) => {
-                if status.success() {
-                    HookRun::Allow
-                } else {
-                    let mut reason =
-                        String::from_utf8_lossy(&output.stdout.head).trim().to_string();
-                    if reason.is_empty() {
-                        reason = String::from_utf8_lossy(&output.stderr.head).trim().to_string();
-                    }
-                    if reason.is_empty() {
-                        reason = format!(
-                            "blocked by hook {} (exit {})",
-                            hook.source_path.display(),
-                            status.code().unwrap_or(-1)
-                        );
-                    }
-                    if reason.chars().count() > MAX_REASON_CHARS {
-                        reason = reason.chars().take(MAX_REASON_CHARS).collect::<String>() + "…";
-                    }
-                    HookRun::Block(reason)
+                let mut reason = [&output.stdout.head, &output.stderr.head]
+                    .into_iter()
+                    .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("blocked by hook {} (exit {})", hook.source_path.display(), status.code().unwrap_or(-1)));
+                if reason.chars().count() > MAX_REASON_CHARS {
+                    reason = reason.chars().take(MAX_REASON_CHARS).collect::<String>() + "…";
                 }
+                HookRun::Block(reason)
             }
         },
     }

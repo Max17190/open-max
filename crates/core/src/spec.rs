@@ -1,15 +1,3 @@
-//! `openmax --spec <surface>`: the complete authoring contract for each
-//! extension surface, printed by the binary that enforces it.
-//!
-//! The frozen prompt names the extension surfaces and this command. This
-//! module supplies the contracts the agent reads on demand (via bash), the
-//! same progressive disclosure skills
-//! use, so knowing the exact grammar of a hook payload or a permissions rule
-//! costs zero prompt tokens until the moment it is needed. Every fenced
-//! example below is written to disk and run through the real extension
-//! parsers in tests, so the printed contract cannot drift from the loop.
-
-/// Every surface `render` accepts, in the order the help text lists them.
 pub const SURFACES: [&str; 13] = [
     "tools",
     "skills",
@@ -26,7 +14,6 @@ pub const SURFACES: [&str; 13] = [
     "usage",
 ];
 
-/// One surface's authoring contract, or None.
 pub fn render(surface: &str) -> Option<&'static str> {
     match surface {
         "tools" => Some(TOOLS),
@@ -45,50 +32,24 @@ pub fn render(surface: &str) -> Option<&'static str> {
     }
 }
 
-/// The keys each TOML manifest surface cannot omit, in the order its contract
-/// above lists them. They live beside the contract so the message about an
-/// absent key and the document that demands it cannot drift apart.
 const REQUIRED_FIELDS: [(&str, &str); 2] =
     [("tools", "name, description, command"), ("hooks", "event, command")];
 
-/// Render a manifest's `toml::de::Error` for one surface.
-///
-/// A toml error Displays as `TOML parse error at line L, column C` over a
-/// caret block. For a required key that is simply absent that header is
-/// false: the file parsed, serde then asked for a key nobody wrote, and the
-/// span it reports covers the whole document, so the carets land on line 1
-/// and invite an edit to an innocent line. Absent keys are named plainly
-/// instead, with the surface's required set and where to read the rest of the
-/// contract. Syntax and type errors keep the location, which is where they
-/// really are.
-///
-/// Both manifest structs are flat, so `missing field` can only mean a
-/// top-level key: there is no nested span this discards.
 pub(crate) fn manifest_toml_error(err: &toml::de::Error, surface: &str) -> String {
-    // Flattened at the producer because this is the one reason in the harness
-    // that is multi-line BY CONSTRUCTION: `toml::de::Error`'s Display renders a
-    // caret block that quotes the manifest's own offending source line back
-    // verbatim. That reason is the agent's own bytes, and it reaches both
-    // `openmax --check` (one verdict per row) and the refreeze receipt's "NOT
-    // loaded" clause (a user-role message the model reads as the human's).
-    // Every caller inherits the rule; none has to remember it.
-    crate::text::one_line(&manifest_toml_reason(err, surface))
-}
-
-fn manifest_toml_reason(err: &toml::de::Error, surface: &str) -> String {
-    let Some(field) = err
+    let reason = match err
         .message()
         .strip_prefix("missing field `")
         .and_then(|rest| rest.strip_suffix('`'))
-    else {
-        return format!("invalid TOML: {err}");
+    {
+        None => format!("invalid TOML: {err}"),
+        Some(field) => match REQUIRED_FIELDS.iter().find(|(name, _)| *name == surface) {
+            Some((_, required)) => format!(
+                "missing required field '{field}': required fields are {required} (openmax --spec {surface})"
+            ),
+            None => format!("missing required field '{field}' (openmax --spec {surface})"),
+        },
     };
-    match REQUIRED_FIELDS.iter().find(|(name, _)| *name == surface) {
-        Some((_, required)) => format!(
-            "missing required field '{field}': required fields are {required} (openmax --spec {surface})"
-        ),
-        None => format!("missing required field '{field}' (openmax --spec {surface})"),
-    }
+    crate::text::one_line(&reason)
 }
 
 const TOOLS: &str = r#"# External tools

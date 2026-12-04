@@ -1,88 +1,42 @@
-//! The session-frozen tool registry: the seven built-in tools plus any
-//! external tools configured under `.openmax/tools/*.toml` (project) and
-//! `~/.openmax/tools/*.toml` (global), plus discovered skills.
-//!
-//! Frozen per freeze window: built at session creation, then re-frozen when
-//! extension files change on disk (fingerprint at turn start) or the user
-//! forces `/reload`. A re-freeze swaps what runs, and keeps the serialized
-//! tool schema array the session's prompt was built with
-//! (`Registry::keep_prompt_of`), so that array is byte-stable for the whole
-//! session and the server's KV cache stays warm; only a new prompt (session
-//! creation, `/reload`) builds it from the current generation. An unchanged
-//! disk is a no-op.
-//!
-//! With no external tools or skills installed, the schema JSON is
-//! byte-identical to the built-in `tools::tool_schemas()` array and the
-//! prompt gains nothing: extensibility costs zero tokens by default.
-
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::execution::{self, CaptureSpec, ProcessError, ProcessRequest, StdinMode, Termination};
+use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
 use crate::skills::{self, SkillSpec};
 use crate::state::CancelToken;
 use crate::tools::{self, ToolOutcome};
 
-/// External tool descriptions ride in the prompt prefix of every request, so
-/// they are capped hard; authors link a README for anything longer.
 pub const MAX_EXTERNAL_DESC_CHARS: usize = 200;
-/// Serialized-size cap for one tool's `params` schema. The schema is embedded
-/// in the frozen prompt prefix and paid on every request, so it is the one
-/// place an extension could grow context cost without bound. Oversized schemas
-/// are rejected, not truncated: a truncated schema lies to the model.
 pub const MAX_EXTERNAL_PARAMS_BYTES: usize = 4_096;
-/// External-tool cap, mirroring `skills::MAX_SKILLS`: the sorted head loads,
-/// the rest is counted, reported by the prompt trailer, and named by --check.
 pub const MAX_EXTERNAL_TOOLS: usize = 64;
-/// The range a `timeout_secs` is clamped into. Named so --check can quote the
-/// bounds it warns against instead of restating them.
 pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 300;
-/// Cap on env var names one tool manifest may forward. Sixteen is far past
-/// any observed need; the cap exists so a manifest cannot smuggle an
-/// unreviewably long grant list past the human reading the approval.
 pub(crate) const MAX_ENV_NAMES: usize = 16;
+// Version mismatches read as absent so hydration rebuilds prompt & registry cleanly.
+pub const MANIFEST_VERSION: u32 = 6;
 
 #[derive(Clone, Debug)]
-pub enum ToolKind {
-    Builtin,
-    External(ExternalTool),
-}
+pub enum ToolKind { Builtin, External(ExternalTool) }
 
-/// How to run one external tool: spawn `command args...`, write the call's
-/// JSON arguments to stdin, read the result from stdout.
 #[derive(Clone, Debug)]
 pub struct ExternalTool {
-    /// sha256 of the defining TOML's bytes at parse time: the identity the
-    /// content-bound approval store keys on.
     pub source_sha256: String,
-    /// Optional proof-of-life: `openmax --check --run-examples` runs the tool
-    /// once with these args through the real spawn path.
     pub example: Option<ToolExample>,
     pub command: String,
     pub args: Vec<String>,
-    /// Env var names forwarded from the parent environment; everything else
-    /// is scrubbed. Empty = the baseline only. The manifest is the approval
-    /// unit, so this list is part of what the human blesses.
     pub env: Vec<String>,
     pub timeout_secs: u64,
-    /// Where the definition came from, for actionable error messages.
     pub source_path: PathBuf,
 }
-
 impl ExternalTool {
-    /// `command args...` as the manifest declares it: what the approval
-    /// card, the TUI's refreeze line, and the trailing note's bash line show
-    /// the tool runs. Each argv token is shell-quoted, so `a b`, an empty
-    /// arg, or a value with quotes/metacharacters keeps its boundary - a
-    /// space-joined line reads as a different or ambiguous invocation.
     pub(crate) fn command_line(&self) -> String {
         std::iter::once(&self.command)
-            .chain(self.args.iter())
+            .chain(&self.args)
             .map(|a| crate::doctor::shell_quote(Path::new(a)))
             .collect::<Vec<_>>()
             .join(" ")
@@ -93,185 +47,62 @@ impl ExternalTool {
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
-    /// JSON-schema object for the tool's parameters, as sent to the model.
     pub parameters: Value,
-    /// Mutating tools go through approval gating.
     pub mutating: bool,
     pub kind: ToolKind,
 }
 
-/// Frozen per freeze window: built at session creation and re-frozen only
-/// when extension files change on disk (checked by fingerprint at turn start)
-/// or the user forces /reload. Between freezes it is immutable apart from
-/// `background`, keeping the serialized schema bytes
-/// prompt-cache-stable.
 pub struct Registry {
-    /// Built-ins first in their fixed order, then external tools sorted by
-    /// name — deterministic so two builds serialize identically.
     pub tools: Vec<ToolSpec>,
     pub skills: Vec<SkillSpec>,
-    /// Skills discovered on disk but not indexed because of the `MAX_SKILLS`
-    /// cap. Never silent: the prompt trailer reports this count.
     pub skills_omitted: usize,
-    /// External tools discovered on disk but not loaded because of the
-    /// `MAX_EXTERNAL_TOOLS` cap; the prompt trailer reports the count.
     pub tools_omitted: usize,
-    /// Content hash of the extension files this registry was built from;
-    /// compared against disk at turn start to detect extension changes.
     pub ext_fingerprint: u64,
-    /// Extension files read this freeze that failed to load, with the parse
-    /// reason. Receipts and the unknown-tool error name these so a broken
-    /// write is never mistaken for a live capability.
     pub broken: Vec<(PathBuf, String)>,
-    /// Every capability file THIS freeze's capture actually read (tool
-    /// manifests and SKILL.mds), with a hash of the bytes it read. The
-    /// refreeze receipt compares two generations file by file from these
-    /// without a second disk probe, which would race the capture it claims
-    /// to describe. The session manifest carries them, so a resumed registry
-    /// compares the same way. None for built-ins only or a manifest written
-    /// before they were kept, which only ever sits on the outgoing side of
-    /// that comparison.
     pub(crate) read_paths: Option<HashMap<PathBuf, u64>>,
-    /// Broken TOOL manifests with the name each occupies: the declared name,
-    /// or the file stem when the document is too broken to yield one - the
-    /// same derivation the withhold pass uses. Lets the unknown-tool error
-    /// name the broken file that occupies a called name. Empty for a
-    /// manifest-restored registry.
     pub(crate) broken_tools: Vec<(PathBuf, String)>,
-    /// Same-directory skill name collisions, one record per name (name,
-    /// displaced paths, winning path, winner indexed), for the refreeze
-    /// receipt. Empty for a manifest-restored registry, which only narrates
-    /// deltas it can compute.
     pub(crate) shadowed_skills: Vec<(String, Vec<PathBuf>, PathBuf, bool)>,
-    /// Memory files (stem, content hash) this freeze indexed; None for a
-    /// registry rebuilt from a manifest that predates the field, so the
-    /// first refreeze after an upgrade does not narrate every memory as new.
     pub memory_files: Option<Vec<(String, u64)>>,
-    /// The rendered memory index section captured in the SAME scan as
-    /// `memory_files`, so the frozen prompt and the receipt cannot disagree.
-    /// `None` here is ambiguous on its own - an empty scan and a registry that
-    /// never scanned both leave it None - so `memory_scanned` disambiguates.
     pub memory_section: Option<(String, Vec<(String, usize)>)>,
-    /// (name, index line, indexed) for every valid memory the same scan
-    /// read: what the trailing note compares with the prompt's record.
     pub(crate) memory_lines: Vec<(String, String, bool)>,
-    /// The memory index rows (stem, line bytes) frozen WITH the persisted
-    /// prompt, kept apart from `memory_files` because the two answer
-    /// different questions: this is what /context prices, that is the
-    /// receipt's delta baseline. Carried by the manifest (version 4) and by
-    /// every re-freeze, which keeps the prompt; a pre-field manifest reads as
-    /// absent, so this is Some on every live path.
     pub(crate) frozen_memory_rows: Option<Vec<(String, usize)>>,
-    /// What the session's persisted prompt indexes: set when that prompt is
-    /// built (session creation, `/reload`) and kept by every other re-freeze
-    /// (`keep_prompt_of`), so the trailing note carries only what changed
-    /// since. Persisted in the manifest.
     pub prompt_index: Arc<crate::prompt::PromptIndex>,
-    /// True only when THIS registry actually ran a memory scan (a fresh
-    /// freeze). A manifest-restored registry carries `memory_files` as the
-    /// resume delta's baseline but never captured a section, so it is false
-    /// and a prompt built from it scans fresh - otherwise a resumed session
-    /// would render no memory index at all while `memory_files.is_some()`.
-    /// A scanned-but-empty freeze is true, so its empty selection is honored
-    /// (no rescan), which is the invariant `memory_section` exists for.
     pub memory_scanned: bool,
-    /// The tools array the session sends, value form: this generation's for a
-    /// new prompt, and the prompt's own from then on (`keep_prompt_of`), so
-    /// it can list a tool file that no longer loads and lack one written
-    /// since. Prompt breakdown, the trailing note, and tests walk this.
     schemas: Value,
-    /// Schema array wire form: frozen once so chat request bodies inject the
-    /// exact same tool bytes every iteration without re-serializing Value.
     schemas_wire: Arc<str>,
     by_name: HashMap<String, usize>,
-    /// Per-session background state: whether a result has already explained
-    /// why background processes do not outlive a call, and live detached
-    /// processes left outside a group (carried across refreezes).
     background: tools::SessionBackground,
 }
 
-/// One immutable read generation of every file the registry can activate.
-/// Parsing and fingerprinting consume these same bytes, so a concurrent edit
-/// or atomic symlink swap cannot produce a registry whose content disagrees
-/// with its persisted fingerprint. Memory is not part of the generation:
-/// activation reads it.
 pub(crate) struct ExtensionSnapshot {
-    fingerprint: u64,
+    pub(crate) fingerprint: u64,
     external: Vec<ToolSpec>,
     skills: Vec<SkillSpec>,
-    /// External tools discovered but dropped by the `MAX_EXTERNAL_TOOLS` cap.
     tools_omitted: usize,
-    /// Skills discovered but dropped by the `MAX_SKILLS` index cap.
     skills_omitted: usize,
-    /// Every capability file this generation read, with a hash of its bytes
-    /// taken where they were read: the receipt names a changed file from
-    /// this, so nothing downstream needs a copy of the bytes.
     read_paths: Vec<(PathBuf, u64)>,
-    /// Files read but not loaded, with the reason. The bytes are already in
-    /// the fingerprint (a broken write still triggers a refreeze); keeping
-    /// the reason lets that refreeze's receipt say the tool is NOT live.
     pub(crate) broken: Vec<(PathBuf, String)>,
-    /// The tool-tier subset of `broken` with the name each file occupies
-    /// (declared, or stem as the fallback), for the unknown-tool error.
     pub(crate) broken_tools: Vec<(PathBuf, String)>,
-    /// Same-directory skill name collisions, one record per name: (name,
-    /// displaced paths, winning path, winner indexed). The receipt names
-    /// these; cross-tier precedence is not here.
     pub(crate) shadowed_skills: Vec<(String, Vec<PathBuf>, PathBuf, bool)>,
-    /// The project whose memory index `Registry::from_snapshot` reads.
-    /// Memory rides the frozen prompt's index but not the fingerprint, so a
-    /// memory write never refreezes on its own; the index catches up at the
-    /// next refreeze or /reload. It is read at activation, not here: most
-    /// captures match the frozen fingerprint and are discarded, and a memory
-    /// scan in each would read every memory file and the whole access log
-    /// for nothing. Data, not capability, so not in `read_paths`.
     project_root: PathBuf,
 }
 
-impl ExtensionSnapshot {
-    pub(crate) fn fingerprint(&self) -> u64 {
-        self.fingerprint
-    }
-}
-
-/// Read, content-hash, and parse every extension file exactly once: external
-/// tool TOMLs and skill SKILL.mds, global first and project second. Contents
-/// (not mtimes) detect same-length rewrites. Only parsed specs survive the
-/// scan, so peak memory is bounded by one source file plus the frozen registry.
 pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> ExtensionSnapshot {
     use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    let mut read_paths: Vec<(PathBuf, u64)> = Vec::new();
-    // One file's content identity, for the refreeze receipt. The fingerprint
-    // still hashes the bytes itself, so the value persisted sessions recorded
-    // does not move.
-    let identity = |bytes: &[u8]| {
-        let mut file = DefaultHasher::new();
-        bytes.hash(&mut file);
-        file.finish()
+    let (mut h, mut read_paths) = (DefaultHasher::new(), Vec::new());
+    let hash_bytes = |bytes: &[u8]| {
+        let mut f = DefaultHasher::new();
+        bytes.hash(&mut f);
+        f.finish()
     };
-    // (path, reason, dir precedence index, declared name if recoverable):
-    // tools are keyed by DECLARED name, not file stem, so a collision between
-    // a broken file and a loaded definition must be judged on the name the
-    // broken file declares (bar.toml can declare name = "foo"); the stem is
-    // only the fallback when the file is too broken to yield a name.
-    let mut broken_at: Vec<(PathBuf, String, usize, Option<String>)> = Vec::new();
-    let mut external_by_name: HashMap<String, (usize, ToolSpec)> = HashMap::new();
+    let (mut broken_at, mut external_by_name) = (Vec::new(), HashMap::<String, (usize, ToolSpec)>::new());
     for (dir_index, dir) in external_tool_dirs(data_dir, project_root).into_iter().enumerate() {
         dir.hash(&mut h);
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "toml"))
-            .collect();
+        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "toml")).collect();
         files.sort();
         for path in files {
             path.hash(&mut h);
-            // A read failure on a file the directory listing named is a broken
-            // entry, not a silent skip; NotFound is the one exception (deleted
-            // between listing and read).
             let bytes = match std::fs::read(&path) {
                 Ok(b) => Some(b),
                 Err(e) => {
@@ -283,60 +114,50 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
             };
             bytes.hash(&mut h);
             let Some(bytes) = bytes else { continue };
-            read_paths.push((path.clone(), identity(&bytes)));
+            read_paths.push((path.clone(), hash_bytes(&bytes)));
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 broken_at.push((path, "not valid UTF-8".into(), dir_index, None));
                 continue;
             };
             match parse_tool_source(&path, text) {
-                // Global is scanned first, so a project definition wins.
                 Ok(spec) => { external_by_name.insert(spec.name.clone(), (dir_index, spec)); }
-                Err(reason) => broken_at.push((path, reason, dir_index, declared_tool_name(text))),
+                Err(reason) => {
+                    let declared = toml::from_str::<toml::Value>(text).ok().and_then(|d| {
+                        let n = d.get("name")?.as_str()?.trim();
+                        (!n.is_empty()).then(|| n.to_string())
+                    });
+                    broken_at.push((path, reason, dir_index, declared));
+                }
             }
         }
     }
-    // A broken PROJECT file over a valid global withholds the global fallback;
-    // a broken GLOBAL file under a valid project override notes that the override is active.
-    let mut broken: Vec<(PathBuf, String)> = Vec::new();
-    let mut broken_tools: Vec<(PathBuf, String)> = Vec::new();
+    let (mut broken, mut broken_tools) = (Vec::new(), Vec::new());
     for (path, mut reason, broken_dir, declared) in broken_at {
-        if let Some(name) = declared.or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string())) {
-            if let Some((loaded_dir, _)) = external_by_name.get(&name) {
-                if broken_dir > *loaded_dir {
-                    reason.push_str(&format!(
-                        "; the lower-precedence definition of '{name}' is withheld until \
-                         this override is fixed or removed"
-                    ));
+        if let Some(name) = declared.or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())) {
+            if let Some(loaded_dir) = external_by_name.get(&name).map(|(d, _)| *d) {
+                if broken_dir > loaded_dir {
+                    reason.push_str(&format!("; the lower-precedence definition of '{name}' is withheld until this override is fixed or removed"));
                     external_by_name.remove(&name);
                 } else {
-                    reason.push_str(&format!(
-                        "; a higher-precedence definition of '{name}' is active and callable"
-                    ));
+                    reason.push_str(&format!("; a higher-precedence definition of '{name}' is active and callable"));
                 }
             }
             broken_tools.push((path.clone(), name));
         }
         broken.push((path, reason));
     }
-    let external_by_name: HashMap<String, ToolSpec> =
-        external_by_name.into_iter().map(|(k, (_, v))| (k, v)).collect();
-    let mut skills_by_name: HashMap<String, SkillSpec> = HashMap::new();
-    let mut shadowed_skills: Vec<(String, Vec<PathBuf>, PathBuf, bool)> = Vec::new();
+    let (mut skills_by_name, mut shadowed_skills) = (HashMap::<String, SkillSpec>::new(), Vec::<(String, Vec<PathBuf>, PathBuf, bool)>::new());
     for dir in skills::skill_dirs(data_dir, project_root) {
         dir.hash(&mut h);
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path().join("SKILL.md"))
-            .filter(|p| p.is_file())
-            .collect();
+        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("SKILL.md")).filter(|p| p.is_file()).collect();
         files.sort();
         for path in files {
             path.hash(&mut h);
             let bytes = std::fs::read(&path).ok();
             bytes.hash(&mut h);
             let Some(bytes) = bytes else { continue };
-            read_paths.push((path.clone(), identity(&bytes)));
+            read_paths.push((path.clone(), hash_bytes(&bytes)));
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 broken.push((path, "not valid UTF-8".into()));
                 continue;
@@ -347,7 +168,7 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
                     if let Some(prev) = skills_by_name.insert(name.clone(), spec) {
                         if prev.path.starts_with(&dir) {
                             match shadowed_skills.iter_mut().find(|(n, ..)| *n == name) {
-                                Some((_, displaced, current, _)) => displaced.push(std::mem::replace(current, winner)),
+                                Some((_, displaced, cur, _)) => displaced.push(std::mem::replace(cur, winner)),
                                 None => shadowed_skills.push((name, vec![prev.path], winner, false)),
                             }
                         } else {
@@ -361,95 +182,46 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
     }
     // Hash memory dir path (not file bytes) to preserve persisted fingerprints without refreezing on memory writes.
     project_root.join(crate::memory::MEMORY_DIR).hash(&mut h);
-    let mut external: Vec<ToolSpec> = external_by_name.into_values().collect();
-    external.retain(|t| !tools::TOOL_NAMES.contains(&t.name.as_str()));
+    let mut external: Vec<ToolSpec> = external_by_name.into_values().map(|(_, v)| v).filter(|t| !tools::TOOL_NAMES.contains(&t.name.as_str())).collect();
     external.sort_by(|a, b| a.name.cmp(&b.name));
     let tools_omitted = external.len().saturating_sub(MAX_EXTERNAL_TOOLS);
     external.truncate(MAX_EXTERNAL_TOOLS);
-    let mut discovered_skills: Vec<SkillSpec> = skills_by_name.into_values().collect();
-    discovered_skills.sort_by(|a, b| a.name.cmp(&b.name));
-    let skills_omitted = discovered_skills.len().saturating_sub(skills::MAX_SKILLS);
-    discovered_skills.truncate(skills::MAX_SKILLS);
-    let included: std::collections::HashSet<String> =
-        crate::prompt::skill_index_costs(project_root, &discovered_skills)
-            .into_iter()
-            .filter(|(_, cost)| *cost > 0)
-            .map(|(name, _)| name)
-            .collect();
-    for (name, _, _, indexed) in &mut shadowed_skills {
-        *indexed = included.contains(name);
-    }
+    let mut skills: Vec<SkillSpec> = skills_by_name.into_values().collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    let skills_omitted = skills.len().saturating_sub(skills::MAX_SKILLS);
+    skills.truncate(skills::MAX_SKILLS);
+    let included: HashSet<String> = crate::prompt::skill_index_costs(project_root, &skills)
+        .into_iter().filter(|(_, cost)| *cost > 0).map(|(n, _)| n).collect();
+    for (name, _, _, indexed) in &mut shadowed_skills { *indexed = included.contains(name); }
     ExtensionSnapshot {
-        fingerprint: h.finish(),
-        external,
-        skills: discovered_skills,
-        tools_omitted,
-        skills_omitted,
-        read_paths,
-        broken,
-        broken_tools,
-        shadowed_skills,
-        project_root: project_root.to_path_buf(),
+        fingerprint: h.finish(), external, skills, tools_omitted, skills_omitted, read_paths,
+        broken, broken_tools, shadowed_skills, project_root: project_root.to_path_buf(),
     }
 }
 
-/// The `name` a tool manifest declares, when the document is TOML enough to
-/// yield one - a manifest that fails the spec (missing `command`, bad
-/// schema) still names its tool, and that name is what a collision with a
-/// loaded definition must be judged on. Malformed TOML yields None.
-fn declared_tool_name(text: &str) -> Option<String> {
-    let doc: toml::Value = toml::from_str(text).ok()?;
-    let name = doc.get("name")?.as_str()?.trim();
-    (!name.is_empty()).then(|| name.to_string())
-}
-
-/// Test helper for the content identity alone. Activation paths retain and
-/// parse the full snapshot.
 #[cfg(test)]
 fn extensions_fingerprint(data_dir: &Path, project_root: &Path) -> u64 {
     capture_extensions(data_dir, project_root).fingerprint
 }
 
 impl Registry {
-    /// Discover external tools and skills for a project and freeze the
-    /// registry, stamped with the fingerprint of what was read.
     pub fn build(data_dir: &Path, project_root: &Path) -> Self {
         Self::from_snapshot(capture_extensions(data_dir, project_root))
     }
-
-    pub(crate) fn from_snapshot(snapshot: ExtensionSnapshot) -> Self {
-        let mut registry = Self::assemble(snapshot.external, snapshot.skills);
-        registry.ext_fingerprint = snapshot.fingerprint;
-        registry.tools_omitted = snapshot.tools_omitted;
-        registry.skills_omitted = snapshot.skills_omitted;
-        registry.read_paths = Some(snapshot.read_paths.into_iter().collect());
-        registry.broken = snapshot.broken;
-        registry.broken_tools = snapshot.broken_tools;
-        registry.shadowed_skills = snapshot.shadowed_skills;
-        registry.scan_memory(&snapshot.project_root);
-        registry.frozen_memory_rows =
-            Some(registry.memory_section.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default());
-        registry
+    pub(crate) fn from_snapshot(s: ExtensionSnapshot) -> Self {
+        let mut r = Self::assemble(s.external, s.skills);
+        (r.ext_fingerprint, r.tools_omitted, r.skills_omitted) = (s.fingerprint, s.tools_omitted, s.skills_omitted);
+        r.read_paths = Some(s.read_paths.into_iter().collect());
+        (r.broken, r.broken_tools, r.shadowed_skills) = (s.broken, s.broken_tools, s.shadowed_skills);
+        r.scan_memory(&s.project_root);
+        r.frozen_memory_rows = Some(r.memory_section.as_ref().map_or_else(Vec::new, |(_, rows)| rows.clone()));
+        r
     }
-
-    /// One memory scan, which every memory view of this generation reads:
-    /// the section a new prompt shows, every memory's line for the trailing
-    /// note to compare, and the identities the next refreeze's receipt diffs
-    /// against. Activation calls it, and so does a resume, so that receipt
-    /// names only what moved after the note the resume sent.
     pub(crate) fn scan_memory(&mut self, project_root: &Path) {
         let mem = crate::memory::freeze_snapshot(project_root, crate::memory::unix_now());
-        self.memory_files = Some(mem.identities);
-        self.memory_section = mem.section;
-        self.memory_lines = mem.lines;
-        self.memory_scanned = true;
+        (self.memory_files, self.memory_section, self.memory_lines, self.memory_scanned) =
+            (Some(mem.identities), mem.section, mem.lines, true);
     }
-
-    /// Keep the prompt the session sends. A re-freeze swaps the generation
-    /// (what runs, and what the trailing note compares) and never the
-    /// prefix, so the incoming registry takes the outgoing one's tools
-    /// array, its record of the persisted prompt, and the memory rows that
-    /// prompt carries.
     pub fn keep_prompt_of(&mut self, sent: &Registry) {
         self.schemas = sent.schemas.clone();
         self.schemas_wire = sent.schemas_wire.clone();
@@ -458,250 +230,85 @@ impl Registry {
         *self.background.detached.get_mut().unwrap_or_else(|e| e.into_inner()) =
             execution::track_detached(&sent.background.detached, &[]);
     }
-
-    /// A registry with built-ins only: the shape a session without a
-    /// manifest resolves to until its first turn re-freezes from disk, and
-    /// the baseline tests build on.
-    pub fn builtin_only() -> Self {
-        Self::assemble(Vec::new(), Vec::new())
-    }
-
+    pub fn builtin_only() -> Self { Self::assemble(Vec::new(), Vec::new()) }
     pub(crate) fn assemble(mut external: Vec<ToolSpec>, skills: Vec<SkillSpec>) -> Self {
-        // Built-ins come straight from the canonical schema literals so the
-        // registry can never drift from what tools.rs implements.
         let mut tools_list = builtin_specs();
-        // Built-in names win over external ones: shadowing a built-in would
-        // silently change core behavior mid-workflow.
         external.retain(|t| !tools::TOOL_NAMES.contains(&t.name.as_str()));
         external.sort_by(|a, b| a.name.cmp(&b.name));
         tools_list.extend(external);
-
-        let schemas = with_builtins(
-            tools_list.iter().filter(|s| !matches!(s.kind, ToolKind::Builtin)).map(schema_entry),
-        );
-
-        let by_name = tools_list
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.name.clone(), i))
-            .collect();
+        let schemas = with_builtins(tools_list.iter().filter(|s| !matches!(s.kind, ToolKind::Builtin)).map(schema_entry));
+        let by_name = tools_list.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
         let schemas_wire: Arc<str> = schemas.to_string().into();
         Self {
-            tools: tools_list,
-            skills,
-            skills_omitted: 0,
-            tools_omitted: 0,
-            ext_fingerprint: 0,
-            broken: Vec::new(),
-            read_paths: None,
-            broken_tools: Vec::new(),
-            shadowed_skills: Vec::new(),
-            memory_files: None,
-            frozen_memory_rows: None,
-            memory_section: None,
-            memory_lines: Vec::new(),
-            prompt_index: Arc::default(),
-            memory_scanned: false,
-            schemas,
-            schemas_wire,
-            by_name,
+            tools: tools_list, skills, skills_omitted: 0, tools_omitted: 0, ext_fingerprint: 0,
+            broken: Vec::new(), read_paths: None, broken_tools: Vec::new(), shadowed_skills: Vec::new(),
+            memory_files: None, frozen_memory_rows: None, memory_section: None, memory_lines: Vec::new(),
+            prompt_index: Arc::default(), memory_scanned: false, schemas, schemas_wire, by_name,
             background: tools::SessionBackground::default(),
         }
     }
-
-    pub fn get(&self, name: &str) -> Option<&ToolSpec> {
-        self.by_name.get(name).map(|&i| &self.tools[i])
-    }
-
-    pub fn is_mutating(&self, name: &str) -> bool {
-        self.get(name).map(|s| s.mutating).unwrap_or(false)
-    }
-
-    /// Every tool name, in frozen order.
-    pub fn tool_names(&self) -> Vec<String> {
-        self.tools.iter().map(|s| s.name.clone()).collect()
-    }
-
-    /// The OpenAI-format tool schema array, frozen once at assemble time.
-    pub fn tool_schemas_json(&self) -> &Value {
-        &self.schemas
-    }
-
-    /// Pre-serialized OpenAI tool schema array bytes, frozen with the registry.
-    /// Injected into chat request bodies via `RawValue` so multi-iteration turns
-    /// never re-walk the tools array.
-    pub fn tool_schemas_wire(&self) -> &str {
-        &self.schemas_wire
-    }
-
-    /// Owned handle to the same frozen bytes, for turn state that must
-    /// outlive a mid-turn registry swap.
+    pub fn get(&self, name: &str) -> Option<&ToolSpec> { self.by_name.get(name).map(|&i| &self.tools[i]) }
+    pub fn is_mutating(&self, name: &str) -> bool { self.get(name).is_some_and(|s| s.mutating) }
+    pub fn tool_names(&self) -> Vec<String> { self.tools.iter().map(|s| s.name.clone()).collect() }
+    pub fn tool_schemas_json(&self) -> &Value { &self.schemas }
+    pub fn tool_schemas_wire(&self) -> &str { &self.schemas_wire }
     #[cfg(test)]
-    pub(crate) fn schemas_wire_arc(&self) -> Arc<str> {
-        self.schemas_wire.clone()
-    }
-
-    /// The frozen tools array as an endpoint that does (or does not) read
-    /// images is sent it: the read_file entry says so, so a model switch
-    /// that turns image input on or off is told without a /reload. Unchanged
-    /// when the freeze already matches.
+    pub(crate) fn schemas_wire_arc(&self) -> Arc<str> { self.schemas_wire.clone() }
     pub(crate) fn schemas_wire_for(&self, images: bool) -> Arc<str> {
-        let entry = |text: &str| format!("\"description\":{}", Value::from(text));
+        let entry = |t: &str| format!("\"description\":{}", Value::from(t));
         let (text, image) = (entry(tools::READ_FILE_DESCRIPTION), entry(tools::READ_FILE_IMAGE_DESCRIPTION));
         let (from, to) = if images { (text, image) } else { (image, text) };
         if self.schemas_wire.contains(&from) { self.schemas_wire.replacen(&from, &to, 1).into() } else { self.schemas_wire.clone() }
     }
-
     pub async fn execute(
-        &self,
-        name: &str,
-        args: &Value,
-        data_dir: &Path,
-        root: &Path,
-        caps: tools::OutputCaps,
-        cancel: Arc<CancelToken>,
+        &self, name: &str, args: &Value, data_dir: &Path, root: &Path, caps: tools::OutputCaps, cancel: Arc<CancelToken>,
     ) -> ToolOutcome {
         match self.get(name).map(|s| s.kind.clone()) {
-            Some(ToolKind::Builtin) => {
-                let bg = &self.background;
-                tools::execute_in_session(name, args, data_dir, root, caps, cancel, bg).await
-            }
-            Some(ToolKind::External(tool)) => {
-                let noted = &self.background.noted;
-                spawn_external(name, &tool, args, data_dir, root, caps, cancel, noted).await
-            }
+            Some(ToolKind::Builtin) => tools::execute_in_session(name, args, data_dir, root, caps, cancel, &self.background).await,
+            Some(ToolKind::External(tool)) => spawn_external(name, &tool, args, data_dir, root, caps, cancel, &self.background.noted).await,
             None => self.unknown_tool_error(name, root),
         }
     }
-
-    /// A name matching a file that failed to load gets the parse reason, not
-    /// a bare "unknown": the model most likely wrote (or was promised) that
-    /// very file.
     fn unknown_tool_error(&self, name: &str, root: &Path) -> ToolOutcome {
-        // A broken .toml is matched by the NAME it occupies (its declared
-        // name, or the stem fallback - the registry's own key), never by
-        // stem alone: `todo-scan.toml` declaring `name = "todo_scan"` is
-        // exactly the file a caller of `todo_scan` means, and the stem match
-        // answered with a bare unknown. The stem and
-        // SKILL.md matchers stay as the fallback for a manifest-restored
-        // registry, whose broken_tools list is empty.
-        // Reverse scan: broken_tools accumulates global-tier files first and
-        // project-tier files after, and when BOTH tiers' manifests for one
-        // name are broken the project override is what actually withholds
-        // the tool, so it is the file to name.
-        let named = self
-            .broken_tools
-            .iter()
-            .rev()
-            .find(|(_, occupied)| occupied.as_str() == name)
+        // Reverse scan prefers project-tier broken override over global-tier broken file.
+        let named = self.broken_tools.iter().rev()
+            .find(|(_, occupied)| occupied == name)
             .and_then(|(p, _)| self.broken.iter().find(|(bp, _)| bp == p));
-        if let Some((path, reason)) = named.or_else(|| {
-            self.broken.iter().find(|(path, _)| {
-                path.file_stem().is_some_and(|stem| stem == name)
-                    || path.file_name().is_some_and(|f| f == "SKILL.md")
-                        && path.parent().and_then(|d| d.file_name()).is_some_and(|d| d == name)
-            })
-        }) {
-            let shown = path.strip_prefix(root).unwrap_or(path);
-            return ToolOutcome::err(format!(
-                "unknown tool: {name}; {} exists but did NOT load: {reason}. \
-                 Fix the file and verify with bash: openmax --check. The \
-                 available tools are {}",
-                shown.display(),
-                self.tool_names().join(", ")
-            ));
+        let matched = named.or_else(|| self.broken.iter().find(|(p, _)| {
+            p.file_stem().is_some_and(|s| s == name)
+                || (p.file_name().is_some_and(|f| f == "SKILL.md") && p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == name))
+        }));
+        let names = self.tool_names().join(", ");
+        match matched {
+            Some((path, reason)) => ToolOutcome::err(format!(
+                "unknown tool: {name}; {} exists but did NOT load: {reason}. Fix the file and verify with bash: openmax --check. The available tools are {names}",
+                path.strip_prefix(root).unwrap_or(path).display()
+            )),
+            None => ToolOutcome::err(format!("unknown tool: {name}; the available tools are {names}")),
         }
-        ToolOutcome::err(format!(
-            "unknown tool: {name}; the available tools are {}",
-            self.tool_names().join(", ")
-        ))
     }
 }
+impl Default for Registry { fn default() -> Self { Self::builtin_only() } }
 
-impl Default for Registry {
-    fn default() -> Self {
-        Self::builtin_only()
-    }
-}
-
-/// The persisted record of what a session's registry froze at creation:
-/// enough to rebuild the exact same schemas on resume without re-reading
-/// any config from disk, so a session never changes shape retroactively.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct RegistryManifest {
     pub version: u32,
-
     pub external_tools: Vec<ExternalToolManifest>,
     pub skills: Vec<SkillSpec>,
-    /// Fingerprint of the extension files at freeze time. Manifests written
-    /// before this field default to 0, which mismatches any real disk state
-    /// and triggers one re-freeze on the next turn (forward only).
     #[serde(default)]
     pub ext_fingerprint: u64,
-    /// Memory files (stem, content hash) the freeze indexed, so a resumed
-    /// session's first memory receipt is a real delta. Additive: absent in
-    /// older manifests, which then narrate no memory delta once.
     #[serde(default)]
     pub memory_files: Option<Vec<(String, u64)>>,
-    /// The memory index rows (stem, line bytes) frozen WITH the persisted
-    /// prompt: /context on a resumed session prices exactly these. Recorded
-    /// here because re-deriving them by parsing the persisted prompt was an
-    /// arms race against attacker-controlled bytes rendered into later
-    /// sections.
     #[serde(default)]
     pub memory_rows: Option<Vec<(String, usize)>>,
-    /// Every capability file the freeze read, with the hash of the bytes it
-    /// read, so the first refreeze of a resumed session names each file that
-    /// changed while it was closed, a SKILL.md body edit included. Additive:
-    /// absent in older manifests, whose first receipt compares index lines.
     #[serde(default)]
     pub read_files: Option<Vec<(PathBuf, u64)>>,
-    /// The tool files' entries in the tools array the session sends, which a
-    /// re-freeze keeps: a resume sends the built-ins and these, whatever has
-    /// loaded since (`external_tools` is what runs).
     pub frozen_tools: Vec<Value>,
-    /// What the session's persisted prompt indexes, which the trailing note
-    /// is the difference from.
     pub prompt_index: crate::prompt::PromptIndex,
-    /// The generation's count of tool files past the load cap, which the
-    /// note compares with the count the prompt's trailer gave.
     pub tools_omitted: usize,
 }
-
-/// Current manifest format. A manifest carrying any other version is treated
-/// as absent (fail closed on unknown future formats): hydration rebuilds the
-/// session's prompt and registry from disk, instead of deserializing a newer
-/// format into the wrong shape.
-///
-/// v3: external tools carry an `env` allowlist. A v2 manifest has no such
-/// field, and defaulting it to empty would resume a credential-dependent
-/// tool with a scrubbed environment while the fingerprint still matched
-/// disk (no refreeze to repair it). Bumping the version makes v2 read as
-/// absent, so the session re-freezes from disk once and picks up the real
-/// grant - the same forward-only migration this constant already promises.
-// 4: memory_rows joined the manifest (the persisted /context accounting;
-// parsing it back out of the prompt was forgeable by newline-bearing
-// filenames rendered into later sections). Old manifests read as absent
-// and refreeze, so every live manifest carries exact rows.
-// 5: for one day the manifest carried a session-shape field for a second,
-// bare shape (four tools under a one-line prompt) that was then removed. A
-// v4 manifest from that build parsed as a full one while its transcript
-// kept the bare prompt: seven tools under a one-line prompt, neither shape,
-// and no fingerprint change to repair it. Reading v4 as absent retires
-// those records the way this constant always has: built-ins until the next
-// turn start, which refreezes prompt and manifest from disk together.
-// 6: a re-freeze keeps the prompt and the tools array, so the manifest
-// records what the prompt indexes (`prompt_index`), the tool files that
-// array carries (`frozen_tools`), and the generation's count of tool files
-// past the load cap (`tools_omitted`), and the trailing note carries what
-// changed since. A v5 manifest records none of them, so it reads as absent
-// and hydration rebuilds the prompt and the registry from disk once.
-pub const MANIFEST_VERSION: u32 = 6;
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ExternalToolManifest {
-    /// Frozen source hash; absent in old manifests, which reads as
-    /// unapproved (the safe direction: the tool asks once more).
     #[serde(default)]
     pub source_sha256: String,
     pub name: String,
@@ -710,10 +317,6 @@ pub struct ExternalToolManifest {
     pub mutating: bool,
     pub command: String,
     pub args: Vec<String>,
-    /// Env var names forwarded to the tool. Present in every v3 manifest;
-    /// the serde default only guards a hand-edited file, because v2
-    /// manifests (which lack it) never reach this deserializer - the
-    /// version gate reads them as absent so the session refreezes from disk.
     #[serde(default)]
     pub env: Vec<String>,
     pub timeout_secs: u64,
@@ -722,315 +325,150 @@ pub struct ExternalToolManifest {
 
 impl Registry {
     pub fn to_manifest(&self) -> RegistryManifest {
-        let external_tools = self
-            .tools
-            .iter()
-            .filter_map(|spec| match &spec.kind {
-                ToolKind::Builtin => None,
-                ToolKind::External(t) => Some(ExternalToolManifest {
-                    source_sha256: t.source_sha256.clone(),
-                    name: spec.name.clone(),
-                    description: spec.description.clone(),
-                    parameters: spec.parameters.clone(),
-                    mutating: spec.mutating,
-                    command: t.command.clone(),
-                    args: t.args.clone(),
-                    env: t.env.clone(),
-                    timeout_secs: t.timeout_secs,
-                    source_path: t.source_path.clone(),
-                }),
-            })
-            .collect();
-        RegistryManifest {
-            memory_files: self.memory_files.clone(),
-            // The frozen channel, not a re-parse: a restored registry
-            // re-suspending must keep the accounting its persisted prompt
-            // still depends on.
-            memory_rows: self.frozen_memory_rows.clone(),
-            read_files: self.read_paths.as_ref().map(|read| {
-                let mut files: Vec<(PathBuf, u64)> =
-                    read.iter().map(|(path, hash)| (path.clone(), *hash)).collect();
-                files.sort();
-                files
+        let external_tools = self.tools.iter().filter_map(|s| match &s.kind {
+            ToolKind::Builtin => None,
+            ToolKind::External(t) => Some(ExternalToolManifest {
+                source_sha256: t.source_sha256.clone(), name: s.name.clone(), description: s.description.clone(),
+                parameters: s.parameters.clone(), mutating: s.mutating, command: t.command.clone(),
+                args: t.args.clone(), env: t.env.clone(), timeout_secs: t.timeout_secs, source_path: t.source_path.clone(),
             }),
-            version: MANIFEST_VERSION,
-            external_tools,
-            skills: self.skills.clone(),
-            ext_fingerprint: self.ext_fingerprint,
-            frozen_tools: self
-                .schemas
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|entry| !tools::TOOL_NAMES.contains(&entry_name(entry)))
-                .cloned()
-                .collect(),
-            prompt_index: self.prompt_index.as_ref().clone(),
-            tools_omitted: self.tools_omitted,
+        }).collect();
+        let read_files = self.read_paths.as_ref().map(|read| {
+            let mut files: Vec<_> = read.iter().map(|(p, h)| (p.clone(), *h)).collect();
+            files.sort();
+            files
+        });
+        let frozen_tools = self.schemas.as_array().into_iter().flatten()
+            .filter(|e| !tools::TOOL_NAMES.contains(&entry_name(e))).cloned().collect();
+        RegistryManifest {
+            version: MANIFEST_VERSION, external_tools, skills: self.skills.clone(), ext_fingerprint: self.ext_fingerprint,
+            memory_files: self.memory_files.clone(), memory_rows: self.frozen_memory_rows.clone(),
+            read_files, frozen_tools, prompt_index: self.prompt_index.as_ref().clone(), tools_omitted: self.tools_omitted,
         }
     }
-
-    pub fn from_manifest(manifest: RegistryManifest) -> Self {
-        let external = manifest
-            .external_tools
-            .into_iter()
-            .map(|t| ToolSpec {
-                name: t.name,
-                description: t.description,
-                parameters: t.parameters,
-                mutating: t.mutating,
-                kind: ToolKind::External(ExternalTool {
-                    source_sha256: t.source_sha256,
-                    // Examples are a --check concern read from disk; frozen
-                    // sessions never run them.
-                    example: None,
-                    command: t.command,
-                    args: t.args,
-                    env: t.env,
-                    timeout_secs: t.timeout_secs,
-                    source_path: t.source_path,
-                }),
-            })
-            .collect();
-        let mut registry = Self::assemble(external, manifest.skills);
-        registry.ext_fingerprint = manifest.ext_fingerprint;
-        registry.tools_omitted = manifest.tools_omitted;
-        // The manifest's memory identities are the receipt baseline the
-        // restored generation carries. A resume replaces them with a fresh
-        // scan (`scan_memory`), since the note it sends already shows what
-        // moved since the prompt. `memory_scanned` stays false, because this
-        // registry captured no section of its own, so a prompt built from it
-        // without that scan reads memory fresh. The row accounting rides the
-        // frozen channel: /context prices the rows of the freeze that WROTE
-        // the persisted prompt, which is precisely what the manifest carries.
-        registry.memory_files = manifest.memory_files.clone();
-        registry.frozen_memory_rows = manifest.memory_rows.clone();
-        registry.read_paths = manifest.read_files.map(|files| files.into_iter().collect());
-        // The array the session sends is the one its prompt was built with,
-        // not the generation's: today's built-ins, then the tool files it
-        // carried, a name a built-in now takes excepted.
-        let frozen = manifest.frozen_tools.into_iter().filter(|e| !tools::TOOL_NAMES.contains(&entry_name(e)));
-        registry.schemas = with_builtins(frozen);
-        registry.schemas_wire = registry.schemas.to_string().into();
-        registry.prompt_index = Arc::new(manifest.prompt_index);
-        registry
+    pub fn from_manifest(m: RegistryManifest) -> Self {
+        let external = m.external_tools.into_iter().map(|t| ToolSpec {
+            name: t.name, description: t.description, parameters: t.parameters, mutating: t.mutating,
+            kind: ToolKind::External(ExternalTool {
+                source_sha256: t.source_sha256, example: None, command: t.command,
+                args: t.args, env: t.env, timeout_secs: t.timeout_secs, source_path: t.source_path,
+            }),
+        }).collect();
+        let mut r = Self::assemble(external, m.skills);
+        (r.ext_fingerprint, r.tools_omitted, r.memory_files, r.frozen_memory_rows) =
+            (m.ext_fingerprint, m.tools_omitted, m.memory_files, m.memory_rows);
+        r.read_paths = m.read_files.map(|f| f.into_iter().collect());
+        r.schemas = with_builtins(m.frozen_tools.into_iter().filter(|e| !tools::TOOL_NAMES.contains(&entry_name(e))));
+        r.schemas_wire = r.schemas.to_string().into();
+        r.prompt_index = Arc::new(m.prompt_index);
+        r
     }
-
-
-    /// True when the registry carries anything beyond the built-ins.
     #[cfg(test)]
     pub(crate) fn has_extensions(&self) -> bool {
-        !self.skills.is_empty()
-            || self.tools.iter().any(|s| !matches!(s.kind, ToolKind::Builtin))
+        !self.skills.is_empty() || self.tools.iter().any(|s| !matches!(s.kind, ToolKind::Builtin))
     }
 }
 
-/// One-line human summary of a call, for approval prompts and tool cards.
-/// Registry-free on purpose: built-in names summarize by their known argument
-/// shapes, every other name by the external heuristic — exactly what a
-/// registry lookup would produce, without threading session state into the UI.
 pub fn summarize_call(name: &str, args: &Value) -> String {
     if tools::TOOL_NAMES.contains(&name) {
         tools::summarize_call(name, args)
     } else {
-        summarize_external(name, args)
+        ["command", "path", "pattern"]
+            .into_iter()
+            .find_map(|k| args[k].as_str())
+            .or_else(|| args.as_object().and_then(|o| o.values().find_map(Value::as_str)))
+            .unwrap_or(name)
+            .to_string()
     }
 }
-
-/// The built-in schemas followed by `entries`: a tools array as sent.
 fn with_builtins(entries: impl IntoIterator<Item = Value>) -> Value {
     let mut schemas = tools::tool_schemas().clone();
     if let Some(arr) = schemas.as_array_mut() {
-        if tools::IMAGE_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
-            for entry in arr.iter_mut().filter(|entry| entry_name(entry) == "read_file") {
-                entry["function"]["description"] = tools::READ_FILE_IMAGE_DESCRIPTION.into();
+        if tools::IMAGE_INPUT.load(Ordering::Relaxed) {
+            for e in arr.iter_mut().filter(|e| entry_name(e) == "read_file") {
+                e["function"]["description"] = tools::READ_FILE_IMAGE_DESCRIPTION.into();
             }
         }
         arr.extend(entries);
     }
     schemas
 }
-
-/// A tool file's entry in the tools array, exactly as the model receives it.
 pub(crate) fn schema_entry(spec: &ToolSpec) -> Value {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": spec.name,
-            "description": spec.description,
-            "parameters": spec.parameters,
-        }
-    })
+    json!({ "type": "function", "function": { "name": spec.name, "description": spec.description, "parameters": spec.parameters } })
 }
-
-/// The name a tools-array entry declares; empty for an entry without one.
-pub(crate) fn entry_name(entry: &Value) -> &str {
-    entry["function"]["name"].as_str().unwrap_or_default()
-}
-
-/// Built-in tool specs derived from the canonical `tools::tool_schemas()`
-/// literals, so name/description/parameters have a single source of truth.
+pub(crate) fn entry_name(entry: &Value) -> &str { entry["function"]["name"].as_str().unwrap_or_default() }
 fn builtin_specs() -> Vec<ToolSpec> {
-    let schemas = tools::tool_schemas();
-    schemas
-        .as_array()
-        .expect("builtin schemas are an array")
-        .iter()
-        .map(|entry| {
-            let f = &entry["function"];
-            let name = f["name"].as_str().expect("builtin schema has a name").to_string();
-            ToolSpec {
-                mutating: tools::is_mutating(&name),
-                description: f["description"].as_str().unwrap_or("").to_string(),
-                parameters: f["parameters"].clone(),
-                name,
-                kind: ToolKind::Builtin,
-            }
-        })
-        .collect()
-}
-
-/// External tools have arbitrary parameter names, so summaries fall back to
-/// the most path/command-looking argument available, and finally to the tool's
-/// own name: a call whose arguments hold no strings at all (numbers, bools, or
-/// none) must still summarize to something, or an approval card renders as
-/// bare empty parens and the human is asked to approve a blank.
-fn summarize_external(name: &str, args: &Value) -> String {
-    for key in ["command", "path", "pattern"] {
-        if let Some(v) = args[key].as_str() {
-            return v.to_string();
+    tools::tool_schemas().as_array().expect("builtin schemas are an array").iter().map(|e| {
+        let f = &e["function"];
+        let name = f["name"].as_str().expect("builtin schema has a name").to_string();
+        ToolSpec {
+            mutating: tools::is_mutating(&name),
+            description: f["description"].as_str().unwrap_or("").into(),
+            parameters: f["parameters"].clone(),
+            name,
+            kind: ToolKind::Builtin,
         }
-    }
-    args.as_object()
-        .and_then(|o| o.values().find_map(|v| v.as_str()))
-        .unwrap_or(name)
-        .to_string()
+    }).collect()
 }
 
-/// The TOML shape of one tool definition file. Unknown keys are rejected so a
-/// misspelled `mutating` cannot silently drop a tool out of the approval gate.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalToolFile {
-    #[serde(default)]
-    example: Option<ExampleFile>,
+    #[serde(default)] example: Option<ExampleFile>,
     name: String,
     description: String,
-    /// JSON-schema object for the parameters; defaults to "no parameters".
-    #[serde(default)]
-    params: Option<Value>,
+    #[serde(default)] params: Option<Value>,
     command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default = "default_timeout")]
-    timeout_secs: u64,
-    #[serde(default)]
-    mutating: bool,
-    /// Environment variable NAMES this tool receives from the parent
-    /// environment, on top of the scrubbed baseline. Part of the manifest,
-    /// so the credential grant is inside the bytes a human approves.
-    #[serde(default)]
-    env: Vec<String>,
+    #[serde(default)] args: Vec<String>,
+    #[serde(default = "default_timeout")] timeout_secs: u64,
+    #[serde(default)] mutating: bool,
+    #[serde(default)] env: Vec<String>,
 }
+fn default_timeout() -> u64 { 60 }
 
-fn default_timeout() -> u64 {
-    60
-}
-
-/// One runnable example: the call must exit 0, and when `expect_regex` is
-/// set its output must match. Declared in the tool file so the contract
-/// travels with the tool.
 #[derive(Clone, Debug)]
-pub struct ToolExample {
-    pub args: Value,
-    pub expect_regex: Option<String>,
-}
-
+pub struct ToolExample { pub args: Value, pub expect_regex: Option<String> }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExampleFile {
-    #[serde(default)]
-    args: Option<Value>,
-    #[serde(default)]
-    expect_regex: Option<String>,
-}
+struct ExampleFile { #[serde(default)] args: Option<Value>, #[serde(default)] expect_regex: Option<String> }
 
-/// Global then project tool dirs; later dirs win on name collision.
-/// Global then project tool dirs. The global one is derived from the session's
-/// own `data_dir`, not from `$HOME`: sessions and trust all live in `data_dir`.
 pub(crate) fn external_tool_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
-    [
-        data_dir.join("tools"),
-        project_root.join(".openmax").join("tools"),
-    ]
+    [data_dir.join("tools"), project_root.join(".openmax").join("tools")]
 }
-
 #[cfg(test)]
 fn discover_external_in(dirs: &[PathBuf]) -> Vec<ToolSpec> {
-    let mut by_name: HashMap<String, ToolSpec> = HashMap::new();
+    let mut by_name = HashMap::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "toml"))
-            .collect();
-        // Deterministic within a dir; later dirs (the project) win overall.
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "toml")).collect();
         paths.sort();
         for path in paths {
-            if let Ok(spec) = parse_tool_file(&path) {
-                by_name.insert(spec.name.clone(), spec);
-            }
+            if let Ok(spec) = parse_tool_file(&path) { by_name.insert(spec.name.clone(), spec); }
         }
     }
     by_name.into_values().collect()
 }
-
 #[cfg(test)]
 pub(crate) fn parse_tool_file_from_text_for_tests(text: &str) -> Result<ToolSpec, String> {
     parse_tool_source(Path::new("test.toml"), text)
 }
-
 #[cfg(test)]
 fn parse_tool_file(path: &Path) -> Result<ToolSpec, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
-    parse_tool_source(path, &text)
+    parse_tool_source(path, &std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?)
 }
-
-/// The `description` exactly as the manifest wrote it, before the schema cap
-/// clamps it, normalized the way the parse normalizes it. `openmax --check`
-/// reads it from the same bytes the parse used, so a report can say the
-/// written line is longer than the schema one without a second read of the
-/// file (mirrors `skills::raw_description`). None when the file does not
-/// parse; the parse error already reports that.
 pub(crate) fn raw_description(text: &str) -> Option<String> {
-    let value: toml::Value = toml::from_str(text).ok()?;
-    let desc = value.get("description")?.as_str()?;
-    Some(crate::text::one_line(desc.trim()))
+    let v: toml::Value = toml::from_str(text).ok()?;
+    Some(crate::text::one_line(v.get("description")?.as_str()?.trim()))
 }
 
 pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, String> {
     let source_sha256 = crate::text::sha256_hex(text.as_bytes());
-    let file: ExternalToolFile =
-        toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "tools"))?;
+    let file: ExternalToolFile = toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "tools"))?;
     let name = file.name.trim().to_string();
-    // Boring, model-friendly names only; anything else is a config mistake.
-    let name_ok = !name.is_empty()
-        && name.len() <= 64
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if !name_ok {
-        // The rejected value is quoted back into a reason that rides the
-        // refreeze receipt (a user-role message), a `--check` row, and the
-        // unknown-tool error. A newline in it would forge a second clause or
-        // row, so it is flattened to one line for display.
-        return Err(format!(
-            "invalid tool name '{}': 1-64 chars of [a-zA-Z0-9_-] required",
-            crate::text::one_line(&name)
-        ));
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(format!("invalid tool name '{}': 1-64 chars of [a-zA-Z0-9_-] required", crate::text::one_line(&name)));
     }
-    if file.command.trim().is_empty() {
-        return Err("command is empty".into());
-    }
+    if file.command.trim().is_empty() { return Err("command is empty".into()); }
     let mut description = crate::text::one_line(file.description.trim());
     if description.chars().count() > MAX_EXTERNAL_DESC_CHARS {
         description = description.chars().take(MAX_EXTERNAL_DESC_CHARS).collect::<String>() + "…";
@@ -1038,18 +476,11 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
     let example = match file.example {
         None => None,
         Some(ex) => {
-            // Parsed with the parser regex compiles with, not compiled: a
-            // session never runs the example, and compiling a pattern with a
-            // Unicode class (\d, \s, \w) took 40 us of every load and every
-            // refreeze. Only `--run-examples` compiles it, and names a
-            // pattern that parses but is past the compiler's size limit.
-            if let Some(pattern) = ex.expect_regex.as_deref() {
-                regex_syntax::parse(pattern).map_err(|e| {
-                    crate::text::one_line(&format!("example.expect_regex is invalid: {e}"))
-                })?;
+            if let Some(p) = ex.expect_regex.as_deref() {
+                regex_syntax::parse(p).map_err(|e| crate::text::one_line(&format!("example.expect_regex is invalid: {e}")))?;
             }
             let args = match ex.args {
-                None => serde_json::json!({}),
+                None => json!({}),
                 Some(v) if v.is_object() => v,
                 Some(_) => return Err("example.args must be a table".into()),
             };
@@ -1058,61 +489,44 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
     };
     let parameters = match file.params {
         Some(p) if p.is_object() => {
-            validate_params_schema(&p)?;
+            match p.get("type").and_then(Value::as_str) {
+                Some("object") => {}
+                Some(o) => return Err(format!("params.type must be \"object\", not \"{}\"", crate::text::one_line(o))),
+                None => return Err("params.type = \"object\" is required".into()),
+            }
+            validate_properties(p.as_object().unwrap(), "params")?;
+            let bytes = p.to_string().len();
+            if bytes > MAX_EXTERNAL_PARAMS_BYTES {
+                return Err(format!(
+                    "params schema is {bytes} bytes; the cap is {MAX_EXTERNAL_PARAMS_BYTES} because every request pays for these bytes - shrink the schema or split the tool"
+                ));
+            }
             p
         }
         Some(_) => return Err("params must be a JSON-schema object".into()),
-        None => serde_json::json!({ "type": "object", "properties": {} }),
+        None => json!({ "type": "object", "properties": {} }),
     };
     if file.env.len() > MAX_ENV_NAMES {
-        return Err(format!(
-            "env lists {} variables; at most {MAX_ENV_NAMES} may be declared",
-            file.env.len()
-        ));
+        return Err(format!("env lists {} variables; at most {MAX_ENV_NAMES} may be declared", file.env.len()));
     }
     for var in &file.env {
-        let ok = !var.is_empty()
-            && var.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !ok {
-            return Err(format!(
-                "invalid env var name '{}': [A-Za-z_][A-Za-z0-9_]* required",
-                crate::text::one_line(var)
-            ));
+        if !(var.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            return Err(format!("invalid env var name '{}': [A-Za-z_][A-Za-z0-9_]* required", crate::text::one_line(var)));
         }
     }
     Ok(ToolSpec {
-        name,
-        description,
-        parameters,
-        mutating: file.mutating,
+        name, description, parameters, mutating: file.mutating,
         kind: ToolKind::External(ExternalTool {
-            source_sha256,
-            example,
-            command: file.command.trim().to_string(),
-            args: file.args,
-            env: file.env,
-            timeout_secs: file.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
-            source_path: path.to_path_buf(),
+            source_sha256, example, command: file.command.trim().into(), args: file.args, env: file.env,
+            timeout_secs: file.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS), source_path: path.to_path_buf(),
         }),
     })
 }
 
-/// Light structural checks on a tool's `params`, not a JSON-Schema engine:
-/// the top level must be `type = "object"`, `properties` values must be
-/// objects, and the serialized schema must fit the per-tool byte cap that
-/// bounds its cost in the frozen prompt prefix.
-/// Every JSON Schema type the wire accepts. A property typed anything else is
-/// not a schema the endpoint will take, and the most common wrong spellings are
-/// the author's own language: `int`, `str`, `float`, `bool`, `list`, `dict`.
-const JSON_SCHEMA_TYPES: [&str; 7] =
-    ["object", "array", "string", "number", "integer", "boolean", "null"];
+const JSON_SCHEMA_TYPES: [&str; 7] = ["object", "array", "string", "number", "integer", "boolean", "null"];
 
-/// One subschema, checked to the depth the wire cares about. Recursive because
-/// a nested object's `properties` is a schema map like any other, and checking
-/// only the top level is how a bare string one level down reached the endpoint.
-/// `path` names the offending key the way the author wrote it, so the reason
-/// points at a line in their file rather than at a JSON pointer.
 fn validate_subschema(schema: &Value, path: &str) -> Result<(), String> {
     let p = crate::text::one_line(path);
     let Some(map) = schema.as_object() else {
@@ -1120,204 +534,109 @@ fn validate_subschema(schema: &Value, path: &str) -> Result<(), String> {
     };
     let declared = match map.get("type") {
         Some(Value::String(t)) if JSON_SCHEMA_TYPES.contains(&t.as_str()) => Some(t.as_str()),
-        Some(other) => {
-            return Err(format!(
-                "{p}.type must be one of {}, not {}",
-                JSON_SCHEMA_TYPES.join(", "),
-                crate::text::one_line(&other.to_string())
-            ));
-        }
+        Some(other) => return Err(format!("{p}.type must be one of {}, not {}", JSON_SCHEMA_TYPES.join(", "), crate::text::one_line(&other.to_string()))),
         None if map.contains_key("enum") => None,
-        None => {
-            return Err(format!(
-                "{p}.type is required: every parameter says what it holds (one of {}). A \
-                 dotted header like [params.properties.a.b] makes this shape by accident - \
-                 write [params.properties.a] with type = \"object\" and put b under its own \
-                 properties table.",
-                JSON_SCHEMA_TYPES.join(", ")
-            ));
-        }
+        None => return Err(format!(
+            "{p}.type is required: every parameter says what it holds (one of {}). A dotted header like [params.properties.a.b] makes this shape by accident - write [params.properties.a] with type = \"object\" and put b under its own properties table.",
+            JSON_SCHEMA_TYPES.join(", ")
+        )),
     };
     if map.get("description").is_some_and(|d| !d.is_string()) {
         return Err(format!("{p}.description must be a string"));
     }
-    if let Some(values) = map.get("enum") {
-        if !values.as_array().is_some_and(|list| !list.is_empty()) {
-            return Err(format!(
-                "{p}.enum must be a non-empty array of the allowed values, written on one \
-                 line as enum = [\"a\", \"b\"]"
-            ));
-        }
+    if map.get("enum").is_some_and(|v| !v.as_array().is_some_and(|l| !l.is_empty())) {
+        return Err(format!("{p}.enum must be a non-empty array of the allowed values, written on one line as enum = [\"a\", \"b\"]"));
     }
     if declared == Some("array") {
         match map.get("items") {
             Some(items) if items.is_object() => validate_subschema(items, &format!("{path}.items"))?,
             Some(_) => return Err(format!("{p}.items must be a table describing the element type")),
-            None => {
-                return Err(format!(
-                    "{p} has type = \"array\" but no items: an array parameter must say what it holds"
-                ));
-            }
+            None => return Err(format!("{p} has type = \"array\" but no items: an array parameter must say what it holds")),
         }
     }
     validate_properties(map, path)
 }
 
-/// The `properties` map and the `required` list of one schema level.
 fn validate_properties(map: &serde_json::Map<String, Value>, path: &str) -> Result<(), String> {
     let p = crate::text::one_line(path);
     let names = match map.get("properties") {
         None => None,
-        Some(properties) => {
-            let Some(entries) = properties.as_object() else {
-                return Err(format!("{p}.properties must be a table of parameters"));
-            };
-            for (key, schema) in entries {
-                validate_subschema(schema, &format!("{path}.properties.{key}"))?;
-            }
+        Some(props) => {
+            let entries = props.as_object().ok_or_else(|| format!("{p}.properties must be a table of parameters"))?;
+            for (k, s) in entries { validate_subschema(s, &format!("{path}.properties.{k}"))?; }
             Some(entries)
         }
     };
     if let Some(required) = map.get("required") {
-        let Some(list) = required.as_array() else {
-            return Err(format!(
-                "{p}.required must be an array of property names: write it as \
-                 required = [\"a\", \"b\"] on one line, not as a table (a table is an object \
-                 on the wire and the endpoint rejects the whole request)"
-            ));
-        };
+        let list = required.as_array().ok_or_else(|| format!(
+            "{p}.required must be an array of property names: write it as required = [\"a\", \"b\"] on one line, not as a table (a table is an object on the wire and the endpoint rejects the whole request)"
+        ))?;
         for name in list {
-            let Some(name) = name.as_str() else {
-                return Err(format!(
-                    "{p}.required must list property names as strings, not {}",
-                    crate::text::one_line(&name.to_string())
-                ));
-            };
+            let name = name.as_str().ok_or_else(|| format!("{p}.required must list property names as strings, not {}", crate::text::one_line(&name.to_string())))?;
             if !names.is_some_and(|n| n.contains_key(name)) {
-                return Err(format!(
-                    "{p}.required names '{}', which is not in {p}.properties",
-                    crate::text::one_line(name)
-                ));
+                return Err(format!("{p}.required names '{}', which is not in {p}.properties", crate::text::one_line(name)));
             }
         }
     }
     Ok(())
 }
 
-/// Structural checks on a tool's `params`, not a JSON-Schema engine: the set of
-/// shapes an endpoint refuses. It matters more than a local nicety because the
-/// serialized schema rides the FROZEN PREFIX, so a tool the harness accepts and
-/// the endpoint does not takes down every request in the session, not one call.
-fn validate_params_schema(params: &Value) -> Result<(), String> {
-    match params.get("type").and_then(Value::as_str) {
-        Some("object") => {}
-        Some(other) => {
-            return Err(format!(
-                "params.type must be \"object\", not \"{}\"",
-                crate::text::one_line(other)
-            ));
-        }
-        None => return Err("params.type = \"object\" is required".into()),
-    }
-    let map = params.as_object().expect("params.type read implies an object");
-    validate_properties(map, "params")?;
-
-    let bytes = params.to_string().len();
-    if bytes > MAX_EXTERNAL_PARAMS_BYTES {
-        return Err(format!(
-            "params schema is {bytes} bytes; the cap is {MAX_EXTERNAL_PARAMS_BYTES} because every request pays for these bytes - shrink the schema or split the tool"
-        ));
-    }
-    Ok(())
-}
-
-/// Run one external tool: spawn the command in the project root, hand it the
-/// call's JSON arguments on stdin, and treat stdout as the result. Same
-/// output caps and spill-to-file behavior as bash. One process per call,
-/// nothing stays resident.
 #[allow(clippy::too_many_arguments)]
 async fn spawn_external(
-    name: &str,
-    tool: &ExternalTool,
-    args: &Value,
-    data_dir: &Path,
-    root: &Path,
-    caps: tools::OutputCaps,
-    cancel: Arc<CancelToken>,
-    background_noted: &AtomicBool,
+    name: &str, tool: &ExternalTool, args: &Value, data_dir: &Path, root: &Path,
+    caps: tools::OutputCaps, cancel: Arc<CancelToken>, background_noted: &AtomicBool,
 ) -> ToolOutcome {
-    // With image_input on, the tool gets a fresh folder for images that go
-    // back with its result. The folder is created here or not used, so one a
-    // killed run left behind under the same name is never taken as this call's.
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let image_dir = caps.images
-        .then(|| {
-            let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-            data_dir.join("tool-images").join(format!("{}-{nanos}-{n}", std::process::id()))
-        })
-        .filter(|dir| dir.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_ok()) && std::fs::create_dir(dir).is_ok());
+    let image_dir = caps.images.then(|| {
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        data_dir.join("tool-images").join(format!("{}-{nanos}-{n}", std::process::id()))
+    }).filter(|d| d.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::create_dir(d).is_ok());
     let request = ProcessRequest {
         program: tool.command.clone().into(),
         args: tool.args.iter().cloned().map(Into::into).collect(),
         cwd: root.to_path_buf(),
         stdin: StdinMode::json_line(args),
         timeout: execution::timeout_secs(tool.timeout_secs),
-        idle_watch: crate::execution::IdleWatch::Off,
+        idle_watch: IdleWatch::Off,
         capture: CaptureSpec {
-            head_bytes: 0,
-            tail_bytes: caps.command_bytes,
-            spill_dir: Some(data_dir.join("cmd-logs")),
-            spill_bytes_per_stream: 16 * 1024 * 1024,
-            redraws: false,
+            head_bytes: 0, tail_bytes: caps.command_bytes,
+            spill_dir: Some(data_dir.join("cmd-logs")), spill_bytes_per_stream: 16 * 1024 * 1024, redraws: false,
         },
         env_allowlist: Some(tool.env.clone()),
         self_link: false,
-        env: image_dir.iter().map(|dir| (tools::IMAGE_DIR_ENV.into(), dir.clone().into_os_string())).collect(),
+        env: image_dir.iter().map(|d| (tools::IMAGE_DIR_ENV.into(), d.clone().into_os_string())).collect(),
     };
-
     let mut outcome = match execution::run_process(request, cancel).await {
         Err(ProcessError::Spawn(e)) => ToolOutcome::err(format!(
-                "failed to start external tool '{name}' (command '{}', defined in {}): {e}",
-                tool.command,
-                tool.source_path.display()
+            "failed to start external tool '{name}' (command '{}', defined in {}): {e}",
+            tool.command, tool.source_path.display()
         )),
-        Err(ProcessError::Wait(e)) => {
-            ToolOutcome::err(format!("external tool '{name}' failed: {e}"))
-        }
+        Err(ProcessError::Wait(e)) => ToolOutcome::err(format!("external tool '{name}' failed: {e}")),
         Ok(output) => match &output.termination {
-            Termination::Cancelled => ToolOutcome::from_killed_process(
-                format!("external tool '{name}' cancelled by user"),
-                &output,
-            ),
-            // Same contract as bash: the tail is already captured when the
-            // timeout fires, and it is the only clue to what the tool hung on.
+            Termination::Cancelled => ToolOutcome::from_killed_process(format!("external tool '{name}' cancelled by user"), &output),
             Termination::TimedOut | Termination::Stuck { .. } => {
                 let (text, truncated) = tools::render_process_output(&output, caps.command_bytes);
                 ToolOutcome::from_process(
                     false,
-                    format!(
-                        "external tool '{name}' timed out after {}s; output until the kill:\n{text}",
-                        tool.timeout_secs
-                    ),
-                    &output,
-                    truncated,
+                    format!("external tool '{name}' timed out after {}s; output until the kill:\n{text}", tool.timeout_secs),
+                    &output, truncated,
                 )
             }
-            // A helper the tool backgrounded (a server it means to talk to
-            // later) is killed with the group, and the exit is still 0. The
-            // shared rendering carries the note that says so.
-            Termination::Exited(status) => {
-                tools::exited_outcome(&output, status, caps.command_bytes, background_noted, false)
-            }
+            Termination::Exited(status) => tools::exited_outcome(&output, status, caps.command_bytes, background_noted, false),
         },
     };
     if let Some(dir) = image_dir {
         let omitted;
         (outcome.images, omitted) = tools::take_tool_images(&dir);
-        omitted.iter().for_each(|line| outcome.output = format!("{}\n{line}", outcome.output.trim_end()));
+        for line in omitted { outcome.output = format!("{}\n{line}", outcome.output.trim_end()); }
     }
     outcome
+}
+
+#[cfg(test)]
+impl ExtensionSnapshot {
+    pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }
 }
 
 #[cfg(test)]

@@ -1,32 +1,5 @@
-//! `openmax --recall "<query>"`: deliberate recall over this project's own
-//! history - session transcripts, compaction archives, compaction digests,
-//! and memory files - ranked, budgeted, and cited. Session titles ride on
-//! every hit but are not searched (see `collect_chunks`).
-//!
-//! The archive PR made every prune reversible ("Full dropped messages:
-//! <path>"); the memory PR made facts durable. Recall is the searchable form
-//! of the same commitment: what the harness preserved must be findable
-//! without hand-grepping home-dir JSONL over bash. It is a read-only
-//! standalone operation like `--check`: no session, no endpoint, no daemon,
-//! and no derived index - the stores on disk stay the single source of truth
-//! and every scan reads them directly. At harness scale (megabytes, not the
-//! hundreds of millions of rows a database engine plans for) a bounded
-//! streaming scan is milliseconds; if that ever stops being true, the answer
-//! is a rebuildable cache artifact, never a second authority.
-//!
-//! Scoring is BM25 lexical relevance (k1 = 1.2, b = 0.75) with the memory
-//! index's ACT-R recency law (`age_hours^-0.5`) as a damped tiebreaker:
-//! relevance dominates at any age, age only reorders near-equals. Because
-//! BM25 only needs statistics for the query's own terms, one pass over the
-//! corpus suffices, with per-chunk term counts and the chunk texts held for
-//! excerpting - peak memory tracks the scan ceiling, never the history size.
-//! Everything is bounded by construction and every bound reports what it
-//! cut: matches past k:/budget:, sessions past the scan cap (newest first),
-//! and index entries whose files are gone. A session index that exists but
-//! cannot be parsed is a loud error - "nothing matched" over unread history
-//! is the one lie a memory tool can never afford.
-
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::Path;
 
 use crate::sessions;
@@ -34,43 +7,30 @@ use crate::state::Core;
 use crate::text::{ceil_char_boundary, floor_char_boundary};
 use crate::types::estimate_tokens;
 
-/// Ranked results returned by default; `k:<n>` in the query overrides.
 const DEFAULT_K: usize = 8;
-/// Output token budget (chars/4, the budget estimator); `budget:<n>` overrides.
 const DEFAULT_BUDGET_TOKENS: usize = 2_000;
-/// Hard ceilings for the query-syntax overrides.
 const MAX_K: usize = 50;
 const MAX_BUDGET_TOKENS: usize = 20_000;
-/// Excerpt window around the first matched term, chars.
 const EXCERPT_CHARS: usize = 480;
-/// Total bytes of history one recall will scan, newest sessions first.
-/// Past this, older sessions are skipped and the report says how many.
 const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
-
-/// How hard partial episode coverage is penalized. The per-page coverage
-/// factor already uses a square root; the episode factor is a second, weaker
-/// multiplication, so it is deliberately gentler - an episode is context, not
-/// a claim about the page.
+const MAX_CHUNK_BYTES: usize = 512 * 1024;
+const MEMORY_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const PAGE_CHARS: usize = 1_200;
+const PAGE_OVERLAP: usize = 200;
 const EPISODE_COV_P: f64 = 0.5;
-
 const BM25_K1: f64 = 1.2;
-/// Length normalization, tuned for a paged corpus: with long documents split
-/// into pages, length variance is bounded and the classic 0.75 over-rewards
-/// ten-token replies against needle-bearing pages. Measured on the labeled
-/// benchmark: 0.75 let a two-term summary outrank a page matching all four
-/// query terms.
 const BM25_B: f64 = 0.4;
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does", "for", "from",
+    "had", "has", "have", "how", "i", "if", "in", "is", "it", "of", "on", "or", "our", "so",
+    "that", "the", "then", "this", "to", "was", "we", "were", "what", "when", "where", "which",
+    "who", "why", "will", "with", "you",
+];
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RecallHit {
     pub score: f64,
-    /// `memory` | `message` | `archive` | `digest`
     pub kind: &'static str,
-    /// Who produced the record: `user`, `assistant` or `tool` for a transcript
-    /// or archive hit, `None` for a store that has no speaker (a memory file,
-    /// a compaction digest). Without it every hit reads as "message" and a
-    /// prompt that restates the question is indistinguishable from the answer
-    /// to it - which is the ranking's hardest case and the reader's easiest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,13 +38,7 @@ pub struct RecallHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub age_hours: u64,
-    /// The file holding the full record.
     pub source: String,
-    /// 1-based line of `source` for the full record, when the store is a JSONL
-    /// log. With it the address is exact and bounded - `sed -n '<line>p'`,
-    /// piped through `head -c` for as much as is wanted - instead of a grep
-    /// for a guessed phrase that returns however many bytes the record happens
-    /// to be.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     pub excerpt: String,
@@ -94,124 +48,51 @@ pub struct RecallHit {
 pub struct RecallReport {
     pub query: String,
     pub hits: Vec<RecallHit>,
-    /// Candidates that matched the query, before k and the token budget.
     pub matched: usize,
-    /// Matches k or the budget left unprinted. Never silent: a consumer that
-    /// trusts "this is everything" must be able to see that it is not.
     pub truncated: usize,
     pub sessions_scanned: usize,
-    /// Sessions beyond the scan-byte ceiling, oldest first. Never silent.
     pub sessions_skipped: usize,
-    /// Index entries whose files are gone: listed history that cannot be
-    /// read is reported, not counted as scanned.
     pub sessions_unreadable: usize,
-    /// Sessions the scan ceiling cut inside: entered and partly indexed,
-    /// with a tail that was never read. Scanned would overclaim and skipped
-    /// would underclaim, so the cut is its own count. Never silent.
     #[serde(skip_serializing_if = "usize_is_zero")]
     pub sessions_partial: usize,
-    /// Knobs whose requested value was not honoured. Silently substituting a
-    /// number is the failure this whole surface is built against: an agent
-    /// cannot tell a policy limit from the shape of its own data.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clamped: Vec<Clamp>,
-    /// Chunks that survived `path:`/`session:` filtering. Zero with filters
-    /// present means the filters emptied the corpus, which is a different
-    /// failure from terms that matched nothing - and pointing at the terms
-    /// sends the reader to fix the half that was working.
     pub candidates: usize,
     pub bytes_scanned: usize,
     pub elapsed_ms: u128,
 }
+fn usize_is_zero(n: &usize) -> bool { *n == 0 }
 
-/// One scannable unit: a message, an archived message, a digest record, a
-/// session title, or a memory file.
 #[derive(Default)]
 struct Chunk {
     kind: &'static str,
-    /// The record's speaker, where the store has one. See `RecallHit::role`.
     role: Option<String>,
     session: Option<String>,
     title: Option<String>,
     age_hours: u64,
     source: String,
-    /// 1-based line of `source` holding this record, where the store is a
-    /// JSONL log. `None` where the file is the record (a memory file) or the
-    /// text does not live in the file at all (a session title).
     line: Option<usize>,
-    /// The record this chunk came from, as source plus record ordinal. Every
-    /// message in a session shares one `source` (the transcript file), so
-    /// sibling-page collapsing keyed on `source` cannot tell "page 2 of this
-    /// log" from "a different message that answers a different part of the
-    /// question". `doc` makes that distinction: pages of one record collapse,
-    /// distinct records do not.
+    // Distinct per record (source + line or memory path) so sibling pages collapse without dropping sibling messages.
     doc: String,
     text: String,
-    /// Structured path evidence for `path:` filtering beyond plain text
-    /// match: compaction record paths, or a memory file's own stem.
     paths: Vec<String>,
 }
 
-/// serde gate for the counters that appear only when they have something
-/// to disclose.
-fn usize_is_zero(n: &usize) -> bool {
-    *n == 0
-}
-
-/// The compiled query: everything is resolved before the scan loop.
 struct Query {
     terms: Vec<String>,
     path_filters: Vec<String>,
-    /// Session-id prefixes: "show me more from the session you just cited".
     session_filters: Vec<String>,
     k: usize,
     budget_tokens: usize,
     excerpt_chars: usize,
-    /// Every knob whose request could not be honoured, so the report can say
-    /// so rather than quietly substituting its own number.
     clamped: Vec<Clamp>,
 }
 
-/// Closed-class words dropped from query terms (never from the corpus). In a
-/// project's own history interrogatives concentrate in stored questions, so
-/// left in, "what did we set..." retrieves past questions instead of the
-/// answers beside them - measured on the labeled benchmark as the
-/// question-echo failure class. If a query is nothing but stopwords, the
-/// original terms are kept so the query still runs.
-const STOPWORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does", "for", "from",
-    "had", "has", "have", "how", "i", "if", "in", "is", "it", "of", "on", "or", "our", "so",
-    "that", "the", "then", "this", "to", "was", "we", "were", "what", "when", "where", "which",
-    "who", "why", "will", "with", "you",
-];
-
-/// One knob whose request was not honoured. Both directions matter: a value
-/// raised to a floor is as silently substituted as one cut to a ceiling, and
-/// an agent that asked for `excerpt:0` and got 120 has been answered by a
-/// number it never chose.
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct Clamp {
-    pub knob: &'static str,
-    pub requested: usize,
-    pub applied: usize,
-}
-
-fn clamp_reported(
-    knob: &'static str,
-    requested: usize,
-    low: usize,
-    high: usize,
-    out: &mut Vec<Clamp>,
-) -> usize {
-    let applied = requested.clamp(low, high);
-    if applied != requested {
-        out.push(Clamp { knob, requested, applied });
-    }
-    applied
-}
+pub struct Clamp { pub knob: &'static str, pub requested: usize, pub applied: usize }
 
 fn parse_query(raw: &str) -> Result<Query, String> {
-    let (mut clamped, mut terms, mut path_filters, mut session_filters) = (Vec::<Clamp>::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut clamped, mut terms, mut path_filters, mut session_filters) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut k, mut budget, mut excerpt) = (DEFAULT_K, DEFAULT_BUDGET_TOKENS, EXCERPT_CHARS);
     for word in raw.split_whitespace() {
         if let Some(p) = word.strip_prefix("path:") {
@@ -223,197 +104,81 @@ fn parse_query(raw: &str) -> Result<Query, String> {
         {
             *dst = n.parse::<usize>().map_err(|_| format!("{tag} wants a number, got '{n}'"))?;
         } else {
-            for token in tokenize(word) {
-                if !terms.contains(&token) { terms.push(token); }
+            for tok in tokenize(word) {
+                if !terms.contains(&tok) { terms.push(tok); }
             }
         }
     }
-    let content_terms: Vec<String> =
-        terms.iter().filter(|t| !STOPWORDS.contains(&t.as_str())).cloned().collect();
-    if !content_terms.is_empty() {
-        terms = content_terms;
-    }
+    let content: Vec<_> = terms.iter().filter(|t| !STOPWORDS.contains(&t.as_str())).cloned().collect();
+    if !content.is_empty() { terms = content; }
     if terms.is_empty() && path_filters.is_empty() && session_filters.is_empty() {
-        return Err(
-            "recall wants search terms, e.g. openmax --recall \"deploy port path:infra/\""
-                .to_string(),
-        );
+        return Err("recall wants search terms, e.g. openmax --recall \"deploy port path:infra/\"".into());
     }
+    let mut clamp = |knob: &'static str, requested: usize, low: usize, high: usize| {
+        let applied = requested.clamp(low, high);
+        if applied != requested { clamped.push(Clamp { knob, requested, applied }); }
+        applied
+    };
     Ok(Query {
-        terms,
-        path_filters,
-        session_filters,
-        k: clamp_reported("k", k, 1, MAX_K, &mut clamped),
-        budget_tokens: clamp_reported("budget", budget, 100, MAX_BUDGET_TOKENS, &mut clamped),
-        excerpt_chars: clamp_reported("excerpt", excerpt, 120, PAGE_CHARS, &mut clamped),
+        terms, path_filters, session_filters,
+        k: clamp("k", k, 1, MAX_K),
+        budget_tokens: clamp("budget", budget, 100, MAX_BUDGET_TOKENS),
+        excerpt_chars: clamp("excerpt", excerpt, 120, PAGE_CHARS),
         clamped,
     })
 }
 
-/// The camel-case parts of one alphanumeric run, lowercased, longest-first
-/// order irrelevant to scoring. Two boundaries, the standard pair: a capital
-/// after a lowercase or digit (`streamingMarkdown`), and the last capital of
-/// a run of them when a lowercase follows (`HTTPServer` -> `http`, `server`).
-/// A run with no boundary returns nothing, so ordinary prose costs nothing.
-fn lower_chars(slice: &[char]) -> String {
-    if slice.iter().all(|c| c.is_ascii()) {
-        slice.iter().map(|c| c.to_ascii_lowercase()).collect()
-    } else {
-        slice.iter().collect::<String>().to_lowercase()
-    }
-}
-
-fn camel_parts(run: &[char]) -> Vec<String> {
-    let mut bounds = Vec::new();
-    for i in 1..run.len() {
-        let (prev, cur) = (run[i - 1], run[i]);
-        let acronym_end = prev.is_uppercase()
-            && cur.is_uppercase()
-            && run.get(i + 1).is_some_and(|n| n.is_lowercase());
-        if (cur.is_uppercase() && (prev.is_lowercase() || prev.is_numeric())) || acronym_end {
-            bounds.push(i);
-        }
-    }
-    if bounds.is_empty() {
-        return Vec::new();
-    }
-    let mut parts = Vec::with_capacity(bounds.len() + 1);
-    let mut start = 0usize;
-    for &end in bounds.iter().chain(std::iter::once(&run.len())) {
-        if end - start >= 2 {
-            parts.push(lower_chars(&run[start..end]));
-        }
-        start = end;
-    }
-    parts
-}
-
-/// Lowercased alphanumeric runs, length 2..=64, plus the camel-case parts of
-/// any run that has them. One tokenizer for the query and the corpus, or
-/// scores drift.
-///
-/// Identifiers are the vocabulary of a coding agent's history, and a compound
-/// one is a single alphanumeric run: `StreamingMarkdown` indexed whole meant a
-/// search for "streaming markdown" matched half of it - "streaming" through
-/// the prefix rule, "markdown" not at all - and lost to any page that happened
-/// to write `markdown::render`, where a separator had done the splitting.
-/// Measured on real transcripts, that cost the session actually holding the
-/// answer its first-place rank. Underscore, dot and slash forms already split,
-/// because those separators are not alphanumeric; case is the one boundary
-/// that was invisible.
-///
-/// The upper cap keeps a base64 blob or a minified bundle from becoming one
-/// giant unmatchable token that bloats the term maps; content inside such a
-/// run is not lexically findable either way (the cited address is).
 fn tokenize(text: &str) -> Vec<String> {
+    let lower = |s: &[char]| -> String {
+        if s.iter().all(|c| c.is_ascii()) { s.iter().map(char::to_ascii_lowercase).collect() }
+        else { s.iter().collect::<String>().to_lowercase() }
+    };
     let mut out = Vec::new();
-    tokenize_runs(text, |_, _, token| out.push(token));
+    for seg in text.split(|c: char| !c.is_alphanumeric()) {
+        if seg.len() < 2 { continue; }
+        let run: Vec<char> = seg.chars().take(64).collect();
+        if run.len() < 2 { continue; }
+        let whole = lower(&run);
+        let (mut parts, mut start) = (Vec::new(), 0usize);
+        for i in 1..run.len() {
+            let (prev, cur) = (run[i - 1], run[i]);
+            let boundary = (cur.is_uppercase() && (prev.is_lowercase() || prev.is_numeric()))
+                || (prev.is_uppercase() && cur.is_uppercase() && run.get(i + 1).is_some_and(|n| n.is_lowercase()));
+            if boundary {
+                if i - start >= 2 { parts.push(lower(&run[start..i])); }
+                start = i;
+            }
+        }
+        if start > 0 && run.len() - start >= 2 { parts.push(lower(&run[start..])); }
+        // Keep compound only when no camel part already reaches it via the >=5-char prefix rule.
+        if !parts.iter().any(|p| p.chars().count() >= 5 && whole.starts_with(p.as_str())) {
+            out.push(whole);
+        }
+        out.extend(parts);
+    }
     out
 }
 
-/// The same tokenization, reporting each token with the byte range of the run
-/// it came from. Sharing one implementation is not tidiness: a second
-/// tokenizer that drifted from this one would silently score windows by
-/// different rules than the index they are compared against.
-fn tokenize_runs(text: &str, mut emit: impl FnMut(usize, usize, String)) {
-    let mut run: Vec<char> = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut end = 0usize;
-    for (i, ch) in text.char_indices() {
-        if ch.is_alphanumeric() {
-            if start.is_none() {
-                start = Some(i);
-            }
-            // The cap bounds the token, never the run's extent: a 4 KB base64
-            // blob still occupies the bytes it occupies.
-            if run.len() < 64 {
-                run.push(ch);
-            }
-            end = i + ch.len_utf8();
-        } else if let Some(s) = start.take() {
-            emit_run(s, end, &mut run, &mut emit);
-        }
-    }
-    if let Some(s) = start {
-        emit_run(s, end, &mut run, &mut emit);
-    }
+fn fold_plural(t: &str) -> &str {
+    if t.len() > 3 && t.ends_with('s') && !t.ends_with("ss") && !t.ends_with("us") && !t.ends_with("is") {
+        &t[..t.len() - 1]
+    } else { t }
 }
 
-fn emit_run(
-    start: usize,
-    end: usize,
-    run: &mut Vec<char>,
-    emit: &mut impl FnMut(usize, usize, String),
-) {
-    if run.len() >= 2 {
-        // The compound is kept only when no part can already reach it.
-        // Emitting both unconditionally double-counts, and does so
-        // asymmetrically: the prefix rule reaches `streamingmarkdown` from
-        // "streaming" but never from "markdown", so one occurrence would
-        // score tf=2 for the first part and tf=1 for the rest. Dropping it
-        // unconditionally is the opposite failure - the prefix rule needs
-        // five shared characters, so `ToString` and `IntoIterator` split into
-        // parts too short to lead back, and an exact lowercase search for the
-        // identifier would find nothing. Keeping it exactly when it is
-        // otherwise unreachable satisfies both: every surface form of one
-        // occurrence still counts once.
-        let whole = lower_chars(run);
-        let parts = camel_parts(run);
-        let reachable =
-            parts.iter().any(|p| p.chars().count() >= 5 && whole.starts_with(p.as_str()));
-        if parts.is_empty() || !reachable {
-            emit(start, end, whole);
-        }
-        for part in parts {
-            emit(start, end, part);
-        }
-    }
-    run.clear();
-}
-
-/// Strip one plural 's' (never 'ss'/'us'/'is'): "files"~"file",
-/// "sessions"~"session", while "class", "status", "analysis" stay whole.
-fn fold_plural(token: &str) -> &str {
-    if token.len() > 3
-        && token.ends_with('s')
-        && !token.ends_with("ss")
-        && !token.ends_with("us")
-        && !token.ends_with("is")
-    {
-        &token[..token.len() - 1]
-    } else {
-        token
-    }
-}
-
-/// Whether a query term matches a corpus token: exact, plural-folded, or
-/// full-prefix containment with at least 5 shared chars. The prefix rule is
-/// morphology without linguistics - "abandon"~"abandoned", "modify" reaches
-/// "modified" via "modif" - and 5 chars keeps "test"~"testing" honest misses
-/// rather than admitting "the"~"theme"-class noise; what noise remains on
-/// common stems is idf-damped like any common term.
 fn terms_match(query_term: &str, token: &str) -> bool {
-    if query_term == token {
-        return true;
-    }
+    if query_term == token { return true; }
     let (q, t) = (fold_plural(query_term), fold_plural(token));
-    if q == t {
-        return true;
-    }
+    if q == t { return true; }
     let (short, long) = if q.len() <= t.len() { (q, t) } else { (t, q) };
     short.len() >= 5 && long.starts_with(short)
 }
 
-/// Case-insensitive find returning an offset into the ORIGINAL text. The
-/// lowercased copy can differ in byte length (Turkish İ gains a byte), so
-/// offsets found there are mapped back through a per-byte table built while
-/// lowering - centering a window with unmapped offsets drifts it off the
-/// match by the accumulated growth.
 fn find_ci(text: &str, needle_lower: &str) -> Option<usize> {
     if needle_lower.is_empty() { return Some(0); }
     if text.is_ascii() && needle_lower.is_ascii() {
         return text.as_bytes().windows(needle_lower.len()).position(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()));
     }
+    // Map lowered byte indices back to original offsets (handles byte-expanding case folds like İ).
     let (mut lowered, mut back) = (String::with_capacity(text.len()), Vec::with_capacity(text.len() + 8));
     for (orig_idx, ch) in text.char_indices() {
         for lc in ch.to_lowercase() {
@@ -425,304 +190,130 @@ fn find_ci(text: &str, needle_lower: &str) -> Option<usize> {
     lowered.find(needle_lower).map(|i| back[i])
 }
 
-/// The episode a chunk belongs to: its session, or - for a memory file, which
-/// has no session - its own address. Pages and records of one episode share
-/// this key; it is what document-level evidence is measured over.
-fn episode_key(chunk: &Chunk) -> &str {
-    chunk.session.as_deref().unwrap_or(chunk.source.as_str())
-}
-
-fn hours_since(now: u64, ts: u64) -> u64 {
-    now.saturating_sub(ts) / 3600
-}
-
-/// One chunk's scan contribution is capped so a single pathological message
-/// or memory file cannot spend the whole ceiling; the tail past the cap is
-/// still on disk at the cited address.
-const MAX_CHUNK_BYTES: usize = 512 * 1024;
-/// Long texts score as fixed-size pages, the retrieval analog of paged
-/// memory: BM25's length normalization is right to distrust long documents,
-/// but a fact inside a pasted log is exactly what recall exists to find, and
-/// as one giant document that log always loses to a short summary that
-/// half-matches. Paged, the needle's page is a short document with dense
-/// term hits, and it competes on relevance. Overlap keeps a fact that
-/// straddles a boundary matchable on one page.
-const PAGE_CHARS: usize = 1_200;
-const PAGE_OVERLAP: usize = 200;
-
-/// Split text into whitespace-aligned pages of ~PAGE_CHARS with overlap.
-/// Short texts return themselves untouched: pagination is for documents the
-/// length norm would otherwise bury, not a rewrite of every message.
 fn pages(text: &str) -> Vec<&str> {
-    if text.len() <= PAGE_CHARS + PAGE_CHARS / 2 {
-        return vec![text];
-    }
-    let mut out = Vec::new();
-    let mut start = 0usize;
+    if text.len() <= PAGE_CHARS + PAGE_CHARS / 2 { return vec![text]; }
+    let (mut out, mut start) = (Vec::new(), 0usize);
     while start < text.len() {
         start = ceil_char_boundary(text, start);
         let mut end = ceil_char_boundary(text, start + PAGE_CHARS);
         if end < text.len() {
-            // Prefer a whitespace boundary in the last fifth of the page;
-            // both slice ends must sit on char boundaries first.
-            let window_start = ceil_char_boundary(text, end.saturating_sub(PAGE_CHARS / 5).max(start + 1));
-            if window_start < end {
-                if let Some(ws) = text[window_start..end].rfind(char::is_whitespace) {
-                    end = window_start + ws;
-                }
+            let w = ceil_char_boundary(text, end.saturating_sub(PAGE_CHARS / 5).max(start + 1));
+            if w < end {
+                if let Some(ws) = text[w..end].rfind(char::is_whitespace) { end = w + ws; }
             }
         }
-        if start >= end {
-            break;
-        }
+        if start >= end { break; }
         out.push(&text[start..end]);
-        if end >= text.len() {
-            break;
-        }
+        if end >= text.len() { break; }
         start = end.saturating_sub(PAGE_OVERLAP);
     }
     out
 }
-/// Memory files scan under their own sub-budget so even a pathological
-/// memory directory can never crowd session history out of the ceiling.
-const MEMORY_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
 fn bounded(text: String) -> String {
-    if text.len() <= MAX_CHUNK_BYTES {
-        return text;
-    }
-    text[..floor_char_boundary(&text, MAX_CHUNK_BYTES)].to_string()
+    if text.len() <= MAX_CHUNK_BYTES { text } else { text[..floor_char_boundary(&text, MAX_CHUNK_BYTES)].to_string() }
 }
 
-/// Read at most `io_budget` bytes of a JSONL file and parse what fits, one
-/// value per line, corrupt or truncated lines skipped. Peak memory follows
-/// the scan ceiling, not the file: a multi-gigabyte transcript costs at most
-/// the budget, and a single line longer than it is dropped, not ballooned -
-/// the cited address still holds the full record.
-/// Returns each parsed value with the 1-based line it came from. Enumerated
-/// before the filters, not after: a blank line or one corrupt record would
-/// otherwise shift every number below it, and an address that is usually
-/// right is worse than no address at all.
-/// The second return says whether the budget cut the read before EOF: a
-/// dropped tail is unsearched history, and the caller owes it the same
-/// partial-scan disclosure as a mid-loop ceiling break. Detected by reading
-/// one byte past the budget, so a file that is exactly the budget is whole.
-fn bounded_jsonl<T: serde::de::DeserializeOwned>(
-    path: &Path,
-    io_budget: usize,
-) -> (Vec<(usize, T)>, bool) {
-    use std::io::Read as _;
-    let Ok(file) = std::fs::File::open(path) else {
-        return (Vec::new(), false);
-    };
+fn bounded_jsonl<T: serde::de::DeserializeOwned>(path: &Path, io_budget: usize) -> (Vec<(usize, T)>, bool) {
+    let Ok(file) = std::fs::File::open(path) else { return (Vec::new(), false) };
     let mut buf = Vec::new();
-    if file.take(io_budget as u64 + 1).read_to_end(&mut buf).is_err() {
-        return (Vec::new(), false);
-    }
+    if file.take(io_budget as u64 + 1).read_to_end(&mut buf).is_err() { return (Vec::new(), false); }
     let tail_cut = buf.len() > io_budget;
-    if tail_cut {
-        buf.truncate(io_budget);
-    }
-    // Lossy, because the budget may cut inside a multi-byte char: the mangled
-    // final line fails to parse and is skipped like any other corrupt line.
+    if tail_cut { buf.truncate(io_budget); }
     let values = String::from_utf8_lossy(&buf)
-        .lines()
-        .enumerate()
+        .lines().enumerate()
         .filter(|(_, l)| !l.trim().is_empty())
-        .filter_map(|(i, l)| serde_json::from_str(l).ok().map(|value| (i + 1, value)))
+        .filter_map(|(i, l)| serde_json::from_str(l).ok().map(|v| (i + 1, v)))
         .collect();
     (values, tail_cut)
 }
 
-/// Read at most `MAX_CHUNK_BYTES` of a text file, lossy at the cut.
-fn bounded_text(file: std::fs::File) -> Option<String> {
-    use std::io::Read as _;
-    let mut buf = Vec::new();
-    file.take(MAX_CHUNK_BYTES as u64).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
+struct Collected { chunks: Vec<Chunk>, scanned: usize, skipped: usize, partial: usize, unreadable: usize, bytes: usize }
 
-/// Collect this project's chunks, newest sessions first, stopping at the
-/// scan-byte ceiling. The ceiling is enforced before every read - memory
-/// files and mid-session alike - so "bounded" means bounded, not "checked
-/// once per session after the damage". The project key is the raw
-/// `Path::display` form - byte-identical to what session creation stores -
-/// because a canonicalized form would silently miss every session on
-/// platforms where the two differ (macOS /tmp vs /private/tmp).
-struct Collected {
-    chunks: Vec<Chunk>,
-    scanned: usize,
-    skipped: usize,
-    /// Sessions the ceiling cut inside, indexed only up to the cut.
-    partial: usize,
-    unreadable: usize,
-    bytes: usize,
-}
-
-fn collect_chunks(
-    core: &Core,
-    project_root: &Path,
-    now: u64,
-    scan_ceiling: usize,
-    session_filters: &[String],
-) -> Collected {
-    let mut chunks = Vec::new();
-    let mut bytes = 0usize;
-    let root = project_root.display().to_string();
-
-    // Memory files first: the curated facts, small by contract, and held to
-    // their own sub-budget so an oversized memory directory can never evict
-    // session history from the scan. A session:-scoped query skips them
-    // entirely: "more from this session" means this session.
-    let memory_ceiling =
-        if session_filters.is_empty() { scan_ceiling.min(MEMORY_SCAN_BYTES) } else { 0 };
-    let memory_dir = project_root.join(crate::memory::MEMORY_DIR);
-    let entries = crate::memory::project_memory_dir(project_root)
-        .and_then(|(root, dir)| std::fs::read_dir(dir).ok().map(|entries| (root, entries)));
-    if let Some((root, read_dir)) = entries {
-        for entry in read_dir.flatten() {
-            if bytes >= memory_ceiling {
-                break;
-            }
+fn collect_chunks(core: &Core, project_root: &Path, now: u64, scan_ceiling: usize, session_filters: &[String]) -> Collected {
+    let hours = |ts: u64| now.saturating_sub(ts) / 3600;
+    let (mut chunks, mut bytes, root) = (Vec::new(), 0usize, project_root.display().to_string());
+    let mem_cap = if session_filters.is_empty() { scan_ceiling.min(MEMORY_SCAN_BYTES) } else { 0 };
+    let mem_dir = project_root.join(crate::memory::MEMORY_DIR);
+    if let Some((mem_root, rd)) = crate::memory::project_memory_dir(project_root)
+        .and_then(|(r, d)| std::fs::read_dir(d).ok().map(|rd| (r, rd)))
+    {
+        for entry in rd.flatten() {
+            if bytes >= mem_cap { break; }
             let path = entry.path();
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") || name.starts_with('.') {
-                continue;
-            }
-            let Some(target) = crate::memory::local_path(&root, &path) else { continue };
+            if path.extension().and_then(|e| e.to_str()) != Some("md") || name.starts_with('.') { continue; }
+            let Some(target) = crate::memory::local_path(&mem_root, &path) else { continue };
             let Ok((file, meta)) = crate::tools::open_regular(&target) else { continue };
-            let Some(text) = bounded_text(file) else { continue };
-            let ts = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(now);
+            let mut buf = Vec::new();
+            if file.take(MAX_CHUNK_BYTES as u64).read_to_end(&mut buf).is_err() { continue; }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let ts = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(now, |d| d.as_secs());
             bytes += text.len();
-            // Absolute, like every other citation: a consumer that keeps an
-            // address and resolves it later cannot be asked to also remember
-            // which working directory it was relative to.
-            let source = memory_dir.join(entry.file_name()).display().to_string();
-            // The stem is the one piece of a memory file's address that names
-            // the fact rather than the store: every memory lives under
-            // .openmax/memory/ beneath the project root, so `path:` may
-            // select on the stem, never on the store directories or their
-            // ancestors.
-            let stem =
-                path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+            let source = mem_dir.join(entry.file_name()).display().to_string();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
             for page in pages(&text) {
                 chunks.push(Chunk {
-                    kind: "memory",
-                    age_hours: hours_since(now, ts),
-                    // One memory file is one record: its pages are siblings.
-                    doc: source.clone(),
-                    source: source.clone(),
-                    text: page.to_string(),
-                    paths: vec![stem.clone()],
-                    ..Default::default()
+                    kind: "memory", age_hours: hours(ts), doc: source.clone(), source: source.clone(),
+                    text: page.into(), paths: vec![stem.clone()], ..Default::default()
                 });
             }
         }
     }
-
-    // Already filtered to this project and sorted newest first; duplicate
-    // index entries collapse so one session cannot scan (and bill the
-    // ceiling) more than once. `recall` refuses a damaged index before
-    // collecting, so an error here has already been reported.
     let mut metas = sessions::list(core, &root).unwrap_or_default();
-    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_ids = HashSet::new();
     metas.retain(|m| seen_ids.insert(m.id.clone()));
-
-    let (mut scanned, mut skipped, mut partial, mut unreadable) = (0usize, 0usize, 0usize, 0usize);
+    let (mut scanned, mut skipped, mut partial, mut unreadable) = (0, 0, 0, 0);
     for meta in &metas {
-        if !session_filters.is_empty()
-            && !session_filters.iter().any(|f| meta.id.to_lowercase().starts_with(f.as_str()))
-        {
+        if !session_filters.is_empty() && !session_filters.iter().any(|f| meta.id.to_lowercase().starts_with(f.as_str())) {
             continue;
         }
-        if bytes >= scan_ceiling {
-            skipped += 1;
-            continue;
-        }
+        if bytes >= scan_ceiling { skipped += 1; continue; }
         let stores = [
             sessions::messages_display(core, &meta.id),
             sessions::archive_display(core, &meta.id),
             sessions::compaction_display(core, &meta.id),
         ];
-        if !stores.iter().any(|p| Path::new(p).exists()) {
-            unreadable += 1;
-            continue;
-        }
+        if !stores.iter().any(|p| Path::new(p).exists()) { unreadable += 1; continue; }
         scanned += 1;
-        let mut cut = false;
-        let age = hours_since(now, meta.updated_at);
-        let io_budget = |bytes: usize| scan_ceiling.saturating_sub(bytes).saturating_add(MAX_CHUNK_BYTES);
-        // Digests first: small and carry structured paths needed for session-level `path:` hops.
-        let (records, tail_cut) =
-            bounded_jsonl::<sessions::CompactionRecord>(Path::new(&stores[2]), io_budget(bytes));
+        let (mut cut, age) = (false, hours(meta.updated_at));
+        let io_budget = |b: usize| scan_ceiling.saturating_sub(b).saturating_add(MAX_CHUNK_BYTES);
+        let (records, tail_cut) = bounded_jsonl::<sessions::CompactionRecord>(Path::new(&stores[2]), io_budget(bytes));
         cut |= tail_cut;
-        for (line, record) in records {
-            if bytes >= scan_ceiling {
-                cut = true;
-                break;
-            }
-            let text = bounded(format!("{} {}", record.digest, record.paths.join(" ")));
+        for (line, r) in records {
+            if bytes >= scan_ceiling { cut = true; break; }
+            let text = bounded(format!("{} {}", r.digest, r.paths.join(" ")));
             bytes += text.len();
             let source = stores[2].clone();
             chunks.push(Chunk {
-                kind: "digest",
-                session: Some(meta.id.clone()),
-                title: Some(meta.title.clone()),
-                age_hours: hours_since(now, record.ts),
-                doc: format!("{source}#{line}"),
-                source,
-                line: Some(line),
-                text,
-                paths: record.paths,
-                ..Default::default()
+                kind: "digest", session: Some(meta.id.clone()), title: Some(meta.title.clone()),
+                age_hours: hours(r.ts), doc: format!("{source}#{line}"), source, line: Some(line),
+                text, paths: r.paths, ..Default::default()
             });
         }
         for (kind, source) in [("message", &stores[0]), ("archive", &stores[1])] {
-            let (records, tail_cut) =
-                bounded_jsonl::<crate::types::ChatMessage>(Path::new(source), io_budget(bytes));
+            let (records, tail_cut) = bounded_jsonl::<crate::types::ChatMessage>(Path::new(source), io_budget(bytes));
             cut |= tail_cut;
             for (line, msg) in records {
-                if bytes >= scan_ceiling {
-                    cut = true;
-                    break;
-                }
+                if bytes >= scan_ceiling { cut = true; break; }
                 if kind == "message" && msg.role == "system" { continue; }
                 let Some(content) = msg.content.filter(|c| !c.trim().is_empty()) else { continue };
                 let content = bounded(content);
                 bytes += content.len();
                 for page in pages(&content) {
                     chunks.push(Chunk {
-                        kind,
-                        role: Some(msg.role.clone()),
-                        session: Some(meta.id.clone()),
-                        title: Some(meta.title.clone()),
-                        age_hours: age,
-                        doc: format!("{source}#{line}"),
-                        source: source.clone(),
-                        line: Some(line),
-                        text: page.to_string(),
-                        ..Default::default()
+                        kind, role: Some(msg.role.clone()), session: Some(meta.id.clone()),
+                        title: Some(meta.title.clone()), age_hours: age, doc: format!("{source}#{line}"),
+                        source: source.clone(), line: Some(line), text: page.into(), ..Default::default()
                     });
                 }
             }
         }
-        if cut {
-            partial += 1;
-        }
+        if cut { partial += 1; }
     }
     Collected { chunks, scanned, skipped, partial, unreadable, bytes }
 }
 
-/// Whitespace-collapsed window around the rarest matched term (head of the
-/// chunk when nothing matched, which only happens for filter-only hits).
-/// Rarest first is load-bearing: every natural query carries "the"/"was",
-/// and centering on the leftmost match of ANY term would show the right
-/// document's least informative 480 chars - the needle found, then hidden.
 fn excerpt_around(text: &str, terms_by_rarity: &[&str], width: usize) -> String {
     let hit = terms_by_rarity.iter().find_map(|t| find_ci(text, t)).unwrap_or(0);
     let start = floor_char_boundary(text, hit.saturating_sub(width / 4));
@@ -735,28 +326,20 @@ fn excerpt_around(text: &str, terms_by_rarity: &[&str], width: usize) -> String 
 pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<RecallReport, String> {
     let started = std::time::Instant::now();
     let query = parse_query(raw_query)?;
-    // A session index that exists but cannot be read must be a loud error:
-    // reporting an empty past with a "try different terms" hint is the one
-    // lie a memory tool can never afford.
     if let Some(reason) = sessions::index_diagnostic(core) {
         return Err(format!("{reason}; recall cannot see past sessions until it is fixed"));
     }
-    let now = sessions::unix_now();
-    let collected = collect_chunks(core, project_root, now, MAX_SCAN_BYTES, &query.session_filters);
-    let Collected { chunks, scanned, skipped, partial, unreadable, bytes } = collected;
+    let Collected { chunks, scanned, skipped, partial, unreadable, bytes } =
+        collect_chunks(core, project_root, sessions::unix_now(), MAX_SCAN_BYTES, &query.session_filters);
 
-    // `path:` selects matching sessions as a whole (or individual session-less memory chunks).
     let path_pass: Vec<bool> = if query.path_filters.is_empty() {
         vec![true; chunks.len()]
     } else {
-        // Structured compaction paths and chunk text only: the store's own
-        // addresses all share ".openmax/sessions/<uuid>.messages.json", so
-        // matching them would make path:json select the entire history.
         let hit = |c: &Chunk, f: &str| c.paths.iter().any(|p| find_ci(p, f).is_some()) || find_ci(&c.text, f).is_some();
         let mut matched: Option<HashSet<&str>> = None;
-        for filter in &query.path_filters {
-            let set: HashSet<&str> = chunks.iter().filter(|c| hit(c, filter)).filter_map(|c| c.session.as_deref()).collect();
-            matched = Some(match matched { None => set, Some(prev) => prev.intersection(&set).copied().collect() });
+        for f in &query.path_filters {
+            let set: HashSet<&str> = chunks.iter().filter(|c| hit(c, f)).filter_map(|c| c.session.as_deref()).collect();
+            matched = Some(matched.map_or(set.clone(), |prev| prev.intersection(&set).copied().collect()));
         }
         let matched = matched.unwrap_or_default();
         chunks.iter().map(|c| match c.session.as_deref() {
@@ -765,224 +348,113 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
         }).collect()
     };
 
-    // Pass 1 statistics, query terms only, over the filtered corpus: BM25's
-    // N, document frequencies, and average length must all describe the same
-    // universe or idf and length normalization skew against each other.
     let n_terms = query.terms.len();
-    let mut df = vec![0usize; n_terms];
-    let mut tf_buf = vec![0usize; n_terms];
-    let mut doc_tfs = Vec::with_capacity(chunks.len());
-    let (mut total_len, mut candidates) = (0usize, 0usize);
-    // Which query terms each episode satisfies anywhere in its records. A
-    // session is one working episode and a memory file is one curated fact;
-    // both answer as a whole, and an answer split across four messages is
-    // still one answer.
-    let mut episode_terms: HashMap<&str, std::collections::HashSet<usize>> = HashMap::new();
+    let (mut df, mut tf_buf, mut doc_tfs) = (vec![0usize; n_terms], vec![0usize; n_terms], Vec::with_capacity(chunks.len()));
+    let (mut total_len, mut candidates, mut episode_terms) = (0usize, 0usize, HashMap::<&str, HashSet<usize>>::new());
+    fn ep_key(c: &Chunk) -> &str { c.session.as_deref().unwrap_or(c.source.as_str()) }
     for (idx, chunk) in chunks.iter().enumerate() {
         if !path_pass[idx] { doc_tfs.push(None); continue; }
         candidates += 1;
         let tokens = tokenize(&chunk.text);
         total_len += tokens.len();
         tf_buf.fill(0);
-        for token in &tokens {
-            if let Some(i) = query.terms.iter().position(|t| terms_match(t, token)) { tf_buf[i] += 1; }
+        for tok in &tokens {
+            if let Some(i) = query.terms.iter().position(|t| terms_match(t, tok)) { tf_buf[i] += 1; }
         }
-        let tf: Vec<(usize, usize)> = tf_buf.iter().enumerate().filter(|&(_, &c)| c > 0).map(|(i, &c)| (i, c)).collect();
+        let tf: Vec<_> = tf_buf.iter().enumerate().filter(|&(_, &c)| c > 0).map(|(i, &c)| (i, c)).collect();
         for &(i, _) in &tf { df[i] += 1; }
         if !tf.is_empty() {
-            episode_terms.entry(episode_key(chunk)).or_default().extend(tf.iter().map(|&(i, _)| i));
+            episode_terms.entry(ep_key(chunk)).or_default().extend(tf.iter().map(|&(i, _)| i));
         }
-        // Pure path: queries (no terms) treat every passing chunk as a hit.
         doc_tfs.push((!tf.is_empty() || query.terms.is_empty()).then_some((tf, tokens.len())));
     }
     let n_docs = candidates.max(1) as f64;
     let avg_len = (total_len as f64 / n_docs).max(1.0);
-
-    // Pass 2: score candidates. BM25 with the standard idf, then equal-weight
-    // fusion with ACT-R recency after normalizing lexical scores to [0, 1].
-    // Per-term idf, shared by scoring and the coverage factor. Terms nothing
-    // in the corpus satisfies (df = 0) discriminate nothing and drop out of
-    // the coverage denominator.
-    let term_idf: Vec<f64> = df.iter().map(|&d| if d == 0 { 0.0 } else { (1.0 + (n_docs - d as f64 + 0.5) / (d as f64 + 0.5)).ln() }).collect();
-    let idf_total: f64 = term_idf.iter().sum();
-
-    // Episode coverage: the same idf-weighted ratio as the per-page factor,
-    // measured over everything the episode said. A page is evidence from a
-    // conversation, not a standalone document, and an episode that answers
-    // three quarters of the query is a better place to be reading than one
-    // that echoes a single common word - even where the individual page
-    // carrying part of that answer matches only one term itself. This is
-    // what lets a four-message answer surface as four hits instead of one:
-    // each part scores weakly alone and is lifted by the company it keeps.
-    let episode_cov: HashMap<&str, f64> = episode_terms
-        .iter()
-        .map(|(episode, matched)| {
-            let idf_matched: f64 = matched.iter().map(|&i| term_idf[i]).sum();
-            (*episode, if idf_total > 0.0 { (idf_matched / idf_total).powf(EPISODE_COV_P) } else { 1.0 })
-        })
+    let term_idf: Vec<f64> = df.iter()
+        .map(|&d| if d == 0 { 0.0 } else { (1.0 + (n_docs - d as f64 + 0.5) / (d as f64 + 0.5)).ln() })
         .collect();
+    let idf_total: f64 = term_idf.iter().sum();
+    let episode_cov: HashMap<&str, f64> = episode_terms.iter().map(|(&ep, m)| {
+        let sum: f64 = m.iter().map(|&i| term_idf[i]).sum();
+        (ep, if idf_total > 0.0 { (sum / idf_total).powf(EPISODE_COV_P) } else { 1.0 })
+    }).collect();
 
-    let mut raw: Vec<(usize, f64)> = Vec::new();
+    let mut scored = Vec::new();
+    let mut max_lex = 0.0f64;
     for (i, entry) in doc_tfs.iter().enumerate() {
         let Some((tf, len)) = entry else { continue };
-        let (mut lex, mut idf_matched) = (0.0, 0.0);
-        let norm = 1.0 - BM25_B + BM25_B * (*len as f64 / avg_len);
+        let (mut lex, mut idf_matched, norm) = (0.0, 0.0, 1.0 - BM25_B + BM25_B * (*len as f64 / avg_len));
         for &(term_i, count) in tf {
-            let idf = term_idf[term_i];
+            let (idf, tf_f) = (term_idf[term_i], count as f64);
             idf_matched += idf;
-            let tf_f = count as f64;
             lex += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * norm);
         }
-        // Idf-weighted coverage: a page matching the query's informative
-        // terms must beat a snippet matching two stopwords, and neither
-        // stopwords nor unsatisfiable terms may dilute the ratio. Square
-        // root so partial coverage degrades gently rather than gating.
         if idf_total > 0.0 {
-            lex *= (idf_matched / idf_total).sqrt();
-            lex *= episode_cov.get(episode_key(&chunks[i])).copied().unwrap_or(1.0);
+            lex *= (idf_matched / idf_total).sqrt() * episode_cov.get(ep_key(&chunks[i])).copied().unwrap_or(1.0);
         }
-        raw.push((i, lex));
+        max_lex = max_lex.max(lex);
+        scored.push((lex, i));
     }
-    let max_lex = raw.iter().map(|(_, l)| *l).fold(0.0f64, f64::max);
-    // Recency is a damped tiebreaker, not a peer of relevance: at equal
-    // weight the literal answer loses to a recent two-word note once the
-    // answer ages past a few hours, because any project touched today buries
-    // its own past. At 0.25, a document needs at least
-    // three quarters of the best lexical score before age can reorder it.
-    const RECENCY_WEIGHT: f64 = 0.25;
-    let mut scored: Vec<(f64, usize)> = raw
-        .into_iter()
-        .map(|(i, lex)| {
-            let lex_norm = if max_lex > 0.0 { lex / max_lex } else { 0.0 };
-            let recency = (chunks[i].age_hours.max(1) as f64).powf(-0.5);
-            (lex_norm + RECENCY_WEIGHT * recency, i)
-        })
-        .collect();
+    for (score, i) in &mut scored {
+        let lex_norm = if max_lex > 0.0 { *score / max_lex } else { 0.0 };
+        *score = lex_norm + 0.25 * (chunks[*i].age_hours.max(1) as f64).powf(-0.5);
+    }
     scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| chunks[a.1].source.cmp(&chunks[b.1].source))
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    // Excerpts center on the rarest matched term: rarity carries the signal.
     let mut order: Vec<usize> = (0..n_terms).collect();
     order.sort_by_key(|&i| if df[i] == 0 { usize::MAX } else { df[i] });
     let terms_by_rarity: Vec<&str> = order.into_iter().map(|i| query.terms[i].as_str()).collect();
 
-    // Emit under the k and token budgets, deduplicating identical excerpts
-    // (a message often exists in both the live transcript and the archive).
-    // Dropped matches are counted, never silent.
     let matched = scored.len();
-    let mut hits = Vec::new();
-    let mut seen_excerpts: Vec<String> = Vec::new();
-    let mut per_doc: HashSet<String> = HashSet::new();
-    let mut spent = 0usize;
+    let (mut hits, mut seen_excerpts, mut per_doc, mut spent) = (Vec::new(), Vec::<String>::new(), HashSet::new(), 0usize);
     for (score, i) in scored {
-        if hits.len() >= query.k {
-            break;
-        }
+        if hits.len() >= query.k { break; }
         let chunk = &chunks[i];
-        // One page per record. A long paged document can match on many of its
-        // own pages, and every extra page spends a slot and a share of the
-        // token budget to show more of a record the reader is already looking
-        // at - while a second, unrelated source gets nothing. This collapses
-        // pages, not records: every message in a session shares one `source`,
-        // so capping on `source` instead would throw away the second and third
-        // message that each answer a different part of the question.
-        //
-        // A single page is enough because the hit carries the record's address
-        // and the whole record is readable from it. Showing a second page
-        // spends a slot on what one read already returns.
-        if per_doc.contains(&chunk.doc) {
-            continue;
-        }
+        if per_doc.contains(&chunk.doc) { continue; }
         let mut excerpt = excerpt_around(&chunk.text, &terms_by_rarity, query.excerpt_chars);
-        if seen_excerpts.iter().any(|e| e == &excerpt) {
-            continue;
-        }
+        if seen_excerpts.iter().any(|e| e == &excerpt) { continue; }
         let mut cost = estimate_tokens(excerpt.len() + chunk.source.len() + 48);
         if spent + cost > query.budget_tokens {
-            if !hits.is_empty() {
-                break;
-            }
-            // The first hit is never dropped for cost - a budget that returns
-            // nothing answers nothing - but the documented cap still holds:
-            // its excerpt shrinks to whatever width the budget leaves.
-            let width = (query.budget_tokens * 4).saturating_sub(chunk.source.len() + 192);
-            excerpt = excerpt_around(&chunk.text, &terms_by_rarity, width.max(40));
-            excerpt.truncate(floor_char_boundary(&excerpt, width.max(40)));
+            if !hits.is_empty() { break; }
+            let width = (query.budget_tokens * 4).saturating_sub(chunk.source.len() + 192).max(40);
+            excerpt = excerpt_around(&chunk.text, &terms_by_rarity, width);
+            excerpt.truncate(floor_char_boundary(&excerpt, width));
             cost = estimate_tokens(excerpt.len() + chunk.source.len() + 48);
         }
         spent += cost;
         seen_excerpts.push(excerpt.clone());
         per_doc.insert(chunk.doc.clone());
         hits.push(RecallHit {
-            score,
-            kind: chunk.kind,
-            role: chunk.role.clone(),
-            line: chunk.line,
-            session: chunk.session.clone(),
-            title: chunk.title.clone(),
-            age_hours: chunk.age_hours,
-            source: chunk.source.clone(),
-            excerpt,
+            score, kind: chunk.kind, role: chunk.role.clone(), line: chunk.line,
+            session: chunk.session.clone(), title: chunk.title.clone(),
+            age_hours: chunk.age_hours, source: chunk.source.clone(), excerpt,
         });
     }
-    // Everything matched but not shown, whatever dropped it (k, the token
-    // budget, sibling-page collapsing, title suppression, twin excerpts):
-    // the report never claims "this is everything" when it is not.
     let truncated = matched.saturating_sub(hits.len());
-
     Ok(RecallReport {
-        query: raw_query.to_string(),
-        hits,
-        matched,
-        truncated,
-        sessions_scanned: scanned,
-        sessions_skipped: skipped,
-        sessions_unreadable: unreadable,
-        sessions_partial: partial,
-        clamped: query.clamped.clone(),
-        candidates,
-        bytes_scanned: bytes,
+        query: raw_query.into(), hits, matched, truncated,
+        sessions_scanned: scanned, sessions_skipped: skipped, sessions_unreadable: unreadable,
+        sessions_partial: partial, clamped: query.clamped, candidates, bytes_scanned: bytes,
         elapsed_ms: started.elapsed().as_millis(),
     })
 }
 
-/// The filter words of a query, for an error that names what excluded the
-/// corpus rather than blaming the search terms.
-fn filters_in(query: &str) -> String {
-    let parts: Vec<&str> = query
-        .split_whitespace()
-        .filter(|w| w.starts_with("path:") || w.starts_with("session:"))
-        .collect();
-    parts.join(" ")
-}
-
-/// Human rendering: one block per hit, provenance first, numbers in the
-/// header line so cost and coverage are never adjectives.
 pub fn render(report: &RecallReport) -> String {
     let mut notes = String::new();
     for c in &report.clamped {
-        notes.push_str(&format!(
-            ", {}:{} answered as {}",
-            c.knob, c.requested, c.applied
-        ));
+        notes.push_str(&format!(", {}:{} answered as {}", c.knob, c.requested, c.applied));
         if c.knob == "excerpt" && c.applied < c.requested {
-            notes.push_str(" (one page is the largest excerpt; read a hit's address \
-                            for the whole record)");
+            notes.push_str(" (one page is the largest excerpt; read a hit's address for the whole record)");
         }
     }
     if report.truncated > 0 {
         notes.push_str(&format!(
-            // Raising k/budget shows more *matches*; it never grows one match
-            // into its whole record. Saying so stops an agent from raising
-            // limits in a loop trying to read one record out of the index.
-            ", {} more match{} not shown (raise k:/budget: for more matches; read a \
-             hit's address for one whole record)",
-            report.truncated,
-            if report.truncated == 1 { "" } else { "es" }
+            ", {} more match{} not shown (raise k:/budget: for more matches; read a hit's address for one whole record)",
+            report.truncated, if report.truncated == 1 { "" } else { "es" }
         ));
     }
     for (n, label) in [
@@ -1003,57 +475,31 @@ pub fn render(report: &RecallReport) -> String {
         let age = if hit.age_hours < 48 { format!("{}h", hit.age_hours) } else { format!("{}d", hit.age_hours / 24) };
         let who = match (&hit.session, &hit.title) {
             (Some(id), Some(title)) => format!("session {} \"{title}\"", &id[..floor_char_boundary(id, 8)]),
-            _ => "project memory".to_string(),
+            _ => "project memory".into(),
         };
-        // `path:line` is the address convention every editor, grep and agent
-        // already understands, so the citation needs no explaining.
         let address = hit.line.map_or_else(|| hit.source.clone(), |l| format!("{}:{l}", hit.source));
-        // `message/user` rather than `message`: the reader decides whether a
-        // hit is the question or the answer to it before spending a read on
-        // the address.
-        let what = hit.role.as_deref().map_or_else(|| hit.kind.to_string(), |r| format!("{}/{r}", hit.kind));
-        // The citation header is the harness's own claim about where this
-        // content lives, and every field in it is authored somewhere: the
-        // address is a memory note's file stem, the title is the session's
-        // first message. One hit is one numbered row, so the header flattens
-        // as a unit. The excerpt below it does NOT: it is quoted content, and
-        // `--recall` exists so a record reads back exactly.
+        let what = hit.role.as_deref().map_or_else(|| hit.kind.into(), |r| format!("{}/{r}", hit.kind));
         out.push('\n');
         out.push_str(&crate::text::one_line(&format!("[{}] {what} {who} ({age} ago) - {address}", i + 1)));
         out.push_str(&format!("\n    {}\n", hit.excerpt));
     }
     if report.hits.is_empty() {
-        // Two separate facts, never one guess. Emptiness has several
-        // independent causes - a filter that matched nothing, terms that
-        // matched nothing, history that could not be opened, history past
-        // the scan cap - and earlier versions of this message picked one and
-        // asserted it. Each time the guess was wrong for a corpus somebody
-        // could construct. So: say what the search found nothing in, then say
-        // what was not searched, and let those be true separately.
-        let filtered = filters_in(&report.query);
+        let filtered = report.query.split_whitespace()
+            .filter(|w| w.starts_with("path:") || w.starts_with("session:"))
+            .collect::<Vec<_>>().join(" ");
         if report.candidates == 0 && !filtered.is_empty() {
             out.push_str(&format!(
-                "nothing matched: {filtered} selected none of what was searched. \
-                 path: keeps history that touched a matching file path; \
-                 session: takes an id prefix. Without it the search widens to \
-                 everything scanned."
+                "nothing matched: {filtered} selected none of what was searched. path: keeps history that touched a matching file path; session: takes an id prefix. Without it the search widens to everything scanned."
             ));
         } else {
-            out.push_str(
-                "nothing matched; try fewer or different terms, or read the addresses \
-                 under ~/.openmax/sessions",
-            );
+            out.push_str("nothing matched; try fewer or different terms, or read the addresses under ~/.openmax/sessions");
         }
-        // Whatever the reason, anything the scan did not reach is disclosed -
-        // the answer may be sitting in it.
-        let omitted: Vec<String> = [
+        let omitted: Vec<_> = [
             (report.sessions_unreadable, "listed but unreadable"),
             (report.sessions_skipped, "past the scan cap"),
             (report.sessions_partial, "partly scanned"),
         ].into_iter().filter(|&(n, _)| n > 0).map(|(n, l)| format!("{n} {l}")).collect();
-        if !omitted.is_empty() {
-            out.push_str(&format!(" Not searched: {}.", omitted.join(", ")));
-        }
+        if !omitted.is_empty() { out.push_str(&format!(" Not searched: {}.", omitted.join(", "))); }
         out.push('\n');
     }
     out
