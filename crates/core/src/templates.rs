@@ -149,8 +149,10 @@ fn substitute(body: &str, args: &str) -> String {
             for _ in 0.."ARGUMENTS".len() {
                 chars.next();
             }
-        } else if let Some((_, d @ '1'..='9')) =
-            chars.peek().copied().filter(|_| !rest[1..].starts_with(|a: char| a.is_ascii_digit()))
+        } else if let Some((_, d @ '1'..='9')) = chars
+            .peek()
+            .copied()
+            .filter(|(_, d)| matches!(d, '1'..='9') && !rest[1..].starts_with(|a: char| a.is_ascii_digit()))
         {
             out.push_str(positional.get((d as usize) - ('1' as usize)).copied().unwrap_or(""));
             used = true;
@@ -376,5 +378,11 @@ mod tests {
         let twice = parse_template(&root.join("twice.md")).unwrap();
         assert_eq!(twice.description, "first description");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dollar_before_unicode_does_not_panic_and_stays_literal() {
+        assert_eq!(substitute("price $é and $1", "foo"), "price $é and foo");
+        assert_eq!(substitute("$€", "bar"), "$€\n\nbar");
     }
 }
