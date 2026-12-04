@@ -609,16 +609,15 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     fn clean_seg(raw: &str) -> &str { raw.trim().trim_matches(['(', '{', ')', '}', ' ', '\t']) }
     let is_test_head = |raw: &str| {
         let c = clean_seg(raw);
-        let w = cmd_head(c).0;
-        has(TESTS, w.rsplit('/').next().unwrap_or(w))
+        has(TESTS, cmd_head(c).0)
             || c.split_whitespace().skip(1).any(|x| has(TSUBS, x))
             || c.contains("pytest") || c.contains("unittest")
     };
     let real_gate = |raw: &str| {
         let c = clean_seg(raw);
         let w = cmd_head(c).0;
-        let b = w.rsplit('/').next().unwrap_or(w);
-        !triv(c) && (has(TESTS, b) || has(RUNNERS, b) || w.starts_with("./"))
+        let local = c.split_whitespace().find(|t| !matches!(*t, "builtin" | "command" | "env") && !t.contains('=')).is_some_and(|t| t.starts_with("./"));
+        !triv(c) && (has(TESTS, w) || has(RUNNERS, w) || local)
     };
     let and_gated = |from: usize| {
         let (mut p, mut j) = (from, from);
@@ -3774,6 +3773,8 @@ mod tests {
             "chmod +x run.sh\n./run.sh | tail -25 && pytest -q",
             "make | tee build.log | tail -25 && ctest --output-on-failure",
             "make | tail -25 && echo ok && pytest -q",
+            "make | tail -25 && ./run_checks.sh",
+            "make | tail -25 && FOO=1 ./run_checks.sh",
         ] {
             assert!(!is_masked_verify_cmd(clean), "expected clean: {clean}");
         }
@@ -3795,6 +3796,7 @@ mod tests {
             "cargo +nightly test | tail -25 && pytest -q",
             "cargo test | tail -25 && cargo clippy",
             "make | tail -25 && sleep 1",
+            "make | tail -25 && /bin/sleep 1",
         ] {
             assert!(is_masked_verify_cmd(masked), "expected masked: {masked}");
         }
