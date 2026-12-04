@@ -24,8 +24,8 @@ const MAX_GREP_CONTEXT_CLAMP_HITS: usize = 15;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_WINDOW_OUTPUT_BYTES: usize = 10 * 1024;
 const MAX_VERIFY_OUTPUT_BYTES: usize = 4 * 1024;
-const BASH_INLINE_CAP_BYTES: usize = 6 * 1024;
-const BASH_SPILL_PREVIEW_BYTES: usize = 4 * 1024;
+const BASH_INLINE_CAP_BYTES: usize = 8 * 1024;
+const BASH_SPILL_PREVIEW_BYTES: usize = 5 * 1024;
 const HEAD_SHARE_DIVISOR: usize = 4;
 const DEFAULT_READ_LINES: usize = 500;
 const LARGE_WINDOW_READ_LINES: usize = 800;
@@ -127,6 +127,7 @@ pub(crate) struct ReadSnapshot {
     is_explicit_window: bool,
     req_window: Option<(usize, usize)>,
     batch_span: Option<(usize, usize)>,
+    from_write: bool,
 }
 
 #[derive(Clone, Default)]
@@ -413,16 +414,16 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
 /// Bash tool description carrying the `openmax --spec` / `--check` extension pointer
 /// here instead of the system prompt so first-turn reasoning is unaffected.
 #[cfg(target_os = "linux")]
-pub(crate) const BASH_DESCRIPTION: &str = "Cmd; bg ends with call, setsid keeps one. openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent>; openmax --check.";
+pub(crate) const BASH_DESCRIPTION: &str = "Cmd 60..600s; bg ends with call, setsid keeps one. openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent>; openmax --check.";
 #[cfg(not(target_os = "linux"))]
-pub(crate) const BASH_DESCRIPTION: &str = "Cmd; bg ends with call, tmux keeps one. openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent>; openmax --check.";
+pub(crate) const BASH_DESCRIPTION: &str = "Cmd 60..600s; bg ends with call, tmux keeps one. openmax --spec <tools|skills|prompts|hooks|permissions|providers|memory|stdio|mcp|subagent>; openmax --check.";
 
 /// Set when the loaded settings turn `image_input` on: the read_file entry
 /// of every tools array built after says it shows images. Off, the array is
 /// exactly `tool_schemas()`.
 pub static IMAGE_INPUT: AtomicBool = AtomicBool::new(false);
-pub(crate) const READ_FILE_DESCRIPTION: &str = "Read 1-based; ranges, files[].";
-pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "Read 1-based; ranges, files[]. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
+pub(crate) const READ_FILE_DESCRIPTION: &str = "1-based";
+pub(crate) const READ_FILE_IMAGE_DESCRIPTION: &str = "1-based. An image file (PNG, JPEG, GIF, WebP) is shown to you as an image.";
 
 /// Keys included in the compact approval card detail preview.
 pub(crate) const APPROVAL_DETAIL_KEYS: &[&str] = &[
@@ -444,18 +445,22 @@ pub fn tool_schemas() -> &'static Value {
             if !req.is_empty() { params["required"] = json!(req); }
             json!({"type": "function", "function": {"name": name, "description": desc, "parameters": params}})
         };
-        let mut ed_item = obj(json!({"old_string": s(), "new_string": s(), "replace_all": b()}));
+        let fl_ed_item = obj(json!({"old_string": s(), "new_string": s()}));
+        let mut ed_item = fl_ed_item.clone();
         ed_item["required"] = json!(["old_string", "new_string"]);
-        let fl_item = obj(json!({"path": s(), "old_string": s(), "new_string": s(), "edits": arr(json!({"type": "object"}))}));
-        let rf_item = obj(json!({"path": s(), "offset": i(), "limit": i()}));
+        let fl_item = obj(json!({"path": s(), "edits": arr(fl_ed_item), "content": s()}));
+        let rf_item = obj(json!({"path": s(), "offset": i(), "limit": i(), "ranges": arr(arr(i()))}));
         Value::Array(vec![
-            t("list_dir", "Ls.", json!({"path": s()}), &["path"]),
+            t("list_dir", "Ls", json!({"path": s()}), &["path"]),
             t("read_file", READ_FILE_DESCRIPTION, json!({"path": s(), "offset": i(), "limit": i(), "ranges": arr(arr(i())), "files": arr(rf_item)}), &[]),
-            t("write_file", "prefer edit_file.", json!({"path": s(), "content": s(), "verify": s()}), &["path", "content"]),
-            t("edit_file", "Edit; files[], verify.", json!({"path": s(), "old_string": s(), "new_string": s(), "edits": arr(ed_item), "files": arr(fl_item), "verify": s()}), &[]),
+            t("write_file", "prefer edit_file", json!({"path": s(), "content": s()}), &["path", "content"]),
+            t("edit_file", "Edit; files[], verify.", json!({
+                "path": s(), "old_string": s(), "new_string": s(), "edits": arr(ed_item), "files": arr(fl_item),
+                "verify": {"type": "string", "description": "shell cmd after edit"},
+            }), &[]),
             t("glob", "newest first", json!({"pattern": s()}), &["pattern"]),
-            t("grep", "Regex (a|b).", json!({"pattern": s(), "path": s(), "glob": s(), "context": i(), "files_only": b()}), &["pattern"]),
-            t("bash", BASH_DESCRIPTION, json!({"command": s(), "timeout_secs": {"type": "integer", "description": format!("{BASH_DEFAULT_TIMEOUT_SECS}..{BASH_MAX_TIMEOUT_SECS}")}}), &[]),
+            t("grep", "Regex", json!({"pattern": s(), "path": s(), "glob": s(), "context": i(), "files_only": b()}), &["pattern"]),
+            t("bash", BASH_DESCRIPTION, json!({"command": s(), "timeout_secs": i()}), &[]),
         ])
     })
 }
@@ -588,8 +593,8 @@ pub(crate) const UNCHANGED_READ_PREFIX: &str = "[unchanged: ";
 const READ_CACHE_NARROW_LINES: usize = 60;
 const READ_CACHE_OVERLAP_COLLAPSE_MIN: usize = 20;
 const READ_CACHE_OVERLAP_CONTEXT: usize = 3;
-const READ_CACHE_DIFF_CONTEXT: usize = 12;
-const READ_CACHE_DIFF_COLLAPSE_MIN: usize = 25;
+const READ_CACHE_DIFF_CONTEXT: usize = 5;
+const READ_CACHE_DIFF_COLLAPSE_MIN: usize = 12;
 const MAX_READ_CACHE_TEXT_BYTES: usize = 8 * 1024 * 1024;
 type PostEditBase = (Vec<String>, Vec<(usize, usize)>);
 type PostEditBaseRef<'a> = (&'a [String], &'a [(usize, usize)]);
@@ -597,6 +602,9 @@ type PostEditBaseRef<'a> = (&'a [String], &'a [(usize, usize)]);
 struct CachedFile {
     sha256: Option<[u8; 32]>,
     in_context: bool,
+    from_edit: bool,
+    edited: bool,
+    last_access_seq: u64,
     shown_line_intervals: Vec<(usize, usize)>,
     lines: Vec<String>,
     outline_spans: Vec<SymbolSpan>,
@@ -642,7 +650,7 @@ fn read_output_trailer(output: &str) -> Option<&str> {
 }
 fn collapse_unchanged_overlap(lines: &[String], shown: &[(usize, usize)], start: usize, end: usize, trailer: Option<&str>) -> Option<String> {
     let span_len = end.saturating_sub(start).saturating_add(1);
-    if span_len <= READ_CACHE_NARROW_LINES || end > lines.len() || overlap_lines(shown, start, end).saturating_mul(2) < span_len {
+    if start == 0 || end < start || end > lines.len() || overlap_lines(shown, start, end).saturating_mul(2) < span_len {
         return None;
     }
     let unseen: Vec<bool> = (start..=end).map(|ln| !intervals_contain(shown, ln)).collect();
@@ -680,7 +688,7 @@ fn collapse_post_edit_diff(
     trailer: Option<&str>,
 ) -> Option<String> {
     let span_len = end.saturating_sub(start).saturating_add(1);
-    if span_len <= READ_CACHE_NARROW_LINES || end > new_lines.len() || bases.is_empty() {
+    if start == 0 || end < start || end > new_lines.len() || bases.is_empty() {
         return None;
     }
     let new_refs: Vec<&str> = new_lines.iter().map(String::as_str).collect();
@@ -716,9 +724,10 @@ fn collapse_post_edit_diff(
             }
         }
     }
+    if !changed.iter().any(|&c| c) { return None; }
     let slice_start = start - 1;
     let matched = (slice_start..end).filter(|&idx| matched_shown[idx]).count();
-    if matched.saturating_mul(100) < span_len.saturating_mul(70) {
+    if matched.saturating_mul(2) < span_len {
         return None;
     }
     let mut keep = vec![false; span_len];
@@ -761,6 +770,13 @@ fn normalize_read_ranges(raw: &[(usize, usize)], total: usize) -> Vec<(usize, us
 }
 impl CachedFile {
     fn active_empty(&self) -> Option<bool> { (self.in_context && self.sha256.is_some()).then_some(self.is_empty) }
+    fn eof_tail_label(&self, tail_lines: usize) -> Option<String> {
+        if !self.hit_eof || self.is_empty || self.total_lines == 0 { return None; }
+        let start = eof_clamp_tail_start(self.total_lines, tail_lines);
+        if self.total_lines.saturating_sub(start).saturating_add(1) <= READ_CACHE_NARROW_LINES { return None; }
+        let (a, b) = covering_interval(&self.shown_line_intervals, start, self.total_lines)?;
+        Some(format!("{}, EOF at line {}", format_line_range(a, b), self.total_lines))
+    }
     fn covered_range(&self, offset: usize, req_end: usize, limit: usize) -> Option<String> {
         if self.active_empty()? { return Some("empty".into()); }
         let span = if self.hit_eof {
@@ -805,6 +821,11 @@ impl CachedFile {
         self.has_outline_symbols = outlined
             || (total_lines > default_read_lines && lines_text_bytes(&self.lines) > read_bytes && self.outline_spans.iter().any(|s| s.start > OUTLINE_HEAD_LINES));
     }
+    fn take_bases(&mut self, push_current: bool) -> Vec<PostEditBase> {
+        let mut bases = std::mem::take(&mut self.post_edit_bases);
+        if push_current { push_post_edit_base(&mut bases, std::mem::take(&mut self.lines), std::mem::take(&mut self.shown_line_intervals)); }
+        bases
+    }
     fn text_bytes(&self) -> usize {
         let base: usize = self.post_edit_bases.iter().map(|(l, iv)| {
             lines_mem_bytes(l, l.capacity()).saturating_add(iv.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()))
@@ -820,6 +841,7 @@ pub(crate) struct ReadCache {
     root_canon: PathBuf,
     default_read_lines: usize,
     read_bytes: usize,
+    seq: u64,
     entries: HashMap<PathBuf, CachedFile>,
 }
 
@@ -873,12 +895,51 @@ fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool)> {
 }
 /// Cached `read_file` outcome paired with every backing file's `(canonical_path, sha256)` stamp.
 pub(crate) type StampedReadHit = (Vec<(PathBuf, [u8; 32])>, ToolOutcome);
+fn make_mutation_snapshot(path: PathBuf, text: &str, from_write: bool) -> Option<ReadSnapshot> {
+    if text.len() as u64 > MAX_FILE_BYTES { return None; }
+    let all: Vec<&str> = text.lines().collect();
+    let total = all.len();
+    Some(ReadSnapshot {
+        path, stamp: sha256_bytes(text.as_bytes()), lines: bounded_cache_lines(&all, text.len()),
+        total_lines: total, hit_eof: true, is_empty: total == 0, from_write, ..Default::default()
+    })
+}
+
+fn shift_shown_after_edit(old: &[String], shown: &[(usize, usize)], hit_eof: bool, new: &[String]) -> Option<(Vec<(usize, usize)>, bool)> {
+    let n = new.len();
+    if n == 0 { return Some((Vec::new(), true)); }
+    if hit_eof && !old.is_empty() && covering_interval(shown, 1, old.len()).is_some() { return Some((vec![(1, n)], true)); }
+    let (orefs, nrefs): (Vec<&str>, Vec<&str>) = (old.iter().map(String::as_str).collect(), new.iter().map(String::as_str).collect());
+    let deadline = Instant::now() + DIFF_BUDGET;
+    let diff = TextDiff::configure().deadline(deadline).diff_slices(&orefs, &nrefs);
+    if Instant::now() > deadline { return None; }
+    let mut out = Vec::new();
+    for op in diff.ops() {
+        let (or, nr) = (op.old_range(), op.new_range());
+        if op.tag() == DiffTag::Equal {
+            for &(a, b) in shown {
+                let (lo, hi) = (a.saturating_sub(1).max(or.start), b.min(or.end));
+                if lo < hi { merge_interval(&mut out, nr.start + (lo - or.start) + 1, nr.start + (hi - or.start)); }
+            }
+        } else if !nr.is_empty() && shown.iter().any(|&(a, b)| a <= or.end + 1 && b >= or.start) {
+            merge_interval(&mut out, nr.start + 1, nr.end);
+        }
+    }
+    let full = covering_interval(&out, 1, n).is_some();
+    Some((out, hit_eof && full))
+}
+
 impl ReadCache {
     #[cfg(test)]
     pub(crate) fn new(root: &Path) -> Self { Self::with_caps(root, OutputCaps::default()) }
     pub(crate) fn with_caps(root: &Path, caps: OutputCaps) -> Self {
         let (root_canon, default_read_lines, read_bytes) = (crate::state::canonical_root(root), caps.default_read_lines(), caps.read_bytes());
-        Self { root: root.to_path_buf(), root_canon, default_read_lines, read_bytes, entries: HashMap::new() }
+        Self { root: root.to_path_buf(), root_canon, default_read_lines, read_bytes, seq: 0, entries: HashMap::new() }
+    }
+    fn bump_seq(&mut self) -> u64 { self.seq = self.seq.saturating_add(1); self.seq }
+    fn touch(&mut self, canon: &Path) {
+        let seq = self.bump_seq();
+        if let Some(e) = self.entries.get_mut(canon) { e.last_access_seq = seq; }
     }
     fn stub(&self, canon: &Path, range: &str) -> String {
         let rel = rel_display(&self.root_canon, canon);
@@ -889,26 +950,27 @@ impl ReadCache {
     }
     #[cfg(test)]
     pub(crate) fn clear(&mut self) { self.entries.clear(); }
-    /// Preserve SHA-256 hashes and structural outlines while clearing `in_context` coverage.
+    /// Preserve SHA-256 hashes, recency, edited flag, and structural outlines while clearing `in_context` coverage.
     pub(crate) fn mark_epoch_archived(&mut self) {
         for e in self.entries.values_mut() {
             *e = CachedFile {
                 sha256: e.sha256, lines: std::mem::take(&mut e.lines), outline_spans: std::mem::take(&mut e.outline_spans),
-                total_lines: e.total_lines, is_empty: e.is_empty, has_outline_symbols: e.has_outline_symbols, ..Default::default()
+                total_lines: e.total_lines, is_empty: e.is_empty, has_outline_symbols: e.has_outline_symbols,
+                edited: e.edited, last_access_seq: e.last_access_seq, ..Default::default()
             };
         }
     }
 
-    /// Compact summary of read/touched files with `[rev:xxxx]` and key structural spans, bounded by `max_bytes`.
+    /// Compact summary of read/touched files prioritized by `(edited desc, recency desc, path asc)`, bounded by `max_bytes`.
     pub(crate) fn outlines_summary(&self, max_bytes: usize) -> String {
         if max_bytes == 0 || self.entries.is_empty() { return String::new(); }
         let mut rows: Vec<_> = self.entries.iter().map(|(p, e)| (rel_display(&self.root_canon, p), e)).collect();
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.sort_by(|a, b| (b.1.edited, b.1.last_access_seq).cmp(&(a.1.edited, a.1.last_access_seq)).then_with(|| a.0.cmp(&b.0)));
         let mut out = String::new();
         for (rel, entry) in rows {
             let rev = entry.sha256.map_or_else(|| "[edited]".into(), |s| format!("[rev:{}]", rev_tag(&s)));
             let len_tag = if entry.total_lines > 0 { format!(" ({}L)", entry.total_lines) } else { String::new() };
-            let syms: Vec<String> = entry.outline_spans.iter().take(8).map(|s| {
+            let syms: Vec<String> = entry.outline_spans.iter().take(4).map(|s| {
                 let span = if s.end > s.start { format!("L{}-{}", s.start, s.end) } else { format!("L{}", s.start) };
                 format!("{} [{span}]", truncate(&s.header, 48))
             }).collect();
@@ -923,10 +985,43 @@ impl ReadCache {
         out
     }
     fn mark_edited(&mut self, canon: &Path) {
-        let Some(entry) = self.entries.get_mut(canon) else { return };
-        let mut bases = std::mem::take(&mut entry.post_edit_bases);
-        push_post_edit_base(&mut bases, std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals));
-        *entry = CachedFile { outline_spans: std::mem::take(&mut entry.outline_spans), post_edit_bases: bases, ..Default::default() };
+        let seq = self.bump_seq();
+        let disk = open_regular(canon).ok().filter(|(_, m)| m.len() <= MAX_FILE_BYTES).and_then(|(f, _)| read_all(f).ok());
+        let entry = self.entries.entry(canon.to_path_buf()).or_default();
+        let bases = entry.take_bases(true);
+        let (outline_spans, total_lines, is_empty) = disk.as_deref().map_or_else(
+            || (std::mem::take(&mut entry.outline_spans), entry.total_lines, entry.is_empty),
+            |t| { let ls: Vec<&str> = t.lines().collect(); (scan_structural_symbols(&ls), ls.len(), ls.is_empty()) },
+        );
+        *entry = CachedFile { outline_spans, total_lines, is_empty, post_edit_bases: bases, edited: true, last_access_seq: seq, ..Default::default() };
+    }
+    fn apply_mutation_snapshot(&mut self, snap: ReadSnapshot) {
+        let (seq, canon) = (self.bump_seq(), snap.path.canonicalize().unwrap_or(snap.path));
+        let entry = self.entries.entry(canon.clone()).or_default();
+        let (old_ctx, old_eof, old_empty) = (entry.in_context, entry.hit_eof, entry.is_empty);
+        let (mut bases, old_lines, old_shown) = if snap.from_write {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (std::mem::take(&mut entry.post_edit_bases), std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals))
+        };
+        let shifted = if snap.from_write {
+            Some((if snap.is_empty { Vec::new() } else { vec![(1, snap.total_lines)] }, true))
+        } else {
+            let can = old_ctx && (!old_lines.is_empty() || old_empty) && (snap.is_empty || !snap.lines.is_empty());
+            let res = can.then(|| shift_shown_after_edit(&old_lines, &old_shown, old_eof, &snap.lines)).flatten();
+            push_post_edit_base(&mut bases, old_lines, old_shown);
+            res
+        };
+        *entry = CachedFile { edited: true, last_access_seq: seq, total_lines: snap.total_lines, is_empty: snap.is_empty, post_edit_bases: bases, ..Default::default() };
+        if let Some((shown, hit_eof)) = shifted {
+            (entry.sha256, entry.in_context, entry.from_edit, entry.shown_line_intervals, entry.hit_eof) = (Some(snap.stamp), true, !snap.from_write, shown, hit_eof);
+            entry.set_lines(snap.lines);
+            entry.update_has_outline(false, snap.total_lines, self.default_read_lines, self.read_bytes);
+        } else {
+            let refs: Vec<&str> = snap.lines.iter().map(String::as_str).collect();
+            entry.outline_spans = scan_structural_symbols(&refs);
+        }
+        self.enforce_memory_cap(&canon);
     }
     fn enforce_memory_cap(&mut self, keep_path: &Path) {
         let mut total: usize = self.entries.values().map(CachedFile::text_bytes).sum();
@@ -951,15 +1046,17 @@ impl ReadCache {
         let range = if !args["ranges"].is_null() {
             let ranges = parse_read_ranges(args).ok()??;
             if ranges.iter().map(|&(s, e)| e.saturating_sub(s).saturating_add(1)).sum::<usize>() <= READ_CACHE_NARROW_LINES { return None; }
-            entry.covered_ranges(&ranges)?
+            entry.covered_ranges(&ranges).or_else(|| normalize_read_ranges(&ranges, entry.total_lines).is_empty().then(|| entry.eof_tail_label(EOF_CLAMP_TAIL_LINES)).flatten())?
         } else {
             let (offset_arg, limit_arg) = (arg(args, "offset", Value::as_u64), arg(args, "limit", Value::as_u64));
             if offset_arg.is_none() && limit_arg.is_none() {
+                if entry.from_edit && entry.total_lines <= READ_CACHE_NARROW_LINES { return None; }
                 entry.covered_unranged(self.default_read_lines)?
             } else {
                 let (offset, limit) = (offset_arg.unwrap_or(1).max(1) as usize, read_line_limit(args, self.default_read_lines));
                 if limit <= READ_CACHE_NARROW_LINES { return None; }
-                entry.covered_range(offset, offset.saturating_add(limit).saturating_sub(1), limit)?
+                entry.covered_range(offset, offset.saturating_add(limit).saturating_sub(1), limit)
+                    .or_else(|| (offset > entry.total_lines).then(|| entry.eof_tail_label(limit_arg.filter(|&l| l > 0).map_or(EOF_CLAMP_TAIL_LINES, |_| limit))).flatten())?
             }
         };
         if file_fingerprint(&canon)? != expected_stamp { return None; }
@@ -1015,23 +1112,22 @@ impl ReadCache {
         if file_matches_stamp(&snap.path, snap.stamp) { self.apply_read_snapshot(snap); } else { self.entries.remove(&snap.path); }
     }
     fn apply_read_snapshot(&mut self, snap: ReadSnapshot) {
-        let (canon, stamp) = (snap.path, snap.stamp);
+        let (seq, canon, stamp) = (self.bump_seq(), snap.path, snap.stamp);
         let (start_line, end_line) = snap.shown_spans.first().copied().unwrap_or((1, 0));
         let limit = snap.req_window.map_or(self.default_read_lines, |(_, l)| l);
         let entry = self.entries.entry(canon.clone()).or_default();
         if entry.sha256 != Some(stamp) {
-            let mut bases = std::mem::take(&mut entry.post_edit_bases);
-            if entry.in_context { push_post_edit_base(&mut bases, std::mem::take(&mut entry.lines), std::mem::take(&mut entry.shown_line_intervals)); }
+            let (was_edited, mut bases) = (entry.edited, entry.take_bases(entry.in_context));
             if snap.is_empty { bases.clear(); }
             *entry = CachedFile {
-                sha256: Some(stamp), in_context: true, total_lines: snap.total_lines, is_empty: snap.is_empty,
-                hit_eof: snap.hit_eof, outlined_unranged: snap.outlined_full,
+                sha256: Some(stamp), in_context: true, edited: was_edited, last_access_seq: seq,
+                total_lines: snap.total_lines, is_empty: snap.is_empty, hit_eof: snap.hit_eof, outlined_unranged: snap.outlined_full,
                 outlined_head_end: if snap.outlined_full { end_line } else { 0 }, post_edit_bases: bases, ..Default::default()
             };
             entry.set_lines(snap.lines);
             entry.update_has_outline(snap.outlined_full, snap.total_lines, self.default_read_lines, self.read_bytes);
         } else {
-            entry.in_context = true;
+            (entry.in_context, entry.from_edit, entry.last_access_seq) = (true, false, seq);
             if entry.lines.is_empty() { entry.set_lines(snap.lines); }
             entry.total_lines = entry.total_lines.max(snap.total_lines);
             entry.hit_eof |= snap.hit_eof;
@@ -1050,13 +1146,15 @@ impl ReadCache {
     }
     fn record_grep_snapshot(&mut self, snap: ReadSnapshot) {
         if !file_matches_stamp(&snap.path, snap.stamp) { return; }
+        let seq = self.bump_seq();
         let entry = self.entries.entry(snap.path.clone()).or_default();
         if entry.sha256 != Some(snap.stamp) {
-            *entry = CachedFile { sha256: Some(snap.stamp), total_lines: snap.total_lines, is_empty: snap.is_empty, hit_eof: snap.hit_eof, ..Default::default() };
+            let was_edited = entry.edited;
+            *entry = CachedFile { sha256: Some(snap.stamp), edited: was_edited, last_access_seq: seq, total_lines: snap.total_lines, is_empty: snap.is_empty, hit_eof: snap.hit_eof, ..Default::default() };
             entry.set_lines(snap.lines);
             entry.has_outline_symbols = !entry.outline_spans.is_empty();
         }
-        entry.in_context = true;
+        (entry.in_context, entry.last_access_seq) = (true, seq);
         entry.record_shown(&snap.shown_spans, snap.byte_capped);
         self.enforce_memory_cap(&snap.path);
     }
@@ -1070,6 +1168,7 @@ impl ReadCache {
         let narrow_ranged = snap.is_ranged && snap.shown_spans.iter().map(|&(s, e)| e.saturating_sub(s) + 1).sum::<usize>() <= READ_CACHE_NARROW_LINES;
         let narrow_window = snap.is_explicit_window && limit <= READ_CACHE_NARROW_LINES;
         let mut modified = false;
+        let mut stub_hit: Option<String> = None;
         let mut try_collapse = |output: &mut String, shown_same: Option<&[(usize, usize)]>, bases: &[PostEditBaseRef<'_>]| {
             if is_eof_clamped || snap.outlined_unranged || snap.is_empty || snap.lines.is_empty() { return; }
             let collapse_one = |s, e, tr| {
@@ -1077,9 +1176,10 @@ impl ReadCache {
                     .or_else(|| collapse_post_edit_diff(bases, &snap.lines, s, e, tr))
             };
             if snap.is_ranged {
+                if narrow_ranged { return; }
                 let (mut rebuilt, mut collapsed_any) = (rev_hdr.clone(), false);
                 for &(s, e) in &snap.shown_spans {
-                    if let Some((a, b)) = shown_same.filter(|_| e.saturating_sub(s) + 1 > READ_CACHE_NARROW_LINES).and_then(|sh| covering_interval(sh, s, e)) {
+                    if let Some((a, b)) = shown_same.and_then(|sh| covering_interval(sh, s, e)) {
                         rebuilt.push_str(&format!("{UNCHANGED_READ_PREFIX}{} ({}) already in context above]\n", rel_display(&self.root_canon, &snap.path), format_line_range(a, b)));
                         collapsed_any = true;
                     } else if let Some(view) = collapse_one(s, e, None) {
@@ -1104,31 +1204,36 @@ impl ReadCache {
             if entry.sha256 == Some(snap.stamp) {
                 if entry.in_context {
                     let mk_stub = |r: &str| if snap.batch_span.is_some() { self.batch_stub(&snap.path, snap.stamp) } else { self.stub(&snap.path, r) };
-                    let use_stub = |output: &mut String, stub: String, force: bool| {
-                        let ok = force || output.len() > stub.len();
-                        if ok { *output = stub; }
-                        ok
-                    };
+                    let pick_stub = |stub: String, force: bool| (force || output.len() > stub.len()).then_some(stub);
                     let bases: Vec<_> = entry.post_edit_bases.iter().map(|(l, s)| (l.as_slice(), s.as_slice())).collect();
+                    let edit_small = entry.from_edit && snap.total_lines <= READ_CACHE_NARROW_LINES;
+                    let wide_eof = entry.hit_eof && snap.shown_spans.iter().map(|&(s, e)| e.saturating_sub(s) + 1).sum::<usize>() > READ_CACHE_NARROW_LINES;
                     if snap.is_ranged {
-                        if !narrow_ranged && !is_eof_clamped {
-                            if let Some(range) = entry.covered_ranges(&snap.shown_spans) {
-                                return use_stub(output, mk_stub(&range), snap.is_empty && range == "empty");
+                        if !narrow_ranged {
+                            if let Some(range) = (!is_eof_clamped || wide_eof).then(|| entry.covered_ranges(&snap.shown_spans)).flatten() {
+                                let label = if is_eof_clamped { format!("{range}, EOF at line {}", entry.total_lines) } else { range };
+                                stub_hit = pick_stub(mk_stub(&label), snap.is_empty && label == "empty");
+                            } else if !is_eof_clamped {
+                                try_collapse(output, Some(&entry.shown_line_intervals), &bases);
                             }
-                            try_collapse(output, Some(&entry.shown_line_intervals), &bases);
                         }
                     } else if snap.outlined_unranged {
                         if let Some(range) = entry.covered_unranged(self.default_read_lines) {
-                            return use_stub(output, mk_stub(&range), false);
+                            stub_hit = pick_stub(mk_stub(&range), false);
                         }
                     } else {
-                        if !narrow_window && !is_eof_clamped {
-                            if let Some(range) = entry.covered_range(offset, req_end, limit) {
-                                let force = entry.seen_requests.contains(&(offset, limit)) || (snap.is_empty && range == "empty");
-                                return use_stub(output, mk_stub(&range), force);
-                            }
+                        if !narrow_window && !edit_small {
+                            let hit = if !is_eof_clamped {
+                                entry.covered_range(offset, req_end, limit).map(|r| {
+                                    let f = entry.seen_requests.contains(&(offset, limit)) || (snap.is_empty && r == "empty");
+                                    (r, f)
+                                })
+                            } else if wide_eof {
+                                entry.covered_ranges(&snap.shown_spans).map(|r| (format!("{r}, EOF at line {}", entry.total_lines), false))
+                            } else { None };
+                            if let Some((label, force)) = hit { stub_hit = pick_stub(mk_stub(&label), force); }
                         }
-                        try_collapse(output, Some(&entry.shown_line_intervals), &bases);
+                        if stub_hit.is_none() { try_collapse(output, Some(&entry.shown_line_intervals), &bases); }
                     }
                 }
             } else {
@@ -1140,13 +1245,21 @@ impl ReadCache {
                 if !bases.is_empty() { try_collapse(output, None, &bases); }
             }
         }
+        if let Some(stub) = stub_hit {
+            self.touch(&snap.path);
+            *output = stub;
+            return true;
+        }
         self.apply_read_snapshot(snap);
         modified
     }
 
     pub(crate) fn observe(&mut self, name: &str, args: &Value, outcome: &mut ToolOutcome, is_mutating: bool) {
         match name {
-            "read_file" if outcome.ok && !outcome.output.starts_with(UNCHANGED_READ_PREFIX) => {
+            "read_file" if outcome.ok && outcome.output.starts_with(UNCHANGED_READ_PREFIX) => {
+                for rel in read_target_paths(args) { if let Ok(c) = resolve_read_path(&self.root, &rel) { self.touch(&c); } }
+            }
+            "read_file" if outcome.ok => {
                 if !args["files"].is_null() && outcome.output.starts_with("=== ") {
                     let mut edits = Vec::new();
                     for snap in std::mem::take(&mut outcome.read_snapshots) {
@@ -1176,13 +1289,35 @@ impl ReadCache {
             "grep" if outcome.ok => for snap in std::mem::take(&mut outcome.read_snapshots) { self.record_grep_snapshot(snap); },
             "edit_file" if !outcome.ok => {
                 for rel in edit_target_paths(args) {
-                    if let Ok(canon) = resolve_read_path(&self.root, &rel) { self.entries.remove(&canon); }
+                    if let Some(entry) = resolve_read_path(&self.root, &rel).ok().and_then(|c| self.entries.get_mut(&c)) {
+                        entry.post_edit_bases = entry.take_bases(entry.in_context);
+                        (entry.in_context, entry.from_edit, entry.sha256) = (false, false, None);
+                    }
                 }
             }
-            "edit_file" | "write_file" if outcome.ok => {
+            "write_file" | "edit_file" if outcome.ok => {
+                let mut snaps = std::mem::take(&mut outcome.read_snapshots);
+                if snaps.is_empty() && name == "write_file" {
+                    if let (Some(rel), Some(c)) = (file_path_arg(args), args["content"].as_str()) {
+                        if let Ok(canon) = resolve_read_path(&self.root, rel) {
+                            snaps.extend(make_mutation_snapshot(canon, c, true));
+                        }
+                    }
+                }
+                let mut handled = HashSet::with_capacity(snaps.len());
+                for snap in snaps {
+                    handled.insert(snap.path.clone());
+                    self.apply_mutation_snapshot(snap);
+                }
                 let paths = edit_target_paths(args);
-                if paths.is_empty() { self.entries.clear(); return; }
-                for rel in paths { if let Ok(canon) = resolve_read_path(&self.root, &rel) { self.mark_edited(&canon); } }
+                if handled.is_empty() && paths.is_empty() { self.entries.clear(); return; }
+                for rel in paths {
+                    if let Ok(canon) = resolve_read_path(&self.root, &rel) {
+                        if !handled.contains(&canon) {
+                            if canon.exists() { self.mark_edited(&canon); } else { self.entries.remove(&canon); }
+                        }
+                    }
+                }
             }
             "read_file" | "grep" | "edit_file" | "write_file" | "bash" => {}
             _ if is_mutating => self.entries.clear(),
@@ -2745,7 +2880,9 @@ fn write_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool) -
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directories: {e}"))?;
         }
         write_regular(&path, rel, content.as_bytes())?;
-        Ok(changed_file("wrote", root, &path, &old, content))
+        let mut outcome = changed_file("wrote", root, &path, &old, content);
+        if let Some(snap) = make_mutation_snapshot(path, content, true) { outcome.read_snapshots.push(snap); }
+        Ok(outcome)
     };
     inner().unwrap_or_else(ToolOutcome::err)
 }
@@ -4391,10 +4528,18 @@ fn apply_prepared_edit(root: &Path, edit: &PreparedEdit, allow_outside_root: boo
 }
 
 fn commit_prepared_edits(root: &Path, prepared: Vec<PreparedEdit>, allow_outside_root: bool) -> Result<ToolOutcome, String> {
+    let snap_for = |e: &PreparedEdit| match &e.kind {
+        PreparedKind::Write => make_mutation_snapshot(e.path.clone(), &e.new, true),
+        PreparedKind::Edit if !e.normalized_any => make_mutation_snapshot(e.path.clone(), &e.new, false),
+        PreparedKind::Move(m) if !e.normalized_any => make_mutation_snapshot(m.path.clone(), &e.new, false),
+        _ => None,
+    };
     if prepared.len() == 1 {
         let edit = &prepared[0];
         apply_prepared_edit(root, edit, allow_outside_root)?;
-        return Ok(format_prepared_edit(root, edit));
+        let mut out = format_prepared_edit(root, edit);
+        out.read_snapshots.extend(snap_for(edit));
+        return Ok(out);
     }
     let mut created_dirs: Vec<Vec<PathBuf>> = Vec::with_capacity(prepared.len());
     for (written, edit) in prepared.iter().enumerate() {
@@ -4403,11 +4548,11 @@ fn commit_prepared_edits(root: &Path, prepared: Vec<PreparedEdit>, allow_outside
             Err(e) => return Err(rollback_prepared_edits(&prepared[..written], &created_dirs, e)),
         }
     }
-
-    let (mut lines, mut combined_diff, mut total_added, mut total_removed) = (Vec::with_capacity(prepared.len()), String::new(), 0, 0);
+    let (mut lines, mut combined_diff, mut total_added, mut total_removed, mut snaps) = (Vec::with_capacity(prepared.len()), String::new(), 0, 0, Vec::with_capacity(prepared.len()));
     for edit in &prepared {
         let single = format_prepared_edit(root, edit);
         lines.push(single.output);
+        snaps.extend(snap_for(edit));
         if let Some(d) = single.diff {
             (total_added, total_removed) = (total_added + d.added, total_removed + d.removed);
             if combined_diff.len() < 40_000 {
@@ -4420,6 +4565,7 @@ fn commit_prepared_edits(root: &Path, prepared: Vec<PreparedEdit>, allow_outside
         ok: true,
         output: lines.join("\n"),
         diff: Some(DiffInfo { path: format!("{} files", prepared.len()), diff: truncate(&combined_diff, 40_000), added: total_added, removed: total_removed }),
+        read_snapshots: snaps,
         ..Default::default()
     })
 }
@@ -5233,12 +5379,13 @@ fn stream_was_truncated(stream: &execution::CapturedStream) -> bool { stream.tot
 
 const SPILL_SCAN_BYTES: u64 = 512 * 1024;
 const MAX_FAILURE_HIGHLIGHTS_BYTES: usize = 1_200;
+const MAX_FAIL_HIGHLIGHTS_BYTES: usize = 3 * 1024;
 const FAILURE_HIGHLIGHTS_HEADER: &str = "[failure highlights]\n";
 
 fn is_failure_highlight_line(trimmed: &str) -> bool {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     !trimmed.is_empty() && RE.get_or_init(|| {
-        regex::Regex::new("(?i-u)failed|error[:\\[]|--- fail:|assertionerror|traceback|exception:|panic|fatal:").unwrap()
+        regex::Regex::new("(?i-u)failed|error[:\\[]|--- fail:|assertionerror|traceback|exception:|panic|fatal:|^fail\\b|^error\\b").unwrap()
     }).is_match(trimmed)
 }
 
@@ -5505,8 +5652,8 @@ fn render_process_output_for(output: &ProcessOutput, max_bytes: usize, full_prev
         (text, hk)
     };
     let (mut text, mut head_kept) = render_streams(budget);
-    let hl_budget = (shown / 3).min(MAX_FAILURE_HIGHLIGHTS_BYTES);
-    if spill_preview && hl_budget > FAILURE_HIGHLIGHTS_HEADER.len() && !preview_is_error_saturated(&text) {
+    let hl_budget = if exit_ok { (shown / 3).min(MAX_FAILURE_HIGHLIGHTS_BYTES) } else { (shown / 2).min(MAX_FAIL_HIGHLIGHTS_BYTES) };
+    if (spill_preview || (!exit_ok && needs_notice && output.log_path.is_some())) && hl_budget > FAILURE_HIGHLIGHTS_HEADER.len() && !preview_is_error_saturated(&text) {
         if let Some(log_text) = output.log_path.as_ref().and_then(|p| read_spill_text(p)) {
             if let Some(probe) = select_failure_highlights(&log_text, &text, "", hl_budget) {
                 let (mut shrunk, shk) = render_streams(budget.saturating_sub(probe.len()));
@@ -6783,11 +6930,15 @@ mod tests {
         assert_eq!(edits_item["required"], json!(["old_string", "new_string"]), "{edits_item}");
         assert!(edits_item["properties"].get("lines").is_none(), "edit_file.edits omits lines from schema: {edits_item}");
         let fi_props = &ef_props["files"]["items"]["properties"];
-        for k in ["path", "old_string", "new_string", "edits"] {
+        for k in ["path", "edits", "content"] {
             assert!(fi_props.get(k).is_some(), "edit_file.files.items must type {k}: {fi_props}");
         }
-        assert_eq!(fi_props["edits"]["items"]["type"].as_str(), Some("object"), "{fi_props}");
+        assert_eq!(fi_props["edits"]["items"]["properties"]["old_string"]["type"].as_str(), Some("string"), "{fi_props}");
+        assert_eq!(fi_props["edits"]["items"]["properties"]["new_string"]["type"].as_str(), Some("string"), "{fi_props}");
+        assert!(ef_props["verify"]["description"].as_str().is_some_and(|d| d.contains("shell cmd")), "{ef_props}");
         assert!(fi_props.get("rev").is_none(), "edit_file.files.items omits redundant rev from schema (runtime still accepts it): {fi_props}");
+        let rf = schemas.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
+        assert_eq!(rf["function"]["parameters"]["properties"]["files"]["items"]["properties"]["ranges"]["type"].as_str(), Some("array"));
         let gr = schemas.iter().find(|t| t["function"]["name"] == "grep").unwrap();
         assert!(gr["function"]["parameters"]["properties"].get("files_only").is_some(), "grep schema keeps files_only");
         let _ = std::fs::remove_dir_all(root);
@@ -9824,14 +9975,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Default bash uses the monotonic 6 KiB inline cap (4 KiB exit-0 spill preview,
-    /// up to 6 KiB on non-zero exit), while `OutputCaps::read_bytes()` scales to 16,384 / 32,768.
+    /// Default bash uses the monotonic 8 KiB inline cap (5 KiB exit-0 spill preview,
+    /// up to 8 KiB on non-zero exit), while `OutputCaps::read_bytes()` scales to 16,384 / 32,768.
     #[tokio::test]
-    async fn bash_spills_monotonically_at_6k_with_4k_preview_while_read_bytes_scales() {
+    async fn bash_spills_monotonically_at_8k_with_5k_preview_while_read_bytes_scales() {
         assert_eq!(MAX_OUTPUT_BYTES, 8 * 1024);
         assert_eq!(MAX_WINDOW_OUTPUT_BYTES, 10 * 1024);
-        assert_eq!(BASH_INLINE_CAP_BYTES, 6 * 1024);
-        assert_eq!(BASH_SPILL_PREVIEW_BYTES, 4 * 1024);
+        assert_eq!(BASH_INLINE_CAP_BYTES, 8 * 1024);
+        assert_eq!(BASH_SPILL_PREVIEW_BYTES, 5 * 1024);
         assert_eq!(MAX_VERIFY_OUTPUT_BYTES, 4 * 1024);
         assert_eq!(HEAD_SHARE_DIVISOR, 4);
         let default_caps = OutputCaps::from_settings(&crate::config::Settings::default(), None);
@@ -9854,7 +10005,7 @@ mod tests {
             let spill = run(BASH_INLINE_CAP_BYTES + 1, caps).await;
             let (notice, body) = spill.output.split_once('\n').unwrap();
             assert!(spill.ok && spill.process_truncated && notice.contains("bounded output log saved to "), "{}", spill.output);
-            assert!(body.len() <= BASH_SPILL_PREVIEW_BYTES && body.len() > 3_500, "got {}", body.len());
+            assert!(body.len() <= BASH_SPILL_PREVIEW_BYTES && body.len() > 4_500, "got {}", body.len());
         }
         let _ = std::fs::remove_dir_all(root);
     }
@@ -10180,11 +10331,15 @@ mod tests {
         assert!(cache.lookup("read_file", &json!({"path": "docs/wide.txt", "offset": 5, "limit": 10})).is_none(), "narrow <=60L targeted read stays verbatim");
         assert!(cache.lookup("read_file", &json!({"path": "docs/wide.txt", "offset": 20, "limit": 100})).is_none(), "shifted offset past byte cap must miss");
 
-        // 6. Edit invalidates only the edited path, leaving other paths cached.
+        // 6. Exact edit updates in-place (wide re-read hits, narrow <=60L misses), while external modification invalidates only that path.
         let mut edit_out = edit_file(&root, &json!({"path": "docs/long.txt", "old_string": "row 1\n", "new_string": "ROW 1\n"}));
         assert!(edit_out.ok);
         cache.observe("edit_file", &json!({"path": "docs/long.txt"}), &mut edit_out, true);
-        assert!(cache.lookup("read_file", &r_1_200).is_none(), "edited file invalidated");
+        assert!(cache.lookup("read_file", &r_1_200).is_some(), "in-place edit keeps wide re-read cached");
+        assert!(cache.lookup("read_file", &json!({"path": "docs/long.txt", "offset": 1, "limit": 20})).is_none(), "narrow read after edit stays verbatim");
+        let ext_long = std::fs::read_to_string(root.join("docs/long.txt")).unwrap().replace("ROW 1\n", "EXT 1\n");
+        std::fs::write(root.join("docs/long.txt"), ext_long).unwrap();
+        assert!(cache.lookup("read_file", &r_1_200).is_none(), "externally modified file invalidated");
         assert!(cache.lookup("read_file", &json!({"path": "docs/mid120.txt", "offset": 30, "limit": 91})).is_some(), "unedited file stays cached");
 
         let _ = std::fs::remove_dir_all(root);
@@ -11447,36 +11602,41 @@ mod tests {
             out_narrow.output
         );
 
-        // 3. Post-edit diff-aware re-read: edit line 100, narrow read stays verbatim, wide read returns +/-12 hunk.
+        // 3. In-place edit keeps wide re-read cached while narrow reads stay verbatim; external formatter/edit returns +/-5 hunk.
         let mut edit_out = edit_file(
             &root,
             &json!({"path": "docs/big.txt", "old_string": "line content number 100\n", "new_string": "EDITED LINE 100\n"}),
         );
         assert!(edit_out.ok);
         cache.observe("edit_file", &json!({"path": "docs/big.txt"}), &mut edit_out, true);
-        assert!(cache.lookup("read_file", &r2).is_none(), "post-edit lookup misses");
+        assert!(cache.lookup("read_file", &r2).is_some(), "in-place edit keeps wide re-read cached");
 
-        // Narrow targeted check after edit stays verbatim and preserves post_edit_base.
+        // External modification (e.g. formatter) invalidates SHA-256 while preserving post-edit base for compact +/-5 diff.
+        let formatted = std::fs::read_to_string(&path).unwrap().replace("EDITED LINE 100\n", "FORMATTED LINE 100\n");
+        std::fs::write(&path, formatted).unwrap();
+        assert!(cache.lookup("read_file", &r2).is_none(), "post-external-edit lookup misses");
+
+        // Narrow targeted check after external edit stays verbatim and preserves post_edit_base.
         let r_post_narrow = json!({"path": "docs/big.txt", "offset": 95, "limit": 15});
         let mut out_post_narrow = read_file(&root, &r_post_narrow);
         cache.observe("read_file", &r_post_narrow, &mut out_post_narrow, false);
         assert!(
-            !out_post_narrow.output.contains("unchanged") && out_post_narrow.output.contains("100 EDITED LINE 100\n"),
+            !out_post_narrow.output.contains("unchanged") && out_post_narrow.output.contains("100 FORMATTED LINE 100\n"),
             "narrow post-edit read must be verbatim: {}",
             out_post_narrow.output
         );
 
-        // Wide post-edit re-read (1..200) returns only changed hunk +/-12 lines (88..112) with unchanged stretches collapsed.
+        // Wide post-edit re-read (1..200) returns only changed hunk +/-5 lines (plus the 95..109 narrow window) with unchanged stretches collapsed.
         let mut out_diff = read_file(&root, &r2);
         cache.observe("read_file", &r2, &mut out_diff, false);
-        assert!(out_diff.output.contains("[lines 1-87 unchanged]\n"), "{}", out_diff.output);
-        assert!(out_diff.output.contains("88 line content number 088\n"), "{}", out_diff.output);
-        assert!(out_diff.output.contains("100 EDITED LINE 100\n"), "{}", out_diff.output);
-        assert!(out_diff.output.contains("112 line content number 112\n"), "{}", out_diff.output);
-        assert!(out_diff.output.contains("[lines 113-200 unchanged]\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("[lines 1-94 unchanged]\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("95 line content number 095\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("100 FORMATTED LINE 100\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("105 line content number 105\n"), "{}", out_diff.output);
+        assert!(out_diff.output.contains("[lines 110-200 unchanged]\n"), "{}", out_diff.output);
         assert!(!out_diff.output.contains("50 line content number 050\n"), "{}", out_diff.output);
 
-        // 4. Heavy rewrite (< 70% matching) falls back to verbatim output.
+        // 4. Heavy rewrite (< 50% matching) falls back to verbatim output.
         let heavy: String = (1..=250).map(|i| format!("rewritten line {i:03}\n")).collect();
         std::fs::write(&path, &heavy).unwrap();
         let mut out_heavy = read_file(&root, &r2);
@@ -11827,18 +11987,24 @@ mod tests {
         assert!(out2.output.contains("--- lines 110-120 ---\n110 row 110 body\n"), "{}", out2.output);
         assert!(!out2.output.contains("5 row 005 body\n"), "{}", out2.output);
 
-        // 4. Wide post-edit ranged re-read collapses unchanged stretches around edited line.
+        // 4. Wide post-edit ranged re-read hits in-place after exact edit, and collapses +/-5 stretches after external change.
         let r_wide = json!({"path": "src/multi.txt", "ranges": [[1, 160]]});
         let mut out_w1 = read_file(&root, &r_wide);
         cache.observe("read_file", &r_wide, &mut out_w1, false);
         let mut ed = edit_file(&root, &json!({"path": "src/multi.txt", "old_string": "row 080 body\n", "new_string": "ROW 080 EDITED\n"}));
         assert!(ed.ok);
         cache.observe("edit_file", &json!({"path": "src/multi.txt"}), &mut ed, true);
+        let mut out_inplace = read_file(&root, &r_wide);
+        cache.observe("read_file", &r_wide, &mut out_inplace, false);
+        assert!(out_inplace.output.starts_with(UNCHANGED_READ_PREFIX), "{}", out_inplace.output);
+
+        let ext = std::fs::read_to_string(root.join("src/multi.txt")).unwrap().replace("ROW 080 EDITED\n", "ROW 080 EXT\n");
+        std::fs::write(root.join("src/multi.txt"), ext).unwrap();
         let mut out_w2 = read_file(&root, &r_wide);
         cache.observe("read_file", &r_wide, &mut out_w2, false);
-        assert!(out_w2.output.contains("80 ROW 080 EDITED\n"), "{}", out_w2.output);
-        assert!(out_w2.output.contains("[lines 1-67 unchanged]\n"), "{}", out_w2.output);
-        assert!(out_w2.output.contains("[lines 93-160 unchanged]\n"), "{}", out_w2.output);
+        assert!(out_w2.output.contains("80 ROW 080 EXT\n"), "{}", out_w2.output);
+        assert!(out_w2.output.contains("[lines 1-74 unchanged]\n"), "{}", out_w2.output);
+        assert!(out_w2.output.contains("[lines 86-160 unchanged]\n"), "{}", out_w2.output);
 
         // 5. Reversed ranges still fail clearly; past-EOF ranges clamp to the tail window.
         let rev = read_file(&root, &json!({"path": "src/multi.txt", "ranges": [[20, 10]]}));
@@ -14149,48 +14315,49 @@ diff --git a/src/doc.txt b/src/doc.txt
         let path = root.join("docs/multi_edit.txt");
         let text: String = (1..=250).map(|i| format!("stable row number {i:03}\n")).collect();
         std::fs::write(&path, &text).unwrap();
+        let canon = path.canonicalize().unwrap();
         let mut cache = ReadCache::new(&root);
 
-        // 1. Read full file, then apply TWO consecutive edits without reading in between.
+        // 1. Read full file, then apply TWO consecutive edits (via mark_edited) without reading in between.
         let full = json!({"path": "docs/multi_edit.txt"});
         let mut r0 = read_file(&root, &full);
         cache.observe("read_file", &full, &mut r0, false);
 
-        let mut e1 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 040\n", "new_string": "EDITED ROW 040\n"}));
+        let e1 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 040\n", "new_string": "EDITED ROW 040\n"}));
         assert!(e1.ok);
-        cache.observe("edit_file", &json!({"path": "docs/multi_edit.txt"}), &mut e1, true);
+        cache.mark_edited(&canon);
 
-        let mut e2 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 180\n", "new_string": "EDITED ROW 180\n"}));
+        let e2 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 180\n", "new_string": "EDITED ROW 180\n"}));
         assert!(e2.ok);
-        cache.observe("edit_file", &json!({"path": "docs/multi_edit.txt"}), &mut e2, true);
+        cache.mark_edited(&canon);
 
         let mut r_after2 = read_file(&root, &full);
         cache.observe("read_file", &full, &mut r_after2, false);
-        assert!(r_after2.output.contains("[lines 1-27 unchanged]\n"), "{}", r_after2.output);
+        assert!(r_after2.output.contains("[lines 1-34 unchanged]\n"), "{}", r_after2.output);
         assert!(r_after2.output.contains("40 EDITED ROW 040\n"), "{}", r_after2.output);
-        assert!(r_after2.output.contains("[lines 53-167 unchanged]\n"), "{}", r_after2.output);
+        assert!(r_after2.output.contains("[lines 46-174 unchanged]\n"), "{}", r_after2.output);
         assert!(r_after2.output.contains("180 EDITED ROW 180\n"), "{}", r_after2.output);
-        assert!(r_after2.output.contains("[lines 193-250 unchanged]\n"), "{}", r_after2.output);
+        assert!(r_after2.output.contains("[lines 186-250 unchanged]\n"), "{}", r_after2.output);
 
-        // 2. Edit #3 -> partial wide read (lines 1..100, >60L) -> Edit #4 -> full read collapses already-seen 1..100 AND untouched 101..197!
-        let mut e3 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 060\n", "new_string": "EDITED ROW 060\n"}));
+        // 2. Edit #3 -> partial wide read (lines 1..100, >60L) -> Edit #4 -> full read collapses already-seen 1..100 AND untouched 101..204!
+        let e3 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 060\n", "new_string": "EDITED ROW 060\n"}));
         assert!(e3.ok);
-        cache.observe("edit_file", &json!({"path": "docs/multi_edit.txt"}), &mut e3, true);
+        cache.mark_edited(&canon);
 
         let partial1 = json!({"path": "docs/multi_edit.txt", "offset": 1, "limit": 100});
         let mut r_p1 = read_file(&root, &partial1);
         cache.observe("read_file", &partial1, &mut r_p1, false);
-        assert!(r_p1.output.contains("60 EDITED ROW 060\n") && r_p1.output.contains("[lines 1-47 unchanged]\n"), "{}", r_p1.output);
+        assert!(r_p1.output.contains("60 EDITED ROW 060\n") && r_p1.output.contains("[lines 1-54 unchanged]\n"), "{}", r_p1.output);
 
-        let mut e4 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 210\n", "new_string": "EDITED ROW 210\n"}));
+        let e4 = edit_file(&root, &json!({"path": "docs/multi_edit.txt", "old_string": "stable row number 210\n", "new_string": "EDITED ROW 210\n"}));
         assert!(e4.ok);
-        cache.observe("edit_file", &json!({"path": "docs/multi_edit.txt"}), &mut e4, true);
+        cache.mark_edited(&canon);
 
         let mut r_after4 = read_file(&root, &full);
         cache.observe("read_file", &full, &mut r_after4, false);
         assert!(
             r_after4.output.contains("210 EDITED ROW 210\n")
-                && r_after4.output.contains("[lines 1-197 unchanged]\n")
+                && r_after4.output.contains("[lines 1-204 unchanged]\n")
                 && !r_after4.output.contains("120 stable row number 120\n"),
             "post_edit_base must survive partial read + consecutive edit: {}",
             r_after4.output
@@ -14205,55 +14372,52 @@ diff --git a/src/doc.txt b/src/doc.txt
         let path = root.join("docs/revert_shrink.txt");
         let v0: String = (1..=250).map(|i| format!("stable row number {i:03}\n")).collect();
         std::fs::write(&path, &v0).unwrap();
+        let canon = path.canonicalize().unwrap();
         let mut cache = ReadCache::new(&root);
         let full = json!({"path": "docs/revert_shrink.txt"});
         let partial = json!({"path": "docs/revert_shrink.txt", "offset": 1, "limit": 100});
 
-        // (a) Read 250L V0 -> edit L40 V1 -> partial read 1..100 V1 -> revert L40 back to V0 -> read 1..100 MUST show L40 reverted!
+        // (a) Read 250L V0 -> edit L40 V1 (mark_edited) -> partial read 1..100 V1 -> revert L40 back to V0 -> read 1..100 MUST show L40 reverted!
         let mut r0 = read_file(&root, &full);
         cache.observe("read_file", &full, &mut r0, false);
 
-        let mut e_v1 = edit_file(&root, &json!({"path": "docs/revert_shrink.txt", "old_string": "stable row number 040\n", "new_string": "TEMP EDIT 040\n"}));
+        let e_v1 = edit_file(&root, &json!({"path": "docs/revert_shrink.txt", "old_string": "stable row number 040\n", "new_string": "TEMP EDIT 040\n"}));
         assert!(e_v1.ok);
-        cache.observe("edit_file", &json!({"path": "docs/revert_shrink.txt"}), &mut e_v1, true);
+        cache.mark_edited(&canon);
 
         let mut r_p1 = read_file(&root, &partial);
         cache.observe("read_file", &partial, &mut r_p1, false);
         assert!(r_p1.output.contains("40 TEMP EDIT 040\n"), "{}", r_p1.output);
 
-        // Revert via edit_file (mark_edited) -> read 1..100 must show L40 reverted, NEVER [lines 1-100 unchanged].
-        let mut e_rev = edit_file(&root, &json!({"path": "docs/revert_shrink.txt", "old_string": "TEMP EDIT 040\n", "new_string": "stable row number 040\n"}));
+        // Revert via mark_edited -> read 1..100 must show L40 reverted, NEVER [lines 1-100 unchanged].
+        let e_rev = edit_file(&root, &json!({"path": "docs/revert_shrink.txt", "old_string": "TEMP EDIT 040\n", "new_string": "stable row number 040\n"}));
         assert!(e_rev.ok);
-        cache.observe("edit_file", &json!({"path": "docs/revert_shrink.txt"}), &mut e_rev, true);
+        cache.mark_edited(&canon);
 
         let mut r_rev = read_file(&root, &partial);
         cache.observe("read_file", &partial, &mut r_rev, false);
         assert!(
             r_rev.output.contains("40 stable row number 040\n") && !r_rev.output.contains("[lines 1-100 unchanged]"),
-            "reverted L40 must be shown after partial read + edit_file revert: {}",
+            "reverted L40 must be shown after partial read + mark_edited revert: {}",
             r_rev.output
         );
 
-        // Also test external revert (no mark_edited): edit L40 -> partial read 1..100 -> fs::write back to V0 -> read 1..100.
+        // Also test in-place edit_file followed by external revert (no mark_edited): read 1..100 MUST show L40 reverted!
         let mut e_v2 = edit_file(&root, &json!({"path": "docs/revert_shrink.txt", "old_string": "stable row number 040\n", "new_string": "TEMP EDIT TWO 040\n"}));
         assert!(e_v2.ok);
         cache.observe("edit_file", &json!({"path": "docs/revert_shrink.txt"}), &mut e_v2, true);
-        let mut r_p2 = read_file(&root, &partial);
-        cache.observe("read_file", &partial, &mut r_p2, false);
-        assert!(r_p2.output.contains("40 TEMP EDIT TWO 040\n"), "{}", r_p2.output);
         std::fs::write(&path, &v0).unwrap();
         let mut r_ext_rev = read_file(&root, &partial);
         cache.observe("read_file", &partial, &mut r_ext_rev, false);
         assert!(
             r_ext_rev.output.contains("40 stable row number 040\n") && !r_ext_rev.output.contains("[lines 1-100 unchanged]"),
-            "reverted L40 must be shown after partial read + external revert: {}",
+            "reverted L40 must be shown after in-place edit + external revert: {}",
             r_ext_rev.output
         );
 
         // (b) Read 250L V0 -> delete 50 lines (200L V1) -> full read 1..200 clears post_edit_bases (no permanent pin).
         let mut r_full_v0 = read_file(&root, &full);
         cache.observe("read_file", &full, &mut r_full_v0, false);
-        let canon = path.canonicalize().unwrap();
         let v_shrunk: String = (1..=200).map(|i| format!("stable row number {i:03}\n")).collect();
         std::fs::write(&path, &v_shrunk).unwrap();
         cache.mark_edited(&canon);
@@ -14698,6 +14862,200 @@ class JsStyle {
         assert!(post_unbounded.output.contains("300 pub fn sym_300()"), "{}", post_unbounded.output);
         assert!(!post_unbounded.output.contains("--- outline (lines 181-300) ---"), "{}", post_unbounded.output);
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apex_v7_batch_read_ranges_and_self_documenting_schemas() {
+        let schemas = tool_schemas().as_array().unwrap();
+        let rf = schemas.iter().find(|t| t["function"]["name"] == "read_file").unwrap();
+        let rf_ranges = &rf["function"]["parameters"]["properties"]["files"]["items"]["properties"]["ranges"];
+        assert_eq!(rf_ranges["type"], "array");
+        assert_eq!(rf_ranges["items"]["type"], "array");
+        assert_eq!(rf_ranges["items"]["items"]["type"], "integer");
+        let ef = schemas.iter().find(|t| t["function"]["name"] == "edit_file").unwrap();
+        let ef_props = &ef["function"]["parameters"]["properties"];
+        assert_eq!(ef_props["verify"]["description"], "shell cmd after edit");
+        let fl_props = &ef_props["files"]["items"]["properties"];
+        assert_eq!(fl_props["content"]["type"], "string");
+        assert_eq!(fl_props["edits"]["items"]["properties"]["old_string"]["type"], "string");
+        assert_eq!(fl_props["edits"]["items"]["properties"]["new_string"]["type"], "string");
+
+        let root = temp_project();
+        let body_a: String = (1..=100).map(|i| format!("alpha line {i:03}\n")).collect();
+        let body_b: String = (1..=100).map(|i| format!("beta line {i:03}\n")).collect();
+        std::fs::write(root.join("src/a.txt"), &body_a).unwrap();
+        std::fs::write(root.join("src/b.txt"), &body_b).unwrap();
+
+        let batch = json!({
+            "files": [
+                {"path": "src/a.txt", "ranges": [[1, 3], [80, 82]]},
+                {"path": "src/b.txt", "ranges": [[10, 90]]}
+            ]
+        });
+        let mut out = read_file(&root, &batch);
+        assert!(out.ok, "{}", out.output);
+        assert!(out.output.contains("=== src/a.txt ===\n") && out.output.contains("1 alpha line 001\n") && out.output.contains("82 alpha line 082\n"), "{}", out.output);
+        assert!(!out.output.contains("40 alpha line 040\n"), "{}", out.output);
+        assert!(out.output.contains("=== src/b.txt ===\n") && out.output.contains("10 beta line 010\n") && out.output.contains("90 beta line 090\n"), "{}", out.output);
+        let mut cache = ReadCache::new(&root);
+        cache.observe("read_file", &batch, &mut out, false);
+        assert!(cache.lookup("read_file", &json!({"path": "src/b.txt", "ranges": [[15, 85]]})).is_some(), "batched ranged read must seed ReadCache");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apex_v7_read_cache_write_seed_inplace_edit_diff_eof_and_failed_edit() {
+        let root = temp_project();
+        let mut cache = ReadCache::new(&root);
+
+        // Bug 1: write_file seeds ReadCache (wide/unranged reread stubs, narrow stays verbatim, external formatter shows +/-5 diff, outline seeded).
+        let written: String = (1..=120).map(|i| if i == 10 { "pub fn new_rule() -> bool { true }\n".into() } else { format!("// line {i:03}\n") }).collect();
+        let w_args = json!({"path": "src/rule.rs", "content": written});
+        let mut w_out = write_file(&root, &w_args);
+        assert!(w_out.ok, "{}", w_out.output);
+        cache.observe("write_file", &w_args, &mut w_out, true);
+        let r_rule = json!({"path": "src/rule.rs"});
+        assert!(cache.lookup("read_file", &r_rule).is_some_and(|o| o.output.starts_with(UNCHANGED_READ_PREFIX)), "write_file must seed ReadCache");
+        assert!(cache.lookup("read_file", &json!({"path": "src/rule.rs", "offset": 1, "limit": 20})).is_none(), "narrow read after write stays verbatim");
+        assert!(cache.outlines_summary(512).contains("new_rule"), "write_file must seed outline: {}", cache.outlines_summary(512));
+        let ext_rule = std::fs::read_to_string(root.join("src/rule.rs")).unwrap().replace("// line 060\n", "// FORMATTED 060\n");
+        std::fs::write(root.join("src/rule.rs"), ext_rule).unwrap();
+        let mut r_fmt = read_file(&root, &r_rule);
+        cache.observe("read_file", &r_rule, &mut r_fmt, false);
+        assert!(r_fmt.output.contains("[lines 1-54 unchanged]\n") && r_fmt.output.contains("60 // FORMATTED 060\n") && r_fmt.output.contains("[lines 66-120 unchanged]\n"), "{}", r_fmt.output);
+
+        // Bug 2a: edit_file shifts partial shown_line_intervals in-place (read 1..100, insert 3 lines at L50 -> 1..103 covered).
+        let wide_src: String = (1..=160).map(|i| format!("wide row {i:03}\n")).collect();
+        std::fs::write(root.join("src/shift.txt"), &wide_src).unwrap();
+        let p_args = json!({"path": "src/shift.txt", "offset": 1, "limit": 100});
+        let mut p_out = read_file(&root, &p_args);
+        cache.observe("read_file", &p_args, &mut p_out, false);
+        let mut ed_shift = edit_file(&root, &json!({"path": "src/shift.txt", "old_string": "wide row 050\n", "new_string": "wide row 050a\nwide row 050b\nwide row 050c\nwide row 050d\n"}));
+        assert!(ed_shift.ok);
+        cache.observe("edit_file", &json!({"path": "src/shift.txt"}), &mut ed_shift, true);
+        assert!(cache.lookup("read_file", &p_args).is_some(), "in-place edit keeps shifted 1..100 covered");
+        let mut rest = read_file(&root, &json!({"path": "src/shift.txt"}));
+        cache.observe("read_file", &json!({"path": "src/shift.txt"}), &mut rest, false);
+        assert!(rest.output.contains("[lines 1-100 unchanged since earlier read]\n") && rest.output.contains("104 wide row 101\n"), "{}", rest.output);
+
+        // Bug 2b: small <=60L file stays verbatim once after edit_file, then caches on subsequent repeat.
+        let small_src: String = (1..=30).map(|i| format!("small {i:02}\n")).collect();
+        std::fs::write(root.join("src/small.txt"), &small_src).unwrap();
+        let s_args = json!({"path": "src/small.txt"});
+        let mut s1 = read_file(&root, &s_args);
+        cache.observe("read_file", &s_args, &mut s1, false);
+        let mut s_ed = edit_file(&root, &json!({"path": "src/small.txt", "old_string": "small 10\n", "new_string": "SMALL 10\n"}));
+        assert!(s_ed.ok);
+        cache.observe("edit_file", &json!({"path": "src/small.txt"}), &mut s_ed, true);
+        assert!(cache.lookup("read_file", &s_args).is_none(), "small <=60L edited file stays verbatim once");
+        let mut s2 = read_file(&root, &s_args);
+        cache.observe("read_file", &s_args, &mut s2, false);
+        assert!(s2.output.contains("10 SMALL 10\n") && !s2.output.starts_with(UNCHANGED_READ_PREFIX), "{}", s2.output);
+        assert!(cache.lookup("read_file", &s_args).is_some(), "second reread of small file caches");
+
+        // Bug 3: multi-range total span > 60L (3x40 = 120L) collapses + 50% match floor collapses 66% matched file.
+        let multi_src: String = (1..=180).map(|i| format!("multi line {i:03}\n")).collect();
+        std::fs::write(root.join("src/mr.txt"), &multi_src).unwrap();
+        let mr_full = json!({"path": "src/mr.txt"});
+        let mut mr1 = read_file(&root, &mr_full);
+        cache.observe("read_file", &mr_full, &mut mr1, false);
+        let mr_3x40 = json!({"path": "src/mr.txt", "ranges": [[1, 40], [60, 99], [120, 159]]});
+        assert!(cache.lookup("read_file", &mr_3x40).is_some(), "3x40=120L total multi-range must hit cache");
+        let sixty_six_pct: String = (1..=180).map(|i| if (61..=120).contains(&i) { format!("CHANGED {i:03}\n") } else { format!("multi line {i:03}\n") }).collect();
+        std::fs::write(root.join("src/mr.txt"), &sixty_six_pct).unwrap();
+        let mut mr_diff = read_file(&root, &mr_full);
+        cache.observe("read_file", &mr_full, &mut mr_diff, false);
+        assert!(mr_diff.output.contains("[lines 1-55 unchanged]\n") && mr_diff.output.contains("[lines 126-180 unchanged]\n"), "67% matched must collapse under 50% floor: {}", mr_diff.output);
+
+        // Bug 4: EOF-clamped wide tail hits [unchanged: ..., EOF at line N] while narrow limit<=60 preserves [EOF clamp:].
+        let eof_wide = json!({"path": "src/mr.txt", "offset": 500});
+        assert!(cache.lookup("read_file", &eof_wide).is_some_and(|o| o.output.starts_with(UNCHANGED_READ_PREFIX) && o.output.contains("EOF at line 180")));
+        let eof_rng = json!({"path": "src/mr.txt", "ranges": [[500, 600]]});
+        assert!(cache.lookup("read_file", &eof_rng).is_some_and(|o| o.output.starts_with(UNCHANGED_READ_PREFIX) && o.output.contains("EOF at line 180")));
+        let mut eof_obs = read_file(&root, &eof_wide);
+        cache.observe("read_file", &eof_wide, &mut eof_obs, false);
+        assert!(eof_obs.output.starts_with(UNCHANGED_READ_PREFIX) && eof_obs.output.contains("EOF at line 180"), "{}", eof_obs.output);
+        let eof_narrow = json!({"path": "src/mr.txt", "offset": 500, "limit": 20});
+        assert!(cache.lookup("read_file", &eof_narrow).is_none());
+        let mut eof_n_out = read_file(&root, &eof_narrow);
+        cache.observe("read_file", &eof_narrow, &mut eof_n_out, false);
+        assert!(eof_n_out.output.contains("[EOF clamp: requested line 500 > 180 total lines; showing lines 161-180]\n"), "{}", eof_n_out.output);
+
+        // Bug 5: failed edit_file clears in_context without dropping post_edit_bases or outline_spans; 0-diff recovery stays verbatim while disk-changed recovery collapses.
+        let mut bad_ed = edit_file(&root, &json!({"path": "src/rule.rs", "old_string": "DOES_NOT_EXIST", "new_string": "x"}));
+        assert!(!bad_ed.ok);
+        cache.observe("edit_file", &json!({"path": "src/rule.rs"}), &mut bad_ed, true);
+        assert!(cache.lookup("read_file", &r_rule).is_none(), "failed edit clears in_context");
+        assert!(cache.outlines_summary(512).contains("new_rule"), "failed edit preserves outline_spans");
+        let mut rec_same = read_file(&root, &r_rule);
+        cache.observe("read_file", &r_rule, &mut rec_same, false);
+        assert!(rec_same.output.contains("10 pub fn new_rule()") && !rec_same.output.contains("unchanged]"), "0-diff recovery must stay verbatim: {}", rec_same.output);
+        let mut bad_ed2 = edit_file(&root, &json!({"path": "src/rule.rs", "old_string": "DOES_NOT_EXIST", "new_string": "x"}));
+        cache.observe("edit_file", &json!({"path": "src/rule.rs"}), &mut bad_ed2, true);
+        let ext2 = std::fs::read_to_string(root.join("src/rule.rs")).unwrap().replace("// line 090\n", "// EXT 090\n");
+        std::fs::write(root.join("src/rule.rs"), ext2).unwrap();
+        let mut rec_diff = read_file(&root, &r_rule);
+        cache.observe("read_file", &r_rule, &mut rec_diff, false);
+        assert!(rec_diff.output.contains("[lines 1-84 unchanged]\n") && rec_diff.output.contains("90 // EXT 090\n"), "failed edit must preserve post_edit_bases: {}", rec_diff.output);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apex_v7_outlines_summary_prioritizes_edited_and_recent_over_alphabetical() {
+        let root = temp_project();
+        let mut cache = ReadCache::new(&root);
+        for i in 1..=10 {
+            let p = format!("src/a{i:02}.rs");
+            std::fs::write(root.join(&p), format!("pub fn alpha_{i:02}() {{}}\n")).unwrap();
+            let args = json!({"path": p});
+            let mut out = read_file(&root, &args);
+            cache.observe("read_file", &args, &mut out, false);
+        }
+        std::fs::write(root.join("src/z_recent.rs"), "pub fn recent_read() {}\n").unwrap();
+        let zr = json!({"path": "src/z_recent.rs"});
+        let mut zr_out = read_file(&root, &zr);
+        cache.observe("read_file", &zr, &mut zr_out, false);
+
+        std::fs::write(root.join("src/z_edited.rs"), "pub fn before_edit() {}\n").unwrap();
+        let ze = json!({"path": "src/z_edited.rs"});
+        let mut ze_r = read_file(&root, &ze);
+        cache.observe("read_file", &ze, &mut ze_r, false);
+        let mut ze_e = edit_file(&root, &json!({"path": "src/z_edited.rs", "old_string": "before_edit", "new_string": "after_edit"}));
+        assert!(ze_e.ok);
+        cache.observe("edit_file", &ze, &mut ze_e, true);
+
+        let zw_args = json!({"path": "src/z_written.rs", "content": "pub fn fresh_written() {}\n"});
+        let mut zw_out = write_file(&root, &zw_args);
+        assert!(zw_out.ok);
+        cache.observe("write_file", &zw_args, &mut zw_out, true);
+
+        // Under tight byte cap, edited/written files MUST beat alphabetically earlier stale a01..a10!
+        cache.mark_epoch_archived();
+        let summary = cache.outlines_summary(240);
+        let pos_written = summary.find("src/z_written.rs").expect(&summary);
+        let pos_edited = summary.find("src/z_edited.rs").expect(&summary);
+        let pos_recent = summary.find("src/z_recent.rs").expect(&summary);
+        assert!(pos_written < pos_edited && pos_edited < pos_recent, "expected written > edited > recent order:\n{summary}");
+        assert!(summary.contains("fresh_written") && summary.contains("after_edit"), "{summary}");
+        assert!(!summary.contains("src/a01.rs"), "stale alphabetical file must not crowd out active files:\n{summary}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn apex_v7_bash_nonzero_exit_prioritizes_failure_highlights_with_3k_budget() {
+        let root = temp_project();
+        let data = root.join("data");
+        let cmd = json!({
+            "command": "python3 -c 'print(\"ok setup line \" * 4 + \"\\n\" * 1, end=\"\"); [print(f\"noise {i:04d} \" + \"x\"*80) for i in range(120)]; [print(f\"FAILED tests/test_mod.py::test_case_{i:02d} - AssertionError: expected {i} got {i+1}\") for i in range(30)]; [print(f\"tail noise {i:04d} \" + \"y\"*80) for i in range(120)]; import sys; sys.exit(1)'"
+        });
+        let out = bash_tool(&data, &root, &cmd, OutputCaps::default(), Arc::new(CancelToken::default())).await;
+        assert!(!out.ok && out.process_truncated, "{}", out.output);
+        let (_, hl) = out.output.split_once(FAILURE_HIGHLIGHTS_HEADER).expect("non-zero spill must emit failure highlights");
+        let hl_section = hl.split("\n[stderr]\n").next().unwrap_or(hl);
+        assert!(hl_section.len() > MAX_FAILURE_HIGHLIGHTS_BYTES, "non-zero exit should exceed 1.2 KiB exit-0 highlight cap: len={}:\n{hl_section}", hl_section.len());
+        assert!(hl_section.contains("FAILED tests/test_mod.py::test_case_00") && hl_section.contains("test_case_20"), "{hl_section}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -77,8 +77,8 @@ pub fn session_prompt(project_root: &Path, registry: &Registry, agents_md_cap: u
     let mut breakdown = PromptBreakdown::default();
     let mut prompt = format!(
         "You are Open Max, an expert coding agent at {root}.\n\
-        Tools: bash (chain steps); read_file; edit_file; write_file.\n\
-        Batch reads/searches; pair edits+check; be concise, verify directly, stop without repeating file contents."
+        Tools: read_file; edit_file (files[], verify=<cmd>); write_file; bash (chain steps).\n\
+        Batch; stop without repeating file contents."
     );
     breakdown.components.push(("base rules".into(), prompt.len()));
     let mut push = |label: &str, hdr: &str, body: &str| {
