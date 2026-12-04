@@ -14083,19 +14083,9 @@ echo run >> {}
             );
             let tools = serde_json::to_string(&sent["tools"]).unwrap();
             assert!(!tools.contains("openmax --recall"), "{tools}");
-            // The background-process clause came later, and is not what this test pins.
-            let background = if cfg!(target_os = "linux") {
-                "; bg ends with call, setsid keeps one"
-            } else {
-                "; bg ends with call, tmux keeps one"
-            };
-            let tools = tools.replacen(background, "", 1);
-            let restored = tools.replacen(
-                "openmax --check.",
-                r#"openmax --check; openmax --recall \"<query>\" searches past sessions."#,
-                1,
-            );
-            assert_eq!(restored, before["tools"].as_str().unwrap());
+            // Normalize the OS-specific background tool name (setsid on Linux, tmux on macOS).
+            let tools = tools.replacen(", tmux keeps one", ", setsid keeps one", 1);
+            assert_eq!(tools, before["tools"].as_str().unwrap());
         }
     }
 
