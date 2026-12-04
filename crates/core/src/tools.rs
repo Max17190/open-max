@@ -920,45 +920,29 @@ impl ReadCache {
         }
     }
 
+    /// Lightweight metadata snapshot for off-worker disk verification during epoch fold.
+    pub(crate) fn outline_snapshot(&self) -> ReadOutlineSnapshot {
+        let mut rows: Vec<OutlineRow> = self
+            .entries
+            .iter()
+            .map(|(p, e)| OutlineRow {
+                rel: rel_display(&self.root_canon, p),
+                path: p.clone(),
+                sha: e.sha256,
+                lines: e.total_lines,
+                spans: e.outline_spans.clone(),
+                edited: e.edited,
+                seq: e.last_access_seq,
+            })
+            .collect();
+        rows.sort_by(|a, b| (b.edited, b.seq).cmp(&(a.edited, a.seq)).then_with(|| a.rel.cmp(&b.rel)));
+        ReadOutlineSnapshot { rows }
+    }
+
     /// Compact summary of live read/touched files prioritized by `(edited desc, recency desc, path asc)`, bounded by `max_bytes`.
+    #[cfg(test)]
     pub(crate) fn outlines_summary(&self, max_bytes: usize) -> String {
-        if max_bytes == 0 || self.entries.is_empty() { return String::new(); }
-        let mut rows: Vec<_> = self.entries.iter().map(|(p, e)| (rel_display(&self.root_canon, p), p.as_path(), e)).collect();
-        rows.sort_by(|a, b| (b.2.edited, b.2.last_access_seq).cmp(&(a.2.edited, a.2.last_access_seq)).then_with(|| a.0.cmp(&b.0)));
-        let mut out = String::new();
-        for (rel, path, entry) in rows {
-            let Ok((file, meta)) = open_regular(path) else { continue };
-            let (total_lines, refreshed_spans) = if meta.len() > MAX_FILE_BYTES {
-                if entry.sha256.is_some() { (0, Some(Vec::new())) } else { (entry.total_lines, None) }
-            } else if let Some(raw) = read_bounded_bytes(file, MAX_FILE_BYTES) {
-                let disk_sha = sha256_bytes(&raw);
-                if entry.sha256 == Some(disk_sha) {
-                    (entry.total_lines, None)
-                } else if let Ok(text) = std::str::from_utf8(&raw) {
-                    let ls: Vec<&str> = text.lines().collect();
-                    (ls.len(), Some(scan_structural_symbols(&ls)))
-                } else {
-                    (0, Some(Vec::new()))
-                }
-            } else {
-                (0, Some(Vec::new()))
-            };
-            let spans = refreshed_spans.as_deref().unwrap_or(&entry.outline_spans);
-            let edited_tag = if entry.edited { " [edited]" } else { "" };
-            let len_tag = if total_lines > 0 { format!(" ({total_lines}L)") } else { String::new() };
-            let syms: Vec<String> = spans.iter().take(4).map(|s| {
-                let span = if s.end > s.start { format!("L{}-{}", s.start, s.end) } else { format!("L{}", s.start) };
-                format!("{} [{span}]", truncate(&s.header, 48))
-            }).collect();
-            let mut line = if syms.is_empty() { format!("- {rel}{edited_tag}{len_tag}\n") } else { format!("- {rel}{edited_tag}{len_tag}: {}\n", syms.join(", ")) };
-            if out.len() + line.len() > max_bytes {
-                let avail = max_bytes.saturating_sub(out.len());
-                if avail >= 8 { line.truncate(floor_char_boundary(&line, avail.saturating_sub('…'.len_utf8()))); out.push_str(line.trim_end()); out.push('…'); }
-                break;
-            }
-            out.push_str(&line);
-        }
-        out
+        self.outline_snapshot().summarize(max_bytes)
     }
     fn mark_edited(&mut self, canon: &Path) {
         let seq = self.bump_seq();
@@ -1306,10 +1290,65 @@ impl ReadCache {
 /// Per-session background process tracking shared across tool calls: whether
 /// a result has already explained why background processes end with a call, and
 /// live `(pid, start_time)` entries left detached outside a process group.
+struct OutlineRow {
+    rel: String,
+    path: PathBuf,
+    sha: Option<[u8; 32]>,
+    lines: usize,
+    spans: Vec<SymbolSpan>,
+    edited: bool,
+    seq: u64,
+}
+
+pub(crate) struct ReadOutlineSnapshot {
+    rows: Vec<OutlineRow>,
+}
+
+impl ReadOutlineSnapshot {
+    pub(crate) fn summarize(self, max_bytes: usize) -> String {
+        if max_bytes == 0 || self.rows.is_empty() { return String::new(); }
+        let mut out = String::new();
+        for OutlineRow { rel, path, sha: cached_sha, lines: cached_lines, spans: cached_spans, edited, .. } in self.rows {
+            let Ok((file, meta)) = open_regular(&path) else { continue };
+            let (total_lines, refreshed_spans) = if meta.len() > MAX_FILE_BYTES {
+                if cached_sha.is_some() { (0, Some(Vec::new())) } else { (cached_lines, None) }
+            } else if let Some(raw) = read_bounded_bytes(file, MAX_FILE_BYTES) {
+                let disk_sha = sha256_bytes(&raw);
+                if cached_sha == Some(disk_sha) {
+                    (cached_lines, None)
+                } else if let Ok(text) = std::str::from_utf8(&raw) {
+                    let ls: Vec<&str> = text.lines().collect();
+                    (ls.len(), Some(scan_structural_symbols(&ls)))
+                } else {
+                    (0, Some(Vec::new()))
+                }
+            } else {
+                (0, Some(Vec::new()))
+            };
+            let spans = refreshed_spans.as_deref().unwrap_or(&cached_spans);
+            let edited_tag = if edited { " [edited]" } else { "" };
+            let len_tag = if total_lines > 0 { format!(" ({total_lines}L)") } else { String::new() };
+            let syms: Vec<String> = spans.iter().take(4).map(|s| {
+                let span = if s.end > s.start { format!("L{}-{}", s.start, s.end) } else { format!("L{}", s.start) };
+                format!("{} [{span}]", truncate(&s.header, 48))
+            }).collect();
+            let mut line = if syms.is_empty() { format!("- {rel}{edited_tag}{len_tag}\n") } else { format!("- {rel}{edited_tag}{len_tag}: {}\n", syms.join(", ")) };
+            if out.len() + line.len() > max_bytes {
+                let avail = max_bytes.saturating_sub(out.len());
+                if avail >= 8 { line.truncate(floor_char_boundary(&line, avail.saturating_sub('…'.len_utf8()))); out.push_str(line.trim_end()); out.push('…'); }
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SessionBackground {
     pub(crate) noted: AtomicBool,
     pub(crate) detached: Mutex<Vec<(u32, u64)>>,
+    pub(crate) detached_exited: AtomicBool,
 }
 
 /// Run one built-in tool as the only call of a session of its own, which no
@@ -5038,10 +5077,24 @@ async fn run_bash_process(
     idle_watch: IdleWatch,
     cancel: Arc<CancelToken>,
     background: &SessionBackground,
+    allow_dead_sleep_cap: bool,
 ) -> (Result<ProcessOutput, ProcessError>, BashRunMeta) {
     ensure_scratch_dir();
+    let had_tracked = !background.detached.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     let watched = execution::track_detached(&background.detached, &[]);
-    let capped_sleep = watched.is_empty().then(|| cap_bare_leading_sleep(command)).flatten();
+    if watched.is_empty() && had_tracked {
+        background.detached_exited.store(true, Relaxed);
+    } else if !watched.is_empty() {
+        background.detached_exited.store(false, Relaxed);
+    }
+    let capped_sleep = if allow_dead_sleep_cap && watched.is_empty() && background.detached_exited.load(Relaxed) {
+        cap_bare_leading_sleep(command)
+    } else {
+        None
+    };
+    if capped_sleep.is_some() {
+        background.detached_exited.store(false, Relaxed);
+    }
     let effective_cmd = capped_sleep.as_deref().unwrap_or(command);
     let request = ProcessRequest {
         program: bash_shell().into(), args: vec!["-c".into(), RUN_COMMAND.into()], cwd: root.to_path_buf(), stdin: StdinMode::Null,
@@ -5064,12 +5117,18 @@ async fn run_bash_process(
         if !output.detached_pids.is_empty() || output.woke_sleep.is_some() {
             execution::track_detached(&background.detached, &output.detached_pids);
         }
+        if !output.detached_pids.is_empty() {
+            background.detached_exited.store(false, Relaxed);
+        } else if output.woke_sleep.is_some() {
+            background.detached_exited.store(true, Relaxed);
+        }
         if setsid_started
             && output.detached_pids.is_empty()
             && output.left_running.as_ref().is_none_or(|l| l.detached.is_empty())
             && matches!(&output.termination, Termination::Exited(s) if s.success() || (setsid_uncond && s.code() != Some(127)))
         {
             detached_exited_early = true;
+            background.detached_exited.store(true, Relaxed);
         }
     }
     let oom_delta = oom_kills()
@@ -5181,7 +5240,7 @@ async fn append_verify_outcome(
     let verify_cap = caps.command_bytes.min(MAX_VERIFY_OUTPUT_BYTES);
     let (result, meta) = run_bash_process(
         data_dir, root, verify_cmd, execution::timeout_secs(deadline.secs),
-        caps.command_bytes.max(verify_cap.saturating_mul(2)), caps.idle_watch, cancel, background,
+        caps.command_bytes.max(verify_cap.saturating_mul(2)), caps.idle_watch, cancel, background, false,
     ).await;
     match result {
         Err(err) => {
@@ -5207,7 +5266,7 @@ async fn run_bash(data_dir: &Path, root: &Path, args: &Value, caps: OutputCaps, 
     let full_preview = command.contains(".openmax/cmd-logs") || command.contains("/cmd-logs/") || { let s = cmd_logs.to_string_lossy(); !s.is_empty() && command.contains(s.as_ref()) };
     let cap = if caps.explicit_output_bytes.is_some() || command.contains("openmax --spec") { caps.command_bytes } else { caps.command_bytes.min(BASH_INLINE_CAP_BYTES) };
     let (result, meta) = run_bash_process(
-        data_dir, root, command, execution::timeout_secs(deadline.secs), cap, caps.idle_watch, cancel, background,
+        data_dir, root, command, execution::timeout_secs(deadline.secs), cap, caps.idle_watch, cancel, background, true,
     ).await;
     match result {
         Err(err) => ToolOutcome::err(format!("{}{}", process_error_text(err), oom_note_suffix(meta.oom_delta))),
@@ -13554,6 +13613,15 @@ class JsStyle {
             "{}",
             dead_sleep.output
         );
+
+        // 3. Without any exited detached process, an ordinary sleep wait is NOT shortened early.
+        let fresh_bg = SessionBackground::default();
+        let legit = execute_in_session(
+            "bash",
+            &json!({"command": "sleep 35", "timeout_secs": 1}),
+            &data, &root, OutputCaps::default(), cancel.clone(), &fresh_bg,
+        ).await;
+        assert!(!legit.output.contains(STOPPED_DEAD_SLEEP_NOTE), "legitimate sleep must not be shortened: {}", legit.output);
 
         let _ = std::fs::remove_dir_all(root);
     }

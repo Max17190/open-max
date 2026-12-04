@@ -699,15 +699,17 @@ impl EpochController {
         forced: Opt<String>,
         ms: &mut Vec<Msg>,
         sp: &mut RequestSpend,
-        ro: &str,
+        read_cache: &crate::tools::ReadCache,
     ) -> Res<(usize, usize)> {
         let is_f = forced.is_some();
         let (trig, keep, fold) = self.plan(ep, s, b, st, ctx.factor, r, ed, is_f, ms, ctx.estimate);
         let before = is_f.then(|| st + sum_tok(ms, ctx.estimate));
         let rc = CompactionCtx { keep, waited: self.soft_spent.is_some(), ..*ctx };
         let res = if fold {
+            let snap = read_cache.outline_snapshot();
+            let ro = tokio::task::spawn_blocking(move || snap.summarize(3_200)).await.unwrap_or_default();
             let sp_opt = self.semantic_handoff.then_some(sp);
-            fold_core(&rc, ms, st, self.next_epoch_num(ms), ro, sp_opt, None).await
+            fold_core(&rc, ms, st, self.next_epoch_num(ms), &ro, sp_opt, None).await
         } else {
             compact_messages(&rc, ms, trig, b, st, is_f, sp).await
         };

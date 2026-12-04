@@ -900,7 +900,6 @@ async fn run_loop(
             keep: 0,
             waited: false,
         };
-        let read_outlines = read_cache.outlines_summary(3_200);
         epoch.verified_clean = closing.is_clean_verified();
         let (dropped, used) = match epoch
             .step(
@@ -914,7 +913,7 @@ async fn run_loop(
                 size_steps.cut.take(),
                 guard.messages(),
                 &mut spend,
-                &read_outlines,
+                &read_cache,
             )
             .await
         {

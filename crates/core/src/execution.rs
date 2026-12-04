@@ -454,6 +454,7 @@ fn extract_spam_sample(chunk: &[u8]) -> String {
 struct SpamWatchState {
     ring: std::collections::VecDeque<(u64, u64)>,
     last_chunk_at: Duration,
+    streak_started: Option<Duration>,
     repeated_bytes: u64,
     fired: Option<(Duration, u64, String)>,
 }
@@ -463,22 +464,36 @@ struct SpamWatch {
     min_bytes: u64,
     min_elapsed: Duration,
     gap_reset: Duration,
+    disabled: bool,
     triggered: AtomicBool,
     state: Mutex<SpamWatchState>,
     notify: tokio::sync::Notify,
 }
 
 impl SpamWatch {
+    #[cfg(test)]
     fn new(started: tokio::time::Instant, min_bytes: u64, min_elapsed: Duration, gap_reset: Duration) -> Self {
+        Self::with_disabled(started, min_bytes, min_elapsed, gap_reset, false)
+    }
+
+    fn with_disabled(
+        started: tokio::time::Instant,
+        min_bytes: u64,
+        min_elapsed: Duration,
+        gap_reset: Duration,
+        disabled: bool,
+    ) -> Self {
         Self {
             started,
             min_bytes,
             min_elapsed,
             gap_reset,
+            disabled,
             triggered: AtomicBool::new(false),
             state: Mutex::new(SpamWatchState {
                 ring: std::collections::VecDeque::with_capacity(SPAM_WINDOW_CHUNKS),
                 last_chunk_at: Duration::ZERO,
+                streak_started: None,
                 repeated_bytes: 0,
                 fired: None,
             }),
@@ -487,7 +502,7 @@ impl SpamWatch {
     }
 
     fn observe_chunk(&self, chunk: &[u8]) {
-        if self.triggered.load(Ordering::Relaxed) {
+        if self.disabled || self.triggered.load(Ordering::Relaxed) {
             return;
         }
         let elapsed = self.started.elapsed();
@@ -499,6 +514,7 @@ impl SpamWatch {
         if !s.ring.is_empty() && elapsed.saturating_sub(s.last_chunk_at) > self.gap_reset {
             s.ring.clear();
             s.repeated_bytes = 0;
+            s.streak_started = None;
         }
         s.last_chunk_at = elapsed;
         if s.ring.len() == SPAM_WINDOW_CHUNKS {
@@ -525,13 +541,14 @@ impl SpamWatch {
             false
         };
         if repetitive {
+            let streak_start = *s.streak_started.get_or_insert(elapsed);
             let add = if s.repeated_bytes == 0 {
                 (SPAM_WINDOW_CHUNKS * SPAM_CHUNK_BYTES) as u64
             } else {
                 SPAM_CHUNK_BYTES as u64
             };
             s.repeated_bytes = s.repeated_bytes.saturating_add(add);
-            if s.repeated_bytes >= self.min_bytes && elapsed >= self.min_elapsed {
+            if s.repeated_bytes >= self.min_bytes && elapsed.saturating_sub(streak_start) >= self.min_elapsed {
                 s.fired = Some((elapsed, s.repeated_bytes, extract_spam_sample(chunk)));
                 self.triggered.store(true, Ordering::Release);
                 drop(s);
@@ -539,6 +556,7 @@ impl SpamWatch {
             }
         } else {
             s.repeated_bytes = 0;
+            s.streak_started = None;
         }
     }
 
@@ -796,7 +814,15 @@ pub(crate) async fn run_process_watching(
     let stdout = child.stdout.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stdout pipe unavailable")))?;
     let stderr = child.stderr.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stderr pipe unavailable")))?;
     let (drain_stop, output_bytes, last_output_ms, progress) = (Arc::new(CancelToken::default()), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), progress.map(Arc::new));
-    let spam_watch = Arc::new(SpamWatch::new(started, SPAM_MIN_BYTES, timeout_secs(SPAM_MIN_ELAPSED_SECS), timeout_secs(SPAM_GAP_RESET_SECS)));
+    let spam_disabled = std::env::var("OPENMAX_DISABLE_SPAM_WATCH")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let spam_watch = Arc::new(SpamWatch::with_disabled(
+        started,
+        SPAM_MIN_BYTES,
+        timeout_secs(SPAM_MIN_ELAPSED_SECS),
+        timeout_secs(SPAM_GAP_RESET_SECS),
+        spam_disabled,
+    ));
     let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone(), Some(output_bytes.clone()), Some((started, last_output_ms.clone())), Some(spam_watch.clone())));
     let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress, Some(output_bytes.clone()), Some((started, last_output_ms.clone())), Some(spam_watch.clone())));
     let stdin_task = match request.stdin {
@@ -4599,19 +4625,36 @@ mod tests {
         assert!(matches!(uniq.termination, Termination::Exited(s) if s.success()));
         assert!(uniq.stdout.total_bytes >= SPAM_MIN_BYTES, "unique bytes={}", uniq.stdout.total_bytes);
 
-        // 3. Newline-free periodic spam (period 3) triggers SpamWatch, while quiet gap resets window.
-        let w = Arc::new(SpamWatch::new(
+        // 3. Brief repeated-output burst after 20s of compute must NOT trigger SpamWatch (streak duration < min_elapsed),
+        //    whereas a sustained period-3 repetitive streak exceeding min_elapsed DOES trigger it.
+        let burst = Arc::new(SpamWatch::new(
             tokio::time::Instant::now() - Duration::from_secs(20),
             64 * 1024,
             Duration::from_secs(15),
             Duration::from_secs(5),
         ));
-        let mut chunker = SpamChunker::new(w.clone());
+        let mut burst_chunker = SpamChunker::new(burst.clone());
         let pat = b"abc".repeat(400);
         for _ in 0..80 {
+            burst_chunker.push(&pat);
+        }
+        assert!(burst.info().is_none(), "brief burst after long compute must not trigger spam watchdog");
+
+        let sustained = Arc::new(SpamWatch::new(
+            tokio::time::Instant::now(),
+            64 * 1024,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        ));
+        let mut chunker = SpamChunker::new(sustained.clone());
+        for _ in 0..40 {
             chunker.push(&pat);
         }
-        assert!(w.info().is_some(), "newline-free period-3 spam must trigger");
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        for _ in 0..40 {
+            chunker.push(&pat);
+        }
+        assert!(sustained.info().is_some(), "sustained newline-free period-3 spam must trigger");
 
         let _ = std::fs::remove_dir_all(dir);
     }
