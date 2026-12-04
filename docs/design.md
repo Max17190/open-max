@@ -38,7 +38,7 @@ Zero prompt cost when unused; project files override global files on name collis
 
 | Surface | Path | Role |
 | --- | --- | --- |
-| **Tools** | `.openmax/tools/*.toml` | Schema-described native processes (JSON args on stdin, stdout result) |
+| **Tools** | `.openmax/tools/*.{toml,json}` | Schema-described native processes (JSON args on stdin, stdout result; `.toml` > `.json`) |
 | **Skills** | `.agents/skills/*/SKILL.md` | On-demand workflow packages (only `name` + `description` enter prompt) |
 | **Prompt templates** | `.agents/prompts/*.md` | User-invoked slash commands (`/<stem>`); never frozen |
 | **Hooks** | `.openmax/hooks/*.toml` | Lifecycle process gates (`pre_tool_use`, `user_prompt_submit`, blocking `turn_end`) and observers |

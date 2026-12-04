@@ -206,7 +206,7 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
             let id = path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
             let status = match read_and_parse(&path, hooks::parse_hook_source) {
                 Ok((text, h)) => {
-                    if let Some(r) = h.tool_filter.as_deref().and_then(|f| unknown_tool_reason(f, &known_tools, &path, project_root, "this hook never runs")) {
+                    if let Some(r) = h.tool_filter.as_deref().and_then(|f| unknown_tool_reason(f, &known_tools, &path, project_root, "this hook never runs", false)) {
                         hook_extras.push(Finding::warn("hook", path.clone(), r));
                     }
                     let max_t = hooks::max_timeout_secs(h.event, h.blocking);
@@ -254,9 +254,11 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
         let Some(result) = permissions::check_file_for_mode(&path, data_dir, mode) else { continue };
         match result {
             Ok((rule_tools, ignored_verdict)) => {
-                for (i, tool) in rule_tools.iter().enumerate() {
-                    if let Some(r) = unknown_tool_reason(tool, &known_tools, &path, project_root, &format!("rule {} never matches", i + 1)) {
-                        findings.push(Finding::warn("permissions", path.clone(), r));
+                for (i, tools) in rule_tools.iter().enumerate() {
+                    for tool in tools {
+                        if let Some(r) = unknown_tool_reason(tool, &known_tools, &path, project_root, &format!("rule {} never matches", i + 1), true) {
+                            findings.push(Finding::warn("permissions", path.clone(), r));
+                        }
                     }
                 }
                 let ignored = match ignored_verdict {
@@ -522,8 +524,8 @@ fn hygiene_findings(project_root: &Path, data_dir: &Path, tools: &[(String, Path
     }
     findings
 }
-fn unknown_tool_reason(tool: &str, known: &[String], path: &Path, project_root: &Path, consequence: &str) -> Option<String> {
-    if tool == "*" || !path.starts_with(project_root) || known.iter().any(|k| k == tool) { return None; }
+fn unknown_tool_reason(tool: &str, known: &[String], path: &Path, project_root: &Path, consequence: &str, allow_wildcard: bool) -> Option<String> {
+    if (allow_wildcard && tool == "*") || !path.starts_with(project_root) || known.iter().any(|k| k == tool) { return None; }
     let hint = known.iter().find(|k| near(k, tool)).map_or(String::new(), |k| format!(", did you mean '{k}'"));
     Some(format!("no tool named '{tool}' exists in this project, so {consequence}{hint}"))
 }
@@ -978,12 +980,19 @@ mod tests {
         );
         write(
             root.join(".openmax/permissions.toml"),
-            "[[rules]]\neffect = \"allow\"\ntools = [\"*\", \"hello\"]\n",
+            "[[rules]]\neffect = \"allow\"\ntools = [\"*\", \"hello\"]\n\n[[rules]]\neffect = \"deny\"\ntool = \"typo_tool\"\n",
+        );
+        write(
+            root.join(".openmax/hooks/star.toml"),
+            "event = \"pre_tool_use\"\ntool = \"*\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"true\"]\n",
         );
         let fs = check(root.path(), data.path());
         let msgs: Vec<String> = fs.iter().map(|f| format!("{:?}", f.status)).collect();
         assert!(!msgs.iter().any(|m| m.contains("not read;")), "json tool must not warn wrong ext: {msgs:?}");
-        assert!(!msgs.iter().any(|m| m.contains("no tool named '*'")), "wildcard must not warn unknown tool: {msgs:?}");
+        assert!(!msgs.iter().any(|m| m.contains("no tool named '*'") && m.contains("rule 1")), "wildcard in permissions must not warn: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("no tool named 'typo_tool'") && m.contains("rule 2 never matches")), "rule index must be 2, not 3: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("Ok(\"2 rules\")")), "must report true 2 rules, not 3: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("no tool named '*'") && m.contains("this hook never runs")), "wildcard in hook must warn: {msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("timeout_secs = 9999")), "clamped timeout in json tool must warn: {msgs:?}");
     }
 }

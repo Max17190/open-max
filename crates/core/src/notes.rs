@@ -755,7 +755,7 @@ pub(crate) struct ClosingState {
     asked_daemon: bool,
     asked_zero_edit: bool,
     emitted_count: u8,
-    nudge_counts: [u8; 6],
+    nudge_counts: [u8; 7],
     edited_after_bash: bool,
     pub(crate) last_bash_failed: bool,
     had_passing_bash: bool,
@@ -947,7 +947,7 @@ impl<'a> ClosingCheck<'a> {
         }
         const CAP: u8 = 3;
         let (r, s) = (self.st.executed_rounds, &mut self.st);
-        let [c0, c1, c2, c3, c4, c5] = &mut s.nudge_counts;
+        let [c0, c1, c2, c3, c4, c5, c6] = &mut s.nudge_counts;
         let f = |st: &mut u8, nx: &mut usize, (m, k), c: &mut u8| {
             let ok = *st >= m && r >= *nx && *c < CAP;
             if ok { (*st, *nx, *c) = (0, r + k, *c + 1); }
@@ -957,7 +957,7 @@ impl<'a> ClosingCheck<'a> {
             s.long_bash_nudged_cycle = Some(s.edit_cycle);
             return Some(LONG_BASH_PACE_NOTE.into());
         }
-        if f(&mut s.bash_edit_streak, &mut s.bash_edit_next, (3, 8), &mut 0) { return Some(BASH_EDIT_BYPASS_NOTE.into()); }
+        if f(&mut s.bash_edit_streak, &mut s.bash_edit_next, (3, 8), c6) { return Some(BASH_EDIT_BYPASS_NOTE.into()); }
         if f(&mut s.edit_bash_pairs, &mut s.edit_bash_next, (2, 8), c0) { return Some(EDIT_BASH_VERIFY_NOTE.into()); }
         if s.post_verify_ro >= 6 && s.converge_nudged != Some(s.edit_cycle) {
             (s.converge_nudged, s.post_verify_ro, s.single_ro_streak, s.insp_streak) = (Some(s.edit_cycle), 0, 0, 0);
@@ -1179,8 +1179,10 @@ impl<'a> ClosingCheck<'a> {
         let failed_bash = !s.mutated.is_empty() && s.last_bash_failed && !s.asked_failure;
         let spec_audit_due = !dirty && has_ws_edit && !s.last_bash_failed && !s.spec_audited && s.executed_rounds >= 5;
         let note = if unverified && (s.edited_after_bash || !failed_bash) {
+            s.unverified_asked_cycle = Some(s.edit_cycle);
             Some(UNVERIFIED_EDIT_NOTE.into())
         } else if failed_bash {
+            s.unverified_asked_cycle = Some(s.edit_cycle);
             Some(FAILING_BASH_NOTE.into())
         } else if !s.asked_daemon {
             let ds: Vec<_> = s.daemons.iter().filter(|d| proc_watch::alive_start(d.0) != Some(d.1)).map(|d| format!("{} (pid {})", d.2, d.0)).collect();
@@ -1190,7 +1192,7 @@ impl<'a> ClosingCheck<'a> {
             .or_else(|| zero_edit_due.then(|| { s.asked_zero_edit = true; ZERO_EDIT_STOP_NOTE.into() }))
             .or_else(|| spec_audit_due.then(|| { s.spec_audited = true; SPEC_AUDIT_NOTE.into() }));
         if note.is_some() {
-            (s.unverified_asked_cycle, s.asked_failure, s.asked_daemon, s.emitted_count) = (Some(s.edit_cycle), true, true, s.emitted_count.saturating_add(1));
+            (s.asked_failure, s.asked_daemon, s.emitted_count) = (true, true, s.emitted_count.saturating_add(1));
         }
         note
     }
@@ -1248,7 +1250,10 @@ pub(crate) fn round_budget_note(b: &mut OU, p: Opt<f64>, u: usize, max_iters: us
         return Some(request_budget_start_note(set, u, n));
     }
     match *b {
-        Some(budget) => request_budget_note(budget, u, n),
+        Some(budget) => request_budget_note(budget, u, n).or_else(|| {
+            let urgent = budget > max_iters && (u.saturating_mul(100) >= max_iters.saturating_mul(95) || max_iters.saturating_sub(u) <= 3);
+            urgent.then(|| iter_wrapup_note(max_iters, u, n)).flatten()
+        }),
         None => iter_wrapup_note(max_iters, u, n),
     }
 }
@@ -2074,9 +2079,23 @@ mod tests {
         assert!(n_rem3.contains("34 of 40"));
         let n_rem3_b = iter_wrapup_note(40, 37, &mut noted_small).unwrap();
         assert!(n_rem3_b.contains("3 left"));
-        // Silent when request_budget is set via round_budget_note.
-        let (mut rb, mut rn) = (Some(100), 0usize);
-        assert_eq!(round_budget_note(&mut rb, None, 37, 40, &mut rn), None);
+        // Silent when request_budget <= max_iters, but still fires 95%/rem<=3 wrap-up when request_budget > max_iters!
+        let (mut rb_in, mut rn_in) = (Some(30), 100usize);
+        assert_eq!(round_budget_note(&mut rb_in, None, 37, 40, &mut rn_in), None);
+        let (mut rb_over, mut rn_over) = (Some(100), 0usize);
+        let over_note = round_budget_note(&mut rb_over, None, 37, 40, &mut rn_over).unwrap();
+        assert!(over_note.contains("37 of 40") && over_note.contains("3 left"));
+        // BASH_EDIT_BYPASS_NOTE caps cleanly at 3 per turn.
+        let mut be = ClosingCheck::new(&dir);
+        let mut be_n = 0;
+        for _ in 0..50 {
+            be.end_round(true);
+            be.st.bash_edit_streak = 3;
+            if be.take_loop_hint().as_deref() == Some(BASH_EDIT_BYPASS_NOTE) { be_n += 1; }
+        }
+        assert_eq!(be_n, 3);
+        // Firing SPEC_AUDIT_NOTE must NOT stamp unverified_asked_cycle.
+        assert_eq!(cc2.st.unverified_asked_cycle, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

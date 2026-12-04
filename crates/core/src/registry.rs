@@ -93,11 +93,12 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
         files.sort();
         for path in files {
             path.hash(&mut h);
+            let rank = dir_index * 2 + usize::from(path.extension().is_some_and(|e| e == "toml"));
             let bytes = match std::fs::read(&path) {
                 Ok(b) => Some(b),
                 Err(e) => {
                     if e.kind() != std::io::ErrorKind::NotFound {
-                        broken_at.push((path.clone(), format!("unreadable: {e}"), dir_index, None));
+                        broken_at.push((path.clone(), format!("unreadable: {e}"), rank, None));
                     }
                     None
                 }
@@ -106,23 +107,27 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
             let Some(bytes) = bytes else { continue };
             read_paths.push((path.clone(), hash_bytes(&bytes)));
             let Ok(text) = std::str::from_utf8(&bytes) else {
-                broken_at.push((path, "not valid UTF-8".into(), dir_index, None));
+                broken_at.push((path, "not valid UTF-8".into(), rank, None));
                 continue;
             };
             match parse_tool_source(&path, text) {
-                Ok(spec) => { external_by_name.insert(spec.name.clone(), (dir_index, spec)); }
+                Ok(spec) => {
+                    if external_by_name.get(&spec.name).is_none_or(|(r, _)| rank >= *r) {
+                        external_by_name.insert(spec.name.clone(), (rank, spec));
+                    }
+                }
                 Err(reason) => {
                     let declared = manifest_str(path.extension().is_some_and(|e| e == "json"), text, "name").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                    broken_at.push((path, reason, dir_index, declared));
+                    broken_at.push((path, reason, rank, declared));
                 }
             }
         }
     }
     let (mut broken, mut broken_tools) = (Vec::new(), Vec::new());
-    for (path, mut reason, broken_dir, declared) in broken_at {
+    for (path, mut reason, broken_rank, declared) in broken_at {
         if let Some(name) = declared.or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())) {
-            if let Some(loaded_dir) = external_by_name.get(&name).map(|(d, _)| *d) {
-                if broken_dir > loaded_dir {
+            if let Some(loaded_rank) = external_by_name.get(&name).map(|(r, _)| *r) {
+                if broken_rank > loaded_rank {
                     reason.push_str(&format!("; the lower-precedence definition of '{name}' is withheld until this override is fixed or removed"));
                     external_by_name.remove(&name);
                 } else {
@@ -810,6 +815,13 @@ mod tests {
         assert!(!reg.is_mutating("greet"));
         let out = reg.execute("greet", &serde_json::json!({"who": "apex"}), &data, &proj, tools::OutputCaps::default(), no_cancel()).await;
         assert!(out.ok && out.output.contains("\"who\":\"apex\""), "{}", out.output);
+
+        // Low #10: broken .toml in same dir outranks valid .json -> withholds .json with accurate diagnostic.
+        std::fs::write(proj.join(".openmax/tools/greet.toml"), "name = \"greet\"\ndescription = \"broken override\"\n").unwrap();
+        let cap2 = capture_extensions(&data, &proj);
+        assert!(!cap2.external.iter().any(|t| t.name == "greet"), "broken .toml must withhold lower-precedence .json");
+        let b_msg = &cap2.broken.iter().find(|(p, _)| p.ends_with("greet.toml")).unwrap().1;
+        assert!(b_msg.contains("lower-precedence definition of 'greet' is withheld"), "{b_msg}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

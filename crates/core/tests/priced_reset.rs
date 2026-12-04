@@ -398,14 +398,15 @@ async fn workspace_projection_falls_back_to_edited_paths_in_non_git_workspace() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_cache_clears_archived_reads_and_preserves_fresh_tail_reads_across_epoch_fold() {
-    let big = "line of context payload for tail floor verification\n".repeat(1_200);
+    let big = "line of context payload for tail floor verification\n".repeat(1_800);
     let mut replies = vec![
         tool_reply("r_old", "read_file", json!({"path": "old_memo.txt"}), 150_000),
-        tool_reply("pad_big1", "read_file", json!({"path": "big.txt", "offset": 1, "limit": 500}), 152_000),
-        tool_reply("pad_big2", "read_file", json!({"path": "big.txt", "offset": 501, "limit": 500}), 154_000),
+        tool_reply("pad_big1", "read_file", json!({"path": "big.txt", "offset": 1, "limit": 550}), 152_000),
+        tool_reply("pad_big2", "read_file", json!({"path": "big.txt", "offset": 551, "limit": 550}), 154_000),
+        tool_reply("pad_big3", "read_file", json!({"path": "big.txt", "offset": 1101, "limit": 550}), 156_000),
     ];
-    for i in 0..4 {
-        replies.push(tool_reply(&format!("pad_{i}"), "bash", json!({"command": format!("echo pad-{i}")}), 156_000 + i * 2_000));
+    for i in 0..3 {
+        replies.push(tool_reply(&format!("pad_{i}"), "bash", json!({"command": format!("echo pad-{i}")}), 158_000 + i * 2_000));
     }
     replies.extend([
         tool_reply("r_tail", "read_file", json!({"path": "tail_memo.txt"}), 170_000),

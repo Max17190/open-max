@@ -799,7 +799,7 @@ fn read_file_key(root: &Path, args: &Value, default_lines: usize) -> Option<(Pat
     let lim = read_line_limit(args, default_lines);
     (lim > 0).then_some((canon, off, lim))
 }
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
     out
@@ -825,7 +825,7 @@ fn file_fingerprint(path: &Path) -> Option<[u8; 32]> {
     }
 }
 pub(crate) fn file_matches_stamp(path: &Path, stamp: [u8; 32]) -> bool { file_fingerprint(path) == Some(stamp) }
-fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool)> {
+pub(crate) fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool)> {
     if output == "(empty file)" { return Some((1, 0, true, false)); }
     let (mut first, mut last, mut capped, mut more) = (None, None, false, false);
     for line in output.lines() {
@@ -914,7 +914,11 @@ impl ReadCache {
     }
     pub(crate) fn mark_epoch_archived_keeping(&mut self, keep: &HashSet<PathBuf>) {
         for (p, e) in &mut self.entries {
-            if keep.contains(p) { continue; }
+            if keep.contains(p) {
+                e.post_edit_bases.clear();
+                e.seen_requests.clear();
+                continue;
+            }
             *e = CachedFile {
                 sha256: e.sha256,
                 lines: std::mem::take(&mut e.lines),
@@ -2010,6 +2014,10 @@ fn enoent_sibling_hint(root: &Path, path: &Path) -> String {
         format!(", … (+{}{} more)", entries.len().saturating_sub(20), if trunc { "+" } else { "" })
     } else { String::new() };
     format!("\nNearby entries in {label}: {}{more}", entries[..entries.len().min(20)].join(", "))
+}
+#[cfg(test)]
+pub(crate) fn read_file_for_test(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) -> ToolOutcome {
+    read_file(root, args, caps, cancel)
 }
 fn read_file(root: &Path, args: &Value, caps: OutputCaps, cancel: &CancelToken) -> ToolOutcome {
     let entries = match parse_read_file_entries(args) { Ok(e) => e, Err(e) => return ToolOutcome::err(e) };

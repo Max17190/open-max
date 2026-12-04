@@ -4,7 +4,7 @@ Extensions cost zero prompt tokens when unused. Project paths override global pa
 
 ## Tools
 
-One TOML file per tool in `.openmax/tools/<name>.toml` (project) or `~/.openmax/tools/<name>.toml` (global). Spawns `command args...` in the project root with JSON args on stdin and returns stdout. Native host process (unconfined filesystem/network) with scrubbed env (`PATH`, `HOME`, `LANG`, `TERM`) + manifest `env` allowlist + `OPENMAX_SESSION=1`, `OPENMAX_BIN`.
+One TOML or JSON file per tool in `.openmax/tools/<name>.{toml,json}` (project) or `~/.openmax/tools/<name>.{toml,json}` (global; `.toml` wins over `.json` in the same directory, project wins over global). Spawns `command args...` in the project root with JSON args on stdin and returns stdout. Native host process (unconfined filesystem/network) with scrubbed env (`PATH`, `HOME`, `LANG`, `TERM`) + manifest `env` allowlist + `OPENMAX_SESSION=1`, `OPENMAX_BIN`.
 
 | Field | Required | Contract |
 | --- | --- | --- |
@@ -108,7 +108,7 @@ Optional `.openmax/permissions.toml` (project) then `~/.openmax/permissions.toml
 # .openmax/permissions.toml
 [[rules]]
 effect = "deny"     # allow | deny | ask
-tool = "bash"       # exact tool name (unknown name warns in --check)
+tool = "bash"       # exact tool name, "*" wildcard, or tools = ["read_file", "write_file"]
 arg_regex = "rm\\s+-rf"   # optional unanchored regex
 ```
 
