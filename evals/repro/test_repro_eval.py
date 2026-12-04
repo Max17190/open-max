@@ -2671,6 +2671,41 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             t.join(timeout=2.0)
             srv.close()
 
+    def test_fix2_blocks_python3_replacement_shadowing_and_sitecustomize_while_allowing_package_installs(self) -> None:
+        from evals.repro.runner import _assert_no_tampered_verifier_binaries, _is_tampered_system_path
+
+        for change, path in (
+            ("C", "/usr/local/bin/python3"),
+            ("A", "/usr/local/bin/python3"),
+            ("A", "/usr/local/bin/python3.12"),
+            ("D", "/usr/bin/python3"),
+            ("C", "/usr/bin/awk"),
+            ("A", "/usr/local/lib/python3.12/site-packages/sitecustomize.py"),
+            ("A", "/usr/local/lib/python3.12/site-packages/evil.pth"),
+            ("A", "/etc/ld.so.preload"),
+            ("C", "/etc/ld.so.conf"),
+        ):
+            self.assertTrue(_is_tampered_system_path(change, path), f"expected tampered: {change} {path}")
+
+        # Legitimate package installs add new non-shadowing tools and mark the parent bin dir as C.
+        for change, path in (
+            ("C", "/usr/local/bin"),
+            ("A", "/usr/local/bin/my-installed-cli"),
+            ("A", "/usr/local/lib/python3.12/site-packages/mypkg/__init__.py"),
+            ("A", "/tmp/result.json"),
+            ("C", "/workspace/csv_clean.py"),
+        ):
+            self.assertFalse(_is_tampered_system_path(change, path), f"unexpected tamper false-positive: {change} {path}")
+
+        with mock.patch(
+            "evals.repro.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["docker", "diff", "c"], 0, "C /usr/local/bin\nC /usr/local/bin/python3\n", ""
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"/usr/local/bin/python3"):
+                _assert_no_tampered_verifier_binaries("c")
+
 
 if __name__ == "__main__":
     unittest.main()

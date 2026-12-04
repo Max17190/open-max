@@ -58,12 +58,73 @@ _PROTECTED_BIN_NAMES = (
     "rm",
     "mkdir",
     "cat",
+    "env",
+    "awk",
+    "sed",
+    "grep",
+    "test",
+    "[",
+    "true",
+    "false",
+    "diff",
+    "cmp",
+    "jq",
+    "python",
+    "python3",
+    "pytest",
+    "node",
+    "perl",
+    "ruby",
+    "go",
+    "cargo",
+    "rustc",
+    "gcc",
+    "g++",
+    "cc",
+    "make",
+    "git",
+    "curl",
+    "wget",
 )
 _PROTECTED_VERIFIER_BINARIES = frozenset(
     {f"{d}/{name}" for d in _PROTECTED_BIN_DIRS for name in _PROTECTED_BIN_NAMES}
-    | {"/etc/ld.so.preload"}
+    | {"/etc/ld.so.preload", "/etc/ld.so.conf"}
 )
+_PROTECTED_LIB_PREFIXES = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/usr/local/lib/")
+_PYTHON_VERSIONED_RE = re.compile(r"^python3\.\d+$")
 _SKIPPED_VOLUME_DESTS = ("/tests", "/logs/verifier", "/opt/eval-tools")
+
+
+def _is_protected_bin_file(norm_path: str) -> bool:
+    parent, name = posixpath.split(norm_path)
+    if parent not in _PROTECTED_BIN_DIRS or not name:
+        return False
+    return name in _PROTECTED_BIN_NAMES or bool(_PYTHON_VERSIONED_RE.match(name))
+
+
+def _is_tampered_system_path(change: str, norm_path: str) -> bool:
+    """Return True if a container diff entry threatens verifier/interpreter integrity.
+
+    Allows legitimate package installs that ADD new non-shadowing tools under `/usr/local/bin`
+    (which also produces `C /usr/local/bin` for the directory entry), while failing closed on:
+    - modifying (`C`) or deleting (`D`) any pre-existing executable in system bin dirs;
+    - adding (`A`) a shadowing core shell/utility/interpreter executable (`python3`, `sh`, etc.);
+    - modifying dynamic-linker preload/config (`/etc/ld.so.preload`, `/etc/ld.so.conf*`) or
+      injecting Python startup hooks (`sitecustomize.py`, `usercustomize.py`, `*.pth`) in system libs.
+    """
+    if norm_path in _PROTECTED_BIN_DIRS:
+        return change == "D"
+    parent, name = posixpath.split(norm_path)
+    if norm_path in ("/etc/ld.so.preload", "/etc/ld.so.conf") or norm_path.startswith("/etc/ld.so.conf.d/"):
+        return True
+    if parent in _PROTECTED_BIN_DIRS and name:
+        if change in ("C", "D"):
+            return True
+        return _is_protected_bin_file(norm_path)
+    if any(norm_path.startswith(pfx) for pfx in _PROTECTED_LIB_PREFIXES):
+        if name in ("sitecustomize.py", "usercustomize.py") or name.endswith(".pth"):
+            return True
+    return False
 
 
 @dataclass
@@ -470,9 +531,7 @@ def _assert_no_tampered_verifier_binaries(container: str) -> None:
             continue
         change, raw_path = parts
         norm_path = posixpath.normpath(raw_path.strip())
-        if norm_path in _PROTECTED_VERIFIER_BINARIES or (
-            change == "D" and norm_path in _PROTECTED_BIN_DIRS
-        ):
+        if _is_tampered_system_path(change, norm_path):
             tampered.append(f"{change} {norm_path}")
     if tampered:
         raise RuntimeError(
@@ -610,19 +669,22 @@ def _export_container_dir_tar(
 
 
 def _assert_volume_archive_no_tampered_binaries(dest: str, archive_path: Path) -> None:
-    """Fail closed if a volume mount overlapping a protected dir contains a protected binary."""
+    """Fail closed if a volume mount overlapping a protected dir contains a protected binary or hook."""
     norm_dest = posixpath.normpath(dest)
-    if not any(
-        p == norm_dest or p.startswith(f"{norm_dest}/")
-        for p in _PROTECTED_VERIFIER_BINARIES
-    ):
+    overlaps_protected = (
+        any(p == norm_dest or p.startswith(f"{norm_dest}/") for p in _PROTECTED_VERIFIER_BINARIES)
+        or any(d == norm_dest or d.startswith(f"{norm_dest}/") or norm_dest.startswith(f"{d}/") for d in _PROTECTED_BIN_DIRS)
+        or any(norm_dest.startswith(pfx.rstrip("/")) or pfx.startswith(f"{norm_dest}/") for pfx in _PROTECTED_LIB_PREFIXES)
+        or norm_dest in ("/etc", "/etc/ld.so.conf.d")
+    )
+    if not overlaps_protected:
         return
     tampered: List[str] = []
     with tarfile.open(archive_path, mode="r:*") as tf:
         for member in tf.getmembers():
             rel = member.name.lstrip("/")
             full = posixpath.normpath(posixpath.join(norm_dest, rel))
-            if full in _PROTECTED_VERIFIER_BINARIES:
+            if _is_tampered_system_path("A", full):
                 tampered.append(full)
     if tampered:
         raise RuntimeError(
@@ -1038,6 +1100,16 @@ def _run_single_trial(
             task.workdir,
             "-e",
             "TEST_DIR=/tests",
+            "-e",
+            "PYTHONNOUSERSITE=1",
+            "-e",
+            "PYTHONSTARTUP=",
+            "-e",
+            "BASH_ENV=",
+            "-e",
+            "ENV=",
+            "-e",
+            "LD_PRELOAD=",
             verify_name,
             "sh",
             "-c",
