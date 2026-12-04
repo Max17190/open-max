@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/tui"]
 
 [workspace.package]
-version = "2026.12.12"
+version = "2026.12.13"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -11,7 +11,7 @@ authors = ["Open Max contributors"]
 repository = "https://github.com/Max17190/open-max"
 
 [workspace.dependencies]
-open-max-core = { version = "2026.12.12", path = "crates/core" }
+open-max-core = { version = "2026.12.13", path = "crates/core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "signal", "net"] }
