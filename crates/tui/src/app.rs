@@ -1399,10 +1399,10 @@ impl App {
         let area = self.composer_draw_area;
         (
             column
-                .clamp(area.x, area.right().saturating_sub(1))
-                .saturating_sub(area.x),
-            row.clamp(area.y, area.bottom().saturating_sub(1))
-                .saturating_sub(area.y),
+                .saturating_sub(area.x)
+                .min(area.width.saturating_sub(1)),
+            row.saturating_sub(area.y)
+                .min(area.height.saturating_sub(1)),
         )
     }
 

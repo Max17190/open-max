@@ -47,7 +47,6 @@ struct Row {
     last: bool,
 }
 
-#[derive(Default)]
 pub struct Composer {
     lines: Vec<String>,
     row: usize,
@@ -70,6 +69,12 @@ pub struct Composer {
     pastes: Vec<Option<String>>,
 }
 
+impl Default for Composer {
+    fn default() -> Self {
+        Self::blank()
+    }
+}
+
 impl Composer {
     pub fn new(data_dir: &Path, project_root: &Path) -> Self {
         let history_path = data_dir.join("history").join(format!(
@@ -90,8 +95,23 @@ impl Composer {
     pub fn blank() -> Self {
         Self {
             lines: vec![String::new()],
+            row: 0,
+            col: 0,
+            scroll: 0,
             follow: true,
-            ..Default::default()
+            selection: None,
+            dragging: false,
+            generation: 0,
+            wrap_cache: None,
+            #[cfg(test)]
+            wraps: 0,
+            #[cfg(test)]
+            char_inserts: 0,
+            history: Vec::new(),
+            hist_idx: None,
+            stash: String::new(),
+            history_path: PathBuf::new(),
+            pastes: Vec::new(),
         }
     }
 
