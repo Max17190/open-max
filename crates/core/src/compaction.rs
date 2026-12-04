@@ -993,7 +993,7 @@ pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
     const INS: &str = "ls|stat|cat|head|tail|wc|pwd|echo|printf|find|nl|less|more|file|which";
     const F_WR: &str = "-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls";
     let t = cmd.trim();
-    if t.is_empty() || t.contains("$(") || t.contains('`') || t.contains("<<") || t.contains('>') {
+    if t.is_empty() || t.contains("$(") || t.contains('`') || t.contains("<<") || t.contains('>') || t.contains("<(") {
         return false;
     }
     let id = |k: &str| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
@@ -1153,7 +1153,7 @@ impl WorkspaceProjection {
         let p_s = (!ps.is_empty()).then(|| clip_one_line(&format!("Paths: {}", ps.join("; ")), 1_000));
         ls.extend(p_s);
         let ro = self.read_outlines.as_deref();
-        ls.extend(ro.map(|o| format!("Outlines:\n{}", cap_notes(o, false, 1_600))));
+        ls.extend(ro.map(|o| format!("Outlines:\n{}", cap_notes(o, false, 3_200))));
         ls.extend(self.last_check.as_deref().map(|c| format!("Last check: {c}")));
         ls.extend((!ui.is_empty()).then(|| format!("User inputs: {}", ui.join(" | "))));
         let tail = "files on disk are the truth; use openmax --recall to inspect";
@@ -5635,6 +5635,7 @@ pub(crate) mod tests {
             "git diff --output=/tmp/x.patch",
             "git diff --output /tmp/x.patch",
             "echo $(cargo test)",
+            "cat <(cp replacement.rs src/new.rs)",
             "ls && cargo check",
             "grep -q one out.txt && echo '12 passed, 0 failed'",
         ] {
@@ -6605,11 +6606,16 @@ pub(crate) mod tests {
     #[test]
     fn milestone_format_preserves_tail_and_rejects_world_writable_scratch() {
         let big_paths: Vec<String> = (0..16).map(|i| format!("src/deeply/nested/module_{i:02}/component_impl_file_{i:02}.rs")).collect();
+        let mut big_outlines = String::new();
+        for i in 0..80 {
+            big_outlines.push_str(&format!("- src/mod_{i:02}.rs [rev:abcd1234] (120L): fn handler_{i:02} [L1-40]\n"));
+        }
+        assert!(big_outlines.len() > 3_200);
         let proj = WorkspaceProjection {
             git_state: Some("branch main; dirty: 12 files".into()),
             edited_paths: big_paths.clone(),
             read_paths: big_paths,
-            read_outlines: Some("fn foo() {}\n".repeat(200)),
+            read_outlines: Some(big_outlines),
             last_check: Some("`cargo test` -> exit 0".into()),
             user_inputs: vec!["preserve tail invariant".into()],
             semantic_handoff: Some("Changed: a.rs\nDecisions: keep tail\n".repeat(100)),
@@ -6617,6 +6623,7 @@ pub(crate) mod tests {
         };
         let out = proj.format(1, 30, 80_000, "sessions/x.jsonl");
         assert!(out.len() <= MAX_MILESTONE_BYTES, "milestone overflowed: {}", out.len());
+        assert!(out.contains("src/mod_35.rs"), "milestone must preserve >1600B of read_outlines (up to 3200B): {out}");
         assert!(out.contains("Last check: `cargo test` -> exit 0"), "tail chopped: {out}");
         assert!(out.contains("User inputs: preserve tail invariant"), "user inputs chopped: {out}");
         assert!(out.contains("Archive: sessions/x.jsonl"), "archive chopped: {out}");

@@ -52,7 +52,6 @@ pub struct OutputCaps {
     pub images: bool,
     pub idle_watch: IdleWatch,
 }
-
 impl Default for OutputCaps {
     fn default() -> Self {
         Self {
@@ -65,7 +64,6 @@ impl Default for OutputCaps {
         }
     }
 }
-
 impl OutputCaps {
     pub fn from_settings(settings: &crate::config::Settings, window_tokens: Option<usize>) -> Self {
         let explicit_output_bytes = settings.max_output_bytes.map(|b| b.max(1_000));
@@ -97,7 +95,6 @@ const DEFAULT_STUCK_IDLE_SECS: u64 = 180;
 const MIN_STUCK_SECS: u64 = 30;
 const MAX_LINE_CHARS: usize = 500;
 const MAX_FILE_BYTES: u64 = 1_500_000;
-
 #[derive(Clone, serde::Serialize)]
 pub struct DiffInfo {
     pub path: String,
@@ -105,7 +102,6 @@ pub struct DiffInfo {
     pub added: usize,
     pub removed: usize,
 }
-
 #[derive(Clone, Default)]
 pub(crate) struct ReadSnapshot {
     path: PathBuf,
@@ -123,8 +119,8 @@ pub(crate) struct ReadSnapshot {
     req_window: Option<(usize, usize)>,
     batch_span: Option<(usize, usize)>,
     from_write: bool,
+    prev_stamp: Option<[u8; 32]>,
 }
-
 #[derive(Clone, Default)]
 pub struct ToolOutcome {
     pub ok: bool,
@@ -137,7 +133,6 @@ pub struct ToolOutcome {
     pub(crate) read_snapshots: Vec<ReadSnapshot>,
     pub(crate) shell_sub_outcomes: Vec<(String, ToolOutcome)>,
 }
-
 impl ToolOutcome {
     pub(crate) fn ok(output: String) -> Self { Self { ok: true, output, ..Self::default() } }
     pub(crate) fn err(output: impl Into<String>) -> Self { Self { ok: false, output: output.into(), ..Self::default() } }
@@ -149,14 +144,11 @@ impl ToolOutcome {
         Self { ok, output, process_bytes: Some(process.stdout.total_bytes.saturating_add(process.stderr.total_bytes)), process_truncated: truncated, ..Self::default() }
     }
 }
-
 pub fn is_mutating(name: &str) -> bool { matches!(name, "write_file" | "edit_file" | "bash") }
 pub const TOOL_NAMES: &[&str] = &["list_dir", "read_file", "write_file", "edit_file", "glob", "grep", "bash"];
-
 pub fn verify_command(args: &Value) -> Option<&str> {
     args["verify"].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
-
 pub fn parse_bash_commands(args: &Value) -> Result<Vec<String>, String> {
     if let Some(cmd) = args["command"].as_str().filter(|c| !c.trim().is_empty()) {
         return Ok(vec![cmd.to_string()]);
@@ -868,13 +860,13 @@ fn parse_read_span(output: &str) -> Option<(usize, usize, bool, bool)> {
 }
 /// Cached `read_file` outcome paired with every backing file's `(canonical_path, sha256)` stamp.
 pub(crate) type StampedReadHit = (Vec<(PathBuf, [u8; 32])>, ToolOutcome);
-fn make_mutation_snapshot(path: PathBuf, text: &str, from_write: bool) -> Option<ReadSnapshot> {
+fn make_mutation_snapshot(path: PathBuf, text: &str, from_write: bool, prev_stamp: Option<[u8; 32]>) -> Option<ReadSnapshot> {
     if text.len() as u64 > MAX_FILE_BYTES { return None; }
     let all: Vec<&str> = text.lines().collect();
     let total = all.len();
     Some(ReadSnapshot {
         path, stamp: sha256_bytes(text.as_bytes()), lines: bounded_cache_lines(&all, text.len()),
-        total_lines: total, hit_eof: true, is_empty: total == 0, from_write, ..Default::default()
+        total_lines: total, hit_eof: true, is_empty: total == 0, from_write, prev_stamp, ..Default::default()
     })
 }
 fn shift_shown_after_edit(old: &[String], shown: &[(usize, usize)], hit_eof: bool, new: &[String]) -> Option<(Vec<(usize, usize)>, bool)> {
@@ -900,7 +892,6 @@ fn shift_shown_after_edit(old: &[String], shown: &[(usize, usize)], hit_eof: boo
     let full = covering_interval(&out, 1, n).is_some();
     Some((out, hit_eof && full))
 }
-
 impl ReadCache {
     #[cfg(test)]
     pub(crate) fn new(root: &Path) -> Self { Self::with_caps(root, OutputCaps::default()) }
@@ -970,7 +961,7 @@ impl ReadCache {
     fn apply_mutation_snapshot(&mut self, snap: ReadSnapshot) {
         let (seq, canon) = (self.bump_seq(), snap.path.canonicalize().unwrap_or(snap.path));
         let entry = self.entries.entry(canon.clone()).or_default();
-        let (old_ctx, old_eof, old_empty) = (entry.in_context, entry.hit_eof, entry.is_empty);
+        let (old_ctx, old_eof, old_empty, old_sha) = (entry.in_context, entry.hit_eof, entry.is_empty, entry.sha256);
         let (mut bases, old_lines, old_shown) = if snap.from_write {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -979,7 +970,8 @@ impl ReadCache {
         let shifted = if snap.from_write {
             Some((if snap.is_empty { Vec::new() } else { vec![(1, snap.total_lines)] }, true))
         } else {
-            let can = old_ctx && (!old_lines.is_empty() || old_empty) && (snap.is_empty || !snap.lines.is_empty());
+            let prev_ok = snap.prev_stamp.is_some_and(|p| old_sha == Some(p));
+            let can = old_ctx && prev_ok && (!old_lines.is_empty() || old_empty) && (snap.is_empty || !snap.lines.is_empty());
             let res = can.then(|| shift_shown_after_edit(&old_lines, &old_shown, old_eof, &snap.lines)).flatten();
             push_post_edit_base(&mut bases, old_lines, old_shown);
             res
@@ -1270,7 +1262,7 @@ impl ReadCache {
                 if snaps.is_empty() && name == "write_file" {
                     if let (Some(rel), Some(c)) = (file_path_arg(args), args["content"].as_str()) {
                         if let Ok(canon) = resolve_read_path(&self.root, rel) {
-                            snaps.extend(make_mutation_snapshot(canon, c, true));
+                            snaps.extend(make_mutation_snapshot(canon, c, true, None));
                         }
                     }
                 }
@@ -2808,7 +2800,7 @@ fn write_file_with_policy(root: &Path, args: &Value, allow_outside_root: bool) -
         }
         write_regular(&path, rel, content.as_bytes())?;
         let mut outcome = changed_file("wrote", root, &path, &old, content);
-        if let Some(snap) = make_mutation_snapshot(path, content, true) { outcome.read_snapshots.push(snap); }
+        if let Some(snap) = make_mutation_snapshot(path, content, true, None) { outcome.read_snapshots.push(snap); }
         Ok(outcome)
     };
     inner().unwrap_or_else(ToolOutcome::err)
@@ -4405,11 +4397,14 @@ fn apply_prepared_edit(root: &Path, edit: &PreparedEdit, allow_outside_root: boo
     }
 }
 fn commit_prepared_edits(root: &Path, prepared: Vec<PreparedEdit>, allow_outside_root: bool) -> Result<ToolOutcome, String> {
-    let snap_for = |e: &PreparedEdit| match &e.kind {
-        PreparedKind::Write => make_mutation_snapshot(e.path.clone(), &e.new, true),
-        PreparedKind::Edit if !e.normalized_any => make_mutation_snapshot(e.path.clone(), &e.new, false),
-        PreparedKind::Move(m) if !e.normalized_any => make_mutation_snapshot(m.path.clone(), &e.new, false),
-        _ => None,
+    let snap_for = |e: &PreparedEdit| {
+        let prev = || Some(sha256_bytes(e.old_bytes.as_deref().unwrap_or(e.old.as_bytes())));
+        match &e.kind {
+            PreparedKind::Write => make_mutation_snapshot(e.path.clone(), &e.new, true, None),
+            PreparedKind::Edit if !e.normalized_any => make_mutation_snapshot(e.path.clone(), &e.new, false, prev()),
+            PreparedKind::Move(m) if !e.normalized_any => make_mutation_snapshot(m.path.clone(), &e.new, false, prev()),
+            _ => None,
+        }
     };
     if prepared.len() == 1 {
         let edit = &prepared[0];
@@ -14826,6 +14821,28 @@ class JsStyle {
         let mut rec_diff = read_file(&root, &r_rule);
         cache.observe("read_file", &r_rule, &mut rec_diff, false);
         assert!(rec_diff.output.contains("[lines 1-84 unchanged]\n") && rec_diff.output.contains("90 // EXT 090\n"), "failed edit must preserve post_edit_bases: {}", rec_diff.output);
+
+        // Intervening external write (e.g. bash) before edit_file must invalidate shifted coverage so wide reads never hide the external edit.
+        let mut ext_file: String = (1..=120).map(|i| format!("// row {i:03}\n")).collect();
+        std::fs::write(root.join("src/intervene.rs"), &ext_file).unwrap();
+        let r_int = json!({"path": "src/intervene.rs"});
+        let mut r_int0 = read_file(&root, &r_int);
+        cache.observe("read_file", &r_int, &mut r_int0, false);
+        assert!(cache.lookup("read_file", &r_int).is_some());
+        ext_file = ext_file.replace("// row 015\n", "// BASH CHANGED 015\n");
+        std::fs::write(root.join("src/intervene.rs"), &ext_file).unwrap();
+        let ed_int_args = json!({"path": "src/intervene.rs", "old_string": "// row 100", "new_string": "// EDITED 100"});
+        let mut ed_int = edit_file(&root, &ed_int_args);
+        assert!(ed_int.ok, "{}", ed_int.output);
+        cache.observe("edit_file", &ed_int_args, &mut ed_int, false);
+        assert!(cache.lookup("read_file", &r_int).is_none(), "stale pre-edit hash must not grant [unchanged:] hit");
+        let mut r_int1 = read_file(&root, &r_int);
+        cache.observe("read_file", &r_int, &mut r_int1, false);
+        assert!(
+            !r_int1.output.starts_with(UNCHANGED_READ_PREFIX) && r_int1.output.contains("15 // BASH CHANGED 015\n") && r_int1.output.contains("100 // EDITED 100\n"),
+            "wide read after intervening bash write + edit_file must expose both changes: {}",
+            r_int1.output
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -168,7 +168,6 @@ pub(crate) async fn narrate_approval_policy(c: &AC, s: &str, cur: ApprovalMode, 
     let text = execution_policy_note(cur);
     if last == "tool" && !saved { append_and_emit_note(c, s, m, &text); } else { insert_note(c, s, m, if saved { len } else { len - 1 }, text); }
 }
-
 pub(crate) type Stamp = Option<[u8; 32]>;
 type Daemon = (u32, u64, String);
 pub(crate) fn git_out(root: &Path, args: &[&str]) -> String {
@@ -369,7 +368,6 @@ fn detached_from_output(output: &str) -> Vec<Daemon> {
         })
         .collect()
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShellOp {
     End,
@@ -602,21 +600,31 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed";
     const KWS: &str = "cd|set|shopt|export|unset|local|readonly|if|elif|else|then|fi|for|while|until|do|done|case|esac";
     const SETUP: &str = "chmod|mkdir|rm|touch|ln";
-    let triv = crate::compaction::is_trivial_inspect_bash;
-    fn ex0(w: &str, a: Opt<&str>) -> bool {
-        w == "exit" && a.is_some_and(|x| x.trim_end_matches([')', '}']) == "0")
-    }
+    const TESTS: &str = "pytest|ctest|vitest|jest|mocha|rspec|phpunit|unittest|tox|nox|mypy|ruff|flake8|eslint|tsc|pyright|shellcheck";
+    const RUNNERS: &str = "diff|cmp|test|[|[[|python|python3|node|ruby|bash|sh|zsh|go|cargo|npm|pnpm|yarn|bun|deno|dotnet|swift|zig|mvn|gradle|gradlew|rake|bundle|dune|bazel|make|cmake|ninja|gcc|g++|clang|clang++|rustc";
+    const TSUBS: &str = "test|tests|check|clippy|vet|lint|verify|runtest";
+    let (triv, has) = (crate::compaction::is_trivial_inspect_bash, |l: &str, w: &str| l.split('|').any(|k| k == w));
+    let ex0 = |w: &str, a: Opt<&str>| w == "exit" && a.is_some_and(|x| x.trim_end_matches([')', '}']) == "0");
     let segs = split_shell_segments(cmd);
+    fn clean_seg(raw: &str) -> &str { raw.trim().trim_matches(['(', '{', ')', '}', ' ', '\t']) }
+    let is_test_head = |raw: &str| {
+        let c = clean_seg(raw);
+        let w = cmd_head(c).0;
+        has(TESTS, w.rsplit('/').next().unwrap_or(w))
+            || c.split_whitespace().skip(1).any(|x| has(TSUBS, x))
+            || c.contains("pytest") || c.contains("unittest")
+    };
     let real_gate = |raw: &str| {
-        let c = raw.trim().trim_matches(['(', '{', ')', '}', ' ', '\t']);
-        let (w, a) = cmd_head(c);
-        !w.is_empty() && !w.starts_with('#') && !KWS.split('|').any(|k| k == w)
-            && !SETUP.split('|').any(|k| k == w) && !matches!(w, "true" | ":") && !ex0(w, a) && !triv(c)
+        let c = clean_seg(raw);
+        let w = cmd_head(c).0;
+        let b = w.rsplit('/').next().unwrap_or(w);
+        !triv(c) && (has(TESTS, b) || has(RUNNERS, b) || w.starts_with("./"))
     };
     let and_gated = |from: usize| {
-        let mut j = from;
+        let (mut p, mut j) = (from, from);
+        while p > 0 && segs[p - 1].1 == ShellOp::Pipe { p -= 1; }
         while j < segs.len() && segs[j].1 == ShellOp::Pipe { j += 1; }
-        if segs.get(j).is_none_or(|(_, o)| *o != ShellOp::And) { return false; }
+        if is_test_head(segs[p].0) || segs.get(j).is_none_or(|(_, o)| *o != ShellOp::And) { return false; }
         for &(s, o) in &segs[j + 1..] {
             if real_gate(s) { return true; }
             if !matches!(o, ShellOp::And | ShellOp::Pipe) { break; }
@@ -635,14 +643,14 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
                 else if saved_rc == Some(k) { saved_rc = None; }
             }
             let (w, a) = cmd_head(core);
-            if !cap && !w.is_empty() && !w.starts_with('#') && !KWS.split('|').any(|k| k == w) {
+            if !cap && !w.is_empty() && !w.starts_with('#') && !has(KWS, w) {
                 let exit_rc = w == "exit" && saved_rc.is_some_and(|rc| a.is_some_and(|x| {
                     let x = x.trim_matches(['"', '\'']).trim_end_matches(')');
                     x == format!("${rc}") || x == format!("${{{rc}}}")
                 }));
                 if semi && exit_rc { (semi, saved_rc, work) = (false, None, false); }
                 else if semi && !(saved_rc.is_some() && triv(core)) { return true; }
-                else if !semi { work |= !triv(core) && !SETUP.split('|').any(|k| k == w); }
+                else if !semi { work |= !triv(core) && !has(SETUP, w); }
             }
         }
         match op {
@@ -651,7 +659,7 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
                 let (up, _) = cmd_head(seg);
                 if seg.contains('<') || !matches!(up, "echo" | "printf") {
                     let down = segs[idx + 1..].iter().find(|(s, _)| !s.trim().is_empty()).map_or("", |(s, _)| cmd_head(s).0);
-                    if (discards_stderr(seg) || SINKS.split('|').any(|k| k == down)) && !and_gated(idx) { return true; }
+                    if (discards_stderr(seg) || has(SINKS, down)) && !and_gated(idx) { return true; }
                 }
             }
             ShellOp::Semi | ShellOp::Newline if !ee && work => semi = true,
@@ -706,7 +714,6 @@ fn looks_incomplete_reply(reply: &str) -> bool {
     }
     t.is_empty() || open.is_some()
 }
-
 pub(crate) struct BashSnapshot {
     files: BTreeMap<PathBuf, Stamp>,
     before_pids: Option<HashSet<u32>>,
@@ -3784,9 +3791,18 @@ mod tests {
             "make | tail -25 && pytest | tail -1",
             "make | tail -25 && pytest; echo done",
             "make | tail -25; pytest -q",
+            "cargo test | tail -25 && sleep 1",
+            "cargo +nightly test | tail -25 && pytest -q",
+            "cargo test | tail -25 && cargo clippy",
+            "make | tail -25 && sleep 1",
         ] {
             assert!(is_masked_verify_cmd(masked), "expected masked: {masked}");
         }
+        assert!(!is_masked_verify_cmd("set -o pipefail; cargo test | tail -25 && sleep 1"));
+        assert!(
+            cc.before_bash("bash", &serde_json::json!({"command": "cat <(cp replacement.rs src/new.rs)"})).is_some(),
+            "process substitution must not skip workspace snapshot in before_bash"
+        );
 
         // 3. `cmd_streak` ignores multi-line heredocs, chained commands, and >180B scripts.
         let mk_tc = |name: &str, args: serde_json::Value| crate::types::ToolCall {
