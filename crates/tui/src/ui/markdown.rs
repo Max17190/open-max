@@ -1,7 +1,3 @@
-//! A deliberately small markdown renderer producing ratatui Lines: headings,
-//! emphasis, inline code, lists, blockquotes, rules, and fenced code behind a
-//! dim gutter. Enough for model output without pulling in a full parser.
-
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -9,91 +5,69 @@ use crate::theme;
 use crate::ui::text::TAB_WIDTH;
 use crate::ui::transcript::wrap_lines;
 
-/// The style of a fenced block's language label, drawn on the gutter above
-/// the code in the gutter's own gray. Code spans never carry it, so the
-/// transcript's copy paths tell the label line from code by it and drop
-/// it: the clipboard carries the code and not the label.
+// Marks fence language headers so transcript copy paths strip them without touching code spans.
 pub const FENCE_LABEL: Style = Style::new().fg(theme::DIM);
 
-/// Per-line markdown state carried across source lines: fence status. Both the
-/// batch [`render`] and the incremental [`StreamingMarkdown`] drive lines
-/// through [`render_line`] with this state, so their per-line output is
-/// identical by construction.
 #[derive(Default)]
 pub struct LineState {
     in_fence: bool,
 }
 
-impl LineState {
-    /// A throwaway state seeded from `in_fence` for rendering an uncommitted
-    /// trailing line without disturbing the committed state.
-    fn detached(in_fence: bool) -> Self {
-        Self { in_fence }
-    }
-}
-
-/// Render one source line, advancing `st`. A fence marker (```` ``` ````)
-/// toggles fence state and emits nothing, except an opening one that names
-/// a language, which emits that name on the gutter. Lines inside a fence
-/// render as plain code behind a dim gutter bar.
 pub fn render_line(raw: &str, st: &mut LineState) -> Option<Line<'static>> {
     let trimmed = raw.trim_start();
     if let Some(info) = trimmed.strip_prefix("```") {
         st.in_fence = !st.in_fence;
         let language = info.split_whitespace().next().filter(|_| st.in_fence)?;
         return Some(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(theme::DIM)),
+            Span::styled("│ ", Style::new().fg(theme::DIM)),
             Span::styled(language.to_string(), FENCE_LABEL),
         ]));
     }
 
     if st.in_fence {
         return Some(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(theme::DIM)),
-            Span::styled(raw.to_string(), Style::default().fg(theme::CODE)),
+            Span::styled("│ ", Style::new().fg(theme::DIM)),
+            Span::styled(raw.to_string(), Style::new().fg(theme::CODE)),
         ]));
     }
 
-    // Headings.
     if let Some(rest) = strip_heading(trimmed) {
-        return Some(Line::from(Span::styled(rest.to_string(), theme::ACCENT_BOLD)));
+        return Some(Line::from(Span::styled(
+            rest.to_string(),
+            theme::ACCENT_BOLD,
+        )));
     }
-    // Horizontal rule.
     if trimmed == "---" || trimmed == "***" {
         return Some(Line::from(Span::styled(
             "─".repeat(24),
-            Style::default().fg(theme::DIM),
+            Style::new().fg(theme::DIM),
         )));
     }
-    // Blockquote.
     if let Some(rest) = trimmed.strip_prefix("> ") {
-        let mut spans = vec![Span::styled("▎", Style::default().fg(theme::DIM))];
+        let mut spans = vec![Span::styled("▎", Style::new().fg(theme::DIM))];
         spans.extend(inline(rest, theme::DIM_ITALIC));
         return Some(Line::from(spans));
     }
-    // Bullets keep their indent, a tab as the cells it is drawn in.
+
     let indent = indent_cells(&raw[..raw.len() - trimmed.len()]);
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
         let mut spans = vec![
             Span::raw(" ".repeat(indent)),
-            Span::styled("• ", Style::default().fg(theme::ACCENT)),
+            Span::styled("• ", Style::new().fg(theme::ACCENT)),
         ];
-        spans.extend(inline(&trimmed[2..], Style::default()));
+        spans.extend(inline(&trimmed[2..], Style::new()));
         return Some(Line::from(spans));
     }
-
     if indent == 0 {
-        return Some(Line::from(inline(trimmed, Style::default())));
+        return Some(Line::from(inline(trimmed, Style::new())));
     }
     let mut spans = vec![Span::raw(" ".repeat(indent))];
-    spans.extend(inline(trimmed, Style::default()));
+    spans.extend(inline(trimmed, Style::new()));
     Some(Line::from(spans))
 }
 
-/// Render markdown to styled lines. Code fences render behind a dim gutter
-/// bar; everything else is line-oriented markdown.
 pub fn render(text: &str) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut out = Vec::new();
     let mut st = LineState::default();
     for raw in text.lines() {
         if let Some(line) = render_line(raw, &mut st) {
@@ -103,31 +77,16 @@ pub fn render(text: &str) -> Vec<Line<'static>> {
     out
 }
 
-/// Incremental markdown renderer for the live assistant stream.
-///
-/// The batch [`render`] re-renders the whole message on every refresh, so a
-/// long streamed reply costs O(n) per newline and O(n²) over the reply — the
-/// exact shape of a coding agent's output. This renders completed source lines
-/// once (append-only, fence state carries across lines) and re-renders only
-/// the growing trailing line each token. Rendering is width-independent, so a
-/// resize re-wraps the cached lines without re-rendering. Committing a line
-/// yields output identical to batch [`render`].
 #[derive(Default)]
 pub struct StreamingMarkdown {
     width: u16,
-    /// Bytes of the source consumed on the last `update`.
     text_len: usize,
-    /// Bytes committed as complete lines; always at a `\n` boundary (or 0).
+    // Always at a `\n` boundary (or 0).
     committed_bytes: usize,
-    /// Committed fence state at `committed_bytes`.
     state: LineState,
-    /// Rendered, unwrapped, one per committed non-marker source line.
     complete_md: Vec<Line<'static>>,
-    /// `complete_md` wrapped for `width`.
     complete_wrapped: Vec<Line<'static>>,
-    /// Count of `complete_md` already folded into `complete_wrapped`.
     wrapped_md: usize,
-    /// The trailing (uncommitted) line, wrapped; empty if none / a marker.
     partial_wrapped: Vec<Line<'static>>,
 }
 
@@ -136,64 +95,49 @@ impl StreamingMarkdown {
         *self = Self::default();
     }
 
-    /// Source length processed by the last `update`; the caller compares this
-    /// against the current stream length to skip no-op refreshes.
     pub fn text_len(&self) -> usize {
         self.text_len
     }
 
-    /// Advance to `text` at `width`. `text` is expected to grow by appends; any
-    /// shrink (a new turn cleared the stream) triggers a full rebuild.
     pub fn update(&mut self, text: &str, width: u16) {
         if text.len() < self.text_len {
             self.clear();
         }
         let width_changed = width != self.width;
         self.width = width;
-
-        // Commit any lines that ended since the last update (append-only).
         self.commit_complete_lines(text);
 
-        // Wrapping is width-dependent; rendering is not. On resize re-wrap
-        // every cached line; otherwise wrap only the freshly committed ones.
         if width_changed {
             self.complete_wrapped = wrap_lines(&self.complete_md, width);
             self.wrapped_md = self.complete_md.len();
         } else if self.wrapped_md < self.complete_md.len() {
-            let fresh = wrap_lines(&self.complete_md[self.wrapped_md..], width);
-            self.complete_wrapped.extend(fresh);
+            self.complete_wrapped
+                .extend(wrap_lines(&self.complete_md[self.wrapped_md..], width));
             self.wrapped_md = self.complete_md.len();
         }
 
-        // The uncommitted trailing line: render on a detached state so the
-        // committed state is untouched.
         self.partial_wrapped.clear();
         let partial = &text[self.committed_bytes..];
         if !partial.is_empty() {
-            let mut tmp = LineState::detached(self.state.in_fence);
+            let mut tmp = LineState {
+                in_fence: self.state.in_fence,
+            };
             if let Some(line) = render_line(partial, &mut tmp) {
                 self.partial_wrapped = wrap_lines(&[line], width);
             }
         }
-
         self.text_len = text.len();
     }
 
     fn commit_complete_lines(&mut self, text: &str) {
-        // Search only the uncommitted suffix. Completed lines can no longer
-        // change, so the scan bound is independent of accumulated history.
-        let uncommitted = &text[self.committed_bytes..];
-        let Some(last_nl) = uncommitted.rfind('\n') else {
+        let Some(last_nl) = text[self.committed_bytes..].rfind('\n') else {
             return;
         };
         let commit_end = self.committed_bytes + last_nl + 1;
-
-        let newly = &text[self.committed_bytes..commit_end];
-        for raw in newly.split_inclusive('\n') {
+        for raw in text[self.committed_bytes..commit_end].split_inclusive('\n') {
             let line = raw
                 .strip_suffix('\n')
-                .map(|line| line.strip_suffix('\r').unwrap_or(line))
-                .unwrap_or(raw);
+                .map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
             if let Some(rendered) = render_line(line, &mut self.state) {
                 self.complete_md.push(rendered);
             }
@@ -201,57 +145,33 @@ impl StreamingMarkdown {
         self.committed_bytes = commit_end;
     }
 
-    /// Synchronize `out` while preserving its already-copied complete prefix.
-    ///
-    /// `stable_complete` is the value returned by the previous call at the
-    /// same width. Completed lines are append-only, so only newly completed
-    /// lines and the changing partial tail need cloning. Pass `0` after a
-    /// resize or source reset.
-    pub fn sync_into(
-        &self,
-        out: &mut Vec<Line<'static>>,
-        stable_complete: usize,
-    ) -> usize {
-        let stable_complete = stable_complete
+    pub fn sync_into(&self, out: &mut Vec<Line<'static>>, stable_complete: usize) -> usize {
+        let stable = stable_complete
             .min(self.complete_wrapped.len())
             .min(out.len());
-        out.truncate(stable_complete);
-        out.reserve(
-            self.complete_wrapped.len() - stable_complete + self.partial_wrapped.len(),
-        );
-        out.extend(self.complete_wrapped[stable_complete..].iter().cloned());
-        let complete = self.complete_wrapped.len();
+        out.truncate(stable);
+        out.reserve(self.complete_wrapped.len() - stable + self.partial_wrapped.len());
+        out.extend(self.complete_wrapped[stable..].iter().cloned());
         out.extend(self.partial_wrapped.iter().cloned());
-        complete
+        self.complete_wrapped.len()
     }
 
-    /// Promote the current stream into an unwrapped finished message.
-    ///
-    /// `text` must be the exact append-only source used to build this stream.
-    /// The caller compares its token buffer with the provider's final message
-    /// before taking this path. A final delta may arrive after the last paint,
-    /// so catch up here, then commit the trailing partial line with the real
-    /// fence state instead of re-rendering the whole response.
     pub fn finish(&mut self, text: &str) -> Vec<Line<'static>> {
         if text.len() < self.text_len {
             self.clear();
         }
         self.commit_complete_lines(text);
-
         let partial = &text[self.committed_bytes..];
         if !partial.is_empty() {
             if let Some(line) = render_line(partial, &mut self.state) {
                 self.complete_md.push(line);
             }
         }
-
         let finished = std::mem::take(&mut self.complete_md);
         self.clear();
         finished
     }
 
-    /// Fill `out` from scratch. Tests and one-shot callers use this; the live
-    /// TUI uses [`Self::sync_into`] to avoid cloning stable history per token.
     #[cfg(test)]
     pub fn copy_into(&self, out: &mut Vec<Line<'static>>) {
         out.clear();
@@ -259,79 +179,67 @@ impl StreamingMarkdown {
     }
 }
 
-/// Cells a line's leading whitespace fills: a tab as [`TAB_WIDTH`], the
-/// width the transcript draws a tab at everywhere else.
 fn indent_cells(lead: &str) -> usize {
-    lead.chars().map(|ch| if ch == '\t' { TAB_WIDTH } else { 1 }).sum()
+    lead.chars()
+        .map(|ch| if ch == '\t' { TAB_WIDTH } else { 1 })
+        .sum()
 }
 
 fn strip_heading(line: &str) -> Option<&str> {
     let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    (1..=6).contains(&hashes).then(|| line[hashes..].strip_prefix(' ')).flatten()
+    (1..=6)
+        .contains(&hashes)
+        .then(|| line[hashes..].strip_prefix(' '))
+        .flatten()
 }
 
-/// Inline markdown within one line: `code`, **bold**, *italic*.
 fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     let bytes = text.as_bytes();
-    let Some(first) = text.find(['`', '*']) else {
+    let Some(mut i) = text.find(['`', '*']) else {
         return vec![Span::styled(text.to_owned(), base)];
     };
     let mut spans = Vec::new();
     let mut plain_start = 0usize;
-    let mut i = first;
-
-    let flush = |from: usize, to: usize, spans: &mut Vec<Span<'static>>| {
-        if from < to {
-            spans.push(Span::styled(text[from..to].to_owned(), base));
-        }
-    };
 
     while let Some(rel) = text[i..].find(['`', '*']) {
         i += rel;
-        // `code`
-        if bytes[i] == b'`' {
-            if let Some(end) = text[i + 1..].find('`') {
-                let close = i + 1 + end;
-                flush(plain_start, i, &mut spans);
-                // The span keeps its backticks: a mark that reads on a light
-                // or a dark terminal without a fill, and copies as written.
-                // The terminal's own foreground (which lifts code out of a
-                // dim quote), no plate and no weight.
-                spans.push(Span::styled(text[i..=close].to_owned(), base.fg(theme::CODE)));
-                i = close + 1;
-                plain_start = i;
-                continue;
-            }
+        let hit = if bytes[i] == b'`' {
+            text[i + 1..]
+                .find('`')
+                .map(|e| (i, i + 2 + e, i + 2 + e, base.fg(theme::CODE)))
         } else if bytes.get(i + 1) == Some(&b'*') {
-            // **bold**
-            if let Some(end) = text[i + 2..].find("**") {
-                let close = i + 2 + end;
-                flush(plain_start, i, &mut spans);
-                spans.push(Span::styled(
-                    text[i + 2..close].to_owned(),
+            text[i + 2..].find("**").map(|e| {
+                (
+                    i + 2,
+                    i + 2 + e,
+                    i + 4 + e,
                     base.add_modifier(Modifier::BOLD),
-                ));
-                i = close + 2;
-                plain_start = i;
-                continue;
-            }
-        } else if let Some(end) = text[i + 1..].find('*') {
-            // *italic*
-            if end > 0 {
-                let close = i + 1 + end;
-                flush(plain_start, i, &mut spans);
-                spans.push(Span::styled(
-                    text[i + 1..close].to_owned(),
+                )
+            })
+        } else {
+            text[i + 1..].find('*').filter(|&e| e > 0).map(|e| {
+                (
+                    i + 1,
+                    i + 1 + e,
+                    i + 2 + e,
                     base.add_modifier(Modifier::ITALIC),
-                ));
-                i = close + 1;
-                plain_start = i;
-                continue;
+                )
+            })
+        };
+        if let Some((start, end, next, style)) = hit {
+            if plain_start < i {
+                spans.push(Span::styled(text[plain_start..i].to_owned(), base));
             }
+            spans.push(Span::styled(text[start..end].to_owned(), style));
+            i = next;
+            plain_start = i;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
-    flush(plain_start, text.len(), &mut spans);
+    if plain_start < text.len() {
+        spans.push(Span::styled(text[plain_start..].to_owned(), base));
+    }
     if spans.is_empty() {
         spans.push(Span::styled(String::new(), base));
     }
@@ -345,7 +253,12 @@ mod tests {
     fn plain(lines: &[Line]) -> Vec<String> {
         lines
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
             .collect()
     }
 
@@ -370,7 +283,6 @@ mod tests {
             .find(|span| span.content == "`code`")
             .unwrap();
         assert!(code.style.bg.is_none());
-        // Inside a dim quote, code keeps the terminal's own foreground.
         let quoted = render("> see `PLAN.md` first");
         let code = quoted[0]
             .spans
@@ -380,9 +292,6 @@ mod tests {
         assert_ne!(code.style.fg, Some(theme::DIM));
     }
 
-    /// Inline code is quoted inside prose, so it must never carry a heavier
-    /// weight than the emphasis markers around it: no reverse-video plate, no
-    /// bold.
     #[test]
     fn inline_code_carries_no_plate_or_weight() {
         let lines = render("run `--recall` before reading `PLAN.md`");
@@ -393,17 +302,16 @@ mod tests {
                 .find(|span| span.content == name)
                 .unwrap_or_else(|| panic!("no span for {name}"));
             assert!(
-                !span.style.add_modifier.intersects(
-                    Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED
-                ),
+                !span
+                    .style
+                    .add_modifier
+                    .intersects(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED),
                 "{name} carries heavy emphasis: {:?}",
                 span.style,
             );
         }
     }
 
-    /// Every heading level drops its hashes, and a tab indent keeps the
-    /// cells it is drawn in rather than collapsing to one space.
     #[test]
     fn every_heading_level_drops_its_hashes_and_a_tab_indent_keeps_its_width() {
         for level in 1..=6 {
@@ -415,24 +323,25 @@ mod tests {
         let tab = " ".repeat(TAB_WIDTH);
         assert_eq!(
             plain(&render("\tpara\n\t- item\n \tmixed")),
-            [format!("{tab}para"), format!("{tab}• item"), format!(" {tab}mixed")],
+            [
+                format!("{tab}para"),
+                format!("{tab}• item"),
+                format!(" {tab}mixed")
+            ],
         );
     }
 
-    /// An opening fence that names a language shows it on the gutter in the
-    /// label's style; a bare fence and every closing fence show nothing.
     #[test]
     fn an_opening_fence_shows_its_language_and_a_closing_one_shows_nothing() {
         let lines = render("```rust ignore\nfn a() {}\n```\n```\nplain\n```");
         assert_eq!(plain(&lines), ["│ rust", "│ fn a() {}", "│ plain"]);
         assert_eq!(lines[0].spans[1].style, FENCE_LABEL);
-        assert_ne!(lines[1].spans[1].style, FENCE_LABEL, "code never carries the label's style");
+        assert_ne!(
+            lines[1].spans[1].style, FENCE_LABEL,
+            "code never carries the label's style"
+        );
     }
 
-    /// A reply that uses every construct the renderer draws, as a model
-    /// writes one: headings at each level, inline code in prose, in a list
-    /// and in a quote, tab indents, and fenced blocks with and without a
-    /// language whose long, indented lines wrap.
     const SNAPSHOT_REPLY: &str = concat!(
         "# Cache misses on every request\n",
         "\n",
@@ -468,21 +377,17 @@ mod tests {
         "Run `cargo test -p cache` to confirm.\n",
     );
 
-    /// The snapshot of [`SNAPSHOT_REPLY`] in the transcript at `width`, a
-    /// row a line with trailing blanks trimmed.
     fn snapshot_rows(width: u16) -> String {
         let mut transcript = crate::ui::transcript::Transcript::new();
         transcript.set_width(width);
         transcript.push_assistant(render(SNAPSHOT_REPLY));
-        let rows: Vec<String> =
-            plain(&transcript.lines()).iter().map(|row| row.trim_end().to_string()).collect();
+        let rows: Vec<String> = plain(&transcript.lines())
+            .iter()
+            .map(|row| row.trim_end().to_string())
+            .collect();
         rows.join("\n") + "\n"
     }
 
-    /// A rendered reply reads the same as its committed snapshot at 60, 80
-    /// and 120 columns, and streams to the same rows it renders to in one
-    /// pass. `OPENMAX_WRITE_MARKDOWN_SNAPSHOTS=1` rewrites the snapshots
-    /// (`crates/tui/src/ui/snapshots/`), whose diff then shows the change.
     #[test]
     fn a_rendered_reply_matches_its_snapshot_at_60_80_and_120_columns() {
         let snapshots = [
@@ -494,11 +399,17 @@ mod tests {
         for (width, committed) in snapshots {
             let rows = snapshot_rows(width);
             if write {
-                let path = format!("{}/src/ui/snapshots/markdown-{width}.txt", env!("CARGO_MANIFEST_DIR"));
+                let path = format!(
+                    "{}/src/ui/snapshots/markdown-{width}.txt",
+                    env!("CARGO_MANIFEST_DIR")
+                );
                 std::fs::write(path, &rows).unwrap();
                 continue;
             }
-            assert_eq!(rows, committed, "the reply at {width} columns differs from its snapshot:\n{rows}");
+            assert_eq!(
+                rows, committed,
+                "the reply at {width} columns differs from its snapshot:\n{rows}"
+            );
             for chunk in [1, 5, 12] {
                 let mut out = Vec::new();
                 feed(SNAPSHOT_REPLY, chunk, width).copy_into(&mut out);
@@ -517,8 +428,6 @@ mod tests {
         assert_eq!(plain(&lines)[0], "a * lone star and `tick");
     }
 
-    /// Two stars with nothing between them are text, not an empty italic,
-    /// and bold at the very start of a line drops its markers.
     #[test]
     fn a_bare_double_star_is_text_and_leading_bold_drops_its_markers() {
         let spans = inline("**bold** then 2 ** 3", Style::default());
@@ -527,8 +436,6 @@ mod tests {
         assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
     }
 
-    /// A lone star opens italic even when a double star comes later on the
-    /// line: bold needs two stars where it starts.
     #[test]
     fn italic_before_bold_keeps_both() {
         let spans = inline("*a* and **b**", Style::default());
@@ -538,21 +445,24 @@ mod tests {
         assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
     }
 
-    /// Either spelling of a rule draws one, and a paragraph keeps the indent
-    /// it was written with and gains none it was not.
     #[test]
     fn rules_draw_and_paragraphs_keep_exactly_their_indent() {
         for rule in ["---", "***"] {
             assert_eq!(plain(&render(rule)), ["─".repeat(24)]);
         }
         let lines = render("  indented\nflush");
-        let spans: Vec<Vec<&str>> =
-            lines.iter().map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect()).collect();
+        let spans: Vec<Vec<&str>> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
         assert_eq!(spans, [vec!["  ", "indented"], vec!["flush"]]);
     }
 
-    /// A finish on a shorter text than the stream had seen (a new turn
-    /// replaced it) renders the new text from scratch.
     #[test]
     fn finishing_on_a_shorter_text_renders_it_from_scratch() {
         let mut sm = StreamingMarkdown::default();
@@ -560,10 +470,6 @@ mod tests {
         assert_eq!(plain(&sm.finish("new")), ["new"]);
     }
 
-    // ---- StreamingMarkdown: incremental output must match batch render ----
-
-    /// Text + full style per span, per line: a strong equality projection that
-    /// does not depend on `Line: PartialEq`.
     fn sig(lines: &[Line]) -> Vec<Vec<(String, Style)>> {
         lines
             .iter()
@@ -576,8 +482,6 @@ mod tests {
             .collect()
     }
 
-    /// Feed `text` to a fresh `StreamingMarkdown` in `chunk`-byte steps
-    /// (respecting UTF-8 boundaries), mirroring token-by-token arrival.
     fn feed(text: &str, chunk: usize, width: u16) -> StreamingMarkdown {
         let mut sm = StreamingMarkdown::default();
         let mut end = 0;
@@ -625,7 +529,6 @@ mod tests {
     #[test]
     fn streaming_partial_code_line_is_visible_then_commits() {
         let mut sm = StreamingMarkdown::default();
-        // Partial code line (no trailing newline yet) must still be shown.
         sm.update("```rust\nlet x = 1;", 40);
         let mut out = Vec::new();
         sm.copy_into(&mut out);
@@ -634,9 +537,11 @@ mod tests {
             .flat_map(|l| l.spans.iter())
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(joined.contains("let x = 1;"), "partial line hidden: {joined:?}");
+        assert!(
+            joined.contains("let x = 1;"),
+            "partial line hidden: {joined:?}"
+        );
 
-        // Once the newline lands, output matches batch.
         let full = "```rust\nlet x = 1;\n";
         sm.update(full, 40);
         let mut out2 = Vec::new();
@@ -660,7 +565,10 @@ mod tests {
         assert_eq!(sig(&out[..stable]), complete_prefix);
         assert_eq!(
             sig(&out),
-            sig(&wrap_lines(&render("first complete line\npartial grows"), 40)),
+            sig(&wrap_lines(
+                &render("first complete line\npartial grows"),
+                40
+            )),
         );
 
         sm.update("first complete line\npartial grows\nnext", 40);
@@ -668,7 +576,10 @@ mod tests {
         assert_eq!(stable, 2);
         assert_eq!(
             sig(&out),
-            sig(&wrap_lines(&render("first complete line\npartial grows\nnext"), 40)),
+            sig(&wrap_lines(
+                &render("first complete line\npartial grows\nnext"),
+                40
+            )),
         );
     }
 
@@ -677,7 +588,7 @@ mod tests {
         let text = "```rust\nfn main() { let a = 1; let b = 2; let c = 3; done(a, b, c); }\n```\n";
         let mut sm = StreamingMarkdown::default();
         sm.update(text, 80);
-        sm.update(text, 24); // narrow resize: re-wrap the cached lines
+        sm.update(text, 24);
         let mut out = Vec::new();
         sm.copy_into(&mut out);
         assert_eq!(sig(&out), sig(&wrap_lines(&render(text), 24)));
@@ -688,9 +599,9 @@ mod tests {
         let text = "intro line\n```rust\nfn a() { one(); }\nfn b() { two(); }\nfn c() { three(); }\n```\ntrailing prose that is long enough to wrap narrowly\n";
         let mid = text.find("fn c").unwrap();
         let mut sm = StreamingMarkdown::default();
-        sm.update(&text[..mid], 80); // stream some at wide width
-        sm.update(&text[..mid], 30); // resize narrower mid-stream
-        sm.update(text, 30); // keep streaming to completion at new width
+        sm.update(&text[..mid], 80);
+        sm.update(&text[..mid], 30);
+        sm.update(text, 30);
         let mut out = Vec::new();
         sm.copy_into(&mut out);
         assert_eq!(sig(&out), sig(&wrap_lines(&render(text), 30)));
@@ -706,7 +617,6 @@ mod tests {
         sm.copy_into(&mut out);
         assert!(out.is_empty());
         assert_eq!(sm.text_len(), 0);
-        // A shrink (new turn) inside update also resets cleanly.
         sm.update("longer text again\n", 20);
         sm.update("short\n", 20);
         let mut out2 = Vec::new();
@@ -730,16 +640,12 @@ mod tests {
         assert!(stream.is_empty());
     }
 
-    // Streaming-cost comparison for a long code reply (the coding-agent hot
-    // case). Not a correctness test; run with:
-    //   cargo test -p openmax --release -- --ignored --nocapture measure_stream
     #[test]
     #[ignore]
     fn measure_stream_render_cost() {
         use std::time::Instant;
 
         let w: u16 = 100;
-        // ~240-line rust reply, streamed one source line at a time.
         let mut reply = String::from("Here is the implementation you asked for.\n\n```rust\n");
         for i in 0..220 {
             reply.push_str(&format!(
@@ -748,16 +654,12 @@ mod tests {
         }
         reply.push_str("```\n\nThat should cover every case cleanly.\n");
         let lines: Vec<&str> = reply.split_inclusive('\n').collect();
-        // Provider deltas are much smaller than source lines. This fixture is
-        // ASCII, so byte chunks are also valid UTF-8 boundaries.
         let deltas: Vec<&str> = reply
             .as_bytes()
             .chunks(8)
             .map(|chunk| std::str::from_utf8(chunk).unwrap())
             .collect();
 
-        // OLD: full markdown re-render + re-wrap on each completed line (what
-        // the `boundary` trigger did) — O(n) per line, O(n^2) over the reply.
         let mut acc = String::new();
         let t0 = Instant::now();
         for l in &lines {
@@ -768,8 +670,6 @@ mod tests {
         }
         let old_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        // PREVIOUS: highlighting is incremental, but every update clones the
-        // complete accumulated output into the destination buffer.
         let mut acc = String::new();
         let mut sm = StreamingMarkdown::default();
         let mut buf = Vec::new();
@@ -782,8 +682,6 @@ mod tests {
         }
         let clone_all_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        // NEW: preserve the completed prefix and replace only the changing
-        // partial suffix, matching the live TUI buffer path.
         let mut acc = String::new();
         let mut sm = StreamingMarkdown::default();
         let mut buf = Vec::new();
@@ -797,15 +695,10 @@ mod tests {
         }
         let suffix_sync_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        // OLD completion: discard the incremental state and highlight the
-        // finished response from scratch.
         let t0 = Instant::now();
         let batch_finished = render(&reply);
         let batch_finish_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        // NEW completion: promote the already-highlighted stream and commit
-        // only a possible trailing partial line. Include the exact source
-        // comparison that guards the live promotion path.
         let provider_finished = reply.clone();
         let t0 = Instant::now();
         assert_eq!(

@@ -1,5 +1,3 @@
-//! Searchable `/model` picker backed only by user-owned provider catalogs.
-
 use std::path::Path;
 
 use open_max_core::providers;
@@ -21,17 +19,6 @@ pub struct ModelChoice {
     pub active: bool,
 }
 
-impl ModelChoice {
-    fn search_text(&self) -> String {
-        format!(
-            "{} {} {}",
-            self.provider.as_deref().unwrap_or("direct"),
-            self.name,
-            self.id
-        )
-    }
-}
-
 pub struct ModelPickerState {
     pub items: Vec<ModelChoice>,
     pub filtered: Vec<usize>,
@@ -40,14 +27,20 @@ pub struct ModelPickerState {
 }
 
 impl ModelPickerState {
-    pub fn load(data_dir: &Path, active_provider: Option<&str>, active_model: &str, has_flat_endpoint: bool) -> Self {
+    pub fn load(
+        data_dir: &Path,
+        active_provider: Option<&str>,
+        active_model: &str,
+        has_flat_endpoint: bool,
+    ) -> Self {
         let catalogs = providers::load_providers(data_dir);
-        let active_provider = active_provider.map(str::trim).filter(|name| !name.is_empty());
+        let active_provider = active_provider.map(str::trim).filter(|n| !n.is_empty());
         let active_model = active_model.trim();
-        let active_configured = active_provider.map_or(has_flat_endpoint, |name| catalogs.contains_key(name));
+        let active_configured =
+            active_provider.map_or(has_flat_endpoint, |n| catalogs.contains_key(n));
         let mut items = Vec::new();
         for (provider, config) in catalogs {
-            for model in config.models.into_iter().filter(|model| !model.id.is_empty()) {
+            for model in config.models.into_iter().filter(|m| !m.id.is_empty()) {
                 let active = active_provider == Some(provider.as_str()) && model.id == active_model;
                 items.push(ModelChoice {
                     provider: Some(provider.clone()),
@@ -57,8 +50,7 @@ impl ModelPickerState {
                 });
             }
         }
-
-        if active_configured && !active_model.is_empty() && !items.iter().any(|item| item.active) {
+        if active_configured && !active_model.is_empty() && !items.iter().any(|i| i.active) {
             items.push(ModelChoice {
                 provider: active_provider.map(str::to_string),
                 id: active_model.to_string(),
@@ -66,8 +58,11 @@ impl ModelPickerState {
                 active: true,
             });
         }
-        items.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.provider.cmp(&b.provider)));
-
+        items.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| a.provider.cmp(&b.provider))
+        });
         let filtered = (0..items.len()).collect();
         Self {
             items,
@@ -80,7 +75,7 @@ impl ModelPickerState {
     pub fn selected_choice(&self) -> Option<&ModelChoice> {
         self.filtered
             .get(self.selected)
-            .and_then(|index| self.items.get(*index))
+            .and_then(|i| self.items.get(*i))
     }
 
     pub fn push(&mut self, c: char) {
@@ -111,8 +106,14 @@ impl ModelPickerState {
             .items
             .iter()
             .enumerate()
-            .filter_map(|(index, item)| {
-                completion::fuzzy_score(&item.search_text(), query).map(|score| (score, index))
+            .filter_map(|(i, item)| {
+                let text = format!(
+                    "{} {} {}",
+                    item.provider.as_deref().unwrap_or("direct"),
+                    item.name,
+                    item.id
+                );
+                completion::fuzzy_score(&text, query).map(|score| (score, i))
             })
             .collect();
         scored.sort_by(|a, b| {
@@ -120,7 +121,7 @@ impl ModelPickerState {
                 .then_with(|| self.items[b.1].active.cmp(&self.items[a.1].active))
                 .then_with(|| a.1.cmp(&b.1))
         });
-        self.filtered = scored.into_iter().map(|(_, index)| index).collect();
+        self.filtered = scored.into_iter().map(|(_, i)| i).collect();
         self.selected = 0;
     }
 }
@@ -129,24 +130,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &ModelPickerState) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER))
+        .border_style(Style::new().fg(theme::BORDER))
         .title(Span::styled(" Model ", theme::ACCENT_BOLD));
     let inner = block.inner(area);
     block.render(area, frame.buffer_mut());
+
     let mut lines = vec![Line::from(vec![
-        Span::styled("⌕ ", Style::default().fg(theme::ACCENT)),
-        Span::styled(
-            if state.query.is_empty() {
-                "type to filter".to_string()
-            } else {
-                state.query.clone()
-            },
-            if state.query.is_empty() {
-                theme::DIM_ITALIC
-            } else {
-                Style::default()
-            },
-        ),
+        Span::styled("⌕ ", Style::new().fg(theme::ACCENT)),
+        if state.query.is_empty() {
+            Span::styled("type to filter", theme::DIM_ITALIC)
+        } else {
+            Span::raw(state.query.clone())
+        },
     ])];
 
     let rows = inner.height.saturating_sub(2) as usize;
@@ -155,38 +150,51 @@ pub fn render(frame: &mut Frame, area: Rect, state: &ModelPickerState) {
         .selected
         .saturating_sub(visible.saturating_sub(1))
         .min(state.filtered.len().saturating_sub(visible));
+    let row_width = inner.width as usize;
+    let (name_width, provider_width) = match row_width {
+        72.. => (24, 14),
+        48.. => (18, 10),
+        40.. => (10, 10),
+        _ => (10, 8),
+    };
+    let id_width = row_width.saturating_sub(4 + name_width + provider_width);
+
     for (row, item_index) in state.filtered.iter().enumerate().skip(first).take(visible) {
         let item = &state.items[*item_index];
         let selected = row == state.selected;
         let provider = item.provider.as_deref().unwrap_or("direct");
         let marker = if selected { "▸" } else { " " };
         let active = if item.active { "●" } else { " " };
-        let base = if selected { theme::ACCENT_BOLD } else { Style::default() };
-        let row_width = inner.width as usize;
-        let name_width = match row_width {
-            72.. => 24,
-            48.. => 18,
-            _ => 10,
+        let base = if selected {
+            theme::ACCENT_BOLD
+        } else {
+            Style::new()
         };
-        let provider_width = match row_width {
-            72.. => 14,
-            40.. => 10,
-            _ => 8,
-        };
-        let id_width = row_width.saturating_sub(4 + name_width + provider_width);
         lines.push(Line::from(vec![
             Span::styled(format!("{marker} {active} "), base),
-            Span::styled(pad_right(&clip(&item.name, name_width.saturating_sub(1)), name_width), base),
-            Span::styled(pad_right(&clip(provider, provider_width.saturating_sub(1)), provider_width), base.fg(theme::DIM)),
+            Span::styled(
+                pad_right(&clip(&item.name, name_width.saturating_sub(1)), name_width),
+                base,
+            ),
+            Span::styled(
+                pad_right(
+                    &clip(provider, provider_width.saturating_sub(1)),
+                    provider_width,
+                ),
+                base.fg(theme::DIM),
+            ),
             Span::styled(clip(&item.id, id_width), base.fg(theme::DIM)),
         ]));
     }
     if state.filtered.is_empty() {
-        lines.push(Line::from(Span::styled("  no matching configured models", theme::DIM_ITALIC)));
+        lines.push(Line::from(Span::styled(
+            "  no matching configured models",
+            theme::DIM_ITALIC,
+        )));
     }
     lines.push(Line::from(Span::styled(
         "↑/↓ navigate · enter select · type to filter · esc close",
-        Style::default().fg(theme::DIM),
+        Style::new().fg(theme::DIM),
     )));
     Paragraph::new(lines).render(inner, frame.buffer_mut());
     if inner.width > 2 && inner.height > 0 {
@@ -274,7 +282,10 @@ mod tests {
     fn duplicate_ids_remain_distinct_and_provider_order_is_stable() {
         let dir = fixture();
         let unconfigured = ModelPickerState::load(&dir, None, "direct/current", false);
-        assert!(unconfigured.items.iter().all(|item| item.provider.is_some() && !item.active));
+        assert!(unconfigured
+            .items
+            .iter()
+            .all(|item| item.provider.is_some() && !item.active));
         let state = ModelPickerState::load(&dir, Some("  "), "direct/current", true);
         let direct = state.selected_choice().unwrap();
         assert!(direct.active && direct.provider.is_none());
@@ -317,8 +328,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// An active model a catalog lists is not added a second time, and
-    /// stepping through the list wraps around at both ends.
     #[test]
     fn a_listed_active_model_appears_once_and_the_selection_wraps() {
         let dir = fixture();
@@ -335,9 +344,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Each row lays out marker, name, provider and id in columns whose
-    /// widths follow the picker's width, and the cursor sits in the query
-    /// line only while the picker has room for it.
     #[test]
     fn rows_lay_out_columns_by_width_and_the_cursor_needs_room() {
         use ratatui::backend::TestBackend;
@@ -347,24 +353,31 @@ mod tests {
         let state = ModelPickerState::load(&dir, Some("alpha"), "one", false);
         let draw = |width: u16, height: u16| {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| render(frame, frame.area(), &state)).unwrap();
+            terminal
+                .draw(|frame| render(frame, frame.area(), &state))
+                .unwrap();
             let backend = terminal.backend();
             let row: String = if height > 2 {
-                (0..width).map(|x| backend.buffer()[(x, 2)].symbol().to_string()).collect()
+                (0..width)
+                    .map(|x| backend.buffer()[(x, 2)].symbol().to_string())
+                    .collect()
             } else {
                 String::new()
             };
             let cursor = backend.cursor_visible().then(|| backend.cursor_position());
             (row, cursor)
         };
-        // Inside the borders: 78 cells give the name 24 and the provider 14,
-        // and 60 give them 18 and 10; the id takes what is left.
         let (wide, cursor) = draw(80, 10);
-        assert_eq!(wide, format!("│▸ ● {:<24}{:<14}{:<36}│", "Model One", "alpha", "one"));
+        assert_eq!(
+            wide,
+            format!("│▸ ● {:<24}{:<14}{:<36}│", "Model One", "alpha", "one")
+        );
         assert_eq!(cursor, Some(Position::new(3, 1)));
         let (medium, _) = draw(62, 10);
-        assert_eq!(medium, format!("│▸ ● {:<18}{:<10}{:<28}│", "Model One", "alpha", "one"));
-        // Two cells wide or no rows high, there is nowhere to put it.
+        assert_eq!(
+            medium,
+            format!("│▸ ● {:<18}{:<10}{:<28}│", "Model One", "alpha", "one")
+        );
         assert_eq!(draw(4, 10).1, None);
         assert_eq!(draw(20, 2).1, None);
         let _ = fs::remove_dir_all(dir);

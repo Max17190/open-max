@@ -1,16 +1,11 @@
-//! Compact one-line tool results. Full output and diffs are available on
-//! demand (Ctrl+O); failures retain one diagnostic line in the transcript.
-
 use std::time::Duration;
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::text::clip_inline;
+use super::text::{clip_inline, strip_escapes};
 use crate::theme;
 
-/// Lines for a finished tool call: status glyph, name, summary, and an
-/// optional first failure line.
 pub fn tool_block(
     name: &str,
     summary: &str,
@@ -29,74 +24,76 @@ pub fn tool_block_timed(
     diff: Option<&DiffText>,
     duration: Option<Duration>,
 ) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(theme::DIM);
     let (glyph, glyph_style) = if ok {
-        ("✓", Style::default().fg(theme::OK))
+        ("✓", Style::new().fg(theme::OK))
     } else {
-        ("✗", Style::default().fg(theme::ERR))
+        ("✗", Style::new().fg(theme::ERR))
     };
     let mut header = vec![
-        Span::styled(glyph.to_string(), glyph_style),
+        Span::styled(glyph, glyph_style),
         Span::raw(" "),
         Span::styled(human_name(name), theme::ACCENT_BOLD),
         Span::raw(" "),
     ];
     match diff {
-        // For edits the path plus change counts say it all; the summary would
-        // repeat the path.
         Some(d) => header.extend([
-            Span::styled(clip_inline(&d.path, 90), Style::default().fg(theme::DIM)),
+            Span::styled(clip_inline(&d.path, 90), dim),
             Span::raw("  "),
-            Span::styled(format!("+{}", d.added), Style::default().fg(theme::OK)),
+            Span::styled(format!("+{}", d.added), Style::new().fg(theme::OK)),
             Span::raw(" "),
-            Span::styled(format!("−{}", d.removed), Style::default().fg(theme::ERR)),
+            Span::styled(format!("−{}", d.removed), Style::new().fg(theme::ERR)),
         ]),
-        None => header.push(Span::styled(
-            clip_inline(summary, 90),
-            Style::default().fg(theme::DIM),
-        )),
+        None => header.push(Span::styled(clip_inline(summary, 90), dim)),
     }
-    if let Some(duration) = duration {
-        header.extend([
-            Span::raw("  "),
-            Span::styled(format_duration(duration), Style::default().fg(theme::DIM)),
-        ]);
+    if let Some(d) = duration {
+        let elapsed = if d.as_secs() > 0 {
+            format!("{:.1}s", d.as_secs_f64())
+        } else {
+            format!("{}ms", d.as_millis())
+        };
+        header.extend([Span::raw("  "), Span::styled(elapsed, dim)]);
     }
     let mut lines = vec![Line::from(header)];
     if !ok {
-        // Measured after the escape sequences go: a line holding only a
-        // color reset is not the diagnostic.
         if let Some(reason) = output
             .lines()
-            .map(super::text::strip_escapes)
-            .find(|line| !line.trim().is_empty())
+            .map(strip_escapes)
+            .find(|l| !l.trim().is_empty())
         {
             lines.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(clip_inline(&reason, 110), Style::default().fg(theme::ERR)),
+                Span::styled(clip_inline(&reason, 110), Style::new().fg(theme::ERR)),
             ]));
         }
     }
     lines
 }
 
-/// A running tool, shown in the live viewport while it executes.
 pub fn running_line(name: &str, summary: &str) -> Line<'static> {
     Line::from(vec![
-        Span::styled("⚙ ", Style::default().fg(theme::WARN)),
-        Span::styled(human_name(name), Style::default().fg(theme::ACCENT)),
+        Span::styled("⚙ ", Style::new().fg(theme::WARN)),
+        Span::styled(human_name(name), Style::new().fg(theme::ACCENT)),
         Span::raw(" "),
-        Span::styled(clip_inline(summary, 90), Style::default().fg(theme::DIM)),
+        Span::styled(clip_inline(summary, 90), Style::new().fg(theme::DIM)),
     ])
 }
 
-/// The dim row under a running command: how many lines it has printed and
-/// the last one, clipped to `width` cells, its escape sequences and other
-/// control characters gone so the row stays one row.
 pub fn progress_line(line: &str, lines: u64, width: usize) -> Line<'static> {
-    let count = if lines == 1 { "1 line".to_string() } else { format!("{lines} lines") };
-    let line: String = super::text::strip_escapes(line).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let text = if line.trim().is_empty() { count } else { format!("{count} · {}", line.trim()) };
-    Line::from(Span::styled(format!("  └ {}", clip_inline(&text, width.saturating_sub(4))), Style::default().fg(theme::DIM)))
+    let s = if lines == 1 { "" } else { "s" };
+    let clean: String = strip_escapes(line)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text = if clean.trim().is_empty() {
+        format!("{lines} line{s}")
+    } else {
+        format!("{lines} line{s} · {}", clean.trim())
+    };
+    Line::from(Span::styled(
+        format!("  └ {}", clip_inline(&text, width.saturating_sub(4))),
+        Style::new().fg(theme::DIM),
+    ))
 }
 
 pub fn human_name(name: &str) -> String {
@@ -115,14 +112,6 @@ pub fn human_name(name: &str) -> String {
             }
             label
         }
-    }
-}
-
-fn format_duration(duration: Duration) -> String {
-    if duration.as_secs() > 0 {
-        format!("{:.1}s", duration.as_secs_f64())
-    } else {
-        format!("{}ms", duration.as_millis())
     }
 }
 
