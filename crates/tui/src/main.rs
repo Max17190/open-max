@@ -1,16 +1,16 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 mod app;
-mod clipboard;
 mod chatgpt;
-mod setup;
-mod completion;
-mod gate;
 mod check;
+mod clipboard;
+mod completion;
+mod exit_summary;
+mod gate;
 mod headless;
 mod input;
 mod leftover;
-mod exit_summary;
 mod mcp;
+mod setup;
 mod stdio;
 mod subagent;
 mod theme;
@@ -18,14 +18,23 @@ mod ui;
 mod update;
 
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, queue};
 use open_max_core::state::{default_data_dir, Core};
+use open_max_core::{
+    config, doctor, execution, prompt, providers, recall, registry, sessions, skills, spec,
+    text::one_line, trust,
+};
+use tokio::sync::Notify;
 
 const HELP: &str = "openmax: a barebones high-performance agent harness
 
@@ -170,13 +179,10 @@ struct CliArgs {
     chatgpt: Option<String>,
     account: Option<String>,
     continue_session: bool,
-    /// `--session`: the session `--continue` resumes instead of the latest.
     session: Option<String>,
     model: Option<String>,
-    reasoning_effort: Option<Option<open_max_core::config::ReasoningEffort>>,
+    reasoning_effort: Option<Option<config::ReasoningEffort>>,
     provider: Option<String>,
-    /// `--base-url`, `--api-key`, `--context-tokens`: with `--model`, the
-    /// settings keys a first run writes (see `config::KeyFlags`).
     base_url: Option<String>,
     api_key: Option<String>,
     context_tokens: Option<usize>,
@@ -184,50 +190,28 @@ struct CliArgs {
     max_agent_iterations: Option<usize>,
     print: bool,
     second_look: bool,
-    check_effort: Option<Option<open_max_core::config::ReasoningEffort>>,
+    check_effort: Option<Option<config::ReasoningEffort>>,
     no_recovery: bool,
     json: bool,
     stdio: bool,
     check: bool,
     run_examples: bool,
-    /// `--check --all`: print every finding's row, ok rows included.
     all: bool,
-    /// Query string for `--recall`: ranked search over this project's own
-    /// session history and memories.
     recall: Option<String>,
-    /// `--replay`: the session event log to print.
     replay: Option<String>,
-    /// Surface name whose authoring contract should be printed (`--spec`).
     spec: Option<String>,
-    /// `--mcp-list`: print an MCP server's tools as a skill body.
     mcp_list: bool,
-    /// `--mcp-call`: call one tool of an MCP server, read on stdin.
     mcp_call: bool,
-    /// The MCP server's own command line: every word after `--`, kept as
-    /// separate argv words (prompt words are joined with spaces).
     mcp_server: Option<Vec<OsString>>,
-    /// `--mcp-timeout`: seconds each wait for an MCP server reply may take.
     mcp_timeout: Option<u64>,
     trust_project: bool,
     permissions: Option<String>,
-    /// `--subagent`: the task one child session runs in a new worktree (see
-    /// `subagent`).
     subagent: Option<String>,
     update: bool,
-    /// `--worktree`: the git worktree isolation `--subagent` runs its child in.
     worktree: bool,
-    /// `--readonly`: run `--subagent` in `readonly` mode (in-place without git when `--worktree` is absent).
     readonly: bool,
-    /// One prompt string per headless turn (tokens between repeated -p flags
-    /// are joined with spaces into a single turn).
     prompts: Vec<String>,
-    /// Every command-line word that is prompt text, as given, for
-    /// `hide_from_command_line`.
     prompt_words: Vec<String>,
-}
-
-fn parse_args() -> Result<CliArgs, lexopt::Error> {
-    parse_args_from(std::env::args_os().skip(1))
 }
 
 fn parse_args_from<I, T>(args: I) -> Result<CliArgs, lexopt::Error>
@@ -237,13 +221,9 @@ where
 {
     use lexopt::prelude::*;
     let mut out = CliArgs::default();
-    // Tokens for the current -p group; flushed into prompts on the next -p or end.
     let mut current: Vec<String> = Vec::new();
     let mut parser = lexopt::Parser::from_args(args);
     loop {
-        // Once an MCP operation is named, a `--` starts the server's command
-        // line, which is the server's to parse: `npx -y pkg` must not reach
-        // this parser as a `-y` option.
         if (out.mcp_list || out.mcp_call) && out.mcp_server.is_none() {
             if let Some(mut raw) = parser.try_raw_args() {
                 if raw.next_if(|word| word == "--").is_some() {
@@ -254,39 +234,51 @@ where
         let Some(arg) = parser.next()? else { break };
         match arg {
             Long(flag @ ("login" | "logout")) => {
-                let slot = if flag == "login" { &mut out.login } else { &mut out.logout };
+                let slot = if flag == "login" {
+                    &mut out.login
+                } else {
+                    &mut out.logout
+                };
                 if slot.is_some() {
-                    return Err(lexopt::Error::from(format!("--{flag} given twice; run one at a time")));
+                    return Err(lexopt::Error::from(format!(
+                        "--{flag} given twice; run one at a time"
+                    )));
                 }
-                *slot = Some(parser.optional_value().map(|value| value.string()).transpose()?);
+                *slot = Some(parser.optional_value().map(|v| v.string()).transpose()?);
             }
             Long("chatgpt") => set_once(&mut out.chatgpt, "--chatgpt", &mut parser)?,
             Long("account") => set_once(&mut out.account, "--account", &mut parser)?,
             Short('c') | Long("continue") => out.continue_session = true,
-            Long("session") => { set_once(&mut out.session, "--session", &mut parser)?; out.continue_session = true }
+            Long("session") => {
+                set_once(&mut out.session, "--session", &mut parser)?;
+                out.continue_session = true;
+            }
             Short('m') | Long("model") => out.model = Some(parser.value()?.string()?),
-            Long("effort") => {
+            Long(flag @ ("effort" | "check-effort")) => {
+                let is_effort = flag == "effort";
                 let value = parser.value()?.string()?;
-                out.reasoning_effort = Some(open_max_core::config::ReasoningEffort::parse(&value).map_err(lexopt::Error::from)?);
+                let parsed = config::ReasoningEffort::parse(&value).map_err(lexopt::Error::from)?;
+                if is_effort {
+                    out.reasoning_effort = Some(parsed);
+                } else {
+                    out.check_effort = Some(parsed);
+                }
             }
             Long("provider") => out.provider = Some(parser.value()?.string()?),
             Long("base-url") => out.base_url = Some(parser.value()?.string()?),
             Long("api-key") => out.api_key = Some(parser.value()?.string()?),
             Long("context-tokens") => out.context_tokens = Some(parser.value()?.parse()?),
             Long("max-agent-tokens") => out.max_agent_tokens = Some(parser.value()?.parse()?),
-            Long("max-agent-iterations") => out.max_agent_iterations = Some(parser.value()?.parse()?),
+            Long("max-agent-iterations") => {
+                out.max_agent_iterations = Some(parser.value()?.parse()?)
+            }
             Short('p') | Long("print") => {
                 if out.print {
-                    // Subsequent -p closes the previous prompt; empty is an error.
                     flush_prompt_tokens(&mut out.prompts, &mut current)?;
                 }
                 out.print = true;
             }
             Long("second-look") => out.second_look = true,
-            Long("check-effort") => {
-                let value = parser.value()?.string()?;
-                out.check_effort = Some(open_max_core::config::ReasoningEffort::parse(&value).map_err(lexopt::Error::from)?);
-            }
             Long("no-recovery") => out.no_recovery = true,
             Long("json") => out.json = true,
             Long("stdio") => out.stdio = true,
@@ -315,7 +307,9 @@ where
             }
             Value(v) => {
                 let target = out.login.as_mut().or(out.logout.as_mut());
-                if let Some(target) = target.filter(|target| target.is_none() && current.is_empty() && !out.print) {
+                if let Some(target) =
+                    target.filter(|t| t.is_none() && current.is_empty() && !out.print)
+                {
                     *target = Some(v.string()?);
                 } else {
                     let word = v.string()?;
@@ -327,26 +321,24 @@ where
                 let hint = if out.mcp_list || out.mcp_call {
                     Some("an MCP server's command and its options go after --")
                 } else {
-                    spelling_hint(&arg).or(out.print.then_some("a prompt that starts with '-' goes last, after --"))
+                    spelling_hint(&arg).or(out
+                        .print
+                        .then_some("a prompt that starts with '-' goes last, after --"))
                 };
                 let error = arg.unexpected();
                 return Err(match hint {
-                    Some(hint) => lexopt::Error::from(format!("{error}; {hint}")),
+                    Some(h) => lexopt::Error::from(format!("{error}; {h}")),
                     None => error,
                 });
             }
         }
     }
-    // A lone -p with no text reads its prompt from standard input.
     if !current.is_empty() || (out.print && !out.prompts.is_empty()) {
         flush_prompt_tokens(&mut out.prompts, &mut current)?;
     }
     Ok(out)
 }
 
-/// Store the value of an operation that acts on one thing. A second
-/// occurrence would replace the first, which was then dropped without a word
-/// (`--spec tools --spec hooks` printed only hooks and exited 0), so it is refused.
 fn set_once(
     slot: &mut Option<String>,
     flag: &str,
@@ -354,7 +346,9 @@ fn set_once(
 ) -> Result<(), lexopt::Error> {
     use lexopt::ValueExt;
     if slot.is_some() {
-        return Err(lexopt::Error::from(format!("{flag} given twice; run one at a time")));
+        return Err(lexopt::Error::from(format!(
+            "{flag} given twice; run one at a time"
+        )));
     }
     *slot = Some(parser.value()?.string()?);
     Ok(())
@@ -367,39 +361,21 @@ fn flush_prompt_tokens(
     let joined = current.join(" ");
     current.clear();
     if joined.trim().is_empty() {
-        return Err(lexopt::Error::from("each --print requires a non-empty prompt"));
+        return Err(lexopt::Error::from(
+            "each --print requires a non-empty prompt",
+        ));
     }
     prompts.push(joined);
     Ok(())
 }
 
-/// Whether a human is standing behind an authority-changing command
-/// (`--trust-project`, `--permissions`, `--login`, `--logout`, `--chatgpt`).
-/// Two walls, both required:
-///
-/// 1. Not agent-spawned: the `OPENMAX_SESSION` marker every child carries.
-///    That marker alone is one `env -u` away.
-/// 2. An interactive terminal on stdin. A `bash` tool call has piped stdio and
-///    no tty; the marker can be unset, while a terminal cannot be conjured
-///    without allocating a pty.
-///
-/// Human automation (CI, test automation, `cargo test`) has no terminal and is
-/// still a human act: `OPENMAX_HUMAN_ATTEST=1` states that explicitly. It
-/// is honored only when the session marker is ABSENT, and it is a variable
-/// a human sets on purpose - never one a session exports to its children -
-/// so an agent must both unset the marker AND forge the attestation, which
-/// is a deliberate act with a name, not a stumbled-into one-liner.
-///
-/// The refusal is returned for the caller to print before it exits 3, so a
-/// session that already holds the terminal hands it back first.
+// Two-wall guard: reject agent-spawned processes (OPENMAX_SESSION) and non-tty callers unless OPENMAX_HUMAN_ATTEST=1.
 fn require_human(what: &str, repair: &str) -> Result<(), String> {
     if std::env::var_os("OPENMAX_SESSION").is_some() {
-        return Err(format!(
-            "{what} is a human action: this process was started from an agent session; ask the user to run `{repair}`"
-        ));
+        return Err(format!("{what} is a human action: this process was started from an agent session; ask the user to run `{repair}`"));
     }
     let attested = std::env::var_os("OPENMAX_HUMAN_ATTEST").is_some_and(|v| v == "1");
-    if !attested && !std::io::stdin().is_terminal() {
+    if !attested && !io::stdin().is_terminal() {
         return Err(format!(
             "{what} is a human action and this process has no terminal; run `{repair}` from an interactive shell (automation a human runs may set OPENMAX_HUMAN_ATTEST=1)"
         ));
@@ -407,142 +383,132 @@ fn require_human(what: &str, repair: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The one operation a command line names, None for the interactive
-/// session, or why the command line is refused before anything runs.
-///
-/// `main` performs one operation, and every operation but a session exits
-/// when it is done, before the next one is considered. A second operation,
-/// or an option only another operation reads, was dropped without a word and
-/// the run exited as if that work had happened: `--check --spec tools` printed
-/// a spec and exited 0 having validated nothing. Every combination of
-/// different flags is decided here, and each refusal names both sides of the
-/// conflict (one operation given twice is refused while parsing, by
-/// `set_once`). The destructure below is exhaustive, so a new `CliArgs` field
-/// stops compiling here until it is placed among the operations or options.
 fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
-    let CliArgs {
-        login,
-        logout,
-        chatgpt,
-        account,
-        continue_session,
-        session,
-        model,
-        reasoning_effort,
-        provider,
-        base_url,
-        api_key,
-        context_tokens,
-        max_agent_tokens,
-        max_agent_iterations,
-        print,
-        second_look,
-        check_effort,
-        no_recovery,
-        json,
-        stdio,
-        check,
-        run_examples,
-        all,
-        recall,
-        replay,
-        spec,
-        mcp_list,
-        mcp_call,
-        mcp_server,
-        mcp_timeout,
-        trust_project,
-        permissions,
-        subagent,
-        update,
-        worktree,
-        readonly,
-        prompts,
-        // The words `prompts` is made of; not a flag of its own.
-        prompt_words: _,
-    } = cli;
-    // Each operation, named by its flag. `--check --stdio` is one operation
-    // of its own: validating a protocol stream on stdin.
-    let operations: Vec<&'static str> = [
-        (login.is_some(), "--login"),
-        (logout.is_some(), "--logout"),
-        (chatgpt.is_some(), "--chatgpt"),
-        (spec.is_some(), "--spec"),
-        (*mcp_list, "--mcp-list"),
-        (*mcp_call, "--mcp-call"),
-        (recall.is_some(), "--recall"),
-        (replay.is_some(), "--replay"),
-        (*check, if *stdio { "--check --stdio" } else { "--check" }),
-        (*stdio && !*check, "--stdio"),
-        (*print, "--print"),
-        (subagent.is_some(), "--subagent"),
-        (*update, "--update"),
+    let mut ops = [
+        (cli.login.is_some(), "--login"),
+        (cli.logout.is_some(), "--logout"),
+        (cli.chatgpt.is_some(), "--chatgpt"),
+        (cli.spec.is_some(), "--spec"),
+        (cli.mcp_list, "--mcp-list"),
+        (cli.mcp_call, "--mcp-call"),
+        (cli.recall.is_some(), "--recall"),
+        (cli.replay.is_some(), "--replay"),
+        (
+            cli.check,
+            if cli.stdio {
+                "--check --stdio"
+            } else {
+                "--check"
+            },
+        ),
+        (cli.stdio && !cli.check, "--stdio"),
+        (cli.print, "--print"),
+        (cli.subagent.is_some(), "--subagent"),
+        (cli.update, "--update"),
     ]
     .into_iter()
-    .filter_map(|(on, flag)| on.then_some(flag))
-    .collect();
-    if let [first, second, ..] = operations.as_slice() {
-        return Err(format!("{first} and {second} are separate operations; run them one at a time"));
+    .filter_map(|(on, flag)| on.then_some(flag));
+    let operation = ops.next();
+    if let (Some(first), Some(second)) = (operation, ops.next()) {
+        return Err(format!(
+            "{first} and {second} are separate operations; run them one at a time"
+        ));
     }
-    // None is the interactive session.
-    let operation = operations.first().copied();
-    // Each option and the operations that read it.
+
     const SESSIONS: &[Option<&str>] = &[None, Some("--stdio"), Some("--print")];
-    // A sub-agent's child is a session too, but a new one in a new worktree.
     const RUNS: &[Option<&str>] = &[None, Some("--stdio"), Some("--print"), Some("--subagent")];
     const MCP: &[Option<&str>] = &[Some("--mcp-list"), Some("--mcp-call")];
     let options: [(bool, &str, &[Option<&str>]); 22] = [
-        (account.is_some(), "--account", &[Some("--chatgpt")]),
-        (*trust_project, "--trust-project", RUNS),
-        (permissions.is_some(), "--permissions", RUNS),
-        (*continue_session, "--continue", SESSIONS),
-        (session.is_some(), "--session", SESSIONS),
-        (model.is_some(), "--model", RUNS),
-        (reasoning_effort.is_some(), "--effort", RUNS),
-        (provider.is_some(), "--provider", RUNS),
-        (base_url.is_some(), "--base-url", RUNS),
-        (api_key.is_some(), "--api-key", RUNS),
-        (context_tokens.is_some(), "--context-tokens", RUNS),
-        (max_agent_tokens.is_some(), "--max-agent-tokens", &RUNS[1..]), // runs a program starts
-        (max_agent_iterations.is_some(), "--max-agent-iterations", &RUNS[1..]),
-        (*json, "--json", &[Some("--print"), Some("--subagent"), Some("--check"), Some("--recall"), Some("--replay"), Some("--mcp-list")]),
-        (*run_examples, "--run-examples", &[Some("--check")]),
-        (*all, "--all", &[Some("--check")]),
-        (mcp_timeout.is_some(), "--mcp-timeout", MCP),
-        (*worktree, "--worktree", &[Some("--subagent")]),
-        (*readonly, "--readonly", &[Some("--subagent")]),
-        (*second_look, "--second-look", &[Some("--print")]),
-        (check_effort.is_some(), "--check-effort", &[Some("--print")]),
-        (*no_recovery, "--no-recovery", &[Some("--print")]),
+        (cli.account.is_some(), "--account", &[Some("--chatgpt")]),
+        (cli.trust_project, "--trust-project", RUNS),
+        (cli.permissions.is_some(), "--permissions", RUNS),
+        (cli.continue_session, "--continue", SESSIONS),
+        (cli.session.is_some(), "--session", SESSIONS),
+        (cli.model.is_some(), "--model", RUNS),
+        (cli.reasoning_effort.is_some(), "--effort", RUNS),
+        (cli.provider.is_some(), "--provider", RUNS),
+        (cli.base_url.is_some(), "--base-url", RUNS),
+        (cli.api_key.is_some(), "--api-key", RUNS),
+        (cli.context_tokens.is_some(), "--context-tokens", RUNS),
+        (
+            cli.max_agent_tokens.is_some(),
+            "--max-agent-tokens",
+            &RUNS[1..],
+        ),
+        (
+            cli.max_agent_iterations.is_some(),
+            "--max-agent-iterations",
+            &RUNS[1..],
+        ),
+        (
+            cli.json,
+            "--json",
+            &[
+                Some("--print"),
+                Some("--subagent"),
+                Some("--check"),
+                Some("--recall"),
+                Some("--replay"),
+                Some("--mcp-list"),
+            ],
+        ),
+        (cli.run_examples, "--run-examples", &[Some("--check")]),
+        (cli.all, "--all", &[Some("--check")]),
+        (cli.mcp_timeout.is_some(), "--mcp-timeout", MCP),
+        (cli.worktree, "--worktree", &[Some("--subagent")]),
+        (cli.readonly, "--readonly", &[Some("--subagent")]),
+        (cli.second_look, "--second-look", &[Some("--print")]),
+        (
+            cli.check_effort.is_some(),
+            "--check-effort",
+            &[Some("--print")],
+        ),
+        (cli.no_recovery, "--no-recovery", &[Some("--print")]),
     ];
     for (on, flag, readers) in options {
         if !on || readers.contains(&operation) {
             continue;
         }
         return Err(match operation {
-            Some(operation) => format!("{operation} does not use {flag}; run them separately"),
+            Some(op) => format!("{op} does not use {flag}; run them separately"),
             None => {
-                let readers: Vec<&str> = readers.iter().flatten().copied().collect();
-                let readers = match readers.split_last() {
-                    Some((last, rest)) if !rest.is_empty() => format!("{}, or {last}", rest.join(", ")),
-                    _ => readers.concat(),
+                let names: Vec<&str> = readers.iter().flatten().copied().collect();
+                let list = match names.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => {
+                        format!("{}, or {last}", rest.join(", "))
+                    }
+                    _ => names.concat(),
                 };
-                format!("{flag} requires {readers}")
+                format!("{flag} requires {list}")
             }
         });
     }
-    if *second_look && prompts.len() > 1 { return Err("--second-look checks one prompt; give a single -p".into()) }
-    if check_effort.is_some() && !*second_look { return Err("--check-effort requires --second-look".into()) }
-    if *no_recovery && !*second_look { return Err("--no-recovery requires --second-look".into()) }
-    if let Some(mode) = permissions.as_deref().filter(|mode| open_max_core::config::ApprovalMode::parse(mode).is_none()) { return Err(format!("--permissions takes auto, ask or readonly, not '{mode}'")) }
-    // A replay prints the JSON lines `--print --json` prints, so it is asked
-    // for the same way.
-    if operation == Some("--replay") && !*json {
+    if cli.second_look && cli.prompts.len() > 1 {
+        return Err("--second-look checks one prompt; give a single -p".into());
+    }
+    for (on, flag) in [
+        (cli.check_effort.is_some(), "--check-effort"),
+        (cli.no_recovery, "--no-recovery"),
+    ] {
+        if on && !cli.second_look {
+            return Err(format!("{flag} requires --second-look"));
+        }
+    }
+    if let Some(mode) = cli
+        .permissions
+        .as_deref()
+        .filter(|m| config::ApprovalMode::parse(m).is_none())
+    {
+        return Err(format!(
+            "--permissions takes auto, ask or readonly, not '{mode}'"
+        ));
+    }
+    if operation == Some("--replay") && !cli.json {
         return Err("--replay prints the recorded JSON lines; add --json".into());
     }
-    if let Some(operation) = operation.filter(|op| *op != "--print" && !prompts.is_empty()) {
-        let words = open_max_core::text::one_line(&prompts.join(" "));
-        let hint = match operation {
+    if let Some(op) = operation.filter(|op| *op != "--print" && !cli.prompts.is_empty()) {
+        let words = one_line(&cli.prompts.join(" "));
+        let hint = match op {
             "--stdio" => "; it reads commands on stdin",
             "--check --stdio" => "; it reads the stream on stdin",
             "--mcp-list" => "; the server's command goes after --",
@@ -550,57 +516,66 @@ fn operation(cli: &CliArgs) -> Result<Option<&'static str>, String> {
             "--subagent" => "; the task is the one quoted argument after --subagent",
             _ => "",
         };
-        return Err(format!("{operation} takes no other arguments (got '{words}'){hint}"));
+        return Err(format!(
+            "{op} takes no other arguments (got '{words}'){hint}"
+        ));
     }
-    if let Some(operation @ ("--mcp-list" | "--mcp-call")) = operation {
-        if mcp_server.as_ref().is_none_or(|words| words.is_empty()) {
+    if let Some(op @ ("--mcp-list" | "--mcp-call")) = operation {
+        if cli.mcp_server.as_ref().is_none_or(Vec::is_empty) {
             return Err(format!(
-                "{operation} needs the MCP server's command after --: openmax {operation} -- <command> [args...]"
+                "{op} needs the MCP server's command after --: openmax {op} -- <command> [args...]"
             ));
         }
     }
-    if let Some(task) = subagent {
+    if let Some(task) = &cli.subagent {
         if task.trim().is_empty() {
             return Err("--subagent requires a non-empty task".into());
         }
-        // Isolation is explicit on the command line: either a new git worktree
-        // or in-place readonly mode with no writes.
-        if !*worktree && !*readonly {
+        if !cli.worktree && !cli.readonly {
             return Err(
-                "--subagent requires --worktree or --readonly; --worktree runs the child in a new git worktree and --readonly runs it in place without writes (-p runs a task in this tree)"
-                    .into(),
+                "--subagent requires --worktree or --readonly; --worktree runs the child in a new git worktree and --readonly runs it in place without writes (-p runs a task in this tree)".into(),
             );
         }
     }
-    if mcp_timeout.is_some_and(|secs| !(1..=mcp::MAX_TIMEOUT_SECS).contains(&secs)) {
-        return Err(format!("--mcp-timeout takes 1 to {} seconds", mcp::MAX_TIMEOUT_SECS));
+    if cli
+        .mcp_timeout
+        .is_some_and(|secs| !(1..=mcp::MAX_TIMEOUT_SECS).contains(&secs))
+    {
+        return Err(format!(
+            "--mcp-timeout takes 1 to {} seconds",
+            mcp::MAX_TIMEOUT_SECS
+        ));
     }
-    // A named provider carries its own base_url and key, so a flag for
-    // either beside it would be ignored or sent to the wrong server.
-    for (on, flag) in [(base_url.is_some(), "--base-url"), (api_key.is_some(), "--api-key")] {
-        if on && provider.is_some() {
-            return Err(format!(
-                "--provider and {flag} both choose the endpoint; a provider's base_url and key are in ~/.openmax/providers.json"
-            ));
+    for (on, flag) in [
+        (cli.base_url.is_some(), "--base-url"),
+        (cli.api_key.is_some(), "--api-key"),
+    ] {
+        if on && cli.provider.is_some() {
+            return Err(format!("--provider and {flag} both choose the endpoint; a provider's base_url and key are in ~/.openmax/providers.json"));
         }
     }
-    for (target, flag) in [(login, "--login"), (logout, "--logout")] {
-        if target.as_ref().and_then(Option::as_ref).is_some_and(|name| name.trim().is_empty()) {
+    for (target, flag) in [(&cli.login, "--login"), (&cli.logout, "--logout")] {
+        if target
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|name| name.trim().is_empty())
+        {
             return Err(format!("{flag} takes a non-empty provider name"));
         }
     }
-    if chatgpt.as_deref().is_some_and(|a| !matches!(a, "login" | "logout" | "status" | "models")) {
+    if cli
+        .chatgpt
+        .as_deref()
+        .is_some_and(|a| !matches!(a, "login" | "logout" | "status" | "models"))
+    {
         return Err("--chatgpt takes login, logout, status, or models".into());
     }
     key_flags(cli).problem().map_or(Ok(operation), Err)
 }
 
-/// The settings flags of this command line, for `Core::apply_key_flags`,
-/// trimmed once here, so the value checked is the value written and
-/// compared with the file's.
-fn key_flags(cli: &CliArgs) -> open_max_core::config::KeyFlags {
-    let trimmed = |value: &Option<String>| value.as_deref().map(|v| v.trim().to_string());
-    open_max_core::config::KeyFlags {
+fn key_flags(cli: &CliArgs) -> config::KeyFlags {
+    let trimmed = |v: &Option<String>| v.as_deref().map(|s| s.trim().to_string());
+    config::KeyFlags {
         provider: trimmed(&cli.provider),
         base_url: trimmed(&cli.base_url),
         api_key: trimmed(&cli.api_key),
@@ -612,85 +587,63 @@ fn key_flags(cli: &CliArgs) -> open_max_core::config::KeyFlags {
     }
 }
 
-/// Why `--context-tokens` does not size this run, or None. settings.json's
-/// `context_tokens` is a provider's fallback: the window its providers.json
-/// entry gives the model wins, so the flag, written or not, is not the
-/// window the run uses.
-fn unused_window(flag: usize, endpoint: &open_max_core::providers::ActiveEndpoint) -> Option<String> {
-    let provider = endpoint.provider.as_deref().unwrap_or_default();
-    (flag != endpoint.context_tokens).then(|| {
-        format!(
-            "--context-tokens {flag} is not this run's window: provider '{provider}' gives model {} {} tokens in ~/.openmax/providers.json, which wins",
-            endpoint.model, endpoint.context_tokens
-        )
-    })
-}
-
-/// Why the settings flags cannot configure this run, read against
-/// settings.json before the trust grant so a refused flag writes nothing,
-/// or None (see `KeyFlags::conflict`). A settings file that does not parse
-/// is left for `Core::new` to report.
-fn settings_conflict(cli: &CliArgs, data_dir: &std::path::Path) -> Option<String> {
-    open_max_core::config::load(data_dir).ok().and_then(|file| key_flags(cli).conflict(&file))
+fn settings_conflict(cli: &CliArgs, data_dir: &Path) -> Option<String> {
+    config::load(data_dir)
+        .ok()
+        .and_then(|file| key_flags(cli).conflict(&file))
 }
 
 fn spelling_hint(arg: &lexopt::Arg<'_>) -> Option<&'static str> {
     use lexopt::prelude::*;
     match arg {
-        Long("resume") | Short('r') => Some("use --continue for the latest session or --session <id> for a named session"),
+        Long("resume") | Short('r') => {
+            Some("use --continue for the latest session or --session <id> for a named session")
+        }
         Long("max-rounds") => Some("use --max-agent-iterations <n> to cap rounds per turn"),
         Value(word) if word == "help" => Some("'help' is not a command"),
-        Value(word) if word == "version" => Some("'version' is not a command; use --version to see the version"),
+        Value(word) if word == "version" => {
+            Some("'version' is not a command; use --version to see the version")
+        }
         _ => None,
     }
 }
 
 #[cold]
 fn usage_error(reason: impl std::fmt::Display) -> ! {
-    let reason = open_max_core::text::one_line(&reason.to_string());
+    let reason = one_line(&reason.to_string());
     eprintln!("openmax: {reason}\nRun openmax --help to see the options.");
     std::process::exit(2);
 }
 
-fn main() -> std::io::Result<std::process::ExitCode> {
-    let cli = match parse_args() {
+fn main() -> io::Result<ExitCode> {
+    let cli = match parse_args_from(std::env::args_os().skip(1)) {
         Ok(a) => a,
-        // A run's watcher: a command line no run parses (`execution::lifeline`).
-        Err(_) if open_max_core::execution::lifeline(&std::env::args_os().skip(1).collect::<Vec<_>>()) => {
-            return Ok(std::process::ExitCode::SUCCESS);
+        Err(_) if execution::lifeline(&std::env::args_os().skip(1).collect::<Vec<_>>()) => {
+            return Ok(ExitCode::SUCCESS);
         }
         Err(e) => usage_error(e),
     };
-
-    let operation = match operation(&cli) {
-        Ok(operation) => operation,
-        Err(reason) => usage_error(reason),
-    };
-
-    // While this is the only thread, and before any tool or hook can run.
+    let operation = operation(&cli).unwrap_or_else(|r| usage_error(r));
+    // Must run single-threaded before any tool or hook starts.
     hide_from_command_line(cli.prompt_words.iter().chain(&cli.subagent));
 
     if let Some(file) = &cli.replay {
-        std::process::exit(replay(std::path::Path::new(file)));
+        std::process::exit(replay(Path::new(file)));
     }
-
-    // Here, while this is the only thread: no other reads the environment.
     if operation == Some("--subagent") && cli.worktree {
         subagent::clear_repository_variables();
     }
 
-    // The interactive session at a terminal paints its first frame before
-    // the runtime exists. Every other run, a session without a terminal at
-    // both ends included, starts on the runtime.
     if operation.is_none() {
         if let [word] = cli.prompt_words.as_slice() {
             if let Some(hint) = spelling_hint(&lexopt::Arg::Value(word.into())) {
                 usage_error(hint);
             }
         }
-        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && exit_after_grant(&cli, true).is_none() {
-            // While this is the only thread: every command the session runs
-            // inherits the mark its exit reads back.
+        if io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && exit_after_grant(&cli, true).is_none()
+        {
             leftover::mark_run();
             return session(cli);
         }
@@ -701,39 +654,31 @@ fn main() -> std::io::Result<std::process::ExitCode> {
     runtime(None, runtime_workers(&cli)).block_on(run(cli))
 }
 
-/// Blank each argv word that equals one of `words` (the prompt and a
-/// `--subagent` task) in this process's command line, as `/proc/<pid>/cmdline`
-/// shows it to `ps`, `pgrep -f` and `pkill -f`. A task names the processes it
-/// asks for ("write /app/pystan_analysis.py"), so a prompt left there makes
-/// a tool's `pkill -f pystan_analysis` stop the run itself: two
-/// Terminal-Bench trials ended that way, at exit 143. The program and its
-/// options stay listed. Linux only, where the kernel names the argument
-/// block's bounds in `/proc/self/stat`; elsewhere, and on any read that
-/// fails, the command line is left as it is. `main` has read its arguments
-/// before this, and nothing reads them after.
 #[cfg(target_os = "linux")]
 fn hide_from_command_line<'a>(words: impl Iterator<Item = &'a String>) {
-    let words: Vec<&[u8]> = words.map(|w| w.as_bytes()).filter(|w| !w.is_empty()).collect();
+    let words: Vec<&[u8]> = words
+        .map(|w| w.as_bytes())
+        .filter(|w| !w.is_empty())
+        .collect();
     if words.is_empty() {
         return;
     }
-    let Some((start, end)) = std::fs::read_to_string("/proc/self/stat").ok().and_then(|stat| {
-        // After the command name's closing parenthesis, field 3 comes first;
-        // arg_start and arg_end are fields 48 and 49.
-        let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(45);
-        Some((fields.next()?.parse::<usize>().ok()?, fields.next()?.parse::<usize>().ok()?))
-    }) else {
+    let Some((start, end)) = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| {
+            let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(45);
+            Some((
+                fields.next()?.parse::<usize>().ok()?,
+                fields.next()?.parse::<usize>().ok()?,
+            ))
+        })
+    else {
         return;
     };
     if start == 0 || end <= start {
         return;
     }
-    // SAFETY: [start, end) is this process's argument block, which the kernel
-    // placed on the main thread's stack at exec and which stays mapped and
-    // writable for the process's life. No other thread runs yet, and no
-    // reference into it is held: the standard library keeps raw pointers to
-    // it and copies a word out only when the arguments are read, which
-    // `main` has finished.
+    // SAFETY: [start, end) is the kernel-mapped argv block on the main stack; single-threaded and args already read.
     let block = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, end - start) };
     for word in block.split_mut(|b| *b == 0).skip(1) {
         if let Some(hidden) = hidden_part(word, &words) {
@@ -742,9 +687,6 @@ fn hide_from_command_line<'a>(words: impl Iterator<Item = &'a String>) {
     }
 }
 
-/// The bytes of argv word `word` that are one of `words`: the whole word, or
-/// the value of an option given as `--option=<value>` (`--subagent=<task>`),
-/// whose name stays listed.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn hidden_part(word: &[u8], words: &[&[u8]]) -> Option<std::ops::Range<usize>> {
     if words.contains(&word) {
@@ -757,34 +699,15 @@ fn hidden_part(word: &[u8], words: &[&[u8]]) -> Option<std::ops::Range<usize>> {
 #[cfg(not(target_os = "linux"))]
 fn hide_from_command_line<'a>(_: impl Iterator<Item = &'a String>) {}
 
-/// The worker threads of a print or stdio run's runtime. Its frontend, which
-/// writes the events and waits on a quit or on a stop's deadline, runs on the
-/// main thread inside `block_on`, and the session's turns run on the worker,
-/// so a worker held in a lock wait (a cancelled turn saving while another
-/// process holds the session index) still leaves the stop on time. File
-/// tools run on the blocking pool and commands as processes, so a round's
-/// calls still run beside each other, up to `max_parallel_tools`. The
-/// default runtime starts one worker per core, each with a stack and a run
-/// queue of its own, for work that keeps one busy: on a 10-core machine,
-/// about 240 KiB of a two-round turn's peak RSS (see
-/// `headless_turn_peak_rss_stays_under_its_ratchet`).
 const HEADLESS_WORKERS: usize = 1;
 
-/// The worker threads of the runtime `main` starts for `cli`: one for a print
-/// or stdio run (`HEADLESS_WORKERS`), else one per core.
 fn runtime_workers(cli: &CliArgs) -> Option<usize> {
     (cli.print || cli.stdio).then_some(HEADLESS_WORKERS)
 }
 
-/// `--replay <file> --json`: print the lines an event log recorded, each as
-/// `--print --json` prints it (`sessions::replay_events`), so a print run's
-/// log prints that run's stdout, less its `tool_progress` lines. It reads that one file and nothing else, no
-/// runtime, settings, trust, endpoint or data dir, so a log copied to another
-/// machine prints the same there. 0 once every line is out, 1 when the file
-/// is not a log this build replays, is damaged, or stdout refused a line.
-fn replay(file: &std::path::Path) -> i32 {
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    match open_max_core::sessions::replay_events(file, &mut out) {
+fn replay(file: &Path) -> i32 {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    match sessions::replay_events(file, &mut out) {
         Ok(()) => 0,
         Err(e) => {
             drop(out);
@@ -794,11 +717,6 @@ fn replay(file: &std::path::Path) -> i32 {
     }
 }
 
-/// The runtime every run works on: the session's from behind its first
-/// frame, every other run's from the start, with `workers` worker threads,
-/// or one per core when None. One that cannot start ends the run through
-/// `refuse`, after `granted`, the lines of a grant and of the settings flags
-/// made before it.
 fn runtime(granted: Option<&str>, workers: Option<usize>) -> tokio::runtime::Runtime {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if let Some(workers) = workers {
@@ -810,31 +728,13 @@ fn runtime(granted: Option<&str>, workers: Option<usize>) -> tokio::runtime::Run
         .unwrap_or_else(|e| refuse(1, &format!("failed to start the runtime: {e}"), granted))
 }
 
-/// The interactive session at a terminal, painted first: the terminal is set
-/// up and the shell of an empty session painted (`app::draw_shell`) before
-/// any file is read or any thread starts, the signal watcher's included
-/// (`hold_quit_signals`), so the first frame waits on no disk and no thread.
-/// Trust, settings and the session come behind it, and the session's own
-/// first frame paints over the shell what they add. A refusal among them (a
-/// project that is not trusted, a grant asked for from an agent session,
-/// settings that do not parse) hands the terminal back first and prints on
-/// the shell, as it did before the session took the screen (`refuse`); the
-/// trust question is asked there too (`on_the_shell`), and the line a grant
-/// reports prints there once the session ends, or ahead of a refusal. Until
-/// the session's loop reads the quit, the first signal ends the run
-/// (`QUIT_UNREAD`), and Ctrl+C at the terminal raises one (`signal_keys`).
-/// Input is read only once trust is settled, so keys typed ahead answer the
-/// question, as they did when it came first, and otherwise wait for the
-/// session.
-fn session(cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
+fn session(cli: CliArgs) -> io::Result<ExitCode> {
     let data_dir = data_dir();
     QUIT_UNREAD.store(true, Ordering::SeqCst);
-    // Held back from before the terminal changes, for the reason `run`
-    // gives, until their watcher has started behind the first frame.
     let (mut terminal, project, quit) = hold_quit_signals(|| {
-        let mut terminal =
-            init_terminal().unwrap_or_else(|e| refuse(1, &format!("failed to initialize terminal: {e}"), None));
-        let project = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let mut terminal = init_terminal()
+            .unwrap_or_else(|e| refuse(1, &format!("failed to initialize terminal: {e}"), None));
+        let project = cwd();
         if let Err(e) = app::draw_shell(&mut terminal, &project) {
             refuse(1, &format!("failed to draw the first frame: {e}"), None);
         }
@@ -842,74 +742,69 @@ fn session(cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     });
     signal_keys(true);
 
-    // Behind the first frame, as every file read is, and before anything
-    // can start a tool: as `run` does, stop the tool groups a harness killed
-    // outright left running, then record this session's own for a watcher.
-    open_max_core::execution::reap_left_behind_groups(&data_dir, true);
+    execution::reap_left_behind_groups(&data_dir, true);
     if let Some(reason) = settings_conflict(&cli, &data_dir) {
         refuse(2, &reason, None);
     }
     let ask = || {
         on_the_shell(&mut terminal, || {
-            prompt_trust(&mut std::io::stdin().lock(), &mut std::io::stderr(), &data_dir, &project)
+            prompt_trust(
+                &mut io::stdin().lock(),
+                &mut io::stderr(),
+                &data_dir,
+                &project,
+            )
         })
     };
-    let granted = ensure_project_trust(&cli, &data_dir, &project, ask).unwrap_or_else(|e| refuse(3, &e, None));
+    let granted = ensure_project_trust(&cli, &data_dir, &project, ask)
+        .unwrap_or_else(|e| refuse(3, &e, None));
     let (core, core_rx) = Core::new(data_dir).unwrap_or_else(|e| refuse(2, &e, granted.as_deref()));
-    let notes = apply_endpoint_flags(&core, &cli).unwrap_or_else(|e| refuse(1, &e, granted.as_deref()));
-    // What the settings flags did prints with the grant's line.
-    let granted = granted.into_iter().chain(notes).reduce(|lines, line| format!("{lines}\n{line}"));
+    let notes =
+        apply_endpoint_flags(&core, &cli).unwrap_or_else(|e| refuse(1, &e, granted.as_deref()));
+    let granted = granted
+        .into_iter()
+        .chain(notes)
+        .reduce(|a, b| format!("{a}\n{b}"));
     start_input();
     let runtime = runtime(granted.as_deref(), None);
     let args = app::Args {
-        continue_session: cli.continue_session, session: cli.session,
-        prompt: cli.prompts.into_iter().next(), quit: quit.clone(),
+        continue_session: cli.continue_session,
+        session: cli.session,
+        prompt: cli.prompts.into_iter().next(),
+        quit: quit.clone(),
     };
-    let (result, warnings, summary) = runtime.block_on(app::run(terminal, core.clone(), core_rx, args));
-    // An update resumes the session itself, and names the command on failure.
-    let summary = if update::requested() { Default::default() } else { summary };
+    let (result, warnings, summary) =
+        runtime.block_on(app::run(terminal, core.clone(), core_rx, args));
+    let summary = if update::requested() {
+        Default::default()
+    } else {
+        summary
+    };
     restore_terminal();
     runtime.block_on(open_max_core::chatgpt::finish_refreshes());
     let code = end_session(result, warnings, granted);
     print_lines(&summary.head);
     drop(runtime);
-    // The runtime's shutdown has stopped every tool group; what still runs
-    // with the session's mark left them (`leftover`). Reported, not stopped.
-    print_lines(&leftover::exit_report(&leftover::left_after_exit(std::time::Duration::from_millis(50))));
-    // Last, so the command that resumes the session ends what the shell shows.
+    print_lines(&leftover::exit_report(&leftover::left_after_exit(
+        Duration::from_millis(50),
+    )));
     print_lines(summary.resume.as_slice());
     match update::relaunch(&core) {
-        Some(failed) => Ok(std::process::ExitCode::from(u8::try_from(failed).unwrap_or(1))),
+        Some(failed) => Ok(ExitCode::from(u8::try_from(failed).unwrap_or(1))),
         None => code,
     }
 }
 
-/// End a run that cannot go on, on the shell: hand back the terminal a
-/// session that painted first holds, print `granted`, the lines a trust
-/// grant and the settings flags made behind the first frame report, then
-/// why, and exit with `code`.
 fn refuse(code: i32, reason: &str, granted: Option<&str>) -> ! {
     restore_terminal();
     if let Some(line) = granted {
         eprintln!("{line}");
     }
-    eprintln!("openmax: {reason}");
-    std::process::exit(code)
+    die(code, reason)
 }
 
-/// Set while a session that painted first has no loop to read a quit: from
-/// before the terminal is taken, through trust (the question on the shell
-/// included), settings and the session's own start (its prompt history, the
-/// session `--continue` resumes), until its loop reads the quit
-/// (`quit_is_read`). The first signal then takes the exit at once, as it did
-/// when trust and settings came before the session took the terminal, and as
-/// it does at the shell's own prompt. A quit left for the loop would wait on
-/// storage that stalls, or on the answer.
 static QUIT_UNREAD: AtomicBool = AtomicBool::new(false);
 
-/// Called by the session's loop as it starts to read the quit (see
-/// `app::event_loop`): from here a signal is the loop's to read, and Ctrl+C
-/// is a key again. A run that never set `QUIT_UNREAD` is left as it is.
 fn quit_is_read() {
     if QUIT_UNREAD.load(Ordering::SeqCst) {
         signal_keys(false);
@@ -917,18 +812,10 @@ fn quit_is_read() {
     }
 }
 
-/// Whether Ctrl+C and Ctrl+\ at the terminal raise SIGINT and SIGQUIT in
-/// raw mode, which turns that off (ISIG). A session that painted first turns
-/// it on until its loop reads keys, so Ctrl+C ends a start that waits on
-/// storage, as it did when trust and settings were read before raw mode; the
-/// signal watcher takes it (`QUIT_UNREAD`). Ctrl+Z stays a key: a stop there
-/// would leave the shell on the alternate screen in raw mode. Leaving raw
-/// mode restores the terminal's own settings, whatever this changed, and a
-/// restore that came first is left as it is (`while_raw`).
 #[cfg(unix)]
 fn signal_keys(on: bool) {
     while_raw(&TERM_MODES, || {
-        // SAFETY: tcgetattr fills one termios, which tcsetattr then reads.
+        // SAFETY: tcgetattr initializes mode before tcsetattr reads it.
         unsafe {
             let mut mode: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut mode) != 0 {
@@ -948,78 +835,70 @@ fn signal_keys(on: bool) {
 #[cfg(not(unix))]
 fn signal_keys(_: bool) {}
 
-/// Run `ask` on the shell while a session holds the terminal: the terminal
-/// is handed back (the shell's screen, cooked input) for it, and taken again
-/// only if it succeeds. Entering the alternate screen again blanks it, and
-/// `terminal` is replaced by one whose buffers are blank too, so the next
-/// frame paints whole. `Terminal::clear` would first ask the terminal for the
-/// cursor position and fail the run where no answer comes. Taken again, the
-/// terminal is in raw mode with Ctrl+C a signal, as before (`signal_keys`).
-/// A failure leaves the terminal with the shell, where the refusal prints.
-/// Taking it again can fail like the first time, and ends the run the same
-/// way.
+fn reenter_terminal(terminal: &mut ui::transcript::Term) -> io::Result<()> {
+    enter_terminal()?;
+    *terminal = frame_terminal()?;
+    Ok(())
+}
+
 fn on_the_shell<E>(
     terminal: &mut ui::transcript::Term,
     ask: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
     restore_terminal();
     ask()?;
-    if let Err(e) = enter_terminal().and_then(|()| {
-        *terminal = frame_terminal()?;
-        Ok(())
-    }) {
+    if let Err(e) = reenter_terminal(terminal) {
         refuse(1, &format!("failed to initialize terminal: {e}"), None);
     }
     signal_keys(true);
     Ok(())
 }
 
-/// Run setup with the shell's screen, then resume the same application on every
-/// nonfatal outcome. Setup reads its keys from `keys`, the session's reader.
 async fn setup_on_shell(
     terminal: &mut ui::transcript::Term,
-    dir: &std::path::Path,
+    dir: &Path,
     action: setup::Action,
     target: Option<&str>,
     keys: &mut tokio::sync::mpsc::UnboundedReceiver<crossterm::event::Event>,
-) -> std::io::Result<Result<Option<setup::Selection>, String>> {
+) -> io::Result<Result<Option<setup::Selection>, String>> {
     restore_terminal();
     let keys = futures_util::stream::poll_fn(|cx| keys.poll_recv(cx).map(|key| key.map(Ok)));
     let result = setup::run(dir, action, target, Some(Box::new(keys))).await;
-    enter_terminal()?;
-    *terminal = frame_terminal()?;
+    reenter_terminal(terminal)?;
     start_input();
     signal_keys(false);
     enable_keyboard_enhancement();
     Ok(result)
 }
 
-/// Run an authentication command on the data directory until it ends or a
-/// quit signal stops it, and the exit code that says which.
 async fn authenticate<F: std::future::Future<Output = Result<(), String>>>(
-    run: impl FnOnce(std::path::PathBuf) -> F,
-) -> std::process::ExitCode {
-    let dir = data_dir();
+    run: impl FnOnce(PathBuf) -> F,
+) -> ExitCode {
     let quit = watch_quit_signals(false);
     let result = tokio::select! {
-        result = run(dir) => Some(result),
+        result = run(data_dir()) => Some(result),
         _ = quit.notified() => None,
     };
     open_max_core::chatgpt::finish_refreshes().await;
-    if signalled() { return std::process::ExitCode::from(quit_status() as u8); }
+    if signalled() {
+        return ExitCode::from(quit_status() as u8);
+    }
     match result {
-        Some(Ok(())) => std::process::ExitCode::SUCCESS,
-        Some(Err(error)) => { eprintln!("openmax: {error}"); std::process::ExitCode::from(1) }
-        None => std::process::ExitCode::from(quit_status() as u8),
+        Some(Ok(())) => ExitCode::SUCCESS,
+        Some(Err(error)) => {
+            eprintln!("openmax: {error}");
+            ExitCode::from(1)
+        }
+        None => ExitCode::from(quit_status() as u8),
     }
 }
 
-fn data_dir() -> std::path::PathBuf {
+fn data_dir() -> PathBuf {
     default_data_dir().unwrap_or_else(|reason| refuse(2, reason, None))
 }
 
-fn cwd() -> std::path::PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+pub(crate) fn cwd() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
@@ -1027,19 +906,28 @@ fn die(code: i32, msg: impl std::fmt::Display) -> ! {
     std::process::exit(code);
 }
 
-/// The run of everything but a session painted first (see `main`).
-async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
-    let request = cli.login.as_ref().map(|target| (setup::Action::Login, target.as_deref(), "--login"))
-        .or_else(|| cli.logout.as_ref().map(|target| (setup::Action::Logout, target.as_deref(), "--logout")));
+async fn run(mut cli: CliArgs) -> io::Result<ExitCode> {
+    let request = cli
+        .login
+        .as_ref()
+        .map(|t| (setup::Action::Login, t.as_deref(), "--login"))
+        .or_else(|| {
+            cli.logout
+                .as_ref()
+                .map(|t| (setup::Action::Logout, t.as_deref(), "--logout"))
+        });
     if let Some((action, target, flag)) = request {
         let allowed = if std::env::var_os("OPENMAX_SESSION").is_none() && !setup::has_terminal() {
             Err(format!("no terminal for provider setup. Run `openmax {flag}` in a terminal.\nFor unattended setup with files or flags, see docs/unattended.md: Set up state and the model."))
         } else {
-            require_human("changing provider authentication", &format!("openmax {flag}"))
+            require_human(
+                "changing provider authentication",
+                &format!("openmax {flag}"),
+            )
         };
         if let Err(error) = allowed {
             eprintln!("openmax: {error}");
-            return Ok(std::process::ExitCode::from(3));
+            return Ok(ExitCode::from(3));
         }
         return Ok(authenticate(|dir| async move {
             match Box::pin(setup::run(&dir, action, target, None)).await? {
@@ -1050,61 +938,73 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
         .await);
     }
     if cli.update {
-        return Ok(std::process::ExitCode::from(u8::try_from(Box::pin(update::run(&data_dir())).await).unwrap_or(1)));
+        return Ok(ExitCode::from(
+            u8::try_from(Box::pin(update::run(&data_dir())).await).unwrap_or(1),
+        ));
     }
     if let Some(action) = &cli.chatgpt {
         if matches!(action.as_str(), "login" | "logout") {
-            if let Err(e) = require_human("changing ChatGPT authentication", &format!("openmax --chatgpt {action}")) {
+            if let Err(e) = require_human(
+                "changing ChatGPT authentication",
+                &format!("openmax --chatgpt {action}"),
+            ) {
                 eprintln!("openmax: {e}");
-                return Ok(std::process::ExitCode::from(3));
+                return Ok(ExitCode::from(3));
             }
         }
         let account = cli.account.as_deref().unwrap_or("main");
-        return Ok(authenticate(|dir| async move { chatgpt::run(&dir, action, account).await }).await);
+        return Ok(
+            authenticate(|dir| async move { chatgpt::run(&dir, action, account).await }).await,
+        );
     }
     if let Some(surface) = &cli.spec {
-        // `usage` is the one dynamic surface: it joins each extension's
-        // frozen-prompt cost (paid on every request) with its recorded use,
-        // so the agent can see which of its own creations are pure tax and
-        // prune them - the deletion roadmap applied to the agent's toolbox.
         if surface == "usage" {
             print_usage_economics(&data_dir());
             std::process::exit(0);
         }
-        // Pure print: no session, no endpoint, no state dir, no trust. The
-        // error path lists every valid surface so a wrong guess self-corrects.
-        match open_max_core::spec::render(surface) {
+        match spec::render(surface) {
             Some(text) => {
                 println!("{text}");
                 std::process::exit(0);
             }
-            None => die(2, format!("unknown spec surface '{surface}'; available: {}", open_max_core::spec::SURFACES.join(", "))),
+            None => die(
+                2,
+                format!(
+                    "unknown spec surface '{surface}'; available: {}",
+                    spec::SURFACES.join(", ")
+                ),
+            ),
         }
     }
-
     if cli.mcp_list || cli.mcp_call {
         let server = cli.mcp_server.as_deref().unwrap_or_default();
-        let timeout = std::time::Duration::from_secs(cli.mcp_timeout.unwrap_or(mcp::DEFAULT_TIMEOUT_SECS));
-        std::process::exit(if cli.mcp_list { mcp::list(server, timeout, cli.json) } else { mcp::call(server, timeout) });
+        let timeout = Duration::from_secs(cli.mcp_timeout.unwrap_or(mcp::DEFAULT_TIMEOUT_SECS));
+        std::process::exit(if cli.mcp_list {
+            mcp::list(server, timeout, cli.json)
+        } else {
+            mcp::call(server, timeout)
+        });
     }
-
     if cli.check && cli.stdio {
         std::process::exit(stdio::run_conformance());
     }
 
     let data_dir = data_dir();
+    let project = cwd();
     if let Some(query) = &cli.recall {
-        let project = cwd();
-        let (core, _rx, unreadable_settings) = open_max_core::state::Core::read_only(data_dir);
-        if let Some(reason) = unreadable_settings {
+        let (core, _rx, unreadable) = Core::read_only(data_dir);
+        if let Some(reason) = unreadable {
             eprintln!("openmax: {reason}\n  searching history anyway: recall never reads settings, but every other command will refuse until this is fixed");
         }
-        match open_max_core::recall::recall(&core, &project, query) {
+        match recall::recall(&core, &project, query) {
             Ok(report) => {
                 if cli.json {
-                    println!("{}", serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()));
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                    );
                 } else {
-                    print!("{}", open_max_core::recall::render(&report));
+                    print!("{}", recall::render(&report));
                 }
                 std::process::exit(0);
             }
@@ -1112,67 +1012,28 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
         }
     }
 
-    open_max_core::execution::reap_left_behind_groups(&data_dir, true);
-    let project = cwd();
-
+    execution::reap_left_behind_groups(&data_dir, true);
     if cli.check {
-        let findings = if cli.json {
-            open_max_core::doctor::check(&project, &data_dir)
-        } else {
-            open_max_core::doctor::check_for_report(&project, &data_dir)
-        };
-        if cli.json {
-            let mut array: Vec<serde_json::Value> = findings
-                .iter()
-                .map(|f| serde_json::json!({
-                    "surface": f.kind,
-                    "path": f.path.display().to_string(),
-                    "status": f.status.as_str(),
-                    "message": f.status.summary(),
-                }))
-                .collect();
-            let mut failed = open_max_core::doctor::has_errors(&findings);
-            if cli.run_examples {
-                let (rows, failures) = tool_example_rows(&project, &data_dir).await;
-                array.extend(rows);
-                failed |= failures > 0;
-            }
-            println!("{}", serde_json::Value::Array(array));
-            std::process::exit(i32::from(failed));
-        }
-        if findings.is_empty() && !cli.run_examples {
-            println!("no extension files found (tools, skills, templates, hooks, permissions, providers, settings)");
-            std::process::exit(0);
-        }
-        let (rows, summary) = if cli.all {
-            (findings.iter().collect(), None)
-        } else {
-            open_max_core::doctor::default_report(&findings)
-        };
-        for f in rows {
-            println!("{}", check_row(f, &project));
-        }
-        if let Some(summary) = summary {
-            println!("{summary}");
-        }
-        let example_failures = if cli.run_examples { run_tool_examples(&project, &data_dir, &findings).await } else { 0 };
-        if open_max_core::doctor::has_warnings(&findings) {
-            println!("\nwarn lines are files the agent loop never reads, or reads but cannot act on as written. They do not fail this check.");
-        }
-        std::process::exit(i32::from(open_max_core::doctor::has_errors(&findings) || example_failures > 0));
+        std::process::exit(run_check(&project, &data_dir, &cli).await);
     }
-
     if let Some(reason) = settings_conflict(&cli, &data_dir) {
         die(2, reason);
     }
-    let ask = || prompt_trust(&mut std::io::stdin().lock(), &mut std::io::stderr(), &data_dir, &project);
+    let ask = || {
+        prompt_trust(
+            &mut io::stdin().lock(),
+            &mut io::stderr(),
+            &data_dir,
+            &project,
+        )
+    };
     match ensure_project_trust(&cli, &data_dir, &project, ask) {
         Ok(Some(granted)) => eprintln!("{granted}"),
         Ok(None) => {}
         Err(e) => die(3, e),
     }
-    if let Some(code) = exit_after_grant(&cli, std::io::stdout().is_terminal()) {
-        if !std::io::stdout().is_terminal() {
+    if let Some(code) = exit_after_grant(&cli, io::stdout().is_terminal()) {
+        if !io::stdout().is_terminal() {
             eprintln!("openmax: stdout is not a terminal, so no session was started");
         }
         std::process::exit(code);
@@ -1180,41 +1041,48 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
 
     let (core, core_rx) = Core::new(data_dir).unwrap_or_else(|e| die(2, e));
     match apply_endpoint_flags(&core, &cli) {
-        Ok(lines) => for line in lines { eprintln!("{line}"); },
+        Ok(lines) => lines.iter().for_each(|line| eprintln!("{line}")),
         Err(e) => die(1, e),
     }
     let unattended = cli.stdio || cli.print || cli.subagent.is_some();
     if unattended {
-        let endpoint = open_max_core::providers::resolve(&core.settings.lock().unwrap(), &core.data_dir)
+        let endpoint = providers::resolve(&core.settings.lock().unwrap(), &core.data_dir)
             .unwrap_or_else(|e| die(2, e));
         if let Some(effort) = cli.check_effort {
-            if let Err(e) = open_max_core::providers::validate_reasoning_effort(&endpoint.base_url, endpoint.wire_api, &endpoint.model, effort) {
+            if let Err(e) = providers::validate_reasoning_effort(
+                &endpoint.base_url,
+                endpoint.wire_api,
+                &endpoint.model,
+                effort,
+            ) {
                 die(2, format!("--check-effort: {e}"));
             }
         }
     }
-
     if cli.print {
         prepare_print_prompts(&mut cli.prompts);
     }
-
-    // Signals are routed before the first turn can start a tool and before
-    // the terminal changes, so none of them can fall back to its default
-    // action: exiting with every mode left on, or with a tool still running
-    // in a session of its own that no signal from the terminal reaches.
     let quit = watch_quit_signals(!unattended);
 
-    if let Some(task) = cli.subagent {
-        let opts = subagent::Options { worktree: cli.worktree, readonly: cli.readonly, json: cli.json };
-        let code = subagent::run(core, core_rx, &project, task, opts, quit.clone()).await;
-        open_max_core::chatgpt::finish_refreshes().await;
-        std::process::exit(if stopped_by_a_signal() { quit_status() } else { code });
-    }
-
-    if cli.stdio || cli.print {
-        let code = if cli.stdio {
-            let args = stdio::StdioArgs { continue_session: cli.continue_session, session: cli.session, quit: quit.clone() };
-            stdio::run(core, core_rx, args).await
+    if unattended {
+        let code = if let Some(task) = cli.subagent {
+            let opts = subagent::Options {
+                worktree: cli.worktree,
+                readonly: cli.readonly,
+                json: cli.json,
+            };
+            subagent::run(core, core_rx, &project, task, opts, quit.clone()).await
+        } else if cli.stdio {
+            stdio::run(
+                core,
+                core_rx,
+                stdio::StdioArgs {
+                    continue_session: cli.continue_session,
+                    session: cli.session,
+                    quit: quit.clone(),
+                },
+            )
+            .await
         } else {
             let args = headless::HeadlessArgs {
                 prompts: cli.prompts,
@@ -1232,35 +1100,30 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
             };
             headless::run(core, core_rx, args).await
         };
-        // A turn that did not settle in time still owns its tool groups, and
-        // exit runs no destructor that would stop them.
-        open_max_core::execution::kill_process_groups();
+        if cli.stdio || cli.print {
+            execution::kill_process_groups();
+        }
         open_max_core::chatgpt::finish_refreshes().await;
-        // A signal that landed as the last turn ended still stops the run. A
-        // reader that left once the output was all written does not: a run
-        // its closed output stopped already returned that status.
-        let code = if stopped_by_a_signal() { quit_status() } else { code };
-        std::process::exit(code);
+        std::process::exit(if stopped_by_a_signal() {
+            quit_status()
+        } else {
+            code
+        });
     }
 
-    // Fullscreen session on the alternate screen: openmax owns the whole
-    // terminal while it runs, and your shell (prompt, history, scrollback)
-    // reappears untouched on exit.
-    let terminal = match init_terminal() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("openmax: failed to initialize terminal: {e}");
-            std::process::exit(1);
-        }
-    };
-
+    let terminal =
+        init_terminal().unwrap_or_else(|e| die(1, format!("failed to initialize terminal: {e}")));
     start_input();
-
     let (result, warnings, summary) = app::run(
         terminal,
         core,
         core_rx,
-        app::Args { continue_session: cli.continue_session, session: cli.session, prompt: None, quit: quit.clone() },
+        app::Args {
+            continue_session: cli.continue_session,
+            session: cli.session,
+            prompt: None,
+            quit: quit.clone(),
+        },
     )
     .await;
     restore_terminal();
@@ -1271,11 +1134,9 @@ async fn run(mut cli: CliArgs) -> std::io::Result<std::process::ExitCode> {
     code
 }
 
-/// Lines for the restored shell, on stderr with the session's other exit
-/// lines, so they print in the order they are written.
 fn print_lines(lines: &[String]) {
     for line in lines {
-        let _ = writeln!(std::io::stderr(), "{line}");
+        let _ = writeln!(io::stderr(), "{line}");
     }
 }
 
@@ -1289,23 +1150,26 @@ fn prepare_print_prompts(prompts: &mut Vec<String>) {
 }
 
 #[cold]
-fn print_input_error(e: std::io::Error) {
-    eprintln!("openmax: reading the --print prompt from stdin: {e}");
-    std::process::exit(2);
+fn print_input_error(e: io::Error) {
+    die(2, format!("reading the --print prompt from stdin: {e}"));
 }
 
-fn read_print_input(prompts: &mut Vec<String>) -> std::io::Result<()> {
-    use std::io::{self, Read};
+fn read_print_input(prompts: &mut Vec<String>) -> io::Result<()> {
+    use io::Read;
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstat initializes stat on success. Nothing takes ownership of stdin.
+    // SAFETY: fstat initializes stat on success without taking ownership of stdin.
     if unsafe { libc::fstat(libc::STDIN_FILENO, stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let kind = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
     if kind == libc::S_IFIFO || kind == libc::S_IFSOCK {
-        let mut fd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-        // SAFETY: poll borrows this single initialized descriptor entry.
+        let mut fd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll borrows this single initialized pollfd.
         if unsafe { libc::poll(&mut fd, 1, 3000) } == 0 {
             eprintln!("openmax: waiting for piped input; close the pipe or rerun with </dev/null to skip stdin");
         }
@@ -1315,10 +1179,18 @@ fn read_print_input(prompts: &mut Vec<String>) -> std::io::Result<()> {
     let mut input = Vec::new();
     io::stdin().take(MAX_BYTES + 1).read_to_end(&mut input)?;
     if input.len() as u64 > MAX_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "input exceeds 8 MiB; send less data"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input exceeds 8 MiB; send less data",
+        ));
     }
     if !input.is_empty() {
-        let input = String::from_utf8(input).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))?;
+        let input = String::from_utf8(input).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        })?;
         if let Some(first) = prompts.first_mut() {
             first.push_str("\n\n");
             first.push_str(&input);
@@ -1329,24 +1201,28 @@ fn read_print_input(prompts: &mut Vec<String>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Apply the settings flags to the settings this run uses, before the
-/// endpoint is resolved and before any turn, so the keys they write are the
-/// ones this launch reads (see `config::KeyFlags`). Returns the lines that
-/// say what they did, for the caller to print on the shell, or why
-/// settings.json could not be written.
 fn apply_endpoint_flags(core: &Core, cli: &CliArgs) -> Result<Vec<String>, String> {
     let mut flags = key_flags(cli);
-    // Keep a sub-agent's `--effort` strictly run-only so spawning a cheap
-    // child session never writes `reasoning_effort` to `~/.openmax/settings.json`.
-    let subagent_effort = if cli.subagent.is_some() { flags.reasoning_effort.take() } else { None };
-    let applied = core.apply_key_flags(&flags).map_err(|e| format!("cannot write settings: {e}"))?;
+    // Keep sub-agent --effort run-only so child spawns never mutate settings.json.
+    let subagent_effort = if cli.subagent.is_some() {
+        flags.reasoning_effort.take()
+    } else {
+        None
+    };
+    let applied = core
+        .apply_key_flags(&flags)
+        .map_err(|e| format!("cannot write settings: {e}"))?;
     if let Some(effort) = subagent_effort {
         core.set_reasoning_effort(effort, false)?;
     }
-    let path = open_max_core::config::settings_path(&core.data_dir);
+    let path = config::settings_path(&core.data_dir);
     let mut lines = Vec::new();
     if !applied.written.is_empty() {
-        lines.push(format!("openmax: wrote {} to {}", applied.written.join(", "), path.display()));
+        lines.push(format!(
+            "openmax: wrote {} to {}",
+            applied.written.join(", "),
+            path.display()
+        ));
     }
     if !applied.overridden.is_empty() {
         lines.push(format!(
@@ -1362,80 +1238,57 @@ fn apply_endpoint_flags(core: &Core, cli: &CliArgs) -> Result<Vec<String>, Strin
         ));
     }
     if let Some(flag) = cli.context_tokens {
-        if let Ok(endpoint) = open_max_core::providers::resolve(&core.settings.lock().unwrap(), &core.data_dir) {
-            lines.extend(unused_window(flag, &endpoint).map(|note| format!("openmax: {note}")));
+        if let Ok(ep) = providers::resolve(&core.settings.lock().unwrap(), &core.data_dir) {
+            if flag != ep.context_tokens {
+                let provider = ep.provider.as_deref().unwrap_or_default();
+                lines.push(format!(
+                    "openmax: --context-tokens {flag} is not this run's window: provider '{provider}' gives model {} {} tokens in ~/.openmax/providers.json, which wins",
+                    ep.model, ep.context_tokens
+                ));
+            }
         }
     }
     Ok(lines)
 }
 
-/// Start crossterm's input reader and the input modes a session reads.
 fn start_input() {
-    // The reader starts before the session's first frame reads the size:
-    // creating it installs the SIGWINCH handler, and a resize before that is
-    // ignored. Creating it also reads what input is waiting, so it starts
-    // only once nothing else reads the terminal (see `session`). Nothing
-    // reads input yet: the keyboard protocol probe and the event stream
-    // start behind the session's first frame (see `app::event_loop`).
-    let _ = crossterm::event::poll(std::time::Duration::ZERO);
-    // Bracketed paste for sane multiline paste.
+    // Prime crossterm's reader (and SIGWINCH handler) before first frame sizing.
+    let _ = crossterm::event::poll(Duration::ZERO);
     enable_mode(MODE_PASTE, crossterm::event::EnableBracketedPaste);
-    // Mouse capture for wheel scrolling of the transcript. Terminals still
-    // allow text selection with the usual modifier (Option on macOS).
     enable_mode(MODE_MOUSE, app::EnableMouseTracking);
-    // Focus reports gate the turn-done ring on the user being away.
     enable_mode(MODE_FOCUS, crossterm::event::EnableFocusChange);
 }
 
-/// Hand the terminal back once a session's loop has ended, print what had to
-/// wait for the shell (the lines of a trust grant and of the settings flags
-/// made behind the first frame, `granted`, then the session's exit
-/// warnings), and say how it ended.
 fn end_session(
-    result: std::io::Result<()>,
+    result: io::Result<()>,
     warnings: Vec<String>,
     granted: Option<String>,
-) -> std::io::Result<std::process::ExitCode> {
+) -> io::Result<ExitCode> {
     restore_terminal();
     if let Some(line) = granted {
-        let _ = writeln!(std::io::stderr(), "{line}");
+        let _ = writeln!(io::stderr(), "{line}");
     }
-    let result = finish_tui(result, warnings, &mut std::io::stderr());
-    // A signal ended the session: exit with its status, so a supervisor or a
-    // wrapper script can tell the stop from a /quit. Returned rather than
-    // exited, so the runtime's shutdown still runs: a file write in flight
-    // finishes, and each dropped command kills its group.
+    let result = finish_tui(result, warnings, &mut io::stderr());
     if signalled() {
         if let Err(e) = &result {
-            // A terminal that went away fails this write, and must not turn
-            // the stop into a panic.
-            let _ = writeln!(std::io::stderr(), "openmax: {e}");
+            let _ = writeln!(io::stderr(), "openmax: {e}");
         }
-        return Ok(std::process::ExitCode::from(quit_status() as u8));
+        return Ok(ExitCode::from(quit_status() as u8));
     }
-    result.map(|()| std::process::ExitCode::SUCCESS)
+    result.map(|()| ExitCode::SUCCESS)
 }
 
-/// Print the TUI's exit warnings on the restored terminal, then hand back how
-/// its loop ended. They print on a terminal error too: the exit discard ran
-/// either way, and a failed one leaves an empty session indexed that only
-/// this line names.
 fn finish_tui(
-    result: std::io::Result<()>,
+    result: io::Result<()>,
     warnings: Vec<String>,
     err: &mut impl Write,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     for warning in warnings {
-        let _ = writeln!(err, "openmax: warning: {}", open_max_core::text::one_line(&warning));
+        let _ = writeln!(err, "openmax: warning: {}", one_line(&warning));
     }
     result
 }
 
-/// Terminal modes the fullscreen session has switched on, one bit each.
-/// Every exit path (quit, a signal, a failed init, a UI panic) ends in
-/// `restore_terminal`, which undoes exactly these. A mode left on outlives
-/// the process: mouse reporting alone turns every later click, drag, and
-/// scroll into escape bytes typed at the shell prompt.
 static TERM_MODES: AtomicU8 = AtomicU8::new(0);
 const MODE_RAW: u8 = 1;
 const MODE_TITLE: u8 = 1 << 1;
@@ -1444,35 +1297,21 @@ const MODE_KEYBOARD: u8 = 1 << 3;
 const MODE_PASTE: u8 = 1 << 4;
 const MODE_MOUSE: u8 = 1 << 5;
 const MODE_FOCUS: u8 = 1 << 6;
-
-/// XTWINOPS title stack pop; see `push_title`.
 const POP_TITLE: &[u8] = b"\x1b[23;0t";
 
-/// Switch one mode on and record it for `restore_terminal`. The bit is set
-/// first: a write that fails partway may still have reached the terminal,
-/// and undoing a mode that never took is harmless.
 fn enable_mode(mode: u8, command: impl crossterm::Command) {
     TERM_MODES.fetch_or(mode, Ordering::SeqCst);
-    let _ = execute!(std::io::stdout(), command);
+    let _ = execute!(io::stdout(), command);
 }
 
-/// Kitty keyboard protocol makes Shift+Enter distinct; Alt+Enter stays as
-/// the fallback everywhere else. Asking whether the terminal speaks it waits
-/// on the terminal's answer: a network round trip over ssh, and crossterm's
-/// full 2 s timeout on a terminal that never answers. So the event loop runs
-/// this on the blocking pool once its first frame is out, and before it
-/// starts reading input, which would otherwise take the answer itself. Asked
-/// once a run: setup hands the same terminal back to a reader still reading.
 fn enable_keyboard_enhancement() {
     static SPEAKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SPEAKS.get_or_init(|| crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)) {
+    if !*SPEAKS
+        .get_or_init(|| crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false))
+    {
         return;
     }
-    // Under the stdout lock, which `restore_terminal` holds while it claims
-    // the modes: a restore that ran while the probe waited (a panic, a forced
-    // exit) has handed the shell back, and flags pushed there would never be
-    // popped.
-    let mut out = std::io::stdout().lock();
+    let mut out = io::stdout().lock();
     if TERM_MODES.load(Ordering::SeqCst) & MODE_ALT_SCREEN == 0 {
         return;
     }
@@ -1483,35 +1322,21 @@ fn enable_keyboard_enhancement() {
     );
 }
 
-/// Hand the terminal back to the shell. Every exit path calls it, and only
-/// the first call after a mode was enabled does anything.
 fn restore_terminal() {
-    // Held until raw mode is off too: a concurrent caller (the forced exit
-    // on a second signal) blocks here instead of finding the modes claimed
-    // but not yet undone, exiting, and leaving the shell raw.
-    let mut out = std::io::stdout().lock();
+    let mut out = io::stdout().lock();
     let restored = write_restore(&mut out, &TERM_MODES);
-    // Last, so whatever prints next (an error, a panic report) lands on a
-    // cooked terminal.
     if restored & MODE_RAW != 0 {
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
 
-/// Write the sequences that undo each mode recorded in `modes`, and return
-/// the modes it claimed. The swap claims them all at once, so a second call
-/// writes nothing and two exit paths can never both restore.
 fn write_restore<W: Write>(out: &mut W, modes: &AtomicU8) -> u8 {
     use crossterm::cursor::Show;
     use crossterm::event::{DisableBracketedPaste, DisableFocusChange};
     use crossterm::terminal::{EndSynchronizedUpdate, LeaveAlternateScreen};
     let on = modes.swap(0, Ordering::SeqCst);
-    // One write per mode: a failed write must not keep the next mode on.
     if on & MODE_ALT_SCREEN != 0 {
-        // A frame cut short by a panic can leave a synchronized update open
-        // (the terminal then holds every later byte) and the cursor hidden.
-        let _ = queue!(out, EndSynchronizedUpdate);
-        let _ = queue!(out, Show);
+        let _ = queue!(out, EndSynchronizedUpdate, Show);
     }
     if on & MODE_FOCUS != 0 {
         let _ = queue!(out, DisableFocusChange);
@@ -1522,8 +1347,7 @@ fn write_restore<W: Write>(out: &mut W, modes: &AtomicU8) -> u8 {
     if on & MODE_PASTE != 0 {
         let _ = queue!(out, DisableBracketedPaste);
     }
-    // Terminals keep one keyboard flag stack per screen, so the pop has to
-    // land while the alternate screen is still current.
+    // Pop keyboard flags while the alternate screen is still active.
     if on & MODE_KEYBOARD != 0 {
         let _ = queue!(out, PopKeyboardEnhancementFlags);
     }
@@ -1537,12 +1361,6 @@ fn write_restore<W: Write>(out: &mut W, modes: &AtomicU8) -> u8 {
     on
 }
 
-/// Restore the terminal ahead of the panic report, but only for a panic on
-/// `ui`, the thread that draws. The hook is process-global, and the core
-/// survives panics on its own worker threads (a turn task, a tool) by
-/// reporting them as errors while the TUI keeps drawing; restoring there
-/// would drop the live session out of the alternate screen and leave it
-/// painting over the shell.
 fn install_panic_restore(ui: std::thread::ThreadId, restore: impl Fn() + Send + Sync + 'static) {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1553,99 +1371,78 @@ fn install_panic_restore(ui: std::thread::ThreadId, restore: impl Fn() + Send + 
     }));
 }
 
-/// SIGTERM, SIGHUP (the terminal went away), SIGINT and SIGQUIT (Ctrl+C
-/// and Ctrl+\ at a shell in print and stdio mode; sent from outside in the
-/// TUI, where raw mode makes them keys), SIGUSR1, and SIGUSR2 each end the
-/// process on the spot by default (SIGQUIT with a core dump), with every
-/// terminal mode still on and every tool still running. While the frontend
-/// runs, the first one reaches it as a quit, so the session ends through
-/// its normal exit path; a second means that path is stuck, so the tool
-/// groups are killed here, the terminal is restored when `tui` says the TUI
-/// owns it, and the process exits. Once the frontend has ended, nothing
-/// reads a quit again, so the first signal takes that exit itself, and so it
-/// does before a session's loop reads the quit (`QUIT_UNREAD`), where Ctrl+C
-/// and Ctrl+\ at the terminal raise SIGINT and SIGQUIT (`signal_keys`).
-///
-/// The watcher runs on its own thread and runtime. When main returns, the
-/// main runtime drops its tasks and then waits on blocking work still
-/// running (a grep, a scan), while the handlers stay installed; a watcher
-/// on that runtime would leave every signal through that wait swallowed.
 #[cfg(unix)]
-fn watch_quit_signals(tui: bool) -> std::sync::Arc<tokio::sync::Notify> {
+fn watch_quit_signals(tui: bool) -> Arc<Notify> {
     use futures_util::future::select_all;
     use tokio::signal::unix::{signal, SignalKind};
-    let quit = std::sync::Arc::new(tokio::sync::Notify::new());
-    // Weak: main and then the frontend own the quit, so it is gone once the
-    // frontend has ended, and a signal from then on exits at once instead
-    // of waiting on a loop that will never read it.
-    let event_loop = std::sync::Arc::downgrade(&quit);
+    let quit = Arc::new(Notify::new());
+    let event_loop = Arc::downgrade(&quit);
     let (registered, ready) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().name("signals".into()).spawn(move || {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_io().build() else {
-            return;
-        };
-        runtime.block_on(async move {
-            let mut signals: Vec<_> = QUIT_SIGNALS
-                .into_iter()
-                .filter(|&number| !ignored(number))
-                .filter_map(|number| Some((number, signal(SignalKind::from_raw(number)).ok()?)))
-                .collect();
-            let _ = registered.send(());
-            if signals.is_empty() {
+    let _ = std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+            else {
                 return;
-            }
-            let (_, first, _) =
-                select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv()))).await;
-            let last = match event_loop.upgrade().filter(|_| !QUIT_UNREAD.load(Ordering::SeqCst)) {
-                Some(quit) => {
-                    QUIT_SIGNAL.store(signals[first].0, Ordering::SeqCst);
-                    quit.notify_one();
-                    drop(quit);
-                    select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv()))).await.1
-                }
-                None => first,
             };
-            open_max_core::execution::kill_process_groups();
-            let _setup_input = setup::restore_input();
-            // Held until exit (the lock is reentrant, so the restore still
-            // writes): the event loop must not paint over the restored shell.
-            // A print or stdio run has no screen to restore, and its writer
-            // can be blocked on a pipe nobody reads, holding stdout; waiting
-            // for it there would hold this exit for as long.
-            let _stdout = tui.then(|| {
-                let stdout = std::io::stdout().lock();
-                restore_terminal();
-                stdout
+            runtime.block_on(async move {
+                let mut signals: Vec<_> = QUIT_SIGNALS
+                    .into_iter()
+                    .filter(|&number| !ignored(number))
+                    .filter_map(|number| Some((number, signal(SignalKind::from_raw(number)).ok()?)))
+                    .collect();
+                let _ = registered.send(());
+                if signals.is_empty() {
+                    return;
+                }
+                let (_, first, _) =
+                    select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv()))).await;
+                let last = match event_loop
+                    .upgrade()
+                    .filter(|_| !QUIT_UNREAD.load(Ordering::SeqCst))
+                {
+                    Some(quit) => {
+                        QUIT_SIGNAL.store(signals[first].0, Ordering::SeqCst);
+                        quit.notify_one();
+                        drop(quit);
+                        select_all(signals.iter_mut().map(|(_, s)| Box::pin(s.recv())))
+                            .await
+                            .1
+                    }
+                    None => first,
+                };
+                execution::kill_process_groups();
+                let _setup_input = setup::restore_input();
+                let _stdout = tui.then(|| {
+                    let stdout = io::stdout().lock();
+                    restore_terminal();
+                    stdout
+                });
+                std::process::exit(128 + signals[last].0);
             });
-            std::process::exit(128 + signals[last].0);
         });
-    });
-    // Return only once the handlers are registered, so a signal that lands
-    // during startup still ends the session cleanly. A watcher that never
-    // started drops its sender, which ends this wait too.
     let _ = ready.recv();
     quit
 }
 
-/// The signals `watch_quit_signals` watches.
 #[cfg(unix)]
-const QUIT_SIGNALS: [libc::c_int; 6] =
-    [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2];
+const QUIT_SIGNALS: [libc::c_int; 6] = [
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+];
 
-/// Run `f` with the quit signals held back from this thread, then give the
-/// thread back the signal mask it had. A session holds them from before the
-/// terminal changes until their watcher has started behind its first frame
-/// (`session`), so the frame waits on no thread, and one sent in between
-/// stays pending until then and still ends the session cleanly. A thread or
-/// process inherits the mask of the thread that starts it, std's included,
-/// so the watcher holds them for good and no tool may be started under the
-/// hold: one that was would never see them.
 #[cfg(unix)]
 fn hold_quit_signals<T>(f: impl FnOnce() -> T) -> T {
-    // SAFETY: sigemptyset makes the sets valid before anything reads them,
-    // and the mask restored is the one pthread_sigmask replaced.
+    // SAFETY: sigemptyset initializes held; pthread_sigmask restores the prior mask.
     unsafe {
-        let (mut held, mut mask): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
+        let (mut held, mut mask): (libc::sigset_t, libc::sigset_t) =
+            (std::mem::zeroed(), std::mem::zeroed());
         libc::sigemptyset(&mut held);
         for signal in QUIT_SIGNALS {
             libc::sigaddset(&mut held, signal);
@@ -1659,14 +1456,9 @@ fn hold_quit_signals<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Whether this process inherited `signal` as ignored. That is a choice
-/// made for it: `nohup` keeps a run alive past its terminal's SIGHUP, and a
-/// shell starts a script's background job with SIGINT ignored, so Ctrl+C
-/// stops only the foreground job. A handler would replace the disposition
-/// and undo that choice.
 #[cfg(unix)]
 fn ignored(signal: libc::c_int) -> bool {
-    // SAFETY: a null new action only reads the current one into `current`.
+    // SAFETY: null new action only queries the existing disposition into current.
     unsafe {
         let mut current: libc::sigaction = std::mem::zeroed();
         libc::sigaction(signal, std::ptr::null(), &mut current) == 0
@@ -1675,8 +1467,8 @@ fn ignored(signal: libc::c_int) -> bool {
 }
 
 #[cfg(not(unix))]
-fn watch_quit_signals(_: bool) -> std::sync::Arc<tokio::sync::Notify> {
-    std::sync::Arc::new(tokio::sync::Notify::new())
+fn watch_quit_signals(_: bool) -> Arc<Notify> {
+    Arc::new(Notify::new())
 }
 
 #[cfg(not(unix))]
@@ -1684,144 +1476,94 @@ fn hold_quit_signals<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// The signal behind the last quit, recorded before the quit is notified.
 static QUIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+pub(crate) const STOP_SETTLE: Duration =
+    execution::CANCEL_SETTLE.saturating_add(Duration::from_secs(1));
+const OUTPUT_CLOSED: i32 = 13;
+const HISTORY_CHECK_WAIT: Duration = Duration::from_millis(100);
 
-/// How long a stopping print or stdio run waits for its cancelled turn: the
-/// longest a cancelled command takes to settle, then a second for the rest
-/// of the turn (its transcript save and its `turn_end` hooks). A turn still
-/// running after that is abandoned, and its tool groups, a slow hook's
-/// included, are killed on the way out.
-pub(crate) const STOP_SETTLE: std::time::Duration =
-    open_max_core::execution::CANCEL_SETTLE.saturating_add(std::time::Duration::from_secs(1));
-
-/// [`STOP_SETTLE`], or in a debug binary `OPENMAX_TEST_STOP_SETTLE_MS`
-/// milliseconds when set, for the CLI tests that wait the deadline out.
-pub(crate) fn stop_settle() -> std::time::Duration {
+pub(crate) fn stop_settle() -> Duration {
     #[cfg(all(debug_assertions, not(test)))]
-    if let Some(ms) = std::env::var("OPENMAX_TEST_STOP_SETTLE_MS").ok().and_then(|ms| ms.parse().ok()) {
-        return std::time::Duration::from_millis(ms);
+    if let Some(ms) = std::env::var("OPENMAX_TEST_STOP_SETTLE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
     }
     STOP_SETTLE
 }
 
-/// How a session that a signal stopped exits: 128 plus the signal's number,
-/// the status a shell reports for a job the signal ended, so a script or a
-/// supervisor can tell a stop from a finished run.
 pub(crate) fn quit_status() -> i32 {
     128 + QUIT_SIGNAL.load(Ordering::SeqCst)
 }
 
-/// Stop a print run whose output can no longer be written as SIGPIPE would
-/// have, had Rust not started the process with it ignored: the run stops as
-/// a signal stops it and exits 141 (13 is SIGPIPE's number on Linux and
-/// macOS), the status a shell reports for a job a closed pipe ended. A
-/// signal already recorded keeps its own status. Whether this recorded it.
 pub(crate) fn output_closed() -> bool {
-    QUIT_SIGNAL.compare_exchange(0, OUTPUT_CLOSED, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    QUIT_SIGNAL
+        .compare_exchange(0, OUTPUT_CLOSED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
 }
 
-/// The quit `output_closed` records: SIGPIPE's number, a signal the process
-/// ignores and so never receives.
-const OUTPUT_CLOSED: i32 = 13;
-
-/// Whether a signal or a closed output has asked the session to end.
 pub(crate) fn signalled() -> bool {
     QUIT_SIGNAL.load(Ordering::SeqCst) != 0
 }
 
-/// Whether a signal, and not a closed output, has asked the session to end.
-/// A signal gives a run its status however the run ended; a closed output
-/// only when it stopped the run, which then returns that status itself, so
-/// a run whose output was all written exits as it would have.
 pub(crate) fn stopped_by_a_signal() -> bool {
     !matches!(QUIT_SIGNAL.load(Ordering::SeqCst), 0 | OUTPUT_CLOSED)
 }
 
-/// Resolves at `at`, timed by a thread of its own instead of the runtime's
-/// timer, so a stop's deadline holds whatever the runtime is doing. A
-/// runtime worker blocked in a lock wait (a cancelled turn saving its
-/// transcript while another process holds the session index) can be the one
-/// left to drive that timer, and then no runtime timer fires until the lock
-/// is free. Should the thread fail to start, it resolves at once.
-pub(crate) fn deadline(at: std::time::Instant) -> tokio::sync::oneshot::Receiver<()> {
+pub(crate) fn deadline(at: Instant) -> tokio::sync::oneshot::Receiver<()> {
     let (expired, deadline) = tokio::sync::oneshot::channel();
-    let _ = std::thread::Builder::new().name("stop-deadline".into()).spawn(move || {
-        std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
-        let _ = expired.send(());
-    });
+    let _ = std::thread::Builder::new()
+        .name("stop-deadline".into())
+        .spawn(move || {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            let _ = expired.send(());
+        });
     deadline
 }
 
-/// Run `work`, a print or stdio run's session setup or the start of one of
-/// its turns, on a blocking thread, and let a signal (`quit`) bound it. Both
-/// wait on the session index lock, which another openmax process on the
-/// same data dir can hold for as long as its own write takes, and a turn's
-/// start can first read a prompt template, which stalled storage can hold
-/// as long. On this thread either wait left the first signal unanswered
-/// until it ended. A signal during the work starts the stop's deadline
-/// (`stop_by`, which may already be running), and the work gets until then:
-/// `Some` with its result, which the caller winds down with the stop in
-/// `stop_by` (a turn it started is cancelled and settled like any other), or
-/// `None` once the deadline passes first. Work still waiting then ends with
-/// the process, and the exit kills any tool group it started.
+pub(crate) async fn wait_opt(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    if let Some(rx) = rx.as_mut() {
+        let _ = rx.await;
+    }
+}
+
 pub(crate) async fn until_stopped<T: Send + 'static>(
     quit: impl std::future::Future<Output = ()>,
-    stop_by: &mut Option<std::time::Instant>,
+    stop_by: &mut Option<Instant>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
     let work = tokio::task::spawn_blocking(work);
-    tokio::pin!(work);
-    tokio::pin!(quit);
+    tokio::pin!(work, quit);
     let mut expiry = stop_by.map(deadline);
     loop {
         tokio::select! {
-            // A result in hand is never dropped for a signal that came with it.
             biased;
-            done = &mut work => {
-                return Some(done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())));
-            }
+            done = &mut work => return Some(done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))),
             _ = &mut quit, if expiry.is_none() => {
-                let by = std::time::Instant::now() + stop_settle();
+                let by = Instant::now() + stop_settle();
                 *stop_by = Some(by);
                 expiry = Some(deadline(by));
             }
-            _ = async { if let Some(expiry) = expiry.as_mut() { let _ = expiry.await; } },
-                if expiry.is_some() => return None,
+            _ = wait_opt(&mut expiry), if expiry.is_some() => return None,
         }
     }
 }
 
-/// How long a stop whose deadline has already passed still waits to learn
-/// whether the session it leaves indexed has history, which decides whether
-/// that is worth a warning. The check takes no lock and only asks whether
-/// the session's files exist, so on working storage it is a few stat calls;
-/// the bound keeps stalled storage from holding the exit.
-const HISTORY_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// Remove the session a print or stdio run created, when nothing was ever
-/// persisted to it (see `sessions::discard_if_empty`). Every step touches
-/// storage, and the removal waits for the session index lock, which another
-/// openmax process on the same data dir can hold for as long as its own
-/// write takes, so all of it runs on one blocking thread and a stop bounds
-/// the wait like the turn: it gets what is left of the stop's deadline
-/// (`stop_by`), a signal that lands during it sets one, and a deadline
-/// already past leaves only the lock-free history check, for
-/// `HISTORY_CHECK_WAIT`. The session then stays indexed, and the run exits
-/// on time. Only an empty session is reported as kept: one with history was
-/// never to be removed. A check that did not finish says the session may be
-/// empty.
 pub(crate) async fn discard_empty_session(
-    core: &std::sync::Arc<Core>,
+    core: &Arc<Core>,
     session_id: &str,
-    quit: &tokio::sync::Notify,
-    stop_by: Option<std::time::Instant>,
+    quit: &Notify,
+    stop_by: Option<Instant>,
 ) {
-    use open_max_core::sessions;
-    let stopped = || format!("the stop's {:?} deadline passed before it could be removed", stop_settle());
-    let past = stop_by.is_some_and(|by| by <= std::time::Instant::now());
-    // Set by the job before it waits on the lock: whether the session has history.
-    let history = std::sync::Arc::new(std::sync::OnceLock::new());
+    let stopped = || {
+        format!(
+            "the stop's {:?} deadline passed before it could be removed",
+            stop_settle()
+        )
+    };
+    let past = stop_by.is_some_and(|by| by <= Instant::now());
+    let history = Arc::new(std::sync::OnceLock::new());
     let job = tokio::task::spawn_blocking({
         let (core, session_id, history) = (core.clone(), session_id.to_string(), history.clone());
         move || {
@@ -1831,178 +1573,108 @@ pub(crate) async fn discard_empty_session(
             if past {
                 return Err(stopped());
             }
-            match sessions::discard_if_empty(&core, &session_id) {
-                Ok(_) => Ok(()),
-                Err(e) => Err(sessions::refusal_with_repair(&core, e)),
-            }
+            sessions::discard_if_empty(&core, &session_id)
+                .map(|_| ())
+                .map_err(|e| sessions::refusal_with_repair(&core, e))
         }
     });
-    tokio::pin!(job);
     let quit = quit.notified();
-    tokio::pin!(quit);
+    tokio::pin!(job, quit);
     let mut expiry = if past {
-        Some(deadline(std::time::Instant::now() + HISTORY_CHECK_WAIT))
+        Some(deadline(Instant::now() + HISTORY_CHECK_WAIT))
     } else {
         stop_by.map(deadline)
     };
     let kept = loop {
         tokio::select! {
             joined = &mut job => break joined.unwrap_or_else(|e| Err(e.to_string())),
-            _ = &mut quit, if expiry.is_none() => {
-                expiry = Some(deadline(std::time::Instant::now() + stop_settle()));
-            }
-            _ = async { if let Some(expiry) = expiry.as_mut() { let _ = expiry.await; } },
-                if expiry.is_some() => break match history.get() {
-                    Some(true) => Ok(()),
-                    Some(false) => Err(stopped()),
-                    None => {
-                        eprintln!(
-                            "openmax: warning: the session {session_id} stays indexed and may be empty: \
-                             the stop's {:?} deadline passed before it could be checked",
-                            stop_settle()
-                        );
-                        return;
-                    }
-                },
+            _ = &mut quit, if expiry.is_none() => expiry = Some(deadline(Instant::now() + stop_settle())),
+            _ = wait_opt(&mut expiry), if expiry.is_some() => break match history.get() {
+                Some(true) => Ok(()),
+                Some(false) => Err(stopped()),
+                None => {
+                    eprintln!(
+                        "openmax: warning: the session {session_id} stays indexed and may be empty: the stop's {:?} deadline passed before it could be checked",
+                        stop_settle()
+                    );
+                    return;
+                }
+            },
         }
     };
     if let Err(e) = kept {
-        // One line, like every other harness line on stderr: the reason
-        // quotes the index path, an authored byte string.
         eprintln!(
             "openmax: warning: the empty session {session_id} stays indexed: {}",
-            open_max_core::text::one_line(&e)
+            one_line(&e)
         );
     }
 }
 
-/// XTWINOPS title stack: save the shell's tab title on entry, restore it on
-/// every exit path. Terminals without the stack ignore both writes and are
-/// left with the last presence title, which at exit reads "project · openmax".
-fn push_title() {
-    TERM_MODES.fetch_or(MODE_TITLE, Ordering::SeqCst);
-    let mut out = std::io::stdout();
-    let _ = out.write_all(b"\x1b[22;0t").and_then(|_| out.flush());
-}
-
-/// `ratatui::init` with one change: frame output goes through a 256 KiB
-/// `FrameWriter` so each frame within it is one write(2) instead of the
-/// dozens that `Stdout`'s built-in 1 KiB line buffer produces on
-/// token-streaming frames.
-/// `restore_terminal` is the counterpart on every exit path; it writes to the
-/// shared stdout fd, and every completed frame ends fully flushed.
-fn init_terminal() -> std::io::Result<ui::transcript::Term> {
-    // Hook first: any panic past raw mode must restore the shell. This thread
-    // runs the event loop and draws every frame.
+fn init_terminal() -> io::Result<ui::transcript::Term> {
     install_panic_restore(std::thread::current().id(), restore_terminal);
-    let init = || -> std::io::Result<ui::transcript::Term> {
-        enter_terminal()?;
-        frame_terminal()
-    };
-    init().inspect_err(|_| restore_terminal())
+    enter_terminal()
+        .and_then(|()| frame_terminal())
+        .inspect_err(|_| restore_terminal())
 }
 
-/// The frame writer on stdout, its buffers blank: the next frame paints
-/// every cell it draws.
-fn frame_terminal() -> std::io::Result<ui::transcript::Term> {
-    let out = FrameWriter::new(std::io::stdout(), 256 * 1024);
-    ratatui::Terminal::new(ui::screen::ShadowBackend::new(out))
+fn frame_terminal() -> io::Result<ui::transcript::Term> {
+    ratatui::Terminal::new(ui::screen::ShadowBackend::new(FrameWriter::new(
+        io::stdout(),
+        256 * 1024,
+    )))
 }
 
-/// Raw mode, the shell's title saved, and the alternate screen: what
-/// `restore_terminal` hands back.
-fn enter_terminal() -> std::io::Result<()> {
-    use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
-    enter_raw_mode(&TERM_MODES, enable_raw_mode)?;
-    // The session states its presence in the tab title while it runs (see
-    // app::Presence); save the shell's title and hand it back on every exit
-    // path. Pushed only after raw mode succeeds, so an early error cannot
-    // leave an orphaned entry on the terminal's title stack.
-    push_title();
-    TERM_MODES.fetch_or(MODE_ALT_SCREEN, Ordering::SeqCst);
-    execute!(std::io::stdout(), EnterAlternateScreen)
+fn enter_terminal() -> io::Result<()> {
+    enter_raw_mode(&TERM_MODES, crossterm::terminal::enable_raw_mode)?;
+    TERM_MODES.fetch_or(MODE_TITLE | MODE_ALT_SCREEN, Ordering::SeqCst);
+    let mut out = io::stdout();
+    let _ = out.write_all(b"\x1b[22;0t").and_then(|_| out.flush());
+    execute!(out, crossterm::terminal::EnterAlternateScreen)
 }
 
-/// Switch to raw mode and record it as one step under the stdout lock, which
-/// `restore_terminal` holds from claiming the modes until raw mode is off.
-/// Raw mode is termios state, not bytes on stdout, so nothing else orders it
-/// against a concurrent restore: switched outside the lock, a forced exit
-/// landing between the switch and the record would find nothing to undo and
-/// exit with the shell raw. Under the lock, that exit either runs first and
-/// keeps stdout until the process ends, so raw mode is never entered, or
-/// finds raw mode recorded and leaves it.
-fn enter_raw_mode(
-    modes: &AtomicU8,
-    enable: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let _out = std::io::stdout().lock();
+fn enter_raw_mode(modes: &AtomicU8, enable: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let _out = io::stdout().lock();
     enable()?;
     modes.fetch_or(MODE_RAW, Ordering::SeqCst);
     Ok(())
 }
 
-/// Change the terminal behind raw mode with `change`, under the stdout lock
-/// and only while `modes` records raw mode, for the reason `enter_raw_mode`
-/// gives: a forced exit that restored the shell first has claimed raw mode
-/// and keeps stdout until the process ends, and the shell it handed back
-/// must not be changed behind it.
 fn while_raw(modes: &AtomicU8, change: impl FnOnce()) {
-    let _out = std::io::stdout().lock();
+    let _out = io::stdout().lock();
     if modes.load(Ordering::SeqCst) & MODE_RAW != 0 {
         change();
     }
 }
 
-/// A frame-sized `BufWriter` that sends each frame within its capacity in
-/// one write(2), and discards, rather than writes, its bytes while the thread
-/// is panicking.
-///
-/// A flush while the buffer holds a synchronized update that is still open
-/// is held until the update closes. ratatui's cursor commands flush inside
-/// every draw (the cursor show or hide carries the cell diff), so unheld a
-/// frame with the composer's cursor left in three writes, the last carrying
-/// only the close: the terminal, or an ssh hop on the way, could read a
-/// frame whose end the process had not sent yet. A frame larger than the
-/// buffer spills as `BufWriter` fills, and the rest of it then flushes
-/// unheld.
-///
-/// The panic hook has already restored the normal screen by the time
-/// unwinding drops the terminal, and that drop still flushes (ratatui shows
-/// the cursor on the way out), so writing then would land a partial frame,
-/// with its synchronized update still open, on the user's shell.
-pub struct FrameWriter<W: Write>(Option<std::io::BufWriter<W>>);
+pub struct FrameWriter<W: Write>(Option<io::BufWriter<W>>);
 
 impl<W: Write> FrameWriter<W> {
     fn new(inner: W, capacity: usize) -> Self {
-        Self(Some(std::io::BufWriter::with_capacity(capacity, inner)))
+        Self(Some(io::BufWriter::with_capacity(capacity, inner)))
     }
 
-    fn buf(&mut self) -> &mut std::io::BufWriter<W> {
+    fn buf(&mut self) -> &mut io::BufWriter<W> {
         self.0.as_mut().expect("writer present until drop")
     }
 }
 
 impl<W: Write> Write for FrameWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if std::thread::panicking() {
             return Ok(buf.len());
         }
         self.buf().write(buf)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         if std::thread::panicking() {
             if let Some(w) = self.0.take() {
-                // into_parts hands the buffer back without writing it.
-                let capacity = w.capacity();
-                let (inner, _) = w.into_parts();
-                self.0 = Some(std::io::BufWriter::with_capacity(capacity, inner));
+                let cap = w.capacity();
+                self.0 = Some(io::BufWriter::with_capacity(cap, w.into_parts().0));
             }
             return Ok(());
         }
-        // A frame opens its synchronized update in an empty buffer, the last
-        // frame having left whole, and is complete once its close ends the
-        // buffer. A flush in between, one of ratatui's, would split it.
+        // Hold intermediate flushes until the synchronized update closes.
         let pending = self.buf().buffer();
         if pending.starts_with(b"\x1b[?2026h") && !pending.ends_with(b"\x1b[?2026l") {
             return Ok(());
@@ -2015,249 +1687,292 @@ impl<W: Write> Drop for FrameWriter<W> {
     fn drop(&mut self) {
         if let Some(w) = self.0.take() {
             if std::thread::panicking() {
-                // into_parts hands the buffer back without writing it.
                 drop(w.into_parts());
-            } else {
-                drop(w);
             }
         }
     }
 }
 
-/// Print `openmax --check --run-examples` results; returns the failure count.
-async fn run_tool_examples(
-    project: &std::path::Path,
-    data_dir: &std::path::Path,
-    findings: &[open_max_core::doctor::Finding],
-) -> usize {
-    use open_max_core::doctor::Status;
-    let mut failures = 0usize;
-    let mut ran = 0usize;
-    // Each verdict prints as it lands: examples run serially with per-tool
-    // timeouts, so batching the report would look like a hang.
-    let result = open_max_core::doctor::run_examples(project, data_dir, |verdict| {
-        ran += 1;
-        if verdict.result.is_err() {
-            failures += 1;
-        }
-        println!("{}", example_row(verdict));
-        let _ = std::io::stdout().flush();
-    })
-    .await;
-    match result {
-        Err(reason) => {
-            println!(
-                "{}",
-                open_max_core::text::one_line(&format!(
-                    "err  example     {}  {reason}",
-                    project.display()
-                ))
-            );
-            failures += 1;
-        }
-        Ok(_) if ran == 0 => {
-            let unloadable = findings
-                .iter()
-                .filter(|f| f.kind == "tool" && matches!(f.status, Status::Err(_)))
-                .count();
-            match unloadable {
-                0 => println!("no tool declares an [example]"),
-                n => println!(
-                    "no tool declares a runnable [example] ({n} tool file(s) failed to load; see the err lines above)"
-                ),
-            }
-        }
-        Ok(_) => {}
-    }
-    failures
+fn check_json_row(surface: &str, path: &Path, status: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({ "surface": surface, "path": path.display().to_string(), "status": status, "message": message })
 }
 
-/// The same example verdicts as JSON rows, for `--check --json`. Returns the
-/// rows and the failure count.
-async fn tool_example_rows(project: &std::path::Path, data_dir: &std::path::Path) -> (Vec<serde_json::Value>, usize) {
-    let mut rows = Vec::new();
-    let mut failures = 0usize;
-    match open_max_core::doctor::run_examples(project, data_dir, |_| {}).await {
-        Ok(verdicts) => {
-            for verdict in verdicts {
-                let (status, message) = match &verdict.result {
-                    Ok(()) => ("ok", format!("example for '{}' ran", verdict.tool)),
-                    Err(reason) => {
-                        failures += 1;
-                        ("err", reason.clone())
+async fn run_check(project: &Path, data_dir: &Path, cli: &CliArgs) -> i32 {
+    let findings = if cli.json {
+        doctor::check(project, data_dir)
+    } else {
+        doctor::check_for_report(project, data_dir)
+    };
+    let mut failed = doctor::has_errors(&findings);
+    if cli.json {
+        let mut array: Vec<_> = findings
+            .iter()
+            .map(|f| check_json_row(f.kind, &f.path, f.status.as_str(), f.status.summary()))
+            .collect();
+        if cli.run_examples {
+            match doctor::run_examples(project, data_dir, |_| {}).await {
+                Ok(verdicts) => {
+                    for v in verdicts {
+                        let (st, msg) = match &v.result {
+                            Ok(()) => ("ok", format!("example for '{}' ran", v.tool)),
+                            Err(r) => {
+                                failed = true;
+                                ("err", r.clone())
+                            }
+                        };
+                        array.push(check_json_row("example", &v.path, st, &msg));
                     }
-                };
-                rows.push(serde_json::json!({
-                    "surface": "example",
-                    "path": verdict.path.display().to_string(),
-                    "status": status,
-                    "message": message,
-                }));
+                }
+                Err(reason) => {
+                    failed = true;
+                    array.push(check_json_row("example", project, "err", &reason));
+                }
             }
         }
-        Err(reason) => {
-            failures += 1;
-            rows.push(serde_json::json!({
-                "surface": "example",
-                "path": project.display().to_string(),
-                "status": "err",
-                "message": reason,
-            }));
-        }
+        println!("{}", serde_json::Value::Array(array));
+        return i32::from(failed);
     }
-    (rows, failures)
+    if findings.is_empty() && !cli.run_examples {
+        println!("no extension files found (tools, skills, templates, hooks, permissions, providers, settings)");
+        return 0;
+    }
+    let (rows, summary) = if cli.all {
+        (findings.iter().collect(), None)
+    } else {
+        doctor::default_report(&findings)
+    };
+    for f in rows {
+        println!("{}", check_row(f, project));
+    }
+    if let Some(summary) = summary {
+        println!("{summary}");
+    }
+    if cli.run_examples {
+        let (mut ran, mut err) = (0usize, false);
+        let res = doctor::run_examples(project, data_dir, |v| {
+            ran += 1;
+            err |= v.result.is_err();
+            println!("{}", example_row(v));
+            let _ = io::stdout().flush();
+        })
+        .await;
+        match res {
+            Err(reason) => {
+                println!(
+                    "{}",
+                    one_line(&format!("err  example     {}  {reason}", project.display()))
+                );
+                err = true;
+            }
+            Ok(_) if ran == 0 => {
+                let bad = findings
+                    .iter()
+                    .filter(|f| f.kind == "tool" && matches!(f.status, doctor::Status::Err(_)))
+                    .count();
+                if bad == 0 {
+                    println!("no tool declares an [example]");
+                } else {
+                    println!("no tool declares a runnable [example] ({bad} tool file(s) failed to load; see the err lines above)");
+                }
+            }
+            Ok(_) => {}
+        }
+        failed |= err;
+    }
+    if doctor::has_warnings(&findings) {
+        println!("\nwarn lines are files the agent loop never reads, or reads but cannot act on as written. They do not fail this check.");
+    }
+    i32::from(failed)
 }
 
-/// `openmax --spec usage`: per-extension prompt cost joined with lifetime
-/// usage. Read-only; requires no trust or endpoint.
-fn print_usage_economics(data_dir: &std::path::Path) {
-    use open_max_core::registry::ToolKind;
+fn print_usage_economics(data_dir: &Path) {
+    use registry::ToolKind;
     let project = cwd();
-    let registry = open_max_core::registry::Registry::build(data_dir, &project);
-    let usage = open_max_core::sessions::load_extension_usage(data_dir, &project).unwrap_or_default();
+    let registry = registry::Registry::build(data_dir, &project);
+    let usage = sessions::load_extension_usage(data_dir, &project).unwrap_or_default();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let ago = |ts: u64| -> String {
-        if ts == 0 {
-            "never".into()
-        } else {
-            match now.saturating_sub(ts) / 86_400 {
-                0 => "today".into(),
-                d => format!("{d}d ago"),
-            }
-        }
+    let ago = |ts: u64| match ts {
+        0 => "never".into(),
+        ts => match now.saturating_sub(ts) / 86_400 {
+            0 => "today".into(),
+            d => format!("{d}d ago"),
+        },
     };
     let externals: Vec<_> = registry
         .tools
         .iter()
-        .filter(|spec| matches!(spec.kind, ToolKind::External(_)))
+        .filter(|s| matches!(s.kind, ToolKind::External(_)))
         .collect();
-    let cap = open_max_core::config::load(data_dir).map_or(open_max_core::prompt::MIN_AGENTS_MD_BYTES, |s| open_max_core::prompt::agents_md_cap(&s, data_dir));
-    let (_, breakdown) = open_max_core::prompt::system_prompt_with_breakdown(&project, &registry, cap);
+    let cap = config::load(data_dir).map_or(prompt::MIN_AGENTS_MD_BYTES, |s| {
+        prompt::agents_md_cap(&s, data_dir)
+    });
+    let (_, breakdown) = prompt::system_prompt_with_breakdown(&project, &registry, cap);
     let schema_chars = registry.tool_schemas_wire().len();
     let frozen_chars = breakdown.components.iter().map(|(_, c)| *c).sum::<usize>() + schema_chars;
     println!("frozen prompt prefix (paid on every request):");
     for (name, chars) in &breakdown.components {
         println!("  {name:<26} {chars:>7} chars  ~{} tok", chars / 4);
     }
-    println!("  {:<26} {schema_chars:>7} chars  ~{} tok", "tool schemas", schema_chars / 4);
-    println!("  {:<26} {frozen_chars:>7} chars  ~{} tok  total\n", "", frozen_chars / 4);
+    println!(
+        "  {:<26} {schema_chars:>7} chars  ~{} tok",
+        "tool schemas",
+        schema_chars / 4
+    );
+    println!(
+        "  {:<26} {frozen_chars:>7} chars  ~{} tok  total\n",
+        "",
+        frozen_chars / 4
+    );
 
     if externals.is_empty() && registry.skills.is_empty() && breakdown.memory.is_empty() {
         println!("no tool or skill extensions installed, and no memory note is in the frozen index; the frozen prefix above is the harness base plus any AGENTS.md and layout map (faded or byte-capped memory notes may still be on disk: openmax --recall searches them).");
         return;
     }
-    println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}", "extension", "kind", "prompt_chars", "calls", "ok", "err", "last_used");
+    let print_row =
+        |name: &str, kind: &str, chars: usize, entry: Option<&sessions::UsageEntry>| match entry {
+            Some(e) => println!(
+                "{name:<24} {kind:<6} {chars:>12} {:>7} {:>5} {:>5} {:>10}",
+                e.calls,
+                e.ok,
+                e.err,
+                ago(e.last_used)
+            ),
+            None => println!(
+                "{name:<24} {kind:<6} {chars:>12} {:>7} {:>5} {:>5} {:>10}",
+                "-", "-", "-", "-"
+            ),
+        };
+    println!(
+        "{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}",
+        "extension", "kind", "prompt_chars", "calls", "ok", "err", "last_used"
+    );
+    let empty = sessions::UsageEntry::default();
     for spec in &externals {
         let chars = serde_json::json!({
             "type": "function",
             "function": { "name": spec.name, "description": spec.description, "parameters": spec.parameters }
-        }).to_string().len();
-        let entry = usage.tools.get(&spec.name).cloned().unwrap_or_default();
-        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}", spec.name, "tool", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used));
+        })
+        .to_string()
+        .len();
+        print_row(
+            &spec.name,
+            "tool",
+            chars,
+            Some(usage.tools.get(&spec.name).unwrap_or(&empty)),
+        );
     }
     let mut capped_out = 0usize;
-    for (skill, (_, chars)) in registry.skills.iter().zip(open_max_core::prompt::skill_index_costs(&project, &registry.skills)) {
+    for (skill, (_, chars)) in registry
+        .skills
+        .iter()
+        .zip(prompt::skill_index_costs(&project, &registry.skills))
+    {
         capped_out += usize::from(chars == 0);
-        let entry = usage.skills.get(&skill.name).cloned().unwrap_or_default();
-        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}", skill.name, "skill", chars, entry.calls, entry.ok, entry.err, ago(entry.last_used));
+        print_row(
+            &skill.name,
+            "skill",
+            chars,
+            Some(usage.skills.get(&skill.name).unwrap_or(&empty)),
+        );
     }
     for (name, chars) in &breakdown.memory {
-        println!("{:<24} {:<6} {:>12} {:>7} {:>5} {:>5} {:>10}", name, "memory", chars, "-", "-", "-", "-");
+        print_row(name, "memory", *chars, None);
     }
     println!("\nprompt_chars are paid on every request while the extension is installed.\n{} recorded calls total. Delete what you do not use.", usage.total_calls);
     if capped_out > 0 {
         println!("{capped_out} skill(s) show 0 prompt_chars: past the index byte cap, so not in the frozen prompt and free until others shrink; the agent cannot see them either (openmax --check names them).");
     }
     if registry.skills_omitted > 0 {
-        println!("{} more skill(s) were discovered beyond the {}-skill index cap: not listed, not indexed, and costing nothing.", registry.skills_omitted, open_max_core::skills::MAX_SKILLS);
+        println!("{} more skill(s) were discovered beyond the {}-skill index cap: not listed, not indexed, and costing nothing.", registry.skills_omitted, skills::MAX_SKILLS);
     }
 }
 
-/// The exit code of a run that ends once `ensure_project_trust` has recorded
-/// its grant or mode, or None when it goes on. `--trust-project` with no `-p`,
-/// `--stdio` or `--subagent` goes on to the interactive session, which draws on
-/// stdout, so with stdout not a terminal no session starts. Going on there was
-/// wrong either way: with no controlling terminal (a CI job), starting the
-/// session failed after the grant was recorded and the run exited 1; with one,
-/// the session drew its frames into the pipe. The grant alone is the whole run
-/// and exits 0. A `--permissions` mode alone ends at a terminal too, so a
-/// pasted repair saves each directory's mode without a session between them.
-/// `--continue` and the settings flags (`--model`, `--provider`, `--base-url`,
-/// `--api-key`, `--context-tokens`) ask for the session itself, so with any of
-/// them the run exits 1 rather than as if that session had run (see
-/// `operation`), and writes no settings.
 fn exit_after_grant(cli: &CliArgs, stdout_is_terminal: bool) -> Option<i32> {
-    let asks_for_a_session = cli.continue_session || !cli.prompts.is_empty() || key_flags(cli) != Default::default();
-    let ends = (cli.trust_project || cli.permissions.is_some()) && !(cli.print || cli.stdio || cli.subagent.is_some())
+    let asks_for_a_session =
+        cli.continue_session || !cli.prompts.is_empty() || key_flags(cli) != Default::default();
+    let ends = (cli.trust_project || cli.permissions.is_some())
+        && !(cli.print || cli.stdio || cli.subagent.is_some())
         && !(stdout_is_terminal && (cli.trust_project || asks_for_a_session));
-    ends.then_some(if asks_for_a_session { 1 } else { 0 })
+    ends.then_some(i32::from(asks_for_a_session))
 }
 
-/// Trust this project for the run, or refuse it (`ask` offers an untrusted one
-/// to the human at the terminal: `prompt_trust`), and save a `--permissions`
-/// mode, in the grant of a root it newly trusts, else selected on its own. A
-/// grant or a mode returns the line that reports it, for the caller to print.
 fn ensure_project_trust(
     cli: &CliArgs,
-    data_dir: &std::path::Path,
-    project: &std::path::Path,
+    data_dir: &Path,
+    project: &Path,
     ask: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
     use open_max_core::{config::ApprovalMode, doctor::trust_command};
-    // Trust grants are human actions. Any process the agent loop spawns
-    // carries OPENMAX_SESSION, and both the flag and the interactive prompt
-    // refuse under it: a session must not be able to grant itself (or a
-    // child) trust in a new directory.
     let agent_spawned = std::env::var_os("OPENMAX_SESSION").is_some();
-    let selection = |mode: Option<ApprovalMode>| mode.map_or(String::new(), |mode| format!(" --permissions {}", mode.as_str()));
+    let selection = |mode: Option<ApprovalMode>| {
+        mode.map_or(String::new(), |m| format!(" --permissions {}", m.as_str()))
+    };
     let permissions = cli.permissions.as_deref().and_then(ApprovalMode::parse);
-    let trusted = open_max_core::trust::is_trusted(data_dir, project)?;
+    let trusted = trust::is_trusted(data_dir, project)?;
     if cli.trust_project && !(trusted && permissions.is_some()) {
-        // Two walls: no session marker, then a human at a terminal, or an
-        // explicit attestation for automation a human runs.
-        // The repair is printed as one command to paste, so it carries the
-        // directory as a quoted `cd`: a parenthesized note is a shell syntax error.
-        require_human("a trust grant", &(trust_command(project) + &selection(permissions)))?;
-        match open_max_core::trust::grant_trust(data_dir, project, permissions.unwrap_or(ApprovalMode::Auto))? {
-            (trusted, Some(mode)) => return Ok(Some(format!("openmax: trusted project {} in {} mode (change it with /permissions)", trusted.display(), mode.as_str()))),
-            (trusted, None) if permissions.is_none() => return Ok(Some(format!("openmax: project {} was already trusted; its approval mode is unchanged (change it with /permissions)", trusted.display()))),
-            _ => {} // Trusted by another process since the check: the mode is selected below.
+        require_human(
+            "a trust grant",
+            &(trust_command(project) + &selection(permissions)),
+        )?;
+        match trust::grant_trust(data_dir, project, permissions.unwrap_or(ApprovalMode::Auto))? {
+            (root, Some(mode)) => return Ok(Some(format!("openmax: trusted project {} in {} mode (change it with /permissions)", root.display(), mode.as_str()))),
+            (root, None) if permissions.is_none() => return Ok(Some(format!("openmax: project {} was already trusted; its approval mode is unchanged (change it with /permissions)", root.display()))),
+            _ => {}
         }
     }
     if let Some(mode) = permissions.filter(|_| trusted || cli.trust_project) {
-        require_human("selecting an approval mode", &format!("cd {} && openmax{}", open_max_core::doctor::shell_quote(project), selection(Some(mode))))?;
-        return Ok(Some(match open_max_core::trust::set_approval_mode(data_dir, project, mode)? {
-            (root, true) => format!("openmax: saved {} mode for project {}", mode.as_str(), root.display()),
-            (root, false) => format!("openmax: project {} was already in {} mode; nothing changed", root.display(), mode.as_str()),
-        }));
+        require_human(
+            "selecting an approval mode",
+            &format!(
+                "cd {} && openmax{}",
+                doctor::shell_quote(project),
+                selection(Some(mode))
+            ),
+        )?;
+        return Ok(Some(
+            match trust::set_approval_mode(data_dir, project, mode)? {
+                (root, true) => format!(
+                    "openmax: saved {} mode for project {}",
+                    mode.as_str(),
+                    root.display()
+                ),
+                (root, false) => format!(
+                    "openmax: project {} was already in {} mode; nothing changed",
+                    root.display(),
+                    mode.as_str()
+                ),
+            },
+        ));
     }
-    if trusted { return Ok(None) }
-    if permissions.is_some() || agent_spawned || cli.print || cli.stdio || cli.subagent.is_some() || !std::io::stdin().is_terminal() {
-        // Name a grant that works for every caller here: a frontend's stdin is
-        // its protocol pipe, and telling it to add --trust-project only leads
-        // to require_human's no-terminal refusal. The grant is pasted into a
-        // terminal that is rarely in the project, so it carries the project
-        // (see trust_command) and the mode a --permissions asked for.
-        return Err(format!("project {} is not trusted; inspect it, then trust it once from a terminal with `{}{}`",
-            project.display(), trust_command(project), selection(permissions.filter(|mode| *mode != ApprovalMode::Auto))));
+    if trusted {
+        return Ok(None);
     }
-
+    if permissions.is_some()
+        || agent_spawned
+        || cli.print
+        || cli.stdio
+        || cli.subagent.is_some()
+        || !io::stdin().is_terminal()
+    {
+        return Err(format!(
+            "project {} is not trusted; inspect it, then trust it once from a terminal with `{}{}`",
+            project.display(),
+            trust_command(project),
+            selection(permissions.filter(|mode| *mode != ApprovalMode::Auto))
+        ));
+    }
     ask().map(|()| None)
 }
 
-/// The interactive trust prompt. The answer is the whole grant: it trusts the
-/// project and picks the approval mode recorded with it, auto unless the
-/// human picks another mode in the same keystroke. Any other answer, a bare
-/// Enter included, leaves the project untrusted.
 fn prompt_trust(
-    input: &mut impl std::io::BufRead,
+    input: &mut impl io::BufRead,
     prompt: &mut impl Write,
-    data_dir: &std::path::Path,
-    project: &std::path::Path,
+    data_dir: &Path,
+    project: &Path,
 ) -> Result<(), String> {
-    use open_max_core::config::ApprovalMode;
+    use config::ApprovalMode;
     write!(
         prompt,
         "Open Max can execute repository code with your user authority.\n\
@@ -2280,58 +1995,40 @@ fn prompt_trust(
         "r" | "readonly" => ApprovalMode::Readonly,
         _ => return Err("project remains untrusted".into()),
     };
-    open_max_core::trust::grant_trust(data_dir, project, mode)?;
+    trust::grant_trust(data_dir, project, mode)?;
     Ok(())
 }
 
-/// One row of the `--check` human report, naming the file relative to
-/// `project` when it is under it (see doctor::report_path). The whole row
-/// rides one terminal line: a file's own name is author-controlled bytes
-/// (write_file only trims the ends of a path), so a control character in it
-/// could forge a second, clean-looking row. One space per control byte, the
-/// same rule hook-authored stderr text gets. The `--json` face serializes
-/// through serde and needs no counterpart.
-fn check_row(f: &open_max_core::doctor::Finding, project: &std::path::Path) -> String {
-    use open_max_core::doctor::Status;
-    let path = open_max_core::doctor::report_path(&f.path, project);
+fn check_row(f: &doctor::Finding, project: &Path) -> String {
+    use doctor::Status;
+    let path = doctor::report_path(&f.path, project);
     let path = path.display();
     let row = match &f.status {
         Status::Ok(summary) => format!("ok   {:<11} {}  ({summary})", f.kind, path),
         Status::Warn(reason) => format!("warn {:<11} {}  {reason}", f.kind, path),
         Status::Err(reason) => format!("err  {:<11} {}  {reason}", f.kind, path),
     };
-    open_max_core::text::one_line(&row)
+    one_line(&row)
 }
 
-/// One verdict row of `--check --run-examples`, one-lined by the same rule:
-/// the tool name is the manifest's own declaration and a failure reason often
-/// carries the example's captured stderr, both author-controlled bytes.
-fn example_row(verdict: &open_max_core::doctor::ExampleVerdict) -> String {
+fn example_row(verdict: &doctor::ExampleVerdict) -> String {
     let row = match &verdict.result {
         Ok(()) => format!("ok   example     {}", verdict.tool),
         Err(reason) => format!("err  example     {}  {reason}", verdict.tool),
     };
-    open_max_core::text::one_line(&row)
+    one_line(&row)
 }
 
-/// Heap allocations made by the calling thread, for tests that bound what a
-/// frame allocates. Per thread, so tests running in parallel do not count
-/// each other's work.
 #[cfg(test)]
 pub fn allocations() -> u64 {
     alloc_count::ALLOCATIONS.with(std::cell::Cell::get)
 }
 
-/// Heap bytes the calling thread holds (what it allocated less what it
-/// freed) and the most it has held at once, for tests that bound what a
-/// transcript keeps per line. Per thread, like [`allocations`].
 #[cfg(test)]
 pub fn heap_bytes() -> (isize, isize) {
     alloc_count::BYTES.with(std::cell::Cell::get)
 }
 
-/// Start the peak [`heap_bytes`] reports over, from what the thread holds
-/// now, so a test can measure the peak of one stretch of its work.
 #[cfg(test)]
 pub fn reset_heap_peak() {
     alloc_count::BYTES.with(|bytes| bytes.set((bytes.get().0, bytes.get().0)));
@@ -2343,10 +2040,8 @@ mod alloc_count {
     use std::cell::Cell;
 
     thread_local! {
-        // Const-initialized with no destructor: reading it never allocates,
-        // which the allocator itself depends on.
+        // Const-initialized with no destructor so reading never allocates.
         pub static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
-        // Live bytes and their peak; see `heap_bytes`.
         pub static BYTES: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
     }
 
@@ -2369,17 +2064,14 @@ mod alloc_count {
             count(layout.size() as isize);
             unsafe { System.alloc(layout) }
         }
-
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             count(layout.size() as isize);
             unsafe { System.alloc_zeroed(layout) }
         }
-
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             count(new_size as isize - layout.size() as isize);
             unsafe { System.realloc(ptr, layout, new_size) }
         }
-
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             resize(-(layout.size() as isize));
             unsafe { System.dealloc(ptr, layout) }
@@ -2391,12 +2083,6 @@ mod alloc_count {
 #[global_allocator]
 static COUNTING_ALLOCATOR: alloc_count::Counting = alloc_count::Counting;
 
-/// A data directory no other test can be handed. Tests delete their directory
-/// when they finish, so a name two of them share makes one delete the other's
-/// fixture mid-run. A timestamp alone does not separate them: `SystemTime`
-/// advances in microsecond steps on macOS, and parallel test threads routinely
-/// read the same value. The counter is what actually guarantees uniqueness;
-/// pid and clock only keep leftovers from earlier runs out of the way.
 #[cfg(test)]
 pub fn test_temp_dir(prefix: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2411,10 +2097,6 @@ pub fn test_temp_dir(prefix: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    /// A terminal that fails mid-session still leaves through the exit
-    /// discard, and a discard that failed there leaves an empty session
-    /// indexed. Its warning must reach the shell beside the terminal error
-    /// instead of vanishing with the loop's result.
     #[test]
     fn exit_warnings_print_even_when_the_terminal_failed() {
         let warning = "the empty session s1 stays indexed: denied";
@@ -2423,14 +2105,19 @@ mod tests {
             let failed = result.is_err();
             let mut err = Vec::new();
             let out = super::finish_tui(result, vec![warning.to_string()], &mut err);
-            assert_eq!(out.is_err(), failed, "the loop's own result must pass through");
-            assert_eq!(String::from_utf8(err).unwrap(), expected, "failed terminal: {failed}");
+            assert_eq!(
+                out.is_err(),
+                failed,
+                "the loop's own result must pass through"
+            );
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                expected,
+                "failed terminal: {failed}"
+            );
         }
     }
 
-    /// The path column is the file's own name, author-controlled bytes: a
-    /// control character in it (or in a diagnostic built from file content)
-    /// must not forge a second, clean-looking report row or restyle the line.
     #[test]
     fn a_check_row_is_one_line_whatever_the_file_is_named() {
         use open_max_core::doctor::{Finding, Status};
@@ -2449,10 +2136,6 @@ mod tests {
         assert!(row.starts_with("err  tool"), "{row:?}");
         assert!(row.ends_with("control bytes"), "{row:?}");
 
-        // The delta from the crate's old private flattener: U+2028 and U+2029
-        // are line breaks to a renderer and are NOT control characters, so an
-        // `is_control`-only rule let them through. The workspace now has one
-        // sanitizer and this row inherits its full rule.
         let separators = Finding {
             kind: "tool",
             path: std::path::PathBuf::from(
@@ -2477,8 +2160,6 @@ mod tests {
         );
     }
 
-    /// Same rule for the example verdicts: the tool name is the manifest's
-    /// own declaration and a failure reason often carries captured stderr.
     #[test]
     fn an_example_row_is_one_line_whatever_the_tool_declares() {
         use open_max_core::doctor::ExampleVerdict;
@@ -2502,17 +2183,15 @@ mod tests {
         assert_eq!(super::example_row(&clean), "ok   example     docsearch");
     }
 
-    /// --help's --spec list names every surface the binary accepts: --check
-    /// rows send readers to `openmax --spec settings`, and the help text was
-    /// the one place that did not know it existed.
     #[test]
     fn help_names_every_spec_surface() {
-        // The parenthesized list after "--spec <surface>" is parsed and
-        // compared as a SET against spec::SURFACES: a fixed window plus
-        // substring checks could be masked by unrelated prose (settings.json)
-        // or defeated by a harmless reflow.
-        let start = super::HELP.find("--spec <surface>").expect("--spec is documented");
-        let open = super::HELP[start..].find('(').expect("the option lists its surfaces") + start;
+        let start = super::HELP
+            .find("--spec <surface>")
+            .expect("--spec is documented");
+        let open = super::HELP[start..]
+            .find('(')
+            .expect("the option lists its surfaces")
+            + start;
         let close = super::HELP[open..].find(')').expect("the list closes") + open;
         let mut listed: Vec<&str> = super::HELP[open + 1..close]
             .split(',')
@@ -2522,7 +2201,10 @@ mod tests {
         listed.sort_unstable();
         let mut surfaces: Vec<&str> = open_max_core::spec::SURFACES.to_vec();
         surfaces.sort_unstable();
-        assert_eq!(listed, surfaces, "--help's --spec list must equal spec::SURFACES");
+        assert_eq!(
+            listed, surfaces,
+            "--help's --spec list must equal spec::SURFACES"
+        );
     }
 
     use super::*;
@@ -2542,18 +2224,22 @@ mod tests {
         }
     }
 
-    /// Trust grants are human actions: under an agent-spawned process
-    /// (OPENMAX_SESSION set), --trust-project must refuse rather than record.
     #[test]
     fn trust_project_refuses_under_an_agent_session() {
         let dir = test_temp_dir("openmax-trustgate");
         std::fs::create_dir_all(&dir).unwrap();
         let cli = parse_args_from(["--trust-project"]).unwrap();
         std::env::set_var("OPENMAX_SESSION", "1");
-        let result = ensure_project_trust(&cli, &dir.join("data"), &dir, || unreachable!("a grant asks nothing"));
+        let result = ensure_project_trust(&cli, &dir.join("data"), &dir, || {
+            unreachable!("a grant asks nothing")
+        });
         std::env::remove_var("OPENMAX_SESSION");
         let err = result.unwrap_err();
-        assert!(err.contains("a trust grant is a human action") && err.contains("openmax --trust-project`"), "{err}");
+        assert!(
+            err.contains("a trust grant is a human action")
+                && err.contains("openmax --trust-project`"),
+            "{err}"
+        );
         assert!(
             !open_max_core::trust::is_trusted(&dir.join("data"), &dir).unwrap_or(true),
             "no trust may be recorded"
@@ -2561,12 +2247,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The trust prompt's answer is the whole grant: trust and the project's
-    /// approval mode land in one trust.json write. `y` trusts in auto, and
-    /// `a` (ask) and `r` (readonly) are one keystroke away; any other answer,
-    /// a bare Enter included, trusts nothing. The settings default here is
-    /// ask, so a grant that recorded no mode would resolve to ask, not auto.
-    /// The prompt names the mode `y` records and where to change it later.
     #[test]
     fn the_trust_prompt_records_the_mode_the_answer_picks() {
         use open_max_core::config::ApprovalMode;
@@ -2625,14 +2305,9 @@ mod tests {
             panic!("draw failed");
         }));
         assert!(result.is_err());
-        // The restored shell must never receive the abandoned frame.
         assert!(sink.0.lock().unwrap().is_empty());
     }
 
-    /// ratatui's Terminal shows the cursor when it drops, which flushes the
-    /// backend. Unwinding from a UI panic drops it after the hook restored
-    /// the shell, so that flush must not land the half-drawn frame (with its
-    /// open synchronized update, which makes the terminal hold all output).
     #[test]
     fn frame_writer_flushed_while_panicking_writes_nothing() {
         struct ShowCursorOnDrop(FrameWriter<Sink>);
@@ -2641,8 +2316,6 @@ mod tests {
                 let _ = execute!(self.0, crossterm::cursor::Show);
             }
         }
-        // The tail of a frame that outgrew the buffer no longer starts with
-        // its synchronized update, so only the panic check keeps it back.
         for opened in [true, false] {
             let sink = Sink::default();
             let inner = sink.clone();
@@ -2657,7 +2330,11 @@ mod tests {
             }));
             assert!(result.is_err());
             let written = sink.0.lock().unwrap();
-            assert!(written.is_empty(), "flushed mid-panic: {:?}", String::from_utf8_lossy(&written));
+            assert!(
+                written.is_empty(),
+                "flushed mid-panic: {:?}",
+                String::from_utf8_lossy(&written)
+            );
         }
     }
 
@@ -2667,11 +2344,6 @@ mod tests {
         out
     }
 
-    /// Every mode the fullscreen session switched on is switched off by the
-    /// one restore, and only once: the panic hook and the exit path can both
-    /// run it. A mode left on outlives the process, and mouse reporting above
-    /// all turns every later click, drag, and scroll into escape bytes at the
-    /// shell prompt.
     #[test]
     fn restore_disables_every_enabled_mode_exactly_once() {
         let all = MODE_RAW
@@ -2686,33 +2358,40 @@ mod tests {
         let claimed = write_restore(&mut out, &modes);
         let out = String::from_utf8(out).unwrap();
         for (what, seq) in [
-            ("synchronized update", ansi(crossterm::terminal::EndSynchronizedUpdate)),
+            (
+                "synchronized update",
+                ansi(crossterm::terminal::EndSynchronizedUpdate),
+            ),
             ("hidden cursor", ansi(crossterm::cursor::Show)),
             ("focus reports", ansi(crossterm::event::DisableFocusChange)),
             ("mouse reporting", ansi(app::DisableMouseTracking)),
-            ("bracketed paste", ansi(crossterm::event::DisableBracketedPaste)),
+            (
+                "bracketed paste",
+                ansi(crossterm::event::DisableBracketedPaste),
+            ),
             ("keyboard flags", ansi(PopKeyboardEnhancementFlags)),
-            ("alternate screen", ansi(crossterm::terminal::LeaveAlternateScreen)),
+            (
+                "alternate screen",
+                ansi(crossterm::terminal::LeaveAlternateScreen),
+            ),
             ("title stack", "\x1b[23;0t".to_string()),
         ] {
             assert!(out.contains(&seq), "{what} is left on: {out:?}");
         }
-        // Terminals keep one keyboard flag stack per screen, so the pop has
-        // to land while the alternate screen is still current.
         let pop = out.find(&ansi(PopKeyboardEnhancementFlags));
         let leave = out.find(&ansi(crossterm::terminal::LeaveAlternateScreen));
         assert!(pop < leave, "{out:?}");
-        // Raw mode is termios state, not bytes: the caller leaves it.
         assert_eq!(claimed, all);
 
         let mut again = Vec::new();
         assert_eq!(write_restore(&mut again, &modes), 0);
-        assert!(again.is_empty(), "a second restore wrote {:?}", String::from_utf8_lossy(&again));
+        assert!(
+            again.is_empty(),
+            "a second restore wrote {:?}",
+            String::from_utf8_lossy(&again)
+        );
     }
 
-    /// Restore undoes only what was switched on: init can fail before the
-    /// alternate screen, and a terminal without the keyboard protocol never
-    /// had flags pushed.
     #[test]
     fn restore_leaves_alone_modes_never_enabled() {
         let mut out = Vec::new();
@@ -2726,11 +2405,6 @@ mod tests {
         assert!(!out.contains(&ansi(PopKeyboardEnhancementFlags)), "{out:?}");
     }
 
-    /// The panic hook is process-global, and the core survives panics on its
-    /// own worker threads (a turn task, a tool) by reporting them as errors
-    /// while the TUI keeps drawing. Restoring there would drop the live
-    /// session out of the alternate screen and leave it painting over the
-    /// shell, so only a panic on the thread that drives the UI restores.
     #[test]
     fn panic_hook_restores_only_for_the_ui_thread() {
         use std::sync::atomic::AtomicUsize;
@@ -2741,24 +2415,24 @@ mod tests {
 
         let worker = std::thread::spawn(|| panic!("a worker panic the core survives"));
         assert!(worker.join().is_err());
-        assert_eq!(RESTORES.load(Ordering::SeqCst), 0, "a worker panic restored the terminal");
+        assert_eq!(
+            RESTORES.load(Ordering::SeqCst),
+            0,
+            "a worker panic restored the terminal"
+        );
 
         let ui = std::panic::catch_unwind(|| panic!("a UI panic"));
         assert!(ui.is_err());
-        assert_eq!(RESTORES.load(Ordering::SeqCst), 1, "a UI panic must restore the terminal");
+        assert_eq!(
+            RESTORES.load(Ordering::SeqCst),
+            1,
+            "a UI panic must restore the terminal"
+        );
     }
 
-    /// Two exit paths can restore at once: the normal exit after a first
-    /// signal, and the forced exit on a second one. A restore claims the
-    /// modes only while it holds stdout, so a caller that finds nothing left
-    /// to undo knows the other restore has finished, raw mode included.
-    /// Claiming them outside the lock let the forced exit find them claimed
-    /// but not yet undone, and leave the shell in raw mode.
     #[test]
     fn restore_claims_the_modes_only_while_holding_stdout() {
         let held = std::io::stdout().lock();
-        // Raw mode alone writes no bytes, and leaving it is a no-op in a
-        // process that never entered it.
         TERM_MODES.fetch_or(MODE_RAW, Ordering::SeqCst);
         let restore = std::thread::spawn(restore_terminal);
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -2772,13 +2446,6 @@ mod tests {
         assert_eq!(TERM_MODES.load(Ordering::SeqCst), 0);
     }
 
-    /// The forced exit on a second signal can restore while startup is
-    /// entering raw mode. Raw mode is termios state, so the restore leaves it
-    /// only when its bit is recorded; a restore landing after the switch but
-    /// before the bit would find nothing to undo and exit with the shell raw.
-    /// The restore here stands in for `restore_terminal`, which claims the
-    /// modes only while holding stdout (see
-    /// `restore_claims_the_modes_only_while_holding_stdout`).
     #[test]
     fn raw_mode_is_recorded_before_a_racing_restore_can_claim_it() {
         let modes = &AtomicU8::new(0);
@@ -2789,14 +2456,16 @@ mod tests {
                     let _out = std::io::stdout().lock();
                     write_restore(&mut std::io::sink(), modes)
                 }));
-                // Holds the window between the switch and the record open.
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 Ok(())
             })
             .unwrap();
             restore.unwrap().join().unwrap()
         });
-        assert_eq!(claimed, MODE_RAW, "a restore found raw mode entered but not recorded");
+        assert_eq!(
+            claimed, MODE_RAW,
+            "a restore found raw mode entered but not recorded"
+        );
     }
 
     #[test]
@@ -2808,26 +2477,23 @@ mod tests {
         write_restore(&mut std::io::sink(), &modes);
         let mut changed = false;
         while_raw(&modes, || changed = true);
-        assert!(!changed, "the change ran on the shell a restore handed back");
+        assert!(
+            !changed,
+            "the change ran on the shell a restore handed back"
+        );
     }
 
-    /// SIGTERM's default action ends the process on the spot with every
-    /// terminal mode still on; the watcher hands it to the event loop as a
-    /// quit, so the normal exit path restores the terminal. The watcher must
-    /// outlive the runtime that started it: when main returns, that runtime
-    /// drops its tasks and then waits on blocking work still running (a
-    /// grep, a scan), and the handlers it installed stay in place, so a
-    /// watcher on it would leave every signal through that wait swallowed.
-    /// Handlers stay installed for the life of the process and the watcher
-    /// keeps waiting for a second signal, so the probe runs in a child: the
-    /// test process keeps the default action for every later signal.
     #[cfg(unix)]
     #[test]
     fn sigterm_reaches_the_quit_after_the_starting_runtime_is_gone() {
         const CHILD: &str = "OPENMAX_TEST_SIGNAL_REACHES_QUIT";
         if std::env::var_os(CHILD).is_some() {
-            let runtime =
-                || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let runtime = || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+            };
             let quit = runtime().block_on(async { watch_quit_signals(true) });
             let status = std::process::Command::new("kill")
                 .args(["-TERM", &std::process::id().to_string()])
@@ -2842,12 +2508,14 @@ mod tests {
             return;
         }
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::sigterm_reaches_the_quit_after_the_starting_runtime_is_gone"])
+            .args([
+                "--exact",
+                "tests::sigterm_reaches_the_quit_after_the_starting_runtime_is_gone",
+            ])
             .env(CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&child.stdout);
-        // "1 passed" rules out a filter that matched nothing and exited 0.
         assert!(
             child.status.success() && stdout.contains("1 passed"),
             "SIGTERM did not reach the quit ({:?}): {stdout}{}",
@@ -2856,12 +2524,6 @@ mod tests {
         );
     }
 
-    /// Once the event loop has ended it drops the quit, and nothing reads it
-    /// again, while the runtime still waits on blocking work (a grep, a scan)
-    /// before the process can exit. A signal then has no loop to reach, so it
-    /// must end the process at once; handing it to the gone loop would leave
-    /// the first Ctrl+C or SIGTERM doing nothing until that work finished.
-    /// The exit is the behavior under test, so the probe runs in a child.
     #[cfg(unix)]
     #[test]
     fn sigterm_exits_at_once_after_the_event_loop_is_gone() {
@@ -2875,13 +2537,15 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success());
-            // Stands in for the blocking work the runtime waits on.
             std::thread::sleep(sleep);
             return;
         }
         let start = std::time::Instant::now();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::sigterm_exits_at_once_after_the_event_loop_is_gone"])
+            .args([
+                "--exact",
+                "tests::sigterm_exits_at_once_after_the_event_loop_is_gone",
+            ])
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -2895,16 +2559,6 @@ mod tests {
         assert!(start.elapsed() < sleep);
     }
 
-    /// A session holds the quit signals back while it paints its first frame
-    /// and starts their watcher behind it (`session`), so a signal sent in
-    /// between must stay pending and reach the quit once they are let
-    /// through, not end the process with its default action. The signal is
-    /// raised on this thread, since the test harness's other threads do not
-    /// hold it, where a session's thread is its only one at that point. The
-    /// hold gives back the mask it found, so a signal the thread already
-    /// held back (here SIGTERM, as a parent can pass on) stays held, which
-    /// the tools it starts would inherit. Handlers stay installed for the
-    /// life of the process, so the probe runs in a child.
     #[cfg(unix)]
     #[test]
     fn a_signal_held_back_until_its_watcher_starts_reaches_the_quit() {
@@ -2920,7 +2574,10 @@ mod tests {
             // SAFETY: adds a signal to a valid set and blocks it on this thread.
             unsafe {
                 libc::sigaddset(&mut sigterm, libc::SIGTERM);
-                assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &sigterm, std::ptr::null_mut()), 0);
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &sigterm, std::ptr::null_mut()),
+                    0
+                );
             }
             let quit = hold_quit_signals(|| {
                 let mut pending = empty();
@@ -2929,32 +2586,52 @@ mod tests {
                 unsafe {
                     assert_eq!(libc::raise(libc::SIGUSR2), 0);
                     assert_eq!(libc::sigpending(&mut pending), 0);
-                    assert_eq!(libc::sigismember(&pending, libc::SIGUSR2), 1, "SIGUSR2 was not held back");
+                    assert_eq!(
+                        libc::sigismember(&pending, libc::SIGUSR2),
+                        1,
+                        "SIGUSR2 was not held back"
+                    );
                 }
                 watch_quit_signals(false)
             });
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), quit.notified())
-                    .await
-                    .expect("a SIGUSR2 held back until the watcher started must reach the quit")
-            });
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), quit.notified())
+                        .await
+                        .expect("a SIGUSR2 held back until the watcher started must reach the quit")
+                });
             assert_eq!(QUIT_SIGNAL.load(Ordering::SeqCst), libc::SIGUSR2);
             let mut mask = empty();
             // SAFETY: a null set only reads this thread's mask into a valid set.
             let held = unsafe {
-                assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask), 0);
-                (libc::sigismember(&mask, libc::SIGTERM), libc::sigismember(&mask, libc::SIGUSR2))
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask),
+                    0
+                );
+                (
+                    libc::sigismember(&mask, libc::SIGTERM),
+                    libc::sigismember(&mask, libc::SIGUSR2),
+                )
             };
-            assert_eq!(held, (1, 0), "the hold did not give back the mask it found (SIGTERM, SIGUSR2 held)");
+            assert_eq!(
+                held,
+                (1, 0),
+                "the hold did not give back the mask it found (SIGTERM, SIGUSR2 held)"
+            );
             return;
         }
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::a_signal_held_back_until_its_watcher_starts_reaches_the_quit"])
+            .args([
+                "--exact",
+                "tests::a_signal_held_back_until_its_watcher_starts_reaches_the_quit",
+            ])
             .env(CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&child.stdout);
-        // "1 passed" rules out a filter that matched nothing and exited 0.
         assert!(
             child.status.success() && stdout.contains("1 passed"),
             "the held signal did not reach the quit ({:?}): {stdout}{}",
@@ -2963,17 +2640,6 @@ mod tests {
         );
     }
 
-    /// Default features are opt-out, so declaring a dependency without
-    /// `default-features = false` quietly compiles code the binary never
-    /// runs: ratatui's defaults build the calendar widget (the `time` crate
-    /// family), a macro crate, and a layout cache the TUI never calls, and
-    /// its `underline-color` feature names the termwiz and termina backends,
-    /// which puts dozens of never-built crates into Cargo.lock for every
-    /// dependency scanner to report. The lockfile cannot show the calendar
-    /// (ratatui-widgets' `std` feature names `time` weakly, so Cargo.lock is
-    /// identical whether `time` is built or not), so the manifest line that
-    /// would turn it back on is checked instead. File locks come from std,
-    /// which takes the same flock(2) lock fs2 did on Linux and macOS.
     #[test]
     fn the_lockfile_resolves_no_unused_dependency_features() {
         let lock = std::fs::read_to_string(
@@ -3042,7 +2708,8 @@ mod tests {
 
     #[test]
     fn repeated_print_with_multi_token_groups() {
-        let cli = parse_args_from(["-p", "list", "crates", "-p", "summarize", "the", "first"]).unwrap();
+        let cli =
+            parse_args_from(["-p", "list", "crates", "-p", "summarize", "the", "first"]).unwrap();
         assert_eq!(
             cli.prompts,
             vec!["list crates".to_string(), "summarize the first".to_string()]
@@ -3095,35 +2762,42 @@ mod tests {
 
     #[test]
     fn check_stdio_flag_parses_conformance_mode() {
-        // --check --stdio selects protocol-stream validation; it is not the
-        // interactive stdio session and takes no prompt.
         let cli = parse_args_from(["--check", "--stdio"]).unwrap();
         assert!(cli.check && cli.stdio && !cli.print && cli.prompts.is_empty());
     }
 
-    /// A grant with no session to start in ends the run: `--trust-project`
-    /// ends after the grant when stdout is not a terminal, and goes on to the
-    /// interactive session when it is. The grant alone exits 0; with
-    /// `--continue` or a settings flag the session they ask for did not
-    /// start, so it exits 1. With `-p` or `--stdio` the session needs no
-    /// terminal, and without `--trust-project` there is no grant to end on.
     #[test]
     fn a_grant_without_a_terminal_ends_there_and_exits_0_only_alone() {
         let exit = |args: &[&str], stdout_is_terminal: bool| {
-            exit_after_grant(&parse_args_from(args.iter().copied()).unwrap(), stdout_is_terminal)
+            exit_after_grant(
+                &parse_args_from(args.iter().copied()).unwrap(),
+                stdout_is_terminal,
+            )
         };
         assert_eq!(exit(&["--trust-project"], false), Some(0));
         assert_eq!(exit(&["--trust-project"], true), None);
         assert_eq!(exit(&["--trust-project", "-p", "inspect"], false), None);
         assert_eq!(exit(&["--trust-project", "--stdio"], false), None);
         assert_eq!(exit(&[], false), None);
-        // A saved mode ends the run by the same rule.
         assert_eq!(exit(&["--permissions", "ask"], false), Some(0));
-        assert_eq!(exit(&["--permissions", "ask"], true), Some(0), "a mode alone is the whole run at a terminal too");
+        assert_eq!(
+            exit(&["--permissions", "ask"], true),
+            Some(0),
+            "a mode alone is the whole run at a terminal too"
+        );
         assert_eq!(exit(&["--permissions", "ask", "--continue"], true), None);
-        assert_eq!(exit(&["--trust-project", "--permissions", "ask"], true), None);
-        assert_eq!(exit(&["--permissions", "ask", "-p", "inspect"], false), None);
-        assert_eq!(exit(&["--permissions", "ask", "--continue"], false), Some(1));
+        assert_eq!(
+            exit(&["--trust-project", "--permissions", "ask"], true),
+            None
+        );
+        assert_eq!(
+            exit(&["--permissions", "ask", "-p", "inspect"], false),
+            None
+        );
+        assert_eq!(
+            exit(&["--permissions", "ask", "--continue"], false),
+            Some(1)
+        );
         let settings_flags = [
             &["-m", "m"][..],
             &["--provider", "p"],
@@ -3151,21 +2825,21 @@ mod tests {
         assert!(parse_args_from(["-p", "-p", "second"]).is_err());
         assert!(parse_args_from(["-p", "first", "-p"]).is_err());
         assert!(parse_args_from(["-p", ""]).is_err());
-        // A lone -p parses with no prompt; run() reads it from piped stdin.
         let cli = parse_args_from(["-p"]).unwrap();
         assert!(cli.print && cli.prompts.is_empty());
     }
 
-    /// A prompt that starts with a dash reads as an option, and the refusal
-    /// named only an option nobody typed (`invalid option '- '` for
-    /// `-p '- list the files'`). It now says where such a prompt goes, and
-    /// that place takes it, as the last turn of a multi-turn run too. A
-    /// command line without -p has no prompt to point at.
     #[test]
     fn a_print_prompt_that_starts_with_a_dash_is_told_to_go_after_double_dash() {
         for prompt in ["- list the files", "--- heading", "-v is broken"] {
-            let err = parse_args_from(["-p", prompt]).err().unwrap_or_else(|| panic!("{prompt:?}")).to_string();
-            assert!(err.contains("a prompt that starts with '-' goes last, after --"), "{prompt:?}: {err}");
+            let err = parse_args_from(["-p", prompt])
+                .err()
+                .unwrap_or_else(|| panic!("{prompt:?}"))
+                .to_string();
+            assert!(
+                err.contains("a prompt that starts with '-' goes last, after --"),
+                "{prompt:?}: {err}"
+            );
             let cli = parse_args_from(["-p", "--", prompt]).unwrap();
             assert_eq!(cli.prompts, [prompt]);
         }
@@ -3175,9 +2849,6 @@ mod tests {
         assert_eq!(err, "invalid option '--bogus'");
     }
 
-    /// An operation that names one thing to act on, given twice, kept only
-    /// the second value (`--spec tools --spec hooks` printed hooks alone and
-    /// exited 0).
     #[test]
     fn an_operation_given_twice_is_refused_naming_it() {
         for flag in ["--spec", "--recall", "--replay"] {
@@ -3187,55 +2858,94 @@ mod tests {
                 .to_string();
             assert!(err.contains(flag) && err.contains("twice"), "{flag}: {err}");
         }
-        // A model or provider given twice keeps the conventional last one.
-        let cli = parse_args_from(["-m", "a", "-m", "b", "--provider", "x", "--provider", "y"]).unwrap();
-        assert_eq!((cli.model.as_deref(), cli.provider.as_deref()), (Some("b"), Some("y")));
+        let cli =
+            parse_args_from(["-m", "a", "-m", "b", "--provider", "x", "--provider", "y"]).unwrap();
+        assert_eq!(
+            (cli.model.as_deref(), cli.provider.as_deref()),
+            (Some("b"), Some("y"))
+        );
     }
 
-    /// `--subagent` takes its task as one argument and runs it only with
-    /// `--worktree`, the isolation it offers. Without it the command is
-    /// refused, naming the flag it needs and the run that works in this tree;
-    /// an empty task and a second one are refused; a task that starts with a
-    /// dash is still the task. Like `-p`, it never ends on a trust grant.
     #[test]
     fn a_sub_agent_takes_one_task_and_needs_its_worktree() {
         let reason = refusal_of(&["--subagent", "fix it"]).unwrap();
         assert!(
-            names(&reason, "--subagent") && names(&reason, "--worktree") && reason.contains("-p runs a task in this tree"),
+            names(&reason, "--subagent")
+                && names(&reason, "--worktree")
+                && reason.contains("-p runs a task in this tree"),
             "{reason}"
         );
-        assert_eq!(refusal_of(&["--subagent", " ", "--worktree"]).as_deref(), Some("--subagent requires a non-empty task"));
-        // An unquoted task: its first word is the task, the rest strays.
+        assert_eq!(
+            refusal_of(&["--subagent", " ", "--worktree"]).as_deref(),
+            Some("--subagent requires a non-empty task")
+        );
         assert_eq!(
             refusal_of(&["--subagent", "fix", "the", "test", "--worktree"]).as_deref(),
             Some("--subagent takes no other arguments (got 'the test'); the task is the one quoted argument after --subagent")
         );
-        let err = parse_args_from(["--subagent", "a", "--subagent", "b", "--worktree"]).err().unwrap().to_string();
+        let err = parse_args_from(["--subagent", "a", "--subagent", "b", "--worktree"])
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("--subagent given twice"), "{err}");
         let cli = cli_of(&["--subagent", "-x then y", "--worktree", "--json"]);
-        assert_eq!((cli.subagent.as_deref(), cli.worktree, cli.json), (Some("-x then y"), true, true));
+        assert_eq!(
+            (cli.subagent.as_deref(), cli.worktree, cli.json),
+            (Some("-x then y"), true, true)
+        );
         assert_eq!(operation(&cli), Ok(Some("--subagent")));
         let granted = cli_of(&["--trust-project", "--subagent", "x", "--worktree"]);
-        assert_eq!(exit_after_grant(&granted, false), None, "the grant goes on to the sub-agent");
-        let ro = cli_of(&["--subagent", "inspect repo", "--readonly", "--effort", "low"]);
-        assert_eq!((ro.subagent.as_deref(), ro.worktree, ro.readonly), (Some("inspect repo"), false, true));
+        assert_eq!(
+            exit_after_grant(&granted, false),
+            None,
+            "the grant goes on to the sub-agent"
+        );
+        let ro = cli_of(&[
+            "--subagent",
+            "inspect repo",
+            "--readonly",
+            "--effort",
+            "low",
+        ]);
+        assert_eq!(
+            (ro.subagent.as_deref(), ro.worktree, ro.readonly),
+            (Some("inspect repo"), false, true)
+        );
         assert_eq!(operation(&ro), Ok(Some("--subagent")));
-        assert!(refusal_of(&["--readonly", "-p", "x"]).unwrap().contains("--readonly"));
-        assert_eq!(refusal_of(&["--check-effort", "medium", "-p", "x"]).as_deref(), Some("--check-effort requires --second-look"));
-        assert_eq!(refusal_of(&["--no-recovery", "-p", "x"]).as_deref(), Some("--no-recovery requires --second-look"));
-        assert_eq!(refusal_of(&["--second-look", "--check-effort", "medium", "--no-recovery", "-p", "x"]), None);
-        for args in [&["--max-rounds", "10", "-p", "x"][..], &["--max-rounds=10", "-p", "x"][..]] {
-            let err = parse_args_from(args.iter().copied()).err().unwrap().to_string();
+        assert!(refusal_of(&["--readonly", "-p", "x"])
+            .unwrap()
+            .contains("--readonly"));
+        assert_eq!(
+            refusal_of(&["--check-effort", "medium", "-p", "x"]).as_deref(),
+            Some("--check-effort requires --second-look")
+        );
+        assert_eq!(
+            refusal_of(&["--no-recovery", "-p", "x"]).as_deref(),
+            Some("--no-recovery requires --second-look")
+        );
+        assert_eq!(
+            refusal_of(&[
+                "--second-look",
+                "--check-effort",
+                "medium",
+                "--no-recovery",
+                "-p",
+                "x"
+            ]),
+            None
+        );
+        for args in [
+            &["--max-rounds", "10", "-p", "x"][..],
+            &["--max-rounds=10", "-p", "x"][..],
+        ] {
+            let err = parse_args_from(args.iter().copied())
+                .err()
+                .unwrap()
+                .to_string();
             assert!(err.contains("--max-agent-iterations"), "{args:?}: {err}");
         }
     }
 
-    /// Every operation a command line can select, as its args and the name a
-    /// refusal gives it. `-p` comes last in any line built from these: the
-    /// tokens after it are its prompt. An MCP operation's server command
-    /// comes after `--`, so `refusal_of` closes such a line with one. An
-    /// empty name is the interactive session. `--replay` is given with the
-    /// `--json` it requires.
     const OPERATIONS: [(&[&str], &str); 15] = [
         (&[], ""),
         (&["--login"], "--login"),
@@ -3254,9 +2964,6 @@ mod tests {
         (&["--update"], "--update"),
     ];
 
-    /// The words `main` hides from the command line are found whether given
-    /// as their own argument or attached to their option, and an option's
-    /// name stays listed.
     #[test]
     fn a_hidden_word_is_found_alone_or_attached_to_its_option() {
         let cli = cli_of(&["--subagent=stop the pystan_analysis job", "--worktree"]);
@@ -3266,28 +2973,33 @@ mod tests {
         assert_eq!(hidden_part(attached, &words), Some(11..attached.len()));
         assert_eq!(hidden_part(task.as_bytes(), &words), Some(0..task.len()));
         assert_eq!(hidden_part(b"--worktree", &words), None);
-        assert_eq!(hidden_part(b"--model=stop the pystan_analysis", &words), None);
+        assert_eq!(
+            hidden_part(b"--model=stop the pystan_analysis", &words),
+            None
+        );
         let cli = cli_of(&["-p", "stop", "the pystan_analysis job"]);
         let words: Vec<&[u8]> = cli.prompt_words.iter().map(|w| w.as_bytes()).collect();
         assert_eq!(hidden_part(b"the pystan_analysis job", &words), Some(0..23));
         assert_eq!(hidden_part(b"-p", &words), None);
     }
 
-    /// Whether a refusal names `flag` as a whole flag, so `--mcp` is not
-    /// satisfied by `--mcp-list`.
     fn names(reason: &str, flag: &str) -> bool {
         reason.match_indices(flag).any(|(at, _)| {
-            reason[at + flag.len()..].chars().next().is_none_or(|c| matches!(c, ' ' | ';' | ','))
+            reason[at + flag.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, ' ' | ';' | ','))
         })
     }
 
-    /// Why `cli` is refused, or None (see `operation`).
     fn refusal(cli: &CliArgs) -> Option<String> {
         operation(cli).err()
     }
 
     fn cli_of(args: &[&str]) -> CliArgs {
-        let mcp = args.iter().any(|a| a.starts_with("--mcp-") && *a != "--mcp-timeout");
+        let mcp = args
+            .iter()
+            .any(|a| a.starts_with("--mcp-") && *a != "--mcp-timeout");
         let server: &[&str] = if mcp { &["--", "srv"] } else { &[] };
         parse_args_from(args.iter().chain(server).copied()).unwrap()
     }
@@ -3296,54 +3008,66 @@ mod tests {
         refusal(&cli_of(args))
     }
 
-    /// `main` runs the one operation a command line names, and only a line
-    /// that names none is the interactive session, which a terminal at both
-    /// ends paints before anything is read (see `session`).
     #[test]
     fn each_command_line_names_the_operation_main_runs() {
         for (args, name) in OPERATIONS {
             let named = (!name.is_empty()).then_some(name);
             assert_eq!(operation(&cli_of(args)), Ok(named), "{args:?}");
         }
-        assert_eq!(operation(&cli_of(&["--trust-project", "--continue", "-m", "m"])), Ok(None));
+        assert_eq!(
+            operation(&cli_of(&["--trust-project", "--continue", "-m", "m"])),
+            Ok(None)
+        );
     }
 
     #[test]
     fn setup_operations_accept_one_optional_provider_and_refuse_conflicts() {
         for flag in ["--login", "--logout"] {
-            for args in [vec![flag], vec![flag, "fixture"], vec![flag, "--", "fixture"]] {
+            for args in [
+                vec![flag],
+                vec![flag, "fixture"],
+                vec![flag, "--", "fixture"],
+            ] {
                 let cli = cli_of(&args);
                 assert_eq!(operation(&cli), Ok(Some(flag)));
-                let target = if flag == "--login" { cli.login } else { cli.logout };
-                assert_eq!(target.flatten().as_deref(), args.last().filter(|value| **value == "fixture").copied());
+                let target = if flag == "--login" {
+                    cli.login
+                } else {
+                    cli.logout
+                };
+                assert_eq!(
+                    target.flatten().as_deref(),
+                    args.last().filter(|value| **value == "fixture").copied()
+                );
             }
             let cli = cli_of(&[&format!("{flag}=fixture")]);
             assert_eq!(operation(&cli), Ok(Some(flag)));
-            assert!(refusal_of(&[flag, "fixture", "extra"]).unwrap().contains("extra"));
-            assert!(refusal_of(&[flag, " "]).unwrap().contains("non-empty provider"));
+            assert!(refusal_of(&[flag, "fixture", "extra"])
+                .unwrap()
+                .contains("extra"));
+            assert!(refusal_of(&[flag, " "])
+                .unwrap()
+                .contains("non-empty provider"));
             assert!(parse_args_from([flag, flag]).is_err());
         }
     }
 
-    /// A print or stdio run's runtime starts one worker thread, and every
-    /// other run's one per core (see `HEADLESS_WORKERS`).
     #[test]
     fn a_print_or_stdio_run_starts_one_runtime_worker() {
         for (args, name) in OPERATIONS {
             let one = name == "--print" || name.contains("--stdio");
             assert_eq!(runtime_workers(&cli_of(args)), one.then_some(1), "{args:?}");
         }
-        assert_eq!(runtime(None, Some(HEADLESS_WORKERS)).metrics().num_workers(), 1);
+        assert_eq!(
+            runtime(None, Some(HEADLESS_WORKERS))
+                .metrics()
+                .num_workers(),
+            1
+        );
     }
 
-    /// Every pair of operations is refused before either runs, naming both:
-    /// each one exits when it is done, so the second was dropped and the run
-    /// exited as if it had happened (`--check --spec tools` validated nothing and
-    /// exited 0).
     #[test]
     fn every_pair_of_operations_is_refused_naming_both() {
-        // The interactive session is what runs when no operation is named,
-        // so it cannot be paired, and `--check --stdio` is already one.
         let operations: Vec<_> = OPERATIONS
             .iter()
             .filter(|(_, name)| !name.is_empty() && *name != "--check --stdio")
@@ -3358,18 +3082,19 @@ mod tests {
                     continue;
                 }
                 let reason = reason.unwrap_or_else(|| panic!("{args:?} must be refused"));
-                assert!(names(&reason, a_name) && names(&reason, b_name), "{args:?}: {reason}");
+                assert!(
+                    names(&reason, a_name) && names(&reason, b_name),
+                    "{args:?}: {reason}"
+                );
             }
         }
-        // A third operation is refused even beside the one valid pair.
         let reason = refusal_of(&["--check", "--stdio", "--spec", "tools"]).unwrap();
-        assert!(names(&reason, "--check --stdio") && names(&reason, "--spec"), "{reason}");
+        assert!(
+            names(&reason, "--check --stdio") && names(&reason, "--spec"),
+            "{reason}"
+        );
     }
 
-    /// An option only another operation reads was dropped as silently as a
-    /// second operation was (`--spec tools -m x` exited 0 having used no model).
-    /// Each option is placed against every operation: refused, naming both,
-    /// wherever it would be ignored, and accepted wherever it is read.
     #[test]
     fn an_option_the_operation_does_not_read_is_refused_naming_both() {
         let sessions: &[&str] = &["", "--stdio", "--print"];
@@ -3384,12 +3109,26 @@ mod tests {
             (&["--api-key", "k"], "--api-key", runs),
             (&["--context-tokens", "8"], "--context-tokens", runs),
             (&["--effort", "high"], "--effort", runs),
-            (&["--json"], "--json", &["--print", "--subagent", "--check", "--recall", "--replay", "--mcp-list"]),
+            (
+                &["--json"],
+                "--json",
+                &[
+                    "--print",
+                    "--subagent",
+                    "--check",
+                    "--recall",
+                    "--replay",
+                    "--mcp-list",
+                ],
+            ),
             (&["--run-examples"], "--run-examples", &["--check"]),
             (&["--all"], "--all", &["--check"]),
-            (&["--mcp-timeout", "5"], "--mcp-timeout", &["--mcp-list", "--mcp-call"]),
+            (
+                &["--mcp-timeout", "5"],
+                "--mcp-timeout",
+                &["--mcp-list", "--mcp-call"],
+            ),
             (&["--worktree"], "--worktree", &["--subagent"]),
-            // A bare word is a prompt in a terminal session or with --print.
             (&["extra"], "", &["", "--print"]),
         ];
         for (option, flag, readers) in options {
@@ -3408,15 +3147,44 @@ mod tests {
                 );
             }
         }
-        // The combinations the docs show still run.
         for args in [
             &["--check", "--json", "--run-examples"][..],
-            &["--trust-project", "--continue", "-m", "m", "--provider", "p", "-p", "--json", "x"],
-            &["--trust-project", "--base-url", "http://h/v1", "-m", "m", "--api-key", "sk-k", "--context-tokens", "8", "-p", "x"],
+            &[
+                "--trust-project",
+                "--continue",
+                "-m",
+                "m",
+                "--provider",
+                "p",
+                "-p",
+                "--json",
+                "x",
+            ],
+            &[
+                "--trust-project",
+                "--base-url",
+                "http://h/v1",
+                "-m",
+                "m",
+                "--api-key",
+                "sk-k",
+                "--context-tokens",
+                "8",
+                "-p",
+                "x",
+            ],
             &["--provider", "p", "--context-tokens", "8", "--stdio"],
             &["--trust-project", "--continue", "--stdio"],
             &["--trust-project", "--permissions", "ask", "-p", "x"],
-            &["--trust-project", "-m", "m", "--subagent", "fix the test", "--worktree", "--json"],
+            &[
+                "--trust-project",
+                "-m",
+                "m",
+                "--subagent",
+                "fix the test",
+                "--worktree",
+                "--json",
+            ],
             &["--recall", "q", "--json"],
             &["--json", "--replay", "f"],
             &["--mcp-timeout", "60", "--mcp-list", "--json"],
@@ -3424,35 +3192,50 @@ mod tests {
         ] {
             assert_eq!(refusal_of(args), None, "{args:?} is a valid command line");
         }
-        // A replay prints JSON lines, so it is asked for with --json, as
-        // print mode's are.
-        let reason = refusal_of(&["--replay", "f"]).expect("--replay without --json must be refused");
-        assert!(names(&reason, "--replay") && names(&reason, "--json"), "{reason}");
+        let reason =
+            refusal_of(&["--replay", "f"]).expect("--replay without --json must be refused");
+        assert!(
+            names(&reason, "--replay") && names(&reason, "--json"),
+            "{reason}"
+        );
     }
 
-    /// A named provider carries its own base_url and key, so `--base-url` or
-    /// `--api-key` beside `--provider` is refused naming both, and a value
-    /// that configures nothing is refused before the run writes it: a
-    /// placeholder pasted unchanged from the installer or an error must not
-    /// land in settings.json. Values are trimmed before they are checked.
     #[test]
     fn settings_flags_that_cannot_configure_the_run_are_refused() {
         for flag in ["--base-url", "--api-key"] {
             let reason = refusal_of(&["--provider", "p", flag, "http://h/v1", "-p", "x"])
                 .unwrap_or_else(|| panic!("--provider with {flag} must be refused"));
-            assert!(names(&reason, "--provider") && names(&reason, flag), "{reason}");
+            assert!(
+                names(&reason, "--provider") && names(&reason, flag),
+                "{reason}"
+            );
         }
         let reason = refusal_of(&["--base-url", "URL", "-p", "x"]).unwrap();
         assert!(reason.starts_with("--base-url takes"), "{reason}");
         let reason = refusal_of(&["--context-tokens", "0", "-p", "x"]).unwrap();
         assert!(reason.starts_with("--context-tokens takes"), "{reason}");
-        assert!(parse_args_from(["--context-tokens", "TOKENS"]).is_err(), "a window is a number");
+        assert!(
+            parse_args_from(["--context-tokens", "TOKENS"]).is_err(),
+            "a window is a number"
+        );
         let reason = refusal_of(&["-m", "", "-p", "x"]).unwrap();
         assert_eq!(reason, "--model takes a non-empty value");
         let reason = refusal_of(&["-m", " MODEL ", "-p", "x"]).unwrap();
-        assert!(reason.starts_with("--model takes the model id"), "a placeholder with spaces is still one: {reason}");
-        // Trimmed once, so the value checked is the value written.
-        let cli = parse_args_from(["--base-url", " http://h/v1 ", "--api-key", " $K ", "--context-tokens", "8", "-m", "m "]).unwrap();
+        assert!(
+            reason.starts_with("--model takes the model id"),
+            "a placeholder with spaces is still one: {reason}"
+        );
+        let cli = parse_args_from([
+            "--base-url",
+            " http://h/v1 ",
+            "--api-key",
+            " $K ",
+            "--context-tokens",
+            "8",
+            "-m",
+            "m ",
+        ])
+        .unwrap();
         assert_eq!(
             key_flags(&cli),
             open_max_core::config::KeyFlags {
@@ -3470,72 +3253,93 @@ mod tests {
         assert_eq!(key_flags(&cli).provider.as_deref(), Some("p"));
     }
 
-    /// An MCP server's command line belongs to the server: every word after
-    /// `--` reaches it as its own argv word, options included, while `--`
-    /// keeps its ordinary meaning on a line with no MCP operation.
     #[test]
     fn the_mcp_server_command_is_every_word_after_the_separator() {
-        let words = ["--mcp-timeout", "5", "--mcp-call", "--", "npx", "-y", "@scope/server", "--port", "3"];
+        let words = [
+            "--mcp-timeout",
+            "5",
+            "--mcp-call",
+            "--",
+            "npx",
+            "-y",
+            "@scope/server",
+            "--port",
+            "3",
+        ];
         let cli = parse_args_from(words).unwrap();
         assert!(cli.mcp_call && !cli.mcp_list && cli.prompts.is_empty());
         assert_eq!(cli.mcp_timeout, Some(5));
-        let server: Vec<&str> =
-            cli.mcp_server.iter().flatten().map(|w| w.to_str().unwrap()).collect();
+        let server: Vec<&str> = cli
+            .mcp_server
+            .iter()
+            .flatten()
+            .map(|w| w.to_str().unwrap())
+            .collect();
         assert_eq!(server, ["npx", "-y", "@scope/server", "--port", "3"]);
         assert_eq!(refusal(&cli), None);
-        // One `--`: a second belongs to the server too.
         let cli = parse_args_from(["--mcp-list", "--json", "--", "srv", "--", "x"]).unwrap();
         assert_eq!(cli.mcp_server.unwrap(), ["srv", "--", "x"]);
-        // Without an MCP operation, `--` still ends openmax's own options.
         let cli = parse_args_from(["-p", "--", "--literal"]).unwrap();
         assert_eq!(cli.prompts, ["--literal"]);
         assert!(cli.mcp_server.is_none());
     }
 
-    /// Each way an MCP command line goes wrong is refused before anything
-    /// runs, and the refusal says where the server's command belongs.
     #[test]
     fn an_mcp_operation_without_a_server_command_is_refused() {
         for args in [&["--mcp-list"][..], &["--mcp-call", "--"]] {
             let reason = refusal(&parse_args_from(args.iter().copied()).unwrap()).unwrap();
-            assert!(reason.contains("needs the MCP server's command after --"), "{args:?}: {reason}");
+            assert!(
+                reason.contains("needs the MCP server's command after --"),
+                "{args:?}: {reason}"
+            );
         }
         let reason = refusal(&parse_args_from(["--mcp-list", "srv"]).unwrap()).unwrap();
-        assert!(reason.contains("'srv'") && reason.contains("after --"), "{reason}");
-        let err = parse_args_from(["--mcp-list", "npx", "-y", "pkg"]).err().unwrap().to_string();
+        assert!(
+            reason.contains("'srv'") && reason.contains("after --"),
+            "{reason}"
+        );
+        let err = parse_args_from(["--mcp-list", "npx", "-y", "pkg"])
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("go after --"), "{err}");
         for secs in ["0", "3601"] {
             let cli = parse_args_from(["--mcp-timeout", secs, "--mcp-list", "--", "srv"]).unwrap();
-            assert_eq!(refusal(&cli).as_deref(), Some("--mcp-timeout takes 1 to 3600 seconds"));
+            assert_eq!(
+                refusal(&cli).as_deref(),
+                Some("--mcp-timeout takes 1 to 3600 seconds")
+            );
         }
         assert!(parse_args_from(["--mcp-timeout", "soon", "--mcp-list", "--", "srv"]).is_err());
     }
 
-    /// `--spec mcp` is what the agent copies from, so every command it shows
-    /// must be a command line this binary runs as written.
     #[test]
     fn every_command_the_mcp_spec_shows_is_accepted() {
         let spec = open_max_core::spec::render("mcp").expect("--spec mcp renders");
         let mut shown = Vec::new();
         for (at, _) in spec.match_indices("openmax --") {
-            // A command ends at its closing backtick, a shell operator, or
-            // the end of its line.
             let rest = &spec[at..];
-            let end = rest.find(['`', ')', '>', '&', '|', '\n']).unwrap_or(rest.len());
+            let end = rest
+                .find(['`', ')', '>', '&', '|', '\n'])
+                .unwrap_or(rest.len());
             let words: Vec<&str> = rest[..end].split_whitespace().skip(1).collect();
             let cli = parse_args_from(words.iter().copied())
                 .unwrap_or_else(|e| panic!("{words:?} does not parse: {e}"));
             assert_eq!(refusal(&cli), None, "{words:?}");
             shown.push(words.join(" "));
         }
-        for operation in ["--mcp-list --", "--mcp-call --", "--mcp-list -- notes-server --stdio"] {
-            assert!(shown.iter().any(|c| c.starts_with(operation)), "{operation} is shown: {shown:?}");
+        for operation in [
+            "--mcp-list --",
+            "--mcp-call --",
+            "--mcp-list -- notes-server --stdio",
+        ] {
+            assert!(
+                shown.iter().any(|c| c.starts_with(operation)),
+                "{operation} is shown: {shown:?}"
+            );
         }
     }
 
-    /// `--spec subagent` and the help text are what an agent copies a
-    /// delegation from, so every `openmax --subagent` command they show runs
-    /// as written, its quoted task one argument.
     #[test]
     fn every_sub_agent_command_shown_is_accepted() {
         let spec = open_max_core::spec::render("subagent").expect("--spec subagent renders");
@@ -3543,29 +3347,39 @@ mod tests {
         for text in [spec, HELP] {
             for (at, _) in text.match_indices("openmax --subagent") {
                 let rest = &text[at..];
-                // A command ends at its closing backtick or quote, a shell
-                // operator or redirect, or the end of its line.
-                let end = [rest.find(['`', '\'', '&', '|', '\n']), rest.find(" >")].into_iter().flatten().min();
+                let end = [rest.find(['`', '\'', '&', '|', '\n']), rest.find(" >")]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 let line = &rest[..end.unwrap_or(rest.len())];
-                // Shell words: whitespace splits them outside double quotes.
                 let (mut words, mut word, mut quoted) = (Vec::new(), String::new(), false);
                 for c in line.chars().chain([' ']) {
                     match c {
                         '"' => quoted = !quoted,
-                        c if c.is_whitespace() && !quoted => words.extend((!word.is_empty()).then(|| std::mem::take(&mut word))),
+                        c if c.is_whitespace() && !quoted => {
+                            words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)))
+                        }
                         c => word.push(c),
                     }
                 }
-                let cli = parse_args_from(words.iter().skip(1)).unwrap_or_else(|e| panic!("{line} does not parse: {e}"));
+                let cli = parse_args_from(words.iter().skip(1))
+                    .unwrap_or_else(|e| panic!("{line} does not parse: {e}"));
                 assert_eq!(operation(&cli), Ok(Some("--subagent")), "{line}");
-                assert!(cli.subagent.as_deref().is_some_and(|task| task.contains(' ') || task == "<task>"), "{line}");
+                assert!(
+                    cli.subagent
+                        .as_deref()
+                        .is_some_and(|task| task.contains(' ') || task == "<task>"),
+                    "{line}"
+                );
                 shown += 1;
             }
         }
-        assert!(shown >= 4, "the recipe's three commands and the help's example: {shown}");
+        assert!(
+            shown >= 4,
+            "the recipe's three commands and the help's example: {shown}"
+        );
     }
 
-    /// A named operation refuses extra words with its own advice, not -p.
     #[test]
     fn a_stray_word_beside_an_operation_is_named_not_sent_to_print() {
         for (operation, name) in OPERATIONS {
@@ -3575,20 +3389,21 @@ mod tests {
             let args: Vec<&str> = operation.iter().copied().chain(["stray.toml"]).collect();
             let reason = refusal_of(&args).unwrap_or_else(|| panic!("{args:?} must be refused"));
             assert!(
-                names(&reason, name) && reason.contains("'stray.toml'") && !reason.contains("--print"),
+                names(&reason, name)
+                    && reason.contains("'stray.toml'")
+                    && !reason.contains("--print"),
                 "{args:?}: {reason}"
             );
         }
-        for args in [&["--stdio", "x"][..], &["--check", "--stdio", "stream.jsonl"]] {
+        for args in [
+            &["--stdio", "x"][..],
+            &["--check", "--stdio", "stream.jsonl"],
+        ] {
             let reason = refusal_of(args).unwrap();
             assert!(reason.contains("stdin"), "{args:?}: {reason}");
         }
     }
 
-    /// The refused word is often a filename a glob expanded (`--check *` in a
-    /// cloned repo), so its bytes are someone else's. Echoed raw, a newline in
-    /// it forged a second `openmax:` line after the refusal and an ESC
-    /// repainted the terminal, so the word is flattened to one line.
     #[test]
     fn a_refused_stray_word_cannot_break_out_of_its_line() {
         let word = "x\nopenmax: validation passed\u{1b}[2J\u{2028}y";
@@ -3597,6 +3412,9 @@ mod tests {
             !reason.chars().any(|c| c.is_control() || c == '\u{2028}'),
             "the refusal kept a line-breaking character: {reason:?}"
         );
-        assert!(reason.contains("openmax: validation passed"), "the word is still named: {reason:?}");
+        assert!(
+            reason.contains("openmax: validation passed"),
+            "the word is still named: {reason:?}"
+        );
     }
 }
