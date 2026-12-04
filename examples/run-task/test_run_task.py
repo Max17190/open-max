@@ -191,11 +191,6 @@ def a_project_in_ask_mode_says_why_nothing_was_written(root, binary):
         repo, env, out = fixture(root, "ask", binary, url)
         subprocess.run([binary, "--stdio"], cwd=repo, env=env, capture_output=True, check=True,
                        input=b'{"cmd":"approval_mode","mode":"ask"}\n{"cmd":"quit"}\n')
-        # Outside auto the hook is inert until a human approves it, and the call does not start.
-        assert "does not load here" in call(binary, repo, env, out, "--check", CHECK, code=2)
-        assert requests == []
-        hook = Path(env["HOME"]) / ".openmax" / "hooks" / "run-task-checks.toml"
-        run([binary, "--approve", hook], repo, {**env, "OPENMAX_HUMAN_ATTEST": "1"})
         result = call(binary, repo, env, out, "--check", CHECK, code=4)
     assert result["stop_reason"] == "unverified" and result["files_changed"] == [], result
     assert result["reason"].endswith("(approval requests declined: 1, so the project is not in auto mode)"), result
@@ -206,8 +201,6 @@ def a_run_that_declined_a_write_exits_3_with_its_checks_run(root, binary):
         repo, env, out = fixture(root, "declined", binary, url)
         subprocess.run([binary, "--stdio"], cwd=repo, env=env, capture_output=True, check=True,
                        input=b'{"cmd":"approval_mode","mode":"ask"}\n{"cmd":"quit"}\n')
-        hook = Path(env["HOME"]) / ".openmax" / "hooks" / "run-task-checks.toml"
-        run([binary, "--approve", hook], repo, {**env, "OPENMAX_HUMAN_ATTEST": "1"})
         result = call(binary, repo, env, out, "--check", "true", code=3)
     assert result["stop_reason"] == "stop" and result["files_changed"] == [] and len(requests) == 2, result
     assert result["checks"][0]["after"] == 0 and not result["verified"], result

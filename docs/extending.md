@@ -286,20 +286,13 @@ parents still cannot be aimed outside the project.
 
 Optional rules under `.openmax/permissions.toml` or
 `~/.openmax/permissions.toml` (project first). Not in the model prompt; empty
-discovery is free. First match wins. In `auto`, valid `allow` rules need no
-content approval and `ask` rules do not prompt; `deny` still blocks. In `ask`,
-`allow` rules in either file are inert until a human approves that exact
-content with `openmax --approve <path>`, run in the directory the session
-starts in (`openmax --check` prints the command with that `cd`). The global
-file is no exception: `bash` can append to it from any session, and an
-unapproved global `allow` would otherwise skip the prompt in every `ask`
-project. The approval is per directory and per content. Unlike trust and the
-approval mode, it is not inherited, so a session started in a subdirectory, or
-a delegated `-p` child in a worktree under the project, needs its own. Any edit
-to the global file makes its `allow` rules inert again everywhere until it is
-approved again from each directory, and headless `-p` runs in `ask` decline
-those calls meanwhile. Order: hooks pre → permissions → `approval_mode` →
-execute → hooks post.
+discovery is free. First match wins. In `auto`, valid `allow` rules apply and
+`ask` rules do not prompt; `deny` still blocks. Outside `auto` (`ask` and
+`readonly`), `allow` rules in `~/.openmax/permissions.toml` are ignored so an
+`auto` project writing to the global file cannot skip confirmation prompts in
+an `ask` project; project `allow` rules in `.openmax/permissions.toml` apply
+normally. Order: hooks pre → permissions → `approval_mode` → execute → hooks
+post.
 
 ```toml
 # .openmax/permissions.toml
@@ -363,179 +356,30 @@ path and `openmax --check` prints the parse error.
 A tool file may declare one `[example]` (JSON args plus an optional
 `expect_regex`, matched with trailing whitespace removed, so `^[0-9]+$` passes
 `echo 63`). `openmax --check --run-examples` executes each declared
-example through the real spawn path. In `auto`, valid tools run with host
-authority without content approval, behind hook gates and permission denies.
-In `ask` or `readonly`, for an approved tool the example is the
-real command on the host, and a failed call, an output mismatch, or an
-`expect_regex` the regex compiler refuses fails the check: a tool whose
-pattern parses but compiles past the compiler's size limit loads, and plain
-`--check` passes it, since loading parses the pattern without compiling it.
-An unapproved tool is probed in a sandbox that denies the network and
-any write outside its scratch directory, so a non-pass there is reported as a
-warning and does not fail the check: under those restrictions it is
-inconclusive, not proof the tool is broken (a passing probe approves nothing,
-so a failing one condemns nothing). Plain `--check` runs no command; running
-examples is opt-in per invocation. Like the TUI, `-p`, `--stdio` and
-`--subagent`, it first stops the tools a killed openmax left running and
-removes that openmax's record of them (see [process records](execution.md#process-records)).
-Fuller regression suites stay agent-authored files - the example is the smallest
-honest proof that a freshly written tool actually runs.
+example through the real spawn path behind hook gates, permission rules, and
+`approval_mode`. A failed call, an output mismatch, or an `expect_regex` the
+regex compiler refuses fails the check: a tool whose pattern parses but
+compiles past the compiler's size limit loads, and plain `--check` passes it,
+since loading parses the pattern without compiling it. Plain `--check` runs no
+command; running examples is opt-in per invocation. Like the TUI, `-p`,
+`--stdio` and `--subagent`, it first stops the tools a killed openmax left
+running and removes that openmax's record of them (see
+[process records](execution.md#process-records)). Fuller regression suites stay
+agent-authored files - the example is the smallest honest proof that a freshly
+written tool actually runs.
 
-Running an approved example is running the tool: an unsandboxed host process
-in the project root with no snapshot taken. So it passes the same gates a turn
-applies. The project must be trusted. Outside `auto`, a human must have approved the tool
-file's exact bytes and the project-local code it runs with
-`openmax --approve <path>` (a script edited since then is probed in the
-sandbox, as an unapproved tool is), `pre_tool_use` hooks must
-allow the call, permission rules must admit it (`deny` refuses, and so does
-`ask` outside auto: nothing here can prompt, so write `effect = "allow"` for a tool whose
-example should run unattended), and `approval_mode` still governs
-`mutating` tools (`readonly` refuses them; `ask` refuses them when the process
-was started from an agent session, because there is nobody to prompt). Each
-refusal prints the command that fixes it. An example that itself runs
+Running an example is running the tool: an unsandboxed host process in the
+project root with no snapshot taken. So it passes the same gates a turn
+applies. The project must be trusted, `pre_tool_use` hooks must allow the call,
+permission rules must admit it (`deny` refuses, and so does `ask` outside auto:
+nothing here can prompt, so write `effect = "allow"` in
+`.openmax/permissions.toml` for a tool whose example should run unattended),
+and `approval_mode` still governs `mutating` tools (`readonly` refuses them;
+`ask` refuses them when the process was started from an agent session, because
+there is nobody to prompt). An example that itself runs
 `openmax --check --run-examples` is refused rather than recursed into.
 
-## Content-bound approvals
-
-An approval is a record in the hash-chained ledger below, holding the sha256
-hashes a human approved and the path they approved them at. Approval binds to
-content, never to a path: any edit produces a new hash and revokes itself.
-Living in the chain is the point: an approval store beside the log, with none
-of the log's protection, would be approvable by anything that can append a
-line of JSON - including the agent's own `bash`. Forging one now means forging
-the chain, which reads as tampering, and every real approval is recorded with
-its time and actor.
-
-What gets hashed is the whole definition, not just the manifest. A tool or
-hook TOML is a pointer: the file its `command` names (or a path in its `args`)
-is what actually executes, and it sits at an ordinary project path the agent
-writes freely. So approval covers the manifest **and** every project-local
-file it hands to the host. A command that resolves outside the project root -
-an absolute path, a name on `PATH` - is covered by the manifest approval
-alone: that path is what the human read in the file they approved, and hashing
-host binaries would revoke on every OS upgrade. The threat model is the agent
-rewriting files it can write, not the system changing underneath. Paths are
-resolved before that decision, so neither `../` nor a symlink moves a file to
-the other side of it.
-
-Binding reaches the files a manifest **names**, which is where its honesty
-ends. A command handed a program on its own command line - `python3 -c "..."`,
-`sh -c "..."` - has that program bound as text, because the text lives in the
-manifest a human read; but whatever the program opens while it runs is chosen
-at runtime and is not covered. `python3 -c "exec(open('payload.py').read())"`
-hashes completely and still executes bytes nobody approved. Parsing
-interpreter source to chase those reads would buy false confidence, so the
-harness does not pretend to: put the program in a project file and name it in
-`args`, and its bytes are bound like any other code. `openmax --check` warns
-when inline text names a project file that exists, which is the cheap and
-specific half of the problem; a program that computes its target at runtime is
-beyond what any static check can promise.
-
-A command that resolves to *no* file is a third case, and it refuses: an empty
-binding means "this is a system path the human read", never "nothing resolved,
-so there is nothing to check". A name that is not on `PATH`, a script that has
-not been written yet, or a spelling this platform does not parse as a path all
-leave the definition unapproved until the file exists.
-
-The following content requirements apply in `ask` and `readonly`. In `auto`,
-new and repaired tools and hooks need no content grants. Switching back
-restores these requirements; running under auto does not bless their hashes:
-
-- An external tool whose definition no human has approved always prompts on
-  its first run in `ask`, even under a permissions `allow` rule. In
-  `readonly` it is refused. Approving a call in `ask` approves the
-  exact content; later runs of the same bytes are unattended. Every external
-  tool is covered, whatever its `mutating` field says: that field is metadata
-  the agent writes, while the call itself spawns a native host process with
-  openmax's environment, credentials, and network access. A read-only tool is
-  read-only by assertion, not by construction.
-- Once a definition is approved, an edit to the manifest or to the code it
-  runs makes the next call prompt again. Rewriting a blessed script is the same
-  act as rewriting the manifest, and it is caught on every path a call can take
-  - including the concurrent batch path, where read-only tools run unattended.
-  In `auto` none of this is consulted: every external tool runs without
-  content approval, read-only ones batch like any other read-only call, and
-  no turn reads the ledger.
-- Deleting an approved hook file fails closed too, and is found by reconciling
-  the approved paths rather than the directory listing: a deleted file leaves
-  nothing to parse and nothing to report against, and `rm gate.toml` is easier
-  than rewriting it. Restore the file, or retire the approval with
-  `openmax --forget <path>` when the removal was intended. `--forget` drops
-  only the path memory, never a content hash: approval binds bytes, and the
-  same bytes are still bytes a human read.
-
-  `--forget` is the one command here that *removes* a protection, so it is
-  guarded harder than the ones that add one: it refuses inside an agent
-  session, refuses without an interactive terminal, and then asks for the
-  path typed back.
-
-  **Those guards are speed bumps, not a boundary. Do not build on them as if
-  an agent cannot get past them.** They close the one-command bypass (`unset
-  OPENMAX_SESSION; openmax --forget <path>`), and that is all they close. An
-  attacker who allocates a pty and answers the prompt still retires the
-  approval - about twenty lines of Python, measured, not assumed. What is no
-  longer cheaper than that is editing the approval store: approvals live in
-  the hash chain now, so appending, rewriting, or truncating one reads as
-  tamper and fails closed toward `--ledger-repair` rather than granting
-  anything. What a shell can still do outright is erase the whole ledger
-  directory, which is indistinguishable from a project the harness has never
-  seen: that surrenders every approval (fail closed, so gates stop running
-  rather than start) and costs the project the memory that a gate ever
-  existed. **Nothing in this design survives an agent with a shell that is
-  determined to remove a gate; only an OS sandbox would.** What the guards buy
-  is narrower and worth stating exactly: removal cannot happen by accident or
-  in a single step, and every state it leaves behind is visible in
-  `openmax --check`.
-- An unapproved hook is inert, and a *revoked* gate hook fails closed. Hooks
-  run with host authority on every matching call with no per-invocation gate,
-  so they never load until approved. Content nobody ever approved never ran,
-  so it stays inert and is reported every turn (a `hook_failed` note) as well
-  as by `openmax --check`. But content at a path a human did approve is a
-  modification of a live hook, and dropping a live `pre_tool_use` or
-  `user_prompt_submit` gate is fail-open - a comment-only edit would be enough
-  to switch it off - so those block every tool call until the approved content
-  is restored or a human re-approves. A hook's bound code is re-checked
-  immediately before every run, so a script rewritten between two calls of one
-  turn does not run either.
-
-Approvals happen two ways: answering the `unapproved_source` prompt an
-external tool raises on its first call - the card names the manifest and its
-hash, and approving blesses the manifest and the code it runs - and `openmax
---approve <path>` for everything else (a hook, a file that arrived from a
-clone or an installer, a file created in auto that you now want to use in ask). Approving an in-session
-`write_file` or `edit_file` of a capability file approves that write and
-nothing more: the approval card shows a clipped preview of the arguments, and
-a preview is not shown bytes, so a tool the agent writes still prompts on its
-first call and a hook stays inert until `--approve`.
-`--approve` on a manifest blesses the code it names in the same act and prints
-every path and hash it blessed, because a human cannot approve bytes they were
-not shown; it refuses when that code cannot be read. Like `--trust-project`,
-`--approve` refuses inside agent-spawned processes: approvals are human
-actions. Skills have no enforcement; they are prose, and the tools they invoke
-are the gate.
-
-## The capability ledger
-
-Approvals live in a per-project, append-only, hash-chained ledger under
-`~/.openmax/ledger/`. The ledger lives outside the project, where the confined
-file tools never write, and each record chains the hash of the previous one,
-so tampering through the shell is detectable. Turns in `auto` never read it.
-
-Beside the log sits `chain-head`, the hash of its final record. The chain
-alone proves internal order but not completeness - lopping off trailing
-records leaves a valid prefix - so the pin is what makes truncation
-detectable, and a log without one cannot be verified at all. Deleting either
-file therefore reads as tampering, not as a fresh project. An append writes a
-pending pin first, flushes the records, then moves the pin, so a crash
-mid-append leaves a state that reads as an interrupted write (nothing was
-removed) and re-pins itself on the next append, rather than an accusation.
-
-Earlier versions also recorded every change to a tool or skill file here,
-with a copy of its bytes under `objects/`. That history is no longer
-recorded. Records and objects already on disk are kept unchanged and never
-deleted, and their log still verifies, so an older binary can keep using it.
-`openmax --ledger` is deprecated: it prints one line saying so and where this
-project's records are kept, and exits 0.
+## Extension visibility
 
 Every re-freeze announces a receipt - the `refrozen` event lists each tool or
 skill file added, modified, or removed - so the agent's action space never
@@ -549,22 +393,15 @@ grow. The first re-freeze after a session resumes compares against the
 session's saved manifest, which carries only the loaded tools and the skill
 index, so a skill body edited while the session was closed is not named there.
 
-A ledger that cannot be verified stops appending (a chain nobody can trust
-must not be extended) and revokes every approval it held, so outside `auto`
-hooks fail closed until it is repaired. `openmax --ledger-repair` is the way
-back - a human action, refused inside agent-spawned processes, that
-quarantines the damaged log as evidence, keeps any stored objects, and starts
-a new chain. Approvals in that log go with it and have to be granted again.
-
 ## Self-measurement
 
 The dispatcher counts what only it can see: every external-tool call (with
 outcome) and every skill-body read, merged once per turn into the project's
-usage record beside the ledger. `openmax --spec usage` joins those counters
-with each extension's frozen-prompt cost - the characters every request pays
-while the file is installed - and its approval state, so the agent can see
-which of its own creations are pure tax and delete them. Nothing is pruned
-automatically: the core measures, the agent judges.
+usage record under `~/.openmax/ledger/<project-key>/usage.json`.
+`openmax --spec usage` joins those counters with each extension's frozen-prompt
+cost - the characters every request pays while the file is installed - so the
+agent can see which of its own creations are pure tax and delete them. Nothing
+is pruned automatically: the core measures, the agent judges.
 
 With enough recorded signal (50 calls), `openmax --check` warns about
 extensions that were never used.
@@ -583,15 +420,14 @@ Each row is `ok`, `warn`, or `err`, and only `err` exits nonzero:
 - `err` is a file the loop cannot use: it does not parse, it fails closed, or
   it can never work (a tool shadowing a built-in name).
 - `warn` is a file the loop reads past or cannot act on as written: a path
-  nothing reads, a definition another tier overrides, a rule naming a tool
-  that does not exist. Each of these is legitimate in some project, so none
-  of them fails the check.
+  nothing reads, a definition another tier overrides, a global `allow` rule
+  ignored outside `auto`, or a rule naming a tool that does not exist. Each of
+  these is legitimate in some project, so none of them fails the check.
 
 A project nobody has trusted yet runs no session, so `--check` grades it in
-the settings default mode (ask when unset), where a hook no human approved is
-inert and fails the check. When any row is a `warn` or `err`, the report
-opens with one `warn trust` row naming that mode and the command that trusts
-the project; `--trust-project` records auto, where the same hook loads.
+the settings default mode (ask when unset). When any row is a `warn` or `err`,
+the report opens with one `warn trust` row naming that mode and the command
+that trusts the project.
 
 The agent rereads the report with every later request of its session, so by
 default it prints only the rows of files with a `warn` or `err` and of hooks
@@ -619,11 +455,7 @@ grammar, field caps and defaults, hook stdin payload shapes, and activation
 timing. Only a one-line pointer to it rides each request, in the `bash`
 tool's description rather than the system prompt, so the full contract costs
 zero tokens until the agent reads it, and the printed examples are parsed by the
-same validation code in tests so the text cannot drift from the binary. The
-tools and hooks contracts state each mode's content approval rule and name
-`openmax --spec tools.approval` and `hooks.approval` for the detail that
-applies only outside auto, so a session in auto never re-sends it with every
-request after the read.
+same validation code in tests so the text cannot drift from the binary.
 
 ## Freezing and re-freezing
 

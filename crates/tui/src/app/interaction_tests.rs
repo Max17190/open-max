@@ -768,34 +768,6 @@ fn usage_without_prompt_tokens_reports_no_cache_rate() {
 }
 
 #[test]
-fn an_unapproved_source_names_its_file_before_the_detail() {
-    let (mut app, dir) = app_fixture();
-    let request = |reason: &str, source_path: &str| AgentEvent::ApprovalRequest {
-        approval_id: "ap".into(),
-        name: "danger".into(),
-        summary: "danger".into(),
-        detail: "{\"count\":3}".into(),
-        reason: reason.into(),
-        source_path: source_path.into(),
-        source_sha: "abc123".into(),
-        env: vec![],
-    };
-    app.on_agent_event(request("unapproved_source", ".openmax/tools/danger.toml"));
-    assert_eq!(
-        app.pending_approval.as_ref().unwrap().3,
-        "unapproved tool content (its .toml or the code it runs) · .openmax/tools/danger.toml (abc123) · {\"count\":3}"
-    );
-    app.on_agent_event(request("unapproved_source", ""));
-    assert_eq!(
-        app.pending_approval.as_ref().unwrap().3,
-        "unapproved tool content (its .toml or the code it runs) · {\"count\":3}"
-    );
-    app.on_agent_event(request("gate", ".openmax/tools/danger.toml"));
-    assert_eq!(app.pending_approval.as_ref().unwrap().3, "{\"count\":3}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
 fn a_settled_approval_says_why_it_ended() {
     for (outcome, note) in [("timed_out", Some("approval timed out · declined")), ("cancelled", Some("approval cancelled")), ("approved", None)] {
         let (mut app, dir) = app_fixture();

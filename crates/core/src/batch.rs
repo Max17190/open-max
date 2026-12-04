@@ -1,10 +1,9 @@
 //! Concurrent read-only batches. A run of two or more consecutive calls
-//! that need no card (a registered tool that does not mutate, that no
-//! permission rule asks about or denies, and whose content a human approved
-//! unless the mode is auto) runs at once, at most `max_parallel_tools` at a
-//! time, and its replies land in the order the model sent the calls. Every
-//! other call takes the serial path in `agent::run_loop`, the one place a
-//! card can be raised.
+//! that need no card (a registered tool that does not mutate and that no
+//! permission rule asks about or denies) runs at once, at most
+//! `max_parallel_tools` at a time, and its replies land in the order the model
+//! sent the calls. Every other call takes the serial path in `agent::run_loop`,
+//! the one place a card can be raised.
 
 use std::future::Future;
 use std::path::Path;
@@ -14,8 +13,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::agent::{
-    count_usage, declined_message, end_call, refresh_approval_policy_canonical, unapproved_capability, TurnUsage,
-    POLICY_CHANGED_DURING_HOOK,
+    count_usage, end_call, refresh_approval_policy_canonical, TurnUsage, POLICY_CHANGED_DURING_HOOK,
 };
 use crate::config::ApprovalMode;
 use crate::hooks::{Hooks, PreToolResult};
@@ -67,9 +65,6 @@ pub(crate) fn batchable_call(
     call: &ToolCall,
     registry: &Registry,
     permissions: &TurnPermissions,
-    mode: ApprovalMode,
-    data_dir: &Path,
-    project_root: &Path,
 ) -> bool {
     let name = call.function.name.as_str();
     if name.is_empty() {
@@ -84,25 +79,10 @@ pub(crate) fn batchable_call(
     // Ask needs the serial path so the approval UI runs; Deny stays serial for
     // a single clear error path (batch still handles Deny if it ever arrives).
     match crate::tools::evaluate_permissions(permissions, name, &args) {
-        PermissionDecision::Ask | PermissionDecision::Deny { .. } => return false,
-        PermissionDecision::Allow | PermissionDecision::Default => {}
+        PermissionDecision::Ask | PermissionDecision::Deny { .. } => false,
+        PermissionDecision::Allow | PermissionDecision::Default => true,
     }
-    // Same principle as Ask: outside auto, a tool whose content no human has
-    // approved needs the serial path, which is where the prompt and its
-    // actionable event live. This check is load-bearing rather than
-    // defensive - batching selects for external non-mutating tools, which is
-    // exactly the population the content gate exists to catch, so an
-    // unapproved tool called twice in one message would otherwise run
-    // unattended. Auto runs it unattended anyway, so there the question is
-    // never asked and the ledger never read. Kept last because it is the only
-    // check that touches disk, and built-ins return before the ledger is read.
-    mode == ApprovalMode::Auto || unapproved_capability(registry, data_dir, project_root, name).is_none()
 }
-
-/// A batched call that auto admitted without asking about its content, still
-/// waiting for a slot when the mode left auto. Not declined: requested
-/// again, it takes the serial path, which raises the card.
-pub(crate) const MODE_LEFT_AUTO_BEFORE_START: &str = "Execution mode changed before this call started; this call was not executed. Request it again under the current mode.";
 
 pub(crate) struct ReadonlyBatchCtx<'a> {
     pub(crate) core: &'a Arc<Core>,
@@ -157,8 +137,6 @@ pub(crate) async fn execute_readonly_batch(
 ) -> bool {
     let mut parsed: Vec<Value> = Vec::with_capacity(calls.len());
     let mut blocked: Vec<Option<tools::ToolOutcome>> = Vec::with_capacity(calls.len());
-    // Per call: admitted by auto without the content question being asked.
-    let mut unasked: Vec<bool> = Vec::with_capacity(calls.len());
     for call in calls {
         let name = call.function.name.as_str();
         // batchable_call already validated the JSON; Null (impossible) would
@@ -170,8 +148,8 @@ pub(crate) async fn execute_readonly_batch(
             name: name.into(),
             args: args.clone(),
         });
-        // hooks pre → permissions → content gate. approval_mode is skipped
-        // because batchable_call excludes mutating tools.
+        // hooks pre → permissions. approval_mode is skipped because
+        // batchable_call excludes mutating tools.
         let mode = *ctx.policy_mode;
         let pre = crate::tools::pre_tool_use_checked(ctx.hooks, ctx.session_id, name, &args, ctx.project_root, &ctx.cancelled).await;
         refresh_approval_policy_canonical(ctx.core, ctx.session_id, ctx.project_root, ctx.canonical_root, ctx.policy_mode, ctx.hooks, ctx.permissions, messages).await;
@@ -212,17 +190,6 @@ pub(crate) async fn execute_readonly_batch(
                 PermissionDecision::Allow | PermissionDecision::Default | PermissionDecision::Ask => None,
             },
         };
-        // Unapproved content is excluded from batching (see batchable_call) so
-        // the serial path can prompt; if one still lands here, block rather
-        // than run unapproved host code outside auto. The sites share one
-        // predicate, so the batch path cannot drift away from the gate again.
-        let auto = ctx.core.approval_mode_canonical(ctx.canonical_root) == ApprovalMode::Auto;
-        let block = block.or_else(|| {
-            if auto { return None; }
-            unapproved_capability(ctx.registry, &ctx.core.data_dir, ctx.project_root, name)
-                .map(|source| tools::ToolOutcome::err(declined_message(Some(&source))))
-        });
-        unasked.push(auto && block.is_none());
         blocked.push(block);
     }
 
@@ -234,16 +201,13 @@ pub(crate) async fn execute_readonly_batch(
             block.is_none().then(|| ctx.read_cache.lookup_stamped_all(call.function.name.as_str(), args)).flatten()
         })
         .collect();
-    let core = ctx.core;
     let data_dir = &ctx.core.data_dir;
-    let canonical_root = ctx.canonical_root;
     let futures: Vec<_> = calls
         .iter()
         .zip(parsed.iter())
         .zip(blocked.iter())
         .zip(cached)
-        .zip(unasked.iter().copied())
-        .map(|((((call, args), block), hit), unasked)| {
+        .map(|(((call, args), block), hit)| {
             let name = call.function.name.clone();
             let args = args.clone();
             let root = ctx.project_root.to_path_buf();
@@ -254,21 +218,6 @@ pub(crate) async fn execute_readonly_batch(
             async move {
                 if let Some(outcome) = blocked_outcome {
                     return (outcome, false);
-                }
-                // Calls past the parallelism cap start only as earlier ones
-                // end, long after admission. Auto admitted this one without
-                // asking about its content; if the mode has left auto since,
-                // here or in another frontend that saved it, unapproved
-                // content must not start on that admission, or it runs under
-                // ask with no card. Read the store back, then the live mode,
-                // as the serial path does right before each call.
-                if unasked {
-                    core.refresh_saved_approval_modes();
-                    if core.approval_mode_canonical(canonical_root) != ApprovalMode::Auto
-                        && unapproved_capability(&registry, data_dir, &root, &name).is_some()
-                    {
-                        return (tools::ToolOutcome::err(MODE_LEFT_AUTO_BEFORE_START), false);
-                    }
                 }
                 if let Some((stamps, outcome)) = hit {
                     if stamps.iter().all(|(canon, stamp)| tools::file_matches_stamp(canon, *stamp)) {

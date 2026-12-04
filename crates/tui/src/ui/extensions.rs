@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use open_max_core::ledger::UsageFile;
+use open_max_core::sessions::UsageFile;
 use open_max_core::registry::{Registry, ToolKind};
 use open_max_core::skills::SkillSpec;
 use ratatui::style::Style;

@@ -825,7 +825,9 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // Apex v6.1 restores the 112k-160k EOQ floor with unlocked pre-edit EOQ,
     // removes post-compaction `compact_archived` outline interception, and
     // tightens `THOUGHT_LOOP_EVICT_TOKENS` to 24,576, lowering baseline to 42,124.
-    const BASELINE: usize = 42_124;
+    // ADR 0021 retires exact-byte content approvals, the hash-chained ledger,
+    // and sandboxed example probing, lowering baseline to 39,179.
+    const BASELINE: usize = 39_179;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
@@ -1022,7 +1024,9 @@ fn agent_loop_stays_under_its_line_ratchet() -> Result<(), String> {
     // baseline to 2,209.
     // Apex v2 wires `critic::maybe_repro_critic` and drops dead `FailureStreak`
     // and `observe_prompt`/`falsify` plumbing, lowering the baseline to 2,208.
-    const BASELINE: usize = 2_208;
+    // ADR 0021 retires exact-byte content approvals and ledger recording from
+    // `agent.rs`, lowering the baseline to 2,037.
+    const BASELINE: usize = 2_037;
     const MARGIN: usize = 27;
     const RATCHET: usize = BASELINE + MARGIN;
     const LOOP: &str = "crates/core/src/agent.rs";

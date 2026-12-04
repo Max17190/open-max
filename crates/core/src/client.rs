@@ -661,7 +661,7 @@ impl ChatClient {
     /// and rewinds share cache entries (`prompt_cache_key` on Responses, or
     /// `cache_route` header on matching Chat Completions providers).
     pub fn for_conversation(mut self, root: &str) -> Self {
-        let mut key = crate::ledger::sha256_hex(format!("prompt cache\n{root}").as_bytes());
+        let mut key = crate::text::sha256_hex(format!("prompt cache\n{root}").as_bytes());
         key.truncate(16);
         self.cache_key = Some(key);
         self
@@ -917,7 +917,7 @@ impl ChatClient {
         for (name, value) in &self.headers {
             key.push_str(&format!("\n{}:{value}", name.to_ascii_lowercase()));
         }
-        let mut origin = crate::ledger::sha256_hex(key.as_bytes());
+        let mut origin = crate::text::sha256_hex(key.as_bytes());
         origin.truncate(16);
         origin
     }

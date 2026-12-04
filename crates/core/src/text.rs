@@ -63,9 +63,47 @@ pub(crate) fn ceil_char_boundary(s: &str, at: usize) -> usize {
     start
 }
 
+/// Lowercase hex, two digits per byte, into one allocation.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 * bytes.len());
+    bytes.iter().for_each(|b| out.extend([DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]].map(char::from)));
+    out
+}
+
+/// SHA-256 hex digest using `ring`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
+/// Per-project storage key derived from the canonical project root bytes.
+pub fn project_key(project_root: &std::path::Path) -> String {
+    let canonical = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        canonical.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = canonical.to_string_lossy().into_owned().into_bytes();
+    sha256_hex(&bytes)[..16].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn project_key_distinguishes_byte_distinct_roots() {
+        use std::os::unix::ffi::OsStrExt;
+        let a = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/nonexistent/open-max-\xff"));
+        let b = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/nonexistent/open-max-\xfe"));
+        assert_eq!(a.to_string_lossy(), b.to_string_lossy(), "the lossy spellings collide");
+        assert_ne!(project_key(&a), project_key(&b));
+    }
 
     #[test]
     fn every_line_breaking_character_becomes_a_space() {

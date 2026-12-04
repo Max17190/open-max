@@ -1333,10 +1333,8 @@ arg_regex = 'sudo\s'
 /// folded and a quoted description beside a nested `metadata:` block; 10
 /// prompt templates; 10 hooks over every event, each running a script through
 /// `/bin/sh` (named whole, so no load depends on the length of PATH); and 10
-/// permission rules in the two policy files. A human approved every hook and
-/// both policy files, as `openmax --approve` records it, so a session in ask
-/// mode runs every one. Returns the fixture's directory, its data dir and its
-/// project.
+/// permission rules in the two policy files. Returns the fixture's directory,
+/// its data dir and its project.
 fn hundred_extensions() -> (PathBuf, PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!("omx-extensions-{}", uuid::Uuid::new_v4()));
     let (data, project) = (dir.join("data"), dir.join("project"));
@@ -1408,7 +1406,6 @@ fn write_hundred_extensions(data: &std::path::Path, project: &std::path::Path) {
         );
     }
     let events = ["pre_tool_use", "post_tool_use", "user_prompt_submit", "session_start", "compaction", "turn_end"];
-    let mut approved = Vec::new();
     for (i, event) in events.iter().cycle().take(10).enumerate() {
         let (dir, named) = tier(i, 6, ".openmax/hooks", "hooks");
         let script = format!("scripts/hook-{i:02}.sh");
@@ -1421,23 +1418,13 @@ fn write_hundred_extensions(data: &std::path::Path, project: &std::path::Path) {
         if *event == "turn_end" {
             manifest.push_str("blocking = true\n");
         }
-        let hook = dir.join(format!("hook-{i:02}.toml"));
-        write(&hook, &manifest);
-        approved.push(hook);
+        write(&dir.join(format!("hook-{i:02}.toml")), &manifest);
     }
     for (path, rules) in [
         (project.join(".openmax/permissions.toml"), PROJECT_PERMISSIONS),
         (data.join("permissions.toml"), GLOBAL_PERMISSIONS),
     ] {
         write(&path, rules);
-        approved.push(path);
-    }
-    // The human's `openmax --approve`, file by file: the manifest's bytes and
-    // the project-local code it runs.
-    for path in &approved {
-        let mut shas = vec![open_max_core::ledger::sha256_hex(&std::fs::read(path).unwrap())];
-        shas.extend(open_max_core::ledger::manifest_code_source(path, &std::fs::read_to_string(path).unwrap(), project).into_iter().filter_map(|c| c.sha256));
-        open_max_core::ledger::approve_capability(data, project, path, &shas, None).unwrap();
     }
 }
 
@@ -1483,24 +1470,19 @@ fn reference_machine() -> bool {
 }
 
 /// 100 discovered extensions parsed and registered in under 10 ms: one pass
-/// over `hundred_extensions`, timed in process. One load, in ask mode, where
-/// the approval checks run, is the registry's build (every tool manifest and
-/// skill read, hashed, parsed, validated and registered as the tools array),
-/// the prompt that indexes the skills, the hook discovery with its approval
-/// check and the permission rules, the parts a session runs when it starts,
-/// and the template discovery the terminal UI runs when `/` opens its
-/// completion. `/reload` runs the first two. A session's first turn does more
-/// with its extensions, and this test times none of it: its refreeze check
-/// captures the tools and skills again, `hooks_fingerprint` reads and binds
-/// every hook again, and outside auto `approval_state` reads the ledger and
-/// binds the code of each external tool, one tool at a time. Before timing
+/// over `hundred_extensions`, timed in process. One load, in ask mode, is the
+/// registry's build (every tool manifest and skill read, hashed, parsed,
+/// validated and registered as the tools array), the prompt that indexes the
+/// skills, the hook discovery and the permission rules, the parts a session
+/// runs when it starts, and the template discovery the terminal UI runs when
+/// `/` opens its completion. `/reload` runs the first two. Before timing
 /// anything the test checks that a load registers every extension as its
 /// file says, so no load can pass faster by dropping one: each tool's
 /// schema, flags, credential and example; each skill's description, and its
 /// line in the skills index or its place in the count of those past the
-/// index's byte cap; each hook, approved and live, on its event and tool;
-/// each template's description; and each permission rule, by a call that
-/// only that rule decides.
+/// index's byte cap; each hook, live on its event and tool; each template's
+/// description; and each permission rule, by a call that only that rule
+/// decides (including global `allow` ignored outside auto).
 ///
 /// Method: 101 loads in a release build (5 in debug), each after a read of
 /// the floor, which lists every extension directory and reads every
@@ -1636,10 +1618,10 @@ fn a_hundred_extensions_load_in_under_10_ms() {
         let (name, description) = (format!("change-{i:02}"), format!("Make change {i}: read the issue, plan it, then edit with a test that fails first"));
         assert!(templates.iter().any(|t| t.name == name && t.description == description), "{name} loads with its description: {templates:?}");
     }
-    assert!(hooks.notices().is_empty(), "every hook is approved and live: {:?}", hooks.notices());
+    assert!(hooks.notices().is_empty(), "every hook is live: {:?}", hooks.notices());
     let shown = format!("{hooks:?}");
     assert_eq!(shown.matches("HookSpec {").count(), 10, "every hook loads: {shown}");
-    for empty in ["invalid: []", "revoked_gates: []", "missing: []", "not_running: []", "ledger_error: None"] {
+    for empty in ["invalid: []", "not_running: []"] {
         assert!(shown.contains(empty), "a hook does not run ({empty}): {shown}");
     }
     for (field, count) in [
@@ -1656,17 +1638,21 @@ fn a_hundred_extensions_load_in_under_10_ms() {
     }
     // Every rule in force: each decides a call that no other rule matches,
     // so a rule a load dropped would leave its call to the approval mode
-    // (`Default`). A deny names its rule, numbered within its file, and then
-    // the file: the project's, or the global one in the data dir.
-    assert!(permissions.notices().is_empty() && permissions.fail_closed_reason().is_none(), "both policy files are in force");
+    // (`Default`). Global `allow` rules are ignored outside auto (ADR 0021),
+    // leaving `grep` at `Default` with one notice in ask mode and `Allow` in auto.
+    assert_eq!(permissions.notices().len(), 1, "global allow ignored outside auto: {:?}", permissions.notices());
+    assert!(permissions.fail_closed_reason().is_none(), "both policy files parse cleanly");
     for (tool, args, decision) in [
         ("read_file", json!({ "path": "src/lib.rs" }), PermissionDecision::Allow),
         ("bash", json!({ "command": "cargo publish" }), PermissionDecision::Ask),
         ("bash", json!({ "command": "git status" }), PermissionDecision::Allow),
-        ("grep", json!({ "pattern": "TODO" }), PermissionDecision::Allow),
+        ("grep", json!({ "pattern": "TODO" }), PermissionDecision::Default),
     ] {
         assert_eq!(permissions.evaluate(tool, &args), decision, "{tool} {args}");
     }
+    let auto_perms = Permissions::discover_for_mode(&project, &data, ApprovalMode::Auto);
+    assert!(auto_perms.notices().is_empty(), "no global-allow notice in auto: {:?}", auto_perms.notices());
+    assert_eq!(auto_perms.evaluate("grep", &json!({ "pattern": "TODO" })), PermissionDecision::Allow);
     for (tool, args, rule, file) in [
         ("bash", json!({ "command": "rm -rf /" }), 1, ".openmax/permissions.toml"),
         ("bash", json!({ "command": "git push origin main --force" }), 2, ".openmax/permissions.toml"),

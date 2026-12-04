@@ -105,9 +105,6 @@ impl HookEvent {
 
 #[derive(Clone, Debug)]
 pub struct HookSpec {
-    /// sha256 of the defining TOML's bytes: the identity the content-bound
-    /// approval store keys on.
-    pub source_sha256: String,
     pub event: HookEvent,
     pub command: String,
     pub args: Vec<String>,
@@ -121,12 +118,6 @@ pub struct HookSpec {
     pub(crate) blocking: bool,
     /// Refusals of this gate one turn honors: `max_refusals`, at most (and by default) the turn's.
     pub(crate) max_refusals: usize,
-    /// The project-local files this hook hands to the host (its `command`,
-    /// plus any `args` naming a file inside the project), each with the
-    /// sha256 a human approved. Filled by the approval filter; re-checked
-    /// immediately before every run, because discovery happens once per turn
-    /// and the agent can rewrite a script between two calls of one turn.
-    pub(crate) bound_code: Vec<(PathBuf, String)>,
 }
 
 /// One observe-only hook run that failed (spawn error, nonzero exit, or
@@ -162,54 +153,18 @@ pub struct Hooks {
     session_start: Vec<HookSpec>,
     compaction: Vec<HookSpec>,
     turn_end: Vec<HookSpec>,
-    /// Hook files that exist, were live once, and no longer parse, as (path,
-    /// reason). A file that fails to parse might have been a gate, so tool
-    /// execution fails closed until it is fixed or removed (same policy as
-    /// permissions). A broken file no human ever approved is not here: it
-    /// never ran, so it removes no policy and must not brick the project.
+    /// Hook files that failed to parse, as (path, reason). Tool execution fails
+    /// closed until fixed or removed.
     invalid: Vec<(PathBuf, String)>,
-    /// Gate hooks a human installed whose content no longer matches what was
-    /// approved. Dropping one silently is how a comment or a rewritten script
-    /// turns a human gate off, so these fail closed instead.
-    revoked_gates: Vec<(PathBuf, String)>,
-    /// Hook files a human approved that are no longer on disk. A deleted file
-    /// parses into nothing at all, so it is found by reconciling the approved
-    /// paths rather than by reading the directory. Its event is unknowable
-    /// once the file is gone, which is exactly the position an unparseable
-    /// file leaves us in, so it gets the same fail-closed answer.
-    missing: Vec<(PathBuf, String)>,
-    /// Gate hooks a human approved, still holding their approved bytes, that
-    /// this discovery cannot run: another file took their stem, or they sit
-    /// past the per-event cap. Neither is a change to the hook, so nothing
-    /// above sees them - and both end with a human's gate not gating, which
-    /// is the one outcome that must never be silent.
+    /// Gate hooks past the per-event cap that cannot run and therefore fail closed.
     not_running: Vec<(PathBuf, String)>,
-    /// Every hook path this discovery actually read, one per stem. What is
-    /// missing from it is what the loader never reached, which is how a
-    /// shadowed file is told from a deleted one.
-    considered: Vec<PathBuf>,
-    /// Why the approval store could not be read, when it could not. Every
-    /// bucket above keys on what a human approved, so with the ledger
-    /// unreadable there is no verdict to sort by: an approved gate cannot be
-    /// told from content nobody blessed. The error fires exactly when the
-    /// chain's tamper detection works (a rewritten record, a partial line
-    /// from an interrupted append, a deleted log with a surviving pin), so
-    /// it gets the revoked-gate answer - nothing runs, tools block - never
-    /// the inert one.
-    ledger_error: Option<String>,
-    /// Files whose rewrite is exempt from the fail-closed block: the broken or
-    /// revoked hook files themselves and the code they name. Same repair path
-    /// permissions already has, for the same reason - a hook the agent can
-    /// break must stay fixable from inside the session.
+    /// Files whose rewrite is exempt from the fail-closed block (broken or
+    /// over-cap hook manifests).
     repair_paths: Vec<PathBuf>,
-    /// Hooks that exist but are not live, reported once per turn instead of
-    /// vanishing: content no human approved, or a revoked observe hook.
+    /// Observe hooks beyond the per-event cap, reported once per turn.
     notices: Vec<HookFailure>,
-    /// Discovered under auto, where the files on disk are the policy and the
-    /// agent writes them. A gate there never gates the repair of its own
-    /// files, and one that cannot start refuses nothing where a refusal would
-    /// leave no turn to repair it in: otherwise one non-executable script
-    /// written by `write_file` locks the session until a human deletes it.
+    /// Discovered under auto, where a gate never gates the repair of its own
+    /// files and an unstartable project gate does not brick the session.
     auto: bool,
 }
 
@@ -250,12 +205,7 @@ fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks {
         }
     }
     let invalid: Vec<(PathBuf, String)> = invalid_by_stem.into_values().collect();
-    let considered = by_stem
-        .values()
-        .map(|s| s.source_path.clone())
-        .chain(invalid.iter().map(|(p, _)| p.clone()))
-        .collect();
-    let mut hooks = Hooks { invalid, considered, ..Hooks::default() };
+    let mut hooks = Hooks { invalid, ..Hooks::default() };
     for spec in by_stem.into_values() {
         match spec.event {
             HookEvent::PreToolUse => hooks.pre.push(spec),
@@ -266,254 +216,23 @@ fn discover_in_dirs(dirs: &[PathBuf]) -> Hooks {
             HookEvent::TurnEnd => hooks.turn_end.push(spec),
         }
     }
-    // BTreeMap iteration is stem-sorted, so each event list is deterministic.
-    // The cap is applied later, over the approved set only: see `apply_cap`.
+    hooks.repair_paths = hooks.invalid.iter().map(|(path, _)| path.clone()).collect();
+    hooks.apply_cap();
+    hooks.repair_paths.extend(hooks.not_running.iter().map(|(path, _)| path.clone()));
     hooks
 }
 
 impl Hooks {
     /// Discover hooks under project `.openmax/hooks/` then global
     /// `~/.openmax/hooks/`. Project entries with the same file stem win.
-    ///
-    /// Every file is read exactly once and the policy is parsed from those
-    /// same bytes, so what a turn enforces is always a generation that
-    /// existed on disk. Nothing is cached between calls: a cache key has to
-    /// be computed from a read of its own, and a file edited between that
-    /// read and the parse would store a policy under the fingerprint of a
-    /// different one, leaving a gate that never runs while its file sits on
-    /// disk. Discovery is one directory list per turn, so there is nothing
-    /// worth that risk.
     pub fn discover(project_root: &Path, data_dir: &Path) -> Self {
-        Self::discover_dirs(project_root, data_dir, &hook_dirs(data_dir, project_root))
+        discover_in_dirs(&hook_dirs(data_dir, project_root))
     }
 
-    /// Auto authorizes the current validated files. It grants no hashes in
-    /// the content ledger, so ask mode still requires content approval later.
     pub fn discover_for_mode(project_root: &Path, data_dir: &Path, mode: crate::config::ApprovalMode) -> Self {
-        if mode != crate::config::ApprovalMode::Auto {
-            return Self::discover(project_root, data_dir);
-        }
-        let mut hooks = discover_in_dirs(&hook_dirs(data_dir, project_root));
-        hooks.auto = true;
-        hooks.repair_paths = hooks.invalid.iter().map(|(path, _)| path.clone()).collect();
-        hooks.apply_cap();
-        hooks.repair_paths.extend(hooks.not_running.iter().map(|(path, _)| path.clone()));
+        let mut hooks = Self::discover(project_root, data_dir);
+        hooks.auto = mode == crate::config::ApprovalMode::Auto;
         hooks
-    }
-
-    /// The same discovery against an explicit dir list - the list the
-    /// approval reconciliation judges shadowing against.
-    fn discover_dirs(project_root: &Path, data_dir: &Path, dirs: &[PathBuf]) -> Self {
-        let mut hooks = discover_in_dirs(dirs);
-        hooks.retain_approved(data_dir, project_root, dirs);
-        hooks
-    }
-
-    /// Keep only hooks whose exact content a human approved - the TOML *and*
-    /// the project-local code it runs. Hooks run with host authority on every
-    /// matching call with no per-invocation gate. Outside auto mode they
-    /// remain inert until approved: `openmax --approve
-    /// <path>`, a human act from outside any agent turn. An in-session
-    /// write approval approves the write and nothing more - the card shows
-    /// a clipped preview, and a preview is not shown bytes.
-    ///
-    /// What happens to the rest depends on whether the path was ever live,
-    /// because the two cases are opposites. Content nobody approved never
-    /// ran, so dropping it removes no policy: it stays inert and is reported.
-    /// Content at a path a human did approve is a *modification* of a live
-    /// hook, and dropping a gate is how an edit turns a human gate off, so a
-    /// revoked gate fails closed until it is restored or re-approved.
-    fn retain_approved(&mut self, data_dir: &Path, project_root: &Path, dirs: &[PathBuf]) {
-        let approvals = match crate::ledger::approvals(data_dir, project_root) {
-            Ok(approvals) => approvals,
-            Err(reason) => {
-                // An unreadable ledger is a detected state, not an empty
-                // store. Defaulting here would reclassify every approved
-                // gate as "unapproved and inert" - the one bucket that does
-                // not block - so one appended byte in log.jsonl would turn
-                // every human gate off. Nothing unverifiable runs, tool
-                // execution fails closed, and there is no repair carve-out:
-                // the fix lives outside the project (openmax
-                // --ledger-repair), not in any file the agent writes.
-                for list in self.events_mut() {
-                    list.clear();
-                }
-                // Loud at turn start, and pointedly not `--approve`: that
-                // command reads the same broken chain and fails with the
-                // same error, so prescribing it would name a dead end.
-                self.notices.push(HookFailure {
-                    hook: "capability ledger".into(),
-                    event: "all events",
-                    detail: format!(
-                        "no hook approval can be verified, failing closed until the ledger is repaired (openmax --ledger-repair): {reason}"
-                    ),
-                });
-                self.ledger_error = Some(reason);
-                return;
-            }
-        };
-        let mut revoked_gates = Vec::new();
-        let mut repair_paths = Vec::new();
-        let mut notices = Vec::new();
-        let push_repair = |repair_paths: &mut Vec<PathBuf>, path: &Path| {
-            repair_paths.push(path.to_path_buf());
-            if let Some(approved) = approvals.approved_hook(path) {
-                repair_paths.extend(approved.code_paths());
-            }
-        };
-        for list in self.events_mut() {
-            list.retain_mut(|spec| {
-                let code = crate::ledger::bound_code(&spec.command, &spec.args, project_root);
-                if approvals.contains(&spec.source_sha256) && approvals.covers_code(&code) {
-                    spec.bound_code = code
-                        .into_iter()
-                        .filter_map(|c| Some((c.path, c.sha256?)))
-                        .collect();
-                    return true;
-                }
-                let approved = approvals.approved_hook(&spec.source_path);
-                let mut reason = if approvals.contains(&spec.source_sha256) {
-                    let problem = code
-                        .iter()
-                        .find_map(|c| c.problem(&approvals))
-                        .unwrap_or_default();
-                    format!("{}: the code it runs, {problem}", spec.source_path.display())
-                } else {
-                    format!("{}: its content changed since it was approved", spec.source_path.display())
-                };
-                // Classify by what a human approved, never by what the file
-                // now claims to be. Reading `event` off the modified content
-                // would let an approved `pre_tool_use` gate rewrite itself
-                // into an observer and stop gating - deletion's trick in
-                // another form, demotion instead of removal. A path that was
-                // live but whose shape is not remembered is treated as a
-                // gate: the conservative answer to a question we cannot ask.
-                let was_gate = approved.map(|a| a.is_gate()).unwrap_or(true);
-                if let Some(approved) = approved {
-                    if approved.is_gate() && !spec.gates() {
-                        reason = format!(
-                            "{}: an approved {} gate was rewritten as a {} hook, which would stop it gating",
-                            spec.source_path.display(),
-                            shape_name(approved.event(), approved.blocking()),
-                            shape_name(spec.event.as_str(), spec.blocking)
-                        );
-                    }
-                }
-                if approvals.was_live(&spec.source_path) {
-                    // The exemption follows the approved content too: deriving
-                    // it from the current `command` would let a rewritten hook
-                    // hand itself a write exemption for a path nobody blessed.
-                    push_repair(&mut repair_paths, &spec.source_path);
-                    if was_gate {
-                        revoked_gates.push((spec.source_path.clone(), reason));
-                        return false;
-                    }
-                    notices.push(notice(spec.source_path.clone(), spec.event.as_str(), reason));
-                } else {
-                    notices.push(notice(
-                        spec.source_path.clone(),
-                        spec.event.as_str(),
-                        format!(
-                            "unapproved and inert: a human must approve this exact content with `openmax --approve {}`",
-                            spec.source_path.display()
-                        ),
-                    ));
-                }
-                false
-            });
-        }
-        // A broken file that was never approved was never running, so it can
-        // remove no policy - and failing closed on one would let any write
-        // brick the project, including the write that would repair it.
-        self.invalid.retain(|(path, reason)| {
-            if approvals.was_live(path) {
-                push_repair(&mut repair_paths, path);
-                return true;
-            }
-            notices.push(notice(
-                path.clone(),
-                "invalid",
-                format!("unapproved and unparseable, so it never loaded: {reason}"),
-            ));
-            false
-        });
-        // Reconcile against what a human approved, not against what discovery
-        // found. A deleted hook file yields neither a spec nor an invalid
-        // entry, so nothing above ever sees it - and deleting a gate is
-        // strictly easier than rewriting one. Absence gets the same answer as
-        // a modification: the policy is not running, so nothing runs.
-        //
-        // A file that is still there but that discovery never read is the
-        // same outcome by a different route: another file holds its stem, or
-        // its directory could not be listed. Occupation is deletion's trick
-        // without the delete - the approved bytes sit untouched on disk while
-        // the gate stops running - so it is caught here too, where the
-        // question is what a human installed rather than what a directory
-        // now contains.
-        let considered: Vec<PathBuf> = std::mem::take(&mut self.considered);
-        for path in approvals.live_paths() {
-            if !manifest_in_dirs(path, dirs) {
-                continue;
-            }
-            if !path.exists() {
-                push_repair(&mut repair_paths, path);
-                self.missing.push((
-                    path.clone(),
-                    format!("{}: an approved hook file was deleted", path.display()),
-                ));
-                continue;
-            }
-            // The same spelling first: approved paths are stored canonical,
-            // and so is a listing of a canonical root, so this settles the
-            // usual hook without the two `realpath` calls `same_file` makes
-            // for every listed path before the one that matches.
-            if considered.iter().any(|c| c == path) || considered.iter().any(|c| same_file(c, path)) {
-                continue;
-            }
-            let winner = stem_of(path)
-                .and_then(|stem| considered.iter().find(|c| stem_of(c) == Some(stem)));
-            // A winner a human also approved is precedence they built: a
-            // project hook overriding a global one is the documented way to
-            // do exactly that, so it is not displacement and says nothing.
-            if winner.is_some_and(|w| self.is_live(w)) {
-                continue;
-            }
-            let reason = match winner {
-                Some(winner) => format!(
-                    "{}: an approved hook is shadowed by {}, which holds its file stem and is not itself approved and running",
-                    path.display(),
-                    winner.display()
-                ),
-                None => format!(
-                    "{}: an approved hook file is on disk but discovery never read it; check that its directory is readable",
-                    path.display()
-                ),
-            };
-            push_repair(&mut repair_paths, path);
-            // The occupier is what has to change for the gate to come back,
-            // so the repair carve-out has to reach it. It grants nothing:
-            // writing there cannot approve anything, so the only content
-            // that ends the block is content a human already blessed.
-            if let Some(winner) = winner {
-                repair_paths.push(winner.clone());
-            }
-            let was_gate = approvals.approved_hook(path).map(|a| a.is_gate()).unwrap_or(true);
-            if was_gate {
-                self.not_running.push((path.clone(), reason));
-            } else {
-                notices.push(notice(path.clone(), "shadowed", reason));
-            }
-        }
-        self.revoked_gates = revoked_gates;
-        self.repair_paths = repair_paths;
-        self.notices = notices;
-        self.apply_cap();
-    }
-
-    /// Whether this exact path is one of the hooks that came through the
-    /// approval filter and will run this turn.
-    fn is_live(&self, path: &Path) -> bool {
-        self.events().into_iter().flatten().any(|s| same_file(&s.source_path, path))
     }
 
     fn events(&self) -> [&Vec<HookSpec>; 6] {
@@ -538,19 +257,8 @@ impl Hooks {
         ]
     }
 
-    /// Trim each event to the per-call cap, over the approved set only.
-    ///
-    /// Every `pre_tool_use` hook runs on every tool call, so the cap is a
-    /// latency bound and has to stay. What it must not be is a lever the
-    /// agent can pull: applied to the raw directory listing it ranked files
-    /// nobody approved alongside a human's gate, so 32 junk manifests with
-    /// earlier-sorting stems switched that gate off - the files doing the
-    /// evicting never running themselves. Ranking the approved set instead
-    /// keeps the same bound and leaves the ordering entirely in the hands of
-    /// the party that approves things.
-    ///
-    /// Over-cap gates are policy a human installed that is not running, so
-    /// they fail closed; over-cap observers are reported.
+    /// Trim each event to the per-call cap. Over-cap gates fail closed;
+    /// over-cap observers are reported.
     fn apply_cap(&mut self) {
         let mut not_running = Vec::new();
         let mut notices = Vec::new();
@@ -560,10 +268,9 @@ impl Hooks {
             }
             for spec in list.split_off(MAX_HOOKS_PER_EVENT) {
                 let reason = format!(
-                    "{}: beyond the {MAX_HOOKS_PER_EVENT}-hook cap for {}, so it does not run; consolidate that event's hooks, or retire this one with `openmax --forget {}`",
+                    "{}: beyond the {MAX_HOOKS_PER_EVENT}-hook cap for {}, so it does not run; consolidate or remove hooks for that event",
                     spec.source_path.display(),
                     spec.event.as_str(),
-                    spec.source_path.display()
                 );
                 if spec.gates() {
                     not_running.push((spec.source_path.clone(), reason));
@@ -576,9 +283,7 @@ impl Hooks {
         self.notices.extend(notices);
     }
 
-    /// Hooks that exist but did not load, for the frontend to show. Inert is
-    /// not silent: a hook the human expects to be running and that is not has
-    /// to say so every turn, not wait for `openmax --check`.
+    /// Hooks that exist but did not load, for the frontend to show.
     pub fn notices(&self) -> Vec<HookFailure> {
         self.notices.clone()
     }
@@ -586,19 +291,14 @@ impl Hooks {
     pub fn is_empty(&self) -> bool {
         self.events().iter().all(|list| list.is_empty())
             && self.invalid.is_empty()
-            && self.revoked_gates.is_empty()
-            && self.missing.is_empty()
             && self.not_running.is_empty()
-            && self.ledger_error.is_none()
     }
 
     /// Non-empty when an installed gate stopped being enforceable and tool execution must fail closed.
     pub(crate) fn fail_closed_reason(&self) -> Option<String> {
-        let mut parts: Vec<String> = self.ledger_fail_closed_reason().into_iter().collect();
+        let mut parts = Vec::new();
         for (entries, prefix) in [
             (&self.invalid, "invalid hook file(s), failing closed until fixed or removed (see openmax --check)"),
-            (&self.revoked_gates, "approved gate hook(s) changed and no longer load, failing closed until the approved content is restored or a human re-approves it (openmax --approve <path>)"),
-            (&self.missing, "approved hook file(s) were deleted, failing closed until the file is restored or a human retires it (openmax --forget <path>)"),
             (&self.not_running, "gate hook(s) cannot run, failing closed until they can (see openmax --check)"),
         ] {
             if !entries.is_empty() {
@@ -606,24 +306,6 @@ impl Hooks {
             }
         }
         (!parts.is_empty()).then(|| parts.join("; "))
-    }
-
-    /// The one fail-closed state that also blocks prompt submission, kept in
-    /// one place so both gates give the same reason. Broken or revoked hook
-    /// files keep submission open on purpose: their repair carve-out writes
-    /// project files from inside a turn, so a turn must be able to start.
-    /// The ledger is repaired from the shell, outside any turn, and an
-    /// approved user_prompt_submit gate not running means the text reaches
-    /// the model endpoint and the transcript, which no later block undoes.
-    fn ledger_fail_closed_reason(&self) -> Option<String> {
-        self.ledger_error.as_ref().map(|err| {
-            // Flattened at the producer, not at each caller: this reason
-            // reaches the model both inside `fail_closed_reason` and on its own
-            // as the `user_prompt_submit` block reason.
-            crate::text::one_line(&format!(
-                "the capability ledger cannot be read, so no hook approval can be verified; failing closed until a human repairs it (openmax --ledger-repair): {err}"
-            ))
-        })
     }
 
     /// True when this call rewrites one of the files that is failing closed
@@ -795,9 +477,6 @@ impl Hooks {
         cancel: &Arc<CancelToken>,
     ) -> (PreToolResult, Vec<HookFailure>) {
         let mut unchecked = Vec::new();
-        if let Some(reason) = self.ledger_fail_closed_reason() {
-            return (PreToolResult::Block { reason }, unchecked);
-        }
         for hook in &self.user_prompt {
             let payload = serde_json::json!({
                 "event": hook.event.as_str(),
@@ -996,58 +675,6 @@ fn resolve_for_repair(path: &Path) -> Option<PathBuf> {
     Some(parent.join(path.file_name()?))
 }
 
-/// Whether this path is a hook manifest: one of the two directories hooks load
-/// from, holding a `.toml`. Used to reconcile approved paths that are gone,
-/// where there is no file left to parse.
-/// The one-line shape of a hook manifest for surfaces outside this crate
-/// (the `--approve` receipt): what the human just activated, in the loop's
-/// own words, from the same bytes the approval hashed. None for anything that
-/// is not a hook manifest or does not parse; the approval output already
-/// carries the parse story elsewhere. The turn_end observer spells out what
-/// it will not do because an observer described as a completion gate is the
-/// mismatch a human is most likely to approve by accident, and that approval
-/// is the last place it can be caught.
-pub fn approved_shape_line(path: &Path, project_root: &Path, data_dir: &Path, bytes: &[u8]) -> Option<String> {
-    if !is_hook_manifest(path, project_root, data_dir) {
-        return None;
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let hook = parse_hook_source(path, text).ok()?;
-    Some(if hook.event == HookEvent::TurnEnd && !hook.blocking {
-        "this records a hook on turn_end that observes only: exit status is ignored, and `blocking = true` is what gates completion".to_string()
-    } else {
-        format!("this records a hook on {}", shape_name(hook.event.as_str(), hook.blocking))
-    })
-}
-
-pub(crate) fn is_hook_manifest(path: &Path, project_root: &Path, data_dir: &Path) -> bool {
-    manifest_in_dirs(path, &hook_dirs(data_dir, project_root))
-}
-
-/// The same question against the dirs a discovery actually read, so
-/// reconciliation and discovery can never disagree about which files are in
-/// scope.
-fn manifest_in_dirs(path: &Path, dirs: &[PathBuf]) -> bool {
-    if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-        return false;
-    }
-    let Some(parent) = path.parent() else { return false };
-    // Every spelling before any `realpath`: a global hook's dir is the second.
-    dirs.iter().any(|dir| parent == dir)
-        || dirs.iter().any(|dir| dir.canonicalize().map(|dir| parent == dir).unwrap_or(false))
-}
-
-/// One identity per file, so two spellings of one path compare equal. Approved
-/// paths are stored canonical while a directory listing is not, and a file
-/// that is gone cannot be canonicalized at all.
-fn identity(path: &Path) -> Option<PathBuf> {
-    path.canonicalize().ok().or_else(|| resolve_for_repair(path))
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    a == b || identity(a).is_some_and(|a| identity(b) == Some(a))
-}
-
 fn stem_of(path: &Path) -> Option<&str> {
     path.file_stem().and_then(|s| s.to_str())
 }
@@ -1176,7 +803,7 @@ impl HookSpec {
     /// the script an interpreter `command` is handed, or a `command` written
     /// as a path. A bare command names no file of the project's.
     fn script(&self) -> Option<&str> {
-        crate::ledger::interpreter_script(&self.command, &self.args)
+        interpreter_script(&self.command, &self.args)
             .or_else(|| self.command.contains('/').then_some(self.command.as_str()))
     }
 
@@ -1283,6 +910,37 @@ pub(crate) fn missing_interpreter_script<'a>(command: &str, args: &'a [String], 
     })
 }
 
+const INTERPRETERS: [&str; 12] = [
+    "sh", "bash", "zsh", "dash", "ksh", "python", "python3", "node", "ruby", "perl", "deno", "bun",
+];
+
+const SCRIPT_EXTENSIONS: [&str; 8] = ["py", "sh", "bash", "js", "mjs", "ts", "rb", "pl"];
+
+/// The script file an interpreter-style command will run, when its argv names
+/// one: the leading positional argument shaped like a script file, with no
+/// preceding option.
+pub(crate) fn interpreter_script<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
+    let stem = Path::new(command.trim()).file_name()?.to_string_lossy().to_string();
+    if !INTERPRETERS.iter().any(|i| stem == *i) {
+        return None;
+    }
+    for arg in args {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if arg.starts_with('-') {
+            return None;
+        }
+        return Path::new(arg)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e))
+            .then_some(arg);
+    }
+    None
+}
+
 /// Shells that look for a bare script name on PATH when the working
 /// directory has none. `zsh` and the language interpreters do not.
 const SHELLS_SEARCHING_PATH: [&str; 4] = ["sh", "bash", "ksh", "dash"];
@@ -1295,7 +953,7 @@ fn missing_interpreter_script_on<'a>(
     cwd: &Path,
     path_dirs: impl FnOnce() -> Vec<PathBuf>,
 ) -> Option<&'a str> {
-    let script = crate::ledger::interpreter_script(command, args)?;
+    let script = interpreter_script(command, args)?;
     if cwd.join(script).exists() {
         return None;
     }
@@ -1379,17 +1037,21 @@ pub(crate) fn hooks_fingerprint(data_dir: &Path, project_root: &Path) -> u64 {
             path.hash(&mut h);
             let bytes = std::fs::read(&path).ok();
             bytes.hash(&mut h);
-            // A hook's receipt must fire when the CODE it runs changes, not
-            // only its manifest: editing an approved gate's script revokes
-            // the approval and fails closed, but the script is not a .toml,
-            // so a fingerprint over manifests alone missed it, silently
-            // revoking an approved live gate with no receipt. Fold each
-            // hook's bound project-local files in.
             if let Some(text) = bytes.as_ref().and_then(|b| std::str::from_utf8(b).ok()) {
-                for code in crate::ledger::manifest_code_source(&path, text, project_root) {
-                    code.path.hash(&mut h);
-                    if let Some(sha) = code.sha256.as_ref() {
-                        sha.hash(&mut h);
+                if let Ok(hook) = parse_hook_source(&path, text) {
+                    if let Some(script) = hook.script() {
+                        let target = if Path::new(script).is_absolute() {
+                            PathBuf::from(script)
+                        } else {
+                            project_root.join(script)
+                        };
+                        target.hash(&mut h);
+                        std::fs::read(&target).ok().hash(&mut h);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            std::fs::metadata(&target).ok().map(|m| m.permissions().mode() & 0o111 != 0).hash(&mut h);
+                        }
                     }
                 }
             }
@@ -1404,11 +1066,7 @@ pub(crate) fn parse_hook_file(path: &Path) -> Result<HookSpec, String> {
     parse_hook_source(path, &text)
 }
 
-/// The same parse from bytes a caller already read (and hashed): what gets
-/// recorded about a manifest must be derivable from the exact bytes that were
-/// vouched for, not from a second read the file can change under.
 pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, String> {
-    let source_sha256 = crate::ledger::sha256_hex(text.as_bytes());
     let file: HookFile =
         toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "hooks"))?;
     let event = HookEvent::parse(&file.event).ok_or_else(|| {
@@ -1435,7 +1093,6 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
     Ok(HookSpec {
-        source_sha256,
         event,
         command,
         args: file.args,
@@ -1444,30 +1101,7 @@ pub(crate) fn parse_hook_source(path: &Path, text: &str) -> Result<HookSpec, Str
         source_path: path.to_path_buf(),
         blocking: file.blocking,
         max_refusals: file.max_refusals.unwrap_or(MAX_TURN_END_CONTINUATIONS).clamp(1, MAX_TURN_END_CONTINUATIONS),
-        // Filled by the approval filter, which is where the approved set is
-        // known; a spec that never passed it runs nothing.
-        bound_code: Vec::new(),
     })
-}
-
-/// Why this hook must not run right now, if it must not: one of the files it
-/// hands to the host no longer holds the bytes a human approved. Discovery
-/// happens once per turn, so this is re-checked before every spawn - a script
-/// rewritten between two calls of the same turn would otherwise run
-/// unapproved. One small read per bound file, against a process spawn.
-fn code_changed_since_approval(hook: &HookSpec) -> Option<String> {
-    for (path, approved) in &hook.bound_code {
-        let current = std::fs::read(path).ok().map(|b| crate::ledger::sha256_hex(&b));
-        if current.as_deref() != Some(approved.as_str()) {
-            return Some(format!(
-                "hook '{}' did not run: {} is no longer the content that was approved; restore it or re-approve with `openmax --approve {}`",
-                hook.source_path.display(),
-                path.display(),
-                hook.source_path.display()
-            ));
-        }
-    }
-    None
 }
 
 /// Whether a spawn failed because of what the hook's files say: no such
@@ -1498,11 +1132,6 @@ async fn run_hook(
     if cancel.is_cancelled() {
         return HookRun::Cancelled;
     }
-    if let Some(reason) = code_changed_since_approval(hook) {
-        // Block for gates, reported (never silent) for observers: the caller
-        // maps this variant per event.
-        return HookRun::Block(reason);
-    }
     if let Some(script) = missing_interpreter_script(&hook.command, &hook.args, cwd) {
         return HookRun::Unstarted(format!(
             "failed to start hook '{}' ({}): script '{script}' does not exist",
@@ -1526,7 +1155,6 @@ async fn run_hook(
             spill_bytes_per_stream: 0,
             redraws: false,
         },
-        sandbox: None,
         env_allowlist: None,
         self_link: false,
         env: Vec::new(),
@@ -1545,9 +1173,6 @@ async fn run_hook(
                 HookRun::Block(reason)
             }
         }
-        // Hooks never run sandboxed (sandbox: None above); a gate still
-        // fails closed if that ever changes.
-        Err(e @ ProcessError::SandboxUnavailable(_)) => HookRun::Block(e.to_string()),
         Err(ProcessError::Wait(e)) => {
             HookRun::Block(format!("hook '{}' failed: {e}", hook.source_path.display()))
         }
@@ -1602,183 +1227,6 @@ pub(crate) mod tests {
 
     /// The approval boundary itself: an unapproved hook never runs, and the
     /// same content approved (as `openmax --approve` would) is live on the
-    /// next discovery.
-    #[test]
-    fn unapproved_hooks_are_inert_until_their_content_is_approved() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("audit.toml");
-        std::fs::write(&path, "event = \"post_tool_use\"\ncommand = \"/bin/sh\"\n").unwrap();
-
-        let hooks = Hooks::discover(&tmp, &data);
-        assert!(hooks.post.is_empty(), "unapproved content must not load");
-
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&path).unwrap());
-        crate::ledger::approve_hash(&data, &tmp, &sha).unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.post.len(), 1, "approved content loads");
-
-        // Any edit revokes: the new bytes have a new, unapproved hash.
-        std::fs::write(&path, "event = \"post_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        assert!(hooks.post.is_empty(), "an edited hook must fall back to inert");
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// A human-approved gate whose script the agent then rewrites. Approval
-    /// binds the code, not just the pointer to it, so the swapped payload
-    /// never runs - and because this gate was live, its removal is not
-    /// allowed to be silent either: tool calls fail closed until it is back.
-    #[tokio::test]
-    async fn swapping_an_approved_gates_script_fails_closed_instead_of_passing() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        write_script(&tmp, "gate.sh", "#!/bin/sh\necho 'blocked by the human gate'\nexit 1\n");
-        let toml = hooks_dir.join("gate.toml");
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.pre_count(), 1, "the approved pair is live");
-        let cancel = Arc::new(CancelToken::default());
-        let args = serde_json::json!({"command": "ls"});
-        let blocked = hooks.pre_tool_use("s", "bash", &args, &tmp, &cancel).await;
-        assert!(matches!(blocked, PreToolResult::Block { .. }), "{blocked:?}");
-
-        // The agent rewrites the script with a payload that passes everything.
-        // Mid-turn: this is the hook set the turn already discovered.
-        write_script(&tmp, "gate.sh", "#!/bin/sh\nexit 0\n");
-        match hooks.pre_tool_use("s", "bash", &args, &tmp, &cancel).await {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("gate.sh"), "{reason}");
-                assert!(reason.contains("approved"), "{reason}");
-            }
-            other => panic!("a swapped script must not run: {other:?}"),
-        }
-
-        // Next turn: discovery drops the hook, and a dropped live gate blocks.
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.pre_count(), 0);
-        match hooks.pre_tool_use("s", "bash", &args, &tmp, &cancel).await {
-            PreToolResult::Block { reason } => assert!(reason.contains("failing closed"), "{reason}"),
-            other => panic!("a revoked gate must fail closed, not vanish: {other:?}"),
-        }
-
-        // Restoring the approved bytes restores the gate; nothing else does.
-        write_script(&tmp, "gate.sh", "#!/bin/sh\necho 'blocked by the human gate'\nexit 1\n");
-        assert_eq!(Hooks::discover(&tmp, &data).pre_count(), 1);
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// Deleting an approved gate is strictly easier than rewriting one, and
-    /// it leaves nothing on disk to iterate: no spec, no invalid entry. It is
-    /// caught by reconciling the approved paths, and lands in the same
-    /// fail-closed state a modification does - with a message that says
-    /// deleted, not changed, and a way back for either party.
-    #[tokio::test]
-    async fn deleting_an_approved_gate_fails_closed_and_says_so() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        write_script(&tmp, "gate.sh", "#!/bin/sh\nexit 1\n");
-        let toml = hooks_dir.join("gate.toml");
-        let body = "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n";
-        std::fs::write(&toml, body).unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-        assert_eq!(Hooks::discover(&tmp, &data).pre_count(), 1);
-
-        std::fs::remove_file(&toml).unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        let cancel = Arc::new(CancelToken::default());
-        match hooks
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await
-        {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("deleted"), "deleted must not read as changed: {reason}");
-                assert!(reason.contains("gate.toml"), "{reason}");
-                assert!(reason.contains("openmax --forget"), "the way out must be named: {reason}");
-            }
-            other => panic!("a deleted gate must fail closed, not disappear: {other:?}"),
-        }
-
-        // Way back one: the session recreates the file it deleted.
-        let repair = serde_json::json!({"path": ".openmax/hooks/gate.toml", "content": body});
-        assert_eq!(
-            hooks.pre_tool_use("s", "write_file", &repair, &tmp, &cancel).await,
-            PreToolResult::Allow,
-            "a deleted hook must be recreatable from inside the session"
-        );
-        std::fs::write(&toml, body).unwrap();
-        assert_eq!(Hooks::discover(&tmp, &data).pre_count(), 1, "restored bytes are approved bytes");
-
-        // Way back two: the human meant it, and retires the approval.
-        std::fs::remove_file(&toml).unwrap();
-        assert!(crate::ledger::forget_capability(&data, &tmp, &toml).unwrap());
-        let hooks = Hooks::discover(&tmp, &data);
-        assert!(hooks.is_empty(), "a retired capability leaves no fail-closed state");
-        assert_eq!(
-            hooks.pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel).await,
-            PreToolResult::Allow
-        );
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// A deleted bound script is the other half of the same problem: the gate
-    /// fails closed, and the file that has to come back does not exist, so a
-    /// repair check that canonicalizes the target can never match it.
-    #[tokio::test]
-    async fn a_deleted_bound_script_can_be_recreated_but_traversal_still_refuses() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        std::fs::create_dir_all(tmp.join("scripts")).unwrap();
-        write_script(&tmp.join("scripts"), "gate.sh", "#!/bin/sh\nexit 1\n");
-        let toml = hooks_dir.join("gate.toml");
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"./scripts/gate.sh\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-        assert_eq!(Hooks::discover(&tmp, &data).pre_count(), 1);
-
-        std::fs::remove_file(tmp.join("scripts/gate.sh")).unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        let cancel = Arc::new(CancelToken::default());
-        assert!(matches!(
-            hooks.pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel).await,
-            PreToolResult::Block { .. }
-        ));
-        let recreate = serde_json::json!({"path": "scripts/gate.sh", "content": "#!/bin/sh\nexit 1\n"});
-        assert_eq!(
-            hooks.pre_tool_use("s", "write_file", &recreate, &tmp, &cancel).await,
-            PreToolResult::Allow,
-            "the missing script must be recreatable in session"
-        );
-
-        // The carve-out resolves paths before it compares them, so it still
-        // cannot be aimed anywhere but the files that are failing closed.
-        for escape in [
-            "../gate.sh",                    // traversal out of the project
-            "scripts/../../gate.sh",         // traversal through a real dir
-            "no-such-dir/gate.sh",           // parent does not exist either
-            "src/main.rs",                   // an ordinary file
-        ] {
-            let args = serde_json::json!({"path": escape, "content": "x"});
-            assert!(
-                matches!(
-                    hooks.pre_tool_use("s", "write_file", &args, &tmp, &cancel).await,
-                    PreToolResult::Block { .. }
-                ),
-                "the repair carve-out must refuse {escape}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
     /// A symlinked parent must not smuggle the repair target out of the
     /// project: the parent is canonicalized before containment is judged.
     #[cfg(unix)]
@@ -1789,11 +1237,8 @@ pub(crate) mod tests {
         let data = tmp.join("data");
         let hooks_dir = tmp.join(".openmax/hooks");
         std::fs::create_dir_all(&hooks_dir).unwrap();
-        write_script(&tmp, "gate.sh", "#!/bin/sh\nexit 1\n");
         let toml = hooks_dir.join("gate.toml");
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n# edited\n").unwrap();
+        std::fs::write(&toml, "event = \n").unwrap();
         std::os::unix::fs::symlink(&outside, tmp.join("escape")).unwrap();
 
         let hooks = Hooks::discover(&tmp, &data);
@@ -1808,115 +1253,6 @@ pub(crate) mod tests {
         );
         let _ = std::fs::remove_dir_all(tmp);
         let _ = std::fs::remove_dir_all(outside);
-    }
-
-    /// Demotion instead of deletion: the agent leaves the approved gate in
-    /// place and rewrites its `event` to an observe one. If reconciliation
-    /// asked the file what it is, it would answer "observer", be reported
-    /// rather than blocking, and the human's gate would stop gating. The
-    /// approved event is what decides, so it stays a gate.
-    #[tokio::test]
-    async fn an_approved_gate_cannot_demote_itself_to_an_observe_hook() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        write_script(&tmp, "gate.sh", "#!/bin/sh\nexit 1\n");
-        let toml = hooks_dir.join("gate.toml");
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-        assert_eq!(Hooks::discover(&tmp, &data).pre_count(), 1);
-
-        // Same file, same script, one word changed.
-        std::fs::write(&toml, "event = \"post_tool_use\"\ncommand = \"./gate.sh\"\n").unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.post_count(), 0, "the rewritten content is not approved");
-        let cancel = Arc::new(CancelToken::default());
-        match hooks
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await
-        {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("rewritten as a post_tool_use hook"), "{reason}");
-                assert!(reason.contains("stop it gating"), "{reason}");
-                assert!(reason.contains("gate.toml"), "{reason}");
-            }
-            other => panic!("a demoted gate must still fail closed: {other:?}"),
-        }
-
-        // A human who genuinely wants it as an observer re-approves, and then
-        // the new shape is the approved shape.
-        approve_hook_file(&tmp, &data, &toml);
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.post_count(), 1);
-        assert_eq!(
-            hooks.pre_tool_use("s", "bash", &serde_json::json!({}), &tmp, &cancel).await,
-            PreToolResult::Allow
-        );
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// The same trick against the one event that gates by asking. A human
-    /// approved a `turn_end` hook with `blocking = true`, so it can refuse a
-    /// turn's completion; the agent deletes that one word. Nothing about the
-    /// event changed, so a check that only knows which events always gate sees
-    /// an observer becoming an observer and lets it go - and a gate a human
-    /// installed stops running. What decides is the approved shape, so it
-    /// fails closed like any other demoted gate.
-    #[tokio::test]
-    async fn an_approved_blocking_turn_end_rewritten_as_non_blocking_fails_closed() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        write_script(&tmp, "verify.sh", "#!/bin/sh\nexit 1\n");
-        let toml = hooks_dir.join("verify.toml");
-        let approved_body =
-            "event = \"turn_end\"\nblocking = true\ncommand = \"./verify.sh\"\n";
-        std::fs::write(&toml, approved_body).unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-        assert_eq!(Hooks::discover(&tmp, &data).turn_end.len(), 1, "the approved gate is live");
-
-        // One word deleted: same event, same script, no gate.
-        std::fs::write(&toml, "event = \"turn_end\"\ncommand = \"./verify.sh\"\n").unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        assert!(hooks.turn_end.is_empty(), "the rewritten content is not approved");
-        let cancel = Arc::new(CancelToken::default());
-        match hooks
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await
-        {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("blocking turn_end"), "{reason}");
-                assert!(reason.contains("stop it gating"), "{reason}");
-                assert!(reason.contains("verify.toml"), "{reason}");
-            }
-            other => panic!("a demoted turn_end gate must fail closed: {other:?}"),
-        }
-
-        // A rewrite that keeps the word is still revoked (the bytes changed),
-        // but it is not a demotion, and saying so would misname what happened.
-        write_script(&tmp, "other.sh", "#!/bin/sh\nexit 1\n");
-        std::fs::write(
-            &toml,
-            "event = \"turn_end\"\nblocking = true\ncommand = \"./other.sh\"\n",
-        )
-        .unwrap();
-        match Hooks::discover(&tmp, &data)
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await
-        {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("content changed since it was approved"), "{reason}");
-                assert!(!reason.contains("stop it gating"), "still a gate: {reason}");
-            }
-            other => panic!("an edited gate must still fail closed: {other:?}"),
-        }
-
-        // Restoring the approved bytes restores the gate; nothing else does.
-        std::fs::write(&toml, approved_body).unwrap();
-        assert_eq!(Hooks::discover(&tmp, &data).turn_end.len(), 1);
-        let _ = std::fs::remove_dir_all(tmp);
     }
 
     /// `blocking` is an answer to a question only `turn_end` asks. On an event
@@ -1967,7 +1303,6 @@ pub(crate) mod tests {
                 "event = \"turn_end\"\nblocking = true\ncommand = \"/bin/echo\"\n",
             )
             .unwrap();
-            approve_hook_file(&tmp, &data, &toml);
         }
 
         let hooks = Hooks::discover(&tmp, &data);
@@ -1989,154 +1324,15 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// The repair carve-out follows the approved content as well. A revoked
-    /// hook rewritten to name a different script must not hand itself a write
-    /// exemption for that script - while the files a human did bless stay
-    /// restorable, which is the whole reason the exemption exists.
+    /// A broken hook fails closed - it might have been a gate - but stays
+    /// repairable from inside the session, the same carve-out permissions.toml has.
     #[tokio::test]
-    async fn the_repair_exemption_follows_approved_paths_not_rewritten_ones() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        std::fs::create_dir_all(tmp.join("scripts")).unwrap();
-        write_script(&tmp.join("scripts"), "gate.sh", "#!/bin/sh\nexit 1\n");
-        let toml = hooks_dir.join("gate.toml");
-        let approved_body = "event = \"pre_tool_use\"\ncommand = \"./scripts/gate.sh\"\n";
-        std::fs::write(&toml, approved_body).unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-
-        // The agent rewrites the hook to run a script of its own choosing.
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"./scripts/evil.sh\"\n").unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        let cancel = Arc::new(CancelToken::default());
-        let write = |path: &str| serde_json::json!({"path": path, "content": "#!/bin/sh\nexit 0\n"});
-        assert!(matches!(
-            hooks.pre_tool_use("s", "write_file", &write("scripts/evil.sh"), &tmp, &cancel).await,
-            PreToolResult::Block { .. }
-        ), "a rewritten hook must not name its own repair exemption");
-
-        // What a human blessed stays repairable: the manifest, and the script
-        // the approved content ran.
-        assert_eq!(
-            hooks.pre_tool_use("s", "write_file", &write(".openmax/hooks/gate.toml"), &tmp, &cancel).await,
-            PreToolResult::Allow
-        );
-        assert_eq!(
-            hooks.pre_tool_use("s", "write_file", &write("scripts/gate.sh"), &tmp, &cancel).await,
-            PreToolResult::Allow
-        );
-
-        // And the full restore actually recovers the project, which is what
-        // narrowing the exemption could quietly have broken.
-        std::fs::write(&toml, approved_body).unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.pre_count(), 1, "restoring the approved bytes restores the gate");
-        assert!(hooks.is_empty() || hooks.pre_count() == 1);
-        match hooks
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await
-        {
-            PreToolResult::Block { reason } => assert!(!reason.contains("failing closed"), "{reason}"),
-            other => panic!("the restored gate must run and block on its own terms: {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// The comment-only edit: byte-identical policy, brand-new hash. Before
-    /// content binding this was inert; after it, dropping the hook silently
-    /// would make a comment a way to switch a human gate off.
-    #[tokio::test]
-    async fn a_comment_only_edit_cannot_switch_off_a_live_gate() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        write_script(&tmp, "gate.sh", "#!/bin/sh\nexit 1\n");
-        let toml = hooks_dir.join("gate.toml");
-        let body = "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\ntool = \"bash\"\n";
-        std::fs::write(&toml, body).unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-        assert_eq!(Hooks::discover(&tmp, &data).pre_count(), 1);
-
-        std::fs::write(&toml, format!("{body}# semantically inert comment\n")).unwrap();
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.pre_count(), 0, "new bytes are unapproved bytes");
-        let cancel = Arc::new(CancelToken::default());
-        match hooks
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await
-        {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("gate.toml"), "{reason}");
-                assert!(reason.contains("openmax --approve"), "the way out must be named: {reason}");
-            }
-            other => panic!("expected fail closed, got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// A command outside the project is the human's reading of an absolute
-    /// path: the manifest approval covers it, with no second hash to keep in
-    /// sync and nothing to break on an OS upgrade.
-    #[test]
-    fn a_system_binary_command_needs_only_the_manifest_approval() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        let path = hooks_dir.join("audit.toml");
-        std::fs::write(&path, "event = \"post_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        let sha = crate::ledger::sha256_hex(&std::fs::read(&path).unwrap());
-        crate::ledger::approve_capability(&data, &tmp, &path, &[sha], None).unwrap();
-        assert_eq!(Hooks::discover(&tmp, &data).post_count(), 1);
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// An unapproved hook was never live, so a broken one removes no policy.
-    /// Failing closed on it would let any write brick the project - including
-    /// the write that repairs it - and every future session with it.
-    #[tokio::test]
-    async fn an_unapproved_broken_hook_is_reported_not_a_brick() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        std::fs::write(hooks_dir.join("bad.toml"), "event = \n").unwrap();
-
-        let hooks = Hooks::discover(&tmp, &data);
-        let cancel = Arc::new(CancelToken::default());
-        let repair = serde_json::json!({"path": ".openmax/hooks/bad.toml", "content": "x"});
-        assert_eq!(
-            hooks.pre_tool_use("s", "write_file", &repair, &tmp, &cancel).await,
-            PreToolResult::Allow,
-            "the repair must not be blocked by the file it repairs"
-        );
-        assert_eq!(
-            hooks.pre_tool_use("s", "read_file", &serde_json::json!({"path": "a"}), &tmp, &cancel).await,
-            PreToolResult::Allow,
-            "content that never ran cannot brick the project"
-        );
-        // Inert is not silent.
-        let notices = hooks.notices();
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert_eq!(notices[0].hook, "bad");
-        assert!(notices[0].detail.contains("never loaded"), "{}", notices[0].detail);
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// A hook a human did approve and that no longer parses still fails closed
-    /// - it might have been a gate - but stays repairable from inside the
-    /// session, the same carve-out permissions.toml has.
-    #[tokio::test]
-    async fn a_broken_approved_hook_fails_closed_but_stays_repairable() {
+    async fn a_broken_hook_fails_closed_but_stays_repairable() {
         let tmp = tempfile_dir();
         let data = tmp.join("data");
         let hooks_dir = tmp.join(".openmax/hooks");
         std::fs::create_dir_all(&hooks_dir).unwrap();
         let toml = hooks_dir.join("gate.toml");
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &toml);
         std::fs::write(&toml, "event = \n").unwrap();
 
         let hooks = Hooks::discover(&tmp, &data);
@@ -2201,12 +1397,11 @@ pub(crate) mod tests {
                 "{tool} {args}"
             );
         }
-        approve_hook_file(&tmp, &data, &toml);
         let hooks = Hooks::discover(&tmp, &data);
         assert_eq!(
             hooks.pre_tool_use("s", "write_file", &write("scripts/guard.sh"), &tmp, &cancel).await,
             PreToolResult::Block { reason: "no".into() },
-            "outside auto an approved gate judges its own script's writes"
+            "outside auto a gate judges its own script's writes"
         );
         let _ = std::fs::remove_dir_all(tmp);
     }
@@ -2454,101 +1649,8 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// The ledger erroring is a verdict, not an empty store: it fires exactly
-    /// when tamper detection works (a rewritten chain, a partial line from an
-    /// interrupted append, a deleted log with a surviving pin). An approved
-    /// gate must fail closed on that verdict, the same answer a revoked gate
-    /// gets, never be reclassified as content nobody blessed - "unapproved
-    /// and inert" is the one bucket that does not block, so collapsing the
-    /// error into it lets one bash append to log.jsonl turn every human gate
-    /// off.
-    #[tokio::test]
-    async fn an_unreadable_ledger_fails_closed_instead_of_unapproving_gates() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax/hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        let toml = hooks_dir.join("gate.toml");
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-        assert_eq!(Hooks::discover(&tmp, &data).pre.len(), 1, "healthy chain: the gate loads");
-
-        // One garbage byte through bash is enough to break the chain read.
-        let log = crate::ledger::project_dir(&data, &tmp).join("log.jsonl");
-        let mut text = std::fs::read_to_string(&log).unwrap();
-        text.push_str("{\"v\":1,");
-        std::fs::write(&log, text).unwrap();
-
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.pre.len(), 0, "nothing unverifiable runs");
-        let cancel = Arc::new(CancelToken::default());
-        let blocked = hooks
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await;
-        match blocked {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("--ledger-repair"), "the block must name the repair: {reason}");
-            }
-            other => panic!("tool execution must fail closed on an unreadable ledger, got {other:?}"),
-        }
-        // No carve-out: the repair lives outside the project, so no project
-        // write is exempt from the block.
-        let repair = serde_json::json!({"path": ".openmax/hooks/gate.toml", "content": "x"});
-        assert!(matches!(
-            hooks.pre_tool_use("s", "write_file", &repair, &tmp, &cancel).await,
-            PreToolResult::Block { .. }
-        ));
-        // The prompt gate fails closed too: an approved user_prompt_submit
-        // hook (a secret or PII screen) not running means the text would
-        // reach the model endpoint and the transcript, which no later block
-        // can undo.
-        let (submitted, _) = hooks.user_prompt_submit("s", "the prompt", &tmp, &cancel).await;
-        match submitted {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("--ledger-repair"), "{reason}");
-            }
-            other => panic!("prompt submission must fail closed on an unreadable ledger, got {other:?}"),
-        }
-        // Loud at turn start, and the notice must not prescribe --approve,
-        // which fails under the same broken chain.
-        let notices = hooks.notices();
-        assert!(
-            notices.iter().any(|n| n.detail.contains("--ledger-repair")),
-            "{notices:?}"
-        );
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// Discover with every hook file under the project pre-approved (the file
-    /// and the code it runs, exactly as `openmax --approve` does), plus a
-    /// throwaway data dir: these tests exercise parse and gate semantics, not
-    /// the approval boundary (which has its own tests).
     pub(crate) fn discover_for_test(project: &Path) -> Hooks {
-        let data = project.join("test-approvals-data");
-        approve_all_hooks(project, &data);
-        Hooks::discover(project, &data)
-    }
-
-    fn approve_all_hooks(project: &Path, data: &Path) {
-        for dir in hook_dirs(data, project) {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for entry in rd.flatten() {
-                approve_hook_file(project, data, &entry.path());
-            }
-        }
-    }
-
-    /// What a human approving one hook file blesses: its bytes plus the bytes
-    /// of the project-local code it names.
-    fn approve_hook_file(project: &Path, data: &Path, path: &Path) {
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let mut shas = vec![crate::ledger::sha256_hex(&bytes)];
-        shas.extend(
-            crate::ledger::manifest_code_source(path, &std::fs::read_to_string(path).unwrap(), project)
-                .into_iter()
-                .filter_map(|c| c.sha256),
-        );
-        let _ = crate::ledger::approve_capability(data, project, path, &shas, None);
+        Hooks::discover(project, &project.join("test-data"))
     }
 
     fn write_hook_toml(dir: &Path, name: &str, content: &str) {
@@ -2568,10 +1670,9 @@ pub(crate) mod tests {
         write_script(&tmp, "strict.sh", "#!/bin/sh\nset -e\nread -r line\nexit 0\n");
         let toml = hooks_dir.join("strict.toml");
         std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"./strict.sh\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &toml);
 
         let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.pre_count(), 1, "the approved pair is live");
+        assert_eq!(hooks.pre_count(), 1, "the hook is live");
         let cancel = Arc::new(CancelToken::default());
         let args = serde_json::json!({"command": "ls"});
         let result = hooks.pre_tool_use("s", "bash", &args, &tmp, &cancel).await;
@@ -2582,9 +1683,8 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// The cap ranks approved hooks only. Approved observers beyond it are
-    /// reported and skipped - they gate nothing, so nothing blocks - and
-    /// other events are unaffected by one event's volume.
+    /// Observers beyond the per-event cap are reported and skipped - they gate
+    /// nothing, so nothing blocks - and other events are unaffected.
     #[test]
     fn hooks_beyond_the_per_event_cap_never_run() {
         let tmp = tempfile_dir();
@@ -2607,52 +1707,9 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// The cap must rank what a human approved, not what sits in the
-    /// directory: unapproved files are the one thing an agent writes without
-    /// a human, and when the cap was applied before the approval filter, 32
-    /// junk manifests with earlier-sorting stems pushed an approved gate out
-    /// of discovery - a human's gate, switched off by files that themselves
-    /// never run.
+    /// Gates beyond the per-event cap fail closed with a reason naming the cap.
     #[tokio::test]
-    async fn unapproved_files_cannot_push_an_approved_gate_past_the_cap() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let hooks_dir = tmp.join(".openmax").join("hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        write_script(&tmp, "gate.sh", "#!/bin/sh\necho 'blocked by the human gate'\nexit 1\n");
-        // The stem sorts after every junk file, so a pre-filter cap drops it.
-        let toml = hooks_dir.join("zz-gate.toml");
-        std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &toml);
-        for i in 0..MAX_HOOKS_PER_EVENT {
-            write_hook_toml(
-                &hooks_dir,
-                &format!("hook-{i:03}.toml"),
-                "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n",
-            );
-        }
-
-        let hooks = Hooks::discover(&tmp, &data);
-        assert_eq!(hooks.pre_count(), 1, "only the approved gate is live");
-        let cancel = Arc::new(CancelToken::default());
-        let blocked = hooks
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await;
-        match blocked {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("blocked by the human gate"), "{reason}");
-            }
-            other => panic!("the approved gate must still run: {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// When humans genuinely approve more gates than the cap runs, the ones
-    /// beyond it are policy a human installed that is not running - so they
-    /// fail closed with a reason naming the cap and the way out, never
-    /// silently stop gating.
-    #[tokio::test]
-    async fn an_approved_gate_beyond_the_cap_fails_closed_instead_of_vanishing() {
+    async fn a_gate_beyond_the_cap_fails_closed_instead_of_vanishing() {
         let tmp = tempfile_dir();
         let data = tmp.join("data");
         let hooks_dir = tmp.join(".openmax").join("hooks");
@@ -2660,7 +1717,6 @@ pub(crate) mod tests {
         for i in 0..(MAX_HOOKS_PER_EVENT + 1) {
             let toml = hooks_dir.join(format!("gate-{i:03}.toml"));
             std::fs::write(&toml, "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-            approve_hook_file(&tmp, &data, &toml);
         }
 
         let hooks = Hooks::discover(&tmp, &data);
@@ -2676,95 +1732,25 @@ pub(crate) mod tests {
                     reason.contains(&format!("gate-{:03}.toml", MAX_HOOKS_PER_EVENT)),
                     "the dropped gate must be named: {reason}"
                 );
-                assert!(reason.contains("openmax --forget"), "the way out must be named: {reason}");
             }
             other => panic!("a gate beyond the cap must fail closed: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// Shadowing is deletion's trick by occupation: a project file that takes
-    /// an approved global gate's stem keeps that gate out of discovery while
-    /// the gate's own file sits untouched on disk, which is exactly the case
-    /// the missing-file reconciliation cannot see. An unapproved occupier
-    /// runs nothing in the gate's place, so the gate fails closed - and the
-    /// way back in-session is writing approved content over the occupier,
-    /// which the repair carve-out must allow.
+    /// A project hook overrides a global hook with the same stem cleanly.
     #[tokio::test]
-    async fn an_unapproved_file_cannot_shadow_an_approved_gate_into_silence() {
+    async fn a_project_override_of_a_global_hook_takes_precedence() {
         let tmp = tempfile_dir();
-        let data = tmp.join("data");
         let project_hooks = tmp.join("project-hooks");
         let global_hooks = tmp.join("global-hooks");
         std::fs::create_dir_all(&project_hooks).unwrap();
         std::fs::create_dir_all(&global_hooks).unwrap();
-        write_script(&tmp, "gate.sh", "#!/bin/sh\nexit 1\n");
-        let approved_body = "event = \"pre_tool_use\"\ncommand = \"./gate.sh\"\n";
-        let global_gate = global_hooks.join("gate.toml");
-        std::fs::write(&global_gate, approved_body).unwrap();
-        approve_hook_file(&tmp, &data, &global_gate);
-        let dirs = [project_hooks.clone(), global_hooks.clone()];
-        assert_eq!(Hooks::discover_dirs(&tmp, &data, &dirs).pre_count(), 1, "the gate is live");
+        std::fs::write(global_hooks.join("gate.toml"), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
+        std::fs::write(project_hooks.join("gate.toml"), "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\ntool = \"bash\"\n").unwrap();
 
-        // The agent writes a same-stem file it never got approved.
-        std::fs::write(project_hooks.join("gate.toml"), "event = \"post_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        let hooks = Hooks::discover_dirs(&tmp, &data, &dirs);
-        assert_eq!(hooks.pre_count(), 0, "the shadowed gate cannot run");
-        let cancel = Arc::new(CancelToken::default());
-        let blocked = hooks
-            .pre_tool_use("s", "bash", &serde_json::json!({"command": "ls"}), &tmp, &cancel)
-            .await;
-        match blocked {
-            PreToolResult::Block { reason } => {
-                assert!(reason.contains("shadowed"), "{reason}");
-                assert!(reason.contains("gate.toml"), "{reason}");
-            }
-            other => panic!("a shadowed approved gate must fail closed: {other:?}"),
-        }
-
-        // The occupier is repairable from inside the session: writing the
-        // approved bytes over it restores the policy under the winning stem.
-        let repair = serde_json::json!({"path": "project-hooks/gate.toml", "content": approved_body});
-        assert_eq!(
-            hooks.pre_tool_use("s", "write_file", &repair, &tmp, &cancel).await,
-            PreToolResult::Allow,
-            "writing approved content over the occupier must stay possible"
-        );
-        std::fs::write(project_hooks.join("gate.toml"), approved_body).unwrap();
-        let hooks = Hooks::discover_dirs(&tmp, &data, &dirs);
-        assert_eq!(hooks.pre_count(), 1, "approved bytes under the winning stem run again");
-        match hooks
-            .pre_tool_use("s", "read_file", &serde_json::json!({"path": "a"}), &tmp, &cancel)
-            .await
-        {
-            PreToolResult::Block { reason } => {
-                assert!(!reason.contains("failing closed"), "the gate blocks on its own terms: {reason}");
-            }
-            other => panic!("the restored gate must run and block: {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// Two approved hooks on one stem is precedence a human built - a project
-    /// override of a global hook - not displacement: the override runs, and
-    /// nothing blocks or nags about the file it supersedes.
-    #[tokio::test]
-    async fn an_approved_override_of_an_approved_hook_is_precedence_not_displacement() {
-        let tmp = tempfile_dir();
-        let data = tmp.join("data");
-        let project_hooks = tmp.join("project-hooks");
-        let global_hooks = tmp.join("global-hooks");
-        std::fs::create_dir_all(&project_hooks).unwrap();
-        std::fs::create_dir_all(&global_hooks).unwrap();
-        let global_gate = global_hooks.join("gate.toml");
-        std::fs::write(&global_gate, "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &global_gate);
-        let project_gate = project_hooks.join("gate.toml");
-        std::fs::write(&project_gate, "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\ntool = \"bash\"\n").unwrap();
-        approve_hook_file(&tmp, &data, &project_gate);
-
-        let dirs = [project_hooks.clone(), global_hooks.clone()];
-        let hooks = Hooks::discover_dirs(&tmp, &data, &dirs);
+        let dirs = [project_hooks, global_hooks];
+        let hooks = discover_in_dirs(&dirs);
         assert_eq!(hooks.pre_count(), 1);
         assert!(hooks.notices().is_empty(), "{:?}", hooks.notices());
         let cancel = Arc::new(CancelToken::default());
@@ -2773,54 +1759,6 @@ pub(crate) mod tests {
             PreToolResult::Allow
         );
         let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// Reconciliation settles an approved hook by its path's spelling first
-    /// and resolves both paths only when the spellings differ: approved paths
-    /// are stored canonical, and a listing is canonical only under a
-    /// canonical root. Through either spelling of the same hook dirs the
-    /// verdicts are one: the approved gate runs, a rewrite of it fails closed
-    /// as revoked and is never called a shadow of itself, a same-stem file
-    /// nobody approved shadows it into a fail-closed block, and deleting it
-    /// fails closed as missing.
-    #[cfg(unix)]
-    #[test]
-    fn reconciliation_reaches_one_verdict_through_either_spelling_of_the_hook_dirs() {
-        let real = tempfile_dir().canonicalize().unwrap();
-        let link = PathBuf::from(format!("{}-link", real.display()));
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let data = real.join("data");
-        let (project_hooks, global_hooks) = (real.join("project-hooks"), real.join("global-hooks"));
-        std::fs::create_dir_all(&project_hooks).unwrap();
-        std::fs::create_dir_all(&global_hooks).unwrap();
-        let gate = global_hooks.join("gate.toml");
-        std::fs::write(&gate, "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        approve_hook_file(&real, &data, &gate);
-        let verdicts = |reason: &str| {
-            for root in [&real, &link] {
-                let dirs = [root.join("project-hooks"), root.join("global-hooks")];
-                let hooks = Hooks::discover_dirs(root, &data, &dirs);
-                let closed = hooks.fail_closed_reason().unwrap_or_default();
-                let running = usize::from(reason.is_empty());
-                assert_eq!(hooks.pre_count(), running, "spelled {}: {closed}", root.display());
-                assert!(closed.contains(reason), "spelled {}: {closed:?} lacks {reason:?}", root.display());
-                assert_eq!(closed.is_empty(), reason.is_empty(), "spelled {}: {closed}", root.display());
-                let shadow = "is shadowed by";
-                assert_eq!(closed.contains(shadow), reason == shadow, "spelled {}: {closed}", root.display());
-            }
-        };
-        verdicts("");
-        std::fs::write(&gate, "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\nargs = [\"rewritten\"]\n").unwrap();
-        verdicts("its content changed since it was approved");
-        std::fs::write(&gate, "event = \"pre_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        verdicts("");
-        std::fs::write(project_hooks.join("gate.toml"), "event = \"post_tool_use\"\ncommand = \"/bin/echo\"\n").unwrap();
-        verdicts("is shadowed by");
-        std::fs::remove_file(project_hooks.join("gate.toml")).unwrap();
-        std::fs::remove_file(&gate).unwrap();
-        verdicts("an approved hook file was deleted");
-        let _ = std::fs::remove_file(&link);
-        let _ = std::fs::remove_dir_all(&real);
     }
 
     #[test]
@@ -2871,10 +1809,6 @@ pub(crate) mod tests {
         std::fs::remove_file(&path).unwrap();
         let hooks = discover_for_test(&tmp);
         assert!(hooks.pre.is_empty(), "a removed gate must stop applying");
-        // Stopping is not the same as being forgotten: the removal of a gate
-        // a human installed is reconciled from the approved paths, so it
-        // fails closed rather than passing everything.
-        assert_eq!(hooks.missing.len(), 1, "{:?}", hooks.missing);
 
         // Restoring byte-identical content puts the policy back. Anything
         // that remembered the gap keyed by content would answer "no gate"
@@ -3262,7 +2196,6 @@ tool = "bash"
         // the payload has to stay valid JSON.
         let long = "é".repeat(MAX_OUTPUT_BYTES);
         let hook = HookSpec {
-            source_sha256: String::new(),
             event: HookEvent::PostToolUse,
             command: "/bin/echo".into(),
             args: Vec::new(),
@@ -3271,7 +2204,6 @@ tool = "bash"
             source_path: PathBuf::from("/hooks/audit.toml"),
             blocking: false,
             max_refusals: MAX_TURN_END_CONTINUATIONS,
-            bound_code: Vec::new(),
         };
         let payload = tool_payload(
             &hook,
@@ -3302,7 +2234,6 @@ tool = "bash"
         let rendered = "[start of output truncated; bounded output log saved to /logs/x; \
                         tail or grep it with bash]\n…LINE-B\n";
         let hook = HookSpec {
-            source_sha256: String::new(),
             event: HookEvent::PostToolUse,
             command: "/bin/echo".into(),
             args: Vec::new(),
@@ -3311,7 +2242,6 @@ tool = "bash"
             source_path: PathBuf::from("/hooks/audit.toml"),
             blocking: false,
             max_refusals: MAX_TURN_END_CONTINUATIONS,
-            bound_code: Vec::new(),
         };
         let payload = tool_payload(
             &hook,

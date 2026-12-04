@@ -26,15 +26,13 @@ pub const SURFACES: [&str; 13] = [
     "usage",
 ];
 
-/// One surface's authoring contract (or the `.approval` part it names), or None.
+/// One surface's authoring contract, or None.
 pub fn render(surface: &str) -> Option<&'static str> {
     match surface {
         "tools" => Some(TOOLS),
-        "tools.approval" => Some(TOOLS_APPROVAL),
         "skills" => Some(SKILLS),
         "prompts" => Some(PROMPTS),
         "hooks" => Some(HOOKS),
-        "hooks.approval" => Some(HOOKS_APPROVAL),
         "permissions" => Some(PERMISSIONS),
         "providers" => Some(PROVIDERS),
         "settings" => Some(SETTINGS),
@@ -99,8 +97,7 @@ const TOOLS: &str = r#"# External tools
 bash, a bare `openmax` finds it first on PATH whenever the harness can place
 a link to it there. A hook or tool keeps the inherited PATH, where a bare
 `openmax` may be an older build printing the same version: name
-`$OPENMAX_BIN`, set in every process the harness spawns outside a sandboxed
-probe.)
+`$OPENMAX_BIN`, set in every process the harness spawns.)
 
 One TOML file per tool: `.openmax/tools/<name>.toml` (project) or
 `~/.openmax/tools/<name>.toml` (global). Project wins on name collision.
@@ -126,14 +123,13 @@ Fields:
 - `timeout_secs` (optional): default 60, clamped between 1 and 300, inclusive.
 - `mutating` (optional, default false): routes calls through the ordinary
   approval_mode gate (snapshots, read-only sessions, prompts). Trusted
-  metadata for scheduling and UX, not a sandbox: it never widens or narrows
-  the human content approval required outside auto.
+  metadata for scheduling and UX, not a sandbox.
 - `env` (optional, default none): the environment variable NAMES this tool
   receives from the harness's environment, e.g. `env = ["GITHUB_TOKEN"]`
   (at most 16). Everything not listed is scrubbed: the tool always gets a
   baseline (PATH, HOME, LANG, TERM), and nothing else - API keys included -
-  unless named here. The list is manifest bytes, so the credential grant is
-  part of what the human approves.
+  unless named here. Any approval card for this tool renders the list on its
+  own unclipped line.
 
 Unknown keys are rejected with the legal field list. At most 64 tools load,
 sorted by name; the rest are counted by the prompt trailer and named by
@@ -155,15 +151,12 @@ long-lived server, belongs in a named tmux session. The process is a native
 host process with the network and filesystem authority of Open Max; its
 environment is the scrubbed baseline plus the manifest's `env` list.
 
-Execution policy: in auto, valid tools run without confirmation or content
-grants, including after edits. Deny rules and hook gates still apply. In ask,
-the first call of any unapproved tool file, mutating or not, requires a human
-content approval, even under a permission allow rule. Later calls of the same
-bytes need no content approval, but the mutating/permission gate still applies.
-Readonly refuses mutating calls and calls requiring confirmation.
-
-Outside auto (ask, readonly), how a human keeps a mode, what a content approval
-binds, and how an example runs: `openmax --spec tools.approval`.
+Execution policy: in auto, valid tools run without confirmation, including
+after edits; deny rules and hook gates still apply. In ask, calls marked
+`mutating = true` or matched by an `ask` permission rule prompt unless matched
+by an active `allow` rule; read-only tools run unprompted unless matched by
+`ask` or `deny`. Readonly refuses mutating calls and calls requiring
+confirmation.
 
 Example (`.openmax/tools/todo_scan.toml`):
 
@@ -222,75 +215,13 @@ Trailing whitespace, the final newline included, is removed before matching:
 `^[0-9]+$` matches a command that runs `echo 63`.
 Plain `--check` runs no command.
 
-In auto, examples run the real host command without content approval, behind
-hook gates and permission denies. Permission ask rules do not prompt or block
-in auto. Validation, output limits, and execution reports still apply.
-"#;
-
-const TOOLS_APPROVAL: &str = r#"# External tools: content approval outside auto (ask, readonly)
-
-Select /permissions or openmax --permissions auto|ask|readonly as a human.
-The choice persists for this exact trusted project across launches, including
-headless/stdio. A subdirectory, including a worktree placed under the project,
-without its own choice follows the nearest enclosing project's. A worktree
-outside the root (git worktree add ../x) needs its own trust and choice. Other
-projects retain their own choice or settings default.
-Running in auto does not grant hashes: switching back to ask restores content
-requirements. Approve specific bytes with openmax --approve <manifest> or the
-content card in ask. Approving a file write approves only that write.
-
-The following content binding applies when content approval is required.
-What "the exact bytes" covers is the whole definition: the `.toml` *and* the
-project-local file its `command` (or a path in `args`) names, because that file
-is the code that actually runs and the agent can rewrite it after the fact.
-Editing the manifest or that script makes the next call ask again. A `command`
-outside the project root (an absolute path, a name on PATH) is covered by the
-manifest approval alone - that path is what the human read - while a command
-resolving to no file at all is covered by nothing, so the tool asks until it
-exists. `openmax --approve <tool.toml>` approves the pair up front and prints
-every path and hash it blessed.
-
-Binding reaches the files a manifest *names*. A command handed a program on
-its own command line (`python3 -c "..."`, `sh -c "..."`) has that program text
-bound - it is part of the manifest - but anything the program opens while it
-runs is chosen at runtime and is not. Put the program in a project file and
-name it in `args`, and its bytes are covered too; `openmax --check` warns when
-inline text reads a project file.
-
-Outside auto, an example's execution depends on whether a human has approved
-the tool's exact bytes (manifest plus the project-local code it names):
-
-- UNAPPROVED (the common case while you are still writing it): the example
-  runs as a SANDBOXED PROBE - no network, writes confined to a scratch dir
-  (which is also its HOME and TMPDIR), scrubbed environment - with zero host
-  authority granted, so it needs no approval, no `ask`-mode person, and you
-  may run it mid-turn as often as you like. The verdict is labeled
-  `[sandboxed probe: ...]`, and a passing probe leaves evidence that the
-  approval card later shows the human ("probe: example passed in sandbox").
-  A passing probe approves NOTHING: in-session calls still stop for the card
-  until a human approves the bytes. On a host with no sandbox backend the
-  probe is refused (never run unsandboxed) and the refusal says so.
-  Because the probe denies the network and any write outside that scratch dir,
-  a tool that needs either (a web or API tool, a tool that writes a real file)
-  CANNOT pass a sandboxed probe: the probe reports `warn` and does NOT fail
-  `--check`, because a failure under those restrictions is inconclusive, not
-  proof the tool is broken (a passing probe approves nothing, so a failing one
-  condemns nothing). Approve the bytes (`openmax --approve`) and re-run
-  `openmax --check --run-examples` to exercise the real command with host
-  authority, or write an example that avoids the network for a sandbox-provable
-  proof of life.
-- APPROVED: the example is the tool's real command with the harness's host
-  authority, run in the project root with no sandbox and no snapshot, behind
-  the same gates a turn applies: `pre_tool_use` hooks allow it; permission
-  rules admit it (`deny` refuses, and so does `ask`, because nothing here can
-  prompt - write `effect = "allow"` for a tool whose example should run
-  unattended); and `approval_mode` is not `readonly` for a `mutating` tool
-  (a `mutating` example under `approval_mode = "ask"` needs a human to start
-  the run, so it is refused when the agent loop spawned the process).
-
-Both need the project trusted (`openmax --trust-project`). Each refusal names
-what to fix. An example must not itself run `openmax --check --run-examples`:
-that is refused rather than recursed into.
+Examples execute the tool's real host command in a trusted project
+(`openmax --trust-project`), behind `pre_tool_use` hooks, permission rules
+(`deny` refuses, and outside auto `ask` refuses because nothing here can
+prompt), and `approval_mode` (`readonly` refuses mutating examples; `ask`
+requires a human-started run for mutating examples; `auto` runs unattended
+behind hooks and deny rules). An example must not recursively invoke
+`openmax --check --run-examples`.
 "#;
 
 const SKILLS: &str = r#"# Skills
@@ -443,9 +374,8 @@ user message cannot be persisted is reported and ends the turn `unverified`
 the same way: a continuation only the running process remembers would diverge
 from every replay of the session. A blocking hook that times out refuses,
 like any other gate, and so does one that cannot start, except in auto
-(below). While a hook file fails closed (it no longer parses, an approved
-gate changed or was deleted, a gate cannot run, or the approval store cannot
-be read), each turn's end is reported in `hook_failed` and ends `unverified`
+(below). While a hook file fails closed (it does not parse or an over-cap gate
+cannot run), each turn's end is reported in `hook_failed` and ends `unverified`
 without a refusal; the model is told at turn start, once per session. A turn
 that repairs the file is judged by the hooks on disk at its end. An end every
 gate passed is recorded as `turn_verified`, naming them (`--spec stdio`).
@@ -477,45 +407,38 @@ Each run receives one JSON payload on stdin, as one newline-terminated line:
   `continuations_left` is what remains before the harness overrides this hook.
   A hook without `blocking` always sees `blockable` false.
 
-In auto, valid hooks run without content approval, including new and repaired
-hooks. Malformed hook files and over-cap gates block tools until fixed;
-write_file/edit_file on the offending manifest remain available for repair.
-A gate never gates the repair of its own files: write_file and edit_file on
-its manifest, or on the script it runs, skip that gate when the file is
-inside the project. The script is a `command` written as a path, or the first
-`args` entry of an interpreter `command` (`sh`, `bash`, `zsh`, `dash`, `ksh`,
-`python`, `python3`, `node`, `ruby`, `perl`, `deno`, `bun`) when no option
-precedes it and it ends in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.ts`, `.rb`
-or `.pl`. Every other gate and permission rule still judges the write, so in
-auto a gate cannot protect its own files: guard them with a deny rule or
+Valid hooks in a trusted project load and run in every mode (`auto`, `ask`,
+`readonly`). Malformed hook files and over-cap gates fail closed, blocking
+tools until fixed; `write_file`/`edit_file` on the offending manifest remain
+exempt from the fail-closed block so typos stay repairable.
+In auto, a gate also never gates the repair of its own files: `write_file` and
+`edit_file` on its manifest, or on the script it runs, skip that gate when the
+file is inside the project. The script is a `command` written as a path, or the
+first `args` entry of an interpreter `command` (`sh`, `bash`, `zsh`, `dash`,
+`ksh`, `python`, `python3`, `node`, `ruby`, `perl`, `deno`, `bun`) when no
+option precedes it and it ends in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.ts`,
+`.rb` or `.pl`. Every other gate and permission rule still judges the write, so
+in auto a gate cannot protect its own files: guard them with a deny rule or
 another gate.
 A hook cannot start when its command cannot be spawned for a reason its files
 explain (not found, no permission to execute it, as for every file write_file
 creates, or a file the system cannot execute), or when the script its
 interpreter gets does not exist (`sh`, `bash`, `ksh` and `dash` also look for
-a bare script name on PATH). A `pre_tool_use` gate that cannot start blocks
-the calls it matches, except writes to the files of another hook that cannot
-start or of a file failing closed, and the block names the repair. A project
-`user_prompt_submit` gate that cannot start judged nothing: the prompt goes on
-and the gate is reported as not having checked it, to the frontend on each
-prompt and to the model once per session for each distinct failure; a global
-one still blocks. A blocking `turn_end` gate that cannot start refuses
-nothing: it is reported and the turn ends `unverified`. A write to a hook
-file, or to the script one runs, is answered with each hook whose command
-path is missing or has no executable bit, whose command is not on PATH, or
-whose interpreter's script does not exist; while a blocking `turn_end` gate
-is in that state, the model is also told at turn start, once per session for
-each distinct failure.
+a bare script name on PATH). In auto, a `pre_tool_use` gate that cannot start
+blocks the calls it matches, except writes to the files of another hook that
+cannot start or of a file failing closed, and the block names the repair; a
+project `user_prompt_submit` gate that cannot start lets the prompt proceed and
+reports the failure (a global one still blocks); and a blocking `turn_end` gate
+that cannot start reports the failure and ends the turn `unverified`.
+A write to a hook file, or to the script one runs, is answered with each hook
+whose command path is missing or has no executable bit, whose command is not on
+PATH, or whose interpreter's script does not exist; while a blocking `turn_end`
+gate is in that state, the model is also told at turn start, once per session
+for each distinct failure.
 Manifest edits apply from the next turn, with no reload: in print mode
 (`openmax -p`) the run's next `-p` prompt, and any run started later, including
 one started now from bash (`openmax -p ...`). A script runs from disk, so an
-edit to it applies at the hook's next run. Explicit mode changes refresh policy
-before subsequent calls. Execution failures are reported and no hashes are
-automatically granted. Removing a hook in auto removes that policy.
-
-In ask/readonly, a hook is inert until a human approves its exact content, and
-deleting, breaking or (for a gate) editing an approved hook blocks every tool:
-read `openmax --spec hooks.approval` before changing a hook outside auto.
+edit to it applies at the hook's next run. Removing a hook removes that policy.
 
 Example (`.openmax/hooks/deny-rm.toml`):
 
@@ -530,71 +453,6 @@ timeout_secs = 5
 Verify with `openmax --check`; before the project is trusted it grades in the
 settings default (ask when unset) and its first row says so. Test the script directly:
 `echo '{"event":"pre_tool_use","tool":"bash","args":{"command":"ls"}}' | sh ./scripts/deny-rm.sh`.
-"#;
-
-const HOOKS_APPROVAL: &str = r#"# Hooks: content approval outside auto (ask, readonly)
-
-In ask/readonly, a hook is inert until a human approves its exact content - the
-`.toml` *and* the project-local file its `command` (or a path in `args`) names,
-because that file is the code that actually runs and the agent can rewrite it.
-`openmax --approve <hook.toml>` approves the pair and prints both; an
-in-session write approval never stands in for it. A `command` outside
-the project root (an absolute path, a name on PATH) is covered by the manifest
-approval alone: that path is what the human read, and system binaries change
-on their own schedule. The bytes are re-checked before every run, so a script
-rewritten mid-turn does not run. Inline program text (`command = "sh", args =
-["-c", "..."]`) is bound as text and no further: what that program opens at
-runtime is not covered, so a gate written that way can be defanged by editing
-the file it sources. Name a script in `args` instead - `openmax --check` warns
-when inline text reads a project file.
-
-Outside auto, content approval can fail closed in the following ways, all
-reported by `openmax --check`:
-- A hook file that exists but does not parse blocks every tool until it is
-  fixed or removed (a broken file might have been a gate), unless a valid
-  project file shadows its stem - or unless no human ever approved that path,
-  in which case it never ran and stays inert instead.
-- A gate hook (`pre_tool_use`, `user_prompt_submit`, or a `turn_end` a human
-  approved with `blocking = true`) whose path was approved and whose content no
-  longer is blocks every tool until the approved content is restored or a human
-  re-approves it. Editing a live gate cannot turn it off, and that includes a
-  comment-only edit or a rewritten script. Whether a modified hook counts as a
-  gate is decided by the shape a human approved, never by what the current file
-  declares: rewriting an approved `pre_tool_use` gate into an observe hook, or
-  dropping `blocking` from an approved `turn_end` gate, would otherwise stop it
-  gating, so it reads as a demoted gate and still fails closed. A record
-  written before `blocking` existed is read as the observer a human approved,
-  so no upgrade promotes an old `turn_end` hook into a gate. The repair carve-out is
-  scoped the same way, to the manifest plus the code the *approved* content
-  named, so a rewritten hook cannot hand itself an exemption for a new path.
-- A hook file a human approved that is *deleted* blocks every tool the same
-  way. Deleting a gate is easier than rewriting one and leaves nothing on disk
-  to notice, so what is enforced is reconciled against the approved paths, not
-  against the directory listing. Restore the file, or run
-  `openmax --forget <path>` if the removal was intended. `--forget` removes a
-  policy rather than adding one, so it refuses inside an agent session and
-  refuses without an interactive terminal, then asks for the path typed back.
-  Read that as a speed bump, not a boundary: it removes the one-command
-  bypass, but an attacker holding `bash` can still allocate a pty to answer
-  the prompt. What it can no longer do is edit the approval store: approvals
-  are records in the ledger's hash chain, so writing one outside the harness
-  reads as tamper and grants nothing. Erasing the whole ledger directory still
-  works, and surrenders every approval - fail closed, so gates stop running
-  rather than start. Without an OS sandbox nothing here survives an agent that
-  is determined and has a shell; what the harness guarantees is that the easy
-  path is closed and the state is visible.
-- A `command` (or `args` path) that resolves to no file at all is not covered
-  by anything: there is nothing to approve, so the hook does not load. Install
-  or create it, then approve.
-- In every case, `write_file`/`edit_file` on the offending hook file or the
-  code it runs stays available, so the repair is possible from inside the
-  session (same carve-out as `permissions.toml`, and subject to
-  `approval_mode`). It resolves paths before comparing them, so a file that
-  does not exist yet can be recreated while `../` cannot be aimed outside.
-
-A hook whose content was never approved is inert rather than blocking: it never
-ran, so it removes no policy. It is not silent - each turn reports it, and
-`openmax --check` names it.
 "#;
 
 const PERMISSIONS: &str = r#"# Permission rules
@@ -631,10 +489,10 @@ So a permission rule is friction against known patterns, NOT a filesystem
 guarantee: if a user asks for a hard guarantee that some path cannot be
 written, say plainly that these gates cannot deliver one, and offer what they
 can - `approval_mode = "ask"` so every call CLASSIFIED as mutating and not
-covered by an approved `allow` rule is shown (an approved `allow` still runs it
+covered by an active `allow` rule is shown (an active `allow` still runs it
 unprompted, so drop the rules that cover the path you want to see - and that is
 not only path-scoped `write_file`/`edit_file` allows: a `bash` allow matches
-COMMAND TEXT, so an approved `allow` on a `bash` command that can mutate the
+COMMAND TEXT, so an active `allow` on a `bash` command that can mutate the
 path, e.g. `truncate -s 0 src/x`, force-allows it with no prompt, and a
 `write_file`/`edit_file` rule does not constrain bash at all - so remove or
 narrow every effective allow, bash included, whose command could reach the
@@ -645,44 +503,26 @@ does not guard.
 "Classified as mutating" is not "can mutate". For a builtin the class is
 fixed; for an external tool it is the manifest's own `mutating` flag, which is
 trusted metadata the agent writes, not an effects check the harness runs. An
-approved
 external tool that declares `mutating = false` is a native host process that
 can still write or delete any path, and `ask` mode will NOT stop it, because
 the harness took the tool at its word. So the honest recipe for "watch every
-write to X" pairs `ask` mode with an audit of every approved external tool
-that could reach X: read what each one actually runs, and if a self-declared
-read-only tool can mutate, that is the hole to close. The durable gate is a
-`deny` (or `ask`) rule on the tool's NAME, placed BEFORE any matching `allow`:
-rules run before the content gate, so they stop even an approved tool, and
-they keep stopping it whatever its bytes become. But evaluation is FIRST-MATCH,
-so an earlier `allow` for the same tool shadows the gate and the tool runs
-unprompted - and project rules are read before global ones, so a global gate
-cannot override a project `allow`. Put the deny/ask above every matching
-`allow` (removing or reordering any that a human approved earlier), or the gate
-is inert. There is no operation today that revokes an external tool's
-content approval in place - `--forget` retires a path or hook but leaves the
-approved manifest and code hashes standing - and neither editing nor deleting
-the file revokes that approval: both stop the tool as it is now, but the
-original approved bytes still match the standing approval, so restoring them
-byte-for-byte would run without a card again. Only the name rule survives such
-a restore. `ask` mode alone will not surface this for you.
+write to X" pairs `ask` mode with an audit of every external tool that could
+reach X: read what each one actually runs, and if a self-declared read-only
+tool can mutate, add a `deny` (or `ask`) rule on the tool's NAME, placed BEFORE
+any matching `allow`. Evaluation is FIRST-MATCH, so an earlier `allow` for the
+same tool shadows the gate and the tool runs unprompted - and project rules are
+read before global ones, so a global gate cannot override a project `allow`.
+Put the deny/ask above every matching `allow`, or the gate is inert.
 
-In auto, valid allow rules require no content grant, ask rules do not prompt,
-and deny rules still block. First-match order still applies; an earlier allow
-can shadow a later deny. Mode changes do not erase earlier deny snapshots.
+In auto, valid allow rules apply in both files, ask rules do not prompt, and
+deny rules still block. First-match order still applies; an earlier allow can
+shadow a later deny. Mode changes do not erase earlier deny snapshots.
 
-In ask, `allow` skips the ordinary approval prompt but never an unapproved
-tool's content gate. An `allow` in either file is inert
-until a human approves that exact content for this directory with
-`openmax --approve .openmax/permissions.toml` (or the global file's path)
-run here; until then those calls fall through to `approval_mode` and the
-human is asked. The approval is not inherited: a subdirectory or a worktree
-under the project needs its own. Editing the file revokes the approval, as
-with any other capability content.
-`deny` and `ask` only add friction outside auto. Deny applies in every mode.
-Writing yourself an `allow` rule in ask therefore grants nothing, in the
-project file or the global one; ask the user to approve the file when they
-want those prompts gone.
+In ask and readonly, project `allow` rules in `.openmax/permissions.toml` apply
+directly (skipping the `ask` prompt), while `allow` rules in the global
+`~/.openmax/permissions.toml` are ignored outside auto so a global allow cannot
+silently grant execution across projects. `deny` applies in every mode; `ask`
+prompts in ask mode and refuses in readonly mode.
 
 Rules never enter the prompt and are re-read every turn; an empty or missing
 file changes nothing. Fail closed: an unreadable or malformed file denies
@@ -865,8 +705,8 @@ Fields (all optional in JSON; an empty `base_url`/`model` or a missing
   an already trusted project keeps its mode unless `--permissions` names one).
   /permissions (alias /approvals), the card's Auto for project, and `openmax --permissions <mode>` change it.
   All of these persist in trust.json under the canonical root, not in settings.json,
-  and do not change other projects. Auto includes extension execution without
-  content approvals; deny rules and validation still apply. Agent-spawned
+  and do not change other projects. Auto runs mutating tools and extensions
+  without confirmation; deny rules and validation still apply. Agent-spawned
   clients can neither grant trust nor change the saved mode.
 - `context_tokens`: the model's context window in tokens. REQUIRED here or
   in the model's providers.json entry (which wins); no default, nothing is
@@ -1135,14 +975,12 @@ name, not key order). Only `protocol_error` and `approval_mode` omit
   never reached the model and may be resent), `steer_blocked` (text, reason).
 - `done` (stop_reason), `error` (message).
 
-`approval_request.reason` is `gate` (mode/permission rule) or `unapproved_source`
-(unapproved external tool manifest/code). Only ask mode emits approval requests;
-auto dispatches valid extensions; readonly refuses approval-gated calls. Pending
-requests still require approve/cancel after mode changes. Unattended clients must
-decline `unapproved_source` (`source_path`, 12-char `source_sha`, empty on `gate`,
-for `openmax --approve <source_path>`). Optional `env` lists forwarded env var
-NAMES (omitted when empty); render `env` on its own unclipped line, never folded
-into `detail`.
+`approval_request.reason` is `gate` (mode/permission rule); `source_path` and
+`source_sha` are empty strings kept for wire compatibility. Only ask mode emits
+approval requests; auto dispatches valid extensions; readonly refuses
+approval-gated calls. Pending requests still require approve/cancel after mode
+changes. Optional `env` lists forwarded env var NAMES (omitted when empty);
+render `env` on its own unclipped line, never folded into `detail`.
 
 For admitted turns, `done` follows state/cancel cleanup so the next turn can
 start immediately. Continued sessions are claimed before `hello`; corrupt
@@ -1364,30 +1202,9 @@ mod tests {
                 }
             }
         }
-        assert!(named.iter().any(|n| n == "tools.approval") && named.iter().any(|n| n == "hooks.approval"));
         for name in named {
             let text = render(&name).unwrap_or_else(|| panic!("a contract names `openmax --spec {name}`, which renders nothing"));
             assert!(text.len() < cap, "--spec {name} is {} bytes, over the {cap}-byte bash cap", text.len());
-        }
-    }
-
-    /// Content approval detail that applies only outside auto is one command
-    /// away instead of in the contract every authoring session re-sends on
-    /// each later request: in auto none of it applies. The contract still
-    /// states each mode's rule and names the command, and nothing is lost:
-    /// the part prints the moved text.
-    #[test]
-    fn outside_auto_approval_detail_is_one_command_away() {
-        for (surface, part, detail) in [
-            ("tools", "tools.approval", "The following content binding applies"),
-            ("tools", "tools.approval", "SANDBOXED PROBE"),
-            ("hooks", "hooks.approval", "Editing a live gate cannot turn it off"),
-            ("hooks", "hooks.approval", "openmax --forget <path>"),
-        ] {
-            let contract = render(surface).unwrap();
-            assert!(contract.contains(&format!("`openmax --spec {part}`")), "--spec {surface} names {part}");
-            assert!(!contract.contains(detail), "--spec {surface} leaves {detail:?} to {part}");
-            assert!(render(part).is_some_and(|t| t.contains(detail)), "--spec {part} prints {detail:?}");
         }
     }
 
@@ -1584,37 +1401,7 @@ mod tests {
         write(".openmax/hooks/deny-rm.toml", &example(HOOKS));
         write(".openmax/permissions.toml", &example(PERMISSIONS));
 
-        // Hooks are inert until a human approves the exact content - the file
-        // and the script it runs; the test stands in for the human, against a
-        // scoped data dir.
         let data = root.join("test-data");
-        let hook = root.join(".openmax/hooks/deny-rm.toml");
-        let mut shas = vec![crate::ledger::sha256_hex(&std::fs::read(&hook).unwrap())];
-        shas.extend(
-            crate::ledger::manifest_code_source(&hook, &std::fs::read_to_string(&hook).unwrap(), &root)
-                .into_iter()
-                .filter_map(|c| c.sha256),
-        );
-        crate::ledger::approve_capability(&data, &root, &hook, &shas, None).unwrap();
-        // The permissions example grants an `allow`, which is inert in a
-        // project file until a human approves it; the human stands in here
-        // too, so what --check sees is the installed example, not a half of it.
-        let perms = root.join(".openmax/permissions.toml");
-        let perms_sha = crate::ledger::sha256_hex(&std::fs::read(&perms).unwrap());
-        crate::ledger::approve_capability(&data, &root, &perms, &[perms_sha], None).unwrap();
-        // The tool example too: an unapproved tool loads but --check says
-        // its first call stops for approval (a Warn, not Ok), so the human
-        // stands in here as well; what this test asserts is that the spec's
-        // examples PARSE and LOAD, not the ledger's state.
-        let tool = root.join(".openmax/tools/todo_scan.toml");
-        let mut tool_shas = vec![crate::ledger::sha256_hex(&std::fs::read(&tool).unwrap())];
-        tool_shas.extend(
-            crate::ledger::manifest_code_source(&tool, &std::fs::read_to_string(&tool).unwrap(), &root)
-                .into_iter()
-                .filter_map(|c| c.sha256),
-        );
-        crate::ledger::approve_capability(&data, &root, &tool, &tool_shas, None).unwrap();
-
         let findings: Vec<_> = crate::doctor::check_at(&root, &data)
             .into_iter()
             .filter(|f| f.path.starts_with(&root))
@@ -1737,38 +1524,15 @@ mod tests {
         assert!(render("stdio").unwrap().contains("openmax --check --stdio"));
     }
 
-    /// The execution policy note names a mode and its limits and leaves
-    /// content approval detail to the contracts, and docs/configuration.md
-    /// says that detail is in `openmax --spec tools`, `hooks`, and
-    /// `permissions` (and the `.approval` parts the first two name outside
-    /// auto). Each of those contracts must keep stating its own
-    /// content approval rule, or that sentence sends the reader to a contract
-    /// that no longer says it. Line wrapping is collapsed so the check does
-    /// not depend on where a phrase breaks across lines.
     #[test]
-    fn specs_state_content_approval_for_tools_hooks_and_permissions() {
-        for (surface, rule) in [
-            ("tools", "requires a human content approval"),
-            ("hooks", "inert until a human approves its exact content"),
-            ("permissions", "inert until a human approves that exact content"),
-        ] {
-            let text = render(surface).unwrap();
-            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(
-                flat.contains(rule),
-                "--spec {surface} must state its content approval rule: {rule}"
-            );
-        }
+    fn permissions_spec_states_global_allow_rule() {
+        let flat = render("permissions").unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("ignored outside auto"),
+            "--spec permissions must state that global allow rules are ignored outside auto"
+        );
     }
 
-    /// `ask` mode prompts only on calls the harness CLASSIFIES as mutating,
-    /// and for an external tool that class is the manifest's self-declared
-    /// `mutating` flag - trusted metadata, not an effects check. A tool that
-    /// declares `mutating = false` runs unprompted even though it is host code
-    /// that can write anything, so the permissions spec must not promise `ask`
-    /// mode shows "every mutating call" without that caveat and the audit it
-    /// implies: a reader who trusts the unqualified promise builds
-    /// a guard with a hole in it.
     #[test]
     fn permissions_spec_qualifies_ask_mode_with_the_classification_caveat() {
         let text = render("permissions").unwrap();
@@ -1782,45 +1546,16 @@ mod tests {
         );
         assert!(
             text.contains("audit") && text.contains("mutating = false"),
-            "the spec must advise auditing approved external tools that declare mutating = false"
+            "the spec must advise auditing external tools that declare mutating = false"
         );
-        // The mitigation must be real: there is no in-place approval revoke,
-        // so the spec must say so and name what actually closes the hole -
-        // advising "revoke the approval" would send the reader to --forget,
-        // which leaves the tool's hashes standing. Collapse the
-        // doc's line wrapping so the check does not depend on where a phrase
-        // breaks across lines.
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            flat.contains("no operation today that revokes an external tool's content approval"),
-            "the spec must state that an external-tool approval cannot be revoked in place"
-        );
-        // The durable mitigation is a name rule; the spec must say editing or
-        // deleting the file does NOT revoke the standing approval (a
-        // byte-identical restore runs cardless), or a reader would trust a
-        // control that a restore defeats.
-        assert!(
-            flat.contains("neither editing nor deleting the file revokes that approval"),
-            "the spec must say edit/delete do not revoke the standing approval"
-        );
-        assert!(
-            flat.contains("Only the name rule survives such a restore"),
-            "the spec must name the mitigation that survives a byte-identical restore"
-        );
-        // Protecting a path from ask-mode bypass also means dropping bash
-        // allows: a bash allow matches command text, so an approved bash allow
-        // whose command mutates the path force-allows it, and path-scoped
-        // write/edit rules do not constrain bash.
         assert!(
             flat.contains("a `bash` allow matches COMMAND TEXT")
                 && flat.contains("does not constrain bash"),
             "the spec must warn that a bash allow can bypass ask mode for the path"
         );
-        // Evaluation is first-match, so the gate is inert behind an earlier
-        // allow: the spec must state the ordering requirement, or a reader adds
-        // a deny below an approved allow and it never fires.
         assert!(
-            flat.contains("evaluation is FIRST-MATCH") && flat.contains("earlier `allow`"),
+            flat.contains("Evaluation is FIRST-MATCH") && flat.contains("earlier `allow`"),
             "the spec must say a name gate is shadowed by an earlier allow"
         );
         assert!(

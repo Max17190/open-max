@@ -347,8 +347,8 @@ async fn run_turn_events(
     // its done, which arrives once the tools are stopped; returning at once
     // would exit with them running.
     let mut stopping: Option<i32> = None;
-    // Approval requests declined, and whether the mode's gate made one.
-    let mut declined = (0usize, false);
+    // Approval requests declined during this headless turn.
+    let mut declined = 0usize;
     let mut settle: Option<tokio::sync::oneshot::Receiver<()>> = None;
     let quit = args.quit.notified();
     tokio::pin!(quit);
@@ -411,21 +411,12 @@ async fn run_turn_events(
                 approval_id,
                 name,
                 summary,
-                detail: _,
-                reason,
-                source_path,
-                source_sha,
-                // The credential grant is for an interactive card; headless
-                // declines the one prompt it rides (unapproved_source) and
-                // names the --approve repair, so there is no card to disclose
-                // it on here.
-                env: _,
+                ..
             } => {
                 // The core never asks in auto. An unattended frontend must
                 // decline every request that does reach it; the turn's end says how to allow the work.
-                declined = (declined.0 + 1, declined.1 || reason != "unapproved_source");
-                let hint = if reason == "unapproved_source" { format!("; {}", approve_hint(source_path, source_sha)) } else { String::new() };
-                let _ = writeln!(stderr, "openmax: declining {}{hint}", call_line(name, summary));
+                declined += 1;
+                let _ = writeln!(stderr, "openmax: declining {}", call_line(name, summary));
                 core.respond_approval(approval_id, false);
             }
             AgentEvent::Error { message } => {
@@ -448,15 +439,15 @@ async fn run_turn_events(
                         let _ = writeln!(stderr, "openmax: stopped ({stop_reason})");
                     }
                 }
-                if declined.0 > 0 {
-                    let how = if declined.1 { select_auto(core, &args.project) } else { "a human must approve each tool named above with its openmax --approve line, then run again".into() };
-                    let _ = writeln!(stderr, "openmax: declined {} approval request{}: {how}", declined.0, if declined.0 == 1 { "" } else { "s" });
+                if declined > 0 {
+                    let how = select_auto(core, &args.project);
+                    let _ = writeln!(stderr, "openmax: declined {declined} approval request{}: {how}", if declined == 1 { "" } else { "s" });
                 }
                 // Stopped short (4: resubmitting continues, unless a completion gate could not start); kept from its work by
                 // the approval setup (3, as an untrusted project is); or any other end, content_filter included (1).
                 let exit_code = match stop_reason.as_str() {
                     "length" | "max_iterations" | "budget_exhausted" | "unverified" => 4,
-                    "stop" | "tool_calls" | "cancelled" if declined.0 > 0 => 3,
+                    "stop" | "tool_calls" | "cancelled" if declined > 0 => 3,
                     "stop" | "tool_calls" | "cancelled" => 0,
                     _ => 1,
                 };
@@ -801,13 +792,6 @@ fn truncate_line(s: &str, max: usize) -> String {
     out
 }
 
-/// The line an operator copies when a headless run declines the content
-/// gate. The path is the whole point of the line, and it is a file the agent
-/// named, so it must survive a paste into a shell unchanged.
-fn approve_hint(source_path: &str, source_sha: &str) -> String {
-    format!("a human must approve this tool's content first: openmax --approve {} ({source_sha})", open_max_core::doctor::shell_quote(Path::new(source_path)))
-}
-
 /// How to allow what a print run in ask declined: `openmax --permissions auto` (a mode only a human
 /// selects) here, and, for a sub-agent held to a stricter mode saved inside the project, on the directory
 /// whose saved choice governs its `project`, which a sub-agent's next worktree is made under.
@@ -994,19 +978,6 @@ mod tests {
         core.send_agent("s", AgentEvent::Done { stop_reason: "stop".to_string() });
         assert_eq!(turn.await, 0);
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A tool file the agent named can carry a space or a shell
-    /// metacharacter; the pasted repair command must name that file, not run
-    /// part of it.
-    #[test]
-    fn the_approve_hint_quotes_the_path_an_operator_pastes() {
-        let hint = super::approve_hint(".openmax/tools/my $(x) tool.toml", "abc123def456");
-        assert!(
-            hint.contains("openmax --approve '.openmax/tools/my $(x) tool.toml'"),
-            "{hint}"
-        );
-        assert!(hint.ends_with("(abc123def456)"), "{hint}");
     }
 
     #[test]

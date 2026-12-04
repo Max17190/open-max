@@ -496,7 +496,7 @@ fn proxy_tool_from_the_spec() {
     let check = openmax(&project, &home).arg("--check").output().unwrap();
     let report = String::from_utf8_lossy(&check.stdout);
     assert!(check.status.success(), "{report}");
-    assert!(report.lines().any(|l| l.starts_with("ok: 1 skill")), "{report}");
+    assert!(report.lines().any(|l| l.starts_with("ok: 1 tool, 1 skill")), "{report}");
     assert!(!report.contains("skills/notes"), "{report}");
     assert!(!report.lines().any(|l| l.starts_with("err")), "{report}");
 

@@ -266,32 +266,6 @@ fn counterexample_recall_format_report_non_ascii_session_id() {
 }
 
 // ============================================================================
-// COUNTEREXAMPLE 4: UTF-8 slice-index panic in ledger::approve_capability
-// ============================================================================
-#[test]
-fn counterexample_ledger_approve_non_ascii_code_sha_does_not_panic() {
-    let dir = temp_dir("ledger-utf8");
-    let data_dir = dir.join("data");
-    let project = dir.join("project");
-    std::fs::create_dir_all(project.join(".openmax/tools")).unwrap();
-    let manifest = project.join(".openmax/tools/demo.toml");
-    let manifest_bytes = "name = \"demo\"\ndescription = \"d\"\ncommand = \"echo\"\n";
-    std::fs::write(&manifest, manifest_bytes).unwrap();
-    let manifest_sha = open_max_core::ledger::sha256_hex(manifest_bytes.as_bytes());
-    // Pass a non-ASCII mismatched code_sha whose UTF-8 char boundary crosses byte 12.
-    let err = open_max_core::ledger::approve_capability(
-        &data_dir,
-        &project,
-        &manifest,
-        &[manifest_sha, "a한글해시값테스트".into()],
-        None,
-    )
-    .unwrap_err();
-    assert!(err.contains("bound file changed"), "err: {err}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-// ============================================================================
 // COUNTEREXAMPLE 5: KV-Prefix Mutation & Persistence Divergence in narrate_approval_policy
 // ============================================================================
 #[tokio::test]

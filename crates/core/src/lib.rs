@@ -12,7 +12,6 @@ pub mod config;
 pub mod doctor;
 pub mod execution;
 pub mod hooks;
-pub mod ledger;
 pub mod memory;
 mod notes;
 pub mod permissions;

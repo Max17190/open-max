@@ -45,17 +45,6 @@ the notes answer, such as "When are deploys frozen?": the model sees the
 `notes` skill's line, reads the skill for the tool list, and calls the `notes`
 tool with `{"tool": "read_note", "arguments": {"name": "deploy"}}`.
 
-In `ask` and `readonly`, an external tool needs a person's approval. Its first
-call in `ask` raises an approval card, or approve it ahead of time:
-
-```sh
-openmax --approve .openmax/tools/notes.toml
-```
-
-That approves the manifest and `scripts/notes_server.sh`, the project file it
-runs, and an edit to either revokes it. A server started from outside the
-project, such as a command on `PATH`, is covered by the manifest alone.
-
 ## Your own server
 
 Change three things, and keep the rest of `notes.toml`:
@@ -94,8 +83,7 @@ binary and the system's own directories on `PATH`, and checks that they copy
 the files, generate exactly the committed `SKILL.md`, print the note, and list
 the tool and the skill. It calls the server through `--mcp-call` (a note's
 bytes come back unchanged, and a missing note, or a name outside `notes/`,
-exits 1 with the server's reason), checks that `openmax --approve` covers
-`scripts/notes_server.sh` with the manifest, and drives a session against a
+exits 1 with the server's reason), and drives a session against a
 scripted model on 127.0.0.1 that reads the skill and calls the proxy tool. It
 asserts that every request's tools array holds the proxy's `{tool, arguments}`
 schema and none of the server's own tools, that the system prompt holds the

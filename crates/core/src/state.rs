@@ -67,15 +67,6 @@ pub struct SessionData {
     pub reported_policy_notices: HashSet<u64>,
     /// Last execution mode narrated to the model, updated only when it changes.
     pub reported_approval_mode: Option<crate::config::ApprovalMode>,
-    /// Ledger approval-event ids this session has already accounted for:
-    /// seeded from the chain at build, then advanced as new events are
-    /// narrated. An approval recorded outside the running session (a human
-    /// at another terminal, #199) reaches it through no other channel - the
-    /// refreeze receipt names file changes, not approvals - so a turn start
-    /// outside auto names any it has not seen. None until the chain was
-    /// first read: auto never consults it, so a session built in auto is
-    /// seeded by its first turn in another mode, which narrates nothing.
-    pub seen_ledger_events: Option<HashSet<u64>>,
     /// Server-reported `prompt_tokens` over the local estimate of the same
     /// request, as last observed on a turn's completion, or the floor a
     /// turn request the provider refused for length proved. The bytes/4

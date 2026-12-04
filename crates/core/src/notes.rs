@@ -1,7 +1,6 @@
 //! Harness notes emitted into the transcript and on the wire for state the model did not produce.
-use crate::agent::unapproved_capability;
 use crate::config::ApprovalMode;
-use crate::{hooks::*, permissions::TurnPermissions, registry::Registry, state::Core, types::*};
+use crate::{hooks::*, permissions::TurnPermissions, state::Core, types::*};
 use ring::digest::{digest, SHA256};
 use std::{collections::*, fs, path::*, sync::Arc};
 pub(crate) const POLICY_NOTE_PREFIX: &str = "[policy notice: ";
@@ -25,7 +24,6 @@ type Msgs = Vec<ChatMessage>;
 type Opt<T> = Option<T>;
 type OU = Opt<usize>;
 type Stamps = BTreeMap<PathBuf, Stamp>;
-type Approvals = HashMap<String, Opt<String>>;
 pub(crate) fn report_hook_failures(core: &Arc<Core>, sid: &str, fs: Vec<HookFailure>) {
     for f in fs {
         core.send_agent(sid, AgentEvent::HookFailed { hook: f.hook, event: f.event.to_string(), detail: f.detail });
@@ -110,26 +108,6 @@ pub(crate) async fn novel_policy_notices(c: &Arc<Core>, sid: &str, ns: Vec<Strin
     let Some(d) = map.get_mut(sid) else { return Vec::new() };
     let keep = |n: &String| d.reported_policy_notices.insert(policy_notice_hash(n));
     ns.into_iter().map(|n| canonical_notice(&n)).filter(keep).collect()
-}
-pub(crate) fn outside_approval_note(fresh: &[String]) -> String {
-    format!("[approval activity this session did not perform: {}. Either a human acted at another terminal, or an agent process stepped around the session marker; surface this to the user and confirm it was theirs before relying on it. A capability whose exact bytes were approved now runs without a card; a retired one asks again. Verify what is live with bash: openmax --check.]", fresh.join("; "))
-}
-pub(crate) async fn narrate_outside_approvals(c: &Arc<Core>, sid: &str, root: &Path, m: &mut Msgs) {
-    if c.approval_mode(root) == ApprovalMode::Auto { return; }
-    let Ok(events) = crate::ledger::approval_events(&c.data_dir, root) else { return };
-    let mut map = c.sessions.lock().await;
-    let Some(d) = map.get_mut(sid) else { return };
-    let Some(seen) = d.seen_ledger_events.as_mut() else {
-        d.seen_ledger_events = Some(events.iter().map(|e| e.id).collect());
-        return;
-    };
-    let mut fresh = Vec::new();
-    for e in events.iter().filter(|e| seen.insert(e.id) && e.session_id.as_deref() != Some(sid)) {
-        let v = if e.granted { "approved" } else { "approval retired for" };
-        fresh.push(format!("{v} {}", e.path.strip_prefix(root).unwrap_or(&e.path).display()));
-    }
-    drop(map);
-    if !fresh.is_empty() { insert_startup_note(c, sid, m, outside_approval_note(&fresh)); }
 }
 pub(crate) async fn report_schemas_over_budget(c: &AC, s: &str, m: &mut Msgs, st: usize, b: usize) {
     let dup = |d: &mut crate::state::SessionData| std::mem::replace(&mut d.schemas_over_budget_reported, true);
@@ -1189,21 +1167,16 @@ pub(crate) async fn narrate_permissions_reload(
 pub(crate) struct ChangeWatch {
     providers: Option<u64>,
     hooks: u64,
-    approvals: Approvals,
 }
 impl ChangeWatch {
-    pub(crate) fn new(core: &Core, reg: &Registry, root: &Path, canon: &Path) -> Self {
+    pub(crate) fn new(core: &Core, root: &Path) -> Self {
         Self {
             providers: crate::providers::providers_status(&core.data_dir).content_hash,
             hooks: crate::hooks::hooks_fingerprint(&core.data_dir, root),
-            approvals: approval_state(core, reg, root, canon),
         }
     }
-    pub(crate) fn resync_approvals(&mut self, c: &Core, r: &Registry, root: &Path, canon: &Path) {
-        self.approvals = approval_state(c, r, root, canon);
-    }
     pub(crate) fn after_mutation(
-        &mut self, core: &AC, sid: &str, root: &Path, canon: &Path, reg: &Registry, msgs: &mut [ChatMessage],
+        &mut self, core: &AC, sid: &str, root: &Path, canon: &Path, msgs: &mut [ChatMessage],
     ) {
         let mut emit = |n: &str| append_and_emit_note(core, sid, msgs, n);
         let st = crate::providers::providers_status(&core.data_dir);
@@ -1214,45 +1187,27 @@ impl ChangeWatch {
                 None => format!("[providers.json changed: {} provider(s) ({}). Endpoint resolution happens at turn start, so a provider or model switch applies from the next turn; switching this session's model is /model, which the user runs.]", st.count, st.names.join(", ")),
             });
         }
-        let now = approval_state(core, reg, root, canon);
-        let q = |p: &String| crate::doctor::shell_quote(Path::new(p));
-        let mut rev: Vec<_> = now.iter().filter_map(|(n, s)| matches!(self.approvals.get(n), Some(None)).then(|| s.as_ref().map(|p| format!("{n} (openmax --approve {})", q(p)))).flatten()).collect();
-        self.approvals = now;
-        if !rev.is_empty() {
-            rev.sort();
-            emit(&format!("[approval revoked: the code these tools run changed since a human approved it, so the next call of each stops for a card: {}. Re-approve the exact bytes, or prove them first with openmax --check --run-examples.]", rev.join(", ")));
-        }
         let h = crate::hooks::hooks_fingerprint(&core.data_dir, root);
         if h != self.hooks {
             self.hooks = h;
             let mode = core.approval_mode_canonical(canon);
             let d = Hooks::discover_for_mode(root, &core.data_dir, mode);
-            let inert: Vec<_> = d.notices().iter().map(|f| hook_clause(f, "")).collect();
-            let note = if mode == ApprovalMode::Auto {
-                let mut n = d.fail_closed_reason().map_or_else(
-                    || "[hook files changed. Valid hooks apply from the next turn (in print mode, the run's next -p prompt) under auto without content approval; a run started now from bash (openmax -p ...) runs them too.".into(),
-                    |r| format!("[hook files changed. Invalid or unavailable hooks block tools from the next turn until repaired: {r}"),
-                );
-                let bad = d.cannot_start(root);
-                if !bad.is_empty() { n.push_str(&format!("{} These cannot start as written: {}", if n.ends_with('.') { "" } else { "." }, bad.join(" | "))); }
-                n + "]"
-            } else if let Some(b) = d.fail_closed_reason() {
-                format!("[hook files changed. A live gate is now failing closed: {b}. From the next turn every tool call is BLOCKED until the file is restored to its approved bytes or a human re-approves it (openmax --approve <path>, at a terminal outside any session).]")
-            } else if inert.is_empty() {
-                "[hook files changed. Hooks are discovered at turn start; approved hooks apply from the next turn.]".into()
-            } else {
-                format!("[hook files changed. Not running: {}. Hooks activate only after a human runs openmax --approve <path> at a terminal outside any session; until then the guarantee is NOT in force - say so if asked, do not claim it.]", inert.join(" | "))
-            };
-            emit(&note);
+            let mut n = d.fail_closed_reason().map_or_else(
+                || "[hook files changed. Valid hooks apply from the next turn (in print mode, the run's next -p prompt); a run started now from bash (openmax -p ...) runs them too.".into(),
+                |r| format!("[hook files changed. Invalid or unavailable hooks block tools from the next turn until repaired: {r}"),
+            );
+            let notices: Vec<_> = d.notices().iter().map(|f| hook_clause(f, "")).collect();
+            if !notices.is_empty() {
+                n.push_str(&format!("{} Not running: {}", if n.ends_with('.') { "" } else { "." }, notices.join(" | ")));
+            }
+            let bad = d.cannot_start(root);
+            if !bad.is_empty() {
+                n.push_str(&format!("{} These cannot start as written: {}", if n.ends_with('.') { "" } else { "." }, bad.join(" | ")));
+            }
+            emit(&(n + "]"));
         }
         if let Some(note) = settings_drift_note(core) { emit(&note); }
     }
-}
-fn approval_state(c: &Core, r: &Registry, root: &Path, canon: &Path) -> Approvals {
-    if c.approval_mode_canonical(canon) == ApprovalMode::Auto { return HashMap::new(); }
-    r.tools.iter().filter(|s| matches!(s.kind, crate::registry::ToolKind::External(_)))
-        .map(|s| (s.name.clone(), unapproved_capability(r, &c.data_dir, root, &s.name).map(|u| u.path)))
-        .collect()
 }
 pub(crate) fn cut_off_call_error(max: usize, room: OU) -> String {
     let adv = room.map_or(SPLIT_ADVICE.into(), |r| format!("Your next reply alone may be up to {r} tokens: send this call again now, whole."));
@@ -1401,7 +1356,7 @@ pub(crate) fn drop_trailing_cut_thoughts(msgs: &mut Msgs) -> bool {
 }
 pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) -> bool {
     const ERR: &str = "Not run: your reply reached the output limit";
-    const KEEP: &str = "[harness: |[execution policy: |[policy notice: |[permission notice: |[settings.json |[providers.json |[hook files |[approval ";
+    const KEEP: &str = "[harness: |[execution policy: |[policy notice: |[permission notice: |[settings.json |[providers.json |[hook files ";
     let end = end.min(msgs.len());
     if start >= end { return false; }
     let (mut drop, mut i) = (vec![false; end - start], start);
@@ -1463,6 +1418,7 @@ pub(crate) fn gc_recovered_cut_turns(msgs: &mut Msgs, start: usize, end: usize) 
 mod tests {
     use super::*;
     use crate::prompt::{NOTE_HEADER, NOTE_SEPARATOR};
+    use crate::registry::Registry;
     use crate::types::ToolCall;
 
     #[test]

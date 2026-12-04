@@ -568,36 +568,7 @@ impl Registry {
             }
             Some(ToolKind::External(tool)) => {
                 let noted = &self.background.noted;
-                spawn_external(name, &tool, args, data_dir, root, caps, cancel, None, noted).await
-            }
-            None => self.unknown_tool_error(name, root),
-        }
-    }
-
-    /// Probe one EXTERNAL tool inside an OS sandbox (no network, writes
-    /// confined to `scratch`, scrubbed env): the pre-approval iteration path
-    /// for `--run-examples` on tools no human has blessed yet. Only external
-    /// tools are probeable; built-ins have no unapproved state.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn execute_example_sandboxed(
-        &self,
-        name: &str,
-        args: &Value,
-        data_dir: &Path,
-        root: &Path,
-        caps: tools::OutputCaps,
-        cancel: Arc<CancelToken>,
-        scratch: &Path,
-    ) -> ToolOutcome {
-        match self.get(name).map(|s| s.kind.clone()) {
-            Some(ToolKind::External(tool)) => {
-                let sandbox = execution::SandboxPolicy { rw_scratch: scratch.to_path_buf() };
-                let noted = &self.background.noted;
-                spawn_external(name, &tool, args, data_dir, root, caps, cancel, Some(sandbox), noted)
-                    .await
-            }
-            Some(ToolKind::Builtin) => {
-                ToolOutcome::err(format!("'{name}' is a built-in; probes are for external tools"))
+                spawn_external(name, &tool, args, data_dir, root, caps, cancel, noted).await
             }
             None => self.unknown_tool_error(name, root),
         }
@@ -986,9 +957,7 @@ struct ExampleFile {
 
 /// Global then project tool dirs; later dirs win on name collision.
 /// Global then project tool dirs. The global one is derived from the session's
-/// own `data_dir`, not from `$HOME`: approvals, sessions and trust all live in
-/// `data_dir`, so discovering capabilities from somewhere else means a tool can
-/// be found in one place and its approval recorded in another.
+/// own `data_dir`, not from `$HOME`: sessions and trust all live in `data_dir`.
 pub(crate) fn external_tool_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
     [
         data_dir.join("tools"),
@@ -1022,15 +991,12 @@ pub(crate) fn parse_tool_file_from_text_for_tests(text: &str) -> Result<ToolSpec
     parse_tool_source(Path::new("test.toml"), text)
 }
 
-/// Errors are ignored by discovery and surfaced verbatim by `openmax --check`.
-pub(crate) fn parse_tool_file(path: &Path) -> Result<ToolSpec, String> {
+#[cfg(test)]
+fn parse_tool_file(path: &Path) -> Result<ToolSpec, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     parse_tool_source(path, &text)
 }
 
-/// The same parse from bytes a caller already read (and hashed), so what an
-/// approval records about a manifest cannot come from a different generation
-/// of the file than the hash it blesses.
 /// The `description` exactly as the manifest wrote it, before the schema cap
 /// clamps it, normalized the way the parse normalizes it. `openmax --check`
 /// reads it from the same bytes the parse used, so a report can say the
@@ -1044,7 +1010,7 @@ pub(crate) fn raw_description(text: &str) -> Option<String> {
 }
 
 pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, String> {
-    let source_sha256 = crate::ledger::sha256_hex(text.as_bytes());
+    let source_sha256 = crate::text::sha256_hex(text.as_bytes());
     let file: ExternalToolFile =
         toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "tools"))?;
     let name = file.name.trim().to_string();
@@ -1278,15 +1244,13 @@ async fn spawn_external(
     root: &Path,
     caps: tools::OutputCaps,
     cancel: Arc<CancelToken>,
-    sandbox: Option<execution::SandboxPolicy>,
     background_noted: &AtomicBool,
 ) -> ToolOutcome {
     // With image_input on, the tool gets a fresh folder for images that go
-    // back with its result. A probe run (sandboxed) never sees images. The
-    // folder is created here or not used, so one a killed run left behind
-    // under the same name is never taken as this call's.
+    // back with its result. The folder is created here or not used, so one a
+    // killed run left behind under the same name is never taken as this call's.
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let image_dir = (caps.images && sandbox.is_none())
+    let image_dir = caps.images
         .then(|| {
             let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -1307,7 +1271,6 @@ async fn spawn_external(
             spill_bytes_per_stream: 16 * 1024 * 1024,
             redraws: false,
         },
-        sandbox,
         env_allowlist: Some(tool.env.clone()),
         self_link: false,
         env: image_dir.iter().map(|dir| (tools::IMAGE_DIR_ENV.into(), dir.clone().into_os_string())).collect(),
@@ -1322,9 +1285,6 @@ async fn spawn_external(
         Err(ProcessError::Wait(e)) => {
             ToolOutcome::err(format!("external tool '{name}' failed: {e}"))
         }
-        // Only sandboxed probe runs can see this; session-path calls pass
-        // sandbox: None. The caller (doctor.rs) words the refusal.
-        Err(e @ ProcessError::SandboxUnavailable(_)) => ToolOutcome::err(e.to_string()),
         Ok(output) => match &output.termination {
             Termination::Cancelled => ToolOutcome::from_killed_process(
                 format!("external tool '{name}' cancelled by user"),
