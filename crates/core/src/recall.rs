@@ -210,12 +210,11 @@ fn bounded_jsonl<T: serde::de::DeserializeOwned>(path: &Path, io_budget: usize) 
     (values, tail_cut)
 }
 fn message_recall_text(m: &crate::types::ChatMessage) -> Option<String> {
-    let clip = |s: &str, n| if s.len() <= n { s.into() } else { format!("{}…", &s[..floor_char_boundary(s, n)]) };
     let mut ps = Vec::new();
     if let Some(s) = m.content.as_deref().filter(|s| !s.trim().is_empty()) { ps.push(s.into()); }
-    for c in m.tool_calls.iter().flatten() { ps.push(format!("[call {}] {}", c.function.name, clip(&c.function.arguments, 512))); }
+    for c in m.tool_calls.iter().flatten() { ps.push(format!("[call {}] {}", c.function.name, c.function.arguments)); }
     let th = m.reasoning_content.as_deref().or(m.reasoning.as_deref()).map(str::trim);
-    if let Some(t) = th.filter(|s| !s.is_empty()) { ps.push(format!("[thought] {}", clip(t, 2_048))); }
+    if let Some(t) = th.filter(|s| !s.is_empty()) { ps.push(format!("[thought] {t}")); }
     (!ps.is_empty()).then(|| ps.join("\n"))
 }
 struct Collected { chunks: Vec<Chunk>, scanned: usize, skipped: usize, partial: usize, unreadable: usize, bytes: usize }
@@ -672,17 +671,17 @@ mod tests {
                 kind: "function".into(),
                 function: crate::types::ToolCallFunction {
                     name: "edit_file".into(),
-                    arguments: r#"{"path":"src/auth_expiry.rs","old_string":"clock_skew_ms","new_string":"clock_skew_secs"}"#.into(),
+                    arguments: format!("{{\"pad\":\"{}\",\"path\":\"src/auth_expiry.rs\",\"old_string\":\"clock_skew_ms\",\"new_string\":\"clock_skew_secs\"}}", "x".repeat(700)),
                 },
                 extra_content: None,
             }]),
         );
-        tc_msg.reasoning_content = Some("Root cause confirmed: monotonic_drift_guard overflowed in epoch 1".into());
+        tc_msg.reasoning_content = Some(format!("{} Root cause confirmed: monotonic_drift_guard overflowed in epoch 1", "r ".repeat(1_500)));
         sessions::append_archive(&env.core, &sid, &[tc_msg]);
 
         let by_call = recall(&env.core, &env.project, "clock_skew_ms").unwrap();
-        assert!(by_call.hits.iter().any(|h| h.kind == "archive" && h.excerpt.contains("[call edit_file]") && h.excerpt.contains("src/auth_expiry.rs")), "{:?}", by_call.hits);
+        assert!(by_call.hits.iter().any(|h| h.kind == "archive" && h.excerpt.contains("clock_skew_ms")), "{:?}", by_call.hits);
         let by_thought = recall(&env.core, &env.project, "monotonic_drift_guard").unwrap();
-        assert!(by_thought.hits.iter().any(|h| h.kind == "archive" && h.excerpt.contains("[thought]") && h.excerpt.contains("monotonic_drift_guard")), "{:?}", by_thought.hits);
+        assert!(by_thought.hits.iter().any(|h| h.kind == "archive" && h.excerpt.contains("monotonic_drift_guard")), "{:?}", by_thought.hits);
     }
 }

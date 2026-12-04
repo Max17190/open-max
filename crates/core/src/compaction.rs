@@ -225,6 +225,8 @@ pub(crate) async fn summarize_compaction_with(c: &Ctx<'_>, s: &[Msg], f: &mut bo
         None => (None, notes_messages(c.client, s)),
     };
     if let Some(last) = msgs.last_mut().and_then(|m| m.content.as_mut()) {
+        let cap = [MAX_SUMMARY_BYTES, MAX_EPOCH_SUMMARY_BYTES][usize::from(extra.is_some())];
+        let _ = write!(last, "\nByte cap: keep the handoff under {cap} bytes.");
         if let Some(h) = extra.filter(|h| !h.is_empty()) { let _ = write!(last, "\n{h}"); }
         if s.iter().any(is_milestone_message) {
             last.push_str("\nA prior [epoch milestone] appears above and will be archived: merge everything from it that still holds with new progress into ONE complete self-contained handoff.");

@@ -81,7 +81,9 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     };
     let (mut tools_found, mut tool_meta, mut tool_clamps) = (Vec::<Entry>::new(), Vec::new(), Vec::new());
     for dir in registry::external_tool_dirs(data_dir, project_root) {
-        for path in sorted_dir_entries(&dir).into_iter().filter(|p| p.is_file() && registry::is_tool_manifest(p)) {
+        let mut paths: Vec<_> = sorted_dir_entries(&dir).into_iter().filter(|p| p.is_file() && registry::is_tool_manifest(p)).collect();
+        paths.sort_by_key(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"));
+        for path in paths {
             let mut id = None;
             let status = match read_and_parse(&path, registry::parse_tool_source) {
                 Ok((_, s)) if tools::TOOL_NAMES.contains(&s.name.as_str()) => {
@@ -994,5 +996,9 @@ mod tests {
         assert!(msgs.iter().any(|m| m.contains("Ok(\"2 rules\")")), "must report true 2 rules, not 3: {msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("no tool named '*'") && m.contains("this hook never runs")), "wildcard in hook must warn: {msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("timeout_secs = 9999")), "clamped timeout in json tool must warn: {msgs:?}");
+        write(root.join(".openmax/tools/a.toml"), "name = \"same\"\ndescription = \"toml\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo t\"]\n");
+        write(root.join(".openmax/tools/z.json"), r#"{"name":"same","description":"json","command":"/bin/sh","args":["-c","echo j"]}"#);
+        let fs2 = check(root.path(), data.path());
+        assert!(fs2.iter().any(|f| f.path.ends_with("z.json") && matches!(&f.status, Status::Warn(w) if w.contains("a.toml"))), "{fs2:?}");
     }
 }
