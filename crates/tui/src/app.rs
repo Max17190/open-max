@@ -453,6 +453,7 @@ pub struct App {
     start_seq: u64,
     starts_in_flight: usize,
     deleted_while_starting: Vec<String>,
+    parked_releases: Vec<(String, bool)>,
     should_quit: bool,
     dirty: Dirty,
     tail: TailState,
@@ -783,6 +784,7 @@ impl App {
             start_seq: 0,
             starts_in_flight: 0,
             deleted_while_starting: Vec::new(),
+            parked_releases: Vec::new(),
             should_quit: false,
             dirty: Dirty::all(),
             tail: TailState::default(),
@@ -2175,6 +2177,11 @@ impl App {
                 self.release_abandoned(id, discard);
             }
         }
+        if self.aux.starting.is_none() {
+            for (id, discard) in std::mem::take(&mut self.parked_releases) {
+                self.release_abandoned(id, discard);
+            }
+        }
     }
 
     /// Lands a turn start. Events of its session wait in `early_events`
@@ -2242,6 +2249,10 @@ impl App {
     fn release_abandoned(&mut self, id: String, discard: bool) {
         if self.session_id.as_deref() == Some(id.as_str()) {
             return;
+        }
+        if self.aux.starting.is_some() {
+            // That start may hold the session owners while it waits on the store's lock in attach.
+            return self.parked_releases.push((id, discard));
         }
         if sessions::detach(&self.core, &id).is_err() {
             // The session map is busy: try again once it is free, not as a refusal the user would retry.

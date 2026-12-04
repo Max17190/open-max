@@ -1010,3 +1010,53 @@ async fn deleting_the_session_a_start_created_keeps_the_app_out_of_it() {
     assert!(left.iter().all(|f| f == "index.json" || f == "index.lock"), "{left:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Esc while a later turn's start is in flight ends as a cancel right after
+/// the start: the turn is cancelled, the transcript says so, and the prompt
+/// queued meanwhile returns to the composer.
+#[tokio::test]
+async fn esc_while_a_later_turn_starts_cancels_it() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-esc-later");
+    answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let id = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &id).await;
+    app.handle_submit("second".into()).await.unwrap();
+    app.handle_submit("queued".into()).await.unwrap();
+    press(&mut app, key(KeyCode::Esc)).await;
+    app.settle_starts().await;
+    until_done(&mut app, &mut rx, &id).await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && text.contains("## user\n\nsecond\n") && text.ends_with("> • cancelled\n\n> • queued input returned to the composer\n"), "{text}");
+    assert!(app.queued.is_empty() && app.composer.text() == "queued");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// /new and a first prompt in the new session while a later turn's start in
+/// the old one waits on the store's lock: both starts land, the new session's
+/// turn runs, and the old session's turn is cancelled and its session released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_abandoned_while_another_is_in_flight_releases_its_session() {
+    let (mut app, dir, mut rx) = live_app("openmax-start-two");
+    answering_endpoint(&app);
+    sub(&mut app, "first").await;
+    let old = app.session_id.clone().unwrap();
+    until_done(&mut app, &mut rx, &old).await;
+    let store = hold_store(&dir);
+    app.handle_submit("second".into()).await.unwrap();
+    app.handle_submit("/new".into()).await.unwrap();
+    app.handle_submit("fresh".into()).await.unwrap();
+    assert!(app.running && app.session_id.is_none() && app.starts_in_flight == 2);
+    drop(store);
+    app.settle_starts().await;
+    let new = app.session_id.clone().expect("the new session's start lands");
+    assert_ne!(new, old);
+    until_done(&mut app, &mut rx, &new).await;
+    let text = app.transcript.export_text();
+    assert!(!app.running && text.contains("## user\n\nfresh\n") && text.ends_with("## assistant\n\ndone\n"), "{text}");
+    until_stopped(&app, &old).await;
+    assert!(app.parked_releases.is_empty() && app.starts_in_flight == 0);
+    let (other, _orx) = open_max_core::state::Core::new(dir.clone()).unwrap();
+    sessions::attach(&other, &old).expect("the abandoned session is released");
+    let _ = std::fs::remove_dir_all(dir);
+}
