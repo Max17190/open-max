@@ -66,6 +66,7 @@ pub struct ProviderModel {
     pub prices: Option<Prices>,
 }
 pub(crate) const DEFAULT_CACHE_RATIO: f64 = 10.0;
+pub(crate) const DEFAULT_OUTPUT_CACHE_RATIO: f64 = 40.0;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Prices {
     pub input: f64,
@@ -87,6 +88,9 @@ impl Prices {
     pub(crate) fn new_input(&self) -> f64 { self.cache_write.unwrap_or(self.input) }
     pub(crate) fn cache_ratio(&self) -> f64 {
         if self.is_valid() { (self.new_input() / self.cached_input).max(1.0) } else { DEFAULT_CACHE_RATIO }
+    }
+    pub(crate) fn output_cache_ratio(&self) -> f64 {
+        if self.is_valid() { (self.output / self.cached_input.max(1e-9)).clamp(1.0, 200.0) } else { DEFAULT_OUTPUT_CACHE_RATIO }
     }
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -2219,6 +2223,16 @@ mod tests {
             }
         );
         assert!((prices.cache_ratio() - 11.25).abs() < 1e-9);
+        assert!((prices.output_cache_ratio() - 25.0).abs() < 1e-9);
+        let clamped_hi = Prices {
+            input: 1.0,
+            cached_input: 0.01,
+            output: 50.0,
+            cache_write: None,
+            long_above: None,
+            long_multiplier: None,
+        };
+        assert!((clamped_hi.output_cache_ratio() - 200.0).abs() < 1e-9);
         let undeclared = resolve_endpoint(
             &Settings {
                 provider: Some("p".into()),
@@ -2238,6 +2252,7 @@ mod tests {
             long_multiplier: None,
         };
         assert!((invalid.cache_ratio() - DEFAULT_CACHE_RATIO).abs() < 1e-9);
+        assert!((invalid.output_cache_ratio() - DEFAULT_OUTPUT_CACHE_RATIO).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
     }
 

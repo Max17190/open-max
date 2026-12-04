@@ -16,6 +16,7 @@ pub(crate) const BASH_LOOP_BLOCK_NOTE: &str = "[harness: blocked repeated bash c
 pub(crate) const MICRO_STEP_NOTE: &str = "[harness: 3+ single-call inspection turns in a row. Batch parallel reads/searches (or read_file files[]) and chain bash checks in one turn.]";
 pub(crate) const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
 pub(crate) const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
+pub(crate) const SINGLE_EDIT_BATCH_NOTE: &str = "[harness: 3+ consecutive single-file edit_file calls. Batch multi-file edits with edit_file.files[] and pass verify=\"<cmd>\" to check in the same turn.]";
 pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
@@ -233,13 +234,13 @@ fn has_ext(p: &Path, exts: &str) -> bool {
     exts.split('|').any(|x| e.eq_ignore_ascii_case(x))
 }
 fn is_ephemeral_ext(p: &Path) -> bool {
-    has_ext(p, "pyc|pyo|log|out|pid|lock|tmp|whl|gcda")
+    has_ext(p, "pyc|pyo|log|out|pid|lock|tmp|whl|gcda|gcov")
 }
 pub(crate) fn is_bin_ext(p: &Path) -> bool {
     has_ext(p, "png|jpg|jpeg|gif|webp|bmp|ico|pdf|zip|tar|gz|tgz|bz2|xz|7z|so|dylib|dll|exe|o|a|wasm|bin|db|sqlite|sqlite3|parquet|npy|npz|pt|pth|onnx|h5|hdf5|pkl|pickle|woff|woff2|ttf|otf|mp3|mp4|wav")
 }
 fn is_artifact_path(p: &Path) -> bool {
-    const EXTS: &str = "npy|npz|pt|pth|onnx|bin|dat|csv|tsv|parquet|png|jpg|jpeg|gif|webp|bmp|ppm|pgm|pbm|pdf|txt|log|out|o|a|so|dylib|dll|pyc|pyo|gcda|gcno|h5|hdf5|pkl|pickle|wav|mp3|mp4|fasta|comp";
+    const EXTS: &str = "npy|npz|pt|pth|onnx|bin|dat|csv|tsv|parquet|png|jpg|jpeg|gif|webp|bmp|ppm|pgm|pbm|pdf|txt|log|out|o|a|so|dylib|dll|pyc|pyo|gcda|gcno|gcov|h5|hdf5|pkl|pickle|wav|mp3|mp4|fasta|comp";
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let man = n.eq_ignore_ascii_case("cmakelists.txt") || n.starts_with("requirements") || n.starts_with("constraints");
     !man && (has_ext(p, EXTS) || p.components().any(|c| c.as_os_str() == "__pycache__"))
@@ -600,9 +601,28 @@ fn read_slice_target(args: &serde_json::Value) -> Opt<String> {
 pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed";
     const KWS: &str = "cd|set|shopt|export|unset|local|readonly|if|elif|else|then|fi|for|while|until|do|done|case|esac";
+    const SETUP: &str = "chmod|mkdir|rm|touch|ln";
     let triv = crate::compaction::is_trivial_inspect_bash;
-    let ex0 = |w, a: Opt<&str>| w == "exit" && a.is_some_and(|x| x.trim_end_matches([')', '}']) == "0");
+    fn ex0(w: &str, a: Opt<&str>) -> bool {
+        w == "exit" && a.is_some_and(|x| x.trim_end_matches([')', '}']) == "0")
+    }
     let segs = split_shell_segments(cmd);
+    let real_gate = |raw: &str| {
+        let c = raw.trim().trim_matches(['(', '{', ')', '}', ' ', '\t']);
+        let (w, a) = cmd_head(c);
+        !w.is_empty() && !w.starts_with('#') && !KWS.split('|').any(|k| k == w)
+            && !SETUP.split('|').any(|k| k == w) && !matches!(w, "true" | ":") && !ex0(w, a) && !triv(c)
+    };
+    let and_gated = |from: usize| {
+        let mut j = from;
+        while j < segs.len() && segs[j].1 == ShellOp::Pipe { j += 1; }
+        if segs.get(j).is_none_or(|(_, o)| *o != ShellOp::And) { return false; }
+        for &(s, o) in &segs[j + 1..] {
+            if real_gate(s) { return true; }
+            if !matches!(o, ShellOp::And | ShellOp::Pipe) { break; }
+        }
+        false
+    };
     let (mut pf, mut ee, mut work, mut semi, mut saved_rc) = (false, false, false, false, None::<&str>);
     for (idx, &(raw, op)) in segs.iter().enumerate() {
         let seg = raw.trim();
@@ -622,7 +642,7 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
                 }));
                 if semi && exit_rc { (semi, saved_rc, work) = (false, None, false); }
                 else if semi && !(saved_rc.is_some() && triv(core)) { return true; }
-                else if !semi { work |= !triv(core); }
+                else if !semi { work |= !triv(core) && !SETUP.split('|').any(|k| k == w); }
             }
         }
         match op {
@@ -631,7 +651,7 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
                 let (up, _) = cmd_head(seg);
                 if seg.contains('<') || !matches!(up, "echo" | "printf") {
                     let down = segs[idx + 1..].iter().find(|(s, _)| !s.trim().is_empty()).map_or("", |(s, _)| cmd_head(s).0);
-                    if discards_stderr(seg) || SINKS.split('|').any(|k| k == down) { return true; }
+                    if (discards_stderr(seg) || SINKS.split('|').any(|k| k == down)) && !and_gated(idx) { return true; }
                 }
             }
             ShellOp::Semi | ShellOp::Newline if !ee && work => semi = true,
@@ -720,6 +740,9 @@ pub(crate) struct ClosingState {
     slice_next: usize,
     pub(crate) cmd_streak: Opt<(String, String, u8)>,
     cmd_streak_next: usize,
+    insp_streak: u8,
+    single_edit_streak: u8,
+    single_edit_next: usize,
     post_verify_ro: u8,
     converge_nudged: Opt<u32>,
     round_mutated: bool,
@@ -807,11 +830,23 @@ impl<'a> ClosingCheck<'a> {
         });
         let (pr, rc) = (self.project_root, &self.root_canon);
         let slice = raw.map(|r| normalize_rel(pr, &r).or_else(|| normalize_rel(rc, &r)).unwrap_or_else(|| r.trim_start_matches("./").into()));
+        const INSP_BINS: &str = "sed|cat|head|tail|ls|find|rg|grep|nm|objdump|strings|file|readelf|wc|stat|which";
         let skip = |w: &str| w.is_empty() || matches!(w, "cd" | "export" | "set" | "unset" | "sleep");
         let bcmd = (!mut_flag && calls.len() == 1 && calls[0].function.name == "bash").then(|| cmd(&arg(&calls[0])));
-        let bhd = bcmd.as_deref().and_then(|c| split_shell_segments(c).into_iter().find_map(|(x, _)| { let w = cmd_head(x).0; (!skip(w)).then(|| (w.to_owned(), c.trim().to_owned())) }));
+        let bhd = bcmd.as_deref().map(str::trim).filter(|c| c.len() <= 180 && !c.contains('\n') && !c.contains("<<")).and_then(|c| {
+            let mut hs = split_shell_segments(c).into_iter().filter_map(|(x, _)| { let w = cmd_head(x).0; (!skip(w)).then_some(w) });
+            let first = hs.next()?;
+            hs.next().is_none().then(|| (first.to_owned(), c.to_owned()))
+        });
+        let insp_step = bhd.as_ref().is_some_and(|(h, c)| !c.contains("&&") && !c.contains(';') && INSP_BINS.split('|').any(|b| b == h));
+        let single_edit = calls.len() == 1 && calls[0].function.name == "edit_file" && {
+            let a = arg(&calls[0]);
+            a.get("files").is_none() && crate::tools::verify_command(&a).is_none()
+        };
         let s = &mut self.st;
         s.single_ro_streak = u8::from(micro) * s.single_ro_streak.saturating_add(1);
+        s.insp_streak = u8::from(insp_step) * s.insp_streak.saturating_add(1);
+        s.single_edit_streak = u8::from(single_edit) * s.single_edit_streak.saturating_add(1);
         match (slice, &mut s.slice_target) {
             (Some(p), Some((prev, n))) if *prev == p => *n = n.saturating_add(1),
             (Some(p), slot) => *slot = Some((p, 1)),
@@ -844,21 +879,30 @@ impl<'a> ClosingCheck<'a> {
         }
         let (r, s) = (self.st.executed_rounds, &mut self.st);
         if s.post_verify_ro >= 6 && s.converge_nudged != Some(s.edit_cycle) {
-            (s.converge_nudged, s.post_verify_ro, s.single_ro_streak) = (Some(s.edit_cycle), 0, 0);
+            (s.converge_nudged, s.post_verify_ro, s.single_ro_streak, s.insp_streak) = (Some(s.edit_cycle), 0, 0, 0);
             return Some(CLEAN_PASS_CONVERGE_NOTE.into());
         }
         if s.slice_target.as_ref().is_some_and(|(_, n)| *n >= 3) && r >= s.slice_next {
-            (s.slice_target, s.slice_next, s.single_ro_streak) = (None, r + 5, 0);
+            (s.slice_target, s.slice_next, s.single_ro_streak, s.insp_streak) = (None, r + 5, 0, 0);
             s.single_ro_next = s.single_ro_next.max(r + 5);
             return Some(SLICE_SPIN_NOTE.into());
         }
         if r >= s.cmd_streak_next && s.cmd_streak.as_ref().is_some_and(|(_, _, n)| *n >= 5) {
             let (h, _, n) = s.cmd_streak.take().unwrap();
-            (s.cmd_streak_next, s.single_ro_streak) = (r + 6, 0);
+            (s.cmd_streak_next, s.single_ro_streak, s.insp_streak) = (r + 6, 0, 0);
             return Some(format!("[harness: {n} consecutive single-command `{h}` calls. Batch or script the full inspection/check in one shell command instead of stepping one call per turn.]"));
         }
+        if r >= s.cmd_streak_next && s.insp_streak >= 4 {
+            let n = s.insp_streak;
+            (s.cmd_streak_next, s.insp_streak, s.single_ro_streak, s.cmd_streak) = (r + 6, 0, 0, None);
+            return Some(format!("[harness: {n} consecutive single-command bash inspection calls. Batch or script the full inspection in one shell command instead of stepping one call per turn.]"));
+        }
+        if r >= s.single_edit_next && s.single_edit_streak >= 3 {
+            (s.single_edit_streak, s.single_edit_next) = (0, r + 8);
+            return Some(SINGLE_EDIT_BATCH_NOTE.into());
+        }
         if s.single_ro_streak >= 3 && r >= s.single_ro_next {
-            (s.single_ro_streak, s.single_ro_next) = (0, r + 6);
+            (s.single_ro_streak, s.single_ro_next, s.insp_streak) = (0, r + 6, 0);
             return Some(MICRO_STEP_NOTE.into());
         }
         None
@@ -871,6 +915,14 @@ impl<'a> ClosingCheck<'a> {
             c == b'&' && !matches!(b.get(i.wrapping_sub(1)), Some(b'&' | b'>' | b'<')) && !matches!(b.get(i + 1), Some(b'&' | b'>'))
         });
         let may = amp || "setsid|nohup|daemon".split('|').any(|k| cmd.contains(k));
+        let safe_ro = !may
+            && crate::compaction::is_trivial_inspect_bash(&cmd)
+            && !cmd.split_whitespace().any(|w| {
+                matches!(w.rsplit('/').next(), Some("sed" | "less" | "more"))
+                    || (cmd.contains("git") && w.starts_with("-c"))
+            });
+        let rep = self.st.bash_repeat.is_some_and(|((p, _, _), n, _)| n >= 2 && ws_digest(&cmd, true) == p);
+        if safe_ro && !rep { return None; }
         let files = snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated);
         Some(BashSnapshot { files, before_pids: may.then(proc_watch::pids) })
     }
@@ -3681,5 +3733,145 @@ mod tests {
         ];
         assert!(drop_trailing_cut_thoughts(&mut msgs), "consecutive evicted cut note must be replaced");
         assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn apex_v7_gcov_masked_verify_cmd_streak_insp_chain_and_single_edit_batch() {
+        // 1. `.gcov` is ephemeral and artifact: running `gcov` never re-triggers UNVERIFIED_EDIT_NOTE.
+        assert!(is_ephemeral_ext(Path::new("main.c.gcov")));
+        assert!(is_meta("build/main.c.gcov"));
+        assert!(is_artifact_path(Path::new("main.c.gcov")));
+        let dir = temp_ws("v7-notes");
+        fs::write(dir.join("main.c"), "int main() { return 0; }\n").unwrap();
+        let mut cc = ClosingCheck::new(&dir);
+        fs::write(dir.join("main.c"), "int main() { return 1; }\n").unwrap();
+        cc.record("edit_file", &serde_json::json!({"path": "main.c"}), true, true, "ok", None);
+        let pre_test = cc.before_bash("bash", &serde_json::json!({"command": "pytest -q"}));
+        cc.record("bash", &serde_json::json!({"command": "pytest -q"}), true, true, "1 passed", pre_test);
+        assert!(!cc.is_dirty());
+        let pre_gcov = cc.before_bash("bash", &serde_json::json!({"command": "gcov main.c"}));
+        fs::write(dir.join("main.c.gcov"), "1: int main()\n").unwrap();
+        cc.record("bash", &serde_json::json!({"command": "gcov main.c"}), true, true, "Lines executed:100%", pre_gcov);
+        assert!(!cc.is_dirty(), "creating .gcov coverage output must not re-dirty verified state");
+
+        // 2. `is_masked_verify_cmd`: pure setup prefixes + piped step followed by `&& real_verify` are clean,
+        //    while genuine exit-code masking remains caught.
+        for clean in [
+            "chmod +x serve.sh\npip install -e .",
+            "mkdir -p build; cmake --build build",
+            "rm -f old.log\npytest -q",
+            "touch .stamp; cargo test",
+            "ln -sf a b\npytest -q",
+            "make | tail -25 && pytest -q",
+            "pip install -e . | tail -25 && python3 test.py",
+            "chmod +x run.sh\n./run.sh | tail -25 && pytest -q",
+            "make | tee build.log | tail -25 && ctest --output-on-failure",
+            "make | tail -25 && echo ok && pytest -q",
+        ] {
+            assert!(!is_masked_verify_cmd(clean), "expected clean: {clean}");
+        }
+        for masked in [
+            "cargo check\ncargo test",
+            "pytest; echo done",
+            "pytest\nrm -f tmp.log",
+            "chmod +x run.sh\n./run.sh\necho done",
+            "pytest | tail -1",
+            "set +o pipefail; pytest | tail -1",
+            "pytest | tail -25 && echo ok",
+            "pytest | tail -25 && true",
+            "pytest | tail -25 && exit 0",
+            "pytest | tail -25 && chmod +x foo",
+            "make | tail -25 && pytest | tail -1",
+            "make | tail -25 && pytest; echo done",
+            "make | tail -25; pytest -q",
+        ] {
+            assert!(is_masked_verify_cmd(masked), "expected masked: {masked}");
+        }
+
+        // 3. `cmd_streak` ignores multi-line heredocs, chained commands, and >180B scripts.
+        let mk_tc = |name: &str, args: serde_json::Value| crate::types::ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: crate::types::ToolCallFunction { name: name.into(), arguments: args.to_string() },
+            extra_content: None,
+        };
+        let mut sc = ClosingCheck::new(&dir);
+        for i in 1..=6 {
+            let heredoc = format!("python3 - <<'EOF'\nprint({i})\nEOF");
+            sc.end_round(true);
+            sc.observe_round(&[mk_tc("bash", serde_json::json!({"command": heredoc}))]);
+            assert!(sc.st.cmd_streak.is_none(), "heredoc must not populate cmd_streak");
+            assert!(sc.take_loop_hint().is_none(), "heredoc must never trigger single-command hint");
+        }
+        for i in 1..=6 {
+            let chained = format!("python3 a_{i}.py && python3 b_{i}.py");
+            sc.end_round(true);
+            sc.observe_round(&[mk_tc("bash", serde_json::json!({"command": chained}))]);
+            assert!(sc.st.cmd_streak.is_none(), "chained bash must not populate cmd_streak");
+            assert!(sc.take_loop_hint().is_none());
+        }
+        for i in 1..=6 {
+            let long_cmd = format!("python3 -c 'print({i}, \"{}\")'", "x".repeat(180));
+            sc.end_round(true);
+            sc.observe_round(&[mk_tc("bash", serde_json::json!({"command": long_cmd}))]);
+            assert!(sc.st.cmd_streak.is_none(), ">180B bash must not populate cmd_streak");
+            assert!(sc.take_loop_hint().is_none());
+        }
+
+        // 4. Generalized 4-turn short inspection chain (mixed binaries like ls -> grep -> objdump -> strings).
+        let mut ic = ClosingCheck::new(&dir);
+        let insp_seq = [
+            "ls -la",
+            "grep main main.c",
+            "objdump -d app",
+            "strings app",
+            "nm app",
+        ];
+        for (idx, cmd) in insp_seq.iter().enumerate() {
+            ic.end_round(true);
+            ic.observe_round(&[mk_tc("bash", serde_json::json!({"command": cmd}))]);
+            let h = ic.take_loop_hint();
+            if idx == 3 {
+                assert!(
+                    h.as_deref().is_some_and(|s| s.contains("4 consecutive single-command bash inspection calls")),
+                    "expected 4-turn inspection batch nudge: {h:?}"
+                );
+            } else {
+                assert!(h.is_none(), "unexpected hint at insp #{idx}: {h:?}");
+            }
+        }
+
+        // 5. 3 consecutive single-file `edit_file` calls without `files[]` or `verify` fire batch nudge (cooldown 8);
+        //    passing `files[]` or `verify` resets the streak.
+        let mut ec = ClosingCheck::new(&dir);
+        for i in 1..=5 {
+            ec.end_round(true);
+            ec.observe_round(&[mk_tc("edit_file", serde_json::json!({"path": format!("f{i}.rs")}))]);
+            let h = ec.take_loop_hint();
+            if i == 3 {
+                assert_eq!(h.as_deref(), Some(SINGLE_EDIT_BATCH_NOTE));
+            } else {
+                assert!(h.is_none(), "unexpected edit hint at #{i}: {h:?}");
+            }
+        }
+        let mut ec2 = ClosingCheck::new(&dir);
+        for i in 1..=4 {
+            ec2.end_round(true);
+            let args = if i == 3 {
+                serde_json::json!({"files": [{"path": "a.rs"}, {"path": "b.rs"}]})
+            } else {
+                serde_json::json!({"path": format!("f{i}.rs")})
+            };
+            ec2.observe_round(&[mk_tc("edit_file", args)]);
+            assert!(ec2.take_loop_hint().is_none(), "files[] batch must reset single-edit streak");
+        }
+
+        // 6. `before_bash` fast path skips workspace snapshot for provably pure-RO bash on non-repeating calls.
+        assert!(ec.before_bash("bash", &serde_json::json!({"command": "ls -la"})).is_none());
+        assert!(ec.before_bash("bash", &serde_json::json!({"command": "git status --short"})).is_none());
+        assert!(ec.before_bash("bash", &serde_json::json!({"command": "sed -n '1w pwn.txt' a.txt"})).is_some());
+        assert!(ec.before_bash("bash", &serde_json::json!({"command": "pytest -q"})).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
