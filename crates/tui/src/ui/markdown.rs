@@ -127,6 +127,9 @@ impl Grow {
     // Only a head that no appended text can turn into another kind of line (a fence, heading, rule, quote or item)
     // or give another hanging indent, wrapped to more than one row and ending in ASCII so no grapheme spans the join.
     fn of(partial: &str, line: &Line<'static>, rows: usize, width: u16, fence: bool) -> Option<Grow> {
+        if rows < 2 || !partial.ends_with(|c: char| c.is_ascii()) {
+            return None;
+        }
         let t = partial.trim_start();
         let settled = if fence {
             t.bytes().take(3).any(|b| b != b'`')
@@ -135,7 +138,7 @@ impl Grow {
         };
         let (content, head) = line.spans.split_last()?;
         let content_at = partial.len().checked_sub(content.content.len())?;
-        if !settled || rows < 2 || !partial.ends_with(|c: char| c.is_ascii()) || partial.get(content_at..)? != content.content {
+        if !settled || partial.get(content_at..)? != content.content {
             return None;
         }
         let mut probe: String = head.iter().map(|s| s.content.as_ref()).collect();
