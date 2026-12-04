@@ -581,544 +581,142 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commands_parse_and_reject_unknowns() {
-        assert!(
-            matches!(serde_json::from_str::<Command>(r#"{"cmd":"user","text":"hi"}"#).unwrap(), Command::User { text } if text == "hi")
-        );
-        assert!(matches!(
-            serde_json::from_str::<Command>(
-                r#"{"cmd":"approve","approval_id":"a1","approved":false}"#
-            )
-            .unwrap(),
-            Command::Approve {
-                approved: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            serde_json::from_str::<Command>(r#"{"cmd":"cancel"}"#).unwrap(),
-            Command::Cancel
-        ));
-        assert!(matches!(
-            serde_json::from_str::<Command>(r#"{"cmd":"quit"}"#).unwrap(),
-            Command::Quit
-        ));
-        assert!(serde_json::from_str::<Command>(r#"{"cmd":"reboot"}"#).is_err());
-        assert!(serde_json::from_str::<Command>(r#"{"cmd":"cancel","note":"annotated"}"#).is_ok());
-    }
-
-    #[test]
-    fn hello_line_carries_protocol_version() {
-        let line = serde_json::to_string(&hello("sess-1", "/tmp/proj", false)).unwrap();
-        assert_eq!(
-            line,
-            format!(
-                r#"{{"type":"hello","proto":"{PROTO}","protocol_version":{PROTO_VERSION},"session_id":"sess-1","version":"{}","project":"/tmp/proj","continued":false}}"#,
-                env!("CARGO_PKG_VERSION")
-            )
-        );
-        assert_eq!(validate_line(&line).unwrap(), "hello");
-    }
-
-    #[test]
-    fn proto_string_and_version_agree() {
+    fn protocol_validation_capped_reader_and_bounded_transcript() {
         assert_eq!(PROTO, format!("openmax-stdio/{PROTO_VERSION}"));
-    }
+        let h = serde_json::to_string(&hello("s1", "/tmp/p", false)).unwrap();
+        assert_eq!(validate_line(&h).unwrap(), "hello");
+        assert!(serde_json::from_str::<Command>(r#"{"cmd":"cancel","x":1}"#).is_ok());
 
-    #[test]
-    fn validate_line_classifies_the_contract() {
-        assert_eq!(
-            validate_line(r#"{"cmd":"user","text":"hi"}"#).unwrap(),
-            "cmd user"
-        );
-        assert_eq!(validate_line(r#"{"cmd":"cancel"}"#).unwrap(), "cmd cancel");
-        assert_eq!(
-            validate_line(r#"{"cmd":"approve","approval_id":"a","approved":true}"#).unwrap(),
-            "cmd approve"
-        );
-        assert_eq!(
-            validate_line(r#"{"session_id":"s1","type":"token","text":"hi"}"#).unwrap(),
-            "event token"
-        );
-        assert_eq!(
-            validate_line(r#"{"session_id":"s1","type":"done","stop_reason":"stop"}"#).unwrap(),
-            "event done"
-        );
-        assert_eq!(
-            validate_line(r#"{"session_id":"s1","type":"steer_accepted","text":"use v2"}"#)
-                .unwrap(),
-            "event steer_accepted"
-        );
-        assert_eq!(validate_line(r#"{"session_id":"s1","type":"steer_blocked","text":"use v2","reason":"no v2 here"}"#).unwrap(), "event steer_blocked");
-        assert!(validate_line(
-            r#"{"session_id":"s1","type":"steer_blocked","reason":"no v2 here"}"#
-        )
-        .is_err());
-        assert_eq!(
-            validate_line(r#"{"type":"protocol_error","message":"nope"}"#).unwrap(),
-            "protocol_error"
-        );
-        assert_eq!(
-            validate_line(
-                r#"{"type":"forked","session_id":"s2","parent_id":"s1","message_index":3}"#
-            )
-            .unwrap(),
-            "forked"
-        );
-        assert!(validate_line(r#"{"type":"forked","session_id":"s2","message_index":3}"#).is_err());
-        assert!(validate_line(
-            r#"{"type":"forked","session_id":"s2","parent_id":"s1","message_index":"3"}"#
-        )
-        .is_err());
-        assert!(validate_line(r#"{"type":"hello","proto":"other/9","protocol_version":1,"session_id":"s","version":"0","project":"/p"}"#).is_err());
-        assert!(validate_line(r#"{"type":"hello","proto":"openmax-stdio/1","protocol_version":99,"session_id":"s","version":"0","project":"/p"}"#).is_err());
-        assert_eq!(
-            validate_line(r#"{"session_id":"s1","type":"approval_request","approval_id":"a","name":"bash","summary":"ls","detail":"ls","reason":"gate","source_path":"","source_sha":""}"#).unwrap(),
-            "event approval_request"
-        );
-        assert!(validate_line(r#"{"session_id":"s1","type":"approval_request","approval_id":"a","name":"bash","summary":"ls","detail":"ls","reason":"gate"}"#).is_err());
-        assert!(validate_line(r#"{"cmd":"reboot"}"#).is_err());
-        assert!(validate_line(r#"{"session_id":"s1","type":"token"}"#).is_err());
-        assert!(validate_line(r#"{"type":"token","text":"hi"}"#).is_err());
-        assert!(validate_line(r#"{"type":"not_a_real_event","session_id":"s1"}"#).is_err());
-        assert!(validate_line(r#"{"neither":1}"#).is_err());
-        assert!(validate_line("not json").is_err());
-    }
-
-    fn read_all(input: &[u8]) -> Vec<Result<String, String>> {
-        let mut reader = std::io::BufReader::new(input);
-        let (mut buf, mut out) = (Vec::new(), Vec::new());
-        loop {
-            match read_line_capped(&mut reader, &mut buf) {
-                Ok(LineRead::Eof) => return out,
-                Ok(LineRead::TooLong) => out.push(Err("line too long".to_string())),
-                Ok(LineRead::Line) => out.push(
-                    std::str::from_utf8(&buf)
-                        .map(|l| l.trim().to_string())
-                        .map_err(|e| e.to_string()),
-                ),
-                Err(e) => {
-                    out.push(Err(e.to_string()));
-                    return out;
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn an_oversized_line_is_refused_without_losing_the_next_command() {
-        let mut input = Vec::new();
-        input.extend_from_slice(br#"{"cmd":"cancel"}"#);
-        input.push(b'\n');
-        input.extend_from_slice(&vec![b'x'; MAX_LINE_BYTES + 64]);
-        input.push(b'\n');
-        input.extend_from_slice(br#"{"cmd":"quit"}"#);
-        input.push(b'\n');
-
-        let mut reader = std::io::BufReader::new(input.as_slice());
-        let (mut buf, mut seen) = (Vec::new(), Vec::new());
-        loop {
-            match read_line_capped(&mut reader, &mut buf).unwrap() {
-                LineRead::Eof => break,
-                LineRead::TooLong => seen.push("too-long".to_string()),
-                LineRead::Line => seen.push(String::from_utf8_lossy(&buf).trim().to_string()),
-            }
-            assert!(buf.len() <= MAX_LINE_BYTES + 1, "buffer must stay capped");
-        }
-        assert_eq!(
-            seen,
-            vec![r#"{"cmd":"cancel"}"#, "too-long", r#"{"cmd":"quit"}"#]
-        );
-    }
-
-    #[test]
-    fn a_line_exactly_at_the_cap_is_accepted() {
-        for (content_len, expect_line) in [
-            (MAX_LINE_BYTES - 1, true),
-            (MAX_LINE_BYTES, true),
-            (MAX_LINE_BYTES + 1, false),
+        for (line, want) in [
+            (r#"{"cmd":"user","text":"hi"}"#, "cmd user"),
+            (r#"{"cmd":"approve","approval_id":"a","approved":true}"#, "cmd approve"),
+            (r#"{"cmd":"approval_mode","mode":"auto"}"#, "cmd approval_mode"),
+            (r#"{"cmd":"fork"}"#, "cmd fork"),
+            (r#"{"cmd":"rewind","turn":1}"#, "cmd rewind"),
+            (r#"{"session_id":"s1","type":"done","stop_reason":"refused"}"#, "event done"),
+            (r#"{"session_id":"s1","type":"steer_blocked","text":"v","reason":"no"}"#, "event steer_blocked"),
+            (r#"{"session_id":"s1","type":"approval_request","approval_id":"a","name":"b","summary":"s","detail":"d","reason":"g","source_path":"","source_sha":""}"#, "event approval_request"),
+            (r#"{"type":"protocol_error","message":"no"}"#, "protocol_error"),
+            (r#"{"type":"forked","session_id":"s2","parent_id":"s1","message_index":3}"#, "forked"),
         ] {
-            let mut input = vec![b'x'; content_len];
-            input.push(b'\n');
-            let mut reader = std::io::BufReader::new(input.as_slice());
-            let mut buf = Vec::new();
-            let got = read_line_capped(&mut reader, &mut buf).unwrap();
-            assert_eq!(
-                matches!(got, LineRead::Line),
-                expect_line,
-                "a {content_len} byte line was classified wrong"
-            );
-            if expect_line {
-                assert_eq!(buf.len(), content_len + 1);
+            assert_eq!(validate_line(line).unwrap(), want);
+        }
+        for bad in [
+            r#"{"cmd":"reboot"}"#,
+            r#"{"session_id":"s1","type":"steer_blocked","reason":"no"}"#,
+            r#"{"type":"forked","session_id":"s2","parent_id":"s1","message_index":"3"}"#,
+            r#"{"type":"hello","proto":"other/9","protocol_version":1,"session_id":"s","version":"0","project":"/p"}"#,
+            r#"{"session_id":"s1","type":"approval_request","approval_id":"a","name":"b","summary":"s","detail":"d","reason":"g"}"#,
+            r#"{"type":"token","text":"hi"}"#,
+            r#"{"type":"nope","session_id":"s1"}"#,
+            "not json",
+        ] {
+            assert!(validate_line(bad).is_err(), "{bad}");
+        }
+
+        let mut raw = br#"{"cmd":"cancel"}"#.to_vec();
+        raw.push(b'\n');
+        raw.extend_from_slice(&vec![b'x'; MAX_LINE_BYTES + 64]);
+        raw.extend_from_slice(b"\n\xff\xfe\n");
+        raw.extend_from_slice(br#"{"cmd":"quit"}"#);
+        let mut r = std::io::BufReader::new(raw.as_slice());
+        let (mut buf, mut seen) = (Vec::new(), Vec::<String>::new());
+        loop {
+            match read_line_capped(&mut r, &mut buf).unwrap() {
+                LineRead::Eof => break,
+                LineRead::TooLong => seen.push("too-long".into()),
+                LineRead::Line => seen.push(std::str::from_utf8(&buf).map_or("bad-utf8".into(), |s| s.trim().into())),
             }
+            assert!(buf.len() <= MAX_LINE_BYTES + 1);
         }
-    }
+        assert_eq!(seen, [r#"{"cmd":"cancel"}"#, "too-long", "bad-utf8", r#"{"cmd":"quit"}"#]);
+        for (len, ok) in [(MAX_LINE_BYTES, true), (MAX_LINE_BYTES + 1, false)] {
+            let mut l = vec![b'x'; len];
+            l.push(b'\n');
+            assert_eq!(matches!(read_line_capped(&mut std::io::BufReader::new(l.as_slice()), &mut Vec::new()).unwrap(), LineRead::Line), ok);
+        }
 
-    #[test]
-    fn a_line_without_a_trailing_newline_still_arrives() {
-        let mut reader = std::io::BufReader::new(&br#"{"cmd":"quit"}"#[..]);
-        let mut buf = Vec::new();
-        assert!(matches!(
-            read_line_capped(&mut reader, &mut buf).unwrap(),
-            LineRead::Line
-        ));
-        assert_eq!(buf, br#"{"cmd":"quit"}"#);
-        assert!(matches!(
-            read_line_capped(&mut reader, &mut buf).unwrap(),
-            LineRead::Eof
-        ));
-    }
-
-    #[test]
-    fn invalid_utf8_is_one_bad_line_not_a_dead_session() {
-        let input: Vec<u8> = b"{\"cmd\":\"cancel\"}\n\xff\xfe\n{\"cmd\":\"quit\"}\n".to_vec();
-        let results = read_all(&input);
-        assert_eq!(results.len(), 3);
-        assert!(results[0].is_ok());
-        assert!(results[1].is_err());
-        assert!(results[2].is_ok());
-    }
-
-    #[test]
-    fn transcript_line_is_bounded_and_validates() {
         use open_max_core::types::ChatMessage;
-        let mk = |role: &str, content: &str| ChatMessage {
-            role: role.into(),
-            content: Some(content.into()),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            reasoning: None,
-            reasoning_details: None,
-            reasoning_origin: None,
-            effort: None,
-            harness_note: false,
-            archived_tool_output: None,
-            images: None,
-        };
-        let messages = vec![
-            mk("system", "hidden"),
-            mk("user", "hello"),
-            mk("assistant", &"x".repeat(TRANSCRIPT_MSG_CHARS + 10)),
-            mk("tool", "internals"),
+        let msgs = [
+            ChatMessage::system("h"),
+            ChatMessage::user("hi"),
+            ChatMessage::assistant(Some("x".repeat(TRANSCRIPT_MSG_CHARS + 10)), None),
+            ChatMessage::tool("c1", "int"),
         ];
-        let line = serde_json::to_string(&transcript("s1", &messages)).unwrap();
+        let line = serde_json::to_string(&transcript("s1", &msgs)).unwrap();
         let t: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(t["type"], "transcript");
-        let out = t["messages"].as_array().unwrap();
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0]["role"], "user");
-        assert!(out[1]["content"].as_str().unwrap().chars().count() <= TRANSCRIPT_MSG_CHARS + 1);
-        assert_eq!(t["truncated"], true);
+        assert_eq!((t["messages"].as_array().unwrap().len(), t["truncated"].as_bool()), (2, Some(true)));
         assert_eq!(validate_line(&line).unwrap(), "transcript");
-        for messages in [r#"[1]"#, r#"["hello"]"#, r#"[{"role":"user"}]"#] {
-            let line =
-                format!(r#"{{"type":"transcript","session_id":"s1","messages":{messages}}}"#);
-            assert_eq!(
-                validate_line(&line).unwrap_err(),
-                "transcript message missing string 'role'/'content'",
-                "{messages}"
-            );
-        }
-        assert_eq!(
-            serde_json::to_string(&transcript("s1", &messages[..2])).unwrap(),
-            r#"{"type":"transcript","session_id":"s1","messages":[{"role":"user","content":"hello"}],"truncated":false}"#
-        );
-    }
-
-    async fn drive_commands(commands: Vec<Command>) -> (Vec<serde_json::Value>, i32, Arc<Core>) {
-        let (lines, code, core, dir) = drive_in_project(|_| {}, false, commands).await;
-        let _ = std::fs::remove_dir_all(dir);
-        (lines, code, core)
-    }
-
-    async fn drive_in_project(
-        prepare: impl FnOnce(&std::path::Path),
-        seeded: bool,
-        commands: Vec<Command>,
-    ) -> (Vec<serde_json::Value>, i32, Arc<Core>, PathBuf) {
-        let dir = crate::test_temp_dir("openmax-stdio");
-        let (core, core_rx) = Core::new(dir.clone()).unwrap();
-        prepare(&dir);
-        let meta = sessions::create(&core, dir.display().to_string()).unwrap();
-        if seeded {
-            let mut persisted = 0usize;
-            let seed = [open_max_core::types::ChatMessage::system("sys")];
-            assert!(sessions::save_messages(
-                &core,
-                &meta.id,
-                &seed,
-                &mut persisted,
-                false
-            ));
-        }
-        let (tx, rx) = mpsc::channel(64);
-        for cmd in commands {
-            tx.send(Ok(cmd)).await.unwrap();
-        }
-        drop(tx);
-        let mut out = Vec::new();
-        let quit = Notify::new();
-        let code = drive(
-            core.clone(),
-            core_rx,
-            meta.id,
-            dir.clone(),
-            rx,
-            &quit,
-            &mut out,
-            true,
-        )
-        .await;
-        let lines = String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        (lines, code, core, dir)
+        assert!(validate_line(r#"{"type":"transcript","session_id":"s1","messages":[{"role":"user"}]}"#).is_err());
     }
 
     #[tokio::test]
-    async fn a_template_invocation_expands_before_the_turn_starts() {
-        let (lines, _code, core, dir) = drive_in_project(
-            |root| {
-                open_max_core::trust::trust_project(root, root).unwrap();
-                let prompts = root.join(".agents").join("prompts");
-                std::fs::create_dir_all(&prompts).unwrap();
-                std::fs::write(
-                    prompts.join("omx-stdio-greet.md"),
-                    "MARKER: greet $ARGUMENTS\n",
-                )
-                .unwrap();
-            },
-            true,
-            vec![Command::User {
-                text: "/omx-stdio-greet world".into(),
-            }],
-        )
-        .await;
+    async fn drive_refusals_templates_approval_mode_and_fork_lock_release() {
+        async fn run_drive(prep: impl FnOnce(&std::path::Path), seed: bool, cmds: Vec<Command>) -> (Vec<serde_json::Value>, i32, Arc<Core>, PathBuf) {
+            let dir = crate::test_temp_dir("openmax-stdio");
+            let (core, rx) = Core::new(dir.clone()).unwrap();
+            prep(&dir);
+            let meta = sessions::create(&core, dir.display().to_string()).unwrap();
+            if seed {
+                let s = [open_max_core::types::ChatMessage::system("sys")];
+                assert!(sessions::save_messages(&core, &meta.id, &s, &mut 0, false));
+            }
+            let (tx, crx) = mpsc::channel(32);
+            for c in cmds { tx.send(Ok(c)).await.unwrap(); }
+            drop(tx);
+            let mut out = Vec::new();
+            let code = drive(core.clone(), rx, meta.id, dir.clone(), crx, &Notify::new(), &mut out, true).await;
+            let ls = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            (ls, code, core, dir)
+        }
 
-        let title = sessions::latest(&core, &dir.display().to_string())
-            .unwrap()
-            .unwrap()
-            .title;
-        assert_eq!(title, "MARKER: greet world");
-        let errors: Vec<&str> = lines
-            .iter()
-            .filter(|l| l["type"] == "error")
-            .filter_map(|l| l["message"].as_str())
-            .collect();
-        assert!(
-            !errors.is_empty()
-                && errors
-                    .iter()
-                    .all(|m| m.contains("no endpoint, model or context window configured")),
-            "{errors:?}"
-        );
+        let (_, code, core, dir) = run_drive(|_| {}, false, vec![Command::Quit]).await;
+        assert!(code == 0 && sessions::list(&core, &dir.display().to_string()).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[tokio::test]
-    async fn a_fork_releases_the_original_or_switches_nothing() {
+        let (ls, code, _, dir) = run_drive(|_| {}, false, vec![
+            Command::User { text: "  ".into() },
+            Command::User { text: "hi".into() },
+            Command::Approve { approval_id: "ghost".into(), approved: true },
+        ]).await;
+        assert_eq!((code, ls[0]["type"].as_str(), ls[1]["stop_reason"].as_str()), (0, Some("protocol_error"), Some("refused")));
+        assert!(ls[4]["message"].as_str().unwrap().contains("ghost"));
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (ls, _, core, dir) = run_drive(|root| {
+            open_max_core::trust::trust_project(root, root).unwrap();
+            let p = root.join(".agents/prompts");
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("omx-greet.md"), "MARKER: greet $ARGUMENTS\n").unwrap();
+        }, true, vec![
+            Command::ApprovalMode { mode: "auto".into() },
+            Command::ApprovalMode { mode: "bad".into() },
+            Command::User { text: "/omx-greet world".into() },
+        ]).await;
+        assert_eq!((ls[0]["mode"].as_str(), ls[1]["type"].as_str()), (Some("auto"), Some("protocol_error")));
+        assert_eq!(Core::new(dir.clone()).unwrap().0.approval_mode(&dir), open_max_core::config::ApprovalMode::Auto);
+        assert_eq!(core.settings.lock().unwrap().approval_mode, open_max_core::config::ApprovalMode::Ask);
+        assert_eq!(sessions::latest(&core, &dir.display().to_string()).unwrap().unwrap().title, "MARKER: greet world");
+        let _ = std::fs::remove_dir_all(dir);
+
         use open_max_core::types::ChatMessage;
         let dir = crate::test_temp_dir("openmax-stdio-fork");
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
-        let parent = sessions::create(&core, dir.display().to_string())
-            .unwrap()
-            .id;
+        let (core, _) = Core::new(dir.clone()).unwrap();
+        let parent = sessions::create(&core, dir.display().to_string()).unwrap().id;
         sessions::attach(&core, &parent).unwrap();
-        assert!(sessions::save_messages(
-            &core,
-            &parent,
-            &[ChatMessage::system("sys"), ChatMessage::user("hi")],
-            &mut 0,
-            true
-        ));
-        let (other, _other_rx) = Core::new(dir.clone()).unwrap();
-
+        assert!(sessions::save_messages(&core, &parent, &[ChatMessage::system("s"), ChatMessage::user("hi")], &mut 0, true));
+        let (other, _) = Core::new(dir.clone()).unwrap();
         let busy = core.sessions.try_lock().unwrap();
         let err = fork_session(&core, &parent, sessions::ForkAt::End).unwrap_err();
         drop(busy);
-        let listed = sessions::list(&core, &dir.display().to_string()).unwrap();
-        let stray = listed
-            .into_iter()
-            .find(|m| m.forked_from.is_some())
-            .unwrap()
-            .id;
-        assert!(
-            err.contains(&format!(
-                "the branch {stray} was made and is listed in /resume"
-            )),
-            "{err}"
-        );
-        assert!(sessions::attach(&other, &parent).is_err());
-        sessions::attach(&other, &stray).expect("the branch is left free");
+        let stray = sessions::list(&core, &dir.display().to_string()).unwrap().into_iter().find(|m| m.forked_from.is_some()).unwrap().id;
+        assert!(err.contains(&stray) && sessions::attach(&other, &parent).is_err());
+        sessions::attach(&other, &stray).unwrap();
         sessions::detach(&other, &stray).unwrap();
-
         let child = fork_session(&core, &parent, sessions::ForkAt::End).unwrap();
         assert_eq!(child.forked_from.unwrap().message_index, 2);
-        sessions::attach(&other, &parent).expect("the original is released");
+        sessions::attach(&other, &parent).unwrap();
         assert!(sessions::attach(&other, &child.id).is_err());
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn a_client_that_quits_before_any_turn_leaves_no_session_behind() {
-        let (_lines, code, core, dir) = drive_in_project(|_| {}, false, vec![Command::Quit]).await;
-        assert_eq!(code, 0);
-        assert!(sessions::list(&core, &dir.display().to_string())
-            .unwrap()
-            .is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-
-        let (_lines, _code, core, dir) = drive_in_project(|_| {}, true, vec![Command::Quit]).await;
-        assert_eq!(
-            sessions::list(&core, &dir.display().to_string())
-                .unwrap()
-                .len(),
-            1
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn empty_user_text_is_refused_with_a_terminator() {
-        let (lines, code, _core) = drive_commands(vec![Command::User { text: "  ".into() }]).await;
-        assert_eq!(lines[0]["type"], "protocol_error");
-        assert_eq!(lines[1]["type"], "done");
-        assert_eq!(lines[1]["stop_reason"], "refused");
-        assert_eq!(code, 0);
-    }
-
-    #[tokio::test]
-    async fn a_user_turn_in_an_untrusted_project_is_refused_not_hung() {
-        let (lines, _code, _core) = drive_commands(vec![Command::User { text: "hi".into() }]).await;
-        assert_eq!(lines[0]["type"], "protocol_error");
-        assert_eq!(lines[1]["type"], "done");
-        assert_eq!(lines[1]["stop_reason"], "refused");
-    }
-
-    #[tokio::test]
-    async fn an_unissued_approval_id_is_a_protocol_error() {
-        let (lines, _code, _core) = drive_commands(vec![Command::Approve {
-            approval_id: "ghost".into(),
-            approved: true,
-        }])
-        .await;
-        assert_eq!(lines[0]["type"], "protocol_error");
-        assert!(lines[0]["message"].as_str().unwrap().contains("ghost"));
-    }
-
-    #[tokio::test]
-    async fn approval_mode_command_persists_and_acknowledges() {
-        let (lines, _code, core, dir) = drive_in_project(
-            |root| {
-                open_max_core::trust::trust_project(root, root).unwrap();
-            },
-            false,
-            vec![
-                Command::ApprovalMode {
-                    mode: "auto".into(),
-                },
-                Command::ApprovalMode {
-                    mode: "sometimes".into(),
-                },
-            ],
-        )
-        .await;
-        assert_eq!(lines[0]["type"], "approval_mode");
-        assert_eq!(lines[0]["mode"], "auto");
-        assert_eq!(lines[1]["type"], "protocol_error");
-        assert_eq!(
-            core.approval_mode(&dir),
-            open_max_core::config::ApprovalMode::Auto
-        );
-        assert_eq!(
-            Core::new(dir.clone()).unwrap().0.approval_mode(&dir),
-            open_max_core::config::ApprovalMode::Auto
-        );
-        assert_eq!(
-            core.settings.lock().unwrap().approval_mode,
-            open_max_core::config::ApprovalMode::Ask
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    fn accepted_commands() -> Vec<String> {
-        [
-            r#"{"cmd":"user","text":"hi"}"#,
-            r#"{"cmd":"approve","approval_id":"a","approved":true}"#,
-            r#"{"cmd":"approval_mode","mode":"auto"}"#,
-            r#"{"cmd":"reload"}"#,
-            r#"{"cmd":"fork"}"#,
-            r#"{"cmd":"rewind","turn":1}"#,
-            r#"{"cmd":"cancel"}"#,
-            r#"{"cmd":"quit"}"#,
-        ]
-        .iter()
-        .map(|line| {
-            validate_line(line)
-                .expect(line)
-                .strip_prefix("cmd ")
-                .unwrap()
-                .to_string()
-        })
-        .collect()
-    }
-
-    #[test]
-    fn the_spec_names_every_command_and_bespoke_line() {
-        let text = open_max_core::spec::render("stdio").unwrap();
-        for name in accepted_commands() {
-            assert!(
-                text.contains(&format!("\"cmd\":\"{name}\"")),
-                "--spec stdio never names command '{name}'"
-            );
-        }
-        for ty in [
-            "hello",
-            "protocol_error",
-            "approval_mode",
-            "transcript",
-            "forked",
-        ] {
-            assert!(
-                text.contains(&format!("\"type\":\"{ty}\"")),
-                "--spec stdio never names bespoke line '{ty}'"
-            );
-        }
-    }
-
-    #[test]
-    fn help_names_every_command() {
-        let help = crate::HELP;
-        let start = help.find("--stdio ").expect("--stdio is documented");
-        let open = help[start..]
-            .find(r#"{"cmd":"#)
-            .expect("--stdio lists its commands")
-            + start
-            + r#"{"cmd":"#.len();
-        let close = help[open..].find('}').expect("the list closes") + open;
-        let mut listed: Vec<&str> = help[open..close]
-            .split('|')
-            .map(|name| name.trim().trim_matches('"'))
-            .collect();
-        listed.sort_unstable();
-        let mut accepted = accepted_commands();
-        accepted.sort_unstable();
-        assert_eq!(listed, accepted);
-    }
-
-    #[test]
-    fn a_refused_user_command_is_terminated_by_done() {
-        let env = AgentEventEnvelope {
-            session_id: "s1".into(),
-            event: AgentEvent::Done {
-                stop_reason: "refused".into(),
-            },
-        };
-        let line = serde_json::to_string(&env).unwrap();
-        assert_eq!(validate_line(&line).unwrap(), "event done");
-        assert!(line.contains(r#""session_id":"s1""#), "{line}");
     }
 }

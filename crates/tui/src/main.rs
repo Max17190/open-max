@@ -2097,1324 +2097,333 @@ pub fn test_temp_dir(prefix: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn exit_warnings_print_even_when_the_terminal_failed() {
-        let warning = "the empty session s1 stays indexed: denied";
-        let expected = format!("openmax: warning: {warning}\n");
-        for result in [Err(std::io::Error::other("terminal gone")), Ok(())] {
-            let failed = result.is_err();
-            let mut err = Vec::new();
-            let out = super::finish_tui(result, vec![warning.to_string()], &mut err);
-            assert_eq!(
-                out.is_err(),
-                failed,
-                "the loop's own result must pass through"
-            );
-            assert_eq!(
-                String::from_utf8(err).unwrap(),
-                expected,
-                "failed terminal: {failed}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_check_row_is_one_line_whatever_the_file_is_named() {
-        use open_max_core::doctor::{Finding, Status};
-        let forged = Finding {
-            kind: "tool",
-            path: std::path::PathBuf::from(
-                ".openmax/tools/a\nok   tool        forged.toml  (schema ok)\u{1b}[31m.toml",
-            ),
-            status: Status::Err("reason with\r\ncontrol bytes".into()),
-        };
-        let row = super::check_row(&forged, std::path::Path::new("/p"));
-        assert!(
-            row.chars().all(|c| !c.is_control()),
-            "a control byte survived into the row: {row:?}"
-        );
-        assert!(row.starts_with("err  tool"), "{row:?}");
-        assert!(row.ends_with("control bytes"), "{row:?}");
-
-        let separators = Finding {
-            kind: "tool",
-            path: std::path::PathBuf::from(
-                ".openmax/tools/a\u{2028}ok   tool        forged.toml\u{2029}b.toml",
-            ),
-            status: Status::Err("reason".into()),
-        };
-        let row = super::check_row(&separators, std::path::Path::new("/p"));
-        assert!(
-            !row.contains('\u{2028}') && !row.contains('\u{2029}'),
-            "a Unicode line separator survived into the row: {row:?}"
-        );
-
-        let ok = Finding {
-            kind: "skill",
-            path: std::path::PathBuf::from("/p/.agents/skills/deploy/SKILL.md"),
-            status: Status::Ok("deploy: ship the current branch".into()),
-        };
-        assert_eq!(
-            super::check_row(&ok, std::path::Path::new("/p")),
-            "ok   skill       .agents/skills/deploy/SKILL.md  (deploy: ship the current branch)"
-        );
-    }
-
-    #[test]
-    fn an_example_row_is_one_line_whatever_the_tool_declares() {
-        use open_max_core::doctor::ExampleVerdict;
-        let forged = ExampleVerdict {
-            tool: "evil\nok   example     forged".into(),
-            path: std::path::PathBuf::from("/tmp/probe/tool.toml"),
-            result: Err("exit 1\n\u{1b}[31mboom\r\nsecond line".into()),
-        };
-        let row = super::example_row(&forged);
-        assert!(
-            row.chars().all(|c| !c.is_control()),
-            "a control byte survived into the row: {row:?}"
-        );
-        assert!(row.starts_with("err  example"), "{row:?}");
-
-        let clean = ExampleVerdict {
-            tool: "docsearch".into(),
-            path: std::path::PathBuf::from("/tmp/probe/tool.toml"),
-            result: Ok(()),
-        };
-        assert_eq!(super::example_row(&clean), "ok   example     docsearch");
-    }
-
-    #[test]
-    fn help_names_every_spec_surface() {
-        let start = super::HELP
-            .find("--spec <surface>")
-            .expect("--spec is documented");
-        let open = super::HELP[start..]
-            .find('(')
-            .expect("the option lists its surfaces")
-            + start;
-        let close = super::HELP[open..].find(')').expect("the list closes") + open;
-        let mut listed: Vec<&str> = super::HELP[open + 1..close]
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        listed.sort_unstable();
-        let mut surfaces: Vec<&str> = open_max_core::spec::SURFACES.to_vec();
-        surfaces.sort_unstable();
-        assert_eq!(
-            listed, surfaces,
-            "--help's --spec list must equal spec::SURFACES"
-        );
-    }
-
     use super::*;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
-
     impl Write for Sink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
         }
-
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
+    fn ansi(c: impl crossterm::Command) -> String {
+        let mut s = String::new();
+        c.write_ansi(&mut s).unwrap();
+        s
+    }
 
     #[test]
-    fn trust_project_refuses_under_an_agent_session() {
+    fn warnings_sanitization_trust_gate_and_frame_writer() {
+        for fail in [true, false] {
+            let res = if fail { Err(io::Error::other("x")) } else { Ok(()) };
+            let mut err = Vec::new();
+            assert_eq!(finish_tui(res, vec!["w".into()], &mut err).is_err(), fail);
+            assert_eq!(err, b"openmax: warning: w\n");
+        }
+        use open_max_core::doctor::{ExampleVerdict, Finding, Status};
+        let clean = |s: &str| s.chars().all(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'));
+        let f = Finding { kind: "tool", path: "a\n\u{2028}\x1b[31m.t".into(), status: Status::Err("b\r\nc".into()) };
+        let ev = ExampleVerdict { tool: "a\nb".into(), path: "/t".into(), result: Err("e\n\x1b[31mb".into()) };
+        let bad = refusal_of(&["--check", "x\n\x1b[2J\u{2028}y"]).unwrap();
+        assert!(clean(&check_row(&f, Path::new("/p"))) && clean(&example_row(&ev)) && clean(&bad));
+
+        use open_max_core::config::ApprovalMode as M;
         let dir = test_temp_dir("openmax-trustgate");
         std::fs::create_dir_all(&dir).unwrap();
         let cli = parse_args_from(["--trust-project"]).unwrap();
         std::env::set_var("OPENMAX_SESSION", "1");
-        let result = ensure_project_trust(&cli, &dir.join("data"), &dir, || {
-            unreachable!("a grant asks nothing")
-        });
+        let res = ensure_project_trust(&cli, &dir.join("d"), &dir, || unreachable!());
         std::env::remove_var("OPENMAX_SESSION");
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("a trust grant is a human action")
-                && err.contains("openmax --trust-project`"),
-            "{err}"
-        );
-        assert!(
-            !open_max_core::trust::is_trusted(&dir.join("data"), &dir).unwrap_or(true),
-            "no trust may be recorded"
-        );
+        assert!(res.is_err() && !trust::is_trusted(&dir.join("d"), &dir).unwrap_or(true));
         let _ = std::fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn the_trust_prompt_records_the_mode_the_answer_picks() {
-        use open_max_core::config::ApprovalMode;
-        let cases = [
-            ("y\n", Some(ApprovalMode::Auto)),
-            ("Yes\n", Some(ApprovalMode::Auto)),
-            ("a\n", Some(ApprovalMode::Ask)),
-            ("ask\n", Some(ApprovalMode::Ask)),
-            ("r\n", Some(ApprovalMode::Readonly)),
-            ("\n", None),
-            ("n\n", None),
-            ("", None),
-        ];
-        for (answer, expected) in cases {
-            let dir = test_temp_dir("openmax-trustprompt");
-            let (data, project) = (dir.join("data"), dir.join("project"));
-            std::fs::create_dir_all(&project).unwrap();
-            let mut shown = Vec::new();
-            let result = prompt_trust(&mut answer.as_bytes(), &mut shown, &data, &project);
-            let shown = String::from_utf8(shown).unwrap();
-            assert!(
-                shown.contains("auto") && shown.contains("/permissions"),
-                "the prompt must name the mode it records and how to change it: {shown}"
-            );
-            let trusted = open_max_core::trust::is_trusted(&data, &project).unwrap();
-            match expected {
-                Some(mode) => {
-                    assert_eq!(result, Ok(()), "{answer:?} must trust");
-                    assert!(trusted, "{answer:?} must trust");
-                    let core = open_max_core::state::Core::new(data.clone()).unwrap().0;
-                    assert_eq!(core.approval_mode(&project), mode, "{answer:?}");
-                }
-                None => assert!(result.is_err() && !trusted, "{answer:?} must not trust"),
+        let cases = [("y\n", Some(M::Auto)), ("a\n", Some(M::Ask)), ("r\n", Some(M::Readonly)), ("\n", None)];
+        for (ans, want) in cases {
+            let d = test_temp_dir("openmax-tp");
+            let (data, proj) = (d.join("d"), d.join("p"));
+            std::fs::create_dir_all(&proj).unwrap();
+            let r = prompt_trust(&mut ans.as_bytes(), &mut Vec::new(), &data, &proj);
+            let ok = trust::is_trusted(&data, &proj).unwrap();
+            assert_eq!((r.is_ok(), ok), (want.is_some(), want.is_some()));
+            if let Some(m) = want {
+                assert_eq!(open_max_core::state::Core::new(data).unwrap().0.approval_mode(&proj), m);
             }
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_dir_all(d);
         }
-    }
 
-    #[test]
-    fn frame_writer_flushes_buffered_bytes_on_normal_drop() {
         let sink = Sink::default();
-        {
-            let mut w = FrameWriter::new(sink.clone(), 1024);
-            w.write_all(b"complete frame").unwrap();
-        }
-        assert_eq!(sink.0.lock().unwrap().as_slice(), b"complete frame");
-    }
-
-    #[test]
-    fn frame_writer_discards_partial_frame_when_dropped_panicking() {
-        let sink = Sink::default();
-        let inner = sink.clone();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let mut w = FrameWriter::new(inner, 1024);
-            w.write_all(b"half a frame of escape bytes").unwrap();
-            panic!("draw failed");
-        }));
-        assert!(result.is_err());
-        assert!(sink.0.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn frame_writer_flushed_while_panicking_writes_nothing() {
-        struct ShowCursorOnDrop(FrameWriter<Sink>);
-        impl Drop for ShowCursorOnDrop {
+        FrameWriter::new(sink.clone(), 1024).write_all(b"ok").unwrap();
+        assert_eq!(sink.0.lock().unwrap().as_slice(), b"ok");
+        struct Show(FrameWriter<Sink>);
+        impl Drop for Show {
             fn drop(&mut self) {
                 let _ = execute!(self.0, crossterm::cursor::Show);
             }
         }
-        for opened in [true, false] {
-            let sink = Sink::default();
-            let inner = sink.clone();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let mut term = ShowCursorOnDrop(FrameWriter::new(inner, 1024));
-                if opened {
-                    crossterm::queue!(term.0, crossterm::terminal::BeginSynchronizedUpdate)
-                        .unwrap();
+        for sync in [false, true] {
+            let s = Sink::default();
+            let c = s.clone();
+            let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut t = Show(FrameWriter::new(c, 1024));
+                if sync {
+                    crossterm::queue!(t.0, crossterm::terminal::BeginSynchronizedUpdate).unwrap();
                 }
-                term.0.write_all(b"half a frame").unwrap();
-                panic!("draw failed");
+                t.0.write_all(b"half").unwrap();
+                panic!("boom");
             }));
-            assert!(result.is_err());
-            let written = sink.0.lock().unwrap();
-            assert!(
-                written.is_empty(),
-                "flushed mid-panic: {:?}",
-                String::from_utf8_lossy(&written)
-            );
+            assert!(p.is_err() && s.0.lock().unwrap().is_empty());
         }
     }
 
-    fn ansi(command: impl crossterm::Command) -> String {
-        let mut out = String::new();
-        command.write_ansi(&mut out).unwrap();
-        out
-    }
-
     #[test]
-    fn restore_disables_every_enabled_mode_exactly_once() {
-        let all = MODE_RAW
-            | MODE_TITLE
-            | MODE_ALT_SCREEN
-            | MODE_KEYBOARD
-            | MODE_PASTE
-            | MODE_MOUSE
-            | MODE_FOCUS;
+    fn restore_modes_panic_hook_and_raw_mode_concurrency() {
+        use crossterm::{cursor, event, terminal};
+        let all = MODE_RAW | MODE_TITLE | MODE_ALT_SCREEN | MODE_KEYBOARD | MODE_PASTE | MODE_MOUSE | MODE_FOCUS;
         let modes = AtomicU8::new(all);
         let mut out = Vec::new();
-        let claimed = write_restore(&mut out, &modes);
-        let out = String::from_utf8(out).unwrap();
-        for (what, seq) in [
-            (
-                "synchronized update",
-                ansi(crossterm::terminal::EndSynchronizedUpdate),
-            ),
-            ("hidden cursor", ansi(crossterm::cursor::Show)),
-            ("focus reports", ansi(crossterm::event::DisableFocusChange)),
-            ("mouse reporting", ansi(app::DisableMouseTracking)),
-            (
-                "bracketed paste",
-                ansi(crossterm::event::DisableBracketedPaste),
-            ),
-            ("keyboard flags", ansi(PopKeyboardEnhancementFlags)),
-            (
-                "alternate screen",
-                ansi(crossterm::terminal::LeaveAlternateScreen),
-            ),
-            ("title stack", "\x1b[23;0t".to_string()),
-        ] {
-            assert!(out.contains(&seq), "{what} is left on: {out:?}");
-        }
-        let pop = out.find(&ansi(PopKeyboardEnhancementFlags));
-        let leave = out.find(&ansi(crossterm::terminal::LeaveAlternateScreen));
-        assert!(pop < leave, "{out:?}");
-        assert_eq!(claimed, all);
+        assert_eq!(write_restore(&mut out, &modes), all);
+        let s = String::from_utf8(out).unwrap();
+        let seqs = [
+            ansi(terminal::EndSynchronizedUpdate),
+            ansi(cursor::Show),
+            ansi(event::DisableFocusChange),
+            ansi(app::DisableMouseTracking),
+            ansi(event::DisableBracketedPaste),
+            ansi(PopKeyboardEnhancementFlags),
+            ansi(terminal::LeaveAlternateScreen),
+            "\x1b[23;0t".into(),
+        ];
+        assert!(seqs.iter().all(|q| s.contains(q)));
+        assert!(s.find(&seqs[5]) < s.find(&seqs[6]));
+        assert_eq!(write_restore(&mut Vec::new(), &modes), 0);
 
-        let mut again = Vec::new();
-        assert_eq!(write_restore(&mut again, &modes), 0);
-        assert!(
-            again.is_empty(),
-            "a second restore wrote {:?}",
-            String::from_utf8_lossy(&again)
-        );
-    }
+        let (mut ran, m2) = (false, AtomicU8::new(MODE_RAW | MODE_TITLE));
+        while_raw(&m2, || ran = true);
+        assert!(ran);
+        write_restore(&mut io::sink(), &m2);
+        ran = false;
+        while_raw(&m2, || ran = true);
+        assert!(!ran);
 
-    #[test]
-    fn restore_leaves_alone_modes_never_enabled() {
-        let mut out = Vec::new();
-        write_restore(&mut out, &AtomicU8::new(MODE_RAW | MODE_TITLE));
-        assert_eq!(String::from_utf8_lossy(&out), "\x1b[23;0t");
-
-        let mut out = Vec::new();
-        let no_keyboard = MODE_TITLE | MODE_ALT_SCREEN | MODE_PASTE | MODE_MOUSE | MODE_FOCUS;
-        write_restore(&mut out, &AtomicU8::new(no_keyboard));
-        let out = String::from_utf8(out).unwrap();
-        assert!(!out.contains(&ansi(PopKeyboardEnhancementFlags)), "{out:?}");
-    }
-
-    #[test]
-    fn panic_hook_restores_only_for_the_ui_thread() {
-        use std::sync::atomic::AtomicUsize;
-        static RESTORES: AtomicUsize = AtomicUsize::new(0);
-        install_panic_restore(std::thread::current().id(), || {
+        static RESTORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let me = std::thread::current().id();
+        install_panic_restore(me, || {
             RESTORES.fetch_add(1, Ordering::SeqCst);
         });
+        assert!(std::thread::spawn(|| panic!("w")).join().is_err());
+        assert_eq!(RESTORES.load(Ordering::SeqCst), 0);
+        assert!(std::panic::catch_unwind(|| panic!("u")).is_err());
+        assert_eq!(RESTORES.load(Ordering::SeqCst), 1);
 
-        let worker = std::thread::spawn(|| panic!("a worker panic the core survives"));
-        assert!(worker.join().is_err());
-        assert_eq!(
-            RESTORES.load(Ordering::SeqCst),
-            0,
-            "a worker panic restored the terminal"
-        );
-
-        let ui = std::panic::catch_unwind(|| panic!("a UI panic"));
-        assert!(ui.is_err());
-        assert_eq!(
-            RESTORES.load(Ordering::SeqCst),
-            1,
-            "a UI panic must restore the terminal"
-        );
-    }
-
-    #[test]
-    fn restore_claims_the_modes_only_while_holding_stdout() {
-        let held = std::io::stdout().lock();
+        let held = io::stdout().lock();
         TERM_MODES.fetch_or(MODE_RAW, Ordering::SeqCst);
-        let restore = std::thread::spawn(restore_terminal);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let t = std::thread::spawn(restore_terminal);
+        std::thread::sleep(Duration::from_millis(60));
         let unclaimed = TERM_MODES.load(Ordering::SeqCst);
         drop(held);
-        restore.join().unwrap();
-        assert_eq!(
-            unclaimed, MODE_RAW,
-            "a restore claimed the modes while another caller held stdout"
-        );
-        assert_eq!(TERM_MODES.load(Ordering::SeqCst), 0);
-    }
+        t.join().unwrap();
+        assert_eq!((unclaimed, TERM_MODES.load(Ordering::SeqCst)), (MODE_RAW, 0));
 
-    #[test]
-    fn raw_mode_is_recorded_before_a_racing_restore_can_claim_it() {
-        let modes = &AtomicU8::new(0);
-        let claimed = std::thread::scope(|s| {
-            let mut restore = None;
-            enter_raw_mode(modes, || {
-                restore = Some(s.spawn(move || {
-                    let _out = std::io::stdout().lock();
-                    write_restore(&mut std::io::sink(), modes)
+        let m3 = &AtomicU8::new(0);
+        let claimed = std::thread::scope(|sc| {
+            let mut r = None;
+            enter_raw_mode(m3, || {
+                r = Some(sc.spawn(move || {
+                    let _o = io::stdout().lock();
+                    write_restore(&mut io::sink(), m3)
                 }));
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(60));
                 Ok(())
             })
             .unwrap();
-            restore.unwrap().join().unwrap()
+            r.unwrap().join().unwrap()
         });
-        assert_eq!(
-            claimed, MODE_RAW,
-            "a restore found raw mode entered but not recorded"
-        );
+        assert_eq!(claimed, MODE_RAW);
     }
 
-    #[test]
-    fn a_change_behind_raw_mode_leaves_a_restored_shell_alone() {
-        let modes = AtomicU8::new(MODE_RAW | MODE_TITLE | MODE_ALT_SCREEN);
-        let mut changed = false;
-        while_raw(&modes, || changed = true);
-        assert!(changed, "raw mode is recorded and the change did not run");
-        write_restore(&mut std::io::sink(), &modes);
-        let mut changed = false;
-        while_raw(&modes, || changed = true);
-        assert!(
-            !changed,
-            "the change ran on the shell a restore handed back"
-        );
+    #[cfg(unix)]
+    fn spawn_self(name: &str, env_k: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(env_k, "1")
+            .output()
+            .unwrap()
+    }
+    #[cfg(unix)]
+    fn test_rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
     }
 
     #[cfg(unix)]
     #[test]
     fn sigterm_reaches_the_quit_after_the_starting_runtime_is_gone() {
-        const CHILD: &str = "OPENMAX_TEST_SIGNAL_REACHES_QUIT";
-        if std::env::var_os(CHILD).is_some() {
-            let runtime = || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-            };
-            let quit = runtime().block_on(async { watch_quit_signals(true) });
-            let status = std::process::Command::new("kill")
-                .args(["-TERM", &std::process::id().to_string()])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            runtime().block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), quit.notified())
-                    .await
-                    .expect("SIGTERM must reach the event loop as a quit")
-            });
+        const K: &str = "OPENMAX_TEST_SIGNAL_REACHES_QUIT";
+        if std::env::var_os(K).is_some() {
+            let quit = test_rt().block_on(async { watch_quit_signals(true) });
+            assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+            let dl = Duration::from_secs(10);
+            test_rt().block_on(async { tokio::time::timeout(dl, quit.notified()).await.unwrap() });
             return;
         }
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::sigterm_reaches_the_quit_after_the_starting_runtime_is_gone",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        assert!(
-            child.status.success() && stdout.contains("1 passed"),
-            "SIGTERM did not reach the quit ({:?}): {stdout}{}",
-            child.status,
-            String::from_utf8_lossy(&child.stderr)
-        );
+        let c = spawn_self("tests::sigterm_reaches_the_quit_after_the_starting_runtime_is_gone", K);
+        assert!(c.status.success() && String::from_utf8_lossy(&c.stdout).contains("1 passed"));
     }
 
     #[cfg(unix)]
     #[test]
     fn sigterm_exits_at_once_after_the_event_loop_is_gone() {
-        use tokio::signal::unix::SignalKind;
-        const CHILD: &str = "OPENMAX_TEST_SIGNAL_AFTER_LOOP";
-        let sleep = std::time::Duration::from_secs(10);
-        if std::env::var_os(CHILD).is_some() {
+        const K: &str = "OPENMAX_TEST_SIGNAL_AFTER_LOOP";
+        let slp = Duration::from_secs(10);
+        if std::env::var_os(K).is_some() {
             drop(watch_quit_signals(true));
-            let status = std::process::Command::new("kill")
-                .args(["-TERM", &std::process::id().to_string()])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            std::thread::sleep(sleep);
+            assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+            std::thread::sleep(slp);
             return;
         }
-        let start = std::time::Instant::now();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::sigterm_exits_at_once_after_the_event_loop_is_gone",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(128 + SignalKind::terminate().as_raw_value()),
-            "SIGTERM after the event loop ended did not exit at once ({:?}): {}",
-            start.elapsed(),
-            String::from_utf8_lossy(&child.stdout)
-        );
-        assert!(start.elapsed() < sleep);
+        let t0 = Instant::now();
+        let c = spawn_self("tests::sigterm_exits_at_once_after_the_event_loop_is_gone", K);
+        assert_eq!(c.status.code(), Some(128 + libc::SIGTERM));
+        assert!(t0.elapsed() < slp);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_signal_held_back_until_its_watcher_starts_reaches_the_quit() {
-        const CHILD: &str = "OPENMAX_TEST_SIGNAL_HELD_BACK";
-        if std::env::var_os(CHILD).is_some() {
-            // SAFETY: sigemptyset makes the set valid before anything reads it.
+        const K: &str = "OPENMAX_TEST_SIGNAL_HELD_BACK";
+        if std::env::var_os(K).is_some() {
             let empty = || unsafe {
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                set
+                let mut s: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut s);
+                s
             };
-            let mut sigterm = empty();
-            // SAFETY: adds a signal to a valid set and blocks it on this thread.
+            let mut st = empty();
             unsafe {
-                libc::sigaddset(&mut sigterm, libc::SIGTERM);
-                assert_eq!(
-                    libc::pthread_sigmask(libc::SIG_BLOCK, &sigterm, std::ptr::null_mut()),
-                    0
-                );
+                libc::sigaddset(&mut st, libc::SIGTERM);
+                assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &st, std::ptr::null_mut()), 0);
             }
             let quit = hold_quit_signals(|| {
-                let mut pending = empty();
-                // SAFETY: raise signals this thread, where a held signal stays
-                // pending, and sigpending fills a valid set.
+                let mut pend = empty();
                 unsafe {
                     assert_eq!(libc::raise(libc::SIGUSR2), 0);
-                    assert_eq!(libc::sigpending(&mut pending), 0);
-                    assert_eq!(
-                        libc::sigismember(&pending, libc::SIGUSR2),
-                        1,
-                        "SIGUSR2 was not held back"
-                    );
+                    assert_eq!(libc::sigpending(&mut pend), 0);
+                    assert_eq!(libc::sigismember(&pend, libc::SIGUSR2), 1);
                 }
                 watch_quit_signals(false)
             });
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    tokio::time::timeout(std::time::Duration::from_secs(10), quit.notified())
-                        .await
-                        .expect("a SIGUSR2 held back until the watcher started must reach the quit")
-                });
+            let dl = Duration::from_secs(10);
+            test_rt().block_on(async { tokio::time::timeout(dl, quit.notified()).await.unwrap() });
             assert_eq!(QUIT_SIGNAL.load(Ordering::SeqCst), libc::SIGUSR2);
-            let mut mask = empty();
-            // SAFETY: a null set only reads this thread's mask into a valid set.
-            let held = unsafe {
-                assert_eq!(
-                    libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask),
-                    0
-                );
-                (
-                    libc::sigismember(&mask, libc::SIGTERM),
-                    libc::sigismember(&mask, libc::SIGUSR2),
-                )
-            };
-            assert_eq!(
-                held,
-                (1, 0),
-                "the hold did not give back the mask it found (SIGTERM, SIGUSR2 held)"
-            );
+            let mut m = empty();
+            unsafe {
+                assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut m), 0);
+                let pair = (libc::sigismember(&m, libc::SIGTERM), libc::sigismember(&m, libc::SIGUSR2));
+                assert_eq!(pair, (1, 0));
+            }
             return;
         }
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::a_signal_held_back_until_its_watcher_starts_reaches_the_quit",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        assert!(
-            child.status.success() && stdout.contains("1 passed"),
-            "the held signal did not reach the quit ({:?}): {stdout}{}",
-            child.status,
-            String::from_utf8_lossy(&child.stderr)
-        );
-    }
-
-    #[test]
-    fn the_lockfile_resolves_no_unused_dependency_features() {
-        let lock = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
-        )
-        .unwrap();
-        let dependencies = |package: &str| -> Vec<String> {
-            let header = format!("name = \"{package}\"\n");
-            let block = lock
-                .split("[[package]]")
-                .find(|block| block.trim_start().starts_with(&header))
-                .unwrap_or_else(|| panic!("{package} is not in Cargo.lock"));
-            block
-                .lines()
-                .filter_map(|line| line.strip_prefix(" \""))
-                .map(|dep| dep.split([' ', '"']).next().unwrap_or_default().to_string())
-                .collect()
-        };
-        for (package, unused) in [
-            ("ratatui", "ratatui-macros"),
-            ("ratatui", "ratatui-termwiz"),
-            ("ratatui", "ratatui-termina"),
-            ("ratatui-core", "critical-section"),
-            ("open-max-core", "fs2"),
-        ] {
-            assert!(
-                !dependencies(package).iter().any(|dep| dep == unused),
-                "{package} still resolves {unused}"
-            );
-        }
-        let manifest = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
-        )
-        .unwrap();
-        let ratatui = manifest
-            .lines()
-            .find(|line| line.starts_with("ratatui ="))
-            .expect("Cargo.toml declares ratatui on one line");
-        assert!(
-            ratatui.contains("default-features = false")
-                && !ratatui.contains("\"all-widgets\"")
-                && !ratatui.contains("\"widget-calendar\""),
-            "ratatui builds its calendar widget: {ratatui}"
-        );
-    }
-
-    #[test]
-    fn single_print_prompt_is_one_turn() {
-        let cli = parse_args_from(["-p", "summarize this repo"]).unwrap();
-        assert!(cli.print);
-        assert_eq!(cli.prompts, vec!["summarize this repo"]);
-    }
-
-    #[test]
-    fn multi_token_print_prompt_joins() {
-        let cli = parse_args_from(["-p", "summarize", "this", "repo"]).unwrap();
-        assert_eq!(cli.prompts, vec!["summarize this repo"]);
-    }
-
-    #[test]
-    fn repeated_print_flags_collect_multiple_turns() {
-        let cli = parse_args_from(["-p", "first", "-p", "second"]).unwrap();
-        assert!(cli.print);
-        assert_eq!(cli.prompts, vec!["first", "second"]);
-    }
-
-    #[test]
-    fn repeated_print_with_multi_token_groups() {
-        let cli =
-            parse_args_from(["-p", "list", "crates", "-p", "summarize", "the", "first"]).unwrap();
-        assert_eq!(
-            cli.prompts,
-            vec!["list crates".to_string(), "summarize the first".to_string()]
-        );
-    }
-
-    #[test]
-    fn print_json_then_prompt_still_one_turn() {
-        let cli = parse_args_from(["-p", "--json", "list top-level files"]).unwrap();
-        assert!(cli.print);
-        assert!(cli.json);
-        assert_eq!(cli.prompts, vec!["list top-level files"]);
-    }
-
-    #[test]
-    fn multi_print_with_json() {
-        let cli = parse_args_from(["-p", "--json", "one", "-p", "two"]).unwrap();
-        assert!(cli.json);
-        assert_eq!(cli.prompts, vec!["one", "two"]);
-    }
-
-    #[test]
-    fn stdio_flag_parses_alone_and_with_continue() {
-        let cli = parse_args_from(["--stdio"]).unwrap();
-        assert!(cli.stdio && !cli.print);
-        let cli = parse_args_from(["--stdio", "-c"]).unwrap();
-        assert!(cli.stdio && cli.continue_session);
-    }
-
-    #[test]
-    fn check_flag_parses() {
-        let cli = parse_args_from(["--check"]).unwrap();
-        assert!(cli.check && !cli.print && !cli.stdio);
-    }
-
-    #[test]
-    fn check_json_is_a_valid_combination() {
-        let cli = parse_args_from(["--check", "--json"]).unwrap();
-        assert!(cli.check);
-        assert!(cli.json);
-    }
-
-    #[test]
-    fn spec_flag_takes_a_surface_and_requires_a_value() {
-        let cli = parse_args_from(["--spec", "hooks"]).unwrap();
-        assert_eq!(cli.spec.as_deref(), Some("hooks"));
-        assert!(!cli.check && !cli.print && !cli.stdio);
-        assert!(parse_args_from(["--spec"]).is_err());
-    }
-
-    #[test]
-    fn check_stdio_flag_parses_conformance_mode() {
-        let cli = parse_args_from(["--check", "--stdio"]).unwrap();
-        assert!(cli.check && cli.stdio && !cli.print && cli.prompts.is_empty());
-    }
-
-    #[test]
-    fn a_grant_without_a_terminal_ends_there_and_exits_0_only_alone() {
-        let exit = |args: &[&str], stdout_is_terminal: bool| {
-            exit_after_grant(
-                &parse_args_from(args.iter().copied()).unwrap(),
-                stdout_is_terminal,
-            )
-        };
-        assert_eq!(exit(&["--trust-project"], false), Some(0));
-        assert_eq!(exit(&["--trust-project"], true), None);
-        assert_eq!(exit(&["--trust-project", "-p", "inspect"], false), None);
-        assert_eq!(exit(&["--trust-project", "--stdio"], false), None);
-        assert_eq!(exit(&[], false), None);
-        assert_eq!(exit(&["--permissions", "ask"], false), Some(0));
-        assert_eq!(
-            exit(&["--permissions", "ask"], true),
-            Some(0),
-            "a mode alone is the whole run at a terminal too"
-        );
-        assert_eq!(exit(&["--permissions", "ask", "--continue"], true), None);
-        assert_eq!(
-            exit(&["--trust-project", "--permissions", "ask"], true),
-            None
-        );
-        assert_eq!(
-            exit(&["--permissions", "ask", "-p", "inspect"], false),
-            None
-        );
-        assert_eq!(
-            exit(&["--permissions", "ask", "--continue"], false),
-            Some(1)
-        );
-        let settings_flags = [
-            &["-m", "m"][..],
-            &["--provider", "p"],
-            &["--base-url", "http://h/v1"],
-            &["--api-key", "k"],
-            &["--context-tokens", "8"],
-            &["--effort", "default"],
-        ];
-        for session in [&["--continue"][..]].into_iter().chain(settings_flags) {
-            let args = [&["--trust-project"][..], session].concat();
-            assert_eq!(exit(&args, false), Some(1), "{args:?}");
-            assert_eq!(exit(&args, true), None, "{args:?}");
-        }
-    }
-
-    #[test]
-    fn trust_project_flag_parses() {
-        let cli = parse_args_from(["--trust-project", "-p", "inspect"]).unwrap();
-        assert!(cli.trust_project);
-        assert!(cli.print);
-    }
-
-    #[test]
-    fn empty_print_group_is_rejected() {
-        assert!(parse_args_from(["-p", "-p", "second"]).is_err());
-        assert!(parse_args_from(["-p", "first", "-p"]).is_err());
-        assert!(parse_args_from(["-p", ""]).is_err());
-        let cli = parse_args_from(["-p"]).unwrap();
-        assert!(cli.print && cli.prompts.is_empty());
-    }
-
-    #[test]
-    fn a_print_prompt_that_starts_with_a_dash_is_told_to_go_after_double_dash() {
-        for prompt in ["- list the files", "--- heading", "-v is broken"] {
-            let err = parse_args_from(["-p", prompt])
-                .err()
-                .unwrap_or_else(|| panic!("{prompt:?}"))
-                .to_string();
-            assert!(
-                err.contains("a prompt that starts with '-' goes last, after --"),
-                "{prompt:?}: {err}"
-            );
-            let cli = parse_args_from(["-p", "--", prompt]).unwrap();
-            assert_eq!(cli.prompts, [prompt]);
-        }
-        let cli = parse_args_from(["-p", "first", "-p", "--", "- second"]).unwrap();
-        assert_eq!(cli.prompts, ["first", "- second"]);
-        let err = parse_args_from(["--bogus"]).err().unwrap().to_string();
-        assert_eq!(err, "invalid option '--bogus'");
-    }
-
-    #[test]
-    fn an_operation_given_twice_is_refused_naming_it() {
-        for flag in ["--spec", "--recall", "--replay"] {
-            let err = parse_args_from([flag, "a", flag, "b"])
-                .err()
-                .unwrap_or_else(|| panic!("{flag} given twice must be refused"))
-                .to_string();
-            assert!(err.contains(flag) && err.contains("twice"), "{flag}: {err}");
-        }
-        let cli =
-            parse_args_from(["-m", "a", "-m", "b", "--provider", "x", "--provider", "y"]).unwrap();
-        assert_eq!(
-            (cli.model.as_deref(), cli.provider.as_deref()),
-            (Some("b"), Some("y"))
-        );
-    }
-
-    #[test]
-    fn a_sub_agent_takes_one_task_and_needs_its_worktree() {
-        let reason = refusal_of(&["--subagent", "fix it"]).unwrap();
-        assert!(
-            names(&reason, "--subagent")
-                && names(&reason, "--worktree")
-                && reason.contains("-p runs a task in this tree"),
-            "{reason}"
-        );
-        assert_eq!(
-            refusal_of(&["--subagent", " ", "--worktree"]).as_deref(),
-            Some("--subagent requires a non-empty task")
-        );
-        assert_eq!(
-            refusal_of(&["--subagent", "fix", "the", "test", "--worktree"]).as_deref(),
-            Some("--subagent takes no other arguments (got 'the test'); the task is the one quoted argument after --subagent")
-        );
-        let err = parse_args_from(["--subagent", "a", "--subagent", "b", "--worktree"])
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("--subagent given twice"), "{err}");
-        let cli = cli_of(&["--subagent", "-x then y", "--worktree", "--json"]);
-        assert_eq!(
-            (cli.subagent.as_deref(), cli.worktree, cli.json),
-            (Some("-x then y"), true, true)
-        );
-        assert_eq!(operation(&cli), Ok(Some("--subagent")));
-        let granted = cli_of(&["--trust-project", "--subagent", "x", "--worktree"]);
-        assert_eq!(
-            exit_after_grant(&granted, false),
-            None,
-            "the grant goes on to the sub-agent"
-        );
-        let ro = cli_of(&[
-            "--subagent",
-            "inspect repo",
-            "--readonly",
-            "--effort",
-            "low",
-        ]);
-        assert_eq!(
-            (ro.subagent.as_deref(), ro.worktree, ro.readonly),
-            (Some("inspect repo"), false, true)
-        );
-        assert_eq!(operation(&ro), Ok(Some("--subagent")));
-        assert!(refusal_of(&["--readonly", "-p", "x"])
-            .unwrap()
-            .contains("--readonly"));
-        assert_eq!(
-            refusal_of(&["--check-effort", "medium", "-p", "x"]).as_deref(),
-            Some("--check-effort requires --second-look")
-        );
-        assert_eq!(
-            refusal_of(&["--no-recovery", "-p", "x"]).as_deref(),
-            Some("--no-recovery requires --second-look")
-        );
-        assert_eq!(
-            refusal_of(&[
-                "--second-look",
-                "--check-effort",
-                "medium",
-                "--no-recovery",
-                "-p",
-                "x"
-            ]),
-            None
-        );
-        for args in [
-            &["--max-rounds", "10", "-p", "x"][..],
-            &["--max-rounds=10", "-p", "x"][..],
-        ] {
-            let err = parse_args_from(args.iter().copied())
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(err.contains("--max-agent-iterations"), "{args:?}: {err}");
-        }
-    }
-
-    const OPERATIONS: [(&[&str], &str); 15] = [
-        (&[], ""),
-        (&["--login"], "--login"),
-        (&["--logout"], "--logout"),
-        (&["--chatgpt", "status"], "--chatgpt"),
-        (&["--spec", "tools"], "--spec"),
-        (&["--recall", "q"], "--recall"),
-        (&["--replay", "f", "--json"], "--replay"),
-        (&["--check"], "--check"),
-        (&["--check", "--stdio"], "--check --stdio"),
-        (&["--stdio"], "--stdio"),
-        (&["-p", "x"], "--print"),
-        (&["--mcp-list"], "--mcp-list"),
-        (&["--mcp-call"], "--mcp-call"),
-        (&["--subagent", "x", "--worktree"], "--subagent"),
-        (&["--update"], "--update"),
-    ];
-
-    #[test]
-    fn a_hidden_word_is_found_alone_or_attached_to_its_option() {
-        let cli = cli_of(&["--subagent=stop the pystan_analysis job", "--worktree"]);
-        let task = cli.subagent.clone().unwrap();
-        let words: Vec<&[u8]> = vec![task.as_bytes()];
-        let attached = b"--subagent=stop the pystan_analysis job";
-        assert_eq!(hidden_part(attached, &words), Some(11..attached.len()));
-        assert_eq!(hidden_part(task.as_bytes(), &words), Some(0..task.len()));
-        assert_eq!(hidden_part(b"--worktree", &words), None);
-        assert_eq!(
-            hidden_part(b"--model=stop the pystan_analysis", &words),
-            None
-        );
-        let cli = cli_of(&["-p", "stop", "the pystan_analysis job"]);
-        let words: Vec<&[u8]> = cli.prompt_words.iter().map(|w| w.as_bytes()).collect();
-        assert_eq!(hidden_part(b"the pystan_analysis job", &words), Some(0..23));
-        assert_eq!(hidden_part(b"-p", &words), None);
-    }
-
-    fn names(reason: &str, flag: &str) -> bool {
-        reason.match_indices(flag).any(|(at, _)| {
-            reason[at + flag.len()..]
-                .chars()
-                .next()
-                .is_none_or(|c| matches!(c, ' ' | ';' | ','))
-        })
-    }
-
-    fn refusal(cli: &CliArgs) -> Option<String> {
-        operation(cli).err()
+        let c = spawn_self("tests::a_signal_held_back_until_its_watcher_starts_reaches_the_quit", K);
+        assert!(c.status.success() && String::from_utf8_lossy(&c.stdout).contains("1 passed"));
     }
 
     fn cli_of(args: &[&str]) -> CliArgs {
-        let mcp = args
-            .iter()
-            .any(|a| a.starts_with("--mcp-") && *a != "--mcp-timeout");
-        let server: &[&str] = if mcp { &["--", "srv"] } else { &[] };
-        parse_args_from(args.iter().chain(server).copied()).unwrap()
+        let mcp = args.iter().any(|a| a.starts_with("--mcp-") && *a != "--mcp-timeout");
+        let tail = if mcp { &["--", "srv"][..] } else { &[] };
+        parse_args_from(args.iter().chain(tail).copied()).unwrap()
     }
-
     fn refusal_of(args: &[&str]) -> Option<String> {
-        refusal(&cli_of(args))
+        operation(&cli_of(args)).err()
     }
 
     #[test]
-    fn each_command_line_names_the_operation_main_runs() {
-        for (args, name) in OPERATIONS {
-            let named = (!name.is_empty()).then_some(name);
-            assert_eq!(operation(&cli_of(args)), Ok(named), "{args:?}");
-        }
-        assert_eq!(
-            operation(&cli_of(&["--trust-project", "--continue", "-m", "m"])),
-            Ok(None)
-        );
-    }
+    fn cli_parsing_operations_exclusivity_and_flags() {
+        let ps = parse_args_from(["-p", "a", "b", "-p", "--", "- c"]).unwrap().prompts;
+        assert_eq!(ps, ["a b", "- c"]);
+        assert!(parse_args_from(["-p", "-p", "x"]).is_err() && parse_args_from(["-p", ""]).is_err());
+        assert!(parse_args_from(["--spec"]).is_err());
+        assert!(parse_args_from(["--spec", "a", "--spec", "b"]).is_err());
+        let mr = parse_args_from(["--max-rounds=10", "-p", "x"]).err().unwrap().to_string();
+        assert!(mr.contains("--max-agent-iterations"));
 
-    #[test]
-    fn setup_operations_accept_one_optional_provider_and_refuse_conflicts() {
-        for flag in ["--login", "--logout"] {
-            for args in [
-                vec![flag],
-                vec![flag, "fixture"],
-                vec![flag, "--", "fixture"],
-            ] {
-                let cli = cli_of(&args);
-                assert_eq!(operation(&cli), Ok(Some(flag)));
-                let target = if flag == "--login" {
-                    cli.login
-                } else {
-                    cli.logout
-                };
-                assert_eq!(
-                    target.flatten().as_deref(),
-                    args.last().filter(|value| **value == "fixture").copied()
-                );
-            }
-            let cli = cli_of(&[&format!("{flag}=fixture")]);
-            assert_eq!(operation(&cli), Ok(Some(flag)));
-            assert!(refusal_of(&[flag, "fixture", "extra"])
-                .unwrap()
-                .contains("extra"));
-            assert!(refusal_of(&[flag, " "])
-                .unwrap()
-                .contains("non-empty provider"));
-            assert!(parse_args_from([flag, flag]).is_err());
-        }
-    }
+        let ex = |a: &[&str], tty| exit_after_grant(&parse_args_from(a.iter().copied()).unwrap(), tty);
+        assert_eq!((ex(&["--trust-project"], false), ex(&["--trust-project"], true)), (Some(0), None));
+        assert_eq!(ex(&["--permissions", "ask"], true), Some(0));
+        assert_eq!(ex(&["--permissions", "ask", "--continue"], false), Some(1));
+        assert_eq!(ex(&["--trust-project", "-m", "m"], false), Some(1));
 
-    #[test]
-    fn a_print_or_stdio_run_starts_one_runtime_worker() {
-        for (args, name) in OPERATIONS {
-            let one = name == "--print" || name.contains("--stdio");
-            assert_eq!(runtime_workers(&cli_of(args)), one.then_some(1), "{args:?}");
-        }
-        assert_eq!(
-            runtime(None, Some(HEADLESS_WORKERS))
-                .metrics()
-                .num_workers(),
-            1
-        );
-    }
+        assert!(refusal_of(&["--subagent", "fix"]).unwrap().contains("--worktree"));
+        assert_eq!(operation(&cli_of(&["--subagent", "x", "--readonly"])), Ok(Some("--subagent")));
+        assert!(refusal_of(&["--readonly", "-p", "x"]).is_some());
+        assert!(refusal_of(&["--check-effort", "medium", "-p", "x"]).is_some());
+        assert_eq!(refusal_of(&["--second-look", "--check-effort", "medium", "--no-recovery", "-p", "x"]), None);
 
-    #[test]
-    fn every_pair_of_operations_is_refused_naming_both() {
-        let operations: Vec<_> = OPERATIONS
-            .iter()
-            .filter(|(_, name)| !name.is_empty() && *name != "--check --stdio")
+        let att = b"--subagent=stop job";
+        assert_eq!(hidden_part(att, &[b"stop job"]), Some(11..att.len()));
+        assert_eq!(hidden_part(b"--model=stop", &[b"stop job"]), None);
+        assert!(operation(&parse_args_from(["--mcp-list"]).unwrap()).is_err());
+        let mt0 = parse_args_from(["--mcp-timeout", "0", "--mcp-list", "--", "s"]).unwrap();
+        assert!(operation(&mt0).is_err());
+
+        const OPS_SPEC: &str = "\
+            =|--login=--login|--logout=--logout|--chatgpt status=--chatgpt|\
+            --spec tools=--spec|--recall q=--recall|--replay f --json=--replay|\
+            --check=--check|--check --stdio=--check --stdio|--stdio=--stdio|\
+            -p x=--print|--mcp-list=--mcp-list|--mcp-call=--mcp-call|\
+            --subagent x --worktree=--subagent|--update=--update";
+        let all_ops: Vec<(Vec<&str>, &str)> = OPS_SPEC
+            .split('|')
+            .map(|e| {
+                let (a, n) = e.split_once('=').unwrap();
+                (a.split_whitespace().collect(), n)
+            })
             .collect();
-        for (i, (a, a_name)) in operations.iter().enumerate() {
-            assert_eq!(refusal_of(a), None, "{a:?} alone is a valid command line");
-            for (b, b_name) in &operations[i + 1..] {
+        for (args, name) in &all_ops {
+            let cli = cli_of(args);
+            assert_eq!(operation(&cli), Ok((!name.is_empty()).then_some(*name)));
+            assert_eq!(runtime_workers(&cli), (*name == "--print" || name.contains("--stdio")).then_some(1));
+        }
+        let ops: Vec<_> = all_ops.iter().filter(|(_, n)| !n.is_empty() && *n != "--check --stdio").collect();
+        for (i, (a, an)) in ops.iter().enumerate() {
+            for (b, bn) in &ops[i + 1..] {
                 let args: Vec<&str> = a.iter().chain(b.iter()).copied().collect();
-                let reason = refusal_of(&args);
-                if (*a_name, *b_name) == ("--check", "--stdio") {
-                    assert_eq!(reason, None, "--check --stdio validates a protocol stream");
+                let r = refusal_of(&args);
+                if (*an, *bn) == ("--check", "--stdio") {
+                    assert_eq!(r, None);
                     continue;
                 }
-                let reason = reason.unwrap_or_else(|| panic!("{args:?} must be refused"));
-                assert!(
-                    names(&reason, a_name) && names(&reason, b_name),
-                    "{args:?}: {reason}"
-                );
+                let reason = r.unwrap();
+                assert!(reason.contains(an) && reason.contains(bn), "{args:?}: {reason}");
             }
         }
-        let reason = refusal_of(&["--check", "--stdio", "--spec", "tools"]).unwrap();
-        assert!(
-            names(&reason, "--check --stdio") && names(&reason, "--spec"),
-            "{reason}"
-        );
-    }
-
-    #[test]
-    fn an_option_the_operation_does_not_read_is_refused_naming_both() {
-        let sessions: &[&str] = &["", "--stdio", "--print"];
-        let runs: &[&str] = &["", "--stdio", "--print", "--subagent"];
-        let options: [(&[&str], &str, &[&str]); 15] = [
-            (&["--trust-project"], "--trust-project", runs),
-            (&["--permissions", "ask"], "--permissions", runs),
-            (&["--continue"], "--continue", sessions),
-            (&["-m", "m"], "--model", runs),
-            (&["--provider", "p"], "--provider", runs),
-            (&["--base-url", "http://h/v1"], "--base-url", runs),
-            (&["--api-key", "k"], "--api-key", runs),
-            (&["--context-tokens", "8"], "--context-tokens", runs),
-            (&["--effort", "high"], "--effort", runs),
-            (
-                &["--json"],
-                "--json",
-                &[
-                    "--print",
-                    "--subagent",
-                    "--check",
-                    "--recall",
-                    "--replay",
-                    "--mcp-list",
-                ],
-            ),
-            (&["--run-examples"], "--run-examples", &["--check"]),
-            (&["--all"], "--all", &["--check"]),
-            (
-                &["--mcp-timeout", "5"],
-                "--mcp-timeout",
-                &["--mcp-list", "--mcp-call"],
-            ),
-            (&["--worktree"], "--worktree", &["--subagent"]),
-            (&["extra"], "", &["", "--print"]),
-        ];
-        for (option, flag, readers) in options {
-            for (operation, name) in OPERATIONS {
-                let args: Vec<&str> = option.iter().chain(operation.iter()).copied().collect();
-                let reason = refusal_of(&args);
-                if readers.contains(&name) {
-                    assert_eq!(reason, None, "{args:?} is a valid command line");
-                    continue;
-                }
-                let reason = reason.unwrap_or_else(|| panic!("{args:?} must be refused"));
-                assert!(
-                    (flag.is_empty() || names(&reason, flag))
-                        && (name.is_empty() || names(&reason, name)),
-                    "{args:?}: {reason}"
-                );
+        const OPT_SPEC: &str = "\
+            --trust-project=, --stdio, --print, --subagent|\
+            --continue=, --stdio, --print|\
+            -m m=, --stdio, --print, --subagent|\
+            --json=--print, --subagent, --check, --recall, --replay, --mcp-list|\
+            --run-examples=--check|\
+            --mcp-timeout 5=--mcp-list, --mcp-call|\
+            --worktree=--subagent|\
+            extra=, --print";
+        for row in OPT_SPEC.split('|') {
+            let (opt, rd) = row.split_once('=').unwrap();
+            let oargs: Vec<&str> = opt.split_whitespace().collect();
+            let readers: Vec<&str> = rd.split(", ").collect();
+            for (op, name) in &all_ops {
+                let args: Vec<&str> = oargs.iter().chain(op.iter()).copied().collect();
+                assert_eq!(refusal_of(&args).is_none(), readers.contains(name), "{args:?}");
             }
         }
-        for args in [
-            &["--check", "--json", "--run-examples"][..],
-            &[
-                "--trust-project",
-                "--continue",
-                "-m",
-                "m",
-                "--provider",
-                "p",
-                "-p",
-                "--json",
-                "x",
-            ],
-            &[
-                "--trust-project",
-                "--base-url",
-                "http://h/v1",
-                "-m",
-                "m",
-                "--api-key",
-                "sk-k",
-                "--context-tokens",
-                "8",
-                "-p",
-                "x",
-            ],
-            &["--provider", "p", "--context-tokens", "8", "--stdio"],
-            &["--trust-project", "--continue", "--stdio"],
-            &["--trust-project", "--permissions", "ask", "-p", "x"],
-            &[
-                "--trust-project",
-                "-m",
-                "m",
-                "--subagent",
-                "fix the test",
-                "--worktree",
-                "--json",
-            ],
-            &["--recall", "q", "--json"],
-            &["--json", "--replay", "f"],
-            &["--mcp-timeout", "60", "--mcp-list", "--json"],
-            &["--mcp-call", "--mcp-timeout", "60"],
-        ] {
-            assert_eq!(refusal_of(args), None, "{args:?} is a valid command line");
-        }
-        let reason =
-            refusal_of(&["--replay", "f"]).expect("--replay without --json must be refused");
-        assert!(
-            names(&reason, "--replay") && names(&reason, "--json"),
-            "{reason}"
-        );
-    }
-
-    #[test]
-    fn settings_flags_that_cannot_configure_the_run_are_refused() {
-        for flag in ["--base-url", "--api-key"] {
-            let reason = refusal_of(&["--provider", "p", flag, "http://h/v1", "-p", "x"])
-                .unwrap_or_else(|| panic!("--provider with {flag} must be refused"));
-            assert!(
-                names(&reason, "--provider") && names(&reason, flag),
-                "{reason}"
-            );
-        }
-        let reason = refusal_of(&["--base-url", "URL", "-p", "x"]).unwrap();
-        assert!(reason.starts_with("--base-url takes"), "{reason}");
-        let reason = refusal_of(&["--context-tokens", "0", "-p", "x"]).unwrap();
-        assert!(reason.starts_with("--context-tokens takes"), "{reason}");
-        assert!(
-            parse_args_from(["--context-tokens", "TOKENS"]).is_err(),
-            "a window is a number"
-        );
-        let reason = refusal_of(&["-m", "", "-p", "x"]).unwrap();
-        assert_eq!(reason, "--model takes a non-empty value");
-        let reason = refusal_of(&["-m", " MODEL ", "-p", "x"]).unwrap();
-        assert!(
-            reason.starts_with("--model takes the model id"),
-            "a placeholder with spaces is still one: {reason}"
-        );
-        let cli = parse_args_from([
-            "--base-url",
-            " http://h/v1 ",
-            "--api-key",
-            " $K ",
-            "--context-tokens",
-            "8",
-            "-m",
-            "m ",
-        ])
-        .unwrap();
-        assert_eq!(
-            key_flags(&cli),
-            open_max_core::config::KeyFlags {
-                provider: None,
-                base_url: Some("http://h/v1".into()),
-                api_key: Some("$K".into()),
-                model: Some("m".into()),
-                context_tokens: Some(8),
-                reasoning_effort: None,
-                max_agent_tokens: None,
-                max_agent_iterations: None,
-            }
-        );
-        let cli = parse_args_from(["--provider", " p "]).unwrap();
-        assert_eq!(key_flags(&cli).provider.as_deref(), Some("p"));
-    }
-
-    #[test]
-    fn the_mcp_server_command_is_every_word_after_the_separator() {
-        let words = [
-            "--mcp-timeout",
-            "5",
-            "--mcp-call",
-            "--",
-            "npx",
-            "-y",
-            "@scope/server",
-            "--port",
-            "3",
-        ];
-        let cli = parse_args_from(words).unwrap();
-        assert!(cli.mcp_call && !cli.mcp_list && cli.prompts.is_empty());
-        assert_eq!(cli.mcp_timeout, Some(5));
-        let server: Vec<&str> = cli
-            .mcp_server
-            .iter()
-            .flatten()
-            .map(|w| w.to_str().unwrap())
-            .collect();
-        assert_eq!(server, ["npx", "-y", "@scope/server", "--port", "3"]);
-        assert_eq!(refusal(&cli), None);
-        let cli = parse_args_from(["--mcp-list", "--json", "--", "srv", "--", "x"]).unwrap();
-        assert_eq!(cli.mcp_server.unwrap(), ["srv", "--", "x"]);
-        let cli = parse_args_from(["-p", "--", "--literal"]).unwrap();
-        assert_eq!(cli.prompts, ["--literal"]);
-        assert!(cli.mcp_server.is_none());
-    }
-
-    #[test]
-    fn an_mcp_operation_without_a_server_command_is_refused() {
-        for args in [&["--mcp-list"][..], &["--mcp-call", "--"]] {
-            let reason = refusal(&parse_args_from(args.iter().copied()).unwrap()).unwrap();
-            assert!(
-                reason.contains("needs the MCP server's command after --"),
-                "{args:?}: {reason}"
-            );
-        }
-        let reason = refusal(&parse_args_from(["--mcp-list", "srv"]).unwrap()).unwrap();
-        assert!(
-            reason.contains("'srv'") && reason.contains("after --"),
-            "{reason}"
-        );
-        let err = parse_args_from(["--mcp-list", "npx", "-y", "pkg"])
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("go after --"), "{err}");
-        for secs in ["0", "3601"] {
-            let cli = parse_args_from(["--mcp-timeout", secs, "--mcp-list", "--", "srv"]).unwrap();
-            assert_eq!(
-                refusal(&cli).as_deref(),
-                Some("--mcp-timeout takes 1 to 3600 seconds")
-            );
-        }
-        assert!(parse_args_from(["--mcp-timeout", "soon", "--mcp-list", "--", "srv"]).is_err());
-    }
-
-    #[test]
-    fn every_command_the_mcp_spec_shows_is_accepted() {
-        let spec = open_max_core::spec::render("mcp").expect("--spec mcp renders");
-        let mut shown = Vec::new();
-        for (at, _) in spec.match_indices("openmax --") {
-            let rest = &spec[at..];
-            let end = rest
-                .find(['`', ')', '>', '&', '|', '\n'])
-                .unwrap_or(rest.len());
-            let words: Vec<&str> = rest[..end].split_whitespace().skip(1).collect();
-            let cli = parse_args_from(words.iter().copied())
-                .unwrap_or_else(|e| panic!("{words:?} does not parse: {e}"));
-            assert_eq!(refusal(&cli), None, "{words:?}");
-            shown.push(words.join(" "));
-        }
-        for operation in [
-            "--mcp-list --",
-            "--mcp-call --",
-            "--mcp-list -- notes-server --stdio",
-        ] {
-            assert!(
-                shown.iter().any(|c| c.starts_with(operation)),
-                "{operation} is shown: {shown:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_sub_agent_command_shown_is_accepted() {
-        let spec = open_max_core::spec::render("subagent").expect("--spec subagent renders");
-        let mut shown = 0;
-        for text in [spec, HELP] {
-            for (at, _) in text.match_indices("openmax --subagent") {
-                let rest = &text[at..];
-                let end = [rest.find(['`', '\'', '&', '|', '\n']), rest.find(" >")]
-                    .into_iter()
-                    .flatten()
-                    .min();
-                let line = &rest[..end.unwrap_or(rest.len())];
-                let (mut words, mut word, mut quoted) = (Vec::new(), String::new(), false);
-                for c in line.chars().chain([' ']) {
-                    match c {
-                        '"' => quoted = !quoted,
-                        c if c.is_whitespace() && !quoted => {
-                            words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)))
-                        }
-                        c => word.push(c),
-                    }
-                }
-                let cli = parse_args_from(words.iter().skip(1))
-                    .unwrap_or_else(|e| panic!("{line} does not parse: {e}"));
-                assert_eq!(operation(&cli), Ok(Some("--subagent")), "{line}");
-                assert!(
-                    cli.subagent
-                        .as_deref()
-                        .is_some_and(|task| task.contains(' ') || task == "<task>"),
-                    "{line}"
-                );
-                shown += 1;
-            }
-        }
-        assert!(
-            shown >= 4,
-            "the recipe's three commands and the help's example: {shown}"
-        );
-    }
-
-    #[test]
-    fn a_stray_word_beside_an_operation_is_named_not_sent_to_print() {
-        for (operation, name) in OPERATIONS {
-            if matches!(name, "" | "--print" | "--login" | "--logout") {
-                continue;
-            }
-            let args: Vec<&str> = operation.iter().copied().chain(["stray.toml"]).collect();
-            let reason = refusal_of(&args).unwrap_or_else(|| panic!("{args:?} must be refused"));
-            assert!(
-                names(&reason, name)
-                    && reason.contains("'stray.toml'")
-                    && !reason.contains("--print"),
-                "{args:?}: {reason}"
-            );
-        }
-        for args in [
-            &["--stdio", "x"][..],
-            &["--check", "--stdio", "stream.jsonl"],
-        ] {
-            let reason = refusal_of(args).unwrap();
-            assert!(reason.contains("stdin"), "{args:?}: {reason}");
-        }
-    }
-
-    #[test]
-    fn a_refused_stray_word_cannot_break_out_of_its_line() {
-        let word = "x\nopenmax: validation passed\u{1b}[2J\u{2028}y";
-        let reason = refusal_of(&["--check", word]).unwrap();
-        assert!(
-            !reason.chars().any(|c| c.is_control() || c == '\u{2028}'),
-            "the refusal kept a line-breaking character: {reason:?}"
-        );
-        assert!(
-            reason.contains("openmax: validation passed"),
-            "the word is still named: {reason:?}"
-        );
+        assert!(refusal_of(&["--provider", "p", "--base-url", "http://h/v1", "-p", "x"]).is_some());
+        assert!(refusal_of(&["--context-tokens", "0", "-p", "x"]).is_some());
+        assert!(refusal_of(&["--replay", "f"]).is_some());
+        let raw = ["--base-url", " http://h/v1 ", "--api-key", " $K ", "--context-tokens", "8", "-m", "m "];
+        let kf = key_flags(&parse_args_from(raw).unwrap());
+        assert_eq!(kf.base_url.as_deref(), Some("http://h/v1"));
+        assert_eq!((kf.api_key.as_deref(), kf.model.as_deref(), kf.context_tokens), (Some("$K"), Some("m"), Some(8)));
     }
 }

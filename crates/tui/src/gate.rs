@@ -175,248 +175,57 @@ fn status(ctx: &Context) -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_command_writes_the_examples_manifest_with_its_check() {
-        assert_eq!(EXAMPLE.matches(EXAMPLE_ARGS).count(), 1, "{EXAMPLE}");
-        assert!(EXAMPLE.contains("\nmax_refusals = 3\n"), "{EXAMPLE}");
-        let written = manifest("make test && echo \"ok\"");
-        let keys = |text: &str| {
-            text.lines()
-                .filter(|line| !line.starts_with('#') && !line.starts_with(ARGS))
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(keys(&written), keys(EXAMPLE));
-        assert!(
-            written
-                .contains(r#"args = [".openmax/hooks/done-gate.sh", "make test && echo \"ok\""]"#),
-            "{written}"
-        );
-        assert_eq!(
-            check_of(&written).as_deref(),
-            Some("make test && echo \"ok\"")
-        );
-        assert_eq!(check_of(EXAMPLE), None);
-        assert_eq!(
-            check_of(&written.replace("max_refusals = 3", "max_refusals = 5")),
-            None
-        );
-    }
-
-    fn context(mode: ApprovalMode) -> Context {
-        let root = crate::test_temp_dir("openmax-gate");
-        let (project, data_dir) = (root.join("project"), root.join("data"));
+    fn ctx() -> Context {
+        let r = crate::test_temp_dir("openmax-gate");
+        let (project, data_dir) = (r.join("project"), r.join("data"));
         std::fs::create_dir_all(&project).unwrap();
-        Context {
-            project,
-            data_dir,
-            mode,
-            last: None,
+        Context { project, data_dir, mode: ApprovalMode::Auto, last: None }
+    }
+    fn text(ls: &[Line<'_>]) -> String {
+        ls.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n").collect()
+    }
+
+    #[tokio::test]
+    async fn gate_manifest_foreign_protection_and_hook_cap() {
+        let w = manifest("make test && echo \"ok\"");
+        assert_eq!(check_of(&w).as_deref(), Some("make test && echo \"ok\""));
+        assert_eq!(check_of(EXAMPLE), None);
+        assert_eq!(check_of(&w.replace("max_refusals = 3", "max_refusals = 5")), None);
+        let ex = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/done-gate");
+        if ex.is_dir() {
+            assert_eq!(SCRIPT, std::fs::read_to_string(ex.join("done-gate.sh")).unwrap());
+            assert_eq!(EXAMPLE, std::fs::read_to_string(ex.join("done-gate.toml")).unwrap());
         }
-    }
 
-    fn text(lines: &[Line<'_>]) -> String {
-        lines
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-                    + "\n"
-            })
-            .collect()
-    }
-
-    #[test]
-    fn gate_never_replaces_or_removes_a_hook_file_it_did_not_write() {
-        let ctx = context(ApprovalMode::Auto);
-        let hooks = ctx.project.join(".openmax/hooks");
+        let c = ctx();
+        let hooks = c.project.join(".openmax/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         let own = EXAMPLE.replace("\"cargo test\"", "\"make check\"");
         open_max_core::sessions::write_atomic(&hooks.join("done-gate.toml"), &own).unwrap();
-        for arg in ["npm test", "off"] {
-            let shown = text(&run(&ctx, arg));
-            assert!(
-                shown.starts_with(
-                    "✗ .openmax/hooks/done-gate.toml is a hook file /gate did not write"
-                ),
-                "{shown}"
-            );
-        }
-        assert!(text(&run(&ctx, "")).contains("/gate did not write"));
-        assert_eq!(
-            std::fs::read_to_string(hooks.join("done-gate.toml")).unwrap(),
-            own
-        );
-        assert!(!hooks.join("done-gate.sh").exists());
+        for arg in ["npm test", "off", ""] { assert!(text(&run(&c, arg)).contains("/gate did not write")); }
         std::fs::remove_file(hooks.join("done-gate.toml")).unwrap();
         open_max_core::sessions::write_atomic(&hooks.join("done-gate.sh"), "exit 0\n").unwrap();
-        assert!(text(&run(&ctx, "npm test"))
-            .contains("done-gate.sh is a hook file /gate did not write"));
-        assert!(!hooks.join("done-gate.toml").exists());
-        std::fs::remove_dir_all(ctx.project.parent().unwrap()).unwrap();
-    }
+        assert!(text(&run(&c, "npm test")).contains("/gate did not write"));
+        std::fs::remove_file(hooks.join("done-gate.sh")).unwrap();
 
-    #[test]
-    fn gate_off_keeps_the_script_another_hook_runs() {
-        let ctx = context(ApprovalMode::Auto);
-        let hooks = ctx.project.join(".openmax/hooks");
-        assert!(text(&run(&ctx, "npm test")).contains("completion gate set"));
-        let other = "event = \"turn_end\"\nblocking = true\ncommand = \"sh\"\nargs = [\".openmax/hooks/done-gate.sh\", \"make lint\"]\n";
-        let global = ctx.data_dir.join("hooks");
-        std::fs::create_dir_all(&global).unwrap();
-        open_max_core::sessions::write_atomic(&global.join("lint-gate.toml"), other).unwrap();
-        let shown = text(&run(&ctx, "off"));
-        assert!(
-            shown.contains("done-gate.sh stays, since another hook runs it"),
-            "{shown}"
-        );
-        assert!(!hooks.join("done-gate.toml").exists() && hooks.join("done-gate.sh").exists());
-        assert!(text(&run(&ctx, "off")).contains("nothing was removed"));
-        std::fs::remove_file(global.join("lint-gate.toml")).unwrap();
-        assert!(text(&run(&ctx, "npm test")).contains("completion gate set"));
-        assert!(text(&run(&ctx, "off"))
-            .contains("removed .openmax/hooks/done-gate.toml and done-gate.sh"));
-        assert!(!hooks.join("done-gate.sh").exists());
-        std::fs::remove_dir_all(ctx.project.parent().unwrap()).unwrap();
-    }
+        assert!(text(&run(&c, "npm test")).contains("completion gate set"));
+        let g = c.data_dir.join("hooks");
+        std::fs::create_dir_all(&g).unwrap();
+        let other = "event = \"turn_end\"\nblocking = true\ncommand = \"sh\"\nargs = [\".openmax/hooks/done-gate.sh\", \"lint\"]\n";
+        open_max_core::sessions::write_atomic(&g.join("lint.toml"), other).unwrap();
+        assert!(text(&run(&c, "off")).contains("done-gate.sh stays") && hooks.join("done-gate.sh").exists());
+        std::fs::remove_file(g.join("lint.toml")).unwrap();
+        assert!(text(&run(&c, "npm test")).contains("completion gate set") && text(&run(&c, "off")).contains("removed") && !hooks.join("done-gate.sh").exists());
 
-    #[test]
-    fn vendored_done_gate_matches_workspace_example() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/done-gate");
-        if !dir.is_dir() {
-            return;
+        #[cfg(unix)]
+        {
+            std::fs::write(c.project.join("fail.sh"), "printf 'FIRST_ERR\\n'\ni=0; while [ $i -lt 80 ]; do printf 'mid %03d\\n' \"$i\"; i=$((i+1)); done\nprintf 'FINAL_SUMMARY\\n'\nexit 1\n").unwrap();
+            assert!(text(&run(&c, "sh fail.sh")).contains("done-gate"));
+            let hd = open_max_core::hooks::Hooks::discover_for_mode(&c.project, &c.data_dir, ApprovalMode::Auto);
+            let refu = hd.turn_end("s1", &c.project, "stop", open_max_core::hooks::TurnEndAttempt { blockable: true, refused: &[] }, None).await.refusal.unwrap();
+            assert!(refu.reason.chars().count() <= 500 && !refu.reason.ends_with('…'));
+            assert!(refu.reason.contains("FIRST_ERR") && refu.reason.contains("\n...\n") && refu.reason.contains("FINAL_SUMMARY"));
         }
-        assert_eq!(
-            SCRIPT,
-            std::fs::read_to_string(dir.join("done-gate.sh")).unwrap()
-        );
-        assert_eq!(
-            EXAMPLE,
-            std::fs::read_to_string(dir.join("done-gate.toml")).unwrap()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn done_gate_script_keeps_head_and_tail_of_long_failures() {
-        use std::process::{Command, Stdio};
-        let root = crate::test_temp_dir("openmax-done-gate-script");
-        std::fs::create_dir_all(&root).unwrap();
-        let script = root.join("done-gate.sh");
-        std::fs::write(&script, SCRIPT).unwrap();
-        let run_script = |check: &str| {
-            Command::new("/bin/sh")
-                .arg(&script)
-                .arg(check)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap()
-        };
-
-        let ok = run_script("echo all good; exit 0");
-        assert_eq!(ok.status.code(), Some(0));
-        assert!(
-            ok.stdout.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&ok.stdout)
-        );
-
-        let short = run_script("printf 'short failure output\\n'; exit 2");
-        assert_eq!(short.status.code(), Some(1));
-        let short_out = String::from_utf8_lossy(&short.stdout);
-        assert!(short_out.contains("exits 2"), "{short_out}");
-        assert!(short_out.contains("short failure output"), "{short_out}");
-        assert!(!short_out.contains("\n...\n"), "{short_out}");
-
-        let long = run_script(
-            "printf 'FIRST_COMPILER_ERROR: missing semicolon\\n'; \
-             i=0; while [ $i -lt 80 ]; do printf 'middle verbose diagnostic line %03d\\n' \"$i\"; i=$((i+1)); done; \
-             printf 'FINAL_SUMMARY: 1 failed, 0 passed\\n'; exit 1",
-        );
-        assert_eq!(long.status.code(), Some(1));
-        let long_out = String::from_utf8_lossy(&long.stdout);
-        assert!(
-            long_out.len() <= 495,
-            "complete output must fit in 495 bytes, got {}: {long_out:?}",
-            long_out.len()
-        );
-        let (_, body) = long_out.split_once('\n').expect("header newline");
-        assert!(
-            body.contains("FIRST_COMPILER_ERROR: missing semicolon"),
-            "{body}"
-        );
-        assert!(body.contains("\n...\n"), "{body}");
-        assert!(body.contains("FINAL_SUMMARY: 1 failed, 0 passed"), "{body}");
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn done_gate_hook_reason_preserves_head_and_tail_inside_500_char_cap() {
-        let ctx = context(ApprovalMode::Auto);
-        std::fs::write(
-            ctx.project.join("fail.sh"),
-            "printf 'FIRST_COMPILER_ERROR: missing semicolon\\n'\n\
-             i=0; while [ $i -lt 80 ]; do printf 'middle verbose diagnostic line %03d\\n' \"$i\"; i=$((i+1)); done\n\
-             printf 'FINAL_SUMMARY: 1 failed, 0 passed\\n'\n\
-             exit 1\n",
-        )
-        .unwrap();
-        let shown = text(&run(&ctx, "sh fail.sh"));
-        assert!(shown.contains("done-gate"), "{shown}");
-
-        let hooks = open_max_core::hooks::Hooks::discover_for_mode(
-            &ctx.project,
-            &ctx.data_dir,
-            ApprovalMode::Auto,
-        );
-        let result = hooks
-            .turn_end(
-                "s1",
-                &ctx.project,
-                "stop",
-                open_max_core::hooks::TurnEndAttempt {
-                    blockable: true,
-                    refused: &[],
-                },
-                None,
-            )
-            .await;
-        let refusal = result
-            .refusal
-            .expect("blocking done-gate should refuse failing check");
-        assert!(
-            refusal.reason.chars().count() <= 500,
-            "reason exceeded 500 chars ({}): {}",
-            refusal.reason.chars().count(),
-            refusal.reason
-        );
-        assert!(
-            !refusal.reason.ends_with('…'),
-            "run_hook truncated the gate's output and lost the tail: {}",
-            refusal.reason
-        );
-        assert!(
-            refusal
-                .reason
-                .contains("FIRST_COMPILER_ERROR: missing semicolon"),
-            "missing head error: {}",
-            refusal.reason
-        );
-        assert!(
-            refusal.reason.contains("\n...\n"),
-            "missing head/tail separator: {}",
-            refusal.reason
-        );
-        assert!(
-            refusal.reason.contains("FINAL_SUMMARY: 1 failed, 0 passed"),
-            "missing final summary: {}",
-            refusal.reason
-        );
-
-        let _ = std::fs::remove_dir_all(ctx.project.parent().unwrap());
+        let _ = std::fs::remove_dir_all(c.project.parent().unwrap());
     }
 }

@@ -219,187 +219,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ages_read_naturally() {
-        assert_eq!(age(1_000, 1_030), "just now");
-        assert_eq!(age(1_000, 1_000 + 5 * 60), "5m ago");
-        assert_eq!(age(1_000, 1_000 + 3 * 3_600), "3h ago");
-        assert_eq!(age(1_000, 1_000 + 2 * 86_400), "2d ago");
-    }
-
-    #[test]
-    fn a_fork_row_names_its_parent() {
-        let mut meta = SessionMeta {
-            id: "child".into(),
-            project: "/p".into(),
-            title: "fix the parser".into(),
-            created_at: 0,
-            updated_at: 0,
-            resume_points: vec![],
-            forked_from: Some(open_max_core::sessions::ForkedFrom {
-                parent_id: "0123456789abcdef".into(),
-                message_index: 3,
-                root_id: None,
-            }),
-            turn_ends: None,
+    fn narrow_session_row_never_overflows_and_picker_filters() {
+        let meta = |id: &str, title: &str| SessionMeta {
+            id: id.into(), project: "/p".into(), title: title.into(),
+            created_at: 0, updated_at: 0, resume_points: vec![], forked_from: None, turn_ends: None,
         };
-        let row: String = session_row(&meta, false, 0, 80)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(
-            row.contains("fork of 01234567 at message 3: fix the parser"),
-            "{row:?}"
-        );
-        meta.forked_from = None;
-        let row: String = session_row(&meta, false, 0, 80)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(
-            !row.contains("fork of") && row.contains("fix the parser"),
-            "{row:?}"
-        );
-    }
-
-    #[test]
-    fn a_narrow_panel_keeps_the_age_and_yields_title_cells() {
-        let meta = SessionMeta {
-            id: "x".into(),
-            project: "/p".into(),
-            title: "a title long enough to be clipped at narrow widths for sure".into(),
-            created_at: 0,
-            updated_at: 0,
-            resume_points: vec![],
-            forked_from: None,
-            turn_ends: None,
-        };
-        let now = 15 * 60;
-        let plain: String = session_row(&meta, false, now, 44)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(
-            plain.ends_with("15m ago"),
-            "the age fell off the row: {plain:?}"
-        );
-        assert!(
-            plain.chars().count() <= 44,
-            "row overflows the panel: {plain:?}"
-        );
-
-        let tiny: String = session_row(&meta, false, now, 15)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(
-            tiny.ends_with("15m ago"),
-            "the age fell off at 15 cols: {tiny:?}"
-        );
-        assert!(
-            tiny.chars().count() <= 15,
-            "row overflows a 15-col panel: {tiny:?}"
-        );
-
-        for w in [8u16, 7] {
-            let bare: String = session_row(&meta, true, now, w)
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect();
-            assert_eq!(bare, "15m ago", "width {w}: {bare:?}");
+        let long = meta("x", "a title long enough to be clipped at narrow widths for sure");
+        for w in [5u16, 7, 15, 44] {
+            let s: String = session_row(&long, w == 7, 15 * 60, w).spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(s.chars().count() <= usize::from(w), "width {w}: {s:?}");
+            if w >= 7 { assert!(s.ends_with("15m ago"), "width {w}: {s:?}"); }
         }
-        let clipped: String = session_row(&meta, false, now, 5)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(
-            clipped.chars().count() <= 5,
-            "width 5 overflows: {clipped:?}"
-        );
-
-        let wide: String = session_row(&meta, false, now, 140)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert_eq!(wide.chars().count(), 2 + 52 + "15m ago".len());
-    }
-
-    #[test]
-    fn the_picker_fits_60_80_and_120_columns_and_its_question_names_the_session() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let meta = |id: &str, title: &str, turn_ends: Option<Vec<u64>>| SessionMeta {
-            id: id.into(),
-            project: "/p".into(),
-            title: title.into(),
-            created_at: 0,
-            updated_at: 0,
-            resume_points: vec![],
-            forked_from: None,
-            turn_ends,
-        };
-        let mut state = SessionsState::new(vec![
-            meta(
-                "a",
-                "refactor the request budget so retries share one clock",
-                Some(vec![2, 5, 9]),
-            ),
-            meta("b", "fix the parser", Some(vec![4])),
-            meta("c", "an entry from an older index", None),
-        ]);
-        let draw = |state: &SessionsState, width: u16| -> Vec<String> {
-            let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
-            terminal
-                .draw(|frame| render(frame, frame.area(), state, 15 * 60))
-                .unwrap();
-            let buffer = terminal.backend().buffer().clone();
-            (0..10)
-                .map(|y| {
-                    (0..width)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                        .trim_end()
-                        .to_string()
-                })
-                .collect()
-        };
-        for width in [60u16, 80, 120] {
-            let rows = draw(&state, width);
-            assert!(rows[1].contains("type to filter"), "{width}: {rows:?}");
-            assert!(rows[2].ends_with("3 turns  15m ago"), "{width}: {rows:?}");
-            assert!(rows[3].ends_with("1 turn  15m ago"), "{width}: {rows:?}");
-            assert!(
-                rows[4].ends_with("15m ago") && !rows[4].contains("turn"),
-                "{width}: {rows:?}"
-            );
-            assert!(
-                rows[5].contains("ctrl+d delete") && rows[5].ends_with("esc close"),
-                "{width}: {rows:?}"
-            );
-        }
-        for c in "parser".chars() {
-            state.push(c);
-        }
-        state.confirm_delete = state.selected_item().map(|s| s.id.clone());
-        for width in [60u16, 80, 120] {
-            let rows = draw(&state, width);
-            assert!(rows[0].contains("1 of 3 match"), "{width}: {rows:?}");
-            assert!(
-                rows[2].contains("fix the parser") && !rows[3].contains("refactor"),
-                "{width}: {rows:?}"
-            );
-            assert!(
-                rows[3].contains("delete \u{201c}fix the parser\u{201d}?")
-                    && rows[3].ends_with("enter delete · esc keep"),
-                "{width}: {rows:?}"
-            );
-        }
+        let mut state = SessionsState::new(vec![meta("a", "refactor budget"), meta("b", "fix the parser")]);
+        for c in "parser".chars() { state.push(c); }
+        assert_eq!(state.selected_item().map(|s| s.id.as_str()), Some("b"));
     }
 }

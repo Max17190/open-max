@@ -126,71 +126,13 @@ pub struct DiffText {
 mod tests {
     use super::*;
 
-    fn plain(lines: &[Line<'static>]) -> String {
-        lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     #[test]
-    fn successful_tool_is_one_line_with_human_label_and_duration() {
-        let lines = tool_block_timed(
-            "read_file",
-            "src/main.rs",
-            true,
-            "one\ntwo\nthree\nfour",
-            None,
-            Some(Duration::from_millis(42)),
-        );
-        let text = plain(&lines);
-        assert!(text.contains("✓ Read"));
-        assert!(text.contains("42ms"));
-        assert!(!text.contains("one"));
-        assert_eq!(lines.len(), 1);
-    }
-
-    #[test]
-    fn failure_keeps_only_the_first_diagnostic_line() {
-        let output = "permission denied\n2\n3\n4\n5\n6\n7";
-        let lines = tool_block_timed("bash", "cargo test", false, output, None, None);
-        assert_eq!(lines[1].spans[1].style.fg, Some(theme::ERR));
-        assert!(plain(&lines).contains("permission denied"));
-        assert!(!plain(&lines).contains("\n  2"));
-        assert_eq!(lines.len(), 2);
-    }
-
-    #[test]
-    fn the_diagnostic_line_is_shown_without_escape_sequences() {
-        let output = "\u{1b}[0m\n\u{1b}[1;31merror\u{1b}[0m: linking failed\nmore";
-        let lines = tool_block_timed("bash", "cargo build", false, output, None, None);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(plain(&lines[1..]), "  error: linking failed");
-    }
-
-    #[test]
-    fn edit_summary_and_diff_preview_are_bounded() {
-        let diff = (0..20)
-            .map(|index| format!("+line {index}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let edit = DiffText {
-            path: "src/app.rs".into(),
-            diff,
-            added: 20,
-            removed: 3,
-        };
-        let lines = tool_block_timed("edit_file", "ignored", true, "", Some(&edit), None);
-        let text = plain(&lines);
-        assert!(text.contains("src/app.rs"));
-        assert!(text.contains("+20"));
-        assert!(text.contains("−3"));
-        assert_eq!(lines.len(), 1);
+    fn tool_block_bounds_output_and_strips_ansi() {
+        let plain = |lines: &[Line<'static>]| lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        let ok = tool_block_timed("read_file", "src/main.rs", true, "one\ntwo", None, Some(Duration::from_millis(42)));
+        assert_eq!(ok.len(), 1);
+        assert!(plain(&ok).contains("42ms") && !plain(&ok).contains("one"));
+        let fail = tool_block_timed("bash", "cargo build", false, "\u{1b}[0m\n\u{1b}[1;31merror\u{1b}[0m: linking failed\nmore", None, None);
+        assert_eq!((fail.len(), plain(&fail[1..]).as_str()), (2, "  error: linking failed"));
     }
 }

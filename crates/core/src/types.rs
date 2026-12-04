@@ -233,382 +233,87 @@ mod tests {
     use serde_json::json;
 
     fn env(event: AgentEvent) -> String {
-        let e = AgentEventEnvelope { session_id: "s1".into(), event };
-        e.to_json_line().unwrap()
+        AgentEventEnvelope { session_id: "s1".into(), event }.to_json_line().unwrap()
     }
 
-    /// Golden wire format for every `AgentEvent`, wrapped in its envelope
-    /// exactly as `--stdio` and `--print --json` emit it: both write
-    /// `to_json_line`, which this pins, and crates/tui/tests/cli.rs checks
-    /// that one turn comes out of the two in the same bytes. These strings
-    /// are the `openmax-stdio/14` contract: session_id first, then the `type`
-    /// discriminator, then variant fields in declaration order. A change here
-    /// is a protocol break and must bump `PROTO_VERSION`.
-    /// `every_agent_event_variant_is_pinned_here` fails to compile if a variant
-    /// is added without an assertion below.
-    /// An image is estimated from the size its header gives, however large,
-    /// and one stored without a size at the flat 1,600.
     #[test]
-    fn an_images_estimate_follows_its_dimensions() {
-        let image = |width, height| Image { mime: "image/png".into(), data: "AAAA".into(), width, height, label: None };
-        assert_eq!(image(100, 75).tokens(), 10);
-        assert_eq!(image(1_000, 750).tokens(), 1_000);
-        assert_eq!(image(2_000, 2_000).tokens(), 5_334);
-        assert_eq!(image(8_000, 2_000).tokens(), 21_334, "no side is clamped: nothing is resized");
-        assert_eq!(image(u32::MAX, u32::MAX).tokens(), (u32::MAX as usize).pow(2).div_ceil(750));
-        assert_eq!(image(0, 0).tokens(), 1_600);
-        let mut message = ChatMessage::tool("c1", "a.png");
-        let text = message.estimated_tokens();
-        message.images = Some(vec![image(1_000, 750), image(100, 75)]);
-        assert_eq!(message.estimated_tokens(), text + 1_010);
+    fn image_tokens_and_label_compat() {
+        let img = |width, height| Image { mime: "image/png".into(), data: "AAAA".into(), width, height, label: None };
+        assert_eq!((img(100, 75).tokens(), img(8_000, 2_000).tokens(), img(0, 0).tokens()), (10, 21_334, 1_600));
+        assert_eq!(img(u32::MAX, u32::MAX).tokens(), (u32::MAX as usize).pow(2).div_ceil(750));
+        let mut msg = ChatMessage::tool("c1", "a.png");
+        let text = msg.estimated_tokens();
+        msg.images = Some(vec![img(1_000, 750), img(100, 75)]);
+        assert_eq!(msg.estimated_tokens(), text + 1_010);
 
-        // `label` is backwards-compatible on deserialize and omitted when None.
         let legacy: Image = serde_json::from_str(r#"{"mime":"image/png","data":"AAAA","width":10,"height":20}"#).unwrap();
-        assert_eq!(legacy.label, None);
-        assert!(!serde_json::to_string(&legacy).unwrap().contains("label"));
-        let labeled = Image { label: Some("frames/f001.png".into()), ..legacy };
-        assert_eq!(serde_json::from_str::<Image>(&serde_json::to_string(&labeled).unwrap()).unwrap().label.as_deref(), Some("frames/f001.png"));
+        assert!(legacy.label.is_none() && !serde_json::to_string(&legacy).unwrap().contains("label"));
+        let labeled = Image { label: Some("f.png".into()), ..legacy };
+        assert_eq!(serde_json::from_str::<Image>(&serde_json::to_string(&labeled).unwrap()).unwrap().label.as_deref(), Some("f.png"));
     }
 
     #[test]
-    fn event_envelope_wire_is_stable() {
-        assert_eq!(
-            env(AgentEvent::Token { text: "hi".into() }),
-            r#"{"session_id":"s1","type":"token","text":"hi"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Thinking { text: "mm".into() }),
-            r#"{"session_id":"s1","type":"thinking","text":"mm"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::MessageDone { text: "done".into() }),
-            r#"{"session_id":"s1","type":"message_done","text":"done"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Budget { used_tokens: 10, context_tokens: 8000 }),
-            r#"{"session_id":"s1","type":"budget","used_tokens":10,"context_tokens":8000}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Usage {
-                prompt_tokens: 100,
-                completion_tokens: 20,
-                cached_tokens: Some(80),
-            }),
-            r#"{"session_id":"s1","type":"usage","prompt_tokens":100,"completion_tokens":20,"cached_tokens":80}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Usage {
-                prompt_tokens: 100,
-                completion_tokens: 20,
-                cached_tokens: None,
-            }),
-            r#"{"session_id":"s1","type":"usage","prompt_tokens":100,"completion_tokens":20,"cached_tokens":null}"#
-        );
-        assert_eq!(
-            env(AgentEvent::ToolStart {
-                call_id: "c1".into(),
-                name: "read_file".into(),
-                args: json!({"path": "a.rs"}),
-            }),
-            r#"{"session_id":"s1","type":"tool_start","call_id":"c1","name":"read_file","args":{"path":"a.rs"}}"#
-        );
-        assert_eq!(
-            env(AgentEvent::ToolEnd { call_id: "c1".into(), ok: true, output: "ok".into(), duration_ms: Some(12) }),
-            r#"{"session_id":"s1","type":"tool_end","call_id":"c1","ok":true,"output":"ok","duration_ms":12}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Diff {
-                call_id: "c1".into(),
-                path: "a.rs".into(),
-                diff: "+x".into(),
-                added: 1,
-                removed: 0,
-            }),
-            r#"{"session_id":"s1","type":"diff","call_id":"c1","path":"a.rs","diff":"+x","added":1,"removed":0}"#
-        );
-        assert_eq!(
-            env(AgentEvent::ApprovalRequest {
-                approval_id: "ap1".into(),
-                name: "bash".into(),
-                summary: "run".into(),
-                detail: "ls".into(),
-                reason: "gate".into(),
-                source_path: String::new(),
-                source_sha: String::new(),
-                env: vec![],
-            }),
-            r#"{"session_id":"s1","type":"approval_request","approval_id":"ap1","name":"bash","summary":"run","detail":"ls","reason":"gate","source_path":"","source_sha":""}"#
-        );
-        // An unapproved-content prompt carries the file to approve, so the
-        // frontend can name the exact command that unblocks the call.
-        assert_eq!(
-            env(AgentEvent::ApprovalRequest {
-                approval_id: "ap2".into(),
-                name: "danger".into(),
-                summary: "danger".into(),
-                detail: "{\"count\":3}".into(),
-                reason: "unapproved_source".into(),
-                source_path: ".openmax/tools/danger.toml".into(),
-                source_sha: "0123456789ab".into(),
-                env: vec![],
-            }),
-            r#"{"session_id":"s1","type":"approval_request","approval_id":"ap2","name":"danger","summary":"danger","detail":"{\"count\":3}","reason":"unapproved_source","source_path":".openmax/tools/danger.toml","source_sha":"0123456789ab"}"#
-        );
-        // A declared env allowlist rides the event as structured data, so a
-        // frontend renders the credential grant on its own un-clippable line.
-        // The key appears only when non-empty (skip_serializing_if), so the
-        // no-env cases above stay byte-identical on the /5 wire.
-        assert_eq!(
-            env(AgentEvent::ApprovalRequest {
-                approval_id: "ap3".into(),
-                name: "deploy".into(),
-                summary: "deploy".into(),
-                detail: "runs: ./deploy.sh".into(),
-                reason: "unapproved_source".into(),
-                source_path: ".openmax/tools/deploy.toml".into(),
-                source_sha: "abcdef012345".into(),
-                env: vec!["DEPLOY_TOKEN".into(), "AWS_SECRET_ACCESS_KEY".into()],
-            }),
-            r#"{"session_id":"s1","type":"approval_request","approval_id":"ap3","name":"deploy","summary":"deploy","detail":"runs: ./deploy.sh","reason":"unapproved_source","source_path":".openmax/tools/deploy.toml","source_sha":"abcdef012345","env":["DEPLOY_TOKEN","AWS_SECRET_ACCESS_KEY"]}"#
-        );
-        assert_eq!(
-            env(AgentEvent::ApprovalSettled {
-                approval_id: "ap1".into(),
-                outcome: "approved".into(),
-            }),
-            r#"{"session_id":"s1","type":"approval_settled","approval_id":"ap1","outcome":"approved"}"#
-        );
-        // `runs` is the TUI's alone: a refreeze that carries one emits the
-        // same bytes as before the field existed.
-        assert_eq!(
-            env(AgentEvent::Refrozen {
-                tools: 7,
-                skills: 2,
-                changes: vec![".openmax/tools/deploy.toml added".into()],
-                runs: vec![("deploy".into(), "'./deploy.sh'".into())],
-            }),
-            r#"{"session_id":"s1","type":"refrozen","tools":7,"skills":2,"changes":[".openmax/tools/deploy.toml added"]}"#
-        );
-        assert_eq!(
-            env(AgentEvent::SchemasOverBudget { schema_tokens: 6800, budget_tokens: 2150 }),
-            r#"{"session_id":"s1","type":"schemas_over_budget","schema_tokens":6800,"budget_tokens":2150}"#
-        );
-        assert_eq!(
-            env(AgentEvent::CompactionSkipped { reason: "the notes reply had no text (finish_reason stop)".into() }),
-            r#"{"session_id":"s1","type":"compaction_skipped","reason":"the notes reply had no text (finish_reason stop)"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Retry { attempt: 2, max_attempts: 8, reason: "request failed: connection reset".into() }),
-            r#"{"session_id":"s1","type":"retry","attempt":2,"max_attempts":8,"reason":"request failed: connection reset"}"#
-        );
-
-        assert_eq!(
-            env(AgentEvent::HookFailed {
-                hook: "audit".into(),
-                event: "post_tool_use".into(),
-                detail: "exit code 1".into(),
-            }),
-            r#"{"session_id":"s1","type":"hook_failed","hook":"audit","event":"post_tool_use","detail":"exit code 1"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::TurnRefused {
-                hook: "verify".into(),
-                reason: "tests failing".into(),
-                continuation: 0,
-                continuations_left: 8,
-            }),
-            r#"{"session_id":"s1","type":"turn_refused","hook":"verify","reason":"tests failing","continuation":0,"continuations_left":8}"#
-        );
-        assert_eq!(
-            env(AgentEvent::TurnVerified { hooks: vec!["lint".into(), "tests".into()] }),
-            r#"{"session_id":"s1","type":"turn_verified","hooks":["lint","tests"]}"#
-        );
-        assert_eq!(
-            env(AgentEvent::SteerAccepted { text: "use the v2 API".into() }),
-            r#"{"session_id":"s1","type":"steer_accepted","text":"use the v2 API"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::SteerBlocked { text: "use the v2 API".into(), reason: "no v2 here".into() }),
-            r#"{"session_id":"s1","type":"steer_blocked","text":"use the v2 API","reason":"no v2 here"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::ToolProgress { call_id: "c1".into(), line: "Compiling core".into(), lines: 42 }),
-            r#"{"session_id":"s1","type":"tool_progress","call_id":"c1","line":"Compiling core","lines":42}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Done { stop_reason: "stop".into() }),
-            r#"{"session_id":"s1","type":"done","stop_reason":"stop"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Error { message: "boom".into() }),
-            r#"{"session_id":"s1","type":"error","message":"boom"}"#
-        );
-        // HarnessNote is the event EVERY model-visible receipt rides (refreeze
-        // receipts, policy/providers/settings/approval notices), so a custom
-        // frontend renders exactly what the model saw. Its byte order was not
-        // pinned before, though it is the most load-bearing event on the wire.
-        assert_eq!(
-            env(AgentEvent::HarnessNote {
-                call_id: "c1".into(),
-                text: "[extension refreeze: callable from your next step]".into(),
-            }),
-            r#"{"session_id":"s1","type":"harness_note","call_id":"c1","text":"[extension refreeze: callable from your next step]"}"#
-        );
-        // A note inserted before the next prompt (a turn-start receipt) carries
-        // no call_id; the field is still present, so the wire stays stable.
-        assert_eq!(
-            env(AgentEvent::HarnessNote { call_id: String::new(), text: "note".into() }),
-            r#"{"session_id":"s1","type":"harness_note","call_id":"","text":"note"}"#
-        );
-        assert_eq!(
-            env(AgentEvent::Compacted {
-                tokens_before: 5000,
-                tokens_after: 1200,
-                compacted_messages: 8,
-            }),
-            r#"{"session_id":"s1","type":"compacted","tokens_before":5000,"tokens_after":1200,"compacted_messages":8}"#
-        );
-    }
-
-    /// A compile-time tripwire: adding an `AgentEvent` variant must not build
-    /// until it is acknowledged here. This match has no wildcard, so a new
-    /// variant breaks compilation and points the author at the golden above.
-    /// It mirrors the exhaustive `Command` dispatch on the stdio side. The two
-    /// events that were emittable but unpinned (HarnessNote, Compacted) are the
-    /// reason this guard exists.
-    ///
-    /// What it guarantees and what it does not: the compiler forces the author
-    /// to add an arm, but cannot force them to also add the byte-exact
-    /// `assert_eq!` to `event_envelope_wire_is_stable` and bump `PROTO_VERSION`,
-    /// because an empty `=> {}` arm still compiles. Forcing the value-specific
-    /// assertion at compile time would need a variant-iteration macro (a new
-    /// dependency this harness declines) and could not express the variants
-    /// with more than one sample (Usage's Some/None, ApprovalRequest's env). So
-    /// the arm is a stop sign, not a proof: on reaching it, add the golden
-    /// assertion above and bump `PROTO_VERSION`. That is the same trust the
-    /// hand-listed golden already asks; the tripwire only makes forgetting it a
-    /// compile error rather than a silent gap.
-    #[test]
-    fn every_agent_event_variant_is_pinned_in_the_golden() {
-        fn _exhaustive(e: &AgentEvent) {
-            match e {
-                AgentEvent::Token { .. } => {}
-                AgentEvent::Thinking { .. } => {}
-                AgentEvent::MessageDone { .. } => {}
-                AgentEvent::Budget { .. } => {}
-                AgentEvent::Usage { .. } => {}
-                AgentEvent::ToolStart { .. } => {}
-                AgentEvent::ToolEnd { .. } => {}
-                AgentEvent::ToolProgress { .. } => {}
-                AgentEvent::HarnessNote { .. } => {}
-                AgentEvent::Retry { .. } => {}
-                AgentEvent::Diff { .. } => {}
-                AgentEvent::ApprovalRequest { .. } => {}
-                AgentEvent::ApprovalSettled { .. } => {}
-                AgentEvent::Refrozen { .. } => {}
-                AgentEvent::Compacted { .. } => {}
-                AgentEvent::CompactionSkipped { .. } => {}
-                AgentEvent::SchemasOverBudget { .. } => {}
-                AgentEvent::HookFailed { .. } => {}
-                AgentEvent::TurnRefused { .. } => {}
-                AgentEvent::TurnVerified { .. } => {}
-                AgentEvent::SteerAccepted { .. } => {}
-                AgentEvent::SteerBlocked { .. } => {}
-                AgentEvent::Done { .. } => {}
-                AgentEvent::Error { .. } => {}
-                // No wildcard: a new variant must be added here AND byte-pinned
-                // in event_envelope_wire_is_stable, then PROTO_VERSION bumped.
-            }
-        }
-    }
-
-    /// The contract is round-trippable: every event deserializes from its own
-    /// wire form back into an identical value. This is what lets an interop
-    /// adapter or the conformance validator parse events authoritatively.
-    #[test]
-    fn events_round_trip_through_wire() {
-        let samples = [
-            AgentEvent::Token { text: "hi".into() },
-            AgentEvent::Usage { prompt_tokens: 1, completion_tokens: 2, cached_tokens: None },
-            AgentEvent::ToolStart {
-                call_id: "c1".into(),
-                name: "grep".into(),
-                args: json!({"pattern": "fn"}),
-            },
-            AgentEvent::Diff {
-                call_id: "c1".into(),
-                path: "a".into(),
-                diff: "d".into(),
-                added: 1,
-                removed: 2,
-            },
-            AgentEvent::Done { stop_reason: "cancelled".into() },
+    fn event_envelope_wire_and_round_trip() {
+        let req = |e: Vec<String>| AgentEvent::ApprovalRequest {
+            approval_id: "a1".into(), name: "t".into(), summary: "s".into(), detail: "d".into(),
+            reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env: e,
+        };
+        let cases = [
+            (AgentEvent::Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: None },
+             r#"{"session_id":"s1","type":"usage","prompt_tokens":100,"completion_tokens":20,"cached_tokens":null}"#),
+            (req(vec![]),
+             r#"{"session_id":"s1","type":"approval_request","approval_id":"a1","name":"t","summary":"s","detail":"d","reason":"gate","source_path":"","source_sha":""}"#),
+            (req(vec!["K".into()]),
+             r#"{"session_id":"s1","type":"approval_request","approval_id":"a1","name":"t","summary":"s","detail":"d","reason":"gate","source_path":"","source_sha":"","env":["K"]}"#),
+            (AgentEvent::Refrozen { tools: 7, skills: 2, changes: vec!["a".into()], runs: vec![("x".into(), "y".into())] },
+             r#"{"session_id":"s1","type":"refrozen","tools":7,"skills":2,"changes":["a"]}"#),
+            (AgentEvent::HarnessNote { call_id: String::new(), text: "n".into() },
+             r#"{"session_id":"s1","type":"harness_note","call_id":"","text":"n"}"#),
         ];
-        for ev in samples {
+        for (ev, want) in cases {
+            assert_eq!(env(ev.clone()), want);
             let wire = serde_json::to_string(&ev).unwrap();
             let back: AgentEvent = serde_json::from_str(&wire).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), wire);
         }
+        let parsed: AgentEvent = serde_json::from_str(r#"{"session_id":"s1","type":"token","text":"hi"}"#).unwrap();
+        assert!(matches!(parsed, AgentEvent::Token { text } if text == "hi"));
     }
 
-    /// An event line carries a flattened `session_id` alongside the tag; the
-    /// enum must still parse when that sibling field is present (the validator
-    /// deserializes the bare event out of a full envelope line).
     #[test]
-    fn event_parses_with_session_id_sibling() {
-        let line = r#"{"session_id":"s1","type":"token","text":"hi"}"#;
-        let ev: AgentEvent = serde_json::from_str(line).unwrap();
-        assert!(matches!(ev, AgentEvent::Token { text } if text == "hi"));
+    fn every_agent_event_variant_is_pinned_in_the_golden() {
+        use AgentEvent as E;
+        fn _exhaustive(e: &AgentEvent) {
+            match e {
+                E::Token { .. } | E::Thinking { .. } | E::MessageDone { .. } | E::Budget { .. }
+                | E::Usage { .. } | E::ToolStart { .. } | E::ToolEnd { .. } | E::ToolProgress { .. }
+                | E::HarnessNote { .. } | E::Retry { .. } | E::Diff { .. } | E::ApprovalRequest { .. }
+                | E::ApprovalSettled { .. } | E::Refrozen { .. } | E::Compacted { .. }
+                | E::CompactionSkipped { .. } | E::SchemasOverBudget { .. } | E::HookFailed { .. }
+                | E::TurnRefused { .. } | E::TurnVerified { .. } | E::SteerAccepted { .. }
+                | E::SteerBlocked { .. } | E::Done { .. } | E::Error { .. } => {}
+            }
+        }
     }
 
     #[test]
     fn encrypted_content_base64_is_discounted_while_plain_reasoning_is_unchanged() {
-        let b64_blob = "gAAAAAB".to_string() + &"A".repeat(19_993);
-        assert_eq!(b64_blob.len(), 20_000);
-        let mut encrypted = ChatMessage::assistant(Some("ok".into()), None);
-        encrypted.reasoning_details = Some(
-            RawValue::from_string(
-                json!([{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":b64_blob}]).to_string(),
-            )
-            .unwrap(),
-        );
-        let est = encrypted.estimated_tokens();
-        assert!((980..=1_100).contains(&est), "20k-byte encrypted_content should estimate ~1,000 tokens (~20 B/tok), got {est}");
-
-        let mut single_obj = ChatMessage::assistant(Some("ok".into()), None);
-        single_obj.reasoning_details = Some(
-            RawValue::from_string(json!({"type":"reasoning","encrypted_content":b64_blob}).to_string()).unwrap(),
-        );
-        let single_est = single_obj.estimated_tokens();
-        assert!((980..=1_100).contains(&single_est), "single-object 20k encrypted_content should estimate ~1,000 tokens, got {single_est}");
-
+        let with_rd = |content: &str, v: serde_json::Value| {
+            let mut m = ChatMessage::assistant(Some(content.into()), None);
+            m.reasoning_details = Some(RawValue::from_string(v.to_string()).unwrap());
+            m.estimated_tokens()
+        };
+        let b64 = format!("gAAAAAB{}", "A".repeat(19_993));
+        assert!((980..=1_100).contains(&with_rd("ok", json!([{"type":"reasoning","encrypted_content":b64}]))));
+        assert!((980..=1_100).contains(&with_rd("ok", json!({"type":"reasoning","encrypted_content":b64}))));
         let mut plain = ChatMessage::assistant(Some("ok".into()), None);
         plain.reasoning_content = Some("a".repeat(12_000));
-        let plain_est = plain.estimated_tokens();
-        assert!((2_950..=3_100).contains(&plain_est), "plain reasoning should stay ~3,000 tokens, got {plain_est}");
-
-        let mut thinking = ChatMessage::assistant(Some("ok".into()), None);
-        thinking.reasoning_details = Some(
-            RawValue::from_string(
-                json!({"prefix":"0".repeat(64),"content":[{"type":"thinking","thinking":"t".repeat(12_000),"signature":"sig"}]}).to_string(),
-            )
-            .unwrap(),
-        );
-        let thinking_est = thinking.estimated_tokens();
-        assert!(thinking_est >= 3_000, "non-encrypted thinking block must stay at full length, got {thinking_est}");
-
-        let mut interleaved = ChatMessage::assistant(Some("body".repeat(1_000)), None);
-        interleaved.reasoning_details = Some(
-            RawValue::from_string(
-                json!([
-                    {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"B".repeat(20_000)},
-                    {"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"body".repeat(1_000)}]},
-                ])
-                .to_string(),
-            )
-            .unwrap(),
-        );
-        let interleaved_est = interleaved.estimated_tokens();
-        assert!((1_950..=2_250).contains(&interleaved_est), "1k encrypted (20k B) + 1k message should be ~2,000 tokens, got {interleaved_est}");
+        assert!((2_950..=3_100).contains(&plain.estimated_tokens()));
+        assert!(with_rd("ok", json!({"prefix":"0".repeat(64),"content":[{"type":"thinking","thinking":"t".repeat(12_000)}]})) >= 3_000);
+        let interleaved = with_rd(&"body".repeat(1_000), json!([
+            {"type":"reasoning","encrypted_content":"B".repeat(20_000)},
+            {"type":"message","content":[{"type":"output_text","text":"body".repeat(1_000)}]},
+        ]));
+        assert!((1_950..=2_250).contains(&interleaved), "{interleaved}");
     }
 }

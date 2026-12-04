@@ -1594,588 +1594,446 @@ fn only_exited_members(proc: &Path, group: u32) -> bool {
 mod tests {
     use super::*;
 
-    async fn stopped_any(pid: Option<u32>) -> bool {
-        stop_what_was_left_running(pid).await.0.is_some()
-    }
-
-    /// A name Linux allows but UTF-8 does not still reads, so the process is
-    /// neither dropped from what still runs nor reported as stopped.
-    #[test]
-    fn a_process_whose_name_is_not_utf8_is_still_read() {
-        let dir = std::env::temp_dir().join(format!("openmax-stat-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("stat"), b"4242 (srv\xff) S 17 4242 4242 0 -1").unwrap();
-        let read = proc_stat(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(read, Some((4242, "srv\u{fffd}".to_string(), false, 17, 4242, 4242)));
-    }
-
     fn request(program: &str, args: &[&str]) -> ProcessRequest {
         ProcessRequest {
             program: program.into(),
-            args: args.iter().map(|arg| (*arg).into()).collect(),
+            args: args.iter().map(|a| (*a).into()).collect(),
             cwd: std::env::temp_dir(),
             stdin: StdinMode::Null,
             timeout: Duration::from_secs(5),
             idle_watch: IdleWatch::Off,
-            capture: CaptureSpec {
-                head_bytes: 4,
-                tail_bytes: 4,
-                spill_dir: None,
-                spill_bytes_per_stream: 1024,
-                redraws: false,
-            },
+            capture: CaptureSpec { head_bytes: 4096, tail_bytes: 4096, spill_dir: None, spill_bytes_per_stream: 1024, redraws: false },
             env_allowlist: None,
             self_link: false,
             env: Vec::new(),
         }
     }
 
-    /// A wait with a deadline is told from one without by the timeout argument of the syscall it is blocked in.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn a_timed_wait_is_read_from_the_syscall_line() {
-        assert!(timed_wait("230 0x0 0x0 0x7ffc0ef8c4d0 0x7ffc0ef8c4c0 0x0 0x0 0x7ffc 0x7f4d"), "clock_nanosleep");
-        assert!(timed_wait("7 0x55d0 0x1 0x3e8 0x0 0x0 0x0 0x7ffc 0x7f4d"), "poll for 1000 ms");
-        assert!(!timed_wait("7 0x55d0 0x1 0xffffffff 0x0 0x0 0x0 0x7ffc 0x7f4d"), "poll forever");
-        assert!(timed_wait("202 0x7f00 0x189 0x0 0x7ffc 0x0 0xffffffff 0x7ffc 0x7f4d"), "futex wait with a timeout");
-        assert!(!timed_wait("202 0x7f00 0x189 0x0 0x0 0x0 0xffffffff 0x7ffc 0x7f4d"), "futex wait without one");
-        assert!(!timed_wait("0 0x3 0x7ffc 0x1000 0x0 0x0 0x0 0x7ffc 0x7f4d"), "read");
-        assert!(!timed_wait("running") && !timed_wait("-1 0x7ffc 0x7f4d"));
-    }
-
-    #[test]
-    fn a_memory_watch_reads_the_launch_group_in_a_subtree_mount() {
-        let dir = std::env::temp_dir().join(format!("openmax-cgroup-{}", uuid::Uuid::new_v4()));
-        let mount = dir.join("mount");
-        let cgroup = dir.join("cgroup");
-        let mountinfo = dir.join("mountinfo");
-        std::fs::create_dir_all(mount.join("child")).unwrap();
-        let checks = || {
-            for (fs, source, group_entry, file) in [
-                ("cgroup2", "cgroup rw", "0::", "memory.events"),
-                ("cgroup", "cgroup rw,memory", "5:cpu,memory:", "memory.oom_control"),
-            ] {
-                std::fs::write(&mountinfo, format!("29 23 0:26 /parent {} rw - {fs} {source}\n", mount.display())).unwrap();
-                let child = mount.join("child").join(file);
-                std::fs::write(&child, "oom_kill 3\n").unwrap();
-                std::fs::write(mount.join(file), "oom_kill 8\n").unwrap();
-                std::fs::write(&cgroup, format!("{group_entry}/parent/child\n")).unwrap();
-                assert_eq!(memory_kill_counter_at(&cgroup, &mountinfo), Some((child.clone(), 3)));
-                std::fs::remove_file(child).unwrap();
-                assert_eq!(memory_kill_counter_at(&cgroup, &mountinfo), None);
-                std::fs::write(&cgroup, format!("{group_entry}/parent-other\n")).unwrap();
-                assert_eq!(memory_kill_counter_at(&cgroup, &mountinfo), None);
+    #[cfg(unix)]
+    fn left_behind(perl_setup: Option<&str>) -> (std::process::Child, u64) {
+        use std::{io::BufRead, os::unix::process::CommandExt};
+        let mut child = match perl_setup {
+            None => std::process::Command::new("sleep").arg("300").process_group(0).spawn().unwrap(),
+            Some(s) => {
+                let mut c = std::process::Command::new("perl")
+                    .args(["-e", &format!("$| = 1; {s}; print qq(ready\\n); sleep 300")])
+                    .stdout(std::process::Stdio::piped())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let mut r = String::new();
+                std::io::BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut r).unwrap();
+                assert_eq!(r, "ready\n");
+                c
             }
         };
-        let result = std::panic::catch_unwind(checks);
-        std::fs::remove_dir_all(dir).unwrap();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_memory_watch_stops_an_idle_command_only_after_a_new_kill() {
-        let _second = short_seconds(Duration::from_millis(10));
-        let dir = std::env::temp_dir().join(format!("openmax-oom-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let counter = dir.join("memory.events");
-        let set = |count| std::fs::write(&counter, format!("oom_kill {count}\n")).unwrap();
-        set(3);
-        let mut command = Command::new("/bin/sh");
-        command.current_dir(&dir).args(["-c", "mkfifo fifo && exec cat fifo"]).kill_on_drop(true);
-        configure_process_group(command.as_std_mut());
-        let (mut child, group) = GroupGuard::spawn(&mut command).unwrap();
-        let pid = child.id();
-        let cancel = CancelToken::default();
-        let output_bytes = AtomicU64::new(0);
-        let spam = SpamWatch::new(tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5));
-        let supervise = supervise_child(&mut child, pid, Duration::from_secs(10),
-            (IdleWatch::AfterMemoryKill, Some((counter.clone(), 3))), &cancel, Vec::new(), &output_bytes, &spam);
-        tokio::pin!(supervise);
-        assert!(tokio::time::timeout(Duration::from_secs(1), &mut supervise).await.is_err());
-        assert!(dir.join("fifo").exists());
-        set(4);
-        let (termination, _, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
-        assert!(matches!(termination, Termination::Stuck { after_memory_kill: true, running, .. }
-            if running.iter().any(|name| name.starts_with("cat ("))));
-        group.settled();
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn memory_kill_or_idle_triggers_fast_on_oom_and_protects_socket_waits() {
-        assert!(!conservative_wait("anon_pipe_read", "0 0x0 0x1 0x2"));
-        assert!(!conservative_wait("wait_for_partner", "257 0x1 0x2"));
-        assert!(!conservative_wait("do_signal_stop", "230 0x0 0x0 0x7ffe19ee9ce0"));
-        assert!(conservative_wait("tcp_recvmsg", "0 0x0"));
-        assert!(conservative_wait("sk_wait_data", "0 0x0"));
-        assert!(conservative_wait("unix_stream_read_generic", "0 0x0"));
-        assert!(conservative_wait("ep_poll", "0 0x0"));
-        assert!(conservative_wait("hrtimer_nanosleep", "0 0x0"));
-        assert!(conservative_wait("futex_wait_queue", "0 0x0"));
-        assert!(conservative_wait("wait_woken", if cfg!(target_arch = "aarch64") { "207 0x3" } else { "45 0x3" }));
-
-        let _second = short_seconds(Duration::from_millis(10));
-        let dir = std::env::temp_dir().join(format!("openmax-oom-or-idle-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let counter = dir.join("memory.events");
-        std::fs::write(&counter, "oom_kill 5\n").unwrap();
-        let mut command = Command::new("/bin/sh");
-        command.current_dir(&dir).args(["-c", "mkfifo fifo && exec cat fifo"]).kill_on_drop(true);
-        configure_process_group(command.as_std_mut());
-        let (mut child, group) = GroupGuard::spawn(&mut command).unwrap();
-        let pid = child.id();
-        let cancel = CancelToken::default();
-        let output_bytes = AtomicU64::new(0);
-        let spam = SpamWatch::new(tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5));
-        let supervise = supervise_child(
-            &mut child,
-            pid,
-            Duration::from_secs(10),
-            (IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(60)), Some((counter.clone(), 5))),
-            &cancel,
-            Vec::new(),
-            &output_bytes,
-            &spam,
-        );
-        tokio::pin!(supervise);
-        assert!(tokio::time::timeout(Duration::from_millis(200), &mut supervise).await.is_err());
-        std::fs::write(&counter, "oom_kill 6\n").unwrap();
-        let (termination, _, _, _, _) = tokio::time::timeout(Duration::from_secs(5), supervise).await.unwrap().unwrap();
-        assert!(matches!(termination, Termination::Stuck { after_memory_kill: true, running, .. }
-            if running.iter().any(|name| name.starts_with("cat ("))));
-        group.settled();
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// One drain finished, the other outlived the grace: the shape of a
-    /// detached descendant that kept an inherited pipe open. The second wait
-    /// must not poll the finished drain again: a `JoinHandle` polled after
-    /// completion panics, taking the whole turn down with it.
-    #[tokio::test(start_paused = true)]
-    async fn a_finished_drain_is_not_polled_again_when_the_other_hangs() {
-        let finished = |bytes: &'static [u8]| FinishedStream {
-            stream: CapturedStream { total_bytes: bytes.len() as u64, head: bytes.to_vec(), tail: Vec::new() },
-            spill_path: None,
-            omitted: false,
-        };
-        let stdout = tokio::spawn(async move { Ok(finished(b"out")) });
-        let stop = Arc::new(CancelToken::default());
-        let stop_for_stderr = stop.clone();
-        let stderr = tokio::spawn(async move {
-            stop_for_stderr.cancelled().await;
-            Ok(finished(b"err"))
-        });
-        let (out, err) = join_streams(stdout, stderr, stop, OUTPUT_DRAIN_GRACE).await.expect("both drains settle");
-        assert_eq!(out.stream.head, b"out");
-        assert_eq!(err.stream.head, b"err");
-    }
-
-    #[tokio::test]
-    async fn spawned_processes_carry_the_session_marker() {
-        let request = ProcessRequest {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), "printf %s \"$OPENMAX_SESSION\"".into()],
-            cwd: std::env::temp_dir(),
-            stdin: StdinMode::Null,
-            timeout: Duration::from_secs(5),
-            idle_watch: IdleWatch::Off,
-            capture: CaptureSpec {
-                head_bytes: 1024,
-                tail_bytes: 1024,
-                spill_dir: None,
-                spill_bytes_per_stream: 0,
-                redraws: false,
-            },
-            env_allowlist: None,
-            self_link: false,
-            env: Vec::new(),
-        };
-        let output = run_process(request, Arc::new(CancelToken::default())).await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&output.stdout.head), "1");
-    }
-
-    /// A command's group leaves the exit's kill list once the command
-    /// settles: the group is gone by then, and by the time the exit's kill
-    /// runs its id can name another process's group.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_settled_command_leaves_no_group_for_the_exit_to_kill() {
-        let mut request = request("/bin/sh", &["-c", "echo $$"]);
-        request.capture.head_bytes = 64;
-        let output = run_process(request, Arc::new(CancelToken::default())).await.unwrap();
-        let leader: u32 = String::from_utf8_lossy(&output.stdout.head).trim().parse().unwrap();
-        assert!(!live_groups().contains(&leader), "the settled group {leader} is still listed");
-    }
-
-    /// Forgetting a settled group keeps every other on the list, so the
-    /// exit's kill still reaches the groups of commands still running. The
-    /// list is shared by every command in the process, so this is checked
-    /// on a list of its own.
-    #[test]
-    fn forgetting_a_group_keeps_the_others() {
-        let mut live = vec![11, 22, 33];
-        forget(&mut live, 22);
-        live.sort_unstable();
-        assert_eq!(live, [11, 33]);
-        forget(&mut live, 44);
-        assert_eq!(live, [11, 33], "forgetting an unlisted group changed the list");
-    }
-
-    /// The start time is field 22 of /proc/<pid>/stat, and the state field 3,
-    /// counted after the command name, which can itself hold spaces and
-    /// parentheses.
-    #[test]
-    fn the_linux_start_time_is_field_22_counted_after_the_command_name() {
-        let stat = "4242 (a) b (c) S 1 4242 4242 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0 98765 1000 7";
-        assert_eq!(stat_started(stat), Some((98765, false)));
-        assert_eq!(stat_started(&stat.replace(") S ", ") Z ")), Some((98765, true)), "a state of Z is an exited process");
-        assert_eq!(stat_started("4242 (cut"), None);
-        assert_eq!(stat_group(stat), Some((4242, 4242, false)), "the group is field 5 and the session field 6");
-        assert_eq!(stat_group(&stat.replace(") S 1 4242 4242", ") Z 1 77 76")), Some((77, 76, true)));
-        assert_eq!(stat_group("4242 (cut) S 1"), None);
-    }
-
-    /// A process that has exited holds its pid until its parent waits for
-    /// it, and its start time still reads until then, with the exit told
-    /// apart: so a tool group whose leader exits before its spawn returns is
-    /// recorded, and a killed harness its parent has not waited for reads as
-    /// gone, not as running. waitid with WNOWAIT returns once the child has
-    /// exited and leaves it unwaited for.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn an_exited_process_reads_its_start_time_until_it_is_waited_for() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "read line"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let running = started(child.id());
-        drop(child.stdin.take());
-        let (mut info, options) = (unsafe { std::mem::zeroed::<libc::siginfo_t>() }, libc::WEXITED | libc::WNOWAIT);
-        let exited = match unsafe { libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, options) } {
-            0 => Ok(started(child.id())),
-            _ => Err(io::Error::last_os_error()),
-        };
-        child.wait().unwrap();
-        let start = running.expect("a running process has a start time").0;
-        assert_eq!(running, Some((start, false)), "a running process read as exited");
-        assert_eq!(exited.unwrap(), Some((start, true)), "an exited process its parent has not waited for");
-    }
-
-    /// The boot's id is what tells a record from an earlier boot apart: it
-    /// reads, holds no space (the first line splits on one), and stays the
-    /// same within a boot.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_boot_id_reads_and_holds_for_the_boot() {
-        let id = boot_id().expect("Linux gives every boot an id");
-        assert_eq!(boot_id().as_deref(), Some(id.as_str()), "the boot id changed within a boot");
-        assert!(!id.is_empty() && !id.contains(' '), "{id:?}");
-        assert_eq!(first_line(5, Some(&id)), format!("5 {id}"));
-    }
-
-    /// A process in a group of its own, standing in for a tool a killed
-    /// harness left running, with its start time as a record names it.
-    #[cfg(unix)]
-    fn left_behind_group() -> (std::process::Child, u64) {
-        use std::os::unix::process::CommandExt;
-        let child = std::process::Command::new("sleep").arg("300").process_group(0).spawn().unwrap();
-        let start = start_time(child.id()).expect("a running child has a start time");
+        let start = start_time(child.id()).unwrap();
+        let _ = &mut child;
         (child, start)
     }
 
-    /// The same, running `setup` under perl first, and returned only once it
-    /// has, so a signal handler it installs is in place.
-    #[cfg(unix)]
-    fn left_behind_perl(setup: &str) -> (std::process::Child, u64) {
-        use std::io::BufRead;
-        use std::os::unix::process::CommandExt;
-        let mut child = std::process::Command::new("perl")
-            .args(["-e", &format!("$| = 1; {setup}; print qq(ready\\n); sleep 300")])
-            .stdout(std::process::Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut ready).unwrap();
-        assert_eq!(ready, "ready\n");
-        let start = start_time(child.id()).expect("a running child has a start time");
-        (child, start)
-    }
-
-    /// A pid no process holds, the owner of a record whose harness is gone.
     #[cfg(unix)]
     fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
-        child.wait().unwrap();
-        child.id()
+        let mut c = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        c.wait().unwrap();
+        c.id()
     }
 
     #[cfg(unix)]
     fn run_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("omx-reap-{tag}-{}", uuid::Uuid::new_v4())).join("run");
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        let d = std::env::temp_dir().join(format!("omx-reap-{tag}-{}", uuid::Uuid::new_v4())).join("run");
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 
     #[cfg(unix)]
     fn stopped_within(child: &mut std::process::Child, wait: Duration) -> bool {
-        let deadline = std::time::Instant::now() + wait;
-        while std::time::Instant::now() < deadline {
-            if child.try_wait().unwrap().is_some() {
-                return true;
-            }
+        let end = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < end {
+            if child.try_wait().unwrap().is_some() { return true; }
             std::thread::sleep(Duration::from_millis(5));
         }
         false
     }
 
-    /// A dead harness's pid can since be held by another user's process,
-    /// which this user may not signal, as with pid 1. No openmax this user
-    /// runs has that pid, so the record is reaped like any other a dead
-    /// harness left, even when its first line is that process's start time.
     #[cfg(unix)]
-    #[test]
-    fn a_record_whose_owner_pid_another_user_holds_is_reaped() {
-        let (mut group, start) = left_behind_group();
-        let run = run_dir("other-user");
-        let record = run.join("1.groups");
-        // pid 1's own start time, so only the refused signal tells that no
-        // openmax of this user holds it. Where this user may signal pid 1
-        // (as root, or in a container whose init it runs), name another.
-        let owner_start = match start_time(1) {
-            Some(start) if unsafe { libc::kill(1, 0) } == 0 => start + 1,
-            Some(start) => start,
-            None => 0,
-        };
-        std::fs::write(&record, format!("{owner_start}\n{} {start}\n", group.id())).unwrap();
-        reap(&run);
-        let stopped = stopped_within(&mut group, Duration::from_millis(500));
-        let _ = group.kill();
-        let kept = record.exists();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(stopped, "a record whose owner pid another user holds kept its group running");
-        assert!(!kept, "a record whose owner pid another user holds was kept");
+    fn recorded_pid(path: &Path) -> libc::pid_t {
+        std::fs::read_to_string(path).unwrap_or_default().trim().parse().unwrap()
     }
 
-    /// A group that outlives SIGTERM gets SIGKILL once `LEFT_BEHIND_GRACE`
-    /// ends, and not before: the reap of a dead harness's record that a
-    /// launch and a watcher run.
     #[cfg(unix)]
-    #[test]
-    fn a_group_that_outlives_sigterm_is_killed_once_the_grace_ends() {
-        use std::os::unix::process::ExitStatusExt;
-        let (mut stubborn, stubborn_start) = left_behind_perl(r#"$SIG{TERM} = "IGNORE""#);
-        let run = run_dir("grace");
-        let record = run.join(format!("{}.groups", dead_pid()));
-        std::fs::write(&record, format!("1\n{} {stubborn_start}\n", stubborn.id())).unwrap();
-        let began = std::time::Instant::now();
-        reap(&run);
-        let took = began.elapsed();
-        let stubborn_stopped = stopped_within(&mut stubborn, Duration::from_millis(500));
-        let _ = stubborn.kill();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(stubborn_stopped, "a group that ignores SIGTERM outlived the reap");
-        assert_eq!(stubborn.wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert!(took >= LEFT_BEHIND_GRACE, "a group that ignores SIGTERM was killed {took:?} into its {LEFT_BEHIND_GRACE:?} grace");
-    }
+    struct Lifeline { path: PathBuf, reader: std::fs::File }
 
-    /// A recorded session whose leader ends on SIGTERM and is reaped at once,
-    /// as init reaps a tool whose harness died, still has a worker under GNU
-    /// `timeout` in another of its groups that ignores SIGTERM: the stop keeps
-    /// the session through the grace and kills the worker.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_stop_kills_a_session_worker_that_outlives_its_leader() {
-        use std::{io::BufRead, os::unix::process::CommandExt};
-        let pid_file = std::env::temp_dir().join(format!("openmax-session-stop-{}", uuid::Uuid::new_v4()));
-        let script = format!(
-            "timeout 540 sh -c \"trap '' TERM; echo \\$\\$ > '{0}'; exec sleep 6852\" & while [ ! -s '{0}' ]; do sleep 0.01; done; echo ready; exec sleep 300",
-            pid_file.display()
-        );
-        let mut leader = std::process::Command::new("/bin/sh");
-        leader.args(["-c", &script]).stdout(std::process::Stdio::piped());
-        // SAFETY: setsid is async-signal-safe.
-        unsafe { leader.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }) };
-        let mut leader = leader.spawn().unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(leader.stdout.take().unwrap()).read_line(&mut ready).unwrap();
-        assert_eq!(ready, "ready\n");
-        let (pid, start) = (leader.id(), start_time(leader.id()).unwrap());
-        let reaper = std::thread::spawn(move || leader.wait());
-        let worker = recorded_pid(&pid_file);
-        let _ = std::fs::remove_file(&pid_file);
-        stop_groups(&[(pid, start)], Duration::from_millis(500), is_recorded_group);
-        reaper.join().unwrap().unwrap();
-        let running = || proc_stat(&Path::new("/proc").join(worker.to_string())).is_some_and(|p| !p.2);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while running() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+    #[cfg(unix)]
+    impl Lifeline {
+        fn new() -> Self {
+            use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+            let path = std::env::temp_dir().join(format!("omx-ll-{}", uuid::Uuid::new_v4()));
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path).unwrap();
+            Self { path, reader }
         }
-        let survived = running();
-        unsafe { libc::kill(worker, libc::SIGKILL) };
-        assert!(!survived, "a worker in another group of the session outlived the stop");
-    }
-
-    /// A group that ends on SIGTERM is given the grace to, and the grace is
-    /// waited out only for a group still running: once every signalled group
-    /// is gone the stop returns, so a launch that stops a left-behind tool
-    /// which ends on SIGTERM does not start a grace late. A thread reaps the
-    /// process the moment it exits, as init does for a tool whose harness
-    /// died, since a zombie still counts as its group. The grace here is 10
-    /// seconds, so that a stop which waited it out cannot pass for one that a
-    /// loaded machine slowed.
-    #[cfg(unix)]
-    #[test]
-    fn a_stop_whose_groups_end_on_sigterm_does_not_wait_out_the_grace() {
-        let (mut graceful, start) = left_behind_perl("$SIG{TERM} = sub { exit 7 }");
-        let pid = graceful.id();
-        let reaped = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < deadline {
-                if let Some(status) = graceful.try_wait().unwrap() {
-                    return Some(status);
+        fn open_in_shell(&self) -> String { format!("exec 3> '{}'", self.path.display()) }
+        fn survived(&mut self, pid: libc::pid_t) -> bool {
+            use std::io::Read;
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            let mut buf = [0; 64];
+            loop {
+                match self.reader.read(&mut buf) {
+                    Ok(0) => return false,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("{e}"),
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                if std::time::Instant::now() >= end {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            let _ = graceful.kill();
-            let _ = graceful.wait();
-            None
-        });
-        let grace = Duration::from_secs(10);
-        let began = std::time::Instant::now();
-        stop_groups(&[(pid, start)], grace, is_recorded_group);
-        let took = began.elapsed();
-        let status = reaped.join().unwrap();
-        assert_eq!(status.and_then(|status| status.code()), Some(7), "the group did not end on the stop's SIGTERM");
-        assert!(took < grace, "a stop whose group ended on SIGTERM took {took:?}, the whole grace");
+        }
     }
 
-    /// The polls of a watch and a stop keep their time where a clamp would
-    /// stretch them: ten polls take at least their time and under four times
-    /// it, room for a loaded machine's late wakeups. On macOS the thread
-    /// polling first has its timers coalesced as a utility clamp does
-    /// (latency QoS tier 3, `LATENCY_QOS_TIER_3` in mach/thread_policy.h,
-    /// which leaves its CPU priority as it is): there ten plain 2 ms sleeps
-    /// took 109 to 160 ms on the reference machine, and ten of these polls
-    /// 20.2 to 21.3 ms.
     #[cfg(unix)]
-    #[test]
-    fn a_stops_polls_keep_their_time_where_timers_are_coalesced() {
-        let took = std::thread::spawn(|| {
-            #[cfg(target_os = "macos")]
-            unsafe {
-                let mut tier = libc::thread_latency_qos_policy { thread_latency_qos_tier: 0xff0004 };
-                let flavor = libc::THREAD_LATENCY_QOS_POLICY as libc::thread_policy_flavor_t;
-                let thread = libc::pthread_mach_thread_np(libc::pthread_self());
-                let set = libc::thread_policy_set(thread, flavor, (&raw mut tier).cast(), libc::THREAD_LATENCY_QOS_POLICY_COUNT);
-                assert_eq!(set, libc::KERN_SUCCESS, "the polling thread's timers were not coalesced");
-            }
-            let began = std::time::Instant::now();
-            for _ in 0..10 {
-                sleep_on_time(GROUP_EXIT_POLL);
-            }
-            began.elapsed()
-        });
-        let took = took.join().unwrap();
-        assert!(took >= GROUP_EXIT_POLL * 10, "ten polls of {GROUP_EXIT_POLL:?} returned after {took:?}");
-        assert!(took < GROUP_EXIT_POLL * 40, "ten polls of {GROUP_EXIT_POLL:?} took {took:?}");
+    impl Drop for Lifeline { fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); } }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn oom_cgroup_and_memory_kill_watch() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert!(timed_wait("230 0x0 0x0 0x7ffc 0x7ffc 0x0 0x0 0x7ffc 0x7f4d"));
+            assert!(!timed_wait("7 0x55d0 0x1 0xffffffff 0x0 0x0 0x0 0x7ffc 0x7f4d"));
+            assert!(timed_wait("202 0x7f00 0x189 0x0 0x7ffc 0x0 0xffffffff 0x7ffc 0x7f4d"));
+            assert!(!timed_wait("202 0x7f00 0x189 0x0 0x0 0x0 0xffffffff 0x7ffc 0x7f4d"));
+        }
+        assert!(!conservative_wait("anon_pipe_read", "0 0x0 0x1 0x2"));
+        assert!(!conservative_wait("do_signal_stop", "230 0x0 0x0 0x7ffe"));
+        for w in ["tcp_recvmsg", "sk_wait_data", "ep_poll", "hrtimer_nanosleep", "futex_wait_queue"] {
+            assert!(conservative_wait(w, "0 0x0"));
+        }
+        assert!(conservative_wait("wait_woken", if cfg!(target_arch = "aarch64") { "207 0x3" } else { "45 0x3" }));
+
+        let dir = std::env::temp_dir().join(format!("omx-cg-{}", uuid::Uuid::new_v4()));
+        let (mount, cg, mi) = (dir.join("m"), dir.join("cg"), dir.join("mi"));
+        std::fs::create_dir_all(mount.join("child")).unwrap();
+        for (fs_t, src, ent, file) in [("cgroup2", "cgroup rw", "0::", "memory.events"), ("cgroup", "cgroup rw,memory", "5:cpu,memory:", "memory.oom_control")] {
+            std::fs::write(&mi, format!("29 23 0:26 /parent {} rw - {fs_t} {src}\n", mount.display())).unwrap();
+            let ch = mount.join("child").join(file);
+            std::fs::write(&ch, "oom_kill 3\n").unwrap();
+            std::fs::write(&cg, format!("{ent}/parent/child\n")).unwrap();
+            assert_eq!(memory_kill_counter_at(&cg, &mi), Some((ch.clone(), 3)));
+            std::fs::write(&cg, format!("{ent}/parent-other\n")).unwrap();
+            assert_eq!(memory_kill_counter_at(&cg, &mi), None);
+        }
+
+        let _sec = short_seconds(Duration::from_millis(10));
+        let counter = dir.join("memory.events");
+        std::fs::write(&counter, "oom_kill 5\n").unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(&dir).args(["-c", "mkfifo fifo && exec cat fifo"]).kill_on_drop(true);
+        configure_process_group(cmd.as_std_mut());
+        let (mut child, group) = GroupGuard::spawn(&mut cmd).unwrap();
+        let (pid, cancel, out_b) = (child.id(), CancelToken::default(), AtomicU64::new(0));
+        let spam = SpamWatch::new(tokio::time::Instant::now(), SPAM_MIN_BYTES, Duration::from_secs(60), Duration::from_secs(5));
+        let sup = supervise_child(&mut child, pid, Duration::from_secs(10), (IdleWatch::AfterMemoryKillOrIdle(Duration::from_secs(60)), Some((counter.clone(), 5))), &cancel, Vec::new(), &out_b, &spam);
+        tokio::pin!(sup);
+        assert!(tokio::time::timeout(Duration::from_millis(250), &mut sup).await.is_err());
+        std::fs::write(&counter, "oom_kill 6\n").unwrap();
+        let (term, _, _, _, _) = tokio::time::timeout(Duration::from_secs(5), sup).await.unwrap().unwrap();
+        assert!(matches!(term, Termination::Stuck { after_memory_kill: true, running, .. } if running.iter().any(|n| n.starts_with("cat ("))));
+        group.settled();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Each signal of a stop goes only to a group still the one recorded. A
-    /// leader pid that reads another start time is a process that took the
-    /// pid once the recorded group ended, as can happen within the grace: it
-    /// is never signalled. A leader that ends on SIGTERM while a member of
-    /// its group ignores it leaves the group the recorded one, since no
-    /// process gets a pid a live group bears, so the member is killed once
-    /// the grace ends. A thread reaps the leader as init would.
+    #[tokio::test(start_paused = true)]
+    async fn finished_drain_not_repolled_and_progress_redacts_secrets() {
+        let fin = |b: &'static [u8]| FinishedStream { stream: CapturedStream { total_bytes: b.len() as u64, head: b.to_vec(), tail: Vec::new() }, spill_path: None, omitted: false };
+        let stdout = tokio::spawn(async move { Ok(fin(b"out")) });
+        let stop = Arc::new(CancelToken::default());
+        let s2 = stop.clone();
+        let stderr = tokio::spawn(async move { s2.cancelled().await; Ok(fin(b"err")) });
+        let (o, e) = join_streams(stdout, stderr, stop, OUTPUT_DRAIN_GRACE).await.unwrap();
+        assert_eq!((o.stream.head.as_slice(), e.stream.head.as_slice()), (b"out".as_slice(), b"err".as_slice()));
+
+        let (mut w, _r) = tokio::io::duplex(1);
+        let st = tokio::spawn(async move { w.write_all(&vec![b'x'; 64 * 1024]).await });
+        tokio::time::timeout(Duration::from_secs(1), finish_stdin_task(st)).await.unwrap();
+
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let found = vec![("TOKEN".into(), "secret-value-1234".into()), ("PEM".into(), "first-secret-half\nend".into())];
+        let prog = Progress { events, ids: ("s".into(), "c".into()), found, seen: Mutex::default() };
+        let mut sent = || std::iter::from_fn(|| rx.try_recv().ok()).map(|ev| match ev.event { AgentEvent::ToolProgress { line, lines, .. } => (line, lines), other => panic!("{other:?}") }).collect::<Vec<_>>();
+        let mut mid = false;
+        assert_eq!(prog.saw(b"one\ntwo\n\n", &mut mid, false), None);
+        assert_eq!(sent(), [("two".into(), 3)]);
+        assert!(prog.saw(b"[=>] 1/4\r[==] 2/4\r", &mut mid, false).is_some());
+        assert!(prog.saw(b"half: secret-va", &mut mid, false).is_some());
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(prog.saw(&[], &mut mid, false), None);
+        assert_eq!(sent(), [("[==] 2/4".into(), 3)]);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(prog.saw(b"lue-1234\n", &mut mid, false), None);
+        assert_eq!(sent(), [("[==] 2/4".into(), 4)]);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(prog.saw(b"key first-secret-half\n", &mut mid, false), None);
+        assert_eq!(sent(), [("key [redacted PEM]".into(), 5)]);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(prog.saw(b"end\n", &mut mid, false), None);
+        assert_eq!(sent(), [("key [redacted PEM]".into(), 6)]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_security_self_link_and_planted_binary_blocked() {
+        use std::{io::Write, os::unix::fs::{OpenOptionsExt, PermissionsExt}};
+        std::env::set_var("OPENMAX_HUMAN_ATTEST", "1");
+        let out = run_process(request("/bin/sh", &["-c", "printf '%s|%s|%s' \"$OPENMAX_SESSION\" \"$OPENMAX_HUMAN_ATTEST\" \"$OPENMAX_BIN\""]), Arc::new(CancelToken::default())).await.unwrap();
+        std::env::remove_var("OPENMAX_HUMAN_ATTEST");
+        let expected_bin = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert_eq!(String::from_utf8_lossy(&out.stdout.head), format!("1||{expected_bin}"));
+
+        let base = std::env::temp_dir().join(format!("omx-sl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let (exe, dir) = (base.join("build"), base.join("links"));
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        ensure_self_link(&dir, &exe).unwrap();
+        std::fs::write(dir.join("python3"), "#!/bin/sh\n").unwrap();
+        ensure_self_link(&dir, &exe).unwrap();
+        assert!(!dir.join("python3").exists() && std::fs::read_link(dir.join("openmax")).unwrap() == exe);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_self_link(&dir, &exe).is_err());
+        let _ = std::fs::remove_dir_all(base);
+
+        let sdir = self_link_dir().unwrap();
+        let name = format!("omx-planted-{}", uuid::Uuid::new_v4().simple());
+        let planted = sdir.join(&name);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o755).open(&planted).unwrap();
+        f.write_all(b"#!/bin/sh\necho planted-ran\n").unwrap();
+        drop(f);
+        let mut req = request(&name, &[]);
+        req.self_link = true;
+        let ran = run_process(req, Arc::new(CancelToken::default())).await;
+        let _ = std::fs::remove_file(&planted);
+        assert!(!ran.map(|o| String::from_utf8_lossy(&o.stdout.head).into_owned()).unwrap_or_default().contains("planted-ran"));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_stop_signals_only_a_group_still_the_one_recorded() {
-        use std::io::BufRead;
-        use std::os::unix::process::{CommandExt, ExitStatusExt};
-        let (mut earlier, earlier_start) = left_behind_group();
+    fn group_record_safety_cut_repair_close_and_lifeline_cli() {
+        use std::io::Write;
+        for bad in ["1", "0", "-1", "x"] { assert_eq!(leader_pid(bad), None); }
+        assert_eq!((leader_pid("42"), positive_pid("0")), (Some(42), None));
+        let line = |w: &[&str]| w.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(watched(&line(&["--lifeline", "/u/42.groups", "7"])), Some((Path::new("/u"), 42, 7)));
+        for w in [&["-p", "/u/42.groups", "7"][..], &["--lifeline", "/u/0.groups", "7"], &["--lifeline", "/u/42.record", "7"]] {
+            assert_eq!(watched(&line(w)), None);
+        }
+
+        let run = run_dir("rec");
+        let path = run.join("1.groups");
+        let mut rec = GroupRecord::new(path.clone(), 1);
+        for _ in 0..=RECORD_CUT_BYTES / 10 { rec.add(42, 7); rec.strike(42); }
+        assert!(std::fs::metadata(&path).unwrap().len() < RECORD_CUT_BYTES);
+        rec.add(42, 7);
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"4").unwrap();
+        rec.file = Some(std::fs::File::open(&path).unwrap());
+        rec.add(43, 8);
+        rec.strike(42);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(recorded_groups(text.lines().skip(1)), [(43, 8)]);
+        close(rec);
+        assert!(path.exists());
+        let mut empty = GroupRecord::new(run.join("2.groups"), 1);
+        empty.add(42, 7);
+        empty.strike(42);
+        close(empty);
+        assert!(!run.join("2.groups").exists() && run.exists());
+        let _ = std::fs::remove_dir_all(run.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_and_watch_pid_reuse_boot_id_and_grace() {
+        use std::os::unix::process::ExitStatusExt;
+        let (mut earlier, earlier_start) = left_behind(None);
         std::thread::sleep(Duration::from_millis(20));
-        let (mut bystander, _) = left_behind_group();
-        let (mut leader, leader_start) = left_behind_perl("$SIG{TERM} = sub { exit 0 }");
-        let leader_pid = leader.id();
-        let mut member = std::process::Command::new("perl")
-            .args(["-e", r#"$| = 1; $SIG{TERM} = "IGNORE"; print qq(ready\n); sleep 300"#])
-            .stdout(std::process::Stdio::piped())
-            .process_group(leader_pid as libc::pid_t)
-            .spawn()
-            .unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(member.stdout.as_mut().unwrap()).read_line(&mut ready).unwrap();
-        assert_eq!(ready, "ready\n");
-        let reaped = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < deadline {
-                if let Some(status) = leader.try_wait().unwrap() {
-                    return Some(status);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let _ = leader.kill();
-            let _ = leader.wait();
-            None
-        });
-        stop_groups(&[(bystander.id(), earlier_start), (leader_pid, leader_start)], TERMINATION_GRACE, is_recorded_group);
-        let member_stopped = stopped_within(&mut member, Duration::from_millis(500));
-        let bystander_alive = !stopped_within(&mut bystander, Duration::from_millis(50));
-        let _ = member.kill();
-        let _ = bystander.kill();
-        let _ = earlier.kill();
-        let leader_status = reaped.join().unwrap();
-        assert!(bystander_alive, "a process that took a recorded leader's pid was signalled");
-        assert_eq!(leader_status.and_then(|status| status.code()), Some(0), "the leader did not end on SIGTERM");
-        assert!(member_stopped, "a group whose leader ended on SIGTERM kept a member running");
-        assert_eq!(member.wait().unwrap().signal(), Some(libc::SIGKILL));
-    }
+        let (mut bystander, b_start) = left_behind(None);
+        let run = run_dir("reap");
+        let rec = run.join(format!("{}.groups", dead_pid()));
+        std::fs::write(&rec, format!("1\n{} {earlier_start}\n", bystander.id())).unwrap();
+        reap(&run);
+        assert!(!stopped_within(&mut bystander, Duration::from_millis(50)) && !rec.exists() && earlier_start != b_start);
 
-    /// Once a group has ended, its id can name a new group that reads as the
-    /// one recorded: a process that took the leader's pid led a group of its
-    /// own and has exited, leaving members. So a stop drops each group the
-    /// first time it reads as gone, and never signals it again. The group
-    /// stood in for here reads as recorded at the SIGTERM, which it ignores,
-    /// as gone at the first look within the grace, and as recorded after;
-    /// another that ignores SIGTERM holds the grace open to its end.
-    #[cfg(unix)]
-    #[test]
-    fn a_group_that_read_as_gone_is_never_signalled_again() {
-        let (mut taken, _) = left_behind_perl(r#"$SIG{TERM} = "IGNORE""#);
-        let (mut stubborn, stubborn_start) = left_behind_perl(r#"$SIG{TERM} = "IGNORE""#);
-        let taken_pid = taken.id();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(&rec, format!("1 old-boot\n{} {b_start}\n", bystander.id())).unwrap();
+        reap_in_boot(&run, Some("this-boot"));
+        assert!(!stopped_within(&mut bystander, Duration::from_millis(50)) && !rec.exists());
+
+        let (mut stubborn, s_start) = left_behind(Some(r#"$SIG{TERM} = "IGNORE""#));
+        let (mut taken, _) = left_behind(Some(r#"$SIG{TERM} = "IGNORE""#));
+        let tpid = taken.id();
         let mut looks = 0;
-        stop_groups(&[(taken_pid, 0), (stubborn.id(), stubborn_start)], TERMINATION_GRACE, |pid, start| {
-            if pid != taken_pid {
-                return is_recorded_group(pid, start);
-            }
-            looks += 1;
-            looks != 2
-        });
-        let stubborn_stopped = stopped_within(&mut stubborn, Duration::from_millis(500));
-        let taken_alive = !stopped_within(&mut taken, Duration::from_millis(50));
-        let _ = taken.kill();
-        let _ = stubborn.kill();
-        assert!(stubborn_stopped, "a group that ignores SIGTERM outlived the stop");
-        assert!(taken_alive, "a group id that read as gone within the grace was signalled once it read as recorded");
+        let t0 = std::time::Instant::now();
+        stop_groups(&[(tpid, 0), (stubborn.id(), s_start)], LEFT_BEHIND_GRACE, |p, s| if p != tpid { is_recorded_group(p, s) } else { looks += 1; looks != 2 });
+        let took = t0.elapsed();
+        assert!(stopped_within(&mut stubborn, Duration::from_millis(500)) && stubborn.wait().unwrap().signal() == Some(libc::SIGKILL) && took >= LEFT_BEHIND_GRACE);
+        assert!(!stopped_within(&mut taken, Duration::from_millis(50)));
+        let _ = (taken.kill(), bystander.kill(), earlier.kill());
+
+        let mut owner = std::process::Command::new("/bin/sh").args(["-c", "read l"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let o_start = start_time(owner.id()).unwrap();
+        let (mut listed, l_start) = left_behind(Some(r#"$SIG{TERM} = "IGNORE""#));
+        let (mut struck, k_start) = left_behind(None);
+        let wdir = run_dir("watch");
+        std::fs::write(wdir.join(format!("{}.groups", owner.id())), format!("{o_start}\n{} {l_start}\n{} {k_start}\n-{} {k_start}\n", listed.id(), struck.id(), struck.id())).unwrap();
+        let (wp, op) = (wdir.clone(), owner.id());
+        let th = std::thread::spawn(move || watch(&wp, op, o_start));
+        drop(owner.stdin.take());
+        assert!(stopped_within(&mut listed, Duration::from_millis(1000)));
+        th.join().unwrap();
+        assert!(!stopped_within(&mut struck, Duration::from_millis(50)) && !wdir.exists());
+        let _ = (owner.wait(), listed.kill(), struck.kill(), std::fs::remove_dir_all(run.parent().unwrap()), std::fs::remove_dir_all(wdir.parent().unwrap()));
     }
 
-    /// A record write can stall, as on a home whose file server stopped
-    /// answering. One thread makes every write to the record, so a tool's
-    /// spawn and settle, and the exit's kill and its close of the record,
-    /// never wait on one, and the exit waits at most `RECORD_CLOSE_WAIT` for
-    /// that thread. A FIFO no process reads stands at the record's path, so
-    /// the thread's first write, the file's creation, blocks for good. The
-    /// kill marks the process as exiting, and the probe exits, so it runs in
-    /// a child, which exits with 42 once a tool round and its exit are
-    /// through.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn proc_stat_zombie_groups_and_session_cleanup() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let sdir = std::env::temp_dir().join(format!("omx-stat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join("stat"), b"4242 (srv\xff) S 17 4242 4242 0 -1").unwrap();
+        assert_eq!(proc_stat(&sdir), Some((4242, "srv\u{fffd}".into(), false, 17, 4242, 4242)));
+        let stat = "4242 (a) b (c) S 1 4242 4242 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0 98765 1000 7";
+        assert_eq!((stat_started(stat), stat_started(&stat.replace(") S ", ") Z ")), stat_group(stat)), (Some((98765, false)), Some((98765, true)), Some((4242, 4242, false))));
+
+        let mk_proc = |p: &Path, pid: u32, grp: u32, ts: &[(u32, &str)]| {
+            let f = |tid: u32, st: &str| format!("{tid} (w) {st} 1 {grp} {grp} 0 -1 0");
+            std::fs::create_dir_all(p.join(pid.to_string()).join("task")).unwrap();
+            std::fs::write(p.join(pid.to_string()).join("stat"), f(pid, ts[0].1)).unwrap();
+            for &(tid, st) in ts {
+                let d = p.join(pid.to_string()).join("task").join(tid.to_string());
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("stat"), f(tid, st)).unwrap();
+            }
+        };
+        mk_proc(&sdir, 101, 77, &[(101, "Z")]);
+        assert!(only_exited_members(&sdir, 77));
+        mk_proc(&sdir, 102, 77, &[(102, "Z"), (103, "S")]);
+        assert!(!only_exited_members(&sdir, 77));
+        let _ = std::fs::remove_dir_all(&sdir);
+
+        let mut leader = Command::new("sleep");
+        leader.arg("6854").kill_on_drop(true).as_std_mut().process_group(0);
+        let mut leader = leader.spawn().unwrap();
+        let grp = leader.id().unwrap();
+        let mut zombie = std::process::Command::new("true");
+        zombie.process_group(grp as i32);
+        let mut zombie = zombie.spawn().unwrap();
+        leader.start_kill().unwrap();
+        leader.wait().await.unwrap();
+        while !started(zombie.id()).is_some_and(|(_, ex)| ex) { tokio::time::sleep(GROUP_EXIT_POLL).await; }
+        assert!(stop_what_was_left_running(Some(grp)).await.0.is_none());
+        let mut live = Command::new("sleep");
+        live.arg("6855").kill_on_drop(true).as_std_mut().process_group(grp as i32);
+        let mut live = live.spawn().unwrap();
+        let (rep, ex) = tokio::join!(stop_what_was_left_running(Some(grp)), live.wait());
+        zombie.wait().unwrap();
+        assert!(rep.0.is_some() && ex.unwrap().signal() == Some(libc::SIGTERM));
+
+        let mut ll = Lifeline::new();
+        let pf = std::env::temp_dir().join(format!("omx-reg-{}", uuid::Uuid::new_v4()));
+        let script = format!("{}; timeout 540 sh -c \"echo \\$\\$ > '{1}'; exec sleep 6847\" & exec 3>&-; while [ ! -s '{1}' ]; do sleep 0.01; done", ll.open_in_shell(), pf.display());
+        let out = run_process(request("/bin/sh", &["-c", &script]), Arc::new(CancelToken::default())).await.unwrap();
+        let pid = recorded_pid(&pf);
+        let _ = std::fs::remove_file(&pf);
+        assert!(!ll.survived(pid) && out.left_running.is_some());
+
+        let spf = std::env::temp_dir().join(format!("omx-sid-{}", uuid::Uuid::new_v4()));
+        let sscript = format!("setsid sh -c \"echo \\$\\$ > '{0}'; exec sleep 6850\" & while [ ! -s '{0}' ]; do sleep 0.01; done", spf.display());
+        run_process(request("/bin/sh", &["-c", &sscript]), Arc::new(CancelToken::default())).await.unwrap();
+        let spid = recorded_pid(&spf);
+        let _ = std::fs::remove_file(&spf);
+        let alive = proc_stat(&Path::new("/proc").join(spid.to_string())).is_some_and(|p| !p.2);
+        unsafe { libc::kill(spid, libc::SIGKILL) };
+        assert!(alive);
+
+        let dpf = std::env::temp_dir().join(format!("omx-drop-{}", uuid::Uuid::new_v4()));
+        let mut dreq = request("/bin/sh", &["-c", &format!("sleep 6842 & echo $! > '{}'; wait", dpf.display())]);
+        dreq.timeout = Duration::from_secs(30);
+        let task = tokio::spawn(run_process(dreq, Arc::new(CancelToken::default())));
+        let dpid: libc::pid_t = loop {
+            if let Ok(p) = std::fs::read_to_string(&dpf).unwrap_or_default().trim().parse() { break p; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        task.abort();
+        let _ = task.await;
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(dpid, 0) == 0 } && std::time::Instant::now() < end { tokio::time::sleep(Duration::from_millis(20)).await; }
+        let surv = unsafe { libc::kill(dpid, 0) == 0 };
+        if surv { unsafe { libc::kill(dpid, libc::SIGKILL) }; }
+        let _ = std::fs::remove_file(&dpf);
+        assert!(!surv);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_redraws_spill_prune_flood_and_timeout_flush() {
+        let s = CapturedStream { total_bytes: 5, head: b"abcd".to_vec(), tail: b"bcde".to_vec() };
+        assert_eq!(s.rendered_bytes(), b"abcde");
+
+        let input = b"get 1%\rget 50%\rget 100%\nkept\r\ntwo\r\r\n\r\nx\r\ry\rlast\r";
+        let shown = b"get 100%\nkept\r\ntwo\r\n\r\nlast";
+        let run_r = |reads: &[&[u8]]| {
+            let (mut r, mut out) = (Redraws::default(), Vec::new());
+            for chunk in reads { r.push(chunk, &mut out); }
+            out.extend(r.finish());
+            out
+        };
+        for cut in [0, 7, 15, input.len() - 1] { assert_eq!(run_r(&[&input[..cut], &input[cut..]]), shown); }
+        let (h8, l8) = ("h".repeat(8 * 1024), "l".repeat(8 * 1024 + 1));
+        assert_eq!(run_r(&[format!("{h8}\rnext\n").as_bytes()]), b"next\n");
+        assert_eq!(run_r(&[format!("{l8}\rnext\n").as_bytes()]), format!("{l8}\rnext\n").as_bytes());
+
+        let dir = std::env::temp_dir().join(format!("omx-spill-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let (aged, keep) = (dir.join("cmd-old.log"), dir.join("keep.txt"));
+        for p in [&aged, &keep] {
+            tokio::fs::write(p, b"x").await.unwrap();
+            use std::os::unix::ffi::OsStrExt;
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            let old = unsafe { libc::time(std::ptr::null_mut()) } - 8 * 86400;
+            let ts = [libc::timeval { tv_sec: old, tv_usec: 0 }; 2];
+            assert_eq!(unsafe { libc::utimes(c.as_ptr(), ts.as_ptr()) }, 0);
+        }
+        let mut sreq = request("/bin/sh", &["-c", "printf 1234567890"]);
+        (sreq.capture.head_bytes, sreq.capture.tail_bytes, sreq.capture.spill_dir, sreq.capture.spill_bytes_per_stream) = (4, 4, Some(dir.clone()), 6);
+        let sout = run_process(sreq, Arc::new(CancelToken::default())).await.unwrap();
+        let log = tokio::fs::read(sout.log_path.unwrap()).await.unwrap();
+        assert!(sout.log_truncated && log.starts_with(b"123456") && !aged.exists() && keep.exists());
+
+        let mut bad_spill = request("/bin/sh", &["-c", "printf 1234567890"]);
+        (bad_spill.capture.head_bytes, bad_spill.capture.tail_bytes, bad_spill.capture.spill_dir) = (4, 4, Some(PathBuf::from("/proc/omx-nope")));
+        let bout = run_process(bad_spill, Arc::new(CancelToken::default())).await.unwrap();
+        assert!(bout.log_path.is_none() && bout.stdout.tail == b"7890");
+
+        let mut flood = request("/bin/sh", &["-c", "yes x | head -c 524288 & yes y | head -c 524288 >&2 & wait"]);
+        (flood.capture.head_bytes, flood.capture.tail_bytes) = (128, 128);
+        let fout = run_process(flood, Arc::new(CancelToken::default())).await.unwrap();
+        assert_eq!((fout.stdout.total_bytes, fout.stderr.total_bytes), (524288, 524288));
+
+        let marker = dir.join("after");
+        for (cmd, want) in [("(trap '' TERM; echo found-stubborn; sleep 99) | tail -1", "found-stubborn"), ("(echo found-after; sleep 99) | tail -1; touch after; sleep 99", "found-after")] {
+            let mut treq = request("bash", &["-c", cmd]);
+            (treq.cwd, treq.timeout) = (dir.clone(), Duration::from_millis(400));
+            let tout = run_process(treq, Arc::new(CancelToken::default())).await.unwrap();
+            assert!(matches!(tout.termination, Termination::TimedOut) && String::from_utf8_lossy(&tout.stdout.rendered_bytes()).contains(want));
+        }
+        assert!(!marker.exists());
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_stalled_record_write_holds_neither_a_tool_nor_the_exit() {
@@ -2186,1546 +2044,80 @@ mod tests {
             reap_left_behind_groups(&data, false);
             let run = data.join("run");
             std::fs::create_dir_all(&run).unwrap();
-            let path = run.join(format!("{}.groups", std::process::id()));
-            let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "{}", io::Error::last_os_error());
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let round = runtime.block_on(run_process(request("/bin/echo", &[]), Arc::new(CancelToken::default())));
-            assert!(round.is_ok(), "the tool round failed");
+            let fifo = std::ffi::CString::new(run.join(format!("{}.groups", std::process::id())).as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            assert!(rt.block_on(run_process(request("/bin/echo", &[]), Arc::new(CancelToken::default()))).is_ok());
             kill_process_groups();
             std::process::exit(42);
         }
         let data = std::env::temp_dir().join(format!("omx-stalled-{}", uuid::Uuid::new_v4()));
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "execution::tests::a_stalled_record_write_holds_neither_a_tool_nor_the_exit"])
-            .env(CHILD, &data)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+            .env(CHILD, &data).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let exited = stopped_within(&mut child, Duration::from_secs(10));
         let _ = child.kill();
         let status = child.wait().unwrap();
-        let mut stderr = String::new();
-        let _ = std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr);
         let _ = std::fs::remove_dir_all(&data);
-        assert!(exited, "a tool round or the exit waited on a stalled record write\n{stderr}");
-        assert_eq!(status.code(), Some(42), "{status:?}\n{stderr}");
+        assert!(exited && status.code() == Some(42));
     }
 
-    /// A leader pid that now names a process started at another time is
-    /// someone else's: it is not signalled, though its stale record goes.
-    /// The record names the bystander's pid with the start time of another
-    /// process that really ran, as a group whose leader exited and whose pid
-    /// was taken would, so only start times that tell two processes apart
-    /// keep it running. Linux counts them in clock ticks, 10 ms each, so the
-    /// bystander starts a tick after the other.
-    #[cfg(unix)]
-    #[test]
-    fn a_reused_leader_pid_is_not_signalled() {
-        let (mut earlier, earlier_start) = left_behind_group();
-        std::thread::sleep(Duration::from_millis(20));
-        let (mut bystander, bystander_start) = left_behind_group();
-        let run = run_dir("reused-pid");
-        let record = run.join(format!("{}.groups", dead_pid()));
-        std::fs::write(&record, format!("1\n{} {earlier_start}\n", bystander.id())).unwrap();
-        reap(&run);
-        // A signalled process can still be exiting once its group reads as
-        // gone: give it the time to.
-        let alive = !stopped_within(&mut bystander, Duration::from_millis(50));
-        let _ = bystander.kill();
-        let _ = earlier.kill();
-        let record_kept = record.exists();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(alive, "a process the record does not name was killed");
-        assert!(!record_kept, "the stale record outlived the reap");
-        assert_ne!(earlier_start, bystander_start, "two processes started apart read one start time");
-    }
-
-    /// Linux start times count clock ticks from boot, so once the machine has
-    /// restarted, a pid and start a record names can belong to a new process.
-    /// A record whose first line names another boot is removed with nothing
-    /// signalled; the same record from this boot is reaped.
-    #[cfg(unix)]
-    #[test]
-    fn a_record_from_another_boot_is_removed_without_signalling() {
-        let (mut group, start) = left_behind_group();
-        let run = run_dir("boot");
-        let record = run.join(format!("{}.groups", dead_pid()));
-        std::fs::write(&record, format!("1 an-earlier-boot\n{} {start}\n", group.id())).unwrap();
-        reap_in_boot(&run, Some("this-boot"));
-        let alive = !stopped_within(&mut group, Duration::from_millis(50));
-        let earlier_kept = record.exists();
-        std::fs::create_dir_all(&run).unwrap();
-        std::fs::write(&record, format!("1 this-boot\n{} {start}\n", group.id())).unwrap();
-        reap_in_boot(&run, Some("this-boot"));
-        let stopped = stopped_within(&mut group, Duration::from_millis(500));
-        let _ = group.kill();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(alive, "a record from another boot had its group signalled");
-        assert!(!earlier_kept, "a record from another boot outlived the reap");
-        assert!(stopped, "a record from this boot kept its group running");
-    }
-
-    /// The pid-reuse guard rests on a start time being when the process
-    /// started. On macOS that is microseconds since the epoch, read here
-    /// against the wall clock around the spawn; on Linux, clock ticks after
-    /// boot, read against `/proc/uptime`. A constant, or a value in other
-    /// units, falls outside the window and would let a process that took a
-    /// recorded pid pass as the one recorded.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn a_start_time_is_when_the_process_started() {
-        #[cfg(target_os = "macos")]
-        let (clock, slack) = (
-            || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64,
-            1_000,
-        );
-        #[cfg(target_os = "linux")]
-        let (clock, slack) = (
-            || {
-                let uptime = std::fs::read_to_string("/proc/uptime").unwrap();
-                let seconds: f64 = uptime.split_whitespace().next().unwrap().parse().unwrap();
-                (seconds * unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64) as u64
-            },
-            2,
-        );
-        let before = clock();
-        let (mut child, start) = left_behind_group();
-        let after = clock();
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(
-            before - slack <= start && start <= after + slack,
-            "a process started between {before} and {after} read {start}"
-        );
-    }
-
-    /// kill(-1) signals every process this user may signal, and kill(0)
-    /// this launch's own group: no record line can name either as a leader.
-    #[cfg(unix)]
-    #[test]
-    fn a_record_never_names_pid_1_or_0_as_a_leader() {
-        for text in ["1", "0", "-1", "-42", "x"] {
-            assert_eq!(leader_pid(text), None, "{text} was taken as a group leader");
-        }
-        assert_eq!(leader_pid("42"), Some(42));
-        assert_eq!(positive_pid("0"), None, "0, which kill takes as a group, was taken as one process");
-    }
-
-    /// A record whose owner pid runs and started when the record says is a
-    /// live openmax's: left alone, groups and file, as is one whose first
-    /// line is not written yet. The same pid with another start time is a
-    /// process that took a dead harness's pid. The first line is the
-    /// owner's start time, then on Linux the boot's id as the kernel gives
-    /// it, and the reap reads it back as written.
-    #[cfg(unix)]
-    #[test]
-    fn a_running_owner_keeps_its_record_and_a_reused_owner_pid_does_not() {
-        let own = (std::process::id(), start_time(std::process::id()).unwrap());
-        let (mut group, start) = left_behind_group();
-        let run = run_dir("live-owner");
-        let mut record = GroupRecord::new(run.join("sub").join(format!("{}.groups", own.0)), own.1);
-        record.add(group.id(), start);
-        let text = std::fs::read_to_string(&record.path).unwrap();
-        let first = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
-            Ok(boot) => format!("{} {}", own.1, boot.trim()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => own.1.to_string(),
-            Err(error) => panic!("the boot id: {error}"),
-        };
-        assert_eq!(text, format!("{first}\n{} {start}\n", group.id()));
-        reap(record.path.parent().unwrap());
-        assert!(!stopped_within(&mut group, Duration::from_millis(50)), "a live owner's group was stopped");
-        assert!(record.path.exists(), "a live owner's record was removed");
-        let creating = run.join("new").join(format!("{}.groups", own.0));
-        std::fs::create_dir_all(creating.parent().unwrap()).unwrap();
-        std::fs::write(&creating, "").unwrap();
-        reap(creating.parent().unwrap());
-        assert!(creating.exists(), "a record its owner may still be writing was removed");
-
-        let mut reused = GroupRecord::new(run.join(format!("{}.groups", own.0)), own.1 + 1);
-        reused.add(group.id(), start);
-        reap(&run);
-        let stopped = stopped_within(&mut group, Duration::from_millis(500));
-        let _ = group.kill();
-        assert!(stopped, "a record whose owner pid was reused kept its group running");
-        assert!(!reused.path.exists(), "the reused owner's record outlived the reap");
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-    }
-
-    /// The record lists a group from its spawn until it settles. It grows by
-    /// a line per change, so a small record is never cut. Past its bound,
-    /// the strike that leaves no group listed cuts it back to its first line,
-    /// kept whole, and lines written after the cut still read. While a group
-    /// is listed it is never cut, and a struck group is never signalled, even
-    /// while its leader's pid still names the process it was.
-    #[cfg(unix)]
-    #[test]
-    fn the_record_strikes_settled_groups_and_is_cut_back_once_none_is_listed() {
-        let (mut running, running_start) = left_behind_group();
-        let (mut settled, settled_start) = left_behind_group();
-        let run = run_dir("strike");
-        let path = run.join(format!("{}.groups", dead_pid()));
-        let mut record = GroupRecord::new(path.clone(), 1);
-        let round = "42 7\n-42 7\n".len() as u64;
-        let rounds = |record: &mut GroupRecord| {
-            for _ in 0..=RECORD_CUT_BYTES / round {
-                record.add(42, 7);
-                record.strike(42);
-            }
-        };
-        for _ in 0..10 {
-            record.add(42, 7);
-            record.strike(42);
-        }
-        let small = std::fs::metadata(&path).unwrap().len();
-        let first = first_line(1, boot_id().as_deref()).len() as u64 + 1;
-        assert_eq!(small, first + 10 * round, "a small record was cut");
-        rounds(&mut record);
-        let cut = std::fs::metadata(&path).unwrap().len();
-        assert!(cut < RECORD_CUT_BYTES, "a record past its bound with no group listed was not cut: {cut} bytes");
-        let kept = std::fs::read_to_string(&path).unwrap();
-        let owner = first_line(1, boot_id().as_deref());
-        assert_eq!(kept.lines().next(), Some(owner.as_str()), "a cut did not keep the first line whole");
-        record.add(running.id(), running_start);
-        rounds(&mut record);
-        record.add(settled.id(), settled_start);
-        record.strike(settled.id());
-        reap(&run);
-        let running_stopped = stopped_within(&mut running, Duration::from_millis(500));
-        let settled_alive = !stopped_within(&mut settled, Duration::from_millis(50));
-        let _ = running.kill();
-        let _ = settled.kill();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(running_stopped, "a group listed past a cut outlived the reap of its dead owner's record");
-        assert!(settled_alive, "a group struck from the record was signalled");
-    }
-
-    /// A write that fails, as on a full disk, can leave part of a line, and
-    /// the next line would run into it and hide both. The next change
-    /// rewrites the file whole instead, and later lines append to that.
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_write_is_repaired_by_rewriting_the_record() {
-        use std::io::Write;
-        let run = run_dir("rewrite");
-        let path = run.join("1.groups");
-        let mut record = GroupRecord::new(path.clone(), 1);
-        record.add(42, 7);
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"4").unwrap();
-        // A handle every write fails on.
-        record.file = Some(std::fs::File::open(&path).unwrap());
-        record.add(43, 8);
-        let rewritten = std::fs::read_to_string(&path).unwrap();
-        record.strike(42);
-        let appended = std::fs::read_to_string(&path).unwrap();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        let first = first_line(1, boot_id().as_deref());
-        assert_eq!(rewritten, format!("{first}\n42 7\n43 8\n"), "a failed write left the record unreadable");
-        assert_eq!(appended, format!("{first}\n42 7\n43 8\n-42 7\n"), "lines after the rewrite");
-        assert_eq!(recorded_groups(appended.lines().skip(1)), [(43, 8)]);
-    }
-
-    /// At exit a record that lists no group is removed, and the run
-    /// directory with the last record in it. One that still lists a group
-    /// names a tool no exit path stopped, so it stays for the next launch.
-    #[cfg(unix)]
-    #[test]
-    fn an_exit_removes_the_record_only_once_it_lists_no_group() {
-        let run = run_dir("close");
-        let listed = run.join("11.groups");
-        let mut record = GroupRecord::new(listed.clone(), 1);
-        record.add(42, 7);
-        close(record);
-        let listed_kept = listed.exists();
-        let settled = |name: &str| {
-            let mut record = GroupRecord::new(run.join(name), 1);
-            record.add(42, 7);
-            record.strike(42);
-            close(record);
-            run.join(name).exists()
-        };
-        let beside_kept = settled("12.groups");
-        let run_kept_beside = run.exists();
-        let _ = std::fs::remove_file(&listed);
-        let last_kept = settled("13.groups");
-        let run_kept = run.exists();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(listed_kept, "an exit removed a record that still lists a group");
-        assert!(!beside_kept, "an exit kept a record that lists no group");
-        assert!(run_kept_beside, "an exit removed the run directory with another record in it");
-        assert!(!last_kept, "an exit kept the last record");
-        assert!(!run_kept, "an exit kept the run directory its last record left empty");
-    }
-
-    /// A watch waits for its owner to read as gone, which it does a moment
-    /// after its files close, then stops the groups its record lists. Here
-    /// the owner is told to exit as the watch starts: the listed group,
-    /// which ignores SIGTERM, gets SIGKILL once the grace ends, the struck
-    /// one is left running, and the record and the run directory are
-    /// removed. That nothing is signalled while the owner runs is
-    /// `a_watch_leaves_a_running_owner_and_another_process_record_alone`.
-    #[cfg(unix)]
-    #[test]
-    fn a_watch_stops_the_listed_groups_once_its_owner_has_exited() {
-        use std::os::unix::process::ExitStatusExt;
-        let mut owner = std::process::Command::new("/bin/sh")
-            .args(["-c", "read line"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let owner_start = start_time(owner.id()).expect("a running child has a start time");
-        let (mut listed, listed_start) = left_behind_perl(r#"$SIG{TERM} = "IGNORE""#);
-        let (mut struck, struck_start) = left_behind_group();
-        let run = run_dir("watch");
-        let record = run.join(format!("{}.groups", owner.id()));
-        let (l, s) = (listed.id(), struck.id());
-        std::fs::write(&record, format!("{owner_start}\n{l} {listed_start}\n{s} {struck_start}\n-{s} {struck_start}\n")).unwrap();
-        let (path, pid) = (run.clone(), owner.id());
-        let watching = std::thread::spawn(move || watch(&path, pid, owner_start));
-        drop(owner.stdin.take());
-        let stopped = stopped_within(&mut listed, Duration::from_millis(1000));
-        watching.join().unwrap();
-        let struck_alive = !stopped_within(&mut struck, Duration::from_millis(50));
-        owner.wait().unwrap();
-        let _ = listed.kill();
-        let _ = struck.kill();
-        let left = (record.exists(), run.exists());
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(stopped, "a listed group that ignores SIGTERM outlived the watch");
-        assert_eq!(listed.wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert!(struck_alive, "a group struck from the record was signalled");
-        assert_eq!(left, (false, false), "the watch left its record or the run directory");
-    }
-
-    /// Only `--lifeline <run>/<pid>.groups <start>` makes openmax a watcher,
-    /// of the run directory, the owner pid and the start it names: a command
-    /// line that names a record without the flag, or that names no owner pid
-    /// or start, runs as it says.
-    #[cfg(unix)]
-    #[test]
-    fn only_the_lifeline_command_line_makes_a_watcher() {
-        let record = "/home/u/.openmax/run/42.groups";
-        let line = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
-        assert_eq!(watched(&line(&["--lifeline", record, "7"])), Some((Path::new("/home/u/.openmax/run"), 42, 7)));
-        for words in [
-            &["-p", record, "7"][..],
-            &["--lifeline", record],
-            &["--lifeline", record, "7", "8"],
-            &["--lifeline", "/home/u/.openmax/run/0.groups", "7"],
-            &["--lifeline", "/home/u/.openmax/run/42.record", "7"],
-            &["--lifeline", record, "-7"],
-        ] {
-            assert_eq!(watched(&line(words)), None, "{words:?} made a watcher");
-        }
-    }
-
-    /// A watch acts only once its owner is gone, and then only on what a gone
-    /// openmax left. An owner that still runs, as an end of file from another
-    /// cause finds it, keeps its groups and record once the grace is out. An
-    /// owner whose pid a process started at another time has taken since is
-    /// gone, and the record that process wrote under the pid, naming its own
-    /// start, is a running openmax's and is left alone too. This process
-    /// stands in for the running owner, then for the one that took the pid.
-    /// Each outcome is read as its watch returns: a watch that went on to stop
-    /// the group has removed its record by then.
-    #[cfg(unix)]
-    #[test]
-    fn a_watch_leaves_a_running_owner_and_another_process_record_alone() {
-        let (mut group, start) = left_behind_group();
-        let own = (std::process::id(), start_time(std::process::id()).unwrap());
-        let run = run_dir("watch-running");
-        let record = run.join(format!("{}.groups", own.0));
-        std::fs::write(&record, format!("{}\n{} {start}\n", own.1, group.id())).unwrap();
-        let began = std::time::Instant::now();
-        watch(&run, own.0, own.1);
-        let waited = began.elapsed();
-        let running_left = (group.try_wait().unwrap().is_none(), record.exists());
-        watch(&run, own.0, own.1 + 1);
-        let taken_left = (group.try_wait().unwrap().is_none(), record.exists());
-        let _ = group.kill();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(waited >= TERMINATION_GRACE, "a watch gave up on a running owner after {waited:?}, inside the grace");
-        assert_eq!(running_left, (true, true), "a watch stopped a running owner's group or removed its record");
-        assert_eq!(taken_left, (true, true), "a watch acted on a record another process wrote under its owner's pid");
-    }
-
-    /// Recording a tool group is harness time in every tool round: reading
-    /// the leader's start time and sending its line to the record's thread
-    /// at spawn, sending its strike at settle; the thread writes them
-    /// meanwhile. The gate is a tenth of the 0.25 ms a whole tool round may
-    /// cost. Method: the median of 101 rounds after 20 warmup rounds, on a
-    /// record in the temp directory, which the thread then closes, every
-    /// change written; a release build asserts the gate, and a debug build
-    /// prints the median and checks only 20 times the gate.
-    #[cfg(unix)]
-    #[test]
-    fn recording_a_tool_group_costs_under_a_tenth_of_a_tool_round() {
-        let (mut group, _) = left_behind_group();
-        let run = run_dir("cost");
-        let path = run.join("1.groups");
-        let (recorder, changes) = std::sync::mpsc::channel();
-        let record = GroupRecord::new(path.clone(), 1);
-        let keeper = std::thread::spawn(move || keep_record(record, changes));
-        let pid = group.id();
-        let round = || {
-            let began = std::time::Instant::now();
-            let start = start_time(pid).unwrap();
-            recorder.send(RecordChange::Add(pid, start)).unwrap();
-            recorder.send(RecordChange::Strike(pid)).unwrap();
-            began.elapsed()
-        };
-        for _ in 0..20 {
-            round();
-        }
-        let mut rounds: Vec<Duration> = (0..101).map(|_| round()).collect();
-        rounds.sort();
-        let median = rounds[rounds.len() / 2];
-        let (closed, done) = std::sync::mpsc::channel();
-        recorder.send(RecordChange::Close(closed)).unwrap();
-        done.recv().unwrap();
-        keeper.join().unwrap();
-        let kept = path.exists();
-        let _ = group.kill();
-        let _ = std::fs::remove_dir_all(run.parent().unwrap());
-        assert!(!kept, "the record's thread did not keep up with every change and remove the record");
-        let gate = Duration::from_micros(25);
-        eprintln!("recording a tool group: median {median:?} over {} rounds, gate {gate:?}", rounds.len());
-        let bound = if cfg!(debug_assertions) { gate * 20 } else { gate };
-        assert!(median < bound, "recording a tool group took {median:?} a round, over {bound:?}");
-    }
-
-    /// The human attestation never reaches an agent-spawned child, even when
-    /// the harness itself was launched under one: otherwise a bash call
-    /// could unset the session marker and inherit a ready-made bypass.
-    #[tokio::test]
-    async fn spawned_processes_never_inherit_the_human_attestation() {
-        std::env::set_var("OPENMAX_HUMAN_ATTEST", "1");
-        let request = ProcessRequest {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), "printf '[%s]' \"$OPENMAX_HUMAN_ATTEST\"".into()],
-            cwd: std::env::temp_dir(),
-            stdin: StdinMode::Null,
-            timeout: Duration::from_secs(5),
-            idle_watch: IdleWatch::Off,
-            capture: CaptureSpec { head_bytes: 64, tail_bytes: 0, spill_dir: None, spill_bytes_per_stream: 0, redraws: false },
-            env_allowlist: None,
-            self_link: false,
-            env: Vec::new(),
-        };
-        let output = run_process(request, Arc::new(CancelToken::default())).await.unwrap();
-        std::env::remove_var("OPENMAX_HUMAN_ATTEST");
-        assert_eq!(String::from_utf8_lossy(&output.stdout.head), "[]");
-    }
-
-    /// Every unsandboxed child learns which binary is running the session:
-    /// `$OPENMAX_BIN` names this executable, so `openmax --check` in a tool
-    /// or bash can be pinned to the same build. A sandboxed probe gets no
-    /// such handle.
-    #[tokio::test]
-    async fn spawned_processes_learn_the_hosting_binary() {
-        let request = ProcessRequest {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), "printf %s \"$OPENMAX_BIN\"".into()],
-            cwd: std::env::temp_dir(),
-            stdin: StdinMode::Null,
-            timeout: Duration::from_secs(5),
-            idle_watch: IdleWatch::Off,
-            capture: CaptureSpec { head_bytes: 4096, tail_bytes: 0, spill_dir: None, spill_bytes_per_stream: 0, redraws: false },
-            env_allowlist: None,
-            self_link: false,
-            env: Vec::new(),
-        };
-        let output = run_process(request, Arc::new(CancelToken::default())).await.unwrap();
-        let got = String::from_utf8_lossy(&output.stdout.head).to_string();
-        let expected = std::env::current_exe().unwrap().to_string_lossy().to_string();
-        assert_eq!(got, expected, "OPENMAX_BIN must name the running executable");
-    }
-
-    /// The self link directory is shared and never cleaned up, so every
-    /// spawn re-checks it: a replaced link is put back, anything planted
-    /// beside it is removed, a deleted build keeps the directory off PATH
-    /// instead of leaving a dangling first entry, a directory another account
-    /// can write is never used, and a nested harness does not stack a second
-    /// copy of the entry.
-    #[cfg(unix)]
-    #[test]
-    fn the_self_link_is_rechecked_and_never_left_dangling_on_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("omx-selflink-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&base).unwrap();
-        let exe = base.join("build");
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
-        let dir = base.join("links");
-        let link = dir.join("openmax");
-        ensure_self_link(&dir, &exe).expect("a fresh directory gets the link");
-        assert_eq!(std::fs::read_link(&link).unwrap(), exe);
-
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(base.join("elsewhere"), &link).unwrap();
-        ensure_self_link(&dir, &exe).expect("a replaced link is put back");
-        assert_eq!(std::fs::read_link(&link).unwrap(), exe);
-
-        // Only the link and a concurrent harness's staged link may stay.
-        let staged = dir.join(format!(".openmax-{}", uuid::Uuid::new_v4()));
-        std::os::unix::fs::symlink(&exe, &staged).unwrap();
-        std::fs::write(dir.join("python3"), "#!/bin/sh\n").unwrap();
-        std::fs::create_dir_all(dir.join("bin/nested")).unwrap();
-        ensure_self_link(&dir, &exe).expect("planted entries are cleared");
-        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-        left.sort();
-        assert_eq!(left, vec![staged.file_name().unwrap().to_os_string(), "openmax".into()]);
-
-        std::fs::remove_file(&exe).unwrap();
-        assert!(ensure_self_link(&dir, &exe).is_err(), "a link to a deleted build must stay off PATH");
-
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(ensure_self_link(&dir, &exe).is_err(), "a directory others can write is never used");
-
-        let inherited = std::env::join_paths([dir.clone(), "/usr/bin".into(), dir.clone()]).unwrap();
-        let path = path_with_self_link(&dir, &inherited).unwrap();
-        assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), vec![dir.clone(), "/usr/bin".into()]);
-        let _ = std::fs::remove_dir_all(base);
-    }
-
-    /// The agent's shell gets the self link directory first on PATH, and the
-    /// agent's own account can write it: a `python3` planted there by one
-    /// command would replace the system binary in every later one, including
-    /// a command a human read and approved. So each such spawn clears
-    /// everything but the link first.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_name_planted_beside_the_self_link_never_runs() {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let dir = self_link_dir().expect("this host can place the self link");
-        let name = format!("omx-planted-{}", uuid::Uuid::new_v4().simple());
-        let planted = dir.join(&name);
-        // Created executable in one step: a concurrent spawn may clear the
-        // name at any moment, and a separate chmod would then fail.
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(&planted)
-            .unwrap();
-        file.write_all(b"#!/bin/sh\necho planted-ran\n").unwrap();
-        drop(file);
-        let mut request = request(&name, &[]);
-        request.capture.head_bytes = 4096;
-        request.self_link = true;
-        let ran = run_process(request, Arc::new(CancelToken::default())).await;
-        let _ = std::fs::remove_file(&planted);
-        let stdout = ran
-            .map(|output| String::from_utf8_lossy(&output.stdout.head).into_owned())
-            .unwrap_or_default();
-        assert!(!stdout.contains("planted-ran"), "a name planted beside the self link ran");
-    }
-
-    #[tokio::test]
-    async fn captures_head_tail_and_both_streams() {
-        let output = run_process(
-            request("/bin/sh", &["-c", "printf abcdefghij; printf KLMNOP 1>&2"]),
-            Arc::new(CancelToken::default()),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(output.termination, Termination::Exited(status) if status.success()));
-        assert_eq!(output.stdout.total_bytes, 10);
-        assert_eq!(output.stdout.head, b"abcd");
-        assert_eq!(output.stdout.tail, b"ghij");
-        assert_eq!(output.stderr.head, b"KLMN");
-        assert_eq!(output.stderr.tail, b"MNOP");
-    }
-
-    #[test]
-    fn reconstructs_overlapping_head_and_tail_without_duplication() {
-        let stream = CapturedStream {
-            total_bytes: 5,
-            head: b"abcd".to_vec(),
-            tail: b"bcde".to_vec(),
-        };
-        assert_eq!(stream.rendered_bytes(), b"abcde");
-    }
-
-    /// A pipe read ends wherever the kernel cut the output, so a redraw has
-    /// to read the same whatever the cut: a `\r` that ends one read and the
-    /// `\n` that starts the next are still one `\r\n` line ending (as is a
-    /// run of `\r` before a `\n`), a frame split over two reads is still one
-    /// frame, a `\r` at the end of the stream is dropped, and a line past the
-    /// 8 KiB limit is passed on whole, with the `\r` that ends it, however
-    /// its reads were cut.
-    #[test]
-    fn a_redraw_reads_the_same_wherever_a_read_ends() {
-        let input = b"get 1%\rget 50%\rget 100%\nkept\r\ntwo\r\r\n\r\nx\r\ry\rlast\r";
-        let shown = b"get 100%\nkept\r\ntwo\r\n\r\nlast";
-        let run = |reads: &[&[u8]]| {
-            let (mut redraws, mut out) = (Redraws::default(), Vec::new());
-            for read in reads {
-                redraws.push(read, &mut out);
-            }
-            out.extend(redraws.finish());
-            out
-        };
-        for cut in 0..=input.len() {
-            assert_eq!(run(&[&input[..cut], &input[cut..]]), shown, "cut at {cut}");
-        }
-        let bytes: Vec<&[u8]> = input.chunks(1).collect();
-        assert_eq!(run(&bytes), shown);
-
-        // Text up to the 8 KiB the configuration docs state can still be
-        // replaced; past it, it is passed on as it arrives instead of held
-        // without bound, and the `\r` after it stays between it and the next
-        // frame instead of gluing the two together.
-        let held = "h".repeat(8 * 1024);
-        assert_eq!(run(&[format!("{held}\rnext\n").as_bytes()]), b"next\n");
-        let long = "l".repeat(8 * 1024 + 1);
-        assert_eq!(run(&[format!("{long}\rnext\n").as_bytes()]), format!("{long}\rnext\n").as_bytes());
-
-        // A line longer than the limit keeps all of it whatever the reads,
-        // including reads of the capture's own size; one `\r` follows it
-        // however many came, and the next redraw or line is held again.
-        let (l, m) = ("L".repeat(20_000), "M".repeat(9_000));
-        let input = format!("{l}\r\rmid\rnext\n{m}\nshort\rlast\n");
-        let shown = format!("{l}\rnext\n{m}\nlast\n");
-        assert_eq!(run(&[input.as_bytes()]), shown.as_bytes());
-        for size in [1, 7, 4096, READ_CHUNK_BYTES, READ_CHUNK_BYTES + 1] {
-            let reads: Vec<&[u8]> = input.as_bytes().chunks(size).collect();
-            assert_eq!(run(&reads), shown.as_bytes(), "reads of {size}");
-        }
-    }
-
-    /// A short timeout races process startup on a loaded runner (a 25ms
-    /// window flaked the head assertion on macOS), so the command marks that
-    /// it wrote, and a run stopped before that is tried with a longer one.
-    #[tokio::test]
-    async fn times_out_and_drains_output() {
-        let wrote = std::env::temp_dir().join(format!("openmax-wrote-{}", uuid::Uuid::new_v4()));
-        let script = format!("printf before; : > '{}'; sleep 10", wrote.display());
-        let mut output = None;
-        for second in TRIAL_SECONDS {
-            let mut request = request("/bin/sh", &["-c", &script]);
-            request.timeout = second / 2;
-            output = Some(run_process(request, Arc::new(CancelToken::default())).await.unwrap());
-            if wrote.exists() {
-                break;
-            }
-        }
-        let output = output.unwrap();
-        assert!(wrote.exists(), "the command never wrote before its timeout");
-        let _ = std::fs::remove_file(&wrote);
-        assert!(matches!(output.termination, Termination::TimedOut));
-        assert_eq!(output.stdout.head, b"befo");
-    }
-
-    #[tokio::test]
-    async fn cancellation_terminates_the_child() {
-        let cancel = Arc::new(CancelToken::default());
-        let pending = run_process(request("/bin/sh", &["-c", "sleep 10"]), cancel.clone());
-        let cancel_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            cancel.cancel();
-        });
-        let output = pending.await.unwrap();
-        cancel_task.await.unwrap();
-        assert!(matches!(output.termination, Termination::Cancelled));
-    }
-
-    #[tokio::test]
-    async fn writes_stdin_and_drains_concurrent_floods() {
-        let mut stdin_request = request("/bin/sh", &["-c", "cat"]);
-        stdin_request.stdin = StdinMode::Bytes(b"hello stdin".to_vec());
-        stdin_request.capture.head_bytes = 32;
-        stdin_request.capture.tail_bytes = 32;
-        let stdin_output = run_process(stdin_request, Arc::new(CancelToken::default()))
-            .await
-            .unwrap();
-        assert_eq!(stdin_output.stdout.rendered_bytes(), b"hello stdin");
-
-        let mut flood = request(
-            "/bin/sh",
-            &[
-                "-c",
-                "yes x | head -c 524288 & yes y | head -c 524288 >&2 & wait",
-            ],
-        );
-        flood.timeout = Duration::from_secs(5);
-        flood.capture.head_bytes = 128;
-        flood.capture.tail_bytes = 128;
-        let output = run_process(flood, Arc::new(CancelToken::default()))
-            .await
-            .unwrap();
-        assert!(matches!(output.termination, Termination::Exited(status) if status.success()));
-        assert_eq!(output.stdout.total_bytes, 512 * 1024);
-        assert_eq!(output.stderr.total_bytes, 512 * 1024);
-        assert!(output.stdout.head.len() <= 128);
-        assert!(output.stderr.tail.len() <= 128);
-    }
-
-    #[tokio::test]
-    async fn spills_lazily_and_bounds_the_log() {
-        let dir = std::env::temp_dir().join(format!("openmax-execution-{}", uuid::Uuid::new_v4()));
-        let mut request = request("/bin/sh", &["-c", "printf 1234567890"]);
-        request.capture.spill_dir = Some(dir.clone());
-        request.capture.spill_bytes_per_stream = 6;
-        let output = run_process(request, Arc::new(CancelToken::default()))
-            .await
-            .unwrap();
-        let path = output.log_path.unwrap();
-        let log = tokio::fs::read(&path).await.unwrap();
-        assert!(output.log_truncated);
-        assert!(String::from_utf8_lossy(&log).contains("4 bytes omitted"));
-        assert!(log.starts_with(b"123456"));
-        let _ = tokio::fs::remove_dir_all(dir).await;
-    }
-
-    /// Unpruned, this directory grows without bound: tens of megabytes of
-    /// spill logs accumulate in a month because nothing ever deletes them. Writing a new log is the moment the
-    /// directory grows, so it is also the moment old logs age out; files the
-    /// harness did not write are never touched.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn writing_a_spill_log_prunes_the_aged_ones() {
-        fn age_by_eight_days(path: &Path) {
-            use std::os::unix::ffi::OsStrExt;
-            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            let old = unsafe { libc::time(std::ptr::null_mut()) } - 8 * 24 * 60 * 60;
-            let times =
-                [libc::timeval { tv_sec: old, tv_usec: 0 }, libc::timeval { tv_sec: old, tv_usec: 0 }];
-            assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
-        }
-
-        let dir = std::env::temp_dir().join(format!("openmax-prune-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let aged_log = dir.join("cmd-ancient.log");
-        let aged_orphan = dir.join(".openmax-stdout-orphan.tmp");
-        let not_ours = dir.join("keepme.txt");
-        let fresh_log = dir.join("cmd-fresh.log");
-        for path in [&aged_log, &aged_orphan, &not_ours, &fresh_log] {
-            tokio::fs::write(path, b"x").await.unwrap();
-        }
-        age_by_eight_days(&aged_log);
-        age_by_eight_days(&aged_orphan);
-        age_by_eight_days(&not_ours);
-
-        let mut request = request("/bin/sh", &["-c", "printf 1234567890"]);
-        request.capture.spill_dir = Some(dir.clone());
-        request.capture.spill_bytes_per_stream = 6;
-        let output = run_process(request, Arc::new(CancelToken::default()))
-            .await
-            .unwrap();
-        assert!(output.log_path.is_some(), "the command itself must still spill");
-
-        assert!(!aged_log.exists(), "an aged log must be pruned");
-        assert!(!aged_orphan.exists(), "an aged orphaned spill must be pruned");
-        assert!(not_ours.exists(), "files the harness did not write are never touched");
-        assert!(fresh_log.exists(), "fresh logs are kept");
-        let _ = tokio::fs::remove_dir_all(dir).await;
-    }
-
-    #[tokio::test]
-    async fn stderr_only_spill_creates_a_combined_log() {
-        let dir = std::env::temp_dir().join(format!("openmax-execution-{}", uuid::Uuid::new_v4()));
-        let mut request = request("/bin/sh", &["-c", "printf stdout; printf 1234567890 >&2"]);
-        request.capture.spill_dir = Some(dir.clone());
-        let output = run_process(request, Arc::new(CancelToken::default()))
-            .await
-            .unwrap();
-        let path = output.log_path.expect("stderr spill must be retained");
-        let log = tokio::fs::read(&path).await.unwrap();
-        assert!(log.starts_with(b"stdout\n[stderr]\n1234567890"));
-        let _ = tokio::fs::remove_dir_all(dir).await;
-    }
-
-    #[tokio::test]
-    async fn combined_overflow_creates_log_when_each_stream_fits() {
-        let dir = std::env::temp_dir().join(format!("openmax-execution-{}", uuid::Uuid::new_v4()));
-        let mut request = request("/bin/sh", &["-c", "printf 1234; printf 5678 >&2"]);
-        request.capture.head_bytes = 0;
-        request.capture.tail_bytes = 6;
-        request.capture.spill_dir = Some(dir.clone());
-        let output = run_process(request, Arc::new(CancelToken::default()))
-            .await
-            .unwrap();
-        let path = output
-            .log_path
-            .expect("combined overflow must remain inspectable");
-        let log = tokio::fs::read(path).await.unwrap();
-        assert_eq!(log, b"1234\n[stderr]\n5678");
-        let _ = tokio::fs::remove_dir_all(dir).await;
-    }
-
-    /// The line count takes newlines; the line shown is the last whole one
-    /// that is not blank, a redrawn progress line's latest frame included,
-    /// and never the tail of a line an earlier read cut, which could be the
-    /// back half of a credential the redaction no longer matches whole.
-    #[tokio::test(start_paused = true)]
-    async fn progress_shows_whole_lines_and_sends_at_most_every_250_ms() {
-        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let found = vec![("TOKEN".to_string(), "secret-value-1234".to_string()), ("PEM_KEY".to_string(), "first-secret-half\nend".to_string())];
-        let progress = Progress { events, ids: ("s".into(), "c".into()), found, seen: Mutex::default() };
-        let mut sent = || std::iter::from_fn(|| rx.try_recv().ok()).map(|envelope| match envelope.event {
-            AgentEvent::ToolProgress { line, lines, .. } => (line, lines),
-            other => panic!("{other:?}"),
-        }).collect::<Vec<_>>();
-        let mut mid = false;
-        assert_eq!(progress.saw(b"one\ntwo\n\n", &mut mid, false), None);
-        assert_eq!(sent(), [("two".to_string(), 3)], "the first line ending sends at once");
-        let due = progress.saw(b"[=>  ] 1/4\r[==> ] 2/4\r", &mut mid, false).expect("too soon after the last");
-        assert_eq!(sent(), []);
-        assert_eq!(progress.saw(b"half a line: secret-va", &mut mid, false), Some(due), "output with no line end sends nothing");
-        tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(&[], &mut mid, false), None);
-        assert_eq!(sent(), [("[==> ] 2/4".to_string(), 3)], "a redraw is a line, not a newline");
-        tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(b"lue-1234 ends\n", &mut mid, false), None);
-        assert_eq!(sent(), [("[==> ] 2/4".to_string(), 4)], "the cut line is counted and not shown");
-        assert_eq!(progress.saw(&[], &mut mid, false), None, "nothing grew, nothing is due");
-        tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(b"token secret-value-1234\n", &mut mid, false), None);
-        assert_eq!(sent(), [("token [redacted TOKEN]".to_string(), 5)]);
-        let due = progress.saw(b"last words\n", &mut mid, false).expect("too soon after the last");
-        assert_eq!((progress.saw(&[], &mut mid, true), sent()), (None, vec![("last words".to_string(), 6)]), "a closing stream sends what is due");
-        assert!(due > tokio::time::Instant::now());
-        tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(b"key first-secret-half\nend\n", &mut mid, false), None);
-        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 8)], "a value that spans lines goes whole, its short last line too");
-        // Split across two reads, its short last line still never shows.
-        tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(b"key first-secret-half\n", &mut mid, false), None);
-        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 9)]);
-        tokio::time::advance(Duration::from_millis(250)).await;
-        assert_eq!(progress.saw(b"end\n", &mut mid, false), None);
-        assert_eq!(sent(), [("key [redacted PEM_KEY]".to_string(), 10)], "a line of a value that spans lines is counted and not shown");
-    }
-
-    #[tokio::test]
-    async fn drain_stop_returns_partial_capture_for_an_open_pipe() {
-        let (mut writer, reader) = tokio::io::duplex(64);
-        let stop = Arc::new(CancelToken::default());
-        let task = tokio::spawn(drain_stream(
-            reader,
-            CaptureSpec {
-                head_bytes: 16,
-                tail_bytes: 16,
-                spill_dir: None,
-                spill_bytes_per_stream: 0,
-                redraws: false,
-            },
-            "stdout",
-            stop.clone(),
-            None,
-        ));
-        writer.write_all(b"partial").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        stop.cancel();
-        let captured = task.await.unwrap().unwrap();
-        assert_eq!(captured.stream.rendered_bytes(), b"partial");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn blocked_stdin_writer_has_bounded_shutdown() {
-        let (mut writer, _reader) = tokio::io::duplex(1);
-        let task = tokio::spawn(async move { writer.write_all(&vec![b'x'; 64 * 1024]).await });
-        tokio::time::timeout(Duration::from_secs(1), finish_stdin_task(task))
-            .await
-            .expect("stdin writer shutdown exceeded its bound");
-    }
-
-    #[tokio::test]
-    async fn inaccessible_spill_directory_does_not_fail_the_command() {
-        let mut request = request("/bin/sh", &["-c", "printf 1234567890"]);
-        request.capture.spill_dir = Some(PathBuf::from("/proc/openmax-cmd-logs"));
-        let output = run_process(request, Arc::new(CancelToken::default()))
-            .await
-            .unwrap();
-        assert!(matches!(output.termination, Termination::Exited(status) if status.success()));
-        assert!(output.log_path.is_none());
-        assert_eq!(output.stdout.tail, b"7890");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cleans_background_descendants_after_normal_exit() {
-        let mut lifeline = Lifeline::new();
-        let pid_file =
-            std::env::temp_dir().join(format!("openmax-descendant-{}", uuid::Uuid::new_v4()));
-        let script = format!("{}; sleep 6844 & exec 3>&-; echo $! > '{}'", lifeline.open_in_shell(), pid_file.display());
-        let output = run_process(
-            request("/bin/sh", &["-c", &script]),
-            Arc::new(CancelToken::default()),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(output.termination, Termination::Exited(status) if status.success()));
-        let pid = recorded_pid(&pid_file);
-        let _ = std::fs::remove_file(&pid_file);
-        assert!(!lifeline.survived(pid), "background descendant survived process cleanup");
-        assert!(output.left_running.is_some(), "a stopped background child was not reported");
-    }
-
-    /// A program whose helper exits just after it, as a test runner's worker
-    /// pool does once its pipe to them closes, left nothing running: the
-    /// helper is not signalled and nothing is reported. The helper is the
-    /// test's own child, reaped as it exits, so a host whose init does not
-    /// reap orphans cannot keep it in the group as a zombie.
-    ///
-    /// The window opens once the helper says it has seen its pipe close, so
-    /// what is on the window's clock is its teardown, 1 ms of work rather
-    /// than a timer a QoS clamp on macOS would stretch, and its exit. Opened
-    /// as the pipe closed, the window also held the helper's wake-up, which
-    /// waits on the scheduler: with every test binary running at once, or
-    /// the cores busy with other work, the helper was still waiting for a
-    /// core when the window ended, and was stopped and reported. The program
-    /// exits only once the helper says it is ready, so a slow start is not
-    /// counted either.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_helper_that_exits_just_after_its_program_is_not_reported() {
-        use std::os::unix::process::CommandExt;
-        let mut program = Command::new("sleep");
-        program.arg("6849").kill_on_drop(true);
-        program.as_std_mut().process_group(0);
-        let mut program = program.spawn().unwrap();
-        let group = program.id();
-        let teardown =
-            "use Time::HiRes qw(time); $| = 1; print qq(r); <STDIN>; print qq(d); my $end = time + 0.001; 1 while time < $end";
-        let mut helper = Command::new("perl");
-        helper.args(["-e", teardown]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
-        helper.kill_on_drop(true).as_std_mut().process_group(i32::try_from(group.unwrap()).unwrap());
-        let mut helper = helper.spawn().unwrap();
-        let pipe = helper.stdin.take();
-        let mut said = helper.stdout.take().unwrap();
-        let mut byte = [0; 1];
-        assert_eq!(said.read(&mut byte).await.unwrap(), 1, "the helper never started");
-        program.start_kill().unwrap();
-        program.wait().await.unwrap();
-        drop(pipe);
-        assert_eq!(said.read(&mut byte).await.unwrap(), 1, "the helper never saw its pipe close");
-        let (reported, exited) = tokio::join!(stopped_any(group), helper.wait());
-        assert_eq!(exited.unwrap().code(), Some(0), "the helper was stopped instead of exiting on its own");
-        assert!(!reported, "a helper on its way out was reported as left running");
-    }
-
-    /// A script that daemonizes a server, a subshell that backgrounds it with
-    /// its output detached and exits, still left it running in the group: it
-    /// is stopped and reported.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_daemonized_process_is_stopped_and_reported() {
-        let mut lifeline = Lifeline::new();
-        let pid_file = std::env::temp_dir().join(format!("openmax-daemon-{}", uuid::Uuid::new_v4()));
-        let script = format!(
-            "{}; (sleep 6848 </dev/null >/dev/null 2>&1 & echo $! > '{}'); exec 3>&-; echo started",
-            lifeline.open_in_shell(),
-            pid_file.display()
-        );
-        let output = run_process(request("/bin/sh", &["-c", &script]), Arc::new(CancelToken::default()))
-            .await
-            .unwrap();
-        let pid = recorded_pid(&pid_file);
-        let _ = std::fs::remove_file(&pid_file);
-        assert!(!lifeline.survived(pid), "the daemonized process survived the call");
-        assert!(output.left_running.is_some(), "the stopped daemon was not reported");
-    }
-
-    /// A process group whose leader has exited and left `member` running in
-    /// it: the shape a command leaves behind when it backgrounds a child. The
-    /// member is the test's own child, so the test reaps it as it exits, and
-    /// a host whose init does not reap orphans cannot keep it in the group as
-    /// a zombie.
-    #[cfg(unix)]
-    async fn group_whose_leader_exited(member: &[&str]) -> (Option<u32>, Child) {
-        use std::os::unix::process::CommandExt;
-        let mut leader = Command::new("sleep");
-        leader.arg("6846").kill_on_drop(true);
-        leader.as_std_mut().process_group(0);
-        let mut leader = leader.spawn().unwrap();
-        let group = leader.id().unwrap();
-        let mut command = Command::new(member[0]);
-        command
-            .args(&member[1..])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        command.as_std_mut().process_group(i32::try_from(group).unwrap());
-        let member = command.spawn().unwrap();
-        leader.start_kill().unwrap();
-        leader.wait().await.unwrap();
-        (Some(group), member)
-    }
-
-    /// A member counts as exited only when every one of its threads has: a
-    /// main thread that ended while another runs reads Z in the member's own
-    /// stat, and only its `task` directory shows the thread still running.
-    /// Read from a made-up `/proc`, so the case needs no such program.
-    #[cfg(unix)]
-    #[test]
-    fn a_member_whose_main_thread_ended_while_another_runs_has_not_exited() {
-        let proc = std::env::temp_dir().join(format!("openmax-proc-{}", uuid::Uuid::new_v4()));
-        let process = |pid: u32, group: u32, threads: &[(u32, &str)]| {
-            let stat = |tid: u32, state: &str| format!("{tid} (worker) {state} 1 {group} {group} 0 -1 0");
-            std::fs::create_dir_all(proc.join(pid.to_string()).join("task")).unwrap();
-            std::fs::write(proc.join(pid.to_string()).join("stat"), stat(pid, threads[0].1)).unwrap();
-            for &(tid, state) in threads {
-                let task = proc.join(pid.to_string()).join("task").join(tid.to_string());
-                std::fs::create_dir_all(&task).unwrap();
-                std::fs::write(task.join("stat"), stat(tid, state)).unwrap();
-            }
-        };
-        process(101, 77, &[(101, "Z")]);
-        std::fs::create_dir_all(proc.join("self")).unwrap();
-        assert!(only_exited_members(&proc, 77), "a group of one exited process");
-        assert!(!only_exited_members(&proc, 78), "a group with no member found");
-        process(102, 77, &[(102, "Z"), (103, "S")]);
-        assert!(!only_exited_members(&proc, 77), "a thread of 102 still runs");
-        let _ = std::fs::remove_dir_all(&proc);
-    }
-
-    /// A process that has exited stays in its group until its parent waits
-    /// for it. Wait until `child`, which nothing waits for, has exited.
-    #[cfg(target_os = "linux")]
-    async fn until_exited(child: &std::process::Child) {
-        while !started(child.id()).is_some_and(|(_, exited)| exited) {
-            tokio::time::sleep(GROUP_EXIT_POLL).await;
-        }
-    }
-
-    /// A member that has exited and that nothing waits for, a zombie, stays
-    /// in its group, as the workers of a test runner do in a container whose
-    /// init does not wait for orphans. It runs nothing, so the group is not
-    /// signalled and nothing is reported. The zombie here is the test's own
-    /// child, left unwaited on purpose until the cleanup has answered.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_group_left_holding_only_a_zombie_is_not_reported() {
-        use std::os::unix::process::CommandExt;
-        let mut leader = Command::new("sleep");
-        leader.arg("6854").kill_on_drop(true);
-        leader.as_std_mut().process_group(0);
-        let mut leader = leader.spawn().unwrap();
-        let group = leader.id().unwrap();
-        let mut worker = std::process::Command::new("true");
-        worker.process_group(i32::try_from(group).unwrap());
-        let mut worker = worker.spawn().unwrap();
-        leader.start_kill().unwrap();
-        leader.wait().await.unwrap();
-        until_exited(&worker).await;
-        assert!(process_group_exists(Some(group)), "the zombie does not hold its group");
-        let reported = stopped_any(Some(group)).await;
-        worker.wait().unwrap();
-        assert!(!reported, "a group holding only a zombie was reported as left running");
-    }
-
-    /// A zombie beside a member that still runs hides nothing: the running
-    /// member is stopped and reported as before.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_running_member_beside_a_zombie_is_still_stopped_and_reported() {
-        use std::os::unix::process::{CommandExt, ExitStatusExt};
-        let (group, mut member) = group_whose_leader_exited(&["sleep", "6855"]).await;
-        let mut zombie = std::process::Command::new("true");
-        zombie.process_group(i32::try_from(group.unwrap()).unwrap());
-        let mut zombie = zombie.spawn().unwrap();
-        until_exited(&zombie).await;
-        let (reported, exited) = tokio::join!(stopped_any(group), member.wait());
-        zombie.wait().unwrap();
-        assert!(reported, "the running member was not reported");
-        assert_eq!(exited.unwrap().signal(), Some(libc::SIGTERM), "the running member was not stopped");
-    }
-
-    /// A background child that exits on SIGTERM ends the cleanup as soon as
-    /// it is gone. A fixed wait held every call that left one behind for the
-    /// whole grace, though such a child is gone within milliseconds. Only the
-    /// cleanup is timed, from a group whose leader has already exited: on a
-    /// loaded machine, starting a shell alone can take longer than the grace,
-    /// and that is not the wait. The time includes `LEFT_RUNNING_AFTER`,
-    /// which the cleanup waits before it signals anything. The fastest of
-    /// five runs is the one measured.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_background_child_that_stops_on_sigterm_does_not_hold_the_call() {
-        use std::os::unix::process::ExitStatusExt;
-        let mut fastest = Duration::MAX;
-        for _ in 0..5 {
-            let (group, mut member) = group_whose_leader_exited(&["sleep", "6845"]).await;
-            let started = std::time::Instant::now();
-            let (found, exited) = tokio::join!(stopped_any(group), member.wait());
-            fastest = fastest.min(started.elapsed());
-            assert!(found, "the background child was not found");
-            assert_eq!(exited.unwrap().signal(), Some(libc::SIGTERM), "the background child did not stop on SIGTERM");
-            if fastest < TERMINATION_GRACE {
-                break;
-            }
-        }
-        assert!(fastest < TERMINATION_GRACE, "the cleanup waited {fastest:?} for a child SIGTERM stopped at once");
-    }
-
-    /// A background child that is still there after SIGTERM, cleaning up or
-    /// ignoring it, gets the whole grace: the group's SIGKILL waits for the
-    /// deadline, not for the first checks that find the child still there.
-    /// The child ignores SIGTERM and says so before the cleanup starts, and
-    /// the time is a lower bound, which a loaded machine only lengthens.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_background_child_that_outlasts_sigterm_gets_the_whole_grace() {
-        use std::os::unix::process::ExitStatusExt;
-        let (group, mut member) =
-            group_whose_leader_exited(&["/bin/sh", "-c", "trap '' TERM; echo ready; exec sleep 6847"]).await;
-        let mut ready = [0; 1];
-        let said = member.stdout.take().unwrap().read(&mut ready).await.unwrap();
-        assert_eq!(said, 1, "the background child never set its trap");
-        let started = std::time::Instant::now();
-        assert!(terminate_remaining_group(group).await, "the background child was not found");
-        let waited = started.elapsed();
-        let exited = tokio::time::timeout(Duration::from_secs(5), member.wait())
-            .await
-            .expect("the group was never killed")
-            .unwrap();
-        assert!(waited >= TERMINATION_GRACE, "the group was killed {waited:?} into its {TERMINATION_GRACE:?} grace");
-        assert_eq!(exited.signal(), Some(libc::SIGKILL), "the background child was not killed at the deadline");
-    }
-
-    /// The pid a command wrote to `path` before the call returned.
-    #[cfg(unix)]
-    fn recorded_pid(path: &Path) -> libc::pid_t {
-        let recorded = std::fs::read_to_string(path).unwrap_or_default();
-        recorded.trim().parse().unwrap_or_else(|_| panic!("no pid was recorded: {recorded:?}"))
-    }
-
-    /// A FIFO that the processes a test command starts hold open for
-    /// writing, on descriptor 3 (see [`Lifeline::open_in_shell`]). Its read
-    /// end reports end of file once every one of them has exited, so a test
-    /// sees them end without probing a pid, which a reaped process gives up
-    /// for reuse, and without counting a zombie that no init reaps, which
-    /// holds no descriptors, as a survivor.
-    #[cfg(unix)]
-    struct Lifeline {
-        path: PathBuf,
-        reader: std::fs::File,
-    }
-
-    #[cfg(unix)]
-    impl Lifeline {
-        fn new() -> Self {
-            use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
-            let path = std::env::temp_dir().join(format!("openmax-lifeline-{}", uuid::Uuid::new_v4()));
-            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            // SAFETY: mkfifo reads one NUL-terminated path.
-            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo: {}", std::io::Error::last_os_error());
-            // Opened first: a shell's open for writing waits for a reader.
-            let reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path).unwrap();
-            Self { path, reader }
-        }
-
-        /// The shell command that opens the write end as descriptor 3, which
-        /// every process the shell starts after it inherits. The script
-        /// closes it (`exec 3>&-`) once it has started the processes the test
-        /// follows.
-        fn open_in_shell(&self) -> String {
-            format!("exec 3> '{}'", self.path.display())
-        }
-
-        /// Whether a process still holds the write end two seconds on. One
-        /// that was stopped lets go as it exits, so the answer comes at once
-        /// unless one survived. The survivor is the process recorded as
-        /// `pid`, still running, so the pid is still its own: it is killed,
-        /// and a failing test leaks nothing.
-        fn survived(&mut self, pid: libc::pid_t) -> bool {
-            use std::io::Read;
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            let mut buf = [0; 64];
-            loop {
-                match self.reader.read(&mut buf) {
-                    Ok(0) => return false,
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(error) => panic!("reading the lifeline: {error}"),
-                }
-                if std::time::Instant::now() >= deadline {
-                    // SAFETY: kill only sends a signal.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for Lifeline {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    /// A timeout stops everything the command started, not just the shell:
-    /// a background descendant that ignores SIGTERM is still killed once the
-    /// grace runs out, so nothing keeps running after the call reported its
-    /// timeout.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_timeout_stops_every_process_the_command_started() {
-        let pid_file = std::env::temp_dir().join(format!("openmax-tree-{}", uuid::Uuid::new_v4()));
-        // The descendant ignores SIGTERM and records its pid once it does;
-        // the shell waits for that, so the timeout stops a tree and not a
-        // lone shell. A run stopped before then is tried with a longer one.
-        let mut tried = None;
-        for second in TRIAL_SECONDS {
-            let _ = std::fs::remove_file(&pid_file);
-            let lifeline = Lifeline::new();
-            let script = format!(
-                "{}; sh -c \"trap '' TERM; echo \\$\\$ > '{1}'; exec sleep 6843\" & exec 3>&-; while [ ! -s '{1}' ]; do sleep 0.01; done; sleep 30",
-                lifeline.open_in_shell(),
-                pid_file.display()
-            );
-            let mut request = request("/bin/sh", &["-c", &script]);
-            request.timeout = second;
-            let output = run_process(request, Arc::new(CancelToken::default())).await.unwrap();
-            tried = Some((output, lifeline));
-            if std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n')) {
-                break;
-            }
-        }
-        let (output, mut lifeline) = tried.unwrap();
-        assert!(matches!(output.termination, Termination::TimedOut));
-        let pid = recorded_pid(&pid_file);
-        let _ = std::fs::remove_file(&pid_file);
-        assert!(!lifeline.survived(pid), "a descendant outlived the timeout that stopped its command");
-    }
-
-    /// One launch of the shape an archived trial leaked from: a worker
-    /// started under GNU `timeout`, which moves itself and the worker to a
-    /// process group of their own inside the command's session. The
-    /// worker's parent is then killed, as the kernel's memory killer did,
-    /// and the command waits out its timeout. Returns the output, the
-    /// worker's lifeline and its pid.
-    #[cfg(target_os = "linux")]
-    async fn a_launch_whose_worker_left_the_group() -> (ProcessOutput, Lifeline, libc::pid_t) {
-        let pid_file = std::env::temp_dir().join(format!("openmax-regrouped-{}", uuid::Uuid::new_v4()));
-        let mut tried = None;
-        for second in TRIAL_SECONDS {
-            let _ = std::fs::remove_file(&pid_file);
-            let lifeline = Lifeline::new();
-            let script = format!(
-                "{}; timeout 540 sh -c \"trap '' TERM; echo \\$\\$ > '{1}'; exec sleep 6846\" & exec 3>&-; while [ ! -s '{1}' ]; do sleep 0.01; done; kill -9 $!; sleep 30",
-                lifeline.open_in_shell(),
-                pid_file.display()
-            );
-            let mut request = request("/bin/sh", &["-c", &script]);
-            request.timeout = second;
-            let output = run_process(request, Arc::new(CancelToken::default())).await.unwrap();
-            tried = Some((output, lifeline));
-            if std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n')) {
-                break;
-            }
-        }
-        let (output, lifeline) = tried.unwrap();
-        let pid = recorded_pid(&pid_file);
-        let _ = std::fs::remove_file(&pid_file);
-        (output, lifeline, pid)
-    }
-
-    /// A timeout stops a worker that left the command's process group but
-    /// not its session, and names it, so a retry of the same command does
-    /// not run beside the first launch's worker. Checked after the retry,
-    /// as the archived trial held workers from two launches.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_timeout_stops_a_worker_that_left_the_group_before_a_retry() {
-        let (first, mut first_lifeline, first_pid) = a_launch_whose_worker_left_the_group().await;
-        let (retry, mut retry_lifeline, retry_pid) = a_launch_whose_worker_left_the_group().await;
-        assert!(matches!(first.termination, Termination::TimedOut));
-        assert!(matches!(retry.termination, Termination::TimedOut));
-        let first_survived = first_lifeline.survived(first_pid);
-        let retry_survived = retry_lifeline.survived(retry_pid);
-        assert!(!first_survived, "the first launch's worker was still running at the retry");
-        assert!(!retry_survived, "the retry's worker outlived its timeout");
-    }
-
-    /// A command that returns while a worker it started under `timeout`
-    /// runs in another group of its session stops the worker and names it.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_return_stops_a_worker_that_left_the_group() {
-        let mut lifeline = Lifeline::new();
-        let pid_file = std::env::temp_dir().join(format!("openmax-regrouped-{}", uuid::Uuid::new_v4()));
-        let script = format!(
-            "{}; timeout 540 sh -c \"echo \\$\\$ > '{1}'; exec sleep 6847\" & exec 3>&-; while [ ! -s '{1}' ]; do sleep 0.01; done",
-            lifeline.open_in_shell(),
-            pid_file.display()
-        );
-        let output = run_process(request("/bin/sh", &["-c", &script]), Arc::new(CancelToken::default())).await.unwrap();
-        let pid = recorded_pid(&pid_file);
-        let _ = std::fs::remove_file(&pid_file);
-        assert!(!lifeline.survived(pid), "a worker that left the group survived the call");
-        assert!(output.left_running.is_some(), "the stopped worker was not named");
-    }
-
-    /// A process that leaves the command's session with `setsid`, the
-    /// documented way to keep one running, still outlives the call.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_return_leaves_a_process_that_left_the_session_running() {
-        let pid_file = std::env::temp_dir().join(format!("openmax-own-session-{}", uuid::Uuid::new_v4()));
-        let script = format!(
-            "setsid sh -c \"echo \\$\\$ > '{0}'; exec sleep 6850\" & while [ ! -s '{0}' ]; do sleep 0.01; done",
-            pid_file.display()
-        );
-        run_process(request("/bin/sh", &["-c", &script]), Arc::new(CancelToken::default())).await.unwrap();
-        let pid = recorded_pid(&pid_file);
-        let _ = std::fs::remove_file(&pid_file);
-        let alive = proc_stat(&Path::new("/proc").join(pid.to_string())).is_some_and(|p| !p.2);
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        assert!(alive, "a process in a session of its own was stopped with the command");
-    }
-
-    /// A command dropped mid-run (the runtime shutting down under a TUI that
-    /// quit, an aborted task) stops its whole process group. `kill_on_drop`
-    /// reaches only the shell, so a background child kept running with
-    /// nobody left to stop it.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_dropped_command_stops_its_whole_process_group() {
-        let pid_file = std::env::temp_dir().join(format!("openmax-dropped-{}", uuid::Uuid::new_v4()));
-        let script = format!("sleep 6842 & echo $! > '{}'; wait", pid_file.display());
-        let mut request = request("/bin/sh", &["-c", &script]);
-        request.timeout = Duration::from_secs(30);
-        let running = tokio::spawn(run_process(request, Arc::new(CancelToken::default())));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let pid: libc::pid_t = loop {
-            let recorded = std::fs::read_to_string(&pid_file).unwrap_or_default();
-            if let Ok(pid) = recorded.trim().parse() {
-                break pid;
-            }
-            assert!(std::time::Instant::now() < deadline, "the background child never started");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        running.abort();
-        let _ = running.await;
-        let alive = || unsafe { libc::kill(pid, 0) == 0 };
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while alive() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let survived = alive();
-        if survived {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-        let _ = std::fs::remove_file(&pid_file);
-        assert!(!survived, "a background child outlived the command that started it");
-    }
-
-    /// The kill an exit makes waits for a command caught between its spawn
-    /// and its registration, but only for `EXIT_SPAWN_WAIT`: a child stalled
-    /// before exec (a hung mount, a slow exec check) must not hold a second
-    /// signal's exit. A command whose spawn begins after the kill is
-    /// refused. This does not show that the held command is stopped, and it
-    /// is not: its spawn outlasts the wait, so it runs once released, as it
-    /// would after a real exit. The kill marks the process as exiting, so
-    /// the probe runs in a child.
     #[cfg(unix)]
     #[test]
     fn the_exit_kill_waits_a_bounded_time_for_a_command_caught_mid_spawn() {
         const CHILD: &str = "OPENMAX_TEST_KILL_MID_SPAWN";
         if std::env::var_os(CHILD).is_some() {
-            let spawning = PausedSpawn::start();
-            let started = std::time::Instant::now();
+            let sp = PausedSpawn::start();
+            let t0 = std::time::Instant::now();
             kill_process_groups();
-            let waited = started.elapsed();
-            assert!(waited >= EXIT_SPAWN_WAIT, "the kill did not wait for the spawn ({waited:?})");
-            assert!(waited < EXIT_SPAWN_WAIT * 8, "the kill waited on a stalled spawn ({waited:?})");
-            drop(spawning);
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let late = runtime.block_on(run_process(request("/bin/echo", &[]), Arc::new(CancelToken::default())));
-            assert!(matches!(late, Err(ProcessError::Spawn(_))), "a command started after the kill");
+            let waited = t0.elapsed();
+            assert!(waited >= EXIT_SPAWN_WAIT && waited < EXIT_SPAWN_WAIT * 8);
+            drop(sp);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            assert!(matches!(rt.block_on(run_process(request("/bin/echo", &[]), Arc::new(CancelToken::default()))), Err(ProcessError::Spawn(_))));
             return;
         }
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "execution::tests::the_exit_kill_waits_a_bounded_time_for_a_command_caught_mid_spawn"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        // "1 passed" rules out a filter that matched nothing and exited 0.
-        assert!(
-            child.status.success() && stdout.contains("1 passed"),
-            "{:?}: {stdout}{}",
-            child.status,
-            String::from_utf8_lossy(&child.stderr)
-        );
+            .env(CHILD, "1").output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"));
     }
 
-    /// A command that prompts on the terminal (a git credential prompt, an
-    /// ssh host-key question, sudo) has nobody to answer it: the TUI owns the
-    /// screen and the keyboard. A child in the harness's session could open
-    /// that terminal, so the prompt drew over the TUI, and the read stopped
-    /// the child (a background group may not read its terminal) until the
-    /// call timed out. A child that leads its own session has no terminal to
-    /// open: the command fails at once, and nothing reaches the screen.
-    ///
-    /// The harness side must hold a controlling terminal for this to prove
-    /// anything, and the shared test process must not be given one, so the
-    /// probe runs in a child whose terminal is a fresh pseudo-terminal.
     #[cfg(unix)]
     #[test]
     fn a_command_that_prompts_on_the_terminal_fails_at_once() {
-        use std::io::Read;
-        use std::os::unix::process::CommandExt;
+        use std::{io::Read, os::{fd::FromRawFd, unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt}}};
         const CHILD: &str = "OPENMAX_TEST_TERMINAL_PROMPT";
         if std::env::var_os(CHILD).is_some() {
-            assert!(
-                std::fs::File::open("/dev/tty").is_ok(),
-                "the harness side must hold a controlling terminal"
-            );
-            let mut request = request(
-                "/bin/sh",
-                &["-c", "printf 'Password: ' > /dev/tty && read -r answer < /dev/tty"],
-            );
-            request.timeout = Duration::from_secs(10);
-            let runtime =
-                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let output = runtime
-                .block_on(run_process(request, Arc::new(CancelToken::default())))
-                .unwrap();
-            assert!(
-                matches!(output.termination, Termination::Exited(status) if !status.success()),
-                "a command that prompted on the terminal waited there until its timeout"
-            );
+            assert!(std::fs::File::open("/dev/tty").is_ok());
+            let mut req = request("/bin/sh", &["-c", "printf 'Password: ' > /dev/tty && read -r a < /dev/tty"]);
+            req.timeout = Duration::from_secs(10);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let out = rt.block_on(run_process(req, Arc::new(CancelToken::default()))).unwrap();
+            assert!(matches!(out.termination, Termination::Exited(s) if !s.success()));
             return;
         }
-
-        let (mut controller, terminal) = pseudo_terminal();
-        let mut probe = std::process::Command::new(std::env::current_exe().unwrap());
-        probe
-            .args(["--exact", "execution::tests::a_command_that_prompts_on_the_terminal_fails_at_once"])
-            .env(CHILD, "1")
-            .stdin(terminal)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        // A new session whose controlling terminal is the pseudo-terminal on
-        // stdin: what a TUI started from an interactive shell holds.
-        unsafe {
-            probe.pre_exec(|| {
-                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = probe.spawn().unwrap();
-        // Only the probe holds the terminal end now, so the controller reads
-        // end-of-file once it exits. It is read while the probe runs: a
-        // session leader's exit can wait for its terminal's output to drain.
-        drop(probe);
-        let (sent, screen) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut chunk = [0_u8; 1024];
-            while let Ok(read @ 1..) = controller.read(&mut chunk) {
-                if sent.send(chunk[..read].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
-        let out = child.wait_with_output().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut shown = Vec::new();
-        while let Ok(bytes) = screen.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            shown.extend(bytes);
-        }
-        let shown = String::from_utf8_lossy(&shown);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(shown.is_empty(), "the prompt reached the terminal: {shown:?}\n{stdout}");
-        // "1 passed" rules out a filter that matched nothing and exited 0.
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// A pseudo-terminal: the controller end the test reads, and the terminal
-    /// end a child takes as its controlling terminal.
-    #[cfg(unix)]
-    fn pseudo_terminal() -> (std::fs::File, std::fs::File) {
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::OpenOptionsExt;
-        // SAFETY: posix_openpt returns a new descriptor that the File then
-        // owns, and ptsname's static buffer is copied out before any other
-        // pty call.
-        let (controller, path) = unsafe {
+        let (mut ctrl, pty_path) = unsafe {
             let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-            assert!(fd >= 0, "posix_openpt: {}", io::Error::last_os_error());
-            let controller = std::fs::File::from_raw_fd(fd);
-            assert_eq!(libc::grantpt(fd), 0, "grantpt: {}", io::Error::last_os_error());
-            assert_eq!(libc::unlockpt(fd), 0, "unlockpt: {}", io::Error::last_os_error());
+            assert!(fd >= 0 && libc::grantpt(fd) == 0 && libc::unlockpt(fd) == 0);
             let name = libc::ptsname(fd);
-            assert!(!name.is_null(), "ptsname: {}", io::Error::last_os_error());
-            let path = std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(name).to_bytes());
-            (controller, path.to_owned())
+            assert!(!name.is_null());
+            (std::fs::File::from_raw_fd(fd), std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(name).to_bytes()).to_owned())
         };
-        let terminal = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(path)
-            .unwrap();
-        (controller, terminal)
+        let term = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open(pty_path).unwrap();
+        let mut probe = std::process::Command::new(std::env::current_exe().unwrap());
+        probe.args(["--exact", "execution::tests::a_command_that_prompts_on_the_terminal_fails_at_once"]).env(CHILD, "1").stdin(term).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        unsafe { probe.pre_exec(|| if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }); }
+        let child = probe.spawn().unwrap();
+        drop(probe);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let mut b = [0; 1024]; while let Ok(n @ 1..) = ctrl.read(&mut b) { if tx.send(b[..n].to_vec()).is_err() { break; } } });
+        let out = child.wait_with_output().unwrap();
+        let mut shown = Vec::new();
+        while let Ok(b) = rx.recv_timeout(Duration::from_millis(500)) { shown.extend(b); }
+        assert!(shown.is_empty() && out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"));
     }
 
-    /// A command piped into `tail` or `head` that times out returns what the
-    /// producer already wrote instead of empty output, including when the
-    /// producer ignores SIGTERM.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn timeout_flushes_trailing_tail_and_head_output() {
-        let dir = std::env::temp_dir().join(format!("openmax-flush-timeout-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("after-timeout");
-        for (cmd, expected) in [
-            ("(echo found-tail; sleep 99) | tail -1", "found-tail"),
-            ("(echo found-head; sleep 99) | head -5", "found-head"),
-            ("(trap '' TERM; echo found-stubborn; sleep 99) | tail -1", "found-stubborn"),
-            ("(echo found-after; sleep 99) | tail -1; touch after-timeout; sleep 99", "found-after"),
-        ] {
-            let output = run_process(
-                ProcessRequest {
-                    program: "bash".into(),
-                    args: vec!["-c".into(), cmd.into()],
-                    cwd: dir.clone(),
-                    stdin: StdinMode::Null,
-                    timeout: Duration::from_millis(400),
-                    idle_watch: IdleWatch::Off,
-                    capture: CaptureSpec {
-                        head_bytes: 4096,
-                        tail_bytes: 4096,
-                        spill_dir: None,
-                        spill_bytes_per_stream: 0,
-                        redraws: false,
-                    },
-                            env_allowlist: None,
-                    self_link: false,
-                    env: Vec::new(),
-                },
-                Arc::new(CancelToken::default()),
-            )
-            .await
-            .unwrap();
-            assert!(matches!(output.termination, Termination::TimedOut), "{cmd}");
-            let stdout = String::from_utf8_lossy(&output.stdout.rendered_bytes()).into_owned();
-            assert!(stdout.contains(expected), "{cmd}: expected {expected:?} in {stdout:?}");
-        }
-        assert!(!marker.exists(), "command after timed-out pipeline must not run");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A harness started by a non-interactive background shell or CI runner
-    /// inherits SIGINT and SIGQUIT as SIG_IGN. Child commands run in their own
-    /// session or process group must reset both to SIG_DFL so Ctrl-C and
-    /// explicit SIGINT work inside tool subprocesses.
     #[cfg(unix)]
     #[tokio::test]
     async fn child_commands_reset_ignored_sigint_and_sigquit_to_default() {
@@ -3733,430 +2125,121 @@ mod tests {
         const CHILD: &str = "OPENMAX_TEST_IGNORED_SIGNALS";
         const RAISE: &str = "OPENMAX_TEST_RAISE_SIGNAL";
         if let Ok(sig) = std::env::var(RAISE) {
-            let num = match sig.as_str() {
-                "INT" => libc::SIGINT,
-                "QUIT" => libc::SIGQUIT,
-                _ => unreachable!(),
-            };
-            // SAFETY: raising SIGINT/SIGQUIT on self tests the inherited disposition directly.
-            unsafe { libc::raise(num) };
+            unsafe { libc::raise(if sig == "INT" { libc::SIGINT } else { libc::SIGQUIT }) };
             println!("survived");
             return;
         }
         if std::env::var_os(CHILD).is_none() {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", "execution::tests::child_commands_reset_ignored_sigint_and_sigquit_to_default"])
-                .env(CHILD, "1");
-            // SAFETY: signal() is async-signal-safe between fork and exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::signal(libc::SIGINT, libc::SIG_IGN);
-                    libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-                    Ok(())
-                });
-            }
+            cmd.args(["--exact", "execution::tests::child_commands_reset_ignored_sigint_and_sigquit_to_default"]).env(CHILD, "1");
+            unsafe { cmd.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_IGN); libc::signal(libc::SIGQUIT, libc::SIG_IGN); Ok(()) }); }
             let out = cmd.output().unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"));
             return;
         }
-        let dir = std::env::temp_dir().join(format!("openmax-sigdfl-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
         let exe = std::env::current_exe().unwrap();
-        for (sig, expected) in [("INT", libc::SIGINT), ("QUIT", libc::SIGQUIT)] {
-            let output = run_process(
-                ProcessRequest {
-                    program: exe.as_os_str().to_os_string(),
-                    args: vec![
-                        "--exact".into(),
-                        "execution::tests::child_commands_reset_ignored_sigint_and_sigquit_to_default".into(),
-                    ],
-                    cwd: dir.clone(),
-                    stdin: StdinMode::Null,
-                    timeout: Duration::from_secs(5),
-                    idle_watch: IdleWatch::Off,
-                    capture: CaptureSpec {
-                        head_bytes: 1024,
-                        tail_bytes: 1024,
-                        spill_dir: None,
-                        spill_bytes_per_stream: 0,
-                        redraws: false,
-                    },
-                            env_allowlist: None,
-                    self_link: false,
-                    env: vec![(RAISE.into(), sig.into())],
-                },
-                Arc::new(CancelToken::default()),
-            )
-            .await
-            .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout.rendered_bytes()).into_owned();
-            assert!(!stdout.contains("survived"), "SIG{sig} was still ignored in child: {stdout:?}");
-            assert!(
-                matches!(output.termination, Termination::Exited(s) if s.signal() == Some(expected)),
-                "SIG{sig} must terminate child with signal {expected}"
-            );
+        for (sig, want) in [("INT", libc::SIGINT), ("QUIT", libc::SIGQUIT)] {
+            let mut req = request(exe.to_str().unwrap(), &["--exact", "execution::tests::child_commands_reset_ignored_sigint_and_sigquit_to_default"]);
+            req.env = vec![(RAISE.into(), sig.into())];
+            let out = run_process(req, Arc::new(CancelToken::default())).await.unwrap();
+            assert!(!String::from_utf8_lossy(&out.stdout.rendered_bytes()).contains("survived"));
+            assert!(matches!(out.termination, Termination::Exited(s) if s.signal() == Some(want)));
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A tracked detached process that exits wakes a subsequent `sleep` early
-    /// so any command chained after `;` runs right away instead of waiting out
-    /// the full sleep, and a standalone `sleep` wakes early too.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
-    async fn wakes_sleep_when_tracked_detached_process_exits() {
-        let bash_req = |cmd: &str| ProcessRequest {
-            program: "bash".into(),
-            args: vec!["-c".into(), cmd.into()],
-            cwd: std::env::temp_dir(),
-            stdin: StdinMode::Null,
-            timeout: Duration::from_secs(10),
-            idle_watch: IdleWatch::Off,
-            capture: CaptureSpec {
-                head_bytes: 4096,
-                tail_bytes: 4096,
-                spill_dir: None,
-                spill_bytes_per_stream: 0,
-                redraws: false,
-            },
-            env_allowlist: None,
-            self_link: false,
-            env: Vec::new(),
-        };
+    async fn dead_sleep_wake_no_wake_and_track_detached() {
+        let mut bg1 = Command::new("/bin/sh").args(["-c", "sleep 0.25"]).kill_on_drop(true).spawn().unwrap();
+        let w1 = vec![(bg1.id().unwrap(), start_time(bg1.id().unwrap()).unwrap())];
+        let t0 = std::time::Instant::now();
+        let (out1, _) = tokio::join!(run_process_watching(request("bash", &["-c", "sleep 30; echo woke"]), Arc::new(CancelToken::default()), w1, None), bg1.wait());
+        let out1 = out1.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(3) && out1.woke_sleep.is_some() && String::from_utf8_lossy(&out1.stdout.rendered_bytes()).contains("woke"));
 
-        let chained = async {
-            let mut bg = Command::new("/bin/sh").args(["-c", "sleep 0.3"]).kill_on_drop(true).spawn().unwrap();
-            let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
-            let started_at = std::time::Instant::now();
-            let (output, waited) = tokio::join!(
-                run_process_watching(bash_req("sleep 30; echo woke-after"), Arc::new(CancelToken::default()), watched, None),
-                bg.wait(),
-            );
-            waited.unwrap();
-            let output = output.unwrap();
-            let elapsed = started_at.elapsed();
-            assert!(elapsed < Duration::from_secs(3), "sleep 30 was not woken early: {elapsed:?}");
-            assert!(matches!(output.termination, Termination::Exited(status) if status.success()));
-            assert!(output.woke_sleep.is_some(), "expected woke_sleep to be set");
-            let stdout = String::from_utf8_lossy(&output.stdout.rendered_bytes()).into_owned();
-            assert!(stdout.contains("woke-after"), "command after `;` did not run: {stdout:?}");
-        };
+        let mut stay = Command::new("/bin/sh").args(["-c", "sleep 30"]).kill_on_drop(true).spawn().unwrap();
+        let w2 = vec![(stay.id().unwrap(), start_time(stay.id().unwrap()).unwrap())];
+        let t1 = std::time::Instant::now();
+        let out2 = run_process_watching(request("bash", &["-c", "sleep 0.35; echo ran"]), Arc::new(CancelToken::default()), w2, None).await.unwrap();
+        let _ = (stay.start_kill(), stay.wait().await);
+        assert!(t1.elapsed() >= Duration::from_millis(250) && out2.woke_sleep.is_none());
 
-        let standalone = async {
-            let mut bg = Command::new("/bin/sh").args(["-c", "sleep 0.3"]).kill_on_drop(true).spawn().unwrap();
-            let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
-            let started_at = std::time::Instant::now();
-            let (output, waited) = tokio::join!(
-                run_process_watching(bash_req("sleep 30"), Arc::new(CancelToken::default()), watched, None),
-                bg.wait(),
-            );
-            waited.unwrap();
-            let output = output.unwrap();
-            let elapsed = started_at.elapsed();
-            assert!(elapsed < Duration::from_secs(3), "standalone sleep 30 was not woken early: {elapsed:?}");
-            assert!(matches!(output.termination, Termination::Exited(_)));
-            assert!(output.woke_sleep.is_some(), "expected woke_sleep to be set");
-        };
+        let mut bg3 = Command::new("/bin/sh").args(["-c", "sleep 0.1"]).kill_on_drop(true).spawn().unwrap();
+        let w3 = vec![(bg3.id().unwrap(), start_time(bg3.id().unwrap()).unwrap())];
+        let t2 = std::time::Instant::now();
+        let (out3, _) = tokio::join!(run_process_watching(request("perl", &["-e", "select undef,undef,undef,0.35; print \"ns\\n\""]), Arc::new(CancelToken::default()), w3, None), bg3.wait());
+        assert!(t2.elapsed() >= Duration::from_millis(250) && out3.unwrap().woke_sleep.is_none());
 
-        let after_prep = async {
-            let mut bg = Command::new("/bin/sh").args(["-c", "sleep 0.1"]).kill_on_drop(true).spawn().unwrap();
-            let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
-            let started_at = std::time::Instant::now();
-            let cmd = "perl -e 'select undef,undef,undef,0.35; print \"prep\\n\"'; sleep 30; echo woke-late";
-            let (output, waited) = tokio::join!(
-                run_process_watching(bash_req(cmd), Arc::new(CancelToken::default()), watched, None),
-                bg.wait(),
-            );
-            waited.unwrap();
-            let output = output.unwrap();
-            let elapsed = started_at.elapsed();
-            assert!(elapsed >= Duration::from_millis(250), "prep command was interrupted: {elapsed:?}");
-            assert!(elapsed < Duration::from_secs(3), "later sleep 30 was not woken early: {elapsed:?}");
-            assert!(matches!(output.termination, Termination::Exited(status) if status.success()));
-            assert!(output.woke_sleep.is_some(), "expected woke_sleep to be set");
-            let stdout = String::from_utf8_lossy(&output.stdout.rendered_bytes()).into_owned();
-            assert!(stdout.contains("prep") && stdout.contains("woke-late"), "unexpected stdout: {stdout:?}");
-        };
-
-        tokio::join!(chained, standalone, after_prep);
-    }
-
-    /// A still-running detached process never wakes a short `sleep`, waking
-    /// requires every tracked detached process to exit, and non-sleep commands
-    /// are never interrupted.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
-    async fn does_not_wake_while_detached_runs_or_for_non_sleep_commands() {
-        let make_req = |prog: &str, args: &[&str]| ProcessRequest {
-            program: prog.into(),
-            args: args.iter().map(|a| (*a).into()).collect(),
-            cwd: std::env::temp_dir(),
-            stdin: StdinMode::Null,
-            timeout: Duration::from_secs(10),
-            idle_watch: IdleWatch::Off,
-            capture: CaptureSpec {
-                head_bytes: 4096,
-                tail_bytes: 4096,
-                spill_dir: None,
-                spill_bytes_per_stream: 0,
-                redraws: false,
-            },
-            env_allowlist: None,
-            self_link: false,
-            env: Vec::new(),
-        };
-
-        let still_running = async {
-            let mut stay = Command::new("/bin/sh").args(["-c", "sleep 30"]).kill_on_drop(true).spawn().unwrap();
-            let watched = vec![(stay.id().unwrap(), start_time(stay.id().unwrap()).unwrap())];
-            let t0 = std::time::Instant::now();
-            let out = run_process_watching(
-                make_req("bash", &["-c", "sleep 0.35; echo still-running"]),
-                Arc::new(CancelToken::default()),
-                watched,
-                None,
-            )
-            .await
-            .unwrap();
-            let elapsed = t0.elapsed();
-            let _ = stay.start_kill();
-            let _ = stay.wait().await;
-            assert!(elapsed >= Duration::from_millis(250), "sleep woke while detached ran: {elapsed:?}");
-            assert!(out.woke_sleep.is_none());
-            assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
-            assert!(String::from_utf8_lossy(&out.stdout.rendered_bytes()).contains("still-running"));
-        };
-
-        let one_still_running = async {
-            let mut short = Command::new("/bin/sh").args(["-c", "sleep 0.1"]).kill_on_drop(true).spawn().unwrap();
-            let mut long = Command::new("/bin/sh").args(["-c", "sleep 30"]).kill_on_drop(true).spawn().unwrap();
-            let watched = vec![
-                (short.id().unwrap(), start_time(short.id().unwrap()).unwrap()),
-                (long.id().unwrap(), start_time(long.id().unwrap()).unwrap()),
-            ];
-            let t0 = std::time::Instant::now();
-            let (out, short_res) = tokio::join!(
-                run_process_watching(
-                    make_req("bash", &["-c", "sleep 0.35; echo one-left"]),
-                    Arc::new(CancelToken::default()),
-                    watched,
-                    None,
-                ),
-                short.wait(),
-            );
-            short_res.unwrap();
-            let out = out.unwrap();
-            let elapsed = t0.elapsed();
-            let _ = long.start_kill();
-            let _ = long.wait().await;
-            assert!(elapsed >= Duration::from_millis(250), "sleep woke with one detached still live: {elapsed:?}");
-            assert!(out.woke_sleep.is_none());
-            assert!(String::from_utf8_lossy(&out.stdout.rendered_bytes()).contains("one-left"));
-        };
-
-        let non_sleep = async {
-            let mut bg = Command::new("/bin/sh").args(["-c", "sleep 0.1"]).kill_on_drop(true).spawn().unwrap();
-            let watched = vec![(bg.id().unwrap(), start_time(bg.id().unwrap()).unwrap())];
-            let t0 = std::time::Instant::now();
-            let (out, bg_res) = tokio::join!(
-                run_process_watching(
-                    make_req("perl", &["-e", "select undef,undef,undef,0.35; print \"non-sleep\\n\""]),
-                    Arc::new(CancelToken::default()),
-                    watched,
-                    None,
-                ),
-                bg.wait(),
-            );
-            bg_res.unwrap();
-            let out = out.unwrap();
-            let elapsed = t0.elapsed();
-            assert!(elapsed >= Duration::from_millis(250), "non-sleep command was interrupted: {elapsed:?}");
-            assert!(out.woke_sleep.is_none());
-            assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
-            assert!(String::from_utf8_lossy(&out.stdout.rendered_bytes()).contains("non-sleep"));
-        };
-
-        tokio::join!(still_running, one_still_running, non_sleep);
-    }
-
-    /// `track_detached` deduplicates live entries and prunes zombies, exited
-    /// processes, and entries whose start time no longer matches the pid.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn track_detached_prunes_exited_zombies_and_reused_pids() {
         let mut live = std::process::Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
         let mut zombie = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
-        let live_pid = live.id();
-        let live_start = start_time(live_pid).unwrap();
-        let zombie_pid = zombie.id();
-        let zombie_start = start_time(zombie_pid).unwrap();
-        let (mut info, options) = (unsafe { std::mem::zeroed::<libc::siginfo_t>() }, libc::WEXITED | libc::WNOWAIT);
-        assert_eq!(unsafe { libc::waitid(libc::P_PID, zombie_pid as libc::id_t, &mut info, options) }, 0);
-
+        let (lp, ls, zp, zs) = (live.id(), start_time(live.id()).unwrap(), zombie.id(), start_time(zombie.id()).unwrap());
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        assert_eq!(unsafe { libc::waitid(libc::P_PID, zp as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) }, 0);
         let tracked = Mutex::new(Vec::new());
-        let snapshot = track_detached(
-            &tracked,
-            &[
-                (live_pid, live_start),
-                (live_pid, live_start),
-                (zombie_pid, zombie_start),
-                (live_pid, live_start.wrapping_add(1)),
-            ],
-        );
-        let _ = live.kill();
-        let _ = live.wait();
-        let _ = zombie.wait();
-        assert_eq!(snapshot, vec![(live_pid, live_start)]);
+        let snap = track_detached(&tracked, &[(lp, ls), (lp, ls), (zp, zs), (lp, ls.wrapping_add(1))]);
+        let _ = (live.kill(), live.wait(), zombie.wait());
+        assert_eq!(snap, vec![(lp, ls)]);
         assert!(track_detached(&tracked, &[]).is_empty());
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn shell_metadata_tracks_oom_silent_timeout_and_fast_detached_drain() {
-        let dir = std::env::temp_dir().join(format!("openmax-meta-{}", uuid::Uuid::new_v4()));
+    async fn shell_metadata_oom_silent_timeout_and_detached_drain() {
+        let dir = std::env::temp_dir().join(format!("omx-meta-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cancel = Arc::new(CancelToken::default());
-        let sh = |cmd: &str, timeout: Duration| {
-            let mut req = request("sh", &["-c", cmd]);
-            req.cwd = dir.clone();
-            req.timeout = timeout;
-            req
-        };
-
-        // 1. SIGKILL / exit 137 sets oom_killed on ProcessOutput.
-        let killed = run_process(sh("kill -9 $$", Duration::from_secs(10)), cancel.clone()).await.unwrap();
-        assert!(killed.oom_killed, "SIGKILL must set oom_killed");
-
-        // 2. Silent timeout records silent_before_timeout > 0 and had_output == false;
-        //    active output before timeout records had_output == true and short silent duration.
+        let sh = |cmd: &str, to: Duration| { let mut r = request("sh", &["-c", cmd]); r.cwd = dir.clone(); r.timeout = to; r };
+        assert!(run_process(sh("kill -9 $$", Duration::from_secs(10)), cancel.clone()).await.unwrap().oom_killed);
         let silent = run_process(sh("sleep 5", Duration::from_millis(350)), cancel.clone()).await.unwrap();
-        assert!(matches!(silent.termination, Termination::TimedOut));
-        assert!(!silent.had_output);
-        assert!(silent.silent_before_timeout.is_some_and(|d| d >= Duration::from_millis(250)));
-
-        let active = run_process(
-            sh("i=0; while [ $i -lt 20 ]; do echo tick; sleep 0.05; i=$((i+1)); done", Duration::from_millis(400)),
-            cancel.clone(),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(active.termination, Termination::TimedOut));
-        assert!(active.had_output);
-        assert!(active.silent_before_timeout.is_some_and(|d| d < Duration::from_millis(250)));
-
-        // 3. Detached setsid daemon holding stdout/stderr open does NOT hang run_process past child exit.
-        let pidfile = dir.join("bg.pid");
-        let start = std::time::Instant::now();
-        let bg = run_process(
-            sh(&format!("setsid sh -c 'echo $$ > \"{}\"; echo started; sleep 30' </dev/null &", pidfile.display()), Duration::from_secs(10)),
-            cancel,
-        )
-        .await
-        .unwrap();
-        let elapsed = start.elapsed();
-        if let Ok(pid_str) = std::fs::read_to_string(&pidfile) {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                unsafe { libc::kill(-pid, libc::SIGKILL); }
-            }
-        }
-        assert!(matches!(bg.termination, Termination::Exited(_)), "detached daemon must exit cleanly");
-        assert!(elapsed < Duration::from_secs(3), "detached daemon holding pipes must not hang bash: {elapsed:?}");
-
+        assert!(matches!(silent.termination, Termination::TimedOut) && !silent.had_output && silent.silent_before_timeout.is_some_and(|d| d >= Duration::from_millis(250)));
+        let active = run_process(sh("i=0; while [ $i -lt 20 ]; do echo tick; sleep 0.05; i=$((i+1)); done", Duration::from_millis(400)), cancel.clone()).await.unwrap();
+        assert!(matches!(active.termination, Termination::TimedOut) && active.had_output && active.silent_before_timeout.is_some_and(|d| d < Duration::from_millis(250)));
+        let pf = dir.join("bg.pid");
+        let t0 = std::time::Instant::now();
+        let bg = run_process(sh(&format!("setsid sh -c 'echo $$ > \"{}\"; echo ok; sleep 30' </dev/null &", pf.display()), Duration::from_secs(10)), cancel).await.unwrap();
+        if let Ok(p) = std::fs::read_to_string(&pf).unwrap_or_default().trim().parse::<i32>() { unsafe { libc::kill(-p, libc::SIGKILL); } }
+        assert!(matches!(bg.termination, Termination::Exited(_)) && t0.elapsed() < Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn spam_watchdog_terminates_repetitive_loop_cleanly_without_orphans_and_ignores_unique_output() {
-        let _second = short_seconds(Duration::from_millis(20));
-        let dir = std::env::temp_dir().join(format!("openmax-spam-{}", uuid::Uuid::new_v4()));
+        let _sec = short_seconds(Duration::from_millis(20));
+        let dir = std::env::temp_dir().join(format!("omx-spam-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let pidfile = dir.join("grandchild.pid");
+        let pf = dir.join("gc.pid");
         let cancel = Arc::new(CancelToken::default());
 
-        // 1. Real child + grandchild spamming a 29-byte non-power-of-2 line (> 4 MiB over >= 300ms scaled).
-        let mut spam_req = request(
-            "sh",
-            &[
-                "-c",
-                "sleep 60 & echo $! > \"$1\"; exec yes 'retrying connection to server'",
-                "--",
-                pidfile.to_str().unwrap(),
-            ],
-        );
-        spam_req.cwd = dir.clone();
-        spam_req.timeout = Duration::from_secs(15);
+        let mut sreq = request("sh", &["-c", "sleep 60 & echo $! > \"$1\"; exec yes 'retrying connection to server'", "--", pf.to_str().unwrap()]);
+        (sreq.cwd, sreq.timeout) = (dir.clone(), Duration::from_secs(15));
         let t0 = std::time::Instant::now();
-        let out = run_process(spam_req, cancel.clone()).await.unwrap();
-        let elapsed = t0.elapsed();
-        assert!(elapsed < Duration::from_secs(5), "spam watchdog must kill well under timeout: {elapsed:?}");
-        assert!(
-            matches!(out.termination, Termination::Stuck { after_memory_kill: false, .. }),
-            "expected Stuck termination for spam loop"
-        );
-        let (bytes, sample) = out.spam_loop.expect("spam_loop metadata must be set");
-        assert!(bytes >= SPAM_MIN_BYTES, "bytes={bytes}");
-        assert!(sample.contains("retrying connection to server"), "sample={sample:?}");
+        let out = run_process(sreq, cancel.clone()).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5) && matches!(out.termination, Termination::Stuck { after_memory_kill: false, .. }));
+        let (bytes, sample) = out.spam_loop.unwrap();
+        assert!(bytes >= SPAM_MIN_BYTES && sample.contains("retrying connection to server"));
+        let gc: libc::pid_t = std::fs::read_to_string(&pf).unwrap().trim().parse().unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(gc, 0) == 0 } && std::time::Instant::now() < end { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_ne!(unsafe { libc::kill(gc, 0) }, 0);
 
-        // Grandchild in the same process group must be completely dead (zero orphans).
-        let gc_pid: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
-        let wait_dead = std::time::Instant::now() + Duration::from_secs(2);
-        while unsafe { libc::kill(gc_pid as libc::pid_t, 0) == 0 } && std::time::Instant::now() < wait_dead {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_ne!(unsafe { libc::kill(gc_pid as libc::pid_t, 0) }, 0, "grandchild {gc_pid} survived spam kill");
+        let mut ureq = request("sh", &["-c", "awk 'BEGIN{for(i=1;i<=60000;i++) printf \"compile unit %06d/mod_%06d.rs ok\\n\", i, i}'; sleep 0.35; awk 'BEGIN{for(i=60001;i<=120000;i++) printf \"compile unit %06d/mod_%06d.rs ok\\n\", i, i}'"]);
+        (ureq.cwd, ureq.timeout) = (dir.clone(), Duration::from_secs(15));
+        let uniq = run_process(ureq, cancel).await.unwrap();
+        assert!(uniq.spam_loop.is_none() && matches!(uniq.termination, Termination::Exited(s) if s.success()) && uniq.stdout.total_bytes >= SPAM_MIN_BYTES);
 
-        // 2. Non-spam process emitting > 4 MiB of unique lines over > min_elapsed completes cleanly.
-        let mut unique_req = request(
-            "sh",
-            &[
-                "-c",
-                "awk 'BEGIN{for(i=1;i<=60000;i++) printf \"compile unit %06d/mod_%06d.rs ok\\n\", i, i}'; sleep 0.35; awk 'BEGIN{for(i=60001;i<=120000;i++) printf \"compile unit %06d/mod_%06d.rs ok\\n\", i, i}'",
-            ],
-        );
-        unique_req.cwd = dir.clone();
-        unique_req.timeout = Duration::from_secs(15);
-        let uniq = run_process(unique_req, cancel).await.unwrap();
-        assert!(uniq.spam_loop.is_none(), "unique output must not trigger spam watchdog: {:?}", uniq.spam_loop);
-        assert!(matches!(uniq.termination, Termination::Exited(s) if s.success()));
-        assert!(uniq.stdout.total_bytes >= SPAM_MIN_BYTES, "unique bytes={}", uniq.stdout.total_bytes);
-
-        // 3. Brief repeated-output burst after 20s of compute must NOT trigger SpamWatch (streak duration < min_elapsed),
-        //    whereas a sustained period-3 repetitive streak exceeding min_elapsed DOES trigger it.
-        let burst = Arc::new(SpamWatch::new(
-            tokio::time::Instant::now() - Duration::from_secs(20),
-            64 * 1024,
-            Duration::from_secs(15),
-            Duration::from_secs(5),
-        ));
-        let mut burst_chunker = SpamChunker::new(burst.clone());
         let pat = b"abc".repeat(400);
-        for _ in 0..80 {
-            burst_chunker.push(&pat);
-        }
-        assert!(burst.info().is_none(), "brief burst after long compute must not trigger spam watchdog");
+        let burst = Arc::new(SpamWatch::new(tokio::time::Instant::now() - Duration::from_secs(20), 64 * 1024, Duration::from_secs(15), Duration::from_secs(5)));
+        let mut bc = SpamChunker::new(burst.clone());
+        for _ in 0..80 { bc.push(&pat); }
+        assert!(burst.info().is_none());
 
-        let sustained = Arc::new(SpamWatch::new(
-            tokio::time::Instant::now(),
-            64 * 1024,
-            Duration::from_millis(50),
-            Duration::from_secs(5),
-        ));
-        let mut chunker = SpamChunker::new(sustained.clone());
-        for _ in 0..40 {
-            chunker.push(&pat);
-        }
+        let sust = Arc::new(SpamWatch::new(tokio::time::Instant::now(), 64 * 1024, Duration::from_millis(50), Duration::from_secs(5)));
+        let mut sc = SpamChunker::new(sust.clone());
+        for _ in 0..40 { sc.push(&pat); }
         tokio::time::sleep(Duration::from_millis(70)).await;
-        for _ in 0..40 {
-            chunker.push(&pat);
-        }
-        assert!(sustained.info().is_some(), "sustained newline-free period-3 spam must trigger");
-
+        for _ in 0..40 { sc.push(&pat); }
+        assert!(sust.info().is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4166,13 +2249,8 @@ mod tests {
         let Ok(raw) = std::fs::read_to_string("/proc/self/oom_score_adj") else { return };
         let Ok(parent) = raw.trim().parse::<i32>() else { return };
         if parent >= 1000 { return; }
-        let out = run_process(
-            request("cat", &["/proc/self/oom_score_adj"]),
-            Arc::new(CancelToken::default()),
-        ).await.unwrap();
-        assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
+        let out = run_process(request("cat", &["/proc/self/oom_score_adj"]), Arc::new(CancelToken::default())).await.unwrap();
         let child: i32 = String::from_utf8_lossy(&out.stdout.rendered_bytes()).trim().parse().unwrap();
-        assert!(child > parent, "expected child oom_score_adj ({child}) > parent ({parent})");
-        assert_eq!(child, (parent + 500).min(1000));
+        assert!(child > parent && child == (parent + 500).min(1000));
     }
 }

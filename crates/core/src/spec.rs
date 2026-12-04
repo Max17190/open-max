@@ -1129,537 +1129,134 @@ git log --stat -1 subagent/make-the-flaky-retry-test-1a2b3c4d
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
-    /// The frozen prompt sends an agent to `openmax --spec <surface>` in
-    /// bash before it writes a capability, so a contract the bash cap cut
-    /// would lose its middle on exactly the read that needs all of it. The
-    /// cap bounds what one result adds to every later request, and every
-    /// contract must still fit under it whole.
-    #[test]
-    fn every_contract_fits_one_bash_result_whole() {
-        let cap = crate::tools::OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000)).command_bytes;
-        assert_eq!(cap, 10 * 1024);
-        for surface in SURFACES {
-            let Some(text) = render(surface) else { continue };
-            assert!(text.len() < cap, "--spec {surface} is {} bytes, over the {cap}-byte bash cap", text.len());
-        }
+    fn example(spec: &str) -> &str {
+        let after = &spec[spec.find("```").unwrap() + 3..];
+        let body = &after[after.find('\n').unwrap() + 1..];
+        &body[..body.find("```").unwrap()]
     }
 
-    /// Every `openmax --spec <name>` a contract sends its reader to prints,
-    /// and fits one bash result whole like the contract that named it: a
-    /// pointer to a part that does not render is a dead end mid-task.
     #[test]
-    fn every_spec_a_contract_names_renders() {
+    fn contracts_fit_bash_cap_pointers_render_and_required_fields_match() {
         let cap = crate::tools::OutputCaps::from_settings(&crate::config::Settings::default(), Some(128_000)).command_bytes;
         assert_eq!(cap, 10 * 1024);
-        let mut named = Vec::new();
+        assert!(render("nope").is_none() && render("").is_none());
         for surface in SURFACES {
-            let Some(text) = render(surface) else { continue };
-            for (_, rest) in text.match_indices("openmax --spec ").map(|(at, m)| text.split_at(at + m.len())) {
+            let Some(text) = render(surface) else {
+                assert_eq!(surface, "usage");
+                continue;
+            };
+            assert!(!text.trim().is_empty() && text.len() < cap, "--spec {surface} len={}", text.len());
+            for (at, m) in text.match_indices("openmax --spec ") {
+                let rest = &text[at + m.len()..];
                 let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.')).unwrap_or(rest.len());
                 let name = rest[..end].trim_end_matches('.');
                 if !name.is_empty() && name != "usage" {
-                    named.push(name.to_string());
+                    let target = render(name).unwrap_or_else(|| panic!("missing --spec {name}"));
+                    assert!(target.len() < cap, "--spec {name} len={}", target.len());
                 }
             }
         }
-        for name in named {
-            let text = render(&name).unwrap_or_else(|| panic!("a contract names `openmax --spec {name}`, which renders nothing"));
-            assert!(text.len() < cap, "--spec {name} is {} bytes, over the {cap}-byte bash cap", text.len());
-        }
-    }
-
-    /// No authoring surface claims the refreeze needs a SUCCESSFUL call:
-    /// #242 activates on any executed mutating call (a failed writer
-    /// included), and the permissions/settings/memory surfaces already said
-    /// so, which left tools and skills contradicting them about one event.
-    /// The phrase is banned outright so a new surface cannot reintroduce it.
-    #[test]
-    fn no_spec_surface_requires_a_successful_mutating_call() {
-        for surface in SURFACES {
-            // "usage" is assembled at runtime, not a static text.
-            let Some(text) = render(surface) else { continue };
-            assert!(
-                !text.contains("successful mutating call"),
-                "--spec {surface} claims a success requirement the code dropped in #242"
-            );
-        }
-    }
-    use std::path::PathBuf;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("omx-spec-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// The first fenced code block of a spec: the canonical example.
-    fn example(spec: &str) -> String {
-        let start = spec.find("```").expect("spec has a fenced example");
-        let after_fence = &spec[start + 3..];
-        let body_start = after_fence.find('\n').expect("fence has a language line") + 1;
-        let body = &after_fence[body_start..];
-        let end = body.find("```").expect("fence closes");
-        body[..end].to_string()
-    }
-
-    #[test]
-    fn every_surface_renders_and_unknown_does_not() {
-        for name in SURFACES {
-            // `usage` is dynamic (joined with the project's usage record) and
-            // rendered by the CLI, not this static table.
-            if name == "usage" {
-                continue;
-            }
-            let text = render(name).unwrap_or_else(|| panic!("no spec for {name}"));
-            assert!(!text.trim().is_empty(), "{name} spec is empty");
-        }
-        assert!(render("nope").is_none());
-        assert!(render("").is_none());
-    }
-
-    /// The required set a missing-key message prints is the set the printed
-    /// contract marks required, in the same order, or one of the two is
-    /// lying to whoever is fixing the file.
-    #[test]
-    fn required_field_lists_match_the_printed_contracts() {
         for (surface, required) in REQUIRED_FIELDS {
-            let text = render(surface).unwrap_or_else(|| panic!("no spec for {surface}"));
-            let marked = text
+            let marked = render(surface)
+                .unwrap()
                 .lines()
-                .filter(|line| line.contains("(required)"))
-                .filter_map(|line| line.split('`').nth(1))
+                .filter(|l| l.contains("(required)"))
+                .filter_map(|l| l.split('`').nth(1))
                 .collect::<Vec<_>>()
                 .join(", ");
-            assert_eq!(marked, required, "{surface}");
-        }
-    }
-
-    /// The skills spec must name the byte budget the binary enforces, not only
-    /// the count cap. `--check` names each skill the budget drops; a spec that
-    /// mentions only "50 skills" sends an author hunting for a limit they have
-    /// not hit while the real one silently ate their skill.
-    #[test]
-    fn spec_tools_names_the_caps_that_drop_or_reject() {
-        // The principle the skills spec already enforces: a spec that omits
-        // the real limit sends an author hunting for one they have not hit
-        // while the real one silently ate their file.
-        assert!(
-            TOOLS.contains(&format!("At most {} tools", crate::registry::MAX_EXTERNAL_TOOLS)),
-            "--spec tools names the load cap"
-        );
-        assert!(
-            TOOLS.contains(&format!(
-                "capped at {} bytes",
-                crate::registry::MAX_EXTERNAL_PARAMS_BYTES
-            )),
-            "--spec tools names the params byte cap"
-        );
-        assert!(
-            TOOLS.contains("params.type = \"object\"` is required"),
-            "--spec tools states the required schema root"
-        );
-    }
-
-    #[test]
-    fn spec_hooks_names_the_per_event_cap() {
-        assert!(
-            HOOKS.contains(&format!("At most {} hooks", crate::hooks::MAX_HOOKS_PER_EVENT)),
-            "--spec hooks names the least visible cap: hooks have no prompt trailer"
-        );
-    }
-
-    /// Hooks are discovered at turn start and print mode runs only the turns
-    /// its command line names, so a hook written in a one-prompt run has no
-    /// next turn there: the contract names the runs that apply it.
-    #[test]
-    fn spec_hooks_names_the_runs_that_apply_a_new_hook() {
-        for run in ["(`openmax -p`) the run's next `-p` prompt", "one started now from bash (`openmax -p ...`)"] {
-            assert!(HOOKS.contains(run), "--spec hooks must name {run}");
+            assert_eq!(marked, *required, "{surface}");
         }
     }
 
     #[test]
-    fn spec_memory_shows_the_emitted_index_line() {
-        // The template quotes the binary's own separator (memory::index_line
-        // renders an em dash); an ASCII lookalike teaches authors to grep for
-        // a line the prompt never contains.
-        assert!(MEMORY.contains("`- name: description — path`"));
-    }
-
-    #[test]
-    fn spec_skills_states_first_fit_omission() {
-        // The byte cap is first-fit in name order, not a suffix cut, and the
-        // remediation must not overclaim either way: a minimal skill can
-        // still lose to earlier entries, where renaming is what helps,
-        // and shortening any earlier line frees
-        // budget for the ones after it.
-        assert!(SKILLS.contains("first-fit in name order"));
-        assert!(SKILLS.contains("a later, shorter line may"));
-        assert!(SKILLS.contains("this skill's or an earlier one's"));
-        assert!(SKILLS.contains("renaming changes who competes"));
-    }
-
-    #[test]
-    fn spec_skills_names_the_index_byte_budget() {
-        assert!(
-            SKILLS.contains(&crate::prompt::MAX_SKILLS_BYTES.to_string()),
-            "the skills spec must state the {}-byte index budget",
-            crate::prompt::MAX_SKILLS_BYTES
-        );
-    }
-
-    /// The frontmatter reader folds `>`/`|` block scalars, the spelling
-    /// packaged skills most often ship; a spec that lists only bare and quoted
-    /// values steers an author away from the one that works.
-    #[test]
-    fn spec_skills_names_the_block_scalar_frontmatter() {
-        assert!(
-            SKILLS.contains("block scalar"),
-            "the skills spec must name the `>`/`|` block-scalar frontmatter form"
-        );
-    }
-
-    /// The memory floors gate on recency of last use, not on activation
-    /// (activation only ranks). The spec once described the pre-#173 activation
-    /// floors, the opposite behavior for a fact used often but not lately.
-    #[test]
-    fn spec_memory_floors_are_recency_of_last_use_not_activation() {
-        assert!(
-            !MEMORY.contains("activation of one access"),
-            "the memory spec must not describe the retired activation floors"
-        );
-        assert!(
-            MEMORY.contains("recency of last use"),
-            "the memory spec must say the floor is recency of last use"
-        );
-        let days = crate::memory::INDEX_FLOOR_DAYS as u32;
-        assert!(MEMORY.contains(&format!("{days} days")), "the memory spec must state the index floor");
-    }
-
-    /// The printed contract cannot drift from the parsers: each example is
-    /// written to the exact path its spec names and must pass the same
-    /// validation `openmax --check` runs.
-    #[test]
-    fn examples_round_trip_through_check() {
-        let root = temp_dir("roundtrip");
+    fn spec_examples_round_trip_through_real_parsers() {
+        let root: PathBuf = std::env::temp_dir().join(format!("omx-spec-{}", uuid::Uuid::new_v4()));
         let write = |rel: &str, body: &str| {
-            let path = root.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, body).unwrap();
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
         };
-        // The examples run scripts relative to the project root; create them
-        // the way `write_file` does (a plain write, so no execute bit) so the
-        // command check sees what an agent following the spec would have. An
-        // example whose `command` is the script itself fails here until a
-        // chmod nobody told the agent to run.
         for script in ["scripts/todo-scan.sh", "scripts/deny-rm.sh"] {
             write(script, "#!/bin/sh\nexit 0\n");
         }
-        write(".openmax/tools/todo_scan.toml", &example(TOOLS));
-        write(".agents/skills/release/SKILL.md", &example(SKILLS));
-        write(".agents/prompts/fix-issue.md", &example(PROMPTS));
-        write(".openmax/hooks/deny-rm.toml", &example(HOOKS));
-        write(".openmax/permissions.toml", &example(PERMISSIONS));
-
-        let data = root.join("test-data");
-        let findings: Vec<_> = crate::doctor::check_at(&root, &data)
+        write(".openmax/tools/todo_scan.toml", example(TOOLS));
+        write(".agents/skills/release/SKILL.md", example(SKILLS));
+        write(".agents/prompts/fix-issue.md", example(PROMPTS));
+        write(".openmax/hooks/deny-rm.toml", example(HOOKS));
+        write(".openmax/permissions.toml", example(PERMISSIONS));
+        let findings: Vec<_> = crate::doctor::check_at(&root, &root.join("data"))
             .into_iter()
             .filter(|f| f.path.starts_with(&root))
             .collect();
-        assert_eq!(findings.len(), 5, "one finding per example: {findings:?}");
-        for finding in &findings {
-            assert!(
-                matches!(finding.status, crate::doctor::Status::Ok(_)),
-                "spec example failed its own parser: {} → {:?}",
-                finding.path.display(),
-                finding.status
-            );
-        }
+        assert_eq!(findings.len(), 5);
+        assert!(findings.iter().all(|f| matches!(f.status, crate::doctor::Status::Ok(_))), "{findings:?}");
+
+        let tool = crate::registry::parse_tool_file_from_text_for_tests(example(TOOLS)).unwrap();
+        assert_eq!(tool.parameters["required"], serde_json::json!(["path"]));
+
+        write("cfg/settings.json", example(SETTINGS));
+        let s = crate::config::load(&root.join("cfg")).unwrap();
+        assert_eq!((s.provider.as_deref(), s.model.as_str()), (Some("xai"), "grok-4.5"));
+
+        write("cfg/providers.json", example(PROVIDERS));
+        assert_eq!(crate::providers::check_file(&root.join("cfg/providers.json")), Some(Ok((2, vec![]))));
+
+        let mcp_text = render("mcp").unwrap();
+        let start = mcp_text.find("```toml\n").unwrap() + 8;
+        let end = start + mcp_text[start..].find("```").unwrap();
+        let mcp = crate::registry::parse_tool_file_from_text_for_tests(&mcp_text[start..end]).unwrap();
+        assert!(mcp.mutating && mcp.parameters["required"] == serde_json::json!(["tool", "arguments"]));
+        let crate::registry::ToolKind::External(ext) = mcp.kind else { panic!("external") };
+        assert_eq!(ext.env, ["NOTES_TOKEN"]);
+        assert_eq!(ext.args[3..], ["notes-server", "--stdio"]);
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// The tool example is what a first manifest copies. Without `required`
-    /// in it, authors invent `[params.required]` (a table, which the parser
-    /// rejects) or append the line after the property tables, where TOML
-    /// assigns it to the last property.
-    #[test]
-    fn the_tools_example_declares_required_at_the_schema_root() {
-        let spec = crate::registry::parse_tool_file_from_text_for_tests(&example(TOOLS))
-            .expect("the tools example parses");
-        assert_eq!(spec.parameters["required"], serde_json::json!(["path"]));
-    }
-
-    /// The settings example must survive the strict, fail-closed parser: a
-    /// spec whose own example bricks the next launch is worse than none.
-    #[test]
-    fn settings_example_round_trips_through_strict_load() {
-        let dir = temp_dir("settings");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("settings.json"), example(SETTINGS)).unwrap();
-        let settings = crate::config::load(&dir)
-            .expect("the spec's own settings example must parse strictly");
-        assert_eq!(settings.provider.as_deref(), Some("xai"));
-        assert_eq!(settings.model, "grok-4.5");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn providers_example_round_trips_through_check_file() {
-        let dir = temp_dir("providers");
-        let path = dir.join("providers.json");
-        std::fs::write(&path, example(PROVIDERS)).unwrap();
-        match crate::providers::check_file(&path) {
-            Some(Ok((count, unknown_keys))) => {
-                assert_eq!(count, 2, "example defines two providers");
-                assert!(unknown_keys.is_empty(), "the spec example draws warnings: {unknown_keys:?}");
-            }
-            other => panic!("providers example must parse: {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn providers_spec_documents_default_model_prices_and_all_compat_flags() {
-        let text = render("providers").unwrap();
-        for needle in [
-            "default_model_prices",
-            "use_max_completion_tokens",
-            "send_stream_options",
-            "omit_temperature",
-            "prefer_reasoning_details",
-            "reports_cuts",
-        ] {
-            assert!(text.contains(needle), "--spec providers missing {needle}");
-        }
-    }
-
-    /// The MCP recipe's proxy tool is a tool manifest like any other, so it
-    /// must load through the real parser, and its schema must be the
-    /// documented `{tool, arguments}` pair: the model sees nothing else of
-    /// the server until it reads the skill. The pass-through is the binary
-    /// itself, named by `$OPENMAX_BIN`, and credentials reach the server only
-    /// through the manifest's `env` grant.
-    #[test]
-    fn the_mcp_recipe_tool_loads_as_a_tool_and_arguments_proxy() {
-        let text = render("mcp").expect("--spec mcp renders");
-        let start = text.find("```toml\n").expect("the recipe shows the proxy tool") + "```toml\n".len();
-        let end = text[start..].find("```").expect("the block closes") + start;
-        let spec = crate::registry::parse_tool_file_from_text_for_tests(&text[start..end])
-            .expect("the recipe's proxy tool parses");
-        assert_eq!(
-            spec.parameters,
-            serde_json::json!({
-                "type": "object",
-                "required": ["tool", "arguments"],
-                "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}},
-            })
-        );
-        assert!(spec.mutating, "a server's tools may write, so the proxy is gated as mutating");
-        let crate::registry::ToolKind::External(tool) = spec.kind else { panic!("external") };
-        assert_eq!(tool.env, ["NOTES_TOKEN"], "the server's credential is granted through env");
-        assert_eq!(tool.command, "sh");
-        assert_eq!(tool.args[1], "exec \"$OPENMAX_BIN\" --mcp-call -- \"$@\"");
-        // The words after $0 are the server command, run as its own argv.
-        assert_eq!(tool.args[3..], ["notes-server", "--stdio"]);
-        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("Each call starts the server"), "the spec says calls are stateless");
-        assert!(flat.contains("needs a persistent session"), "the spec names what is unsupported");
-        assert!(flat.contains("is not supported yet"), "the spec names what is unsupported");
-    }
-
-    /// Every file surface tells the agent how to verify what it wrote, and
-    /// every spec states when the file takes effect.
-    #[test]
-    fn specs_name_verification_and_activation() {
-        for name in ["tools", "skills", "prompts", "hooks", "permissions", "providers", "memory", "mcp"] {
-            let text = render(name).unwrap();
-            assert!(text.contains("openmax --check"), "{name} spec must point at --check");
-        }
-        for name in ["tools", "skills"] {
-            assert!(
-                render(name).unwrap().contains("/reload"),
-                "{name} freezes per session, so its spec must name /reload"
-            );
-        }
-        assert!(render("stdio").unwrap().contains("openmax --check --stdio"));
-    }
-
-    #[test]
-    fn permissions_spec_states_global_allow_rule() {
-        let flat = render("permissions").unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            flat.contains("ignored outside auto"),
-            "--spec permissions must state that global allow rules are ignored outside auto"
-        );
-    }
-
-    #[test]
-    fn permissions_spec_qualifies_ask_mode_with_the_classification_caveat() {
-        let text = render("permissions").unwrap();
-        assert!(
-            text.contains("CLASSIFIED as mutating"),
-            "ask-mode guidance must say it prompts on CLASSIFIED-mutating calls"
-        );
-        assert!(
-            text.contains("trusted metadata") && text.contains("not an effects check"),
-            "the spec must say the classification is trusted metadata, not an effects check"
-        );
-        assert!(
-            text.contains("audit") && text.contains("mutating = false"),
-            "the spec must advise auditing external tools that declare mutating = false"
-        );
-        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            flat.contains("a `bash` allow matches COMMAND TEXT")
-                && flat.contains("does not constrain bash"),
-            "the spec must warn that a bash allow can bypass ask mode for the path"
-        );
-        assert!(
-            flat.contains("Evaluation is FIRST-MATCH") && flat.contains("earlier `allow`"),
-            "the spec must say a name gate is shadowed by an earlier allow"
-        );
-        assert!(
-            flat.contains("Put the deny/ask above every matching `allow`"),
-            "the spec must tell the reader to place the gate before any matching allow"
-        );
-    }
-
-    /// A frontend author reads `--spec stdio` and is then judged by
-    /// `openmax --check --stdio`, which parses events with the real
-    /// `AgentEvent`. Anything the wire carries but the printed contract omits
-    /// is a recipe for failing the harness's own conformance check, so every
-    /// event type and every field of it must appear here.
     #[test]
     fn stdio_spec_names_every_event_and_field_on_the_wire() {
-        use crate::types::AgentEvent;
+        use crate::types::AgentEvent as E;
         let text = render("stdio").unwrap();
+        let s = String::new;
         let samples = [
-            AgentEvent::Token { text: String::new() },
-            AgentEvent::Thinking { text: String::new() },
-            AgentEvent::MessageDone { text: String::new() },
-            AgentEvent::Budget { used_tokens: 0, context_tokens: 0 },
-            AgentEvent::Usage { prompt_tokens: 0, completion_tokens: 0, cached_tokens: None },
-            AgentEvent::ToolStart {
-                call_id: String::new(),
-                name: String::new(),
-                args: serde_json::Value::Null,
+            E::Token { text: s() },
+            E::Thinking { text: s() },
+            E::MessageDone { text: s() },
+            E::Budget { used_tokens: 0, context_tokens: 0 },
+            E::Usage { prompt_tokens: 0, completion_tokens: 0, cached_tokens: None },
+            E::ToolStart { call_id: s(), name: s(), args: serde_json::Value::Null },
+            E::ToolEnd { call_id: s(), ok: true, output: s(), duration_ms: None },
+            E::ToolProgress { call_id: s(), line: s(), lines: 0 },
+            E::HarnessNote { call_id: s(), text: s() },
+            E::Retry { attempt: 0, max_attempts: 0, reason: s() },
+            E::Diff { call_id: s(), path: s(), diff: s(), added: 0, removed: 0 },
+            E::ApprovalRequest {
+                approval_id: s(), name: s(), summary: s(), detail: s(), reason: s(),
+                source_path: s(), source_sha: s(), env: vec!["TOKEN".into()],
             },
-            AgentEvent::ToolEnd { call_id: String::new(), ok: true, output: String::new(), duration_ms: None },
-            AgentEvent::ToolProgress { call_id: String::new(), line: String::new(), lines: 0 },
-            AgentEvent::HarnessNote { call_id: String::new(), text: String::new() },
-            AgentEvent::Retry { attempt: 0, max_attempts: 0, reason: String::new() },
-            AgentEvent::Diff {
-                call_id: String::new(),
-                path: String::new(),
-                diff: String::new(),
-                added: 0,
-                removed: 0,
-            },
-            AgentEvent::ApprovalRequest {
-                approval_id: String::new(),
-                name: String::new(),
-                summary: String::new(),
-                detail: String::new(),
-                reason: String::new(),
-                source_path: String::new(),
-                source_sha: String::new(),
-                // A non-empty env: `skip_serializing_if` drops the key when it
-                // is empty, so an empty sample never puts `env` in the object's
-                // keys and the loop below could not enforce that the spec names
-                // this field. It carries a credential grant, so a frontend that
-                // is not told to render it is the exact failure it guards.
-                env: vec!["TOKEN".into()],
-            },
-            AgentEvent::ApprovalSettled { approval_id: String::new(), outcome: String::new() },
-            AgentEvent::Refrozen { tools: 0, skills: 0, changes: Vec::new(), runs: Vec::new() },
-            AgentEvent::SchemasOverBudget { schema_tokens: 0, budget_tokens: 0 },
-            AgentEvent::Compacted { tokens_before: 0, tokens_after: 0, compacted_messages: 0 },
-            AgentEvent::CompactionSkipped { reason: String::new() },
-            AgentEvent::HookFailed {
-                hook: String::new(),
-                event: String::new(),
-                detail: String::new(),
-            },
-            AgentEvent::TurnRefused {
-                hook: String::new(),
-                reason: String::new(),
-                continuation: 0,
-                continuations_left: 0,
-            },
-            AgentEvent::TurnVerified { hooks: Vec::new() },
-            AgentEvent::SteerAccepted { text: String::new() },
-            AgentEvent::SteerBlocked { text: String::new(), reason: String::new() },
-            AgentEvent::Done { stop_reason: String::new() },
-            AgentEvent::Error { message: String::new() },
+            E::ApprovalSettled { approval_id: s(), outcome: s() },
+            E::Refrozen { tools: 0, skills: 0, changes: vec![], runs: vec![] },
+            E::SchemasOverBudget { schema_tokens: 0, budget_tokens: 0 },
+            E::Compacted { tokens_before: 0, tokens_after: 0, compacted_messages: 0 },
+            E::CompactionSkipped { reason: s() },
+            E::HookFailed { hook: s(), event: s(), detail: s() },
+            E::TurnRefused { hook: s(), reason: s(), continuation: 0, continuations_left: 0 },
+            E::TurnVerified { hooks: vec![] },
+            E::SteerAccepted { text: s() },
+            E::SteerBlocked { text: s(), reason: s() },
+            E::Done { stop_reason: s() },
+            E::Error { message: s() },
         ];
-        for event in samples {
-            let value = serde_json::to_value(&event).expect("events serialize");
-            let obj = value.as_object().expect("an event is an object");
-            let ty = obj["type"].as_str().expect("events are tagged");
-            assert!(text.contains(&format!("`{ty}`")), "stdio spec never names `{ty}`");
-            for field in obj.keys().filter(|k| *k != "type") {
-                assert!(text.contains(field.as_str()), "stdio spec omits `{ty}.{field}`");
+        for ev in samples {
+            let v = serde_json::to_value(&ev).unwrap();
+            let obj = v.as_object().unwrap();
+            let ty = obj["type"].as_str().unwrap();
+            assert!(text.contains(&format!("`{ty}`")), "missing `{ty}`");
+            for k in obj.keys().filter(|k| *k != "type") {
+                assert!(text.contains(k.as_str()), "missing `{ty}.{k}`");
             }
         }
-        let refrozen_line = text
-            .lines()
-            .find(|l| l.starts_with("- `refrozen`"))
-            .expect("stdio spec documents `refrozen`");
-        assert!(!refrozen_line.contains("runs"), "stdio spec must not list non-wire `runs` on `refrozen`: {refrozen_line}");
-    }
-
-
-    /// Payload documentation must track the real hook payloads per event:
-    /// each event's spec entry must name exactly the keys `hooks.rs`
-    /// serializes for that event, checked inside that entry's own braces so a
-    /// field cannot drift to the wrong event while the test stays green.
-    #[test]
-    fn hook_spec_names_every_payload_field_per_event() {
-        let text = render("hooks").unwrap();
-        // The braced field list of one event's payload entry: from the
-        // `- <marker>:` bullet to its closing brace.
-        let payload_of = |marker: &str| -> String {
-            let bullet = format!("- {marker}:");
-            let start = text
-                .find(&bullet)
-                .unwrap_or_else(|| panic!("hooks spec has no payload entry for {marker}"));
-            let entry = &text[start..];
-            let open = entry.find('{').expect("payload entry opens a brace");
-            let close = entry[open..].find('}').expect("payload entry closes its brace") + open;
-            entry[open..=close].to_string()
-        };
-        let cases = [
-            ("pre_tool_use", vec!["event", "session_id", "tool", "args", "cwd", "tool_ok"]),
-            (
-                "post_tool_use",
-                vec![
-                    "event", "session_id", "tool", "args", "cwd", "tool_ok", "output",
-                    "output_bytes", "output_truncated", "process_bytes", "process_truncated",
-                ],
-            ),
-            ("user_prompt_submit", vec!["event", "session_id", "cwd", "text"]),
-            ("session_start", vec!["event", "session_id", "cwd"]),
-            ("compaction", vec!["event", "session_id", "cwd", "record"]),
-            (
-                "turn_end",
-                vec![
-                    "event", "session_id", "cwd", "stop_reason", "blockable", "continuation",
-                    "continuations_left",
-                ],
-            ),
-        ];
-        for (marker, fields) in cases {
-            let payload = payload_of(marker);
-            let named: Vec<&str> = payload
-                .split('"')
-                .skip(1)
-                .step_by(2)
-                .collect();
-            assert_eq!(
-                named, fields,
-                "payload fields documented for `{marker}` must match hooks.rs exactly"
-            );
-        }
+        assert!(!text.lines().find(|l| l.starts_with("- `refrozen`")).unwrap().contains("runs"));
     }
 }

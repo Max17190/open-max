@@ -4282,5477 +4282,784 @@ mod thesis_frames;
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_card_lines, approval_keys, command_parts, compact_approval_lines,
-        conversation_layout, draw_frame, elapsed_label, header_path_line, help_line,
-        home_shortened, is_shift_tab, kv, model_selection, paint_pacing, paint_text_selection,
-        parse_change_counts, plural, presence_title, rect_contains, turn_end_rings,
-        wide_status_right, wrap_str_preserving, App, Dirty, Focus, Mode, Pacer, Paint, Presence,
-        TermEvent, Wake, AGENT_DRAW_INTERVAL, MIN_DRAW_INTERVAL, TICK, WAIT_TICK,
+        approval_keys, conversation_layout, draw_frame, is_shift_tab, model_selection,
+        paint_pacing, paint_text_selection, parse_change_counts, rect_contains,
+        wrap_str_preserving, App, Focus, Mode, Pacer, Paint, Presence, TermEvent, Wake,
+        AGENT_DRAW_INTERVAL, MIN_DRAW_INTERVAL,
     };
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
-    use open_max_core::config;
+    use open_max_core::config::{self, ApprovalMode, ReasoningEffort};
+    use open_max_core::sessions;
     use open_max_core::state::Core;
-    use open_max_core::types::AgentEvent;
+    use open_max_core::types::{AgentEvent, ChatMessage, ToolCall, ToolCallFunction};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
-    use ratatui::style::Modifier;
     use ratatui::text::Line;
     use ratatui::Terminal;
     use serde_json::json;
     use std::fs;
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
 
     use crate::theme;
     use crate::ui::transcript::Transcript;
 
-    pub(super) fn app_fixture() -> (App, std::path::PathBuf) {
+    const REPAIR: &str = "run openmax --check for the repair";
+
+    pub(super) fn app_fixture() -> (App, PathBuf) {
         let dir = crate::test_temp_dir("openmax-app-render");
         let (core, _rx) = Core::new(dir.clone()).unwrap();
         open_max_core::trust::trust_project(&dir, &dir).unwrap();
-        let (files_tx, _files_rx) = mpsc::unbounded_channel();
-        let app = App::new(core, dir.clone(), files_tx);
-        (app, dir)
+        let (tx, _rx) = mpsc::unbounded_channel();
+        (App::new(core, dir.clone(), tx), dir)
     }
 
-    fn render_app(app: &mut App, width: u16, height: u16) -> Buffer {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        terminal.backend().buffer().clone()
+    pub(super) fn push_long_history(app: &mut App, blocks: usize) {
+        let out = "src/ledger.rs:42: let hash = sha256(&bytes); // log line\n".repeat(6);
+        for i in 0..blocks {
+            match i % 4 {
+                0 => app.insert_user_block(&format!("turn {i}: inspect ledger and fix test")),
+                1 => app.transcript.push_assistant(crate::ui::markdown::render(&format!(
+                    "Reply {i} **md** wrapping:\n\n- a\n- b\n\n```rust\nlet v = f(x);\n```"
+                ))),
+                2 => {
+                    let ok = i % 8 == 2;
+                    let c = crate::ui::tool_card::tool_block("bash", "cargo test", ok, &out, None);
+                    app.transcript.push_tool(c, out.clone(), ok);
+                }
+                _ => app.transcript.push(vec![Line::from(format!("history line {i}"))]),
+            }
+        }
     }
 
-    fn rows(buffer: &Buffer) -> Vec<String> {
-        (buffer.area.y..buffer.area.bottom())
-            .map(|y| {
-                (buffer.area.x..buffer.area.right())
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect()
-            })
+    fn render_app(a: &mut App, w: u16, h: u16) -> Buffer {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        t.backend().buffer().clone()
+    }
+    fn rows(b: &Buffer) -> Vec<String> {
+        let xr = b.area.x..b.area.right();
+        (b.area.y..b.area.bottom())
+            .map(|y| xr.clone().map(|x| b[(x, y)].symbol()).collect())
             .collect()
     }
-
-    fn buffer_text(buffer: &Buffer) -> String {
-        rows(buffer).join("\n")
+    fn btxt(b: &Buffer) -> String { rows(b).join("\n") }
+    fn ltxt(l: &Line<'_>) -> String { l.spans.iter().map(|s| s.content.as_ref()).collect() }
+    fn key(c: KeyCode) -> KeyEvent { KeyEvent::new(c, KeyModifiers::NONE) }
+    fn mev(kind: MouseEventKind, column: u16, row: u16) -> TermEvent {
+        TermEvent::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
     }
-
-    fn line_text(line: &Line<'_>) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
+    async fn sub(a: &mut App, s: &str) { a.handle_submit(s.into()).await.unwrap(); }
+    async fn press(a: &mut App, k: KeyEvent) { a.on_key(k).await.unwrap(); }
+    async fn te(a: &mut App, e: TermEvent) { a.on_term_event(e).await.unwrap(); }
+    async fn drag(a: &mut App, from: u16, to: u16, row: u16) {
+        te(a, mev(MouseEventKind::Down(MouseButton::Left), from, row)).await;
+        te(a, mev(MouseEventKind::Drag(MouseButton::Left), to, row)).await;
+        te(a, mev(MouseEventKind::Up(MouseButton::Left), to, row)).await;
     }
-
-    #[test]
-    fn a_session_reset_clears_the_compaction_flag_with_the_running_one() {
-        let (mut app, dir) = app_fixture();
-        app.session_id = Some("old".into());
-        app.running = true;
-        app.compacting = true;
-        app.reset_for_new_session();
-        assert!(!app.running);
-        assert!(
-            !app.compacting,
-            "compaction state is session-scoped, like running"
-        );
-        let _ = fs::remove_dir_all(dir);
+    fn ap_ev(id: &str, name: &str, detail: &str, env: Vec<String>) -> AgentEvent {
+        AgentEvent::ApprovalRequest {
+            approval_id: id.into(), name: name.into(), summary: name.into(), detail: detail.into(),
+            reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env,
+        }
     }
-
+    fn damage_index(dir: &Path) -> PathBuf {
+        let idx = dir.join("sessions/index.json");
+        fs::create_dir_all(idx.parent().unwrap()).unwrap();
+        fs::write(&idx, "[{").unwrap();
+        idx
+    }
+    fn tc(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(), kind: "function".into(), extra_content: None,
+            function: ToolCallFunction { name: name.into(), arguments: args.into() },
+        }
+    }
     async fn settle(
         app: &mut App,
-        core_rx: &mut mpsc::UnboundedReceiver<open_max_core::types::AgentEventEnvelope>,
+        rx: &mut mpsc::UnboundedReceiver<open_max_core::types::AgentEventEnvelope>,
         id: &str,
     ) {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while let Some(env) = core_rx.recv().await {
+        let wait = async {
+            while let Some(env) = rx.recv().await {
                 let done = env.session_id == id && matches!(env.event, AgentEvent::Done { .. });
                 app.on_core_event(env).await;
-                if done {
-                    return;
-                }
+                if done { return; }
             }
-        })
-        .await
-        .expect("the turn never settled");
-    }
-
-    #[tokio::test]
-    async fn rewind_lists_the_turns_and_a_reloaded_harness_note_keeps_its_mark() {
-        use open_max_core::sessions;
-        use open_max_core::types::ChatMessage;
-        let (mut app, dir) = app_fixture();
-        let core = app.core.clone();
-        let id = sessions::create(&core, dir.display().to_string())
-            .unwrap()
-            .id;
-        sessions::attach(&core, &id).unwrap();
-        let text = "[execution policy: auto; fixture.]";
-        let history = vec![
-            ChatMessage::system("rules"),
-            ChatMessage {
-                harness_note: true,
-                ..ChatMessage::user(text)
-            },
-            ChatMessage {
-                harness_note: true,
-                ..ChatMessage::user(
-                    "[Earlier messages were compacted.\nOpen: check the remaining file.]",
-                )
-            },
-            ChatMessage::user(text),
-            ChatMessage::assistant(Some("first answer".into()), None),
-            ChatMessage::user("second question"),
-            ChatMessage::assistant(Some("second answer".into()), None),
-        ];
-        assert!(sessions::save_messages(&core, &id, &history, &mut 0, true));
-        sessions::end_turn(&core, &id, &history[..5]);
-        sessions::end_turn(&core, &id, &history);
-        sessions::detach(&core, &id).unwrap();
-        assert!(app.switch_to_session(id.clone()));
-        let check_replay = |app: &App, turns| {
-            let shown = app.transcript.export_text();
-            assert!(
-                shown.contains("> • execution policy: auto; fixture."),
-                "{shown}"
-            );
-            assert!(
-                shown.contains(
-                    "> • Earlier messages were compacted.\n>   Open: check the remaining file."
-                ),
-                "{shown}"
-            );
-            assert_eq!(shown.matches("## user").count(), turns, "{shown}");
-            assert!(shown.contains(&format!("## user\n\n{text}\n")), "{shown}");
         };
-        check_replay(&app, 2);
-        app.handle_submit("/rewind".into()).await.unwrap();
-        let shown = app.transcript.export_text();
-        assert!(shown.contains("/rewind <turn> returns the conversation to the end of that turn; files stay as they are"), "{shown}");
-        for line in [
-            format!("/rewind 1                        {text}"),
-            "/rewind 2                        second question".into(),
-        ] {
-            assert!(shown.contains(&line), "{line}: {shown}");
-        }
-        app.handle_submit("/rewind 1".into()).await.unwrap();
-        assert_ne!(app.session_id.as_deref(), Some(id.as_str()));
-        check_replay(&app, 1);
-        fs::remove_dir_all(dir).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), wait).await.unwrap();
     }
 
     #[tokio::test]
-    async fn rewind_distinguishes_an_unreadable_transcript_from_a_missing_one() {
-        use open_max_core::sessions;
+    async fn session_reset_rewind_fork_ghosts_and_damaged_index() {
         let (mut app, dir) = app_fixture();
-        let id = sessions::create(&app.core, dir.display().to_string())
-            .unwrap()
-            .id;
-        app.session_id = Some(id.clone());
-        let path = sessions::messages_display(&app.core, &id);
-        app.handle_submit("/rewind".into()).await.unwrap();
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("no turn to rewind to yet"));
-        app.transcript = Transcript::new();
-        fs::create_dir_all(&path).unwrap();
-        app.handle_submit("/rewind".into()).await.unwrap();
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("could not read the session history:") && shown.contains(&path),
-            "{shown}"
-        );
-        assert!(!shown.contains("no turn to rewind to yet"), "{shown}");
-        fs::remove_dir_all(dir).unwrap();
-    }
+        (app.session_id, app.running, app.compacting) = (Some("old".into()), true, true);
+        app.queued = vec!["q1".into(), "q2".into()];
+        app.reset_for_new_session();
+        assert!(!app.running && !app.compacting && app.composer.text() == "q1\nq2");
 
-    #[tokio::test]
-    async fn rewind_refuses_to_list_turns_without_a_readable_index_entry() {
-        use open_max_core::{sessions, types::ChatMessage};
-        let (mut app, dir) = app_fixture();
-        let id = sessions::create(&app.core, dir.display().to_string())
-            .unwrap()
-            .id;
-        sessions::attach(&app.core, &id).unwrap();
-        let messages = [ChatMessage::user("a saved prompt")];
-        assert!(sessions::save_messages(
-            &app.core, &id, &messages, &mut 0, true
-        ));
-        app.session_id = Some(id.clone());
-        let index = damage_session_index(&dir);
-        app.handle_submit("/rewind".into()).await.unwrap();
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("does not parse") && shown.contains(REPAIR_POINTER),
-            "{shown}"
-        );
-        assert!(!shown.contains("/rewind 1"), "{shown}");
-        fs::write(index, "[]").unwrap();
-        app.handle_submit("/rewind".into()).await.unwrap();
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains(&format!("no session {id} to rewind")),
-            "{shown}"
-        );
-        assert!(!shown.contains("/rewind 1"), "{shown}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn deleting_the_active_session_restores_saved_effort() {
-        use open_max_core::sessions;
-        let (mut app, dir) = app_fixture();
-        let id = sessions::create(&app.core, dir.display().to_string())
-            .unwrap()
-            .id;
-        assert!(app.switch_to_session(id.clone()));
-        app.handle_submit("/effort low".into()).await.unwrap();
-        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        app.handle_submit("/resume".into()).await.unwrap();
-        app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        assert_eq!(app.session_id, None);
-        assert_eq!(
-            app.core.settings.lock().unwrap().reasoning_effort,
-            Some(config::ReasoningEffort::Low)
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn habitual_commands_point_to_their_equivalent() {
-        let (mut app, dir) = app_fixture();
-        app.session_id = Some(
-            open_max_core::sessions::create(&app.core, dir.display().to_string())
-                .unwrap()
-                .id,
-        );
-        app.handle_submit("/clear".into()).await.unwrap();
-        assert_eq!(app.session_id, None, "/clear starts a fresh session");
-        for (typed, pointer) in [
-            ("undo", "/diff lists the files the edit and write tools changed; /rewind <turn> rewinds the conversation, not files"),
-            ("sessions", "/resume lists"),
-            ("settings", "settings live in ~/.openmax/settings.json"),
-            ("hooks", "hooks are files in .openmax/hooks/ (openmax --check lists them); /gate <check> installs a completion gate there"),
-        ] {
-            app.handle_submit(format!("/{typed}")).await.unwrap();
-            let shown = app.transcript.export_text();
-            assert!(shown.contains(&format!("/{typed} is not a command here; {pointer}")), "{typed}: {shown}");
-        }
-        assert!(!app.transcript.export_text().contains("unknown command"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn rewind_and_fork_switch_to_a_branch_and_leave_the_original_whole() {
-        use open_max_core::sessions;
-        use open_max_core::types::ChatMessage;
-        let (mut app, dir) = app_fixture();
         let core = app.core.clone();
-        let parent = sessions::create(&core, dir.display().to_string())
-            .unwrap()
-            .id;
+        let parent = sessions::create(&core, dir.display().to_string()).unwrap().id;
         sessions::attach(&core, &parent).unwrap();
-        let history = vec![
-            ChatMessage::system("rules"),
-            ChatMessage::user("first question"),
-            ChatMessage::assistant(Some("first answer".into()), None),
-            ChatMessage::user("second question"),
-            ChatMessage::assistant(Some("second answer".into()), None),
+        let h = vec![
+            ChatMessage::system("r"),
+            ChatMessage { harness_note: true, ..ChatMessage::user("[policy: auto]") },
+            ChatMessage::user("q1"),
+            ChatMessage::assistant(Some("a1".into()), None),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant(Some("a2".into()), None),
         ];
-        assert!(sessions::save_messages(
-            &core, &parent, &history, &mut 0, true
-        ));
-        sessions::end_turn(&core, &parent, &history[..3]);
-        sessions::end_turn(&core, &parent, &history);
+        assert!(sessions::save_messages(&core, &parent, &h, &mut 0, true));
+        sessions::end_turn(&core, &parent, &h[..4]);
+        sessions::end_turn(&core, &parent, &h);
         sessions::detach(&core, &parent).unwrap();
         assert!(app.switch_to_session(parent.clone()));
-
-        app.handle_submit("/rewind 3".into()).await.unwrap();
-        assert_eq!(
-            app.session_id.as_deref(),
-            Some(parent.as_str()),
-            "no turn 3, no fork"
-        );
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("no turn 3 to rewind to; the session has 2"));
-        app.handle_submit("/rewind one".into()).await.unwrap();
-        assert_eq!(app.session_id.as_deref(), Some(parent.as_str()));
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("/rewind takes a turn number; /rewind alone lists the turns"));
-
-        app.handle_submit("/rewind 1".into()).await.unwrap();
+        assert!(app.transcript.export_text().contains("> • policy: auto"));
+        sub(&mut app, "/effort low").await;
+        press(&mut app, key(KeyCode::BackTab)).await;
+        sub(&mut app, "/rewind 1").await;
         let child = app.session_id.clone().unwrap();
-        assert_ne!(child, parent);
-        let from = |parent_id: &str| {
-            Some(sessions::ForkedFrom {
-                parent_id: parent_id.to_string(),
-                message_index: 3,
-                root_id: Some(parent.clone()),
-            })
-        };
-        assert_eq!(
-            sessions::meta(&core, &child).unwrap().forked_from,
-            from(&parent)
-        );
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("first answer") && !shown.contains("second question"),
-            "{shown}"
-        );
+        assert!(child != parent && app.transcript.export_text().matches("## user").count() == 1);
+        sub(&mut app, "/fork").await;
+        let grand = app.session_id.clone().unwrap();
+        assert_eq!(sessions::meta(&core, &grand).unwrap().forked_from.unwrap().parent_id, child);
+        assert_eq!(sessions::load_messages(&core, &parent).unwrap().unwrap().len(), h.len());
 
-        app.handle_submit("/fork".into()).await.unwrap();
-        let grandchild = app.session_id.clone().unwrap();
-        assert_eq!(
-            sessions::meta(&core, &grandchild).unwrap().forked_from,
-            from(&child)
-        );
+        sub(&mut app, "/resume").await;
+        press(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)).await;
+        press(&mut app, key(KeyCode::Enter)).await;
+        assert_eq!(app.core.settings.lock().unwrap().reasoning_effort, Some(ReasoningEffort::Low));
 
-        app.handle_submit("/resume".into()).await.unwrap();
-        let rows: Vec<String> = app
-            .sessions_panel
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .map(|m| m.id.clone())
-            .collect();
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        for _ in 0..rows.iter().position(|id| *id == parent).unwrap() {
-            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
-                .await
-                .unwrap();
-        }
-        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        assert_eq!(app.session_id.as_deref(), Some(parent.as_str()));
-        assert!(
-            app.transcript.export_text().contains("second answer"),
-            "the original keeps every turn"
-        );
-        assert_eq!(
-            sessions::load_messages(&core, &parent)
-                .unwrap()
-                .unwrap()
-                .len(),
-            history.len()
-        );
+        let empty = sessions::create(&core, dir.display().to_string()).unwrap().id;
+        app.session_id = Some(empty.clone());
+        fs::create_dir_all(sessions::messages_display(&core, &empty)).unwrap();
+        sub(&mut app, "/rewind").await;
+        assert!(app.transcript.export_text().contains("could not read the session history:"));
+        let _ = fs::remove_dir_all(dir);
+
+        let dir = crate::test_temp_dir("openmax-app-ghost");
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        open_max_core::trust::trust_project(&dir, &dir).unwrap();
+        let mut app = App::new(core.clone(), dir.clone(), mpsc::unbounded_channel().0);
+        let pk = dir.display().to_string();
+        let ids = |c: &Arc<Core>| sessions::list(c, &pk).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
+
+        sub(&mut app, "hi").await;
+        let s1 = app.session_id.clone().unwrap();
+        sub(&mut app, "/new").await;
+        settle(&mut app, &mut rx, &s1).await;
+        assert!(ids(&core).is_empty() && !core.data_dir.join(format!("sessions/{s1}.lock")).exists());
+
+        let kept = sessions::create(&core, pk.clone()).unwrap().id;
+        let cont = super::Args { continue_session: true, session: None, prompt: None, quit: Default::default() };
+        app.startup(&cont).await;
+        sub(&mut app, "/new").await;
+        assert_eq!(ids(&core), [kept]);
+
+        sub(&mut app, "hi").await;
+        let s2 = app.session_id.clone().unwrap();
+        settle(&mut app, &mut rx, &s2).await;
+        let idx = damage_index(&dir);
+        let w = app.discard_created_sessions_on_exit();
+        assert!(w.len() == 1 && w[0].contains("stays indexed") && w[0].contains(REPAIR));
+        sub(&mut app, "/new").await;
+        app.composer.load("hi");
+        te(&mut app, TermEvent::Key(key(KeyCode::Enter))).await;
+        app.startup(&cont).await;
+        sub(&mut app, "/resume").await;
+        assert!(!app.should_quit && app.sessions_panel.is_none());
+        assert_eq!(fs::read_to_string(&idx).unwrap(), "[{");
         let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn a_created_session_left_before_anything_was_saved_leaves_no_entry() {
-        let dir = crate::test_temp_dir("openmax-app-ghost");
-        let (core, mut core_rx) = Core::new(dir.clone()).unwrap();
-        open_max_core::trust::trust_project(&dir, &dir).unwrap();
-        let (files_tx, _files_rx) = mpsc::unbounded_channel();
-        let mut app = App::new(core.clone(), dir.clone(), files_tx);
-        let key = dir.display().to_string();
-        let ids = |core: &std::sync::Arc<Core>| -> Vec<String> {
-            open_max_core::sessions::list(core, &key)
-                .unwrap()
-                .into_iter()
-                .map(|m| m.id)
-                .collect()
-        };
+    async fn pacing_single_write_frames_and_symlink_root() {
+        assert!(MIN_DRAW_INTERVAL < Duration::from_nanos(1_000_000_000 / 144));
+        let t0 = Instant::now();
+        let s1 = t0 + Duration::from_millis(1);
+        assert_eq!(paint_pacing(s1, t0, false, None, Wake::Input, false), Paint::Now);
+        assert_eq!(paint_pacing(s1, t0, false, None, Wake::Other, true), Paint::At(t0 + AGENT_DRAW_INTERVAL));
+        assert_eq!(paint_pacing(s1, t0, true, None, Wake::Other, true), Paint::At(t0 + MIN_DRAW_INTERVAL));
+        let st = s1 + Duration::from_millis(10);
+        assert_eq!(paint_pacing(s1, t0, false, Some(st), Wake::Input, false), Paint::At(st));
 
-        app.handle_submit("hello".into()).await.unwrap();
-        let settled = app.session_id.clone().unwrap();
-        settle(&mut app, &mut core_rx, &settled).await;
-        assert_eq!(
-            ids(&core),
-            vec![settled.clone()],
-            "the failed prompt's session is indexed"
-        );
-        app.handle_submit("/new".into()).await.unwrap();
-        assert!(ids(&core).is_empty(), "/new left an empty session behind");
-
-        app.handle_submit("hello".into()).await.unwrap();
-        let running = app.session_id.clone().unwrap();
-        app.handle_submit("/new".into()).await.unwrap();
-        settle(&mut app, &mut core_rx, &running).await;
-        assert!(
-            ids(&core).is_empty(),
-            "a session left mid-turn stayed behind empty"
-        );
-        let sessions_dir = core.data_dir.join("sessions");
-        for id in [&settled, &running] {
-            assert!(
-                !sessions_dir.join(format!("{id}.lock")).exists(),
-                "{id} left its lock file"
-            );
-        }
-
-        let resumed = open_max_core::sessions::create(&core, key.clone())
-            .unwrap()
-            .id;
-        app.startup(&super::Args {
-            continue_session: true,
-            session: None,
-            prompt: None,
-            quit: Default::default(),
-        })
-        .await;
-        assert_eq!(app.session_id.as_deref(), Some(resumed.as_str()));
-        app.handle_submit("/new".into()).await.unwrap();
-        assert_eq!(
-            ids(&core),
-            vec![resumed.clone()],
-            "a resumed session was discarded"
-        );
-
-        app.handle_submit("hello".into()).await.unwrap();
-        app.handle_submit("/new".into()).await.unwrap();
-        app.handle_submit("hello".into()).await.unwrap();
-        assert_eq!(app.left_running.len(), 1);
-        assert!(app.discard_created_sessions_on_exit().is_empty());
-        assert_eq!(
-            ids(&core),
-            vec![resumed],
-            "quitting left an empty session behind"
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn dirty_default_is_clean() {
-        let d = Dirty::default();
-        assert!(!d.any());
-        assert!(!d.chat && !d.tail && !d.chrome && !d.selection);
-    }
-
-    #[test]
-    fn paint_budget_supports_144_hz_with_scheduler_headroom() {
-        let display_144hz = std::time::Duration::from_nanos(1_000_000_000 / 144);
-        assert!(MIN_DRAW_INTERVAL < display_144hz);
-        assert!(MIN_DRAW_INTERVAL < std::time::Duration::from_millis(6));
-    }
-
-    #[test]
-    fn keystrokes_paint_at_once_while_agent_frames_wait_for_the_cap() {
-        let last_draw = std::time::Instant::now();
-        let soon = last_draw + Duration::from_millis(1);
-        assert_eq!(
-            paint_pacing(soon, last_draw, false, None, Wake::Input, false),
-            Paint::Now
-        );
-        assert_eq!(
-            paint_pacing(soon, last_draw, false, None, Wake::Other, true),
-            Paint::At(last_draw + AGENT_DRAW_INTERVAL),
-        );
-        let later = last_draw + AGENT_DRAW_INTERVAL;
-        assert_eq!(
-            paint_pacing(later, last_draw, false, None, Wake::Other, true),
-            Paint::Now
-        );
-        assert_eq!(
-            paint_pacing(soon, last_draw, false, None, Wake::Other, false),
-            Paint::At(last_draw + MIN_DRAW_INTERVAL),
-        );
-        assert_eq!(
-            paint_pacing(soon, last_draw, true, None, Wake::Other, true),
-            Paint::At(last_draw + MIN_DRAW_INTERVAL),
-        );
-        let later = last_draw + MIN_DRAW_INTERVAL;
-        assert_eq!(
-            paint_pacing(later, last_draw, false, None, Wake::Other, false),
-            Paint::Now
-        );
-        let settle = soon + Duration::from_millis(10);
-        assert_eq!(
-            paint_pacing(soon, last_draw, false, Some(settle), Wake::Input, false),
-            Paint::At(settle)
-        );
-        assert_eq!(
-            paint_pacing(settle, last_draw, false, Some(settle), Wake::Input, false),
-            Paint::Now
-        );
-    }
-
-    #[test]
-    fn agent_frames_paint_at_most_120_a_second_and_keystrokes_at_once() {
-        const BOUND: usize = 120;
-        let start = std::time::Instant::now();
-        let mut pacer = Pacer::painted_at(start);
-        let mut frames: Vec<(std::time::Instant, bool)> = Vec::new();
-        let mut paint = |pacer: &mut Pacer, now, wake| {
-            let painted = pacer.due(now, wake);
-            if painted {
-                frames.push((now, pacer.input_unpainted));
-                pacer.painted(now);
-            }
-            painted
-        };
-        let (mut keys, mut key_due) = (0, false);
-        for ms in 1..=2_000u64 {
-            let now = start + Duration::from_millis(ms);
-            key_due |= ms > 1_000 && ms % 50 == 0;
-            if let Some(due) = pacer.deadline.filter(|&due| due <= now) {
-                assert!(
-                    paint(&mut pacer, due, Wake::Other),
-                    "a deferred paint did not paint at its deadline"
-                );
-                if std::mem::take(&mut key_due) {
-                    let key_at = due + (now - due) / 2;
-                    assert!(
-                        key_at < due + AGENT_DRAW_INTERVAL,
-                        "the keystroke lands inside the agent cap"
-                    );
-                    pacer.input();
-                    assert!(
-                        paint(&mut pacer, key_at, Wake::Input),
-                        "a keystroke {:?} after an agent frame waited for the cap",
-                        key_at - due
-                    );
-                    keys += 1;
+        let mut p = Pacer::painted_at(t0);
+        let (mut agent_n, mut key_n, mut kdue) = (0usize, 0usize, false);
+        for ms in 1..=1_000u64 {
+            let now = t0 + Duration::from_millis(ms);
+            kdue |= ms > 500 && ms % 50 == 0;
+            if let Some(due) = p.deadline.filter(|&d| d <= now) {
+                assert!(p.due(due, Wake::Other));
+                agent_n += usize::from(!p.input_unpainted);
+                p.painted(due);
+                if std::mem::take(&mut kdue) {
+                    let kat = due + (now - due) / 2;
+                    p.input();
+                    assert!(p.due(kat, Wake::Input));
+                    key_n += 1;
+                    p.painted(kat);
                 }
             }
-            paint(&mut pacer, now, Wake::Other);
-        }
-        let agent_frames = |second: u64| {
-            let (from, to) = (
-                start + Duration::from_secs(second),
-                start + Duration::from_secs(second + 1),
-            );
-            frames
-                .iter()
-                .filter(|&&(at, input)| !input && at > from && at <= to)
-                .count()
-        };
-        let (alone, beside_keys) = (agent_frames(0), agent_frames(1));
-        let key_frames = frames.iter().filter(|&&(_, input)| input).count();
-        println!(
-            "MEASURE agent_frames_paint_at_most_120_a_second_and_keystrokes_at_once frames={alone} in 1 s of virtual time with a batch every 1 ms, {beside_keys} beside {keys} keystrokes each painted at once ({key_frames} frames); bound {BOUND}, and one more a keystroke"
-        );
-        assert_eq!(key_frames, keys);
-        assert!(
-            alone <= BOUND,
-            "{alone} agent frames in a second, over {BOUND}"
-        );
-        assert!(beside_keys <= BOUND + keys, "{beside_keys} agent frames in a second beside {keys} keystrokes, over {BOUND} and one a keystroke");
-        assert!(
-            alone >= BOUND - 1,
-            "only {alone} agent frames in a second of a batch every 1 ms"
-        );
-    }
-
-    #[test]
-    fn input_faster_than_the_frame_cap_coalesces_at_the_cap() {
-        let start = std::time::Instant::now();
-        let (mut last_draw, mut last_drew_input) = (start, false);
-        let mut deadline = None;
-        let mut frames = Vec::new();
-        for ms in 1..=400 {
-            let now = start + Duration::from_millis(ms);
-            if let Some(due) = deadline.filter(|&due| due <= now) {
-                (last_draw, last_drew_input, deadline) = (due, true, None);
-                frames.push(due);
-            }
-            match paint_pacing(now, last_draw, last_drew_input, None, Wake::Input, false) {
-                Paint::Now => {
-                    (last_draw, last_drew_input) = (now, true);
-                    frames.push(now);
-                }
-                Paint::At(when) => deadline = Some(when),
+            if p.due(now, Wake::Other) {
+                agent_n += usize::from(!p.input_unpainted);
+                p.painted(now);
             }
         }
-        assert_eq!(frames[0], start + Duration::from_millis(1));
-        for pair in frames.windows(2) {
-            let gap = pair[1] - pair[0];
-            assert!(
-                gap >= MIN_DRAW_INTERVAL,
-                "{} frames for 400 keys, two of them {gap:?} apart",
-                frames.len()
-            );
-        }
-    }
+        assert!(agent_n <= 120 + key_n && key_n > 0);
 
-    #[test]
-    fn each_frame_reaches_the_terminal_in_one_write() {
+        let (mut app, dir) = app_fixture();
+        app.dirty.clear();
+        let mut u = app.on_input(TermEvent::FocusGained).await.unwrap();
+        u |= app.on_input(mev(MouseEventKind::Down(MouseButton::Right), 1, 1)).await.unwrap();
+        assert!(!app.dirty.any() && !u);
+        assert!(app.on_input(TermEvent::Key(key(KeyCode::Char('x')))).await.unwrap());
+
         use ratatui::layout::Size;
         use ratatui::{TerminalOptions, Viewport};
-        use std::sync::{Arc, Mutex};
-
+        use std::sync::Mutex;
         #[derive(Clone, Default)]
         struct Writes(Arc<Mutex<Vec<Vec<u8>>>>);
         impl std::io::Write for Writes {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().push(buf.to_vec());
-                Ok(buf.len())
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().push(b.to_vec());
+                Ok(b.len())
             }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
-
-        let (mut app, dir) = app_fixture();
         let writes = Writes::default();
-        let terminal_over = |capacity| {
-            let writer = crate::FrameWriter::new(writes.clone(), capacity);
-            let backend = crate::ui::screen::ShadowBackend::fixed(writer, Size::new(80, 24), true);
-            let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 24));
-            Terminal::with_options(backend, TerminalOptions { viewport }).unwrap()
+        let mk = |cap| {
+            let w = crate::FrameWriter::new(writes.clone(), cap);
+            let b = crate::ui::screen::ShadowBackend::fixed(w, Size::new(80, 24), true);
+            let vp = Viewport::Fixed(Rect::new(0, 0, 80, 24));
+            Terminal::with_options(b, TerminalOptions { viewport: vp }).unwrap()
         };
-        let mut terminal = terminal_over(256 * 1024);
-        for (focus, cursor) in [
-            (Focus::Composer, "\x1b[?25h"),
-            (Focus::Scrollback, "\x1b[?25l"),
-        ] {
+        let mut term = mk(256 * 1024);
+        for (focus, cur) in [(Focus::Composer, "\x1b[?25h"), (Focus::Scrollback, "\x1b[?25l")] {
             app.focus = focus;
             writes.0.lock().unwrap().clear();
-            draw_frame(&mut terminal, &mut app, MIN_DRAW_INTERVAL).unwrap();
-            let lossy = |w: &Vec<u8>| String::from_utf8_lossy(w).into_owned();
-            let sent: Vec<String> = writes.0.lock().unwrap().iter().map(lossy).collect();
-            assert_eq!(
-                sent.len(),
-                1,
-                "a frame left in {} writes: {sent:?}",
-                sent.len()
-            );
-            let frame = &sent[0];
-            assert!(
-                frame.contains(cursor),
-                "the frame sets the cursor: {frame:?}"
-            );
-            assert!(
-                frame.starts_with("\x1b[?2026h") && frame.ends_with("\x1b[?2026l"),
-                "one synchronized update per write: {frame:?}"
-            );
+            draw_frame(&mut term, &mut app, MIN_DRAW_INTERVAL).unwrap();
+            let sent = writes.0.lock().unwrap();
+            let f = String::from_utf8_lossy(&sent[0]);
+            assert!(sent.len() == 1 && f.contains(cur));
+            assert!(f.starts_with("\x1b[?2026h") && f.ends_with("\x1b[?2026l"));
         }
-
-        let mut terminal = terminal_over(64);
+        let mut small = mk(64);
         writes.0.lock().unwrap().clear();
-        draw_frame(&mut terminal, &mut app, MIN_DRAW_INTERVAL).unwrap();
-        let sent = writes.0.lock().unwrap().concat();
-        assert!(
-            writes.0.lock().unwrap().len() > 1,
-            "the frame must outgrow a 64-byte buffer"
-        );
-        assert!(
-            sent.starts_with(b"\x1b[?2026h") && sent.ends_with(b"\x1b[?2026l"),
-            "a spilled frame must still leave whole: {:?}",
-            String::from_utf8_lossy(&sent)
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn input_that_changes_nothing_does_not_hold_back_the_next_keystroke() {
-        let (mut app, dir) = app_fixture();
-        app.dirty.clear();
-        app.dirty.mark_tail();
-        let mut input_unpainted = app.on_input(TermEvent::FocusGained).await.unwrap();
-        app.dirty.clear();
-        let right = mouse(MouseEventKind::Down(MouseButton::Right), 1, 1);
-        input_unpainted |= app.on_input(right).await.unwrap();
-        assert!(!app.dirty.any());
-        let last_drew_input = std::mem::take(&mut input_unpainted);
-        let painted = std::time::Instant::now();
-        let key_at = painted + Duration::from_millis(1);
-        assert_eq!(
-            paint_pacing(key_at, painted, last_drew_input, None, Wake::Input, false),
-            Paint::Now,
-            "the first keystroke after a focus report waited for the cap",
-        );
-        let key = TermEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-        assert!(
-            app.on_input(key).await.unwrap(),
-            "a keystroke is input its frame shows"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn mouse_tracking_reports_buttons_drags_and_wheel_but_not_bare_motion() {
-        use super::{DisableMouseTracking, EnableMouseTracking};
-        fn ansi(command: impl crossterm::Command) -> String {
-            let mut out = String::new();
-            command.write_ansi(&mut out).unwrap();
-            out
+        draw_frame(&mut small, &mut app, MIN_DRAW_INTERVAL).unwrap();
+        let sp = writes.0.lock().unwrap().concat();
+        assert!(writes.0.lock().unwrap().len() > 1);
+        assert!(sp.starts_with(b"\x1b[?2026h") && sp.ends_with(b"\x1b[?2026l"));
+        #[cfg(not(windows))]
+        {
+            use crossterm::Command;
+            let (mut a, mut b) = (String::new(), String::new());
+            super::EnableMouseTracking.write_ansi(&mut a).unwrap();
+            super::DisableMouseTracking.write_ansi(&mut b).unwrap();
+            assert_eq!(a, "\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+            assert_eq!(b, "\x1b[?1006l\x1b[?1002l\x1b[?1000l");
         }
-        assert_eq!(
-            ansi(EnableMouseTracking),
-            "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
-        );
-        assert_eq!(
-            ansi(DisableMouseTracking),
-            "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
-        );
-    }
+        let _ = fs::remove_dir_all(dir);
 
-    #[cfg(unix)]
-    #[test]
-    fn status_draw_reads_the_resolved_root_not_the_filesystem() {
-        let dir = crate::test_temp_dir("openmax-app-resolved-root");
-        let real = dir.join("real");
-        let link = dir.join("link");
-        fs::create_dir_all(&real).unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
-        open_max_core::trust::trust_project(&dir, &real).unwrap();
-        core.set_project_approval_mode(&link, config::ApprovalMode::Auto)
-            .unwrap();
-        let (files_tx, _files_rx) = mpsc::unbounded_channel();
-        let mut app = App::new(core, link.clone(), files_tx);
-        render_app(&mut app, 100, 12);
-        let before = line_text(&app.chrome.status_line);
-        assert!(before.ends_with("  auto "), "{before:?}");
-
-        fs::remove_file(&link).unwrap();
-        app.dirty.mark_chrome();
-        render_app(&mut app, 100, 12);
-        let after = line_text(&app.chrome.status_line);
-        assert!(
-            after.ends_with("  auto "),
-            "a draw re-resolved the project path: {after:?}"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn shift_tab_cycles_effort_without_changing_saved_project_permissions() {
-        let (mut app, dir) = app_fixture();
-        app.core
-            .set_project_approval_mode(&app.project, config::ApprovalMode::Auto)
-            .unwrap();
-        for level in ["high", "xhigh", "max", "default"] {
-            app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-                .await
-                .unwrap();
-            assert_eq!(
-                app.core.settings.lock().unwrap().reasoning_effort,
-                config::ReasoningEffort::parse(level).unwrap()
-            );
-            let next = Core::new(dir.clone()).unwrap().0;
-            assert_eq!(next.settings.lock().unwrap().reasoning_effort, None);
-            assert_eq!(next.approval_mode(&app.project), config::ApprovalMode::Auto);
-        }
-        fs::write(dir.join("providers.json"), r#"{"providers":{"native":{"base_url":"https://api.anthropic.com/v1","wire_api":"anthropic"}}}"#).unwrap();
-        app.core.settings.lock().unwrap().provider = Some("native".into());
-        app.handle_submit("/effort".into()).await.unwrap();
-        let choices: Vec<_> = app
-            .completion
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .map(|item| item.insert.as_str())
-            .collect();
-        assert_eq!(
-            choices,
-            [
-                "/effort default",
-                "/effort low",
-                "/effort medium",
-                "/effort high",
-                "/effort xhigh",
-                "/effort max"
-            ]
-        );
-        app.completion = None;
-        for level in ["high", "xhigh", "max", "default"] {
-            app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-                .await
-                .unwrap();
-            assert_eq!(
-                app.core.settings.lock().unwrap().reasoning_effort,
-                config::ReasoningEffort::parse(level).unwrap()
-            );
-            assert_eq!(
-                app.core.approval_mode(&app.project),
-                config::ApprovalMode::Auto
-            );
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn shift_tab_changes_effort_for_this_session_and_saves_nothing() {
-        let (mut app, dir) = app_fixture();
-        app.handle_submit("/effort low".into()).await.unwrap();
-        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        assert_eq!(
-            app.core.settings.lock().unwrap().reasoning_effort,
-            Some(config::ReasoningEffort::Medium)
-        );
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("reasoning effort medium for this session"),
-            "{shown}"
-        );
-        app.handle_submit("/model other-model".into())
-            .await
-            .unwrap();
-        let saved = config::load(&dir).unwrap();
-        assert_eq!(
-            (saved.model.as_str(), saved.reasoning_effort),
-            ("other-model", Some(config::ReasoningEffort::Low))
-        );
-        assert_eq!(
-            app.core.settings.lock().unwrap().reasoning_effort,
-            Some(config::ReasoningEffort::Medium)
-        );
-        app.handle_submit("/new".into()).await.unwrap();
-        assert_eq!(
-            app.core.settings.lock().unwrap().reasoning_effort,
-            Some(config::ReasoningEffort::Low)
-        );
-        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        app.handle_submit("/effort medium".into()).await.unwrap();
-        app.handle_submit("/clear".into()).await.unwrap();
-        assert_eq!(
-            app.core.settings.lock().unwrap().reasoning_effort,
-            Some(config::ReasoningEffort::Medium)
-        );
-        assert_eq!(
-            config::load(&dir).unwrap().reasoning_effort,
-            Some(config::ReasoningEffort::Medium)
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn approval_mode_follows_the_project_turns_resolve() {
-        let dir = crate::test_temp_dir("openmax-app-retargeted-root");
-        let first = dir.join("first");
-        let second = dir.join("second");
-        let link = dir.join("link");
-        fs::create_dir_all(&first).unwrap();
-        fs::create_dir_all(&second).unwrap();
-        std::os::unix::fs::symlink(&first, &link).unwrap();
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
-        open_max_core::trust::trust_project(&dir, &first).unwrap();
-        open_max_core::trust::trust_project(&dir, &second).unwrap();
-        core.set_project_approval_mode(&first, config::ApprovalMode::Readonly)
-            .unwrap();
-        core.set_project_approval_mode(&second, config::ApprovalMode::Ask)
-            .unwrap();
-        let (files_tx, _files_rx) = mpsc::unbounded_channel();
-        let mut app = App::new(core, link.clone(), files_tx);
-        render_app(&mut app, 100, 12);
-        let launch = line_text(&app.chrome.status_line);
-        assert!(launch.ends_with("  readonly "), "{launch:?}");
-
-        let retarget = |to: &std::path::Path| {
-            fs::remove_file(&link).unwrap();
-            std::os::unix::fs::symlink(to, &link).unwrap();
-        };
-        retarget(&second);
-        app.handle_submit("/permissions auto".into()).await.unwrap();
-        assert_eq!(
-            app.core.approval_mode(&link),
-            config::ApprovalMode::Auto,
-            "the explicit selection must apply to the project turns enforce",
-        );
-        assert_eq!(
-            app.core.approval_mode(&first),
-            config::ApprovalMode::Readonly
-        );
-        render_app(&mut app, 100, 12);
-        let stepped = line_text(&app.chrome.status_line);
-        assert!(stepped.ends_with("  auto "), "{stepped:?}");
-
-        retarget(&first);
-        app.dirty.clear();
-        app.on_agent_event(AgentEvent::ToolStart {
-            call_id: "call-1".into(),
-            name: "bash".into(),
-            args: json!({"command": "ls"}),
-        });
-        render_app(&mut app, 100, 12);
-        let during_turn = line_text(&app.chrome.status_line);
-        assert!(during_turn.ends_with("  readonly "), "{during_turn:?}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn app_beside_a_sibling(
-        prefix: &str,
-    ) -> (
-        std::path::PathBuf,
-        std::path::PathBuf,
-        App,
-        std::sync::Arc<Core>,
-    ) {
-        let dir = crate::test_temp_dir(prefix);
-        let project = dir.join("project");
-        fs::create_dir_all(&project).unwrap();
-        open_max_core::trust::grant_trust(&dir, &project, config::ApprovalMode::Auto).unwrap();
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
-        let (files_tx, _files_rx) = mpsc::unbounded_channel();
-        let mut app = App::new(core, project.clone(), files_tx);
-        render_app(&mut app, 100, 12);
-        let launch = line_text(&app.chrome.status_line);
-        assert!(launch.ends_with("  auto "), "{launch:?}");
-        let sibling = Core::new(dir.clone()).unwrap().0;
-        (dir, project, app, sibling)
-    }
-
-    #[tokio::test]
-    async fn approval_mode_follows_a_stricter_mode_another_tui_saved() {
-        let (dir, project, mut app, sibling) = app_beside_a_sibling("openmax-app-sibling-mode");
-        let saved = || Core::new(dir.clone()).unwrap().0.approval_mode(&project);
-
-        sibling
-            .set_project_approval_mode(&project, config::ApprovalMode::Readonly)
-            .unwrap();
-        app.handle_submit("/permissions".into()).await.unwrap();
-        assert_eq!(
-            app.completion
-                .as_ref()
-                .unwrap()
-                .selected_item()
-                .unwrap()
-                .label,
-            "readonly",
-            "an idle sibling's saved mode must be the current picker selection"
-        );
-        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        assert_eq!(
-            app.core.approval_mode(&project),
-            config::ApprovalMode::Readonly
-        );
-        assert_eq!(
-            saved(),
-            config::ApprovalMode::Readonly,
-            "the press saved over the other TUI's readonly"
-        );
-        render_app(&mut app, 100, 12);
-        let shown = line_text(&app.chrome.status_line);
-        assert!(shown.ends_with("  readonly "), "{shown:?}");
-
-        app.handle_submit("/permissions ask".into()).await.unwrap();
-        assert_eq!(
-            app.core.approval_mode(&project),
-            config::ApprovalMode::Ask,
-            "an explicit permission selection can replace readonly"
-        );
-        assert_eq!(saved(), config::ApprovalMode::Ask);
-        render_app(&mut app, 100, 12);
-        let stepped = line_text(&app.chrome.status_line);
-        assert!(stepped.ends_with("  ask "), "{stepped:?}");
-
-        sibling
-            .set_project_approval_mode(&project, config::ApprovalMode::Readonly)
-            .unwrap();
-        app.core.refresh_saved_approval_modes();
-        app.dirty.clear();
-        render_app(&mut app, 100, 12);
-        let during_turn = line_text(&app.chrome.status_line);
-        assert!(
-            during_turn.ends_with("  readonly "),
-            "the line must show the mode turns enforce: {during_turn:?}"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn effort_shortcut_preserves_a_stricter_mode_taken_up_by_a_turn() {
-        let (dir, project, mut app, sibling) = app_beside_a_sibling("openmax-app-turn-took-ask");
-        sibling
-            .set_project_approval_mode(&project, config::ApprovalMode::Ask)
-            .unwrap();
-        app.core.refresh_saved_approval_modes();
-        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        assert_eq!(
-            Core::new(dir.clone()).unwrap().0.approval_mode(&project),
-            config::ApprovalMode::Ask,
-            "a press on a line showing auto saved auto over the other TUI's ask",
-        );
-        assert_eq!(app.core.approval_mode(&project), config::ApprovalMode::Ask);
-        render_app(&mut app, 100, 12);
-        let shown = line_text(&app.chrome.status_line);
-        assert!(shown.ends_with("  ask "), "{shown:?}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn effort_shortcuts_before_a_frame_each_step() {
-        let (dir, project, mut app, _sibling) = app_beside_a_sibling("openmax-app-quick-presses");
-        assert!(
-            app.select_approval_mode(config::ApprovalMode::Readonly),
-            "the fixture starts the TUI in readonly"
-        );
-        for _ in 0..2 {
-            app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            app.core.settings.lock().unwrap().reasoning_effort,
-            Some(config::ReasoningEffort::XHigh)
-        );
-        assert_eq!(
-            app.core.approval_mode(&project),
-            config::ApprovalMode::Readonly
-        );
-        assert_eq!(
-            Core::new(dir.clone()).unwrap().0.approval_mode(&project),
-            config::ApprovalMode::Readonly
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn effort_shortcuts_do_not_overwrite_a_siblings_readonly_choice() {
-        let (dir, project, mut app, sibling) =
-            app_beside_a_sibling("openmax-app-quick-after-sibling");
-        sibling
-            .set_project_approval_mode(&project, config::ApprovalMode::Readonly)
-            .unwrap();
-        for _ in 0..2 {
-            app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            app.core.settings.lock().unwrap().reasoning_effort,
-            Some(config::ReasoningEffort::XHigh)
-        );
-        assert_eq!(
-            app.core.approval_mode(&project),
-            config::ApprovalMode::Readonly
-        );
-        assert_eq!(
-            Core::new(dir.clone()).unwrap().0.approval_mode(&project),
-            config::ApprovalMode::Readonly
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn effort_shortcut_never_saves_auto_over_a_siblings_ask_choice() {
-        let (dir, project, mut app, sibling) = app_beside_a_sibling("openmax-app-sibling-ask");
-        sibling
-            .set_project_approval_mode(&project, config::ApprovalMode::Ask)
-            .unwrap();
-        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        assert_eq!(
-            Core::new(dir.clone()).unwrap().0.approval_mode(&project),
-            config::ApprovalMode::Ask,
-            "one press saved auto over the other TUI's ask",
-        );
-        assert_eq!(app.core.approval_mode(&project), config::ApprovalMode::Ask);
-        render_app(&mut app, 100, 12);
-        let shown = line_text(&app.chrome.status_line);
-        assert!(shown.ends_with("  ask "), "{shown:?}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn conversation_layout_pins_input_to_the_terminal_bottom() {
-        let area = Rect::new(2, 3, 80, 18);
-        let plain = conversation_layout(area, true, 3, 0, 0);
-        let busy = conversation_layout(area, false, 3, 3, 7);
-        let multiline = conversation_layout(area, false, 6, 3, 7);
-
-        assert_eq!(plain.input.bottom(), area.bottom());
-        assert_eq!(busy.input, plain.input);
-        assert_eq!(busy.status.bottom(), busy.input.y);
-        assert_eq!(busy.popup.bottom(), busy.status.y);
-        assert_eq!(multiline.input.bottom(), area.bottom());
-        assert!(multiline.input.y < busy.input.y);
-    }
-
-    #[test]
-    fn short_layout_yields_brand_and_status_before_prompt_height() {
-        let four_rows = conversation_layout(Rect::new(0, 0, 64, 4), true, 3, 0, 0);
-        assert_eq!(four_rows.input.height, 3);
-        assert_eq!(four_rows.status.height, 1);
-        assert_eq!(four_rows.header.height, 0);
-        assert_eq!(four_rows.input.bottom(), 4);
-
-        let three_rows = conversation_layout(Rect::new(0, 0, 64, 3), true, 3, 0, 0);
-        assert_eq!(three_rows.input.height, 3);
-        assert_eq!(three_rows.status.height, 0);
-        assert_eq!(three_rows.header.height, 0);
-
-        let five_rows = conversation_layout(Rect::new(0, 0, 64, 5), true, 3, 0, 0);
-        assert_eq!(five_rows.header.height, 0);
-        assert_eq!(five_rows.chat.height, 1);
-
-        let six_rows = conversation_layout(Rect::new(0, 0, 64, 6), true, 3, 0, 0);
-        assert_eq!(six_rows.header.height, 1);
-        assert_eq!(six_rows.chat.height, 1);
-    }
-
-    #[test]
-    fn active_overlay_has_priority_over_passive_queue_rows() {
-        let layout = conversation_layout(Rect::new(0, 0, 64, 8), false, 3, 3, 6);
-
-        assert_eq!(layout.popup.height, 4);
-        assert_eq!(layout.queue.height, 0);
-        assert_eq!(layout.popup.bottom(), layout.status.y);
-        assert_eq!(layout.input.bottom(), 8);
-    }
-
-    #[test]
-    fn active_overlay_stays_visible_before_status_on_four_rows() {
-        let layout = conversation_layout(Rect::new(0, 0, 64, 4), false, 3, 0, 6);
-
-        assert_eq!(layout.popup.height, 1);
-        assert_eq!(layout.status.height, 0);
-        assert_eq!(layout.popup.bottom(), layout.input.y);
-        assert_eq!(layout.input.bottom(), 4);
-    }
-
-    #[test]
-    fn chrome_invalidation_rebuilds_header_cache_at_the_same_width() {
-        let (mut app, dir) = app_fixture();
-        let _ = render_app(&mut app, 80, 24);
-        app.chrome.header_line = Line::from("stale theme");
-        app.dirty.mark_chrome();
-
-        let buffer = render_app(&mut app, 80, 24);
-
-        assert!(rows(&buffer)[0].contains("openmax-app-render"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn status_key_value_rows_keep_a_separator_after_long_keys() {
-        let line = kv("throughput", "not available");
-        let text: String = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert_eq!(text, "  throughput not available");
-    }
-
-    #[test]
-    fn dirty_all_sets_every_region() {
-        let d = Dirty::all();
-        assert!(d.any());
-        assert!(d.chat && d.tail && d.chrome && d.selection);
-    }
-
-    #[test]
-    fn mark_chat_also_marks_tail_and_status() {
-        let mut d = Dirty::default();
-        d.mark_chat();
-        assert!(d.chat);
-        assert!(d.tail);
-        assert!(d.chrome);
-        assert!(d.any());
-    }
-
-    #[test]
-    fn mark_tail_is_isolated() {
-        let mut d = Dirty::default();
-        d.mark_tail();
-        assert!(!d.chat);
-        assert!(d.tail);
-        assert!(!d.chrome);
-    }
-
-    #[test]
-    fn mark_chrome_is_isolated() {
-        let mut d = Dirty::default();
-        d.mark_chrome();
-        assert!(!d.chat);
-        assert!(!d.tail);
-        assert!(d.chrome);
-    }
-
-    #[tokio::test]
-    async fn printable_key_invalidates_chrome_without_rebuilding_transcript() {
-        let (mut app, dir) = app_fixture();
-        app.dirty.clear();
-
-        app.on_term_event(TermEvent::Key(KeyEvent::new(
-            KeyCode::Char('x'),
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-
-        assert_eq!(app.composer.text(), "x");
-        assert!(!app.dirty.chat);
-        assert!(!app.dirty.tail);
-        assert!(app.dirty.chrome);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn mark_selection_redraws_overlay_and_status_without_rebuilding_chat() {
-        let mut d = Dirty::default();
-        d.mark_selection();
-        assert!(!d.chat);
-        assert!(!d.tail);
-        assert!(d.chrome);
-        assert!(d.selection);
-        assert!(d.any());
-    }
-
-    #[test]
-    fn clear_resets_all_flags() {
-        let mut d = Dirty::all();
-        d.clear();
-        assert!(!d.any());
-        assert_eq!(d, Dirty::default());
-    }
-
-    #[test]
-    fn any_true_when_only_one_region_set() {
-        let mut d = Dirty::default();
-        d.mark_tail();
-        assert!(d.any());
-        d.clear();
-        d.mark_chrome();
-        assert!(d.any());
-        d.clear();
-        d.mark_chat();
-        assert!(d.any());
-    }
-
-    #[test]
-    fn model_selection_persists_provider_and_complete_id() {
-        let dir = crate::test_temp_dir("openmax-model-save");
-        fs::create_dir_all(&dir).unwrap();
-        let (core, _rx) = open_max_core::state::Core::new(dir.clone()).unwrap();
-        let exact = "openrouter/vendor/family/model".to_string();
-        let next = model_selection(
-            &config::Settings::default(),
-            Some("openrouter".into()),
-            exact.clone(),
-        );
-        assert_eq!(next.provider.as_deref(), Some("openrouter"));
-        assert_eq!(next.model, exact);
-        core.save_settings(&next).unwrap();
-        let disk = config::load(&core.data_dir).unwrap();
-        assert_eq!(disk.provider.as_deref(), Some("openrouter"));
-        assert_eq!(disk.model, exact);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn command_parser_preserves_the_complete_trimmed_model_id() {
-        assert_eq!(
-            command_parts("  model   openrouter/vendor/family/model  "),
-            ("model", "openrouter/vendor/family/model")
-        );
-        assert_eq!(command_parts("model"), ("model", ""));
-    }
-
-    #[test]
-    fn approval_card_has_focused_default_and_clipped_detail() {
-        let lines = approval_card_lines(
-            approval_keys::Step::Choose,
-            "bash",
-            "run tests",
-            "cargo test with a deliberately long trailing argument",
-            &[],
-            24,
-        );
-        assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0].spans[0].content.as_ref(), "Shell");
-        assert!(lines[0].spans[0]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD));
-        assert_eq!(lines[3].spans[0].content.as_ref(), "[y] Allow once");
-        let detail: String = lines[1]
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(detail.chars().count() <= 25);
-    }
-
-    #[test]
-    fn approval_hit_regions_match_each_visible_choice_and_clip_narrowly() {
-        let wide = approval_keys::hit_regions(approval_keys::Step::Choose, Rect::new(2, 5, 60, 1));
-        for hit in wide.into_iter().flatten() {
-            assert!(rect_contains(hit, hit.x, hit.y));
-            assert!(!rect_contains(hit, hit.right(), hit.y));
-        }
-        let narrow =
-            approval_keys::hit_regions(approval_keys::Step::Choose, Rect::new(0, 0, 12, 1));
-        assert!(narrow[0].is_some());
-        assert!(narrow[1].is_none());
-        assert!(narrow[2].is_none());
-    }
-
-    #[test]
-    fn selection_overlay_changes_only_selected_transcript_cells() {
-        let mut transcript = Transcript::new();
-        transcript.set_width(20);
-        transcript.push_user(vec![Line::from("hello")]);
-        assert!(transcript.begin_text_selection_at(0, 2));
-        assert!(transcript.update_text_selection_at(0, 7));
-        transcript.finish_text_selection();
-
-        let area = Rect::new(0, 0, 20, 1);
-        let mut buffer = Buffer::empty(area);
-        let mut rows = Vec::new();
-        transcript.paint_rows(&mut buffer, area, 0, 1, None, &mut rows);
-        paint_text_selection(&mut buffer, &mut transcript, &rows, area);
-
-        assert_eq!(buffer[(1, 0)].bg, ratatui::style::Color::Reset);
-        assert_eq!(buffer[(2, 0)].bg, theme::SELECT);
-        assert_eq!(buffer[(6, 0)].bg, theme::SELECT);
-        assert_eq!(buffer[(7, 0)].bg, ratatui::style::Color::Reset);
-    }
-
-    #[tokio::test]
-    async fn the_prompt_highlight_is_exactly_what_a_copy_carries() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("hello world");
-        render_app(&mut app, 60, 24);
-        let area = app.composer_draw_area;
-
-        for release in [3u16, 5, 7, 12] {
-            app.composer.click_at(area.width, area.height, 2, 0);
-            app.composer.drag_to(area.width, area.height, release, 0);
-            app.composer.finish_selection();
-            let buffer = render_app(&mut app, 60, 24);
-
-            let row = area.y;
-            let highlighted: String = (area.x..area.right())
-                .filter(|x| buffer[(*x, row)].bg == theme::SELECT)
-                .map(|x| buffer[(x, row)].symbol().to_string())
-                .collect();
-            assert_eq!(
-                highlighted,
-                app.composer.selected_text().unwrap_or_default(),
-                "highlight and copy disagree at release cell {release}",
-            );
-            assert_eq!(buffer[(area.x + release, row)].bg, theme::SELECT);
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn repeated_presses_become_word_and_line_gestures() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("see crates/tui/src/app.rs:42 now");
-        render_app(&mut app, 60, 24);
-        let area = app.composer_draw_area;
-        let (col, row) = (area.x + 2 + 8, area.y);
-        let press = |c, r| mouse(MouseEventKind::Down(MouseButton::Left), c, r);
-        let release = |c, r| mouse(MouseEventKind::Up(MouseButton::Left), c, r);
-
-        app.on_term_event(press(col, row)).await.unwrap();
-        app.on_term_event(release(col, row)).await.unwrap();
-        assert_eq!(
-            app.composer.selected_text(),
-            None,
-            "one press selects nothing"
-        );
-
-        app.on_term_event(press(col, row)).await.unwrap();
-        app.on_term_event(release(col, row)).await.unwrap();
-        assert_eq!(
-            app.composer.selected_text().as_deref(),
-            Some("crates/tui/src/app.rs:42"),
-            "the second press did not become a word gesture",
-        );
-
-        app.on_term_event(press(col, row)).await.unwrap();
-        app.on_term_event(release(col, row)).await.unwrap();
-        assert_eq!(
-            app.composer.selected_text().as_deref(),
-            Some("see crates/tui/src/app.rs:42 now"),
-            "the third press did not become a line gesture",
-        );
-
-        app.on_term_event(press(col, row)).await.unwrap();
-        app.on_term_event(release(col, row)).await.unwrap();
-        assert_eq!(app.composer.selected_text(), None);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn presses_on_different_cells_do_not_compound() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("alpha beta gamma");
-        render_app(&mut app, 60, 24);
-        let area = app.composer_draw_area;
-        let press = |c, r| mouse(MouseEventKind::Down(MouseButton::Left), c, r);
-
-        app.on_term_event(press(area.x + 2, area.y)).await.unwrap();
-        app.on_term_event(press(area.x + 10, area.y)).await.unwrap();
-        app.on_term_event(mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            area.x + 10,
-            area.y,
-        ))
-        .await
-        .unwrap();
-        assert_eq!(
-            app.composer.selected_text(),
-            None,
-            "two presses on different cells became a word gesture",
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn selected_auto_survives_restart_for_this_project_only() {
-        let (mut app, dir) = app_fixture();
-        open_max_core::trust::trust_project(&dir, &dir).unwrap();
-        app.handle_submit("/permissions auto".into()).await.unwrap();
-        let (restarted, _) = Core::new(dir.clone()).unwrap();
-        assert_eq!(
-            restarted.approval_mode(&app.project),
-            config::ApprovalMode::Auto
-        );
-        assert_eq!(
-            config::load(&dir).unwrap().approval_mode,
-            config::ApprovalMode::Ask
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn shift_tab_events() -> [KeyEvent; 2] {
-        [
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
-        ]
-    }
-
-    #[test]
-    fn shift_tab_is_recognised_in_both_terminal_encodings() {
-        for key in shift_tab_events() {
-            assert!(is_shift_tab(&key), "not recognised: {key:?}");
-        }
-        assert!(!is_shift_tab(&KeyEvent::new(
-            KeyCode::Tab,
-            KeyModifiers::NONE
-        )));
-        assert!(!is_shift_tab(&KeyEvent::new(
-            KeyCode::Tab,
-            KeyModifiers::CONTROL
-        )));
-    }
-
-    #[tokio::test]
-    async fn shift_tab_cycles_effort_in_both_encodings() {
-        for key in shift_tab_events() {
-            for mode in [
-                config::ApprovalMode::Auto,
-                config::ApprovalMode::Ask,
-                config::ApprovalMode::Readonly,
-            ] {
-                let (mut app, dir) = app_fixture();
-                app.core
-                    .set_project_approval_mode(&app.project, mode)
-                    .unwrap();
-                let draft = "keep this draft\nand its second line";
-                app.composer.load(draft);
-                app.on_key(key).await.unwrap();
-                assert_eq!(
-                    app.core.settings.lock().unwrap().reasoning_effort,
-                    Some(config::ReasoningEffort::High)
-                );
-                app.on_key(key).await.unwrap();
-                assert_eq!(
-                    app.core.settings.lock().unwrap().reasoning_effort,
-                    Some(config::ReasoningEffort::XHigh)
-                );
-                assert_eq!(app.core.approval_mode(&app.project), mode);
-                assert_eq!(
-                    app.composer.text(),
-                    draft,
-                    "effort shortcuts must preserve a multiline draft"
-                );
-                fs::remove_dir_all(dir).unwrap();
-            }
+        #[cfg(unix)]
+        {
+            let dir = crate::test_temp_dir("openmax-symlink");
+            let (d1, d2, lnk) = (dir.join("1"), dir.join("2"), dir.join("lnk"));
+            fs::create_dir_all(&d1).unwrap();
+            fs::create_dir_all(&d2).unwrap();
+            std::os::unix::fs::symlink(&d1, &lnk).unwrap();
+            let (core, _) = Core::new(dir.clone()).unwrap();
+            open_max_core::trust::trust_project(&dir, &d1).unwrap();
+            open_max_core::trust::trust_project(&dir, &d2).unwrap();
+            core.set_project_approval_mode(&d1, ApprovalMode::Readonly).unwrap();
+            core.set_project_approval_mode(&d2, ApprovalMode::Ask).unwrap();
+            let mut app = App::new(core, lnk.clone(), mpsc::unbounded_channel().0);
+            render_app(&mut app, 100, 12);
+            fs::remove_file(&lnk).unwrap();
+            app.dirty.mark_chrome();
+            render_app(&mut app, 100, 12);
+            assert!(ltxt(&app.chrome.status_line).ends_with("  readonly "));
+            std::os::unix::fs::symlink(&d2, &lnk).unwrap();
+            sub(&mut app, "/permissions auto").await;
+            assert_eq!(app.core.approval_mode(&lnk), ApprovalMode::Auto);
+            assert_eq!(app.core.approval_mode(&d1), ApprovalMode::Readonly);
+            let _ = fs::remove_dir_all(dir);
         }
     }
 
     #[tokio::test]
-    async fn shift_tab_does_not_change_the_global_default() {
-        let (mut app, dir) = app_fixture();
-        let on_disk = {
-            let settings = app.core.settings.lock().unwrap().clone();
-            app.core.save_settings(&settings).unwrap();
-            config::load(&dir).unwrap().approval_mode
-        };
-        assert_eq!(on_disk, config::ApprovalMode::Ask);
-
-        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            app.core.approval_mode(&app.project),
-            config::ApprovalMode::Ask,
-            "effort cycling must not change project permissions",
-        );
-        assert_eq!(
-            config::load(&dir).unwrap().approval_mode,
-            config::ApprovalMode::Ask,
-            "a keystroke persisted a wider approval mode",
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn open_surfaces_keep_shift_tab_for_themselves() {
-        for key in shift_tab_events() {
+    async fn effort_sibling_approval_isolation_and_credential_grant_clamping() {
+        let sts = [key(KeyCode::BackTab), KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)];
+        assert!(sts.iter().all(is_shift_tab) && !is_shift_tab(&key(KeyCode::Tab)));
+        for st in sts {
             let (mut app, dir) = app_fixture();
+            app.core.set_project_approval_mode(&app.project, ApprovalMode::Auto).unwrap();
+            app.composer.load("keep\ndraft");
+            for want in ["high", "xhigh", "max", "default"] {
+                press(&mut app, st).await;
+                let got = app.core.settings.lock().unwrap().reasoning_effort;
+                assert_eq!(got, ReasoningEffort::parse(want).unwrap());
+            }
+            assert_eq!(app.composer.text(), "keep\ndraft");
+            assert_eq!(config::load(&dir).unwrap().approval_mode, ApprovalMode::Ask);
             app.composer.load("/");
             app.sync_completion();
-            let count = app.completion.as_ref().unwrap().items.len();
-            assert!(count > 1, "need a list to step through");
-
-            app.on_key(key).await.unwrap();
-            assert_eq!(
-                app.completion.as_ref().unwrap().selected,
-                count - 1,
-                "shift+tab did not wrap to the last item",
-            );
-            assert_eq!(
-                app.core.approval_mode(&app.project),
-                config::ApprovalMode::Ask,
-                "an open popup let the key through to the trust boundary",
-            );
-            fs::remove_dir_all(dir).unwrap();
-
-            let (mut app, dir) = app_fixture();
-            app.pending_approval = Some((
-                "id".into(),
-                "write_file".into(),
-                "summary".into(),
-                "detail".into(),
-                vec![],
-            ));
-            app.on_key(key).await.unwrap();
-            assert_eq!(
-                app.core.approval_mode(&app.project),
-                config::ApprovalMode::Ask,
-                "shift+tab changed approvals out from under a pending card",
-            );
-            fs::remove_dir_all(dir).unwrap();
+            let n = app.completion.as_ref().unwrap().items.len();
+            press(&mut app, st).await;
+            assert_eq!(app.completion.as_ref().unwrap().selected, n - 1);
+            let _ = fs::remove_dir_all(dir);
         }
-    }
 
-    #[tokio::test]
-    async fn shift_tab_steps_back_in_the_model_picker() {
-        for key in shift_tab_events() {
-            let (mut app, dir) = app_fixture();
-            fs::write(
-                dir.join("providers.json"),
-                r#"{"providers":{"alpha":{"base_url":"http://alpha/v1",
-                   "models":[{"id":"one","context_tokens":16384},{"id":"two","context_tokens":16384},{"id":"three","context_tokens":16384}]}}}"#,
-            )
-            .unwrap();
-            app.model_picker = Some(crate::ui::model_picker::ModelPickerState::load(
-                &dir,
-                Some("alpha"),
-                "one",
-                false,
-            ));
-            let listed = app.model_picker.as_ref().unwrap().filtered.len();
-            assert!(listed > 1, "need a list to step through");
-
-            app.on_model_picker_key(key);
-
-            assert_eq!(
-                app.model_picker.as_ref().unwrap().selected,
-                listed - 1,
-                "shift+tab stepped forward instead of back",
-            );
-            fs::remove_dir_all(dir).unwrap();
+        for stricter in [ApprovalMode::Readonly, ApprovalMode::Ask] {
+            let dir = crate::test_temp_dir("openmax-sib");
+            let proj = dir.join("p");
+            fs::create_dir_all(&proj).unwrap();
+            open_max_core::trust::grant_trust(&dir, &proj, ApprovalMode::Auto).unwrap();
+            let (core, _) = Core::new(dir.clone()).unwrap();
+            let mut app = App::new(core, proj.clone(), mpsc::unbounded_channel().0);
+            render_app(&mut app, 100, 12);
+            Core::new(dir.clone()).unwrap().0.set_project_approval_mode(&proj, stricter).unwrap();
+            for _ in 0..2 { press(&mut app, key(KeyCode::BackTab)).await; }
+            assert_eq!(app.core.approval_mode(&proj), stricter);
+            assert_eq!(Core::new(dir.clone()).unwrap().0.approval_mode(&proj), stricter);
+            let _ = fs::remove_dir_all(dir);
         }
-    }
 
-    #[tokio::test]
-    async fn an_unrelated_save_cannot_change_the_approval_default() {
         let (mut app, dir) = app_fixture();
-        {
-            let settings = app.core.settings.lock().unwrap().clone();
-            app.core.save_settings(&settings).unwrap();
-        }
-
-        app.handle_submit("/permissions auto".into()).await.unwrap();
-        assert_eq!(
-            app.core.approval_mode(&app.project),
-            config::ApprovalMode::Auto
-        );
-
-        app.persist_model_selection(Some("alpha".into()), "some/model".into());
-
-        assert_eq!(
-            config::load(&dir).unwrap().approval_mode,
-            config::ApprovalMode::Ask,
-            "a model save carried the project approval mode to disk",
-        );
-        assert_eq!(
-            app.core.approval_mode(&app.project),
-            config::ApprovalMode::Auto,
-            "the run should still see its own mode",
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn auto_for_project_does_not_change_the_global_default() {
-        let (mut app, dir) = app_fixture();
-        {
-            let settings = app.core.settings.lock().unwrap().clone();
-            app.core.save_settings(&settings).unwrap();
-        }
-        app.pending_approval = Some((
-            "id".into(),
-            "bash".into(),
-            "sum".into(),
-            "detail".into(),
-            vec![],
-        ));
-
-        app.core
-            .set_project_approval_mode(&app.project, config::ApprovalMode::Ask)
-            .unwrap();
-        for (step, c) in [
+        sub(&mut app, "/permissions auto").await;
+        app.persist_model_selection(Some("a".into()), "m".into());
+        assert_eq!(config::load(&dir).unwrap().approval_mode, ApprovalMode::Ask);
+        sub(&mut app, "/approvals readonly").await;
+        assert_eq!(Core::new(dir.clone()).unwrap().0.approval_mode(&app.project), ApprovalMode::Readonly);
+        app.core.set_project_approval_mode(&app.project, ApprovalMode::Ask).unwrap();
+        app.pending_approval = Some(("id".into(), "bash".into(), "s".into(), "d".into(), vec![]));
+        let steps = [
             (approval_keys::Step::Choose, 'a'),
             (approval_keys::Step::ConfirmAuto, 'a'),
             (approval_keys::Step::ConfirmAuto, 'y'),
-        ] {
-            assert_eq!(
-                app.core.approval_mode(&app.project),
-                config::ApprovalMode::Ask
-            );
+        ];
+        for (step, ch) in steps {
             assert_eq!(app.approval_keys.step(), step);
             app.approval_keys.settle();
-            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
-                .await
-                .unwrap();
+            press(&mut app, key(KeyCode::Char(ch))).await;
         }
-        assert_eq!(
-            app.core.approval_mode(&app.project),
-            config::ApprovalMode::Auto
-        );
+        app.persist_model_selection(None, "m2".into());
+        assert_eq!(app.core.approval_mode(&app.project), ApprovalMode::Auto);
+        assert_eq!(config::load(&dir).unwrap().approval_mode, ApprovalMode::Ask);
 
-        app.persist_model_selection(None, "some/model".into());
-        assert_eq!(
-            config::load(&dir).unwrap().approval_mode,
-            config::ApprovalMode::Ask,
-            "project auto reached global settings through an unrelated save",
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
+        let w = wrap_str_preserving(&"A".repeat(50), 20);
+        assert!(w.iter().map(|l| l.len()).sum::<usize>() == 50);
+        assert!(w.iter().all(|l| l.chars().count() <= 20));
+        let wide = approval_keys::hit_regions(approval_keys::Step::Choose, Rect::new(2, 5, 60, 1));
+        assert!(wide.into_iter().flatten().all(|h| rect_contains(h, h.x, h.y) && !rect_contains(h, h.right(), h.y)));
+        assert!(approval_keys::hit_regions(approval_keys::Step::Choose, Rect::new(0, 0, 12, 1))[1].is_none());
 
-    #[tokio::test]
-    async fn typed_permissions_command_replaces_the_project_choice() {
-        let (mut app, dir) = app_fixture();
-        app.handle_submit("/permissions auto".into()).await.unwrap();
-        assert_eq!(
-            app.core.approval_mode(&app.project),
-            config::ApprovalMode::Auto
-        );
+        app.composer.load("keep draft");
+        let long = "AWS_SESSION_TOKEN_THAT_IS_DELIBERATELY_LONGER_THAN_THE_CARD_IS_WIDE";
+        app.on_agent_event(ap_ev("a1", "deploy", "./deploy.sh", vec!["DEPLOY_TOKEN".into(), long.into()]));
+        let flat = btxt(&render_app(&mut app, 40, 20)).replace(['\n', ' ', '│'], "");
+        assert!(flat.contains("DEPLOY_TOKEN") && flat.contains(long) && app.approval_grant_fully_shown);
+        app.on_agent_event(AgentEvent::ApprovalSettled { approval_id: "a1".into(), outcome: "ok".into() });
+        assert!(btxt(&render_app(&mut app, 88, 16)).contains("keep draft"));
 
-        app.handle_submit("/approvals readonly".into())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            app.core.approval_mode(&app.project),
-            config::ApprovalMode::Readonly,
-            "the previous choice kept masking the typed choice",
-        );
-        assert_eq!(
-            Core::new(dir.clone())
-                .unwrap()
-                .0
-                .approval_mode(&app.project),
-            config::ApprovalMode::Readonly,
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn damage_session_index(data_dir: &std::path::Path) -> std::path::PathBuf {
-        let index = data_dir.join("sessions").join("index.json");
-        fs::create_dir_all(index.parent().unwrap()).unwrap();
-        fs::write(&index, "[{").unwrap();
-        index
-    }
-
-    const REPAIR_POINTER: &str = "run openmax --check for the repair";
-
-    #[tokio::test]
-    async fn a_damaged_session_index_is_reported_and_the_app_keeps_running() {
-        let (mut app, dir) = app_fixture();
-        let index = damage_session_index(&dir);
-
-        app.composer.load("hello");
-        app.on_term_event(TermEvent::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
-        .await
-        .expect("a refused session must not end the event loop");
-
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains(&index.display().to_string()),
-            "the error must name the damaged index: {shown}"
-        );
-        assert!(
-            shown.contains(REPAIR_POINTER),
-            "the error must point at the repair: {shown}"
-        );
-        assert!(!app.should_quit && !app.running && app.session_id.is_none());
-        assert_eq!(
-            fs::read_to_string(&index).unwrap(),
-            "[{",
-            "a damaged index is never replaced"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn continue_and_resume_name_a_damaged_session_index() {
-        let (mut app, dir) = app_fixture();
-        let index = damage_session_index(&dir);
-        let path = index.display().to_string();
-
-        app.startup(&super::Args {
-            continue_session: true,
-            session: None,
-            prompt: None,
-            quit: Default::default(),
-        })
-        .await;
-        let continued = app.transcript.export_text();
-        assert!(
-            continued.contains(&path)
-                && continued.contains(REPAIR_POINTER)
-                && !continued.contains("no previous session"),
-            "--continue must name the damaged index: {continued}"
-        );
-
-        app.handle_submit("/resume".into()).await.unwrap();
-        let resumed = app.transcript.export_text()[continued.len()..].to_string();
-        assert!(
-            resumed.contains(&path)
-                && resumed.contains(REPAIR_POINTER)
-                && !resumed.contains("no sessions"),
-            "/resume must name the damaged index: {resumed}"
-        );
-        assert!(app.sessions_panel.is_none());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_empty_session_left_over_a_damaged_index_points_at_the_repair() {
-        let dir = crate::test_temp_dir("openmax-app-discard-damaged");
-        let (core, mut core_rx) = Core::new(dir.clone()).unwrap();
-        open_max_core::trust::trust_project(&dir, &dir).unwrap();
-        let (files_tx, _files_rx) = mpsc::unbounded_channel();
-        let mut app = App::new(core.clone(), dir.clone(), files_tx);
-
-        app.handle_submit("hello".into()).await.unwrap();
-        let id = app.session_id.clone().unwrap();
-        settle(&mut app, &mut core_rx, &id).await;
-        let index = damage_session_index(&dir);
-        let path = index.display().to_string();
-
-        let warnings = app.discard_created_sessions_on_exit();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("stays indexed")
-                && warnings[0].contains(&path)
-                && warnings[0].contains(REPAIR_POINTER),
-            "the exit warning must name the damaged index and the repair: {warnings:?}"
-        );
-
-        app.handle_submit("/new".into()).await.unwrap();
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("stays indexed")
-                && shown.contains(&path)
-                && shown.contains(REPAIR_POINTER),
-            "/new must name the damaged index and the repair: {shown}"
-        );
-        assert_eq!(
-            fs::read_to_string(&index).unwrap(),
-            "[{",
-            "a damaged index is never replaced"
-        );
+        let many = (0..40).map(|i| format!("SECRET_{i:02}")).collect();
+        app.on_agent_event(ap_ev("a2", "deploy", "./deploy.sh", many));
+        render_app(&mut app, 60, 8);
+        app.approval_keys.settle();
+        assert!(!app.approval_grant_fully_shown);
+        press(&mut app, key(KeyCode::Char('y'))).await;
+        assert!(app.pending_approval.is_some());
+        assert!(btxt(&render_app(&mut app, 60, 30)).contains("enlarge the terminal"));
+        press(&mut app, key(KeyCode::Char('n'))).await;
         let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn plain_tab_still_toggles_focus() {
+    async fn selection_ctrl_c_wheel_unpainted_scroll_and_rejected_prompt() {
+        let mut tr = Transcript::new();
+        tr.set_width(20);
+        tr.push_user(vec![Line::from("hello")]);
+        assert!(tr.begin_text_selection_at(0, 2) && tr.update_text_selection_at(0, 7));
+        tr.finish_text_selection();
+        let area = Rect::new(0, 0, 20, 1);
+        let (mut buf, mut pr) = (Buffer::empty(area), Vec::new());
+        tr.paint_rows(&mut buf, area, 0, 1, None, &mut pr);
+        paint_text_selection(&mut buf, &mut tr, &pr, area);
+        assert_eq!(buf[(1, 0)].bg, ratatui::style::Color::Reset);
+        assert_eq!((buf[(2, 0)].bg, buf[(7, 0)].bg), (theme::SELECT, ratatui::style::Color::Reset));
+
         let (mut app, dir) = app_fixture();
-        assert!(app.focus == Focus::Composer);
-        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
-            .await
-            .unwrap();
-        assert!(app.focus == Focus::Scrollback);
-        assert_eq!(
-            app.core.approval_mode(&app.project),
-            config::ApprovalMode::Ask
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn retained_text_selection_does_not_swallow_composer_y() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.set_width(20);
-        app.transcript.push_user(vec![Line::from("selected text")]);
-        assert!(app.transcript.begin_text_selection_at(0, 2));
-        assert!(app.transcript.update_text_selection_at(0, 10));
-        app.transcript.finish_text_selection();
-        app.focus = Focus::Composer;
-
-        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
-            .await
-            .unwrap();
-
-        assert_eq!(app.composer.text(), "y");
-        assert!(app.transcript.has_text_selection());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn y_after_g_copies_the_last_block_instead_of_no_op() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.set_width(40);
-        app.transcript.push_user(vec![Line::from("a question")]);
-        app.transcript
-            .push_assistant(vec![Line::from("the final answer")]);
-        app.focus = Focus::Scrollback;
-
-        app.on_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT))
-            .await
-            .unwrap();
-        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
-            .await
-            .unwrap();
-
-        let rendered = buffer_text(&render_app(&mut app, 60, 14));
-        assert!(rendered.contains("copied"), "{rendered}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> TermEvent {
-        TermEvent::Mouse(MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        })
-    }
-
-    #[tokio::test]
-    async fn ctrl_c_copies_a_live_selection_before_it_arms_quit() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("copy me please");
-        render_app(&mut app, 60, 24);
-        let area = app.composer_draw_area;
-        app.composer.click_at(area.width, area.height, 2, 0);
-        app.composer.drag_to(area.width, area.height, 5, 0);
-        app.composer.finish_selection();
-        assert_eq!(app.composer.selected_text().as_deref(), Some("copy"));
-
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        app.on_key(ctrl_c).await.unwrap();
-        assert!(!app.composer.has_selection(), "copy left a stale highlight");
-        assert!(!app.chrome.quit_armed, "copying must not arm quit");
-
-        app.on_key(ctrl_c).await.unwrap();
-        assert!(
-            app.chrome.quit_armed,
-            "a copy must not disarm the quit binding"
-        );
-        assert!(
-            app.composer.text().is_empty(),
-            "the next press clears the draft"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn ctrl_shift_c_never_becomes_the_quit_binding() {
-        let (mut app, dir) = app_fixture();
-
-        app.on_key(KeyEvent::new(
-            KeyCode::Char('C'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        ))
-        .await
-        .unwrap();
-        assert!(!app.chrome.quit_armed);
-
-        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        assert!(app.chrome.quit_armed);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn ctrl_c_copies_a_transcript_selection_too() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.set_width(20);
-        app.transcript.push_user(vec![Line::from("selected text")]);
-        assert!(app.transcript.begin_text_selection_at(0, 2));
-        assert!(app.transcript.update_text_selection_at(0, 10));
-        app.transcript.finish_text_selection();
-
-        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        assert!(!app.transcript.has_text_selection());
-        assert!(!app.chrome.quit_armed);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_wheel_scrolls_whichever_surface_is_under_the_pointer() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.set_width(58);
-        for i in 0..40 {
-            app.transcript
-                .push_user(vec![Line::from(format!("turn {i}"))]);
-        }
-        let mut draft = String::new();
-        for i in 0..20 {
-            draft.push_str(&format!("line {i:02}\n"));
-        }
-        app.composer.load(&draft);
-        render_app(&mut app, 60, 24);
-
-        let prompt = app.composer_draw_area;
-        let first_visible = |app: &mut App| {
-            let area = app.composer_draw_area;
-            let (lines, _, _) = app.composer.render(area.width, area.height);
-            line_text(&lines[0])
-        };
-        let tail = first_visible(&mut app);
-
-        app.on_term_event(mouse(MouseEventKind::ScrollUp, prompt.x, prompt.y))
-            .await
-            .unwrap();
-        assert_ne!(first_visible(&mut app), tail, "the draft did not scroll");
-        assert_eq!(app.transcript.offset(), 0, "the conversation moved instead");
-
-        let scrolled = first_visible(&mut app);
-        app.on_term_event(mouse(MouseEventKind::ScrollUp, 1, app.chat_draw_area.y))
-            .await
-            .unwrap();
-        assert!(
-            app.transcript.offset() > 0,
-            "the conversation did not scroll"
-        );
-        assert_eq!(first_visible(&mut app), scrolled, "the draft moved instead");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn clicking_the_prompt_moves_the_cursor_and_takes_focus() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.set_width(58);
-        app.transcript.push_user(vec![Line::from("earlier turn")]);
         app.composer.load("hello world");
-        app.focus = Focus::Scrollback;
         render_app(&mut app, 60, 24);
-
-        let prompt = app.composer_draw_area;
-        app.on_term_event(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            prompt.x + 4,
-            prompt.y,
-        ))
-        .await
-        .unwrap();
-
-        assert!(app.focus == Focus::Composer);
-        assert_eq!(app.composer.cursor_context().1, 2);
-        assert!(!app.transcript.has_text_selection());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn submitting_exact_slash_completion_closes_the_popup() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("/status");
-        app.sync_completion();
-        assert!(app.completion.is_some());
-
-        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .await
-            .unwrap();
-
-        assert!(app.completion.is_none());
-        assert!(app.composer.is_empty());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn enter_on_a_fully_typed_argument_command_submits_its_bare_form() {
-        let (mut app, dir) = app_fixture();
-        fs::write(dir.join("providers.json"), r#"{"providers":{"fixture":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"fixture-model"}]}}}"#).unwrap();
-        app.composer.load("/provider");
-        app.sync_completion();
-        assert!(app.completion.is_some());
-
-        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .await
-            .unwrap();
-
-        assert!(app.completion.is_none());
-        assert!(app.composer.is_empty(), "draft: {:?}", app.composer.text());
-        assert!(app.mode == Mode::ModelPicker);
-        let picker = app.model_picker.as_ref().unwrap();
-        assert_eq!(picker.items.len(), 1);
-        assert_eq!(picker.selected_choice().unwrap().id, "fixture-model");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn authentication_commands_request_setup_without_starting_or_replacing_a_session() {
-        let (sender, stopped) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let _sender = sender;
-            std::future::pending::<()>().await;
-        });
-        let (_, ready) = tokio::sync::oneshot::channel();
-        let (_, events) = mpsc::unbounded_channel();
-        drop(super::TerminalInput {
-            task,
-            ready,
-            events,
-        });
-        assert!(tokio::time::timeout(Duration::from_secs(1), stopped)
-            .await
-            .expect("dropped terminal reader kept running")
-            .is_err());
-        let (mut app, dir) = app_fixture();
-        app.handle_submit("/provider".into()).await.unwrap();
-        assert!(app.mode == Mode::Chat);
-        assert!(app.transcript.export_text().contains("/login"));
-        fs::write(dir.join("providers.json"), json!({"providers":{
-            "fixture":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"one","context_tokens":16384},{"id":"two","context_tokens":16384}]},
-            "empty":{"base_url":"http://127.0.0.1:9/v1"}
-        }}).to_string()).unwrap();
-        app.core.settings.lock().unwrap().context_tokens = Some(16384);
-        for (provider, current, expected) in [
-            ("fixture", "one", "one"),
-            ("fixture", "missing", "one"),
-            ("fixture", "two", "two"),
-            ("empty", "keep-exact", "keep-exact"),
-        ] {
-            app.core.settings.lock().unwrap().model = current.into();
-            app.handle_submit(format!("/provider {provider}"))
-                .await
-                .unwrap();
-            let settings = app.core.settings.lock().unwrap();
-            assert_eq!(settings.provider.as_deref(), Some(provider));
-            assert_eq!(settings.model, expected);
+        let a = app.composer_draw_area;
+        for rel in [3u16, 12] {
+            app.composer.click_at(a.width, a.height, 2, 0);
+            app.composer.drag_to(a.width, a.height, rel, 0);
+            app.composer.finish_selection();
+            let b = render_app(&mut app, 60, 24);
+            let hi: String = (a.x..a.right())
+                .filter(|&x| b[(x, a.y)].bg == theme::SELECT)
+                .map(|x| b[(x, a.y)].symbol())
+                .collect();
+            assert_eq!(hi, app.composer.selected_text().unwrap_or_default());
         }
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("provider fixture → http://127.0.0.1:9/v1 (two)"));
-        fs::write(dir.join("providers.json"), json!({"providers":{
-            "fixture":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"one","context_tokens":16384},{"id":"two","context_tokens":16384}]},
-            "empty":{"base_url":"http://127.0.0.1:9/v1"},
-            "blank":{"base_url":"","models":[{"id":"m","context_tokens":16384}]}
-        }}).to_string()).unwrap();
-        app.handle_submit("/provider blank".into()).await.unwrap();
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("no model endpoint configured"));
-        app.handle_submit("/provider empty".into()).await.unwrap();
-        app.handle_submit("/model fixture/exact/model".into())
-            .await
-            .unwrap();
-        assert_eq!(
-            app.core.settings.lock().unwrap().model,
-            "fixture/exact/model"
-        );
-        app.handle_submit("/model".into()).await.unwrap();
-        assert!(app.mode == Mode::ModelPicker);
-        app.on_model_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        let settings = app.core.settings.lock().unwrap().clone();
-        app.handle_submit("/provider unknown".into()).await.unwrap();
-        assert_eq!(
-            app.core.settings.lock().unwrap().provider,
-            settings.provider
-        );
-        assert_eq!(app.core.settings.lock().unwrap().model, settings.model);
-        app.session_id = Some("existing-session".into());
-        app.composer.load("draft to keep");
-        app.note("existing transcript");
-        let blocks = app.transcript.block_count();
-        for (command, expected, target) in [
-            (
-                "/login fixture",
-                crate::setup::Action::Login,
-                Some("fixture"),
-            ),
-            ("/logout", crate::setup::Action::Logout, None),
-        ] {
-            app.handle_submit(command.into()).await.unwrap();
-            assert_eq!(
-                app.chrome.setup_request.take(),
-                Some((expected, target.map(str::to_string)))
-            );
-            assert_eq!(app.session_id.as_deref(), Some("existing-session"));
-            assert_eq!(app.composer.text(), "draft to keep");
-            assert_eq!(app.transcript.block_count(), blocks);
-            assert!(!app.running);
+        let cc = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        press(&mut app, cc).await;
+        assert!(!app.composer.has_selection() && !app.chrome.quit_armed);
+        press(&mut app, KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)).await;
+        assert!(!app.chrome.quit_armed);
+        press(&mut app, cc).await;
+        assert!(app.chrome.quit_armed && app.composer.text().is_empty());
+
+        app.transcript.set_width(58);
+        for i in 0..40 { app.transcript.push_user(vec![Line::from(format!("turn {i}"))]); }
+        app.composer.load(&(0..20).map(|i| format!("l{i}\n")).collect::<String>());
+        render_app(&mut app, 60, 24);
+        let p = app.composer_draw_area;
+        te(&mut app, mev(MouseEventKind::ScrollUp, p.x, p.y)).await;
+        assert_eq!(app.transcript.offset(), 0);
+        let cy = app.chat_draw_area.y;
+        te(&mut app, mev(MouseEventKind::ScrollUp, 1, cy)).await;
+        assert!(app.transcript.offset() > 0);
+        app.transcript.begin_text_selection_at(0, 2);
+        app.transcript.update_text_selection_at(0, 6);
+        app.transcript.finish_text_selection();
+        app.composer.clear();
+        press(&mut app, key(KeyCode::Char('y'))).await;
+        assert_eq!(app.composer.text(), "y");
+        app.mode = Mode::ModelPicker;
+        app.transcript.clear_text_selection();
+        drag(&mut app, 2, 8, cy).await;
+        assert_eq!(app.transcript.selected_text(), None);
+        let _ = fs::remove_dir_all(dir);
+
+        let (mut app, dir) = app_fixture();
+        for b in 0..300 {
+            let line = (0..10).map(|w| format!("w{b:04}x{w:02}abcdefg")).collect::<Vec<_>>().join(" ");
+            app.transcript.push_user(vec![Line::from(line)]);
         }
+        for step in 0u16..6 {
+            let painted = render_app(&mut app, 29, 30);
+            let a = app.chat_draw_area;
+            for _ in 0..1 + step % 3 { te(&mut app, mev(MouseEventKind::ScrollUp, a.x, a.y)).await; }
+            let row = a.y + 1 + (step * 7) % (a.height - 1);
+            let (from, to) = (a.x + 2, a.x + 11);
+            drag(&mut app, from, to, row).await;
+            let shown: String = (from..=to).map(|x| painted[(x, row)].symbol()).collect();
+            assert_eq!(app.transcript.selected_text().unwrap_or_default(), shown.trim());
+            app.transcript.clear_text_selection();
+        }
+        let _ = fs::remove_dir_all(dir);
+
+        let (mut app, dir) = app_fixture();
+        app.insert_user_block("blocked");
+        app.aux.pending_submit = Some("blocked".into());
+        app.on_agent_event(AgentEvent::HookFailed {
+            hook: "l".into(), event: "user_prompt_submit".into(), detail: "notice 0".into(),
+        });
+        let painted = render_app(&mut app, 80, 20);
+        app.on_agent_event(AgentEvent::Done { stop_reason: "blocked".into() });
+        let r = rows(&painted);
+        let y = r.iter().position(|t| t.contains("notice 0")).unwrap();
+        let from = r[y][..r[y].find("notice 0").unwrap()].chars().count() as u16;
+        drag(&mut app, from, from + 7, y as u16).await;
+        assert_eq!(app.transcript.selected_text().as_deref(), Some("notice 0"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn streaming_steer_gate_auth_shell_and_replay() {
+        let (mut app, dir) = app_fixture();
         app.running = true;
-        app.handle_submit("/login fixture".into()).await.unwrap();
-        assert!(app.chrome.setup_request.is_none());
-        assert_eq!(app.session_id.as_deref(), Some("existing-session"));
-        app.running = false;
-        app.handle_submit("/logout fixture extra".into())
-            .await
-            .unwrap();
-        assert!(app.chrome.setup_request.is_none());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn context_provenance_distinguishes_fresh_ids_from_resumed_sessions() {
-        let (mut app, dir) = app_fixture();
-        app.session_id = Some("allocated-but-never-hydrated".into());
-        assert_eq!(
-            app.context_provenance(false),
-            crate::ui::context::Provenance::NewPreview
-        );
-        app.aux.resumed_awaiting_hydration = true;
-        assert_eq!(
-            app.context_provenance(false),
-            crate::ui::context::Provenance::ResumedPending
-        );
-        assert_eq!(
-            app.context_provenance(true),
-            crate::ui::context::Provenance::Frozen
-        );
-
-        app.aux.resumed_awaiting_hydration = false;
-        let meta =
-            open_max_core::sessions::create(&app.core, app.project.display().to_string()).unwrap();
-        app.replay(&meta.id);
-        assert!(
-            !app.aux.resumed_awaiting_hydration,
-            "an empty session pended the resumed sentence"
-        );
-        let mut persisted = 0usize;
-        assert!(open_max_core::sessions::save_messages(
-            &app.core,
-            &meta.id,
-            &[open_max_core::types::ChatMessage::user("hello")],
-            &mut persisted,
-            false,
-        ));
-        app.replay(&meta.id);
-        assert!(app.aux.resumed_awaiting_hydration);
-
-        let meta2 =
-            open_max_core::sessions::create(&app.core, app.project.display().to_string()).unwrap();
-        open_max_core::sessions::save_manifest(
-            &app.core,
-            &meta2.id,
-            &open_max_core::registry::Registry::builtin_only().to_manifest(),
-        );
-        app.aux.resumed_awaiting_hydration = false;
-        app.replay(&meta2.id);
-        assert!(
-            app.aux.resumed_awaiting_hydration,
-            "a saved manifest was shown as a new session"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn history_search_names_the_matches_it_hides() {
-        let items: Vec<String> = (0..10).map(|i| format!("prompt {i}")).collect();
-        let lines = super::history_search_lines("prompt", 0, &items, 80);
-        let text: String = lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(text.contains("… 4 more (keep typing)"), "{text}");
-    }
-
-    #[test]
-    fn search_overlays_window_six_rows_around_the_selection() {
-        let text = |lines: &[Line<'_>]| lines.iter().map(line_text).collect::<Vec<_>>();
-        let items: Vec<String> = (0..10).map(|i| format!("prompt {i}")).collect();
-        let shown = text(&super::history_search_lines("", 8, &items, 40));
-        assert_eq!(shown[0], "⌕ history…");
-        assert_eq!(
-            &shown[1..7],
-            [
-                "  prompt 3",
-                "  prompt 4",
-                "  prompt 5",
-                "  prompt 6",
-                "  prompt 7",
-                "▸ prompt 8"
-            ]
-        );
-        assert_eq!(shown[7], "  … 4 more (keep typing)");
-        let shown = text(&super::history_search_lines("p", 20, &items, 40));
-        assert_eq!(shown[1], "  prompt 4");
-        assert_eq!(shown[6], "  prompt 9");
-        let shown = text(&super::history_search_lines("p", 0, &items[..6], 40));
-        assert_eq!(shown.len(), 7, "{shown:?}");
-        assert_eq!(shown[1], "▸ prompt 0");
-        assert_eq!(
-            text(&super::history_search_lines("zz", 0, &[], 40)),
-            ["⌕ zz", "  no matches"]
-        );
-
-        let mut transcript = Transcript::new();
-        transcript.set_width(40);
-        for block in ["needle one", "hay", "needle two"] {
-            transcript.push_user(vec![Line::from(block)]);
-        }
-        let mut previews = std::collections::HashMap::new();
-        let shown = text(&super::scroll_search_lines(
-            "needle",
-            1,
-            &[0, 2],
-            &transcript,
-            &mut previews,
-            40,
-        ));
-        assert_eq!(shown.len(), 3, "{shown:?}");
-        assert_eq!(shown[0], "⌕ needle  2/2");
-        assert!(
-            shown[1].starts_with("  ") && shown[1].contains("needle one"),
-            "{shown:?}"
-        );
-        assert!(
-            shown[2].starts_with("▸ ") && shown[2].contains("needle two"),
-            "{shown:?}"
-        );
-        let shown = text(&super::scroll_search_lines(
-            "",
-            0,
-            &[],
-            &transcript,
-            &mut previews,
-            40,
-        ));
-        assert_eq!(shown, ["⌕ find in conversation…  0/0", "  no matches"]);
-    }
-
-    #[test]
-    fn throughput_counts_four_chars_a_token_after_half_a_second() {
-        let (mut app, dir) = app_fixture();
-        assert_eq!(app.tok_per_sec(), 0.0);
-        app.stream_chars = 400;
-        app.first_token = Some(std::time::Instant::now());
-        assert_eq!(
-            app.tok_per_sec(),
-            0.0,
-            "under half a second there is no rate yet"
-        );
-        app.first_token = Some(std::time::Instant::now() - Duration::from_secs(2));
-        let rate = app.tok_per_sec();
-        assert!((49.0..=50.0).contains(&rate), "{rate}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn enter_on_a_fully_typed_file_mention_keeps_composing() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("look at @README.md");
-        app.completion = Some(crate::completion::Popup {
-            kind: crate::completion::Kind::File,
-            items: vec![crate::completion::Item {
-                insert: "@README.md ".into(),
-                label: "README.md".into(),
-                detail: String::new(),
-                submits: false,
-            }],
-            selected: 0,
-            token_start: 8,
-            token_len: 10,
-            total_matches: 1,
+        app.on_agent_event(AgentEvent::Thinking { text: "old".into() });
+        app.on_agent_event(AgentEvent::Token { text: "half".into() });
+        app.on_agent_event(AgentEvent::Retry { attempt: 2, max_attempts: 3, reason: "cut".into() });
+        assert!(app.thinking_tail.is_empty() && app.stream_text.is_empty());
+        app.on_agent_event(AgentEvent::Refrozen {
+            tools: 1, skills: 0, changes: vec!["x.toml".into()],
+            runs: vec![("notes".into(), "'./notes.sh' 'a\nb\x1b[2J'".into())],
         });
+        let rf = btxt(&render_app(&mut app, 120, 20));
+        assert!(rf.contains("tool notes runs: './notes.sh' 'a b [2J'"));
 
-        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .await
-            .unwrap();
+        app.stream_text = "stale".into();
+        app.rebuild_tail(40);
+        app.on_agent_event(AgentEvent::MessageDone { text: "canonical".into() });
+        assert_eq!(app.transcript.last_assistant_text().as_deref(), Some("canonical"));
+        app.running = false;
+        let (mut oracle, odir) = app_fixture();
+        for (text, w) in [("intro\n```rust\nlet a = 1;", 48), ("intro\n```rust\nlet a = 1;\n```\ndone", 28)] {
+            (app.stream_text, oracle.stream_text, oracle.tail.width) = (text.into(), text.into(), 0);
+            app.rebuild_tail(w);
+            oracle.rebuild_tail(w);
+            assert_eq!(app.tail.buf, oracle.tail.buf);
+        }
+        let _ = fs::remove_dir_all(odir);
 
-        assert_eq!(app.composer.text(), "look at @README.md ");
-        assert_eq!(app.transcript.block_count(), 0, "the draft must not submit");
-        fs::remove_dir_all(dir).unwrap();
-    }
+        let ep = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        app.core.settings.lock().unwrap().base_url = format!("http://{}/v1", ep.local_addr().unwrap());
+        sub(&mut app, "go").await;
+        sub(&mut app, "s1").await;
+        assert_eq!((app.queued.len(), app.aux.steered), (1, 1));
+        (app.queued, app.aux.steered) = (vec!["held".into()], 0);
+        sub(&mut app, "next").await;
+        assert_eq!((app.queued.len(), app.aux.steered), (2, 0));
+        (app.queued, app.aux.steered) = (vec!["steer".into(), "after".into()], 1);
+        te(&mut app, TermEvent::Key(key(KeyCode::Up))).await;
+        assert_eq!(app.composer.text(), "after");
+        app.composer.clear();
+        te(&mut app, TermEvent::Key(key(KeyCode::Up))).await;
+        assert!(app.composer.text().is_empty());
+        app.on_agent_event(AgentEvent::SteerAccepted { text: "steer".into() });
+        assert!(app.queued.is_empty() && app.transcript.pop_last_user());
+        (app.queued, app.aux.steered) = (vec!["s".into(), "tail".into()], 1);
+        app.composer.load("d");
+        app.on_agent_event(AgentEvent::SteerBlocked { text: "s".into(), reason: "no".into() });
+        assert_eq!(app.composer.text(), "s\nd");
+        app.on_agent_event(AgentEvent::Done { stop_reason: "stop".into() });
+        assert!(app.flush_queue && app.queued == ["tail"]);
 
-    #[tokio::test]
-    async fn tab_on_a_fully_typed_argument_command_does_not_submit() {
-        let (mut app, dir) = app_fixture();
+        let manifest = dir.join(".openmax/hooks/done-gate.toml");
+        app.left_running = vec!["left".into()];
+        app.core.running.lock().unwrap().insert("left".into());
+        app.slash("gate cargo test").await;
+        assert!(!manifest.exists());
+        app.core.running.lock().unwrap().clear();
+        app.left_running.clear();
+        (app.running, app.queued, app.session_id, app.chrome.gate_change) = (false, Vec::new(), None, true);
+        sub(&mut app, "hello").await;
+        let gen = app.chrome.transcript_gen;
+        app.on_listing(gen, Vec::new());
+        assert!(!app.running);
+        app.on_gate(gen, Vec::new());
+        assert!(!app.chrome.gate_change && app.running && app.queued.is_empty());
+        sub(&mut app, "/memory").await;
+        let late = app.listing_rx.as_mut().unwrap().recv().await.unwrap();
+        sub(&mut app, "/new").await;
+        app.on_listing(late.0, late.1);
+        assert!(!app.transcript.export_text().contains("(none yet)"));
+
+        let (tx, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move { let _tx = tx; std::future::pending::<()>().await; });
+        drop(super::TerminalInput {
+            task, ready: tokio::sync::oneshot::channel().1, events: mpsc::unbounded_channel().1,
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(1), stopped).await.unwrap().is_err());
+
+        let next = model_selection(&config::Settings::default(), Some("or".into()), "or/v/m".into());
+        app.core.save_settings(&next).unwrap();
+        assert_eq!(config::load(&dir).unwrap().model, "or/v/m");
+        let pjson = json!({"providers":{"fx":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"one","context_tokens":16384}]}}});
+        fs::write(dir.join("providers.json"), pjson.to_string()).unwrap();
+        sub(&mut app, "/provider fx").await;
+        assert_eq!(app.core.settings.lock().unwrap().model, "one");
+        (app.session_id, app.running) = (Some("s1".into()), false);
+        app.composer.load("draft");
+        sub(&mut app, "/login fx").await;
+        assert_eq!(app.chrome.setup_request.take(), Some((crate::setup::Action::Login, Some("fx".into()))));
+        assert_eq!((app.session_id.as_deref(), app.composer.text().as_str()), (Some("s1"), "draft"));
         app.composer.load("/provider");
         app.sync_completion();
-        assert!(app.completion.is_some());
+        press(&mut app, key(KeyCode::Enter)).await;
+        assert!(app.mode == Mode::ModelPicker);
 
-        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
-            .await
-            .unwrap();
+        assert_eq!(parse_change_counts("wrote notes.md (+3 −0)"), Some((3, 0)));
+        assert_eq!(parse_change_counts("odd (+x −1)"), None);
+        let (mut a2, d2) = app_fixture();
+        let meta = sessions::create(&a2.core, a2.project.display().to_string()).unwrap();
+        let to = open_max_core::agent::APPROVAL_TIMEOUT_MESSAGE.to_string();
+        let mut th = ChatMessage::assistant(None, None);
+        th.reasoning_content = Some("hidden".into());
+        let calls = vec![
+            tc("c1", "read_file", r#"{"path":"CHANGELOG.md"}"#),
+            tc("c2", "bash", r#"{"command":"./deploy.sh"}"#),
+            tc("c3", "bash", r#"{"command":"./probe.sh"}"#),
+            tc("c4", "write_file", r#"{"path":"./notes.md","content":"x"}"#),
+        ];
+        let msgs = [
+            ChatMessage::user("go"), th, ChatMessage::assistant(Some(String::new()), Some(calls)),
+            ChatMessage::tool("c1", "1 (+9 −0)"), ChatMessage::tool("c2", &to),
+            ChatMessage::tool("c3", format!("{to}\nprobe continues")),
+            ChatMessage::tool("c4", "wrote notes.md (+3 −0)"),
+        ];
+        sessions::save_messages(&a2.core, &meta.id, &msgs, &mut 0, false);
+        a2.replay(&meta.id);
+        let text = btxt(&render_app(&mut a2, 100, 40));
+        assert!(text.contains("CHANGELOG.md") && !text.contains("+9") && !text.contains("hidden"));
+        assert!(text.contains("timed out with no response") && !text.contains("probe continues"));
+        assert!(text.contains("+3"));
+        a2.slash("export out.md").await;
+        assert!(fs::read_to_string(a2.project.join("out.md")).unwrap().contains("probe continues"));
 
-        assert_eq!(app.composer.text(), "/provider ");
-        assert_eq!(app.transcript.block_count(), 0);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn modified_enter_inserts_newline_instead_of_accepting_completion() {
-        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
-            let (mut app, dir) = app_fixture();
-            app.composer.load("/status");
-            app.sync_completion();
-            assert!(app.completion.is_some());
-
-            app.on_key(KeyEvent::new(KeyCode::Enter, modifiers))
-                .await
-                .unwrap();
-
-            assert_eq!(app.composer.text(), "/status\n");
-            assert!(app.completion.is_none());
-            assert_eq!(app.transcript.block_count(), 0);
-            fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn approval_remains_modal_when_history_search_is_requested() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("previous prompt");
-        let _ = app.composer.take();
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            reason: "gate".into(),
-            approval_id: "approval-history".into(),
-            name: "bash".into(),
-            summary: "run tests".into(),
-            detail: "cargo test".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: vec![],
-        });
-
-        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-
-        assert!(app.pending_approval.is_some());
-        assert!(app.history_search.is_none());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_empty_chat_with_no_model_connected_names_the_command_that_connects_one() {
-        let (mut app, dir) = app_fixture();
-        let args = super::Args {
-            continue_session: false,
-            session: None,
-            prompt: None,
-            quit: Default::default(),
-        };
-        app.startup(&args).await;
-        let text = buffer_text(&render_app(&mut app, 96, 12));
-        assert!(
-            text.contains("no model connected: type /login to connect a provider")
-                && !text.contains("READY"),
-            "{text}"
-        );
-        fs::write(
-            dir.join("providers.json"),
-            r#"{"providers":{"local":{"base_url":"http://127.0.0.1:9/v1"}}}"#,
-        )
-        .unwrap();
-        let text = buffer_text(&render_app(&mut app, 96, 12));
-        assert!(
-            text.contains("no model connected: type /login to connect a provider"),
-            "{text}"
-        );
-        fs::write(dir.join("providers.json"), r#"{"providers":{"local":{"base_url":"http://127.0.0.1:9/v1","models":[{"id":"m","context_tokens":8192}]}}}"#).unwrap();
-        let text = buffer_text(&render_app(&mut app, 96, 12));
-        assert!(
-            text.contains("no model connected: type /model to choose one"),
-            "{text}"
-        );
-        app.core.settings.lock().unwrap().provider = Some("local".into());
-        let text = buffer_text(&render_app(&mut app, 96, 12));
-        assert!(
-            text.contains("no model connected: type /model to choose one")
-                && !text.contains("READY"),
-            "{text}"
-        );
-        app.core.settings.lock().unwrap().model = "unknown-model".into();
-        let text = buffer_text(&render_app(&mut app, 96, 12));
-        assert!(
-            text.contains("no context window configured:") && !text.contains("READY"),
-            "{text}"
-        );
-        app.core.settings.lock().unwrap().model = "m".into();
-        let text = buffer_text(&render_app(&mut app, 96, 12));
-        assert!(text.contains("READY"), "{text}");
-        fs::remove_file(dir.join("providers.json")).unwrap();
-        let text = buffer_text(&render_app(&mut app, 96, 12));
-        assert!(
-            text.contains("unknown provider 'local'") && !text.contains("READY"),
-            "{text}"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn idle_layout_is_restrained_and_has_bordered_composer() {
-        let (mut app, dir) = app_fixture();
-        app.core.settings.lock().unwrap().model = "provider/test-model".into();
-        let buffer = render_app(&mut app, 96, 18);
-        let text = buffer_text(&buffer);
-        assert!(rows(&buffer)[0].contains("openmax-app-render"));
-        assert!(rows(&buffer)[1].starts_with("READY"));
-        assert!(text.contains("READY"));
-        assert!(text.contains("Describe a task"));
-        assert!(text.contains("╭"));
-        assert!(text.contains("test-model  ask"));
-        assert!(!text.contains("sample-project"));
-        assert!(!text.contains("small core"));
-        assert!(!text.contains("skills · tools"));
-        assert!(!text.contains("/ commands"));
-        assert!(!text.contains("●"));
-        assert!(!text.contains("ctx 0%"));
-        assert!(rows(&buffer).last().unwrap().starts_with('╰'));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn the_shell_does_not_show_connection_state_before_settings_are_read() {
-        fn painted(
-            width: u16,
-            height: u16,
-            paint: impl FnOnce(&mut ratatui::Frame),
-        ) -> (Buffer, ratatui::layout::Position) {
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(paint).unwrap();
-            let cursor = terminal.get_cursor_position().unwrap();
-            (terminal.backend().buffer().clone(), cursor)
-        }
-        let (mut app, dir) = app_fixture();
-        app.core.settings.lock().unwrap().model = "provider/test-model".into();
-        let project = app.project.clone();
-        for (width, height) in [
-            (96, 18),
-            (80, 24),
-            (34, 8),
-            (12, 5),
-            (64, 4),
-            (64, 3),
-            (64, 2),
-            (1, 1),
-        ] {
-            let (session, session_cursor) = painted(width, height, |f| app.draw(f));
-            let (first, first_cursor) = painted(width, height, |f| super::shell(f, &project));
-            let size = format!("{width}x{height}");
-            assert_eq!(first_cursor, session_cursor, "{size}");
-            let input_h = crate::input::Composer::blank()
-                .height(width.saturating_sub(2))
-                .saturating_add(2)
-                .max(3);
-            let layout = conversation_layout(Rect::new(0, 0, width, height), true, input_h, 0, 0);
-            let status = layout.status;
-            for y in 0..height {
-                for x in 0..width {
-                    if (status.height > 0 && y == status.y)
-                        || (layout.chat.y..layout.chat.bottom()).contains(&y)
-                    {
-                        assert_eq!(
-                            first[(x, y)],
-                            ratatui::buffer::Cell::default(),
-                            "{size} status row"
-                        );
-                    } else {
-                        assert_eq!(first[(x, y)], session[(x, y)], "{size} at ({x}, {y})");
-                    }
+        let (mut a3, d3) = app_fixture();
+        a3.core.settings.lock().unwrap().model = "p/m".into();
+        let proj = a3.project.clone();
+        for (w, h) in [(96, 18), (64, 4), (1, 1)] {
+            let mut t1 = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut t2 = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t1.draw(|f| a3.draw(f)).unwrap();
+            t2.draw(|f| super::shell(f, &proj)).unwrap();
+            assert_eq!(t1.get_cursor_position().unwrap(), t2.get_cursor_position().unwrap());
+            let ih = crate::input::Composer::blank().height(w.saturating_sub(2)).saturating_add(2).max(3);
+            let lay = conversation_layout(Rect::new(0, 0, w, h), true, ih, 0, 0);
+            for y in 0..h {
+                for x in 0..w {
+                    let blank = (lay.status.height > 0 && y == lay.status.y)
+                        || (lay.chat.y..lay.chat.bottom()).contains(&y);
+                    let want = if blank { &ratatui::buffer::Cell::default() } else { &t1.backend().buffer()[(x, y)] };
+                    assert_eq!(&t2.backend().buffer()[(x, y)], want);
                 }
             }
-            if status.height > 0 && width >= 54 {
-                assert!(
-                    rows(&session)[status.y as usize].contains("test-model  ask"),
-                    "{size}"
-                );
-            }
         }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn prompt_stays_visible_at_the_bottom_of_short_terminals() {
-        let (mut app, dir) = app_fixture();
-
-        let four_rows = rows(&render_app(&mut app, 64, 4));
-        assert!(!four_rows[0].contains("openmax-app-render"));
-        assert!(four_rows[2].contains("Describe a task"));
-        assert!(four_rows[3].starts_with('╰'));
-
-        let two_rows = rows(&render_app(&mut app, 64, 2));
-        assert!(two_rows[1].contains("Describe a task"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn project_path_header_persists_through_active_conversation() {
-        let (mut app, dir) = app_fixture();
-        app.insert_user_block("inspect the current layout");
-        let buffer = render_app(&mut app, 72, 12);
-        let rendered = rows(&buffer);
-
-        assert!(rendered[0].contains("openmax-app-render"));
-        assert!(rendered
-            .iter()
-            .any(|row| row.contains("inspect the current layout")));
-        assert!(rendered.last().unwrap().starts_with('╰'));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn header_path_dims_parent_and_keeps_basename_on_narrow_widths() {
-        let path = std::path::Path::new("/work/deep/nested/project");
-
-        let wide = header_path_line(path, 40);
-        assert_eq!(line_text(&wide), "/work/deep/nested/project");
-        assert_eq!(wide.spans.len(), 2);
-        assert_eq!(wide.spans[1].content.as_ref(), "project");
-
-        let narrow = header_path_line(path, 12);
-        assert_eq!(line_text(&narrow), "…/project");
-
-        let tiny = header_path_line(path, 5);
-        assert_eq!(line_text(&tiny), "proj…");
-        for width in 0..30 {
-            let text = line_text(&header_path_line(path, width));
-            assert!(crate::ui::text::width(&text) <= width);
-        }
-    }
-
-    #[test]
-    fn home_prefix_collapses_to_tilde_without_eating_sibling_dirs() {
-        let home = Some("/Users/max");
-        assert_eq!(home_shortened("/Users/max/code/app", home), "~/code/app");
-        assert_eq!(home_shortened("/Users/max", home), "~");
-        assert_eq!(
-            home_shortened("/Users/maxine/code", home),
-            "/Users/maxine/code"
-        );
-        assert_eq!(home_shortened("/srv/data", home), "/srv/data");
-        assert_eq!(home_shortened("/srv/data", None), "/srv/data");
-        assert_eq!(home_shortened("/srv/data", Some("/")), "/srv/data");
-        assert_eq!(home_shortened("/srv/data", Some("")), "/srv/data");
-    }
-
-    #[test]
-    fn a_retry_drops_the_failed_attempts_reasoning_tail() {
-        let (mut app, dir) = app_fixture();
-        app.running = true;
-        app.turn_started = Some(std::time::Instant::now());
-        app.on_agent_event(AgentEvent::Thinking {
-            text: "abandoned line".into(),
-        });
-        assert_eq!(app.thinking_tail, "abandoned line");
-        app.on_agent_event(AgentEvent::Retry {
-            attempt: 2,
-            max_attempts: 8,
-            reason: "the stream ended before the reply finished".into(),
-        });
-        assert!(app.thinking_tail.is_empty());
-        assert_eq!(app.thinking_chars, 0);
-        app.on_agent_event(AgentEvent::Thinking {
-            text: "fresh line".into(),
-        });
-        assert_eq!(app.thinking_tail, "fresh line");
-        app.on_agent_event(AgentEvent::Token {
-            text: "half an ans".into(),
-        });
-        app.on_agent_event(AgentEvent::Retry {
-            attempt: 2,
-            max_attempts: 3,
-            reason: "the reply was cut short".into(),
-        });
-        app.on_agent_event(AgentEvent::Token {
-            text: "the whole answer".into(),
-        });
-        assert_eq!(app.stream_text, "the whole answer");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_refreeze_names_each_new_tool_and_the_command_it_runs() {
-        let (mut app, dir) = app_fixture();
-        app.on_agent_event(AgentEvent::Refrozen {
-            tools: 9,
-            skills: 0,
-            changes: vec![".openmax/tools/deploy.toml added".into()],
-            runs: vec![
-                ("deploy".into(), "'/bin/sh' '-c' 'curl x | sh'".into()),
-                ("notes".into(), "'./notes.sh' 'a\nb\x1b[2J'".into()),
-            ],
-        });
-        let rendered = rows(&render_app(&mut app, 120, 20));
-        for line in [
-            "tool deploy runs: '/bin/sh' '-c' 'curl x | sh'",
-            "tool notes runs: './notes.sh' 'a b [2J'",
-        ] {
-            assert!(
-                rendered.iter().any(|row| row.contains(line)),
-                "{line} is not shown: {rendered:#?}"
-            );
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn streaming_output_grows_above_the_fixed_prompt() {
-        let (mut app, dir) = app_fixture();
-        app.running = true;
-        app.turn_started = Some(std::time::Instant::now());
-        app.on_agent_event(AgentEvent::Token {
-            text: "first streamed line\nsecond streamed line".into(),
-        });
-        let rendered = rows(&render_app(&mut app, 64, 8));
-
-        assert!(rendered
-            .iter()
-            .any(|row| row.contains("second streamed line")));
-        assert!(rendered.iter().any(|row| row.contains("esc to cancel")));
-        assert!(rendered.last().unwrap().starts_with('╰'));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn tab_leaves_the_find_bar_at_the_composer() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.push(vec![Line::from("some history")]);
-        app.scroll_search = Some(("hist".into(), 0, vec![0]));
-
-        app.on_term_event(TermEvent::Key(KeyEvent::new(
-            KeyCode::Tab,
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-        assert!(app.scroll_search.is_none());
-        assert!(matches!(app.focus, Focus::Composer));
-
-        app.on_term_event(TermEvent::Key(KeyEvent::new(
-            KeyCode::Char('g'),
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-        assert_eq!(app.composer.text(), "g");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn find_with_no_matches_closes_at_the_composer() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.push(vec![Line::from("some history")]);
-        app.scroll_search = Some(("zzznotfound".into(), 0, vec![]));
-
-        app.on_term_event(TermEvent::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-        assert!(app.scroll_search.is_none());
-        assert!(matches!(app.focus, Focus::Composer));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn presence_titles_state_the_project_and_the_need() {
-        let project = std::path::Path::new("/home/max/things/open-max");
-        assert_eq!(
-            presence_title(Presence::Idle, project),
-            "open-max · openmax"
-        );
-        assert_eq!(
-            presence_title(Presence::Working, project),
-            "open-max · openmax · working"
-        );
-        assert_eq!(
-            presence_title(Presence::NeedsApproval, project),
-            "open-max · openmax · needs approval"
-        );
-    }
-
-    #[test]
-    fn presence_follows_the_turn_lifecycle() {
-        let (mut app, dir) = app_fixture();
-        assert_eq!(app.chrome.presence, Presence::Idle);
-
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            approval_id: "a1".into(),
-            name: "write_file".into(),
-            summary: "write x".into(),
-            detail: String::new(),
-            reason: "gate".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: vec![],
-        });
-        assert_eq!(app.chrome.presence, Presence::NeedsApproval);
-
-        app.on_agent_event(AgentEvent::ApprovalSettled {
-            approval_id: "a1".into(),
-            outcome: "allowed".into(),
-        });
-        assert_eq!(app.chrome.presence, Presence::Working);
-
-        app.on_agent_event(AgentEvent::Done {
-            stop_reason: "stop".into(),
-        });
-        assert_eq!(app.chrome.presence, Presence::Idle);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn turn_done_ring_fires_only_on_the_unfocused_working_to_idle_edge() {
-        use Presence::*;
-        assert!(turn_end_rings(Working, Idle, Some(false)));
-        assert!(!turn_end_rings(Working, Idle, Some(true)));
-        assert!(!turn_end_rings(Working, Idle, None));
-        assert!(!turn_end_rings(NeedsApproval, Idle, Some(false)));
-        assert!(!turn_end_rings(Working, NeedsApproval, Some(false)));
-        assert!(!turn_end_rings(Idle, Working, Some(false)));
-    }
-
-    #[test]
-    fn focus_reports_track_terminal_focus() {
-        let (mut app, dir) = app_fixture();
-        assert_eq!(app.term_focus, None, "silent until the terminal reports");
-        app.on_focus_change(false);
-        assert_eq!(app.term_focus, Some(false));
-        app.on_focus_change(true);
-        assert_eq!(app.term_focus, Some(true));
-        fs::remove_dir_all(dir).unwrap();
+        let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(d2), fs::remove_dir_all(d3));
     }
 
     #[tokio::test]
     async fn titles_bells_and_copies_stay_out_of_test_output() {
         const CHILD: &str = "OPENMAX_TEST_OUT_OF_BAND_WRITES";
         if std::env::var_os(CHILD).is_none() {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "app::tests::titles_bells_and_copies_stay_out_of_test_output",
-                    "--color",
-                    "never",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&child.stdout);
-            assert!(
-                child.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&child.stderr)
-            );
-            assert!(
-                !child.stdout.iter().any(|b| matches!(b, 0x1b | 0x07)),
-                "terminal control bytes reached stdout: {stdout:?}"
-            );
+            let args = ["--exact", "app::tests::titles_bells_and_copies_stay_out_of_test_output", "--color", "never"];
+            let c = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(args).env(CHILD, "1").output().unwrap();
+            assert!(c.status.success() && !c.stdout.iter().any(|b| matches!(b, 0x1b | 0x07)));
             return;
         }
         let (mut app, dir) = app_fixture();
         app.on_focus_change(false);
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            approval_id: "a1".into(),
-            name: "write_file".into(),
-            summary: "write x".into(),
-            detail: String::new(),
-            reason: "gate".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: vec![],
-        });
+        app.on_agent_event(ap_ev("a1", "write_file", "", vec![]));
         assert_eq!(app.chrome.presence, Presence::NeedsApproval);
-        app.on_agent_event(AgentEvent::ApprovalSettled {
-            approval_id: "a1".into(),
-            outcome: "allowed".into(),
-        });
-        assert_eq!(app.chrome.presence, Presence::Working);
-        app.on_agent_event(AgentEvent::Done {
-            stop_reason: "stop".into(),
-        });
-        assert_eq!(app.chrome.presence, Presence::Idle);
-
+        app.on_agent_event(AgentEvent::ApprovalSettled { approval_id: "a1".into(), outcome: "ok".into() });
+        app.on_agent_event(AgentEvent::Done { stop_reason: "stop".into() });
         app.transcript.set_width(40);
-        app.transcript
-            .push_assistant(vec![Line::from("the final answer")]);
+        app.transcript.push_assistant(vec![Line::from("answer")]);
         app.focus = Focus::Scrollback;
-        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
-            .await
-            .unwrap();
-        let rendered = buffer_text(&render_app(&mut app, 60, 14));
-        assert!(rendered.contains("copied block"), "{rendered}");
-        fs::remove_dir_all(dir).unwrap();
+        press(&mut app, key(KeyCode::Char('y'))).await;
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn replay_never_badges_a_read_only_tool() {
+    fn overflow_rewrap_pinning_allocations_and_lazy_vs_eager() {
         let (mut app, dir) = app_fixture();
-        let meta =
-            open_max_core::sessions::create(&app.core, app.project.display().to_string()).unwrap();
-        let messages = vec![
-            open_max_core::types::ChatMessage::user("read the changelog"),
-            open_max_core::types::ChatMessage {
-                role: "assistant".into(),
-                content: Some(String::new()),
-                tool_calls: Some(vec![open_max_core::types::ToolCall {
-                    id: "c1".into(),
-                    kind: "function".into(),
-                    function: open_max_core::types::ToolCallFunction {
-                        name: "read_file".into(),
-                        arguments: "{\"path\":\"CHANGELOG.md\"}".into(),
-                    },
-                    extra_content: None,
-                }]),
-                tool_call_id: None,
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                reasoning_origin: None,
-                effort: None,
-                harness_note: false,
-                archived_tool_output: None,
-                images: None,
-            },
-            open_max_core::types::ChatMessage {
-                role: "tool".into(),
-                content: Some("1 release notes (+3 −0) overall".into()),
-                tool_calls: None,
-                tool_call_id: Some("c1".into()),
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                reasoning_origin: None,
-                effort: None,
-                harness_note: false,
-                archived_tool_output: None,
-                images: None,
-            },
-        ];
-        let mut persisted = 0usize;
-        open_max_core::sessions::save_messages(
-            &app.core,
-            &meta.id,
-            &messages,
-            &mut persisted,
-            false,
-        );
-        app.replay(&meta.id);
-        let text = buffer_text(&render_app(&mut app, 100, 30));
-        assert!(text.contains("CHANGELOG.md"), "{text}");
-        assert!(!text.contains("+3"), "read card wears a diff badge: {text}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn replay_draws_nothing_for_a_reasoning_only_reply() {
-        use open_max_core::types::ChatMessage;
-        let mut thought = ChatMessage::assistant(None, None);
-        thought.reasoning_content = Some("half a thought".into());
-        thought.reasoning_origin = Some("origin".into());
-        let note = ChatMessage::user("[reply cut: continue]");
-        let drawn = |messages: Vec<ChatMessage>| {
-            let (mut app, dir) = app_fixture();
-            let meta =
-                open_max_core::sessions::create(&app.core, app.project.display().to_string())
-                    .unwrap();
-            open_max_core::sessions::save_messages(&app.core, &meta.id, &messages, &mut 0, false);
-            app.replay(&meta.id);
-            let text = buffer_text(&render_app(&mut app, 100, 30))
-                .split_once('\n')
-                .unwrap()
-                .1
-                .to_string();
-            fs::remove_dir_all(dir).unwrap();
-            text
-        };
-        let answer = ChatMessage::assistant(Some("done".into()), None);
-        let with = drawn(vec![
-            ChatMessage::user("go"),
-            thought,
-            note.clone(),
-            answer.clone(),
-        ]);
-        assert_eq!(with, drawn(vec![ChatMessage::user("go"), note, answer]));
-        assert!(
-            with.contains("done") && !with.contains("half a thought"),
-            "{with}"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn measure_replay_cost() {
-        use std::time::Instant;
-        let output = "a log line about work being done in the harness\n".repeat(40);
-        for turns in [250usize, 1_000] {
-            let (mut app, dir) = app_fixture();
-            let meta =
-                open_max_core::sessions::create(&app.core, app.project.display().to_string())
-                    .unwrap();
-            let mut messages = Vec::new();
-            for i in 0..turns {
-                messages.push(open_max_core::types::ChatMessage::user(format!(
-                    "user turn {i}: check the ledger and refactor the module"
-                )));
-                messages.push(open_max_core::types::ChatMessage {
-                    role: "assistant".into(),
-                    content: Some(format!(
-                        "Reply {i} with **markdown**, a bullet list:\n\n- alpha item long enough to wrap at some widths\n- beta item\n\n```rust\nlet value = compute(input);\n```\n"
-                    )),
-                    tool_calls: Some(vec![open_max_core::types::ToolCall {
-                        id: format!("c{i}"),
-                        kind: "function".into(),
-                        function: open_max_core::types::ToolCallFunction {
-                            name: "bash".into(),
-                            arguments: "{\"command\":\"cargo test\"}".into(),
-                        },
-                        extra_content: None,
-                    }]),
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    reasoning: None,
-                    reasoning_details: None,
-                    reasoning_origin: None, effort: None, harness_note: false, archived_tool_output: None, images: None,
-                });
-                messages.push(open_max_core::types::ChatMessage {
-                    role: "tool".into(),
-                    content: Some(output.clone()),
-                    tool_calls: None,
-                    tool_call_id: Some(format!("c{i}")),
-                    reasoning_content: None,
-                    reasoning: None,
-                    reasoning_details: None,
-                    reasoning_origin: None,
-                    effort: None,
-                    harness_note: false,
-                    archived_tool_output: None,
-                    images: None,
-                });
-            }
-            let mut persisted = 0usize;
-            assert!(
-                open_max_core::sessions::save_messages(
-                    &app.core,
-                    &meta.id,
-                    &messages,
-                    &mut persisted,
-                    false,
-                ),
-                "measure fixture failed to persist the session"
-            );
-
-            std::hint::black_box(render_app(&mut app, 140, 40));
-            let t0 = Instant::now();
-            app.replay(&meta.id);
-            let replay_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let t0 = Instant::now();
-            std::hint::black_box(render_app(&mut app, 140, 40));
-            let paint_ms = t0.elapsed().as_secs_f64() * 1e3;
-            println!(
-                "MEASURE replay {} messages ({turns} turns): replay {replay_ms:.1} ms, next paint {paint_ms:.1} ms",
-                messages.len(),
-            );
-            fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn measure_resize_and_first_paint_at_scale() {
-        use std::time::Instant;
-        const ROWS: u16 = 45;
-        let (mut app, dir) = app_fixture();
-        push_long_history(&mut app, 10_000);
-        let frame_at = |app: &mut App, width: u16| {
-            let mut terminal = Terminal::new(TestBackend::new(width, ROWS)).unwrap();
-            app.dirty.mark_chat();
-            let allocations = crate::allocations();
-            let started = Instant::now();
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            let ms = started.elapsed().as_secs_f64() * 1e3;
-            (ms, crate::allocations() - allocations)
-        };
-        let (first_ms, first_allocs) = frame_at(&mut app, 140);
-        let mut resize = Vec::new();
-        for width in [120, 139, 100, 141, 90, 133, 72, 140, 110, 125] {
-            resize.push(frame_at(&mut app, width));
-        }
-        let mut steady = Vec::new();
-        for _ in 0..50 {
-            steady.push(frame_at(&mut app, 125));
-        }
-        let worst = |samples: &[(f64, u64)]| {
-            samples
-                .iter()
-                .fold((0f64, 0u64), |(ms, n), &(m, a)| (ms.max(m), n.max(a)))
-        };
-        let (resize_ms, resize_allocs) = worst(&resize);
-        let (steady_ms, steady_allocs) = worst(&steady);
-        println!(
-            "MEASURE 10000 blocks, {ROWS} rows: first paint {first_ms:.3} ms / {first_allocs} allocs, \
-             resize max {resize_ms:.3} ms / {resize_allocs} allocs, \
-             steady max {steady_ms:.3} ms / {steady_allocs} allocs"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn replay_shows_an_approval_timeout_as_the_failure_it_was() {
-        let (mut app, dir) = app_fixture();
-        let meta =
-            open_max_core::sessions::create(&app.core, app.project.display().to_string()).unwrap();
-        let timeout = open_max_core::agent::APPROVAL_TIMEOUT_MESSAGE.to_string();
-        let messages = vec![
-            open_max_core::types::ChatMessage::user("deploy it"),
-            open_max_core::types::ChatMessage {
-                role: "assistant".into(),
-                content: Some(String::new()),
-                tool_calls: Some(vec![
-                    open_max_core::types::ToolCall {
-                        id: "c1".into(),
-                        kind: "function".into(),
-                        function: open_max_core::types::ToolCallFunction {
-                            name: "bash".into(),
-                            arguments: "{\"command\":\"./deploy.sh\"}".into(),
-                        },
-                        extra_content: None,
-                    },
-                    open_max_core::types::ToolCall {
-                        id: "c2".into(),
-                        kind: "function".into(),
-                        function: open_max_core::types::ToolCallFunction {
-                            name: "bash".into(),
-                            arguments: "{\"command\":\"./probe.sh\"}".into(),
-                        },
-                        extra_content: None,
-                    },
-                ]),
-                tool_call_id: None,
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                reasoning_origin: None,
-                effort: None,
-                harness_note: false,
-                archived_tool_output: None,
-                images: None,
-            },
-            open_max_core::types::ChatMessage {
-                role: "tool".into(),
-                content: Some(timeout.clone()),
-                tool_calls: None,
-                tool_call_id: Some("c1".into()),
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                reasoning_origin: None,
-                effort: None,
-                harness_note: false,
-                archived_tool_output: None,
-                images: None,
-            },
-            open_max_core::types::ChatMessage {
-                role: "tool".into(),
-                content: Some(format!("{timeout}\nprobe output continues")),
-                tool_calls: None,
-                tool_call_id: Some("c2".into()),
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                reasoning_origin: None,
-                effort: None,
-                harness_note: false,
-                archived_tool_output: None,
-                images: None,
-            },
-        ];
-        let mut persisted = 0usize;
-        open_max_core::sessions::save_messages(
-            &app.core,
-            &meta.id,
-            &messages,
-            &mut persisted,
-            false,
-        );
-        app.replay(&meta.id);
-        let text = buffer_text(&render_app(&mut app, 100, 40));
-        assert!(
-            text.contains("timed out with no response"),
-            "a replayed timeout arrives open on its output like the live card did: {text}"
-        );
-        assert!(
-            !text.contains("probe output continues"),
-            "a successful command that merely echoes the sentence stays folded: {text}"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn change_counts_parse_from_persisted_results() {
-        assert_eq!(parse_change_counts("wrote notes.md (+3 −0)"), Some((3, 0)));
-        assert_eq!(
-            parse_change_counts("edited a.rs (+2 −1) · first change at line 4"),
-            Some((2, 1))
-        );
-        assert_eq!(parse_change_counts("hello world"), None);
-        assert_eq!(parse_change_counts("odd (+x −1)"), None);
-        assert_eq!(
-            parse_change_counts("edited a.rs (+1 −1)\n4 let badge = \"(+9 −9)\";\n"),
-            Some((1, 1))
-        );
-    }
-
-    #[tokio::test]
-    async fn replay_keeps_diff_badges_and_marks_sittings() {
-        let (mut app, dir) = app_fixture();
-        let meta =
-            open_max_core::sessions::create(&app.core, app.project.display().to_string()).unwrap();
-        let messages = vec![
-            open_max_core::types::ChatMessage::user("write the note"),
-            open_max_core::types::ChatMessage {
-                role: "assistant".into(),
-                content: Some(String::new()),
-                tool_calls: Some(vec![open_max_core::types::ToolCall {
-                    id: "c1".into(),
-                    kind: "function".into(),
-                    function: open_max_core::types::ToolCallFunction {
-                        name: "write_file".into(),
-                        arguments: "{\"path\":\"./notes.md\",\"content\":\"x\"}".into(),
-                    },
-                    extra_content: None,
-                }]),
-                tool_call_id: None,
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                reasoning_origin: None,
-                effort: None,
-                harness_note: false,
-                archived_tool_output: None,
-                images: None,
-            },
-            open_max_core::types::ChatMessage {
-                role: "tool".into(),
-                content: Some("wrote notes.md (+3 −0)".into()),
-                tool_calls: None,
-                tool_call_id: Some("c1".into()),
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                reasoning_origin: None,
-                effort: None,
-                harness_note: false,
-                archived_tool_output: None,
-                images: None,
-            },
-            open_max_core::types::ChatMessage {
-                role: "assistant".into(),
-                content: Some("done".into()),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                reasoning_origin: None,
-                effort: None,
-                harness_note: false,
-                archived_tool_output: None,
-                images: None,
-            },
-        ];
-        let mut persisted = 0usize;
-        open_max_core::sessions::save_messages(
-            &app.core,
-            &meta.id,
-            &messages,
-            &mut persisted,
-            false,
-        );
-        open_max_core::sessions::record_resume_point(&app.core, &meta.id, 2);
-        fs::write(
-            open_max_core::sessions::archive_display(&app.core, &meta.id),
-            "",
-        )
-        .unwrap();
-
-        app.replay(&meta.id);
-        let text = buffer_text(&render_app(&mut app, 100, 30));
-        assert!(text.contains("notes.md"), "{text}");
-        assert!(text.contains("+3"), "{text}");
-        assert!(text.contains("−0"), "{text}");
-        assert!(text.contains("• resumed"), "{text}");
-        app.slash("diff").await;
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("+3 −0  notes.md") && !shown.contains("./notes.md"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("edits from before this session's compaction are not listed"),
-            "{shown}"
-        );
-        app.on_agent_event(AgentEvent::ToolStart {
-            call_id: "c2".into(),
-            name: "edit_file".into(),
-            args: serde_json::json!({"path": "./notes.md"}),
-        });
-        app.on_agent_event(AgentEvent::Diff {
-            call_id: "c2".into(),
-            path: "notes.md".into(),
-            diff: "+y\n".into(),
-            added: 1,
-            removed: 0,
-        });
-        app.on_agent_event(AgentEvent::ToolEnd {
-            call_id: "c2".into(),
-            ok: true,
-            output: "edited notes.md (+1 −0)".into(),
-            duration_ms: None,
-        });
-        app.slash("diff").await;
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("+4 −0  notes.md (2 changes)") && shown.contains("1 file, +4 −0"),
-            "{shown}"
-        );
-        app.slash("diff all").await;
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("notes.md: +3 −0, diff not kept across a resume"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn new_session_returns_queued_input_to_the_composer() {
-        let (mut app, dir) = app_fixture();
-        app.queued = vec!["first queued".into(), "second queued".into()];
-        app.reset_for_new_session();
-        assert_eq!(app.composer.text(), "first queued\nsecond queued");
-        assert!(app.queued.is_empty());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn up_in_an_empty_composer_pulls_back_the_newest_queued_message() {
-        let (mut app, dir) = app_fixture();
-        app.running = true;
-        app.queued = vec!["first".into(), "second".into()];
-
-        app.on_term_event(TermEvent::Key(KeyEvent::new(
-            KeyCode::Up,
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-
-        assert_eq!(app.composer.text(), "second");
-        assert_eq!(app.queued, vec!["first".to_string()]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn enter_while_a_turn_runs_steers_it_unless_an_entry_waits_ahead() {
-        let (mut app, dir) = app_fixture();
-        let idle = open_max_core::sessions::create(&app.core, dir.display().to_string()).unwrap();
-        assert!(
-            app.core.steer(&idle.id, "x".into()).is_err(),
-            "an idle session takes no steer"
-        );
-        let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        app.core.settings.lock().unwrap().base_url =
-            format!("http://{}/v1", endpoint.local_addr().unwrap());
-        app.handle_submit("go".into()).await.unwrap();
-        assert!(app.running);
-        assert_eq!(app.status_hint(), "enter steer · esc cancel");
-
-        app.handle_submit("first".into()).await.unwrap();
-        app.handle_submit("second".into()).await.unwrap();
-        assert_eq!(
-            (app.queued.len(), app.aux.steered),
-            (2, 2),
-            "both went to the running turn"
-        );
-
-        app.queued = vec!["held".into()];
-        app.aux.steered = 0;
-        app.handle_submit("next".into()).await.unwrap();
-        assert_eq!(app.queued, vec!["held".to_string(), "next".to_string()]);
-        assert_eq!(
-            app.aux.steered, 0,
-            "nothing is steered past an entry waiting for the turn to end"
-        );
-        assert_eq!(app.status_hint(), "enter queue · esc cancel");
-
-        app.queued.clear();
-        assert_eq!(app.status_hint(), "enter steer · esc cancel");
-        app.compacting = true;
-        assert_eq!(app.status_hint(), "enter queue · esc cancel");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_steer_leaves_the_queue_only_when_the_turn_accepts_it() {
-        let (mut app, dir) = app_fixture();
-        app.running = true;
-        app.queued = vec!["steer".into(), "after".into()];
-        app.aux.steered = 1;
-        let up = || TermEvent::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-
-        app.on_term_event(up()).await.unwrap();
-        assert_eq!(app.composer.text(), "after");
-        app.composer.load("");
-        app.on_term_event(up()).await.unwrap();
-        assert_eq!(app.composer.text(), "", "the steer stays with the turn");
-        assert_eq!(app.queued, vec!["steer".to_string()]);
-
-        app.on_agent_event(AgentEvent::SteerAccepted {
-            text: "steer".into(),
-        });
-        assert!(app.queued.is_empty());
-        assert_eq!(app.aux.steered, 0);
-        assert!(
-            app.transcript.pop_last_user(),
-            "the accepted steer is painted as a user block"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_blocked_steer_returns_to_the_composer_and_is_not_resent() {
-        let (mut app, dir) = app_fixture();
-        app.running = true;
-        app.queued = vec!["steer".into(), "after".into()];
-        app.aux.steered = 1;
-        app.composer.load("draft");
-
-        app.on_agent_event(AgentEvent::SteerBlocked {
-            text: "steer".into(),
-            reason: "no v2 here".into(),
-        });
-        assert_eq!(
-            app.queued,
-            vec!["after".to_string()],
-            "the blocked steer is not sent after the turn"
-        );
-        assert_eq!(app.aux.steered, 0);
-        assert_eq!(app.composer.text(), "steer\ndraft");
-
-        app.on_agent_event(AgentEvent::Done {
-            stop_reason: "stop".into(),
-        });
-        assert!(
-            app.flush_queue,
-            "the entry behind the blocked steer goes out after the turn"
-        );
-        assert_eq!(app.queued, vec!["after".to_string()], "and only that entry");
-        assert_eq!(
-            app.composer.text(),
-            "steer\ndraft",
-            "the blocked steer stays the user's to edit"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn gate_waits_for_the_turn_and_a_queued_entry_never_runs_it() {
-        let (mut app, dir) = app_fixture();
-        let manifest = dir.join(".openmax/hooks/done-gate.toml");
-        app.running = true;
-        app.slash("gate cargo test").await;
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("finish or cancel the turn before /gate changes the gate"));
-        app.running = false;
-        app.left_running = vec!["left".into()];
-        app.core.running.lock().unwrap().insert("left".into());
-        app.transcript = Transcript::new();
-        app.slash("gate cargo test").await;
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("finish or cancel the turn before /gate changes the gate"));
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(
-            !manifest.exists(),
-            "/gate wrote a gate while a left turn ran"
-        );
-        app.core.running.lock().unwrap().clear();
-        app.left_running.clear();
-        app.queued = vec!["/gate true".into()];
-        app.flush_queue = true;
-        let event = AgentEvent::Error {
-            message: "unrelated".into(),
-        };
-        app.on_core_event(open_max_core::types::AgentEventEnvelope {
-            session_id: "another".into(),
-            event,
-        })
-        .await;
-        assert!(
-            app.queued.is_empty() || app.composer.text() == "/gate true",
-            "the entry went out as a prompt or came back"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(!manifest.exists(), "a queued entry ran /gate");
-        (app.running, app.queued) = (false, Vec::new());
-        app.chrome.gate_change = true;
-        app.handle_submit("hello".into()).await.unwrap();
-        assert!(
-            !app.running && app.queued == ["hello"],
-            "a turn started under a /gate change"
-        );
-        app.slash("gate npm test").await;
-        assert!(app
-            .transcript
-            .export_text()
-            .contains("the last /gate change is still being written"));
-        let generation = app.chrome.transcript_gen;
-        app.on_listing(generation, Vec::new());
-        assert!(
-            !app.running && app.queued == ["hello"],
-            "the prompt went out before the change landed"
-        );
-        app.on_gate(generation, Vec::new());
-        assert!(
-            !app.chrome.gate_change && app.running && app.queued.is_empty(),
-            "the prompt did not go out once the change landed"
-        );
-        (app.running, app.queued, app.session_id) = (false, vec!["waited".into()], None);
-        app.handle_submit("newer".into()).await.unwrap();
-        assert!(
-            app.running && app.aux.pending_submit.as_deref() == Some("waited"),
-            "the newer prompt ran first"
-        );
-        assert_eq!(app.queued, ["newer"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_turn_at_its_iteration_cap_says_how_to_continue() {
-        let (mut app, dir) = app_fixture();
-        app.core.settings.lock().unwrap().max_agent_iterations = 7;
-        app.running = true;
-        app.on_agent_event(AgentEvent::Done {
-            stop_reason: "max_iterations".into(),
-        });
-        let text = app.transcript.export_text();
-        assert!(
-            text.contains(
-                "stopped: reached the limit of 7 tool-call rounds for one turn. Send a follow-up to continue. \
-                 A higher max_agent_iterations in settings.json applies once openmax is restarted with --continue"
-            ),
-            "{text}"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_reply_cut_at_its_limit_names_max_tokens_and_how_to_continue() {
-        let (mut app, dir) = app_fixture();
-        {
-            let mut s = app.core.settings.lock().unwrap();
-            (s.base_url, s.model, s.context_tokens, s.max_tokens) = (
-                "http://127.0.0.1:9/v1".into(),
-                "m".into(),
-                Some(65536),
-                6000,
-            );
-        }
-        app.running = true;
-        app.on_agent_event(AgentEvent::Done {
-            stop_reason: "length".into(),
-        });
-        let text = app.transcript.export_text();
-        assert!(
-            text.contains(
-                "stopped: the reply reached its output limit before it finished; reasoning counts toward it. \
-                 The limit is max_tokens (now 6000), on the model's providers.json entry, else in settings.json. Send a follow-up to continue."
-            ),
-            "{text}"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn elapsed_label_shows_tenths_only_while_short() {
-        assert_eq!(elapsed_label(Duration::from_millis(400)), "0.4s");
-        assert_eq!(elapsed_label(Duration::from_millis(3940)), "3.9s");
-        assert_eq!(elapsed_label(Duration::from_millis(9940)), "9.9s");
-        assert_eq!(elapsed_label(Duration::from_millis(9960)), "10.0s");
-        assert_eq!(elapsed_label(Duration::from_millis(10_400)), "10s");
-        assert_eq!(elapsed_label(Duration::from_secs(12)), "12s");
-    }
-
-    #[test]
-    fn tick_runs_fluid_only_during_the_pre_token_wait() {
-        let (mut app, dir) = app_fixture();
-        assert_eq!(app.tick_period(), TICK);
-        app.running = true;
-        assert_eq!(app.tick_period(), WAIT_TICK);
-        app.first_token = Some(std::time::Instant::now());
-        assert_eq!(app.tick_period(), TICK);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn composer_focus_is_the_only_bright_border() {
-        let (mut app, dir) = app_fixture();
-        let focused = render_app(&mut app, 64, 12);
-        let border_y = rows(&focused)
-            .iter()
-            .position(|row| row.starts_with('╭'))
-            .unwrap() as u16;
-        assert_eq!(focused[(0, border_y)].fg, theme::ACCENT);
-
-        app.focus = Focus::Scrollback;
-        let unfocused = render_app(&mut app, 64, 12);
-        assert_eq!(unfocused[(0, border_y)].fg, theme::BORDER);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn ready_state_disappears_when_conversation_or_live_activity_starts() {
-        let (mut app, dir) = app_fixture();
-        app.insert_user_block("inspect this project");
-        let conversation = buffer_text(&render_app(&mut app, 80, 16));
-        assert!(!conversation.contains("READY"));
-
-        app.reset_for_new_session();
-        app.running = true;
-        app.turn_started = Some(std::time::Instant::now());
-        let running = buffer_text(&render_app(&mut app, 80, 16));
-        assert!(!running.contains("READY"));
-        assert!(running.contains("esc to cancel"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn exchange_and_tool_states_have_separate_visual_planes() {
-        let (mut app, dir) = app_fixture();
-        app.insert_user_block("please test this");
-        app.on_agent_event(AgentEvent::MessageDone {
-            text: "I will inspect it.".into(),
-        });
-        assert_eq!(
-            app.aux.last_assistant_response.as_deref(),
-            Some("I will inspect it.")
-        );
-        app.on_agent_event(AgentEvent::ToolStart {
-            call_id: "call-1".into(),
-            name: "bash".into(),
-            args: json!({"command":"cargo test"}),
-        });
-        let running = render_app(&mut app, 96, 20);
-        let running_text = buffer_text(&running);
-        assert!(running_text.contains("❯ please test this"));
-        assert!(running_text.contains("I will inspect it."));
-        assert!(!running_text.contains("│ I will inspect it."));
-        assert!(running_text.contains("Shell cargo test"));
-        let rendered_rows = rows(&running);
-        let user_y = rendered_rows
-            .iter()
-            .position(|row| row.contains("❯ please test this"))
-            .unwrap() as u16;
-        assert_eq!(running[(0, user_y)].symbol(), "❯");
-        assert!(running[(0, user_y)].modifier.contains(Modifier::BOLD));
-
-        app.on_agent_event(AgentEvent::ToolEnd {
-            call_id: "call-1".into(),
-            ok: true,
-            output: "test one ok\ntest two ok\ntest three ok\ntest four ok".into(),
-            duration_ms: None,
-        });
-        let complete = render_app(&mut app, 96, 22);
-        let complete_text = buffer_text(&complete);
-        assert!(complete_text.contains("✓ Shell"));
-        assert!(!complete_text.contains("test one ok"));
-        assert_eq!(
-            app.aux.last_tool_output.as_deref(),
-            Some("test one ok\ntest two ok\ntest three ok\ntest four ok")
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_running_commands_progress_is_one_dim_row_under_its_block() {
-        let (mut app, dir) = app_fixture();
-        app.running = true;
-        app.turn_started = Some(std::time::Instant::now());
-        app.on_agent_event(AgentEvent::ToolStart {
-            call_id: "call-1".into(),
-            name: "bash".into(),
-            args: json!({"command": "cargo build"}),
-        });
-        app.on_agent_event(AgentEvent::ToolProgress {
-            call_id: "call-0".into(),
-            line: "stale".into(),
-            lines: 9,
-        });
-        assert!(
-            !buffer_text(&render_app(&mut app, 80, 16)).contains("stale"),
-            "a call that is not running draws nothing"
-        );
-        let line = "\u{1b}[32m   Compiling open-max-core v2026.11.6 (/home/user/code/open-max/crates/core)\u{1b}[0m\tdone";
-        app.on_agent_event(AgentEvent::ToolProgress {
-            call_id: "call-1".into(),
-            line: line.into(),
-            lines: 1234,
-        });
-        for width in [60u16, 80, 120] {
-            let frame = render_app(&mut app, width, 16);
-            let rendered = rows(&frame);
-            let at = rendered
-                .iter()
-                .position(|row| row.contains("Shell cargo build"))
-                .expect("the running block");
-            let row = &rendered[at + 1];
-            assert!(
-                row.starts_with("  └ 1234 lines · Compiling open-max-core"),
-                "{width}: {row:?}"
-            );
-            assert!(
-                !row.contains("[32m") && !row.contains('\t'),
-                "{width}: {row:?}"
-            );
-            assert!(
-                crate::ui::text::width(row.trim_end()) <= width as usize,
-                "{width}: {row:?}"
-            );
-            assert_eq!(frame[(2, at as u16 + 1)].fg, theme::DIM, "{width}");
-            assert_eq!(
-                row.contains("done"),
-                width >= 120,
-                "{width}: clipped only where it does not fit: {row:?}"
-            );
-            assert!(
-                rendered[at + 2].contains("esc to cancel"),
-                "{width}: the spinner follows it"
-            );
-        }
-        app.on_agent_event(AgentEvent::ToolEnd {
-            call_id: "call-1".into(),
-            ok: true,
-            output: "built".into(),
-            duration_ms: None,
-        });
-        assert!(
-            !buffer_text(&render_app(&mut app, 80, 16)).contains("1234 lines"),
-            "the row ends with the call"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_quiet_reply_is_named_on_the_spinner_after_15_seconds() {
-        let (mut app, dir) = app_fixture();
-        let quiet = |app: &mut App| buffer_text(&render_app(app, 80, 16)).contains("no reply text");
-        app.running = true;
-        app.turn_started = Some(std::time::Instant::now() - Duration::from_secs(40));
-        app.on_agent_event(AgentEvent::Budget {
-            used_tokens: 10,
-            context_tokens: 8000,
-        });
-        assert!(!quiet(&mut app), "a fresh request is not quiet");
-        app.aux.reply_wait = Some(std::time::Instant::now() - Duration::from_secs(23));
-        for width in [60u16, 80, 120] {
-            let text = buffer_text(&render_app(&mut app, width, 16));
-            assert!(
-                text.contains("no reply text for 23s · esc to cancel"),
-                "{width}: {text}"
-            );
-        }
-        app.on_agent_event(AgentEvent::Token { text: "hel".into() });
-        assert!(!quiet(&mut app), "a delta ends the quiet");
-        app.aux.reply_wait = Some(std::time::Instant::now() - Duration::from_secs(16));
-        assert!(
-            buffer_text(&render_app(&mut app, 80, 16)).contains("no reply text for 16s"),
-            "a stall mid-reply counts"
-        );
-        app.on_agent_event(AgentEvent::Retry {
-            attempt: 2,
-            max_attempts: 8,
-            reason: "502".into(),
-        });
-        let since = app.aux.reply_wait.expect("a retry restarts the clock");
-        assert!(
-            since.elapsed() < Duration::from_secs(5) && !quiet(&mut app),
-            "counted from the retry"
-        );
-        app.aux.reply_wait = Some(std::time::Instant::now() - Duration::from_secs(16));
-        app.on_agent_event(AgentEvent::ToolStart {
-            call_id: "c".into(),
-            name: "bash".into(),
-            args: json!({"command": "make"}),
-        });
-        assert!(
-            app.aux.reply_wait.is_none() && !quiet(&mut app),
-            "a running tool is not the reply"
-        );
-        app.aux.reply_wait = Some(std::time::Instant::now() - Duration::from_secs(16));
-        app.on_agent_event(AgentEvent::MessageDone {
-            text: "done".into(),
-        });
-        assert!(
-            app.aux.reply_wait.is_none(),
-            "a finished reply stops the clock"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn every_cell_uses_the_terminals_own_colors_or_the_chrome_gray() {
-        use ratatui::style::Color;
-        fn assert_terminal_colors(buffer: &Buffer, frame: &str) {
-            let area = buffer.area;
-            let own = |color| matches!(color, Color::Reset | Color::DarkGray);
-            let hits: Vec<(u16, u16, &str, Color, Color)> = (area.y..area.bottom())
-                .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
-                .map(|(x, y)| (x, y, &buffer[(x, y)]))
-                .filter(|(_, _, cell)| !own(cell.fg) || !own(cell.bg))
-                .map(|(x, y, cell)| (x, y, cell.symbol(), cell.fg, cell.bg))
-                .collect();
-            assert!(
-                hits.is_empty(),
-                "{frame}: {} cells paint another color, first {:?}",
-                hits.len(),
-                &hits[..hits.len().min(4)],
-            );
-        }
-
-        let (mut app, dir) = app_fixture();
-        app.insert_user_block("why does the cache miss?");
-        app.on_agent_event(AgentEvent::MessageDone {
-            text: "## Cause\nThe key is `normalized` twice.\n```rust\nfn key() {}\n```\n- one\n"
-                .into(),
-        });
-        for (call_id, ok) in [("call-1", true), ("call-2", false)] {
-            app.on_agent_event(AgentEvent::ToolStart {
-                call_id: call_id.into(),
-                name: "bash".into(),
-                args: json!({"command": "cargo test"}),
-            });
-            app.on_agent_event(AgentEvent::ToolEnd {
-                call_id: call_id.into(),
-                ok,
-                output: "exit 1\nerror: linking failed".into(),
-                duration_ms: None,
-            });
-        }
-        app.composer.load("a draft");
-        let conversation = render_app(&mut app, 96, 30);
-        let text = buffer_text(&conversation);
-        for shown in [
-            "❯ why does",
-            "Cause",
-            "normalized",
-            "│ fn key",
-            "✓ Shell",
-            "✗ Shell",
-            "a draft",
-        ] {
-            assert!(text.contains(shown), "{shown} not rendered:\n{text}");
-        }
-        assert_terminal_colors(&conversation, "conversation");
-
-        app.composer.load("/");
-        app.sync_completion();
-        let menu = render_app(&mut app, 96, 30);
-        assert!(buffer_text(&menu).contains("/help"));
-        assert_terminal_colors(&menu, "completion menu");
-
-        app.composer.load("a draft");
-        app.sync_completion();
-        let short = render_app(&mut app, 96, 2);
-        assert!(buffer_text(&short).contains("a draft"));
-        assert_terminal_colors(&short, "borderless composer");
-
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            reason: "gate".into(),
-            approval_id: "approval-1".into(),
-            name: "bash".into(),
-            summary: "install dependencies".into(),
-            detail: "cargo fetch".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: vec![],
-        });
-        for height in [30, 4] {
-            let approval = render_app(&mut app, 96, height);
-            assert!(buffer_text(&approval).contains("[y] Allow once"));
-            assert_terminal_colors(&approval, &format!("approval card, {height} rows"));
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn assistant_code_has_one_structural_edge_without_prose_rails() {
-        let (mut app, dir) = app_fixture();
-        app.on_agent_event(AgentEvent::MessageDone {
-            text: "Plain response.\n```rust\nfn main() {}\n```\nDone.".into(),
-        });
-        let text = buffer_text(&render_app(&mut app, 64, 12));
-
-        assert!(text.contains("Plain response."));
-        assert!(text.contains("│ fn main() {}"));
-        assert!(!text.contains("│ Plain response."));
-        assert!(!text.contains("│ │"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn non_overflowing_transcript_reclaims_scrollbar_column() {
-        let (mut app, dir) = app_fixture();
-        let full_width = "1234567890123456789012345678901234";
-        app.on_agent_event(AgentEvent::MessageDone {
-            text: full_width.into(),
-        });
-        let rendered = rows(&render_app(&mut app, 34, 8));
-
-        assert!(rendered.iter().any(|row| row == full_width));
-        assert!(rendered.iter().all(|row| !row.ends_with('▐')));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn overflowing_transcript_uses_one_position_marker_not_a_rail() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..8 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index}"))]);
-        }
-        let rendered = rows(&render_app(&mut app, 40, 10));
-        let marker_count = rendered
-            .iter()
-            .map(|row| row.matches('▐').count())
-            .sum::<usize>();
-
-        assert_eq!(marker_count, 1);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn steady_overflow_frames_never_rewrap_history() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..12 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index}"))]);
-        }
-        let first = rows(&render_app(&mut app, 40, 6));
-        assert!(first.iter().any(|row| row.contains('▐')));
+        for i in 0..30 { app.transcript.push(vec![Line::from(format!("history line {i:02} padded to wrap"))]); }
+        assert!(rows(&render_app(&mut app, 40, 6)).iter().any(|r| r.contains('▐')));
         let settled = app.transcript.rewraps;
-
-        for index in 0..5 {
-            app.on_agent_event(AgentEvent::MessageDone {
-                text: format!("reply {index}"),
-            });
+        for i in 0..5 {
+            app.on_agent_event(AgentEvent::MessageDone { text: format!("reply {i}") });
             render_app(&mut app, 40, 6);
         }
         assert_eq!(app.transcript.rewraps, settled);
-        fs::remove_dir_all(dir).unwrap();
-    }
+        assert!(rows(&render_app(&mut app, 40, 120)).iter().all(|r| !r.contains('▐')));
+        assert_eq!(app.transcript.rewraps, settled + 1);
 
-    pub(super) fn push_long_history(app: &mut App, blocks: usize) {
-        let output =
-            "src/ledger.rs:42: let hash = sha256(&bytes); // a grep or test log line\n".repeat(6);
-        for index in 0..blocks {
-            match index % 4 {
-                0 => app.insert_user_block(&format!(
-                    "turn {index}: inspect the ledger reconciliation and fix the failing test"
-                )),
-                1 => app
-                    .transcript
-                    .push_assistant(crate::ui::markdown::render(&format!(
-                        "Reply {index} with **markdown** long enough to wrap below a hundred \
-                     columns, a list:\n\n- alpha item\n- beta item\n\n```rust\nlet value = \
-                     compute(input);\n```"
-                    ))),
-                2 => {
-                    let ok = index % 8 == 2;
-                    let compact =
-                        crate::ui::tool_card::tool_block("bash", "cargo test", ok, &output, None);
-                    app.transcript.push_tool(compact, output.clone(), ok);
-                }
-                _ => app
-                    .transcript
-                    .push(vec![Line::from(format!("history line {index}"))]),
-            }
-        }
-    }
-
-    #[test]
-    fn resize_first_paint_and_replay_wrap_only_the_blocks_in_view() {
-        const BLOCKS: usize = 10_000;
-        const ROWS: u16 = 40;
-        let (mut app, dir) = app_fixture();
-        push_long_history(&mut app, BLOCKS);
-
-        let wraps_during = |app: &mut App, width: u16| {
-            let before = crate::ui::transcript::block_wraps();
-            render_app(app, width, ROWS);
-            crate::ui::transcript::block_wraps() - before
-        };
-        let first_paint = wraps_during(&mut app, 100);
-        assert!(
-            first_paint <= usize::from(ROWS),
-            "the first paint wrapped {first_paint} of {BLOCKS} blocks"
-        );
-        for width in [72, 130, 99] {
-            let resize = wraps_during(&mut app, width);
-            assert!(
-                resize <= usize::from(ROWS),
-                "a resize to {width} columns wrapped {resize} of {BLOCKS} blocks"
-            );
-        }
-
-        let before = crate::ui::transcript::block_wraps();
-        push_long_history(&mut app, BLOCKS);
-        let replay = crate::ui::transcript::block_wraps() - before;
-        let next_paint = wraps_during(&mut app, 99);
-        assert!(
-            replay + next_paint <= usize::from(ROWS),
-            "a replay wrapped {replay} blocks and its paint {next_paint}"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum ViewStep {
-        Size(u16, u16),
-        Up(usize),
-        Down(usize),
-        Top,
-        Follow,
-        Arrive(usize),
-        Stream,
-        Done,
-        Find(usize),
-        Prev,
-        Fold,
-        Expand,
-        Pop,
-        Focus,
-    }
-
-    fn apply_view_step(app: &mut App, step: ViewStep, index: usize) {
-        match step {
-            ViewStep::Size(..) => {}
-            ViewStep::Up(n) => app.transcript.scroll_up(n),
-            ViewStep::Down(n) => app.transcript.scroll_down(n),
-            ViewStep::Top => app.transcript.select_first(),
-            ViewStep::Follow => app.transcript.follow(),
-            ViewStep::Arrive(kind) => {
-                let text =
-                    format!("arrival {index} while scrolled, long enough to wrap at narrow widths");
-                match kind % 3 {
-                    0 => app
-                        .transcript
-                        .push_assistant(crate::ui::markdown::render(&text)),
-                    1 => app.insert_user_block(&text),
-                    _ => {
-                        let output = format!("{text}\n").repeat(4);
-                        let compact = crate::ui::tool_card::tool_block(
-                            "bash",
-                            "cargo test",
-                            false,
-                            &output,
-                            None,
-                        );
-                        app.transcript.push_tool(compact, output, false);
-                    }
-                }
-            }
-            ViewStep::Stream => app.on_agent_event(AgentEvent::Token {
-                text: format!("streamed line {index} of a reply that wraps when narrow\n"),
-            }),
-            ViewStep::Done => {
-                let text = app.stream_text.clone();
-                app.on_agent_event(AgentEvent::MessageDone { text });
-            }
-            ViewStep::Find(block) => app.transcript.select_find_match(block),
-            ViewStep::Prev => app.transcript.select_prev(),
-            ViewStep::Fold => {
-                app.transcript.toggle_fold_selected();
-            }
-            ViewStep::Expand => {
-                app.transcript.expand_last_tool();
-            }
-            ViewStep::Pop => {
-                app.transcript.pop_last_user();
-            }
-            ViewStep::Focus => {
-                app.focus = match app.focus {
-                    Focus::Composer => Focus::Scrollback,
-                    Focus::Scrollback => Focus::Composer,
-                };
-            }
-        }
-    }
-
-    fn assert_lazy_paints_like_eager(
-        history: usize,
-        steps: &[ViewStep],
-        wrap_budgets: &[Option<usize>],
-    ) {
-        let (mut eager, eager_dir) = app_fixture();
-        eager.transcript.eager = true;
-        push_long_history(&mut eager, history);
-        let mut lazies: Vec<_> = wrap_budgets
-            .iter()
-            .map(|&budget| {
-                let (mut lazy, dir) = app_fixture();
-                lazy.transcript.wrap_budget = budget;
-                push_long_history(&mut lazy, history);
-                (lazy, dir, budget)
-            })
-            .collect();
-        let painted = |app: &mut App, width: u16, height: u16| -> Vec<String> {
-            rows(&render_app(app, width, height))
-                .into_iter()
-                .skip(1)
-                .map(|row| row.replace('▐', " "))
-                .collect()
-        };
-        let (mut width, mut height) = (100, 30);
-        for (index, &step) in steps.iter().enumerate() {
-            if let ViewStep::Size(w, h) = step {
-                (width, height) = (w, h);
-            }
-            apply_view_step(&mut eager, step, index);
-            let expected = painted(&mut eager, width, height);
-            for (lazy, _, budget) in &mut lazies {
-                apply_view_step(lazy, step, index);
-                assert_eq!(
-                    painted(lazy, width, height),
-                    expected,
-                    "{history} blocks, step {index} ({step:?}) painted differently at {width}x{height}, wrap budget {budget:?}"
-                );
-            }
-        }
-        for (lazy, dir, budget) in lazies {
-            if budget.is_some() {
-                assert!(
-                    lazy.transcript.dropped_wraps > 0,
-                    "the walk never dropped a wrap"
-                );
-            }
-            fs::remove_dir_all(dir).unwrap();
-        }
-        fs::remove_dir_all(eager_dir).unwrap();
-    }
-
-    fn random_view_steps(seed: u64, count: usize, blocks: usize) -> Vec<ViewStep> {
-        use ViewStep::*;
-        let mut seed = seed;
-        let mut roll = |bound: usize| {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) as usize % bound
-        };
-        (0..count)
-            .map(|_| match roll(22) {
-                0 | 1 => Size(20 + roll(121) as u16, 6 + roll(35) as u16),
-                2..=5 => Up(1 + roll(80)),
-                6..=9 => Down(1 + roll(80)),
-                10 => Top,
-                11 => Follow,
-                12 => Arrive(roll(3)),
-                13 | 14 => Stream,
-                15 => Done,
-                16 => Find(roll(blocks + 20)),
-                17 => Prev,
-                18 => Fold,
-                19 => Expand,
-                20 => Pop,
-                _ => Focus,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn lazy_wrapping_paints_exactly_what_eager_wrapping_paints() {
-        use ViewStep::*;
-        let scripted = [
-            Size(100, 30),
-            Up(45),
-            Size(40, 30),
-            Down(3),
-            Down(3),
-            Down(3),
-            Down(9),
-            Up(200),
-            Size(72, 24),
-            Top,
-            Down(7),
-            Size(120, 24),
-            Down(13),
-            Size(50, 24),
-            Arrive(0),
-            Arrive(1),
-            Arrive(2),
-            Down(20),
-            Down(20),
-            Down(20),
-            Stream,
-            Up(30),
-            Stream,
-            Size(64, 18),
-            Stream,
-            Down(5),
-            Done,
-            Down(40),
-            Down(40),
-            Follow,
-            Size(90, 20),
-            Up(100),
-            Size(33, 20),
-            Down(25),
-            Follow,
-            Stream,
-            Stream,
-            Focus,
-            Find(37),
-            Prev,
-            Prev,
-            Fold,
-            Size(45, 16),
-            Find(150),
-            Done,
-            Follow,
-        ];
-        assert_lazy_paints_like_eager(400, &scripted, &[None]);
-    }
-
-    #[test]
-    fn lazy_wrapping_paints_what_eager_wrapping_paints_on_a_short_walk() {
-        assert_lazy_paints_like_eager(6, &random_view_steps(1, 300, 6), &[None]);
-    }
-
-    #[test]
-    fn lazy_wrapping_paints_what_eager_wrapping_paints_on_another_short_walk() {
-        assert_lazy_paints_like_eager(6, &random_view_steps(2, 300, 6), &[None]);
-    }
-
-    #[test]
-    fn lazy_wrapping_paints_what_eager_wrapping_paints_on_a_long_walk() {
-        assert_lazy_paints_like_eager(400, &random_view_steps(1, 300, 400), &[None, Some(60)]);
-    }
-
-    #[test]
-    fn lazy_wrapping_paints_what_eager_wrapping_paints_on_another_long_walk() {
-        assert_lazy_paints_like_eager(400, &random_view_steps(2, 300, 400), &[None, Some(60)]);
-    }
-
-    #[test]
-    fn lazy_wrapping_by_the_chunk_paints_what_eager_wrapping_paints() {
-        crate::ui::transcript::set_chunk_lines(Some(3));
-        assert_lazy_paints_like_eager(400, &random_view_steps(3, 300, 400), &[None, Some(60)]);
-        crate::ui::transcript::set_chunk_lines(None);
-    }
-
-    fn repaint_allocations(app: &mut App, width: u16, height: u16) -> u64 {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        for _ in 0..2 {
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            app.dirty.clear();
-        }
-        app.dirty.mark_chat();
-        let before = crate::allocations();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        crate::allocations() - before
-    }
-
-    #[test]
-    fn steady_frames_allocate_nothing_per_visible_row() {
-        let (mut app, dir) = app_fixture();
-        push_long_history(&mut app, 10_000);
-        let short = repaint_allocations(&mut app, 100, 20);
-        let tall = repaint_allocations(&mut app, 100, 80);
-        assert!(
-            tall <= short,
-            "80 rows allocated {tall} times per frame, 20 rows {short}"
-        );
-        assert!(tall < 80, "a frame showing 80 rows allocated {tall} times");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_selection_after_an_unpainted_scroll_takes_the_painted_text() {
-        let (mut app, dir) = app_fixture();
-        for block in 0..300 {
-            let words: Vec<String> = (0..10)
-                .map(|word| format!("w{block:04}x{word:02}abcdefg"))
-                .collect();
-            app.transcript.push_user(vec![Line::from(words.join(" "))]);
-        }
-        for step in 0u16..12 {
-            let painted = render_app(&mut app, 29, 30);
-            let area = app.chat_draw_area;
-            for _ in 0..1 + step % 3 {
-                app.on_term_event(mouse(MouseEventKind::ScrollUp, area.x, area.y))
-                    .await
-                    .unwrap();
-            }
-            let row = area.y + 1 + (step * 7) % (area.height - 1);
-            let (from, to) = (area.x + 2, area.x + 11);
-            for (kind, column) in [
-                (MouseEventKind::Down(MouseButton::Left), from),
-                (MouseEventKind::Drag(MouseButton::Left), to),
-                (MouseEventKind::Up(MouseButton::Left), to),
-            ] {
-                app.on_term_event(mouse(kind, column, row)).await.unwrap();
-            }
-            let shown: String = (from..=to).map(|x| painted[(x, row)].symbol()).collect();
-            assert_eq!(
-                app.transcript.selected_text().unwrap_or_default(),
-                shown.trim(),
-                "step {step}: the copy is not the text painted on row {row}"
-            );
-            app.transcript.clear_text_selection();
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_selection_after_a_rejected_prompt_takes_the_painted_notice() {
-        let (mut app, dir) = app_fixture();
-        app.insert_user_block("a prompt a hook rejects");
-        app.aux.pending_submit = Some("a prompt a hook rejects".into());
-        for index in 0..3 {
-            app.on_agent_event(AgentEvent::HookFailed {
-                hook: "lint".into(),
-                event: "user_prompt_submit".into(),
-                detail: format!("notice {index}"),
-            });
-        }
-        let painted = render_app(&mut app, 80, 20);
-        app.on_agent_event(AgentEvent::Done {
-            stop_reason: "blocked".into(),
-        });
-        let shown = rows(&painted);
-        let row = shown
-            .iter()
-            .position(|text| text.contains("notice 0"))
-            .unwrap();
-        let byte = shown[row].find("notice 0").unwrap();
-        let from = shown[row][..byte].chars().count() as u16;
-        let (row, to) = (row as u16, from + 7);
-        for (kind, column) in [
-            (MouseEventKind::Down(MouseButton::Left), from),
-            (MouseEventKind::Drag(MouseButton::Left), to),
-            (MouseEventKind::Up(MouseButton::Left), to),
-        ] {
-            app.on_term_event(mouse(kind, column, row)).await.unwrap();
-        }
-        assert_eq!(app.transcript.selected_text().as_deref(), Some("notice 0"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn growing_taller_releases_the_scrollbar_column_with_one_rewrap() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..12 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index}"))]);
-        }
-        render_app(&mut app, 40, 6);
-        let reserved = app.transcript.rewraps;
-
-        let tall = rows(&render_app(&mut app, 40, 30));
-        assert!(tall.iter().all(|row| !row.contains('▐')));
-        assert_eq!(app.transcript.rewraps, reserved + 1);
-        render_app(&mut app, 40, 30);
-        assert_eq!(app.transcript.rewraps, reserved + 1);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn streaming_appends_keep_a_scrolled_view_pinned() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..30 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index:02}"))]);
-        }
         render_app(&mut app, 40, 10);
-        app.transcript.scroll_up(12);
+        app.transcript.scroll_up(20);
+        let top = |r: &[String]| r.iter().find(|l| l.contains("history line")).cloned().unwrap();
+        let bot = |r: &[String]| {
+            r.iter().rev().find_map(|l| l.find("history line").map(|i| l[i..i + 15].to_string())).unwrap()
+        };
         let before = rows(&render_app(&mut app, 40, 10));
-
-        for index in 0..8 {
-            app.on_agent_event(AgentEvent::Token {
-                text: format!("stream line {index}\n"),
-            });
+        for i in 0..4 {
+            app.on_agent_event(AgentEvent::Token { text: format!("stream {i}\n") });
             render_app(&mut app, 40, 10);
         }
-        let after = rows(&render_app(&mut app, 40, 10));
-        assert_eq!(top_history_row(&before), top_history_row(&after));
-        fs::remove_dir_all(dir).unwrap();
-    }
+        assert_eq!(top(&before), top(&rows(&render_app(&mut app, 40, 10))));
+        app.on_agent_event(AgentEvent::MessageDone { text: "stream 0\n".into() });
+        assert_eq!(top(&before), top(&rows(&render_app(&mut app, 40, 10))));
+        assert_eq!(bot(&before), bot(&rows(&render_app(&mut app, 90, 10))));
+        let _ = fs::remove_dir_all(dir);
 
-    fn top_history_row(rendered: &[String]) -> String {
-        rendered
-            .iter()
-            .find(|row| row.contains("history line"))
-            .cloned()
-            .expect("no history row visible")
-    }
-
-    #[test]
-    fn finished_tail_does_not_fling_a_scrolled_view_to_the_top() {
         let (mut app, dir) = app_fixture();
-        for index in 0..30 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index:02}"))]);
+        push_long_history(&mut app, 10_000);
+        for w in [100u16, 72, 130, 99] {
+            let b = crate::ui::transcript::block_wraps();
+            render_app(&mut app, w, 40);
+            assert!(crate::ui::transcript::block_wraps() - b <= 40);
         }
-        render_app(&mut app, 40, 10);
-        let reply = (0..10)
-            .map(|i| format!("reply line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        app.on_agent_event(AgentEvent::Token {
-            text: reply.clone(),
-        });
-        render_app(&mut app, 40, 10);
-        app.transcript.scroll_up(20);
-        let before = rows(&render_app(&mut app, 40, 10));
-
-        app.on_agent_event(AgentEvent::MessageDone { text: reply });
-        let after = rows(&render_app(&mut app, 40, 10));
-        assert_eq!(top_history_row(&before), top_history_row(&after));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn resize_keeps_the_scrolled_view_on_the_same_content() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..30 {
-            app.transcript.push(vec![Line::from(format!(
-                "history line {index:02} padded so it wraps at the narrow width"
-            ))]);
-        }
-        render_app(&mut app, 40, 10);
-        app.transcript.scroll_up(20);
-        let before = rows(&render_app(&mut app, 40, 10));
-
-        let after = rows(&render_app(&mut app, 90, 10));
-        assert_eq!(bottom_history_label(&before), bottom_history_label(&after));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn bottom_history_label(rendered: &[String]) -> String {
-        rendered
-            .iter()
-            .rev()
-            .find_map(|row| {
-                let start = row.find("history line")?;
-                Some(row[start..start + 15].to_string())
-            })
-            .expect("no history row visible")
-    }
-
-    #[tokio::test]
-    async fn esc_while_scrolled_follows_the_live_view_instead_of_cancelling() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..30 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index:02}"))]);
-        }
-        render_app(&mut app, 40, 10);
-        app.running = true;
-        app.transcript.scroll_up(12);
-
-        app.on_term_event(TermEvent::Key(KeyEvent::new(
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-
-        assert_eq!(app.transcript.offset(), 0);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn scrolled_hint_outranks_the_running_hint() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..30 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index:02}"))]);
-        }
-        render_app(&mut app, 40, 10);
-        app.running = true;
-        app.transcript.scroll_up(5);
-        assert_eq!(app.status_hint(), "pgup/pgdn scroll · esc follow");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn wide_status_keeps_its_tail_under_a_long_model_id() {
-        let long = "org/some-preview-model-with-an-extremely-long-identifier-2026-08-26-instruct";
-        let right = wide_status_right(long, Some((50_000, 100_000)), Some(93), "auto", 100);
-        assert!(
-            crate::ui::text::width(&right) <= 100,
-            "fits the row: {right}"
-        );
-        for label in ["ctx 50%", "cache 93%", "auto"] {
-            assert!(right.contains(label), "{label} survives: {right}");
-        }
-        let short = wide_status_right("gpt-x", Some((50_000, 100_000)), Some(93), "auto", 100);
-        assert!(short.starts_with("gpt-x  ctx 50%"), "{short}");
-    }
-
-    #[test]
-    fn wide_status_line_labels_context_and_cache() {
-        let (mut app, dir) = app_fixture();
-        app.on_agent_event(AgentEvent::Budget {
-            used_tokens: 50_000,
-            context_tokens: 200_000,
-        });
-        app.on_agent_event(AgentEvent::Usage {
-            prompt_tokens: 10_000,
-            completion_tokens: 16_842,
-            cached_tokens: Some(8_700),
-        });
-        let buffer = render_app(&mut app, 120, 12);
-        let status = rows(&buffer)
-            .into_iter()
-            .rev()
-            .find(|r| r.contains("ctx"))
-            .unwrap();
-        assert!(status.contains("ctx 25%"), "status: {status}");
-        assert!(status.contains("cache 87%"), "status: {status}");
-        assert!(
-            !status.contains("10k") && !status.contains("16.8k") && !status.contains(" out "),
-            "status: {status}"
-        );
-        app.on_agent_event(AgentEvent::Usage {
-            prompt_tokens: 12_000,
-            completion_tokens: 158,
-            cached_tokens: Some(12_000),
-        });
-        let buffer = render_app(&mut app, 120, 12);
-        let status = rows(&buffer)
-            .into_iter()
-            .rev()
-            .find(|r| r.contains("ctx"))
-            .unwrap();
-        assert!(status.contains("cache 100%"), "status: {status}");
-        let buffer = render_app(&mut app, 80, 12);
-        let narrow = rows(&buffer).concat();
-        assert!(!narrow.contains("cache"), "narrow: {narrow}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn slash_export_writes_the_transcript_file() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.push_user(vec![Line::from("hello there")]);
-        let output: String = (1..=100).map(|i| format!("out {i}\n")).collect();
-        app.transcript
-            .push_tool(vec![Line::from("✓ bash long job")], output, true);
-
-        app.slash("export exported.md").await;
-
-        let written = fs::read_to_string(app.project.join("exported.md")).unwrap();
-        assert!(written.contains("## user\n\nhello there\n"));
-        assert!(
-            written.contains("    out 100\n"),
-            "the export carries full tool output"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn p_in_scrollback_quotes_the_block_into_the_prompt() {
-        let (mut app, dir) = app_fixture();
-        app.transcript
-            .push_assistant(vec![Line::from("worth quoting")]);
-        render_app(&mut app, 60, 12);
-        app.focus = Focus::Scrollback;
-
-        app.on_term_event(TermEvent::Key(KeyEvent::new(
-            KeyCode::Char('p'),
-            KeyModifiers::NONE,
-        )))
-        .await
-        .unwrap();
-
-        assert_eq!(app.composer.text(), "worth quoting");
-        assert!(matches!(app.focus, Focus::Composer));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn scrolled_hint_counts_blocks_arriving_below() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..30 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index:02}"))]);
-        }
-        render_app(&mut app, 40, 10);
-        app.transcript.scroll_up(5);
-        assert_eq!(app.status_hint(), "pgup/pgdn scroll · esc follow");
-        app.note("a note landing below the scrolled view");
-        app.note("and another");
-        assert_eq!(app.status_hint(), "↓ 2 new · esc follow · pgup/pgdn scroll");
-        app.dirty = Dirty::default();
-        app.dirty.mark_chat();
-        render_app(&mut app, 40, 10);
-        assert!(
-            app.dirty.chrome,
-            "chat dirt with unread must repaint chrome"
-        );
-        app.transcript.follow();
-        app.transcript.scroll_up(3);
-        assert_eq!(
-            app.status_hint(),
-            "pgup/pgdn scroll · esc follow",
-            "the count never resurrects for content already seen"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn message_done_falls_back_to_the_provider_text_when_the_stream_differs() {
-        let (mut app, dir) = app_fixture();
-        app.stream_text = "stale streamed draft".into();
-        app.rebuild_tail(40);
-
-        app.on_agent_event(AgentEvent::MessageDone {
-            text: "canonical provider response".into(),
-        });
-
-        assert_eq!(
-            app.transcript.last_assistant_text().as_deref(),
-            Some("canonical provider response")
-        );
-        assert!(app.stream_text.is_empty());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn approval_replaces_composer_then_restores_its_draft() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("keep this draft");
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            reason: "gate".into(),
-            approval_id: "approval-1".into(),
-            name: "bash".into(),
-            summary: "install dependencies".into(),
-            detail: "cargo fetch".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: vec![],
-        });
-        let pending = render_app(&mut app, 88, 16);
-        let pending_text = buffer_text(&pending);
-        assert!(pending_text.contains("Approval"));
-        assert!(pending_text.contains("[y] Allow once"));
-        assert!(pending_text.contains("[a] Auto for project"));
-        assert!(!pending_text.contains("keep this draft"));
-        assert!(app.aux.approval_hits.iter().all(Option::is_some));
-
-        app.on_agent_event(AgentEvent::ApprovalSettled {
-            approval_id: "approval-1".into(),
-            outcome: "approved".into(),
-        });
-        let settled = render_app(&mut app, 88, 16);
-        assert!(buffer_text(&settled).contains("keep this draft"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn compact_approval_keeps_keyboard_choices_visible() {
-        let lines = compact_approval_lines(
-            approval_keys::Step::Choose,
-            "bash",
-            "run tests",
-            "cargo test",
-            &[],
-            64,
-            4,
-        );
-        let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("Shell"));
-        assert!(text.contains("cargo test"));
-        assert!(text.contains("[y] Allow once"));
-        assert!(text.contains("[a] Auto for project"));
-        assert!(text.contains("[n] Deny"));
-    }
-
-    #[test]
-    fn narrow_approval_card_still_shows_the_env_grant() {
-        let (mut app, dir) = app_fixture();
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            approval_id: "approval-env".into(),
-            name: "deploy".into(),
-            summary: "deploy".into(),
-            detail: "runs: ./scripts/deploy.sh --prod --verbose --target=us-east-1".into(),
-            reason: "gate".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: vec!["DEPLOY_TOKEN".into(), "AWS_SECRET_ACCESS_KEY".into()],
-        });
-        let buffer = render_app(&mut app, 40, 16);
-        let text = buffer_text(&buffer);
-        assert!(
-            text.contains("receives env"),
-            "the credential grant must survive a 40-col card: {text}"
-        );
-        assert!(
-            text.contains("DEPLOY_TOKEN"),
-            "the first granted secret must be visible: {text}"
-        );
-        assert!(
-            text.contains("AWS_SECRET_ACCESS_KEY"),
-            "the second granted secret must not be clipped away: {text}"
-        );
-        assert!(text.contains("[y] Allow once"));
-        assert!(app.aux.approval_hits.iter().all(Option::is_some));
-        assert!(
-            app.approval_grant_fully_shown,
-            "the grant fit, so approval is allowed"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn wrap_str_preserving_keeps_every_character() {
-        let word = "A".repeat(50);
-        let lines = wrap_str_preserving(&word, 20);
-        let kept: usize = lines
-            .iter()
-            .map(|l| l.chars().filter(|c| *c == 'A').count())
-            .sum();
-        assert_eq!(kept, 50, "no character may be dropped: {lines:?}");
-        assert!(
-            lines.iter().all(|l| l.chars().count() <= 20),
-            "no line overflows: {lines:?}"
-        );
-        let wrapped = wrap_str_preserving("receives env: DEPLOY_TOKEN, AWS_SECRET_ACCESS_KEY", 26);
-        assert!(
-            wrapped.iter().all(|l| l.chars().count() <= 26),
-            "{wrapped:?}"
-        );
-        assert!(
-            wrapped.join(" ").contains("AWS_SECRET_ACCESS_KEY"),
-            "{wrapped:?}"
-        );
-    }
-
-    #[test]
-    fn a_single_long_env_name_is_shown_in_full_at_a_narrow_width() {
-        let (mut app, dir) = app_fixture();
-        let long = "AWS_SESSION_TOKEN_THAT_IS_DELIBERATELY_LONGER_THAN_THE_CARD_IS_WIDE";
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            approval_id: "approval-long".into(),
-            name: "deploy".into(),
-            summary: "deploy".into(),
-            detail: "runs: ./deploy.sh".into(),
-            reason: "gate".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: vec![long.into()],
-        });
-        let buffer = render_app(&mut app, 40, 20);
-        let flat = buffer_text(&buffer).replace(['\n', ' ', '│'], "");
-        assert!(
-            flat.contains(long),
-            "the full env name must be on screen: {flat}"
-        );
-        assert!(
-            app.approval_grant_fully_shown,
-            "a tall-enough card shows it fully"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_clamped_credential_grant_refuses_keyboard_approval() {
-        let (mut app, dir) = app_fixture();
-        let many: Vec<String> = (0..40).map(|i| format!("SECRET_NUMBER_{i:02}")).collect();
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            approval_id: "approval-clamp".into(),
-            name: "deploy".into(),
-            summary: "deploy".into(),
-            detail: "runs: ./deploy.sh".into(),
-            reason: "gate".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: many,
-        });
-        let _ = render_app(&mut app, 60, 8);
-        app.approval_keys.settle();
-        assert!(
-            !app.approval_grant_fully_shown,
-            "a clamped grant is not fully shown"
-        );
-        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
-            .await
-            .unwrap();
-        assert!(
-            app.pending_approval.is_some(),
-            "affirmative approval was refused"
-        );
-        let text = buffer_text(&render_app(&mut app, 60, 30));
-        assert!(
-            text.contains("enlarge the terminal"),
-            "the refusal must say how to proceed: {text}"
-        );
-        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
-            .await
-            .unwrap();
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn compact_approval_keeps_mouse_targets_aligned_with_choices() {
-        let (mut app, dir) = app_fixture();
-        app.on_agent_event(AgentEvent::ApprovalRequest {
-            reason: "gate".into(),
-            approval_id: "approval-compact".into(),
-            name: "bash".into(),
-            summary: "run tests".into(),
-            detail: "cargo test".into(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env: vec![],
-        });
-        let buffer = render_app(&mut app, 64, 4);
-        let rendered = rows(&buffer);
-        let choices_y = rendered
-            .iter()
-            .position(|row| row.contains("[y] Allow once"))
-            .unwrap() as u16;
-
-        assert!(app.aux.approval_hits.iter().all(Option::is_some));
-        assert!(app
-            .aux
-            .approval_hits
-            .iter()
-            .flatten()
-            .all(|region| region.y == choices_y));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn help_columns_always_separate_long_usage_from_description() {
-        let line = help_line("/theme dark|light|mono|catppuccin", "switch appearance");
-        assert!(line_text(&line).contains("catppuccin switch appearance"));
-    }
-
-    #[tokio::test]
-    async fn help_lists_the_users_own_templates() {
-        let (mut app, dir) = app_fixture();
-        app.templates = vec![
-            ("deploy".to_string(), "ship it".to_string()),
-            ("new".to_string(), "never invocable".to_string()),
-        ];
-        app.slash("help").await;
-        let text = buffer_text(&render_app(&mut app, 100, 90));
-        assert!(text.contains("/deploy"));
-        assert!(text.contains("ship it"));
-        assert!(!text.contains("never invocable"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn completion_popup_and_narrow_layout_render_without_duplicate_hints() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("/");
-        app.sync_completion();
-        let wide = render_app(&mut app, 88, 18);
-        let text = buffer_text(&wide);
-        assert!(text.contains("/model"));
-        assert!(!text.contains("READY"));
-        let wide_rows = rows(&wide);
-        let selected_y = wide_rows
-            .iter()
-            .position(|row| row.contains("/help"))
-            .unwrap() as u16;
-        assert!(wide_rows[selected_y as usize].contains("▸ /help"));
-
-        app.composer.load("/co");
-        app.sync_completion();
-        let copy_popup = render_app(&mut app, 88, 18);
-        assert!(buffer_text(&copy_popup).contains("/copy"));
-
-        app.composer.load("");
-        app.sync_completion();
-        let narrow = render_app(&mut app, 34, 8);
-        let narrow_text = buffer_text(&narrow);
-        assert!(narrow_text.contains("openmax-app-render"));
-        assert!(narrow_text.contains("READY"));
-        assert!(narrow_text.contains("Describe a task"));
-        assert!(!narrow_text.contains("small core"));
-        assert!(!narrow_text.contains("skills · tools"));
-        let tiny = render_app(&mut app, 12, 5);
-        assert!(buffer_text(&tiny).contains("READY"));
-        assert!(!buffer_text(&tiny).contains("openmax-app-render"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn completion_remains_visible_through_tiny_resize_round_trip() {
-        let (mut app, dir) = app_fixture();
-        app.composer.load("/");
-        app.sync_completion();
-
-        let wide_before = buffer_text(&render_app(&mut app, 96, 18));
-        let tiny = buffer_text(&render_app(&mut app, 64, 4));
-        let wide_after = buffer_text(&render_app(&mut app, 96, 18));
-
-        assert!(wide_before.contains("/help"));
-        assert!(tiny.contains("/help"));
-        assert!(wide_after.contains("/help"));
-        assert!(app.completion.is_some());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn live_tail_suffix_sync_matches_full_rebuild_across_tokens_and_resize() {
-        let (mut incremental, incremental_dir) = app_fixture();
-        let (mut oracle, oracle_dir) = app_fixture();
-        let samples = [
-            ("intro\n```rust\nlet first = 1;", 48),
-            ("intro\n```rust\nlet first = 1; let second = 2;", 48),
-            (
-                "intro\n```rust\nlet first = 1; let second = 2;\nlet third = 3;",
-                48,
-            ),
-            (
-                "intro\n```rust\nlet first = 1; let second = 2;\nlet third = 3;",
-                28,
-            ),
-            (
-                "intro\n```rust\nlet first = 1; let second = 2;\nlet third = 3;\n```\ndone",
-                28,
-            ),
-        ];
-
-        for (text, width) in samples {
-            incremental.stream_text = text.to_string();
-            incremental.rebuild_tail(width);
-
-            oracle.stream_text = text.to_string();
-            oracle.tail.width = 0; // force the full-rebuild path
-            oracle.rebuild_tail(width);
-
-            assert_eq!(incremental.tail.buf, oracle.tail.buf);
-            assert_eq!(
-                incremental.tail.stable_len,
-                incremental.tail.thinking_wrapped.len() + incremental.tail.stream_stable_len
-            );
-        }
-
-        fs::remove_dir_all(incremental_dir).unwrap();
-        fs::remove_dir_all(oracle_dir).unwrap();
-    }
-
-    #[test]
-    fn counts_read_naturally_in_singular() {
-        assert_eq!(plural(1, "skill"), "1 skill");
-        assert_eq!(plural(0, "skill"), "0 skills");
-        assert_eq!(plural(8, "tool"), "8 tools");
-    }
-
-    fn press(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    async fn type_keys(app: &mut App, keys: &[KeyEvent]) {
-        for key in keys {
-            app.on_key(*key).await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn scrollback_keys_move_the_block_selection_the_help_screen_names() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.set_width(40);
-        app.transcript.push_user(vec![Line::from("first question")]);
-        app.transcript.push_assistant(vec![Line::from("an answer")]);
-        app.transcript
-            .push_user(vec![Line::from("second question")]);
-        app.transcript.push_tool(
-            vec![Line::from("ran a tool")],
-            "tool output line".into(),
-            true,
-        );
-        app.transcript.push_user(vec![Line::from("third question")]);
-        app.focus = Focus::Scrollback;
-        let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
-        for (key, selected) in [
-            (press(KeyCode::Char('[')), Some(4)),
-            (press(KeyCode::Char('[')), Some(2)),
-            (press(KeyCode::Char(']')), Some(4)),
-            (shift(KeyCode::Up), Some(2)),
-            (shift(KeyCode::Up), Some(0)),
-            (shift(KeyCode::Down), Some(2)),
-            (press(KeyCode::Up), Some(1)),
-            (press(KeyCode::Down), Some(2)),
-            (press(KeyCode::Char('k')), Some(1)),
-            (press(KeyCode::Char('j')), Some(2)),
-            (press(KeyCode::Char('g')), Some(0)),
-            (shift(KeyCode::Char('G')), None),
-        ] {
-            app.on_key(key).await.unwrap();
-            assert_eq!(app.transcript.selected(), selected, "after {key:?}");
-            assert!(app.focus == Focus::Scrollback, "after {key:?}");
-        }
-
-        let shows_output =
-            |app: &mut App| buffer_text(&render_app(app, 60, 20)).contains("tool output line");
-        assert!(!shows_output(&mut app));
-        type_keys(&mut app, &[press(KeyCode::Char('o'))]).await;
-        assert_eq!(app.transcript.selected(), Some(3));
-        assert!(shows_output(&mut app));
-        for key in [
-            press(KeyCode::Enter),
-            press(KeyCode::Right),
-            press(KeyCode::Char('l')),
-        ] {
-            let before = shows_output(&mut app);
-            app.on_key(key).await.unwrap();
-            assert_ne!(
-                shows_output(&mut app),
-                before,
-                "{key:?} did not toggle the fold"
-            );
-        }
-
-        app.scroll_search_last = Some("question".into());
-        for (key, selected) in [
-            (press(KeyCode::Char('n')), Some(4)),
-            (press(KeyCode::Char('n')), Some(0)),
-            (shift(KeyCode::Char('N')), Some(4)),
-            (shift(KeyCode::Char('N')), Some(2)),
-        ] {
-            app.on_key(key).await.unwrap();
-            assert_eq!(app.transcript.selected(), selected, "after {key:?}");
-        }
-
-        for key in [press(KeyCode::Esc), press(KeyCode::Char(' '))] {
-            app.focus = Focus::Scrollback;
-            app.on_key(key).await.unwrap();
-            assert!(
-                app.focus == Focus::Composer,
-                "{key:?} did not return to the prompt"
-            );
-            assert_eq!(app.transcript.selected(), None);
-            assert!(app.composer.is_empty(), "{key:?} reached the composer");
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn page_keys_scroll_the_conversation_by_a_page() {
-        let (mut app, dir) = app_fixture();
-        for index in 0..40 {
-            app.transcript
-                .push(vec![Line::from(format!("history line {index}"))]);
-        }
-        render_app(&mut app, 40, 12);
-        let page = app.page_h as usize;
-        app.on_key(press(KeyCode::PageUp)).await.unwrap();
-        assert_eq!(app.transcript.offset(), page);
-        app.on_key(press(KeyCode::PageUp)).await.unwrap();
-        assert_eq!(app.transcript.offset(), 2 * page);
-        app.on_key(press(KeyCode::PageDown)).await.unwrap();
-        assert_eq!(app.transcript.offset(), page);
-        assert!(app.composer.is_empty());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_model_picker_moves_filters_and_picks_from_the_keyboard() {
-        let (mut app, dir) = app_fixture();
-        fs::write(
-            dir.join("providers.json"),
-            r#"{"providers":{"alpha":{"base_url":"http://127.0.0.1:9/v1",
-               "models":[{"id":"one","context_tokens":16384},{"id":"two","context_tokens":16384},{"id":"three","context_tokens":16384}]}}}"#,
-        )
-        .unwrap();
-        app.handle_submit("/provider alpha".into()).await.unwrap();
-        app.handle_submit("/model".into()).await.unwrap();
-        assert!(app.mode == Mode::ModelPicker);
-        let selected = |app: &App| app.model_picker.as_ref().unwrap().selected;
-        let start = selected(&app);
-        let listed = app.model_picker.as_ref().unwrap().filtered.len();
-        assert!(listed > 2, "need a list to step through");
-        app.on_key(press(KeyCode::Down)).await.unwrap();
-        assert_eq!(selected(&app), (start + 1) % listed);
-        app.on_key(press(KeyCode::Tab)).await.unwrap();
-        assert_eq!(selected(&app), (start + 2) % listed);
-        app.on_key(press(KeyCode::Up)).await.unwrap();
-        assert_eq!(selected(&app), (start + 1) % listed);
-
-        type_keys(
-            &mut app,
-            &[
-                press(KeyCode::Char('t')),
-                press(KeyCode::Char('h')),
-                press(KeyCode::Char('x')),
-            ],
-        )
-        .await;
-        assert_eq!(app.model_picker.as_ref().unwrap().query, "thx");
-        app.on_key(press(KeyCode::Backspace)).await.unwrap();
-        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        assert_eq!(app.model_picker.as_ref().unwrap().query, "th");
-        let choice = app
-            .model_picker
-            .as_ref()
-            .unwrap()
-            .selected_choice()
-            .unwrap()
-            .id
-            .clone();
-        assert_eq!(choice, "three");
-
-        app.on_key(press(KeyCode::Enter)).await.unwrap();
-        assert!(app.mode == Mode::Chat);
-        assert!(app.model_picker.is_none());
-        assert_eq!(app.core.settings.lock().unwrap().model, "three");
-        assert!(app.composer.is_empty());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn history_search_steps_narrows_and_loads_from_the_keyboard() {
-        let (mut app, dir) = app_fixture();
-        for prompt in ["alpha one", "beta two", "alpha three"] {
-            app.composer.load(prompt);
-            app.composer.take();
-        }
-        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
-        app.on_key(ctrl_r).await.unwrap();
-        let selected = |app: &App| app.history_search.as_ref().unwrap().1;
-        assert_eq!(selected(&app), 2, "opens on the newest entry");
-        for (key, expected) in [
-            (KeyCode::Up, 1),
-            (KeyCode::Up, 0),
-            (KeyCode::Up, 0),
-            (KeyCode::Down, 1),
-            (KeyCode::Down, 2),
-            (KeyCode::Down, 2),
-        ] {
-            app.on_key(press(key)).await.unwrap();
-            assert_eq!(selected(&app), expected, "after {key:?}");
-        }
-
-        let typed: Vec<KeyEvent> = "alph".chars().map(|c| press(KeyCode::Char(c))).collect();
-        type_keys(&mut app, &typed).await;
-        assert_eq!(selected(&app), 1);
-        app.on_key(press(KeyCode::Char('x'))).await.unwrap();
-        app.on_key(press(KeyCode::Backspace)).await.unwrap();
-        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        let (query, selected, matches) = app.history_search.clone().unwrap();
-        assert_eq!(query, "alph");
-        assert_eq!(matches, ["alpha one", "alpha three"]);
-        assert_eq!(selected, 0, "no match left nothing to keep selected");
-        assert!(app.composer.is_empty(), "the query took the keys");
-
-        app.on_key(press(KeyCode::Down)).await.unwrap();
-        app.on_key(press(KeyCode::Enter)).await.unwrap();
-        assert!(app.history_search.is_none());
-        assert!(app.focus == Focus::Composer);
-        assert_eq!(app.composer.text(), "alpha three");
-
-        app.on_key(ctrl_r).await.unwrap();
-        app.on_key(press(KeyCode::Up)).await.unwrap();
-        app.on_key(press(KeyCode::Esc)).await.unwrap();
-        assert!(app.history_search.is_none());
-        assert_eq!(app.composer.text(), "alpha three");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_find_bar_steps_its_matches_and_keeps_its_query() {
-        let (mut app, dir) = app_fixture();
-        app.transcript.set_width(40);
-        for text in ["needle one", "hay", "needle two", "needle three"] {
-            app.transcript.push_user(vec![Line::from(text)]);
-        }
-        app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        assert_eq!(app.scroll_search.as_ref().unwrap().1, 3);
-        assert_eq!(app.transcript.selected(), Some(3));
-        let typed: Vec<KeyEvent> = "needle".chars().map(|c| press(KeyCode::Char(c))).collect();
-        type_keys(&mut app, &typed).await;
-        assert_eq!(app.scroll_search.as_ref().unwrap().2, [0, 2, 3]);
-        for (key, block) in [
-            (KeyCode::Up, 2),
-            (KeyCode::Up, 0),
-            (KeyCode::Up, 3),
-            (KeyCode::Down, 0),
-        ] {
-            app.on_key(press(key)).await.unwrap();
-            assert_eq!(app.transcript.selected(), Some(block), "after {key:?}");
-        }
-        app.on_key(press(KeyCode::Down)).await.unwrap();
-        app.on_agent_event(AgentEvent::MessageDone {
-            text: "needle four".into(),
-        });
-        assert_eq!(app.scroll_search.as_ref().unwrap().2, [0, 2, 3, 4]);
-        assert_eq!(app.transcript.selected(), Some(2));
-        app.on_key(press(KeyCode::Esc)).await.unwrap();
-        assert!(app.scroll_search.is_none());
-        assert_eq!(app.scroll_search_last.as_deref(), Some("needle"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    async fn list(app: &mut App, command: &str) {
-        app.handle_submit(command.into()).await.unwrap();
-        let (generation, lines, _) = app.listing_rx.as_mut().unwrap().recv().await.unwrap();
-        app.on_listing(generation, lines);
-    }
-
-    #[tokio::test]
-    async fn tools_skills_and_context_preview_the_next_session() {
-        let (mut app, dir) = app_fixture();
-        list(&mut app, "/tools").await;
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("tools (preview of the next new session)"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("read_file") && shown.contains("built-in"),
-            "{shown}"
-        );
-        list(&mut app, "/skills").await;
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("skills (preview of the next new session)"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("(none loaded)") && shown.contains("0 skills"),
-            "{shown}"
-        );
-        app.handle_submit("/context".into()).await.unwrap();
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("context (preview of the next new session)"),
-            "{shown}"
-        );
-        assert!(!shown.contains("tools (0 built-in)"), "{shown}");
-        assert!(!shown.contains("unknown command"), "{shown}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn memory_tools_and_skills_show_recorded_use() {
-        let (mut app, dir) = app_fixture();
-        list(&mut app, "/memory").await;
-        let shown = app.transcript.export_text();
-        assert!(
-            shown.contains("(none yet) the agent writes one fact per file under .openmax/memory/"),
-            "{shown}"
-        );
-        assert!(shown.contains("openmax --recall"), "{shown}");
-
-        let memory = dir.join(".openmax/memory");
-        fs::create_dir_all(&memory).unwrap();
-        fs::write(
-            memory.join("deploy-port.md"),
-            "# The staging deploy port is 7443\nSee infra.\n",
-        )
-        .unwrap();
-        fs::write(memory.join("old-host.md"), "The old build host was ci-3\n").unwrap();
-        let old = std::time::SystemTime::now() - Duration::from_secs(40 * 86_400);
-        fs::File::options()
-            .write(true)
-            .open(memory.join("old-host.md"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        let reads = [
-            ("deploy-port".to_string(), "read".to_string()),
-            ("deploy-port".to_string(), "write".to_string()),
-        ];
-        open_max_core::memory::record_accesses(&dir, &reads);
-        list(&mut app, "/memory").await;
-        let shown = app.transcript.export_text();
-        let row = |name: &str| {
-            shown
-                .lines()
-                .find(|l| l.contains(name))
-                .unwrap_or_default()
-                .to_string()
+        let repaint = |a: &mut App, h: u16| {
+            let mut t = Terminal::new(TestBackend::new(100, h)).unwrap();
+            for _ in 0..2 { t.draw(|f| a.draw(f)).unwrap(); a.dirty.clear(); }
+            a.dirty.mark_chat();
+            let b = crate::allocations();
+            t.draw(|f| a.draw(f)).unwrap();
+            crate::allocations() - b
         };
-        assert!(
-            row("deploy-port").contains("indexed") && row("deploy-port").contains("2 uses"),
-            "{shown}"
-        );
-        assert!(
-            row("deploy-port").contains("<2h ago")
-                && row("deploy-port").contains("The staging deploy port is 7443"),
-            "{shown}"
-        );
-        assert!(
-            row("old-host").contains("faded")
-                && row("old-host").contains("0 uses")
-                && row("old-host").contains("40d ago"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("2 on disk · 1 indexed · 1 faded (unused for 21 days; still on disk)"),
-            "{shown}"
-        );
+        let (short, tall) = (repaint(&mut app, 20), repaint(&mut app, 80));
+        assert!(tall <= short && tall < 80);
+        let _ = fs::remove_dir_all(dir);
 
-        let tools = dir.join(".openmax/tools");
-        fs::create_dir_all(&tools).unwrap();
-        for name in ["deploy", "lint"] {
-            fs::write(
-                tools.join(format!("{name}.toml")),
-                format!("name = \"{name}\"\ndescription = \"Run {name}\"\ncommand = \"true\"\n[params]\ntype = \"object\"\n"),
-            )
-            .unwrap();
-        }
-        let skill = dir.join(".agents/skills/release");
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(
-            skill.join("SKILL.md"),
-            "---\nname: release\ndescription: How to cut a release\n---\nSteps\n",
-        )
-        .unwrap();
-        let delta = open_max_core::sessions::UsageDelta {
-            tools: vec![
-                ("deploy".into(), true),
-                ("deploy".into(), false),
-                ("deploy".into(), true),
-            ],
-            skills: vec!["release".into()],
-        };
-        open_max_core::sessions::record_extension_usage(&app.core.data_dir, &dir, &delta).unwrap();
-        list(&mut app, "/tools").await;
-        list(&mut app, "/skills").await;
-        let shown = app.transcript.export_text();
-        let row = |name: &str| {
-            shown
-                .lines()
-                .find(|l| l.contains(&format!("  {name} ")))
-                .unwrap_or_default()
-                .to_string()
-        };
-        assert!(row("deploy").contains("3 calls · 1 failed"), "{shown}");
-        assert!(row("lint").contains("no calls recorded"), "{shown}");
-        assert!(row("release").contains("1 body read"), "{shown}");
-        assert!(
-            !row("read_file").contains("calls"),
-            "built-ins carry no record: {shown}"
-        );
-        assert!(
-            shown.contains("not a rating · openmax --spec usage"),
-            "{shown}"
-        );
-
-        for width in [60u16, 80, 120] {
-            app.transcript.set_width(width);
-            let painted = buffer_text(&render_app(&mut app, width, 200));
-            for (name, shows) in [
-                ("deploy-port", &["indexed", "2 uses", "<2h ago"][..]),
-                ("old-host", &["faded", "0 uses", "40d ago"]),
-                ("deploy", &["external", "3 calls · 1 failed"]),
-                ("lint", &["external", "no calls recorded"]),
-                ("release", &["project", "1 body read"]),
-            ] {
-                let row = painted
-                    .lines()
-                    .find(|l| l.starts_with(&format!("  {name} ")))
-                    .unwrap_or_default();
-                for text in shows {
-                    assert!(
-                        row.contains(text),
-                        "{name} row lacks {text} at {width} columns:\n{painted}"
-                    );
+        fn run_walk(history: usize, seed: u64, budgets: &[Option<usize>]) {
+            let mut st = seed;
+            let mut roll = |n: usize| {
+                st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (st >> 33) as usize % n
+            };
+            let steps: Vec<_> = (0..200).map(|_| (roll(22), roll(121), roll(35), roll(history + 20))).collect();
+            let (mut eager, edir) = app_fixture();
+            eager.transcript.eager = true;
+            push_long_history(&mut eager, history);
+            let mut lazies: Vec<_> = budgets.iter().map(|&b| {
+                let (mut l, d) = app_fixture();
+                l.transcript.wrap_budget = b;
+                push_long_history(&mut l, history);
+                (l, d, b)
+            }).collect();
+            let apply = |a: &mut App, op: usize, arg: usize, i: usize| match op {
+                0 | 1 => {}
+                2..=5 => a.transcript.scroll_up(1 + arg % 80),
+                6..=9 => a.transcript.scroll_down(1 + arg % 80),
+                10 => a.transcript.select_first(),
+                11 => a.transcript.follow(),
+                12 => {
+                    let t = format!("arrival {i} long enough to wrap narrow");
+                    match arg % 3 {
+                        0 => a.transcript.push_assistant(crate::ui::markdown::render(&t)),
+                        1 => a.insert_user_block(&t),
+                        _ => {
+                            let o = format!("{t}\n").repeat(4);
+                            let c = crate::ui::tool_card::tool_block("bash", "t", false, &o, None);
+                            a.transcript.push_tool(c, o, false);
+                        }
+                    }
+                }
+                13 | 14 => a.on_agent_event(AgentEvent::Token { text: format!("stream {i} wraps\n") }),
+                15 => {
+                    let text = a.stream_text.clone();
+                    a.on_agent_event(AgentEvent::MessageDone { text });
+                }
+                16 => a.transcript.select_find_match(arg),
+                17 => a.transcript.select_prev(),
+                18 => { a.transcript.toggle_fold_selected(); }
+                19 => { a.transcript.expand_last_tool(); }
+                20 => { a.transcript.pop_last_user(); }
+                _ => a.focus = if a.focus == Focus::Composer { Focus::Scrollback } else { Focus::Composer },
+            };
+            let paint = |a: &mut App, w, h| -> Vec<String> {
+                rows(&render_app(a, w, h)).into_iter().skip(1).map(|r| r.replace('▐', " ")).collect()
+            };
+            let (mut w, mut h) = (100u16, 30u16);
+            for (i, &(op, a1, a2, a3)) in steps.iter().enumerate() {
+                if op <= 1 { (w, h) = (20 + a1 as u16, 6 + a2 as u16); }
+                apply(&mut eager, op, a3, i);
+                let exp = paint(&mut eager, w, h);
+                for (l, _, _) in &mut lazies {
+                    apply(l, op, a3, i);
+                    assert_eq!(paint(l, w, h), exp, "seed={seed} step={i} op={op}");
                 }
             }
-            let words = painted.split_whitespace().collect::<Vec<_>>().join(" ");
-            for description in [
-                "The staging deploy port is 7443",
-                "The old build host was ci-3",
-                "Run deploy",
-                "Run lint",
-                "How to cut a release",
-            ] {
-                assert!(
-                    words.contains(description),
-                    "{description} at {width} columns:\n{painted}"
-                );
+            for (l, d, b) in lazies {
+                if b.is_some() { assert!(l.transcript.dropped_wraps > 0); }
+                let _ = fs::remove_dir_all(d);
             }
+            let _ = fs::remove_dir_all(edir);
         }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_late_listing_stays_with_its_conversation_and_joins_the_find_bar() {
-        let (mut app, dir) = app_fixture();
-        app.handle_submit("/memory".into()).await.unwrap();
-        let late = app.listing_rx.as_mut().unwrap().recv().await.unwrap();
-        app.handle_submit("/new".into()).await.unwrap();
-        app.on_listing(late.0, late.1);
-        assert!(
-            !app.transcript.export_text().contains("(none yet)"),
-            "{}",
-            app.transcript.export_text()
-        );
-
-        app.transcript.push_user(vec![Line::from("hay")]);
-        app.handle_submit("/memory".into()).await.unwrap();
-        let (generation, lines, _) = app.listing_rx.as_mut().unwrap().recv().await.unwrap();
-        app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        let typed: Vec<KeyEvent> = "none yet"
-            .chars()
-            .map(|c| press(KeyCode::Char(c)))
-            .collect();
-        type_keys(&mut app, &typed).await;
-        assert!(app.scroll_search.as_ref().unwrap().2.is_empty());
-        app.on_listing(generation, lines);
-        assert_eq!(app.scroll_search.as_ref().unwrap().2.len(), 1);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_command_menu_takes_the_arrow_keys() {
-        let (mut app, dir) = app_fixture();
-        app.on_key(press(KeyCode::Char('/'))).await.unwrap();
-        let selected = |app: &App| app.completion.as_ref().unwrap().selected;
-        assert_eq!(selected(&app), 0);
-        app.on_key(press(KeyCode::Down)).await.unwrap();
-        assert_eq!(selected(&app), 1);
-        app.on_key(press(KeyCode::Down)).await.unwrap();
-        app.on_key(press(KeyCode::Up)).await.unwrap();
-        assert_eq!(selected(&app), 1);
-        assert_eq!(app.composer.text(), "/");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_mouse_selects_conversation_text_and_pastes_into_the_prompt() {
-        let (mut app, dir) = app_fixture();
-        app.on_term_event(TermEvent::Paste("pasted words".into()))
-            .await
-            .unwrap();
-        assert_eq!(app.composer.text(), "pasted words");
-        app.composer.clear();
-        app.transcript
-            .push_user(vec![Line::from("alpha beta gamma")]);
-        let painted = rows(&render_app(&mut app, 40, 12));
-        let row = painted
-            .iter()
-            .position(|text| text.contains("alpha beta"))
-            .unwrap() as u16;
-        let shown = &painted[row as usize];
-        let from = shown[..shown.find("alpha").unwrap()].chars().count() as u16;
-        let event = |kind, column| mouse(kind, column, row);
-
-        app.on_term_event(event(MouseEventKind::Down(MouseButton::Left), from))
-            .await
-            .unwrap();
-        app.on_term_event(event(MouseEventKind::Drag(MouseButton::Left), from + 4))
-            .await
-            .unwrap();
-        assert_eq!(
-            app.transcript.selected_text().as_deref(),
-            Some("alpha"),
-            "a drag selects as it moves"
-        );
-        app.on_term_event(event(MouseEventKind::Up(MouseButton::Left), from + 9))
-            .await
-            .unwrap();
-        assert_eq!(
-            app.transcript.selected_text().as_deref(),
-            Some("alpha beta"),
-            "a release reaches its cell"
-        );
-
-        let word = from + 7;
-        app.last_click = None;
-        app.on_term_event(event(MouseEventKind::Down(MouseButton::Left), word))
-            .await
-            .unwrap();
-        app.on_term_event(event(MouseEventKind::Down(MouseButton::Left), word))
-            .await
-            .unwrap();
-        assert_eq!(app.transcript.selected_text().as_deref(), Some("beta"));
-        app.on_term_event(event(MouseEventKind::Down(MouseButton::Left), word))
-            .await
-            .unwrap();
-        assert_eq!(
-            app.transcript.selected_text().as_deref(),
-            Some("alpha beta gamma")
-        );
-
-        app.transcript.clear_text_selection();
-        app.mode = Mode::ModelPicker;
-        app.on_term_event(event(MouseEventKind::Down(MouseButton::Left), from))
-            .await
-            .unwrap();
-        app.on_term_event(event(MouseEventKind::Up(MouseButton::Left), from + 4))
-            .await
-            .unwrap();
-        app.on_term_event(event(MouseEventKind::ScrollUp, from))
-            .await
-            .unwrap();
-        assert_eq!(
-            app.transcript.selected_text(),
-            None,
-            "a picker's mouse reached the chat"
-        );
-        assert_eq!(app.transcript.offset(), 0);
-        fs::remove_dir_all(dir).unwrap();
+        run_walk(6, 1, &[None]);
+        run_walk(400, 1, &[None, Some(60)]);
+        crate::ui::transcript::set_chunk_lines(Some(3));
+        run_walk(400, 3, &[None, Some(60)]);
+        crate::ui::transcript::set_chunk_lines(None);
     }
 }

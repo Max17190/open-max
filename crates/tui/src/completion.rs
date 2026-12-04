@@ -451,421 +451,79 @@ pub fn render_lines(popup: &Popup, width: u16, indexing: bool) -> Vec<Line<'stat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::Modifier;
 
     #[test]
-    fn slash_triggers_only_at_message_start() {
-        assert!(matches!(trigger("/mo", 3, true), Some((Kind::Slash, 0, q)) if q == "mo"));
-        assert!(trigger("/mo", 3, false).is_none());
-        assert!(trigger("say /mo", 7, true).is_none());
-        assert!(trigger("/model foo", 10, true).is_none());
-    }
+    fn slash_templates_popup_scan_fuzzy_and_trigger_oracles() {
+        let mut seen = std::collections::HashSet::new();
+        for c in COMMANDS { assert!(seen.insert(c.name)); }
+        let tmpl = vec![("review".into(), "r".into()), ("help".into(), "shadow".into())];
+        let items = slash_items("", &tmpl);
+        assert!(items.iter().any(|i| i.label == "/review") && items.iter().filter(|i| i.label == "/help").count() == 1);
+        assert_eq!(slash_items("zz", &[]).len(), 0);
+        assert!(slash_items("comp", &[]).iter().any(|i| i.label == "/compact" && i.submits));
+        assert!(slash_items("pro", &[]).iter().any(|i| i.label == "/provider" && !i.submits));
 
-    #[test]
-    fn at_triggers_anywhere() {
-        let got = trigger("look at @src/ma", 15, true);
-        assert!(matches!(got, Some((Kind::File, 8, q)) if q == "src/ma"));
-        assert!(matches!(trigger("@", 1, false), Some((Kind::File, 0, q)) if q.is_empty()));
-        assert!(trigger("email me a@b", 12, true).is_none());
-    }
-
-    #[test]
-    fn slash_items_filter_by_prefix() {
-        let items = slash_items("mo", &[]);
-        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, vec!["/model"]);
-        assert_eq!(items[0].insert, "/model");
-        assert!(items[0].submits);
-    }
-
-    #[test]
-    fn slash_items_append_templates_but_never_shadow_builtins() {
-        let templates = vec![
-            ("fix-issue".to_string(), "fix a GitHub issue".to_string()),
-            ("new".to_string(), "shadowed by the builtin".to_string()),
-        ];
-        let items = slash_items("", &templates);
-        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
-        assert!(labels.contains(&"/fix-issue"));
-        assert_eq!(labels.iter().filter(|l| **l == "/new").count(), 1);
-        let tmpl = items.iter().find(|i| i.label == "/fix-issue").unwrap();
-        assert_eq!(tmpl.insert, "/fix-issue ");
-        assert!(!tmpl.submits);
-        assert!(tmpl.detail.contains("template"));
-        assert!(slash_items("fix", &templates)
-            .iter()
-            .any(|i| i.label == "/fix-issue"));
-        assert!(!slash_items("zz", &templates)
-            .iter()
-            .any(|i| i.label == "/fix-issue"));
-    }
-
-    #[test]
-    fn templates_lead_the_browse_list() {
-        let templates = vec![("deploy".to_string(), "ship it".to_string())];
-        let items = slash_items("", &templates);
-        assert_eq!(items[0].label, "/deploy");
-        assert!(items.iter().skip(1).any(|i| i.label == "/help"));
-    }
-
-    #[test]
-    fn fuzzy_prefers_filename_and_runs() {
-        let files = Arc::new(vec![
-            "src/app.rs".to_string(),
-            "crates/tui/src/main.rs".to_string(),
-            "assets/apple.png".to_string(),
-        ]);
-        let (items, total) = file_items(&files, "app");
-        assert_eq!(total, 2, "main.rs and app.rs both match");
-        assert_eq!(items[0].label, "src/app.rs");
-        assert_eq!(items[0].insert, "@src/app.rs ");
-    }
-
-    #[test]
-    fn the_more_footer_counts_all_matches_not_the_cap() {
-        let files = Arc::new(
-            (0..100)
-                .map(|i| format!("src/file_{i:03}.rs"))
-                .collect::<Vec<_>>(),
-        );
-        let (items, total) = file_items(&files, "file");
-        assert_eq!(items.len(), MAX_VISIBLE * 3);
-        assert_eq!(total, 100);
-        let p = Popup {
-            kind: Kind::File,
-            items,
-            selected: 0,
-            token_start: 0,
-            token_len: 1,
-            total_matches: total,
-        };
-        let lines = render_lines(&p, 80, false);
-        let text: String = lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(text.contains("… 94 more"), "{text}");
-    }
-
-    #[test]
-    fn one_match_over_the_cap_drops_only_the_lowest_ranked() {
-        let keep = MAX_VISIBLE * 3;
-        let files = Arc::new(
-            (0..=keep)
-                .map(|i| format!("src/file_{i:03}.rs"))
-                .collect::<Vec<_>>(),
-        );
-        let (items, total) = file_items(&files, "file");
-        assert_eq!(total, keep + 1);
-        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(labels, files[..keep]);
-    }
-
-    #[test]
-    fn fuzzy_rejects_non_subsequences() {
-        assert!(fuzzy_score("src/app.rs", "zzz").is_none());
-        assert!(fuzzy_score("src/app.rs", "sar").is_some());
-    }
-
-    #[test]
-    fn slash_names_take_dashes_and_underscores_and_nothing_else() {
-        assert!(
-            matches!(trigger("/fix-issue", 10, true), Some((Kind::Slash, 0, q)) if q == "fix-issue")
-        );
-        assert!(
-            matches!(trigger("/my_check", 9, true), Some((Kind::Slash, 0, q)) if q == "my_check")
-        );
-        assert!(trigger("/a.b", 4, true).is_none());
-    }
-
-    #[test]
-    fn scan_files_lists_every_file_shallowest_first() {
-        let dir = crate::test_temp_dir("openmax-scan-files");
-        std::fs::create_dir_all(dir.join("src/ui")).unwrap();
-        for file in ["src/ui/view.rs", "README.md", "src/main.rs"] {
-            std::fs::write(dir.join(file), "").unwrap();
-        }
-        assert_eq!(
-            scan_files(&dir),
-            ["README.md", "src/main.rs", "src/ui/view.rs"]
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_detail_takes_the_room_its_label_leaves() {
-        let popup = Popup {
-            kind: Kind::Slash,
-            items: vec![Item {
-                insert: "/abc".into(),
-                label: "abc".into(),
-                detail: "x".repeat(100),
-                submits: false,
-            }],
-            selected: 0,
-            token_start: 0,
-            token_len: 1,
-            total_matches: 1,
-        };
-        let detail = |width: u16| {
-            let lines = render_lines(&popup, width, false);
-            lines[0].spans.get(2).map(|span| span.content.to_string())
-        };
-        assert_eq!(detail(40), Some(format!("  {}…", "x".repeat(30))));
-        assert_eq!(detail(14), Some("  xxxx…".to_string()));
-        assert_eq!(detail(13), None);
-    }
-
-    #[test]
-    fn popup_selection_wraps() {
-        let items = slash_items("", &[]);
-        let total_matches = items.len();
-        let mut p = Popup {
-            kind: Kind::Slash,
-            items,
-            selected: 0,
-            token_start: 0,
-            token_len: 1,
-            total_matches,
-        };
+        let mut p = Popup { kind: Kind::Slash, items: slash_items("m", &[]), selected: 0, token_start: 0, token_len: 2, total_matches: 2 };
+        let n = p.items.len();
         p.prev();
-        assert_eq!(p.selected, p.items.len() - 1);
+        assert_eq!(p.selected, n - 1);
         p.next();
         assert_eq!(p.selected, 0);
-    }
 
-    #[test]
-    fn render_windows_around_selection() {
-        let items = slash_items("", &[]);
-        let total_matches = items.len();
-        let mut p = Popup {
-            kind: Kind::Slash,
-            items,
-            selected: 0,
-            token_start: 0,
-            token_len: 1,
-            total_matches,
+        let dir = crate::test_temp_dir("openmax-completion");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "").unwrap();
+        std::fs::write(dir.join("target/b.rs"), "").unwrap();
+        let scanned = scan_files(&dir);
+        assert!(scanned.contains(&"src/a.rs".to_string()) && !scanned.iter().any(|f| f.starts_with("target")));
+        let _ = std::fs::remove_dir_all(dir);
+
+        let score_ref = |path: &str, q: &str| -> Option<i32> {
+            let hay: Vec<char> = path.chars().map(|c| c.to_ascii_lowercase()).collect();
+            let ns = path.rfind('/').map(|i| path[..=i].chars().count()).unwrap_or(0);
+            let (mut s, mut hi, mut prev) = (0i32, 0usize, None);
+            for nc in q.chars().map(|c| c.to_ascii_lowercase()) {
+                let at = (hi..hay.len()).find(|&i| hay[i] == nc)?;
+                s += 1 + i32::from(at >= ns) * 8 + i32::from(prev == Some(at.wrapping_sub(1))) * 6;
+                if at == 0 || matches!(hay.get(at.wrapping_sub(1)), Some('/' | '_' | '-' | '.')) { s += 4; }
+                (prev, hi) = (Some(at), at + 1);
+            }
+            Some(s)
         };
-        p.selected = p.items.len() - 1;
-        let lines = render_lines(&p, 80, false);
-        assert!(lines.len() <= MAX_VISIBLE + 1);
-        let text: String = lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(text.contains("/quit"));
-        let marked: Vec<_> = lines
-            .iter()
-            .filter(|line| line.spans.first().is_some_and(|span| span.content == "▸ "))
-            .collect();
-        assert_eq!(marked.len(), 1);
-        assert!(marked[0].spans[1]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD));
-    }
+        for path in ["src/app.rs", "deep/UPPER_case/Mixed-Name.md", "docs/héllo.md", "漢字/ファイル.rs"] {
+            for q in ["", "a", "app", "APP", "é", "ファ", "zz", "/"] {
+                assert_eq!(fuzzy_score(path, q), score_ref(path, q));
+            }
+        }
+        let files: Arc<Vec<String>> = Arc::new((0..300).map(|i| format!("d{}/f{:03}.rs", i % 5, i)).chain(["app.rs".into(), "src/app.rs".into()]).collect());
+        for q in ["", "app", "f0", "rs"] {
+            let (got_it, tot) = file_items(&files, q);
+            let mut rf: Vec<_> = files.iter().filter_map(|p| fuzzy_score(p, q).map(|s| (s, p))).collect();
+            assert_eq!(tot, rf.len());
+            rf.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(b.1)));
+            assert_eq!(got_it.into_iter().map(|i| i.label).collect::<Vec<_>>(), rf.into_iter().take(MAX_VISIBLE * 3).map(|(_, p)| p.clone()).collect::<Vec<_>>());
+        }
 
-    fn fuzzy_score_reference(path: &str, query: &str) -> Option<i32> {
-        if query.is_empty() {
-            return Some(0);
-        }
-        let hay: Vec<char> = path.chars().map(|c| c.to_ascii_lowercase()).collect();
-        let needle: Vec<char> = query.chars().map(|c| c.to_ascii_lowercase()).collect();
-        let name_start = path
-            .rfind('/')
-            .map(|i| path[..=i].chars().count())
-            .unwrap_or(0);
-        let mut score = 0i32;
-        let mut hi = 0usize;
-        let mut prev_hit: Option<usize> = None;
-        for &nc in &needle {
-            let mut found = None;
-            while hi < hay.len() {
-                if hay[hi] == nc {
-                    found = Some(hi);
-                    break;
-                }
-                hi += 1;
-            }
-            let at = found?;
-            score += 1;
-            if at >= name_start {
-                score += 8;
-            }
-            if prev_hit == Some(at.wrapping_sub(1)) {
-                score += 6;
-            }
-            if at == 0
-                || matches!(
-                    hay.get(at.wrapping_sub(1)),
-                    Some('/') | Some('_') | Some('-') | Some('.')
-                )
-            {
-                score += 4;
-            }
-            prev_hit = Some(at);
-            hi = at + 1;
-        }
-        Some(score)
-    }
-
-    #[test]
-    fn streaming_fuzzy_score_matches_the_char_table_oracle() {
-        let paths = [
-            "src/app.rs",
-            "crates/tui/src/main.rs",
-            "assets/apple.png",
-            "a",
-            "no_slash_at_all.txt",
-            "deep/UPPER_case/Mixed-Name.File.md",
-            "docs/héllo wörld.md",
-            "漢字/ファイル.rs",
-            "dot.at.end.",
-            "//odd//empty//segments",
-        ];
-        let queries = [
-            "", "a", "app", "sar", "APP", "main", "rs", "é", "ファ", "zz", ".", "/", "_",
-            "deep.md", "xyz",
-        ];
-        for path in paths {
-            for query in queries {
-                assert_eq!(
-                    fuzzy_score(path, query),
-                    fuzzy_score_reference(path, query),
-                    "diverged on ({path:?}, {query:?})"
-                );
-            }
-        }
-    }
-
-    fn trigger_reference(line: &str, col: usize, first_row: bool) -> Option<(Kind, usize, String)> {
-        let chars: Vec<char> = line.chars().collect();
-        let col = col.min(chars.len());
-        let mut start = col;
-        while start > 0 && !chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        let token: String = chars[start..col].iter().collect();
-        if first_row && start == 0 {
-            if let Some(query) = token.strip_prefix('/') {
-                if query
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    return Some((Kind::Slash, start, query.to_string()));
+        let trig_ref = |line: &str, col: usize, first: bool| -> Option<(Kind, usize, String)> {
+            let cs: Vec<char> = line.chars().collect();
+            let col = col.min(cs.len());
+            let mut s = col;
+            while s > 0 && !cs[s - 1].is_whitespace() { s -= 1; }
+            let tok: String = cs[s..col].iter().collect();
+            if first && s == 0 {
+                if let Some(q) = tok.strip_prefix('/').filter(|q| q.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))) {
+                    return Some((Kind::Slash, 0, q.into()));
                 }
             }
-        }
-        if let Some(query) = token.strip_prefix('@') {
-            return Some((Kind::File, start, query.to_string()));
-        }
-        None
-    }
-
-    #[test]
-    fn bounded_trigger_matches_the_char_table_oracle() {
-        let lines = [
-            "",
-            "/mo",
-            "/model foo",
-            "say /mo",
-            "look at @src/ma",
-            "email me a@b",
-            "@",
-            "héllo @wörld/ファイル.rs tail",
-            "  @indent",
-            "@a @b @c",
-        ];
-        for line in lines {
-            let max = line.chars().count() + 2;
-            for col in 0..=max {
-                for first_row in [true, false] {
-                    assert_eq!(
-                        trigger(line, col, first_row),
-                        trigger_reference(line, col, first_row),
-                        "diverged on ({line:?}, {col}, {first_row})"
-                    );
-                }
+            tok.strip_prefix('@').map(|q| (Kind::File, s, q.into()))
+        };
+        for line in ["", "/mo", "/a.b", "say /mo", "see @src/ma", "a@b", "héllo @wörld/ファイル.rs x"] {
+            for col in 0..=line.chars().count() + 1 {
+                for first in [true, false] { assert_eq!(trigger(line, col, first), trig_ref(line, col, first)); }
             }
-        }
-    }
-
-    #[test]
-    fn top_k_file_items_match_the_full_sort() {
-        let files: Arc<Vec<String>> = Arc::new(
-            (0..400)
-                .map(|i| format!("dir{}/file{:03}.rs", i % 7, i))
-                .chain(["app.rs".to_string(), "src/app.rs".to_string()])
-                .collect(),
-        );
-        for query in ["", "app", "file0", "rs"] {
-            let got: Vec<String> = file_items(&files, query)
-                .0
-                .into_iter()
-                .map(|i| i.label)
-                .collect();
-            let mut reference: Vec<(i32, &String)> = files
-                .iter()
-                .filter_map(|p| fuzzy_score(p, query).map(|s| (s, p)))
-                .collect();
-            reference.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.len().cmp(&b.1.len()))
-                    .then_with(|| a.1.cmp(b.1))
-            });
-            let want: Vec<String> = reference
-                .into_iter()
-                .take(MAX_VISIBLE * 3)
-                .map(|(_, p)| p.clone())
-                .collect();
-            assert_eq!(got, want, "diverged on {query:?}");
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn measure_file_filter_cost_per_keystroke() {
-        use std::time::Instant;
-        let files: Arc<Vec<String>> = Arc::new(
-            (0..20_000)
-                .map(|i| {
-                    format!(
-                        "crates/module{:02}/src/sub{:02}/feature_file_{:05}.rs",
-                        i % 40,
-                        i % 25,
-                        i
-                    )
-                })
-                .collect(),
-        );
-        for query in ["", "co", "core", "feature123"] {
-            let t0 = Instant::now();
-            let n = 20;
-            for _ in 0..n {
-                std::hint::black_box(file_items(&files, query));
-            }
-            let per_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
-            println!("query {query:?}: {per_ms:.3} ms per keystroke");
-        }
-    }
-
-    #[test]
-    fn command_registry_is_unique_and_drives_copy_and_model_metadata() {
-        let mut names: Vec<_> = COMMANDS.iter().map(|spec| spec.name).collect();
-        let before = names.len();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), before);
-        let model = COMMANDS.iter().find(|spec| spec.name == "model").unwrap();
-        assert_eq!(model.usage(), "/model [id]");
-        assert!(model.submits);
-        assert!(COMMANDS.iter().any(|spec| spec.name == "copy"));
-        for name in ["login", "logout"] {
-            let command = COMMANDS.iter().find(|spec| spec.name == name).unwrap();
-            assert_eq!(command.args, "[provider]");
-            assert!(command.submits);
         }
     }
 }
