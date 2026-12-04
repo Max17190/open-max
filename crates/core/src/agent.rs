@@ -169,19 +169,11 @@ pub(crate) fn count_usage(
         return;
     }
     if ok {
-        let mut paths = tools::edit_target_paths(args);
-        if name == "read_file" {
-            let items: Option<Vec<Value>> = match &args["files"] {
-                Value::Array(a) => Some(a.clone()),
-                Value::String(t) => serde_json::from_str(t).ok(),
-                _ => None,
-            };
-            paths.extend(items.into_iter().flatten().filter_map(|v| {
-                v.as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-            }));
-        }
+        let paths = if name == "read_file" {
+            tools::read_target_paths(args)
+        } else {
+            tools::edit_target_paths(args)
+        };
         for rel in paths {
             if name == "read_file" {
                 let absolute = project_root.join(&rel);
@@ -604,7 +596,7 @@ pub(crate) async fn refresh_approval_policy_canonical(
         hooks,
         permissions,
     );
-    narrate_approval_policy(core, session_id, *mode, messages).await;
+    narrate_approval_policy(core, session_id, *mode, messages, 0).await;
 }
 
 async fn run_loop(
@@ -833,8 +825,9 @@ async fn run_loop(
     let (mut room, mut no_room, mut spent) = (None::<usize>, false, false);
     let mut epoch = EpochController::default();
     epoch.semantic_handoff = true;
-    let (mut image_refusal, mut accepted, mut cut_gc_start) = (None::<String>, 0, None::<usize>);
-    let mut size_steps = SizeSteps::default(); // A request refused for its size (413): the steps it has taken.
+    let (mut image_refusal, mut accepted, mut cut_gc_start, mut sent_len) =
+        (None::<String>, 0, None::<usize>, 0usize);
+    let mut size_steps = SizeSteps::default();
 
     'turns: for iteration in 0..max_iterations {
         // Refresh mode before steers (so steers see current hooks), then narrate mode change after steers save.
@@ -856,7 +849,7 @@ async fn run_loop(
             guard.messages(),
         )
         .await;
-        narrate_approval_policy(core, session_id, policy_mode, guard.messages()).await;
+        narrate_approval_policy(core, session_id, policy_mode, guard.messages(), sent_len).await;
         // A mark the last request reached without a round of calls to carry its note is said now.
         crate::notes::say_owed_budget_mark(
             core,
@@ -905,7 +898,7 @@ async fn run_loop(
             keep: 0,
             waited: false,
         };
-        let read_outlines = read_cache.outlines_summary(3_200);
+        epoch.verified_clean = closing.is_clean_verified();
         let (dropped, used) = match epoch
             .step(
                 &ctx,
@@ -918,7 +911,7 @@ async fn run_loop(
                 size_steps.cut.take(),
                 guard.messages(),
                 &mut spend,
-                &read_outlines,
+                &read_cache,
             )
             .await
         {
@@ -962,6 +955,7 @@ async fn run_loop(
             session_id.to_string(),
         )));
         let messages = guard.messages().as_slice();
+        sent_len = messages.len();
         let stream = |limit| {
             let batcher = batcher.clone();
             client.stream_chat(
@@ -1025,92 +1019,91 @@ async fn run_loop(
                 r
             }
             Err(mut message) => {
-                if image_refusal.is_none() {
-                    let status = message
-                        .strip_prefix("backend returned ")
-                        .and_then(|m| m.get(..3)?.parse::<u16>().ok());
-                    let length = crate::compaction::refused_for_length(&message);
-                    // Only an explicit representation error authorizes withholding a saved thought; repair content before tripping reserve fallback.
-                    let lone = guard.messages().iter_mut().filter(|m| {
-                        crate::client::blank_on_wire(m, false)
-                            && m.reasoning_origin.as_deref() == Some(origin.as_str())
-                    });
-                    let lone = !length
-                        && batcher.lock().unwrap().thought_refused
-                        && lone.filter_map(|m| m.reasoning_origin.take()).count() > 0;
-                    let try_reserve = endpoint.chatgpt.is_none()
-                        && limit > endpoint.reply_reserve
-                        && iteration + 1 < max_iterations;
-                    if status == Some(413) && !(length && try_reserve) {
-                        crate::compaction::learn_image_bytes(core, session_id, guard.messages())
-                            .await;
+                let status = message
+                    .strip_prefix("backend returned ")
+                    .and_then(|m| m.get(..3)?.parse::<u16>().ok());
+                let length = crate::compaction::refused_for_length(&message);
+                let lone = guard.messages().iter_mut().filter(|m| {
+                    crate::client::blank_on_wire(m, false)
+                        && m.reasoning_origin.as_deref() == Some(origin.as_str())
+                });
+                let lone = !length
+                    && batcher.lock().unwrap().thought_refused
+                    && lone.filter_map(|m| m.reasoning_origin.take()).count() > 0;
+                let try_reserve = endpoint.chatgpt.is_none()
+                    && limit > endpoint.reply_reserve
+                    && iteration + 1 < max_iterations;
+                if status == Some(413) && !(length && try_reserve) {
+                    crate::compaction::learn_image_bytes(core, session_id, guard.messages())
+                        .await;
+                }
+                let size = (status == Some(413) && !(length && try_reserve))
+                    .then(|| size_steps.next(guard.messages(), &message))
+                    .flatten();
+                let images = image_refusal.is_none()
+                    && !length
+                    && status != Some(413)
+                    && status.is_some_and(|code| {
+                        (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429)
+                    })
+                    && drop_images(guard.messages(), &message, false);
+                if lone || images || size.is_some() {
+                    if images {
+                        (at_reserve, reserve_refusal, no_room) = (false, None, false);
                     }
-                    let size = (status == Some(413) && !(length && try_reserve))
-                        .then(|| size_steps.next(guard.messages(), &message))
-                        .flatten();
-                    let images = !length
-                        && status != Some(413)
-                        && status.is_some_and(|code| {
-                            (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429)
-                        })
-                        && drop_images(guard.messages(), &message, false);
-                    if lone || images || size.is_some() {
-                        if images {
-                            (at_reserve, reserve_refusal, no_room) = (false, None, false);
-                        }
-                        if lone || images || size.as_ref().is_some_and(|(_, changed)| *changed) {
-                            save_messages(core, session_id, guard.messages(), true).await;
-                        }
-                        if images {
-                            core.send_agent(session_id, AgentEvent::Retry { attempt: 2, max_attempts: 2, reason: format!("the provider refused images a tool just returned ({message}); each is now a line saying so") });
-                            image_refusal = Some(message.clone());
-                        }
-                        if let Some((retry, _)) = size {
-                            core.send_agent(session_id, retry);
-                        }
-                        if iteration + 1 < max_iterations {
-                            continue 'turns;
-                        }
+                    if lone || images || size.as_ref().is_some_and(|(_, changed)| *changed) {
+                        save_messages(core, session_id, guard.messages(), true).await;
                     }
-                    // Spend room and raises before trying the reserve, but a vendor's own server that refused a raise keeps the last limit it accepted.
-                    if try_reserve && (length || matches!(status, Some(400 | 422))) {
-                        if !length && reserve_refusal.is_none() {
-                            reserve_refusal = Some(message);
-                        }
-                        if let Some(lower) = roomy
-                            .is_none()
-                            .then(|| cs.step_down(&mut endpoint, used_real, limit, accepted))
-                            .flatten()
-                        {
-                            client.reply_bounds.0 = client.reply_bounds.0.min(lower);
-                            continue 'turns;
-                        }
-                        if endpoint.reports_cuts
-                            && cs.raise > 0
-                            && (endpoint.max_tokens..limit).contains(&accepted)
-                        {
-                            (
-                                endpoint.reply_ceiling,
-                                client.reply_bounds.0,
-                                no_room,
-                                cs.base_raise,
-                            ) = (accepted, accepted, true, 0);
-                            continue 'turns;
-                        }
-                        let usual = endpoint.reply_limit(used_real);
-                        let raised = roomy.is_some() || cs.raise > 0;
-                        at_reserve = !(endpoint.reply_reserve < usual && usual < limit && raised);
-                        if accepted > 0 && raised {
-                            client.reply_bounds.0 = client.reply_bounds.0.min(accepted);
-                        }
-                        no_room = true;
-                        cs.on_refused();
+                    if images {
+                        core.send_agent(session_id, AgentEvent::Retry { attempt: 2, max_attempts: 2, reason: format!("the provider refused images a tool just returned ({message}); each is now a line saying so") });
+                        image_refusal = Some(message.clone());
+                    }
+                    if let Some((retry, _)) = size {
+                        core.send_agent(session_id, retry);
+                    }
+                    if iteration + 1 < max_iterations {
                         continue 'turns;
                     }
                 }
-                message = reserve_refusal.or(image_refusal).unwrap_or(message);
-                // A knowingly oversized request that then fails owes the user
-                // the local accounting, not just the provider's opaque error.
+                if try_reserve
+                    && (length || (image_refusal.is_none() && matches!(status, Some(400 | 422))))
+                {
+                    if !length && reserve_refusal.is_none() {
+                        reserve_refusal = Some(message);
+                    }
+                    if let Some(lower) = roomy
+                        .is_none()
+                        .then(|| cs.step_down(&mut endpoint, used_real, limit, accepted))
+                        .flatten()
+                    {
+                        client.reply_bounds.0 = client.reply_bounds.0.min(lower);
+                        continue 'turns;
+                    }
+                    if endpoint.reports_cuts
+                        && cs.raise > 0
+                        && (endpoint.max_tokens..limit).contains(&accepted)
+                    {
+                        (
+                            endpoint.reply_ceiling,
+                            client.reply_bounds.0,
+                            no_room,
+                            cs.base_raise,
+                        ) = (accepted, accepted, true, 0);
+                        continue 'turns;
+                    }
+                    let usual = endpoint.reply_limit(used_real);
+                    let raised = roomy.is_some() || cs.raise > 0;
+                    at_reserve = !(endpoint.reply_reserve < usual && usual < limit && raised);
+                    if accepted > 0 && raised {
+                        client.reply_bounds.0 = client.reply_bounds.0.min(accepted);
+                    }
+                    no_room = true;
+                    cs.on_refused();
+                    continue 'turns;
+                }
+                if matches!(status, Some(400 | 422)) && !length {
+                    message = reserve_refusal.or(image_refusal).unwrap_or(message);
+                }
                 if used > budget {
                     message = format!(
                         "{message}\n{}",
@@ -1128,8 +1121,8 @@ async fn run_loop(
             }
         };
 
-        // Refresh mode/hooks/permissions; `narrate_approval_policy` appends after saved/sent messages to preserve KV prefix.
-        refresh_approval_policy_canonical(
+        // Reload mode/hooks/permissions without mutating messages before `reply` is pushed (preserves KV prefix & Anthropic thinking hash).
+        reload_approval_policy(
             core,
             session_id,
             project_root,
@@ -1137,9 +1130,7 @@ async fn run_loop(
             &mut policy_mode,
             &mut hooks,
             &mut permissions,
-            guard.messages(),
-        )
-        .await;
+        );
         // Charged in the units admission used, so a reply without usage pays
         // the calibrated estimate rather than a raw one that undercounts it.
         spend.record(
@@ -1179,6 +1170,9 @@ async fn run_loop(
             && tool_calls.is_empty()
             && !hit
             && content.trim().len() < 256
+            && !(result.finish_reason == "stop"
+                && !content.trim().is_empty()
+                && (closing.st.executed_rounds > 0 || content.trim().len() >= 128))
             && !matches!(result.finish_reason.as_str(), "cancelled" | TRUNCATED)
             && result.usage.is_some_and(|u| {
                 u.reasoning_tokens
@@ -1200,11 +1194,13 @@ async fn run_loop(
                 || result.reasoning.is_some()
                 || result.reasoning_details.is_some());
         let thought_loop = cs.note_thought_cut(
-            cut_thought && silent && kind == crate::notes::CutKind::Thought,
+            (cut_thought || result.dropped_cut_thinking)
+                && silent
+                && kind == crate::notes::CutKind::Thought,
             limit,
             endpoint.reply_ceiling,
         );
-        let kept = !thought_loop && (cut_thought || !content.is_empty());
+        let kept = !thought_loop && (cut_thought || !content.trim().is_empty());
         let mut gc_rewrote = false;
         let finished_ok = !cancelled.is_cancelled() && result.finish_reason != TRUNCATED;
         if finished_ok && !capped && (!tool_calls.is_empty() || !content.trim().is_empty()) {
@@ -1225,12 +1221,12 @@ async fn run_loop(
             }
         }
         if kept || !tool_calls.is_empty() {
-            // Persist malformed call args as `{}` so re-parsing servers don't reject later requests.
+            // Persist malformed or non-object call args as `{}` so re-parsing servers don't reject later requests.
             let mut recorded = tool_calls.clone();
-            for call in recorded
-                .iter_mut()
-                .filter(|call| serde_json::from_str::<Value>(&call.function.arguments).is_err())
-            {
+            for call in recorded.iter_mut().filter(|call| {
+                !serde_json::from_str::<Value>(&call.function.arguments)
+                    .is_ok_and(|v| v.is_object())
+            }) {
                 call.function.arguments = "{}".into();
             }
             let mut reply = ChatMessage::assistant(
@@ -1285,7 +1281,8 @@ async fn run_loop(
             spent &= !endpoint.keeps_base_ask();
         } else {
             cs.on_cut();
-            if roomy.is_some() && (!tool_calls.is_empty() || kind != crate::notes::CutKind::Thought)
+            if (roomy.is_some() || spent)
+                && (!tool_calls.is_empty() || kind != crate::notes::CutKind::Thought)
             {
                 (spent, cs.floor) = (true, cs.floor.max(limit))
             }
@@ -1298,13 +1295,15 @@ async fn run_loop(
         if !tool_calls.is_empty() {
             let prev = cs.stalled;
             room = grant;
-            if capped && roomy.is_some() && !no_room && iteration + 1 < max_iterations {
+            if capped && (roomy.is_some() || spent) && !no_room && iteration + 1 < max_iterations {
                 let up = cs.advance(&endpoint, used_real + limit, true, false, no_room, false);
                 call_room = up.map(|r| endpoint.raised_limit(used_real + limit, r));
-            } else if capped && spent {
+            }
+            if capped && spent && call_room.is_none() {
                 cs.raise = cs.base_raise;
             }
-            cs.stalled = prev + usize::from(capped && spent && call_room.is_none());
+            cs.stalled =
+                prev + usize::from(capped && spent && call_room.is_none() && !result.calls_complete);
         }
         if tool_calls.is_empty() {
             let mut written_call = (!capped
@@ -1352,6 +1351,10 @@ async fn run_loop(
                     .into_iter()
                     .chain(up.map(|_| endpoint.raised_limit(next, cs.raise)))
                     .max();
+                let rep_th = capped
+                    && kind == crate::notes::CutKind::Thought
+                    && closing.note_thought_cut(iteration)
+                    && closing.st.executed_rounds > 0;
                 let note = crate::notes::continuation_note(
                     capped,
                     &mut asked,
@@ -1360,6 +1363,7 @@ async fn run_loop(
                     ask,
                     kept,
                     thought_loop,
+                    rep_th,
                 );
                 save_note(core, session_id, guard.messages(), note).await;
                 continue 'turns;
@@ -1719,7 +1723,7 @@ async fn run_loop(
                 let approval_mode = core.approval_mode_canonical(&canonical_root);
                 let force_allow = matches!(perm, PermissionDecision::Allow);
                 let force_ask = matches!(perm, PermissionDecision::Ask);
-                let (mut executed, mut pre_bash) = (false, None);
+                let (mut executed, mut pre_bash, mut bash_elapsed) = (false, None, Duration::ZERO);
                 let (mut outcome, turn_cancelled) = if registry.is_mutating(name)
                     && approval_mode == ApprovalMode::Readonly
                 {
@@ -1752,12 +1756,12 @@ async fn run_loop(
                         ApprovalOutcome::Approved => {
                             executed = true;
                             pre_bash = closing.before_bash(name, &args);
-                            (
-                                read_cache
-                                    .run(&registry, name, &args, core, caps, &cancelled)
-                                    .await,
-                                false,
-                            )
+                            let t0 = std::time::Instant::now();
+                            let outcome = read_cache
+                                .run(&registry, name, &args, core, caps, &cancelled)
+                                .await;
+                            bash_elapsed = t0.elapsed();
+                            (outcome, false)
                         }
                         ApprovalOutcome::Declined => (tools::ToolOutcome::err(DECLINED_MESSAGE), false),
                         ApprovalOutcome::TimedOut => (tools::ToolOutcome::err(APPROVAL_TIMEOUT_MESSAGE), false),
@@ -1766,12 +1770,10 @@ async fn run_loop(
                 } else {
                     executed = true;
                     pre_bash = closing.before_bash(name, &args);
-                    (
-                        read_cache
-                            .run(&registry, name, &args, core, caps, &cancelled)
-                            .await,
-                        false,
-                    )
+                    let t0 = std::time::Instant::now();
+                    let out = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
+                    bash_elapsed = t0.elapsed();
+                    (out, false)
                 };
 
                 if turn_cancelled {
@@ -1798,6 +1800,9 @@ async fn run_loop(
                 finish(&outcome, guard.messages());
                 let mutated =
                     closing.record(name, &args, executed, outcome.ok, &outcome.output, pre_bash);
+                if executed && name == "bash" && !mutated {
+                    closing.observe_bash_time(bash_elapsed, &outcome.output);
+                }
                 if executed {
                     count_usage(
                         &turn_usage,
@@ -1886,11 +1891,10 @@ async fn run_loop(
             refresh_note_after_memory_write(core, session_id, project_root, &registry, &mut note)
                 .await;
         }
-        // A note this iteration changed goes on its last tool result, the
-        // receipt's, before the save that writes that result.
+        narrate_approval_policy(core, session_id, policy_mode, guard.messages(), sent_len).await;
         store_note(guard.messages(), note.as_deref());
         save_messages(core, session_id, guard.messages(), false).await;
-        if capped && spent && cs.stalled >= MAX_CUT_CONTINUATIONS {
+        if capped && spent && !result.calls_complete && cs.stalled >= MAX_CUT_CONTINUATIONS {
             stop_reason = "length".into();
             break 'turns;
         }
@@ -3154,7 +3158,7 @@ mod tests {
                 prompt, bare,
                 "the bare prompt must not survive beside the built-ins"
             );
-            assert!(prompt.contains("Tools: "), "{prompt}");
+            assert!(prompt.contains("Prefer read_file/edit_file"), "{prompt}");
             assert_eq!(data.registry.tool_names().len(), tools::TOOL_NAMES.len());
         }
         assert_eq!(
@@ -5659,7 +5663,7 @@ mod tests {
         )])
     }
     fn check_sse() -> String {
-        tool_calls_sse(&[("c1", "bash", serde_json::json!({ "command": "true" }))])
+        tool_calls_sse(&[("c1", "bash", serde_json::json!({ "command": "test -f a.txt" }))])
     }
     fn write_and_run_sse() -> String {
         tool_calls_sse(&[
@@ -5668,7 +5672,7 @@ mod tests {
                 "write_file",
                 serde_json::json!({ "path": "b.txt", "content": "x\n" }),
             ),
-            ("b1", "bash", serde_json::json!({ "command": "true" })),
+            ("b1", "bash", serde_json::json!({ "command": "test -f b.txt" })),
         ])
     }
 
@@ -5702,6 +5706,7 @@ mod tests {
         ];
         streams.extend(std::iter::repeat_n(check_sse(), 5));
         streams.push(STOP_SSE.to_string());
+        streams.push(STOP_SSE.to_string());
         let root = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
         let off = budget_turns(&root, &streams, |_| {}, &["fix it"]).await;
         let on = budget_turns(
@@ -5712,7 +5717,7 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(root);
-        assert_eq!((off.len(), on.len()), (9, 9));
+        assert_eq!((off.len(), on.len()), (10, 10));
         assert!(
             off.iter().all(|body| budget_notes(body).is_empty()),
             "no key, no note"
@@ -5751,8 +5756,8 @@ mod tests {
         assert_eq!(said[8], [start, "[harness: request budget: 6 of 8 requests used (75%), 2 left. Prioritize finishing and verifying the task.]", "[harness: request budget: 8 of 8 requests used (100%), 0 left. Prioritize finishing and verifying the task.]"]);
         assert_eq!(
             said.iter().map(Vec::len).collect::<Vec<_>>(),
-            [0, 0, 0, 0, 1, 1, 2, 2, 3],
-            "set at request 4, then 75% at 6 and 100% at 8"
+            [0, 0, 0, 0, 1, 1, 2, 2, 3, 3],
+            "set at request 4, then 75% at 6 and 100% at 8 (carried into spec audit)"
         );
     }
 
@@ -5792,6 +5797,7 @@ mod tests {
             TOOL_SSE.to_string(),
             write_and_run_sse(),
             STOP_SSE.to_string(),
+            STOP_SSE.to_string(),
         ];
         let bodies = budget_turns(
             &root,
@@ -5807,6 +5813,7 @@ mod tests {
             check_sse(),
             check_sse(),
             STOP_SSE.to_string(),
+            STOP_SSE.to_string(),
         ];
         let bodies = budget_turns(
             &root,
@@ -5816,7 +5823,7 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(root);
-        let said = budget_notes(bodies.last().unwrap());
+        let said = budget_notes(&bodies[3]);
         assert_eq!(said[0], "[harness: request budget: this task has a soft budget of 4 model requests. It is guidance, not a limit: plan to finish and verify the task within it.]");
         assert_eq!(
             said[1..]
@@ -5988,6 +5995,7 @@ mod tests {
             write_sse("c.txt"),
             check_sse(),
             STOP_SSE.to_string(),
+            STOP_SSE.to_string(),
         ];
         let root = std::env::temp_dir().join(format!("openmax-agent-{}", uuid::Uuid::new_v4()));
         let bodies = budget_turns(
@@ -5998,7 +6006,7 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(root);
-        assert_eq!(bodies.len(), 6);
+        assert_eq!(bodies.len(), 7);
         let pace = |used: usize, budget: usize| {
             format!("[harness: request budget: this task has a soft budget of {budget} model requests, set from your own pace: {used} to your first file change and command. {used} of {budget} requests used (50%), {} left. It is guidance, not a limit: plan to finish and verify the task within it.]", budget - used)
         };
@@ -7552,9 +7560,19 @@ mod tests {
             }
             assert_eq!(stop.as_deref(), Some(want), "{case}");
             assert_eq!(*requests.lock().unwrap(), want_requests, "{case}");
+            const CUT_SCRIPT_NOTE: &str = "[reply cut: it reached max_tokens (1024) in reasoning before any tool call; write a short script to compute or test directly instead of deriving in prose, or emit your tool call now.]";
+            let want_wire: Vec<(String, String)> = (0..want_notes)
+                .map(|idx| {
+                    let note = if case == "a call between cuts resets the count" && idx >= 4 {
+                        CUT_SCRIPT_NOTE
+                    } else {
+                        CUT_NOTE
+                    };
+                    (String::new(), note.to_string())
+                })
+                .collect();
             assert_eq!(
-                wire,
-                vec![(String::new(), CUT_NOTE.to_string()); want_notes],
+                wire, want_wire,
                 "{case}: one notice per note, owned by no call"
             );
             // Each cut reply stays as it was, its note right after it.
@@ -7567,14 +7585,14 @@ mod tests {
                 want_notes + usize::from(want == "length"),
                 "{case}"
             );
-            for &i in &cuts[..want_notes] {
+            for (idx, &i) in cuts[..want_notes].iter().enumerate() {
                 assert_eq!(messages[i].role, "assistant", "{case}");
                 assert_eq!(
                     (
                         messages[i + 1].role.as_str(),
                         messages[i + 1].content.as_deref()
                     ),
-                    ("user", Some(CUT_NOTE)),
+                    ("user", Some(want_wire[idx].1.as_str())),
                     "{case}"
                 );
             }
@@ -11805,14 +11823,14 @@ echo run >> {}
         let delta = usage.lock().unwrap();
         assert_eq!(
             delta.usage.skills,
-            vec!["beta".to_string(), "alpha".to_string()]
+            vec!["alpha".to_string(), "beta".to_string()]
         );
         assert_eq!(
             delta.memory,
             vec![
+                ("notes-a".to_string(), "read".to_string()),
                 ("notes-b".to_string(), "read".to_string()),
                 ("notes-c".to_string(), "read".to_string()),
-                ("notes-a".to_string(), "read".to_string()),
                 ("notes-d".to_string(), "read".to_string()),
             ]
         );
@@ -13105,19 +13123,9 @@ echo run >> {}
             );
             let tools = serde_json::to_string(&sent["tools"]).unwrap();
             assert!(!tools.contains("openmax --recall"), "{tools}");
-            // The background-process clause came later, and is not what this test pins.
-            let background = if cfg!(target_os = "linux") {
-                "; bg ends with call, setsid keeps one"
-            } else {
-                "; bg ends with call, tmux keeps one"
-            };
-            let tools = tools.replacen(background, "", 1);
-            let restored = tools.replacen(
-                "openmax --check.",
-                r#"openmax --check; openmax --recall \"<query>\" searches past sessions."#,
-                1,
-            );
-            assert_eq!(restored, before["tools"].as_str().unwrap());
+            // Normalize the OS-specific background tool name (setsid on Linux, tmux on macOS).
+            let tools = tools.replacen(", tmux keeps one", ", setsid keeps one", 1);
+            assert_eq!(tools, before["tools"].as_str().unwrap());
         }
     }
 
@@ -13900,8 +13908,11 @@ echo run >> {}
         // File 2: cut@8k -> gets 16k again (not stuck at 8k) -> lands uncut -> finishes at 8k!
         let (stop, limits) = run(vec![cut.clone(), cut.clone(), ok1, cut.clone(), ok2, STOP_SSE.into()]).await;
         assert_eq!((stop.as_str(), limits.as_slice()), ("stop", &[8192, 16384, 32768, 8192, 16384, 8192][..]));
-        // Repeated unrecoverable cuts step once to 32k then drop back to 8k and terminate cleanly.
+        // Repeated unrecoverable cuts step monotonically up to reply_ceiling (131k) before dropping back to 8k in-parts retries and terminating cleanly.
         let (stop2, limits2) = run(vec![cut]).await;
-        assert_eq!((stop2.as_str(), limits2.as_slice()), ("length", &[8192, 16384, 32768, 8192, 8192, 8192][..]));
+        assert_eq!(
+            (stop2.as_str(), limits2.as_slice()),
+            ("length", &[8192, 16384, 32768, 65536, 131072, 8192, 8192, 8192][..])
+        );
     }
 }

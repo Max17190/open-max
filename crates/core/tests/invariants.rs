@@ -355,7 +355,7 @@ async fn counterexample_mode_change_during_stream_preserves_kv_prefix_and_persis
         .iter()
         .any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
-    let captured = bodies.lock().unwrap();
+    let captured = bodies.lock().unwrap().clone();
     assert_eq!(captured.len(), 3, "expected 3 requests");
     let req2: Value = serde_json::from_str(&captured[1]).unwrap();
     let req3: Value = serde_json::from_str(&captured[2]).unwrap();
@@ -535,7 +535,7 @@ async fn counterexample_chat_completions_deduplicates_colliding_tool_call_ids() 
         .iter()
         .any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
-    let captured = bodies.lock().unwrap();
+    let captured = bodies.lock().unwrap().clone();
     assert_eq!(captured.len(), 2);
     let req2: Value = serde_json::from_str(&captured[1]).unwrap();
     let msgs = req2["messages"].as_array().unwrap();
@@ -585,7 +585,7 @@ async fn counterexample_hydration_drops_duplicate_tool_replies() {
         .iter()
         .any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
 
-    let captured = bodies.lock().unwrap();
+    let captured = bodies.lock().unwrap().clone();
     let req1: Value = serde_json::from_str(&captured[0]).unwrap();
     let msgs = req1["messages"].as_array().unwrap();
     assert_chat_message_graph_well_formed(msgs);
@@ -1110,4 +1110,231 @@ fn proof_utf8_panic_freedom_across_multibyte_inputs() {
     };
     let rendered = open_max_core::recall::render(&report);
     assert!(std::str::from_utf8(rendered.as_bytes()).is_ok());
+}
+
+// ============================================================================
+// CE-1 (End-to-End): Anthropic Signed-Thinking Prefix & Iter-0 Mode-Flip Invariance
+// ============================================================================
+#[tokio::test]
+async fn ce1_anthropic_signed_thinking_mid_stream_mode_flip_preserves_prefix() {
+    let dir = temp_dir("ce1-anthropic-thinking");
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "hello\n").unwrap();
+
+    let (core, mut rx) = Core::new(dir.join("data")).unwrap();
+    open_max_core::trust::trust_project(&core.data_dir, &project).unwrap();
+    core.set_project_approval_mode(&project, ApprovalMode::Auto).unwrap();
+
+    let ant_ev = |v: Value| format!("event: {}\ndata: {}\n\n", v["type"].as_str().unwrap(), v);
+    let core_flip = core.clone();
+    let project_flip = project.clone();
+    let call_num = Arc::new(Mutex::new(0usize));
+    let (url, bodies) = common::recording_http_with(2, move |_req| {
+        let mut n = call_num.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            // Flip Auto -> Readonly mid-stream on Iter 0 while Anthropic returns signed thinking + tool_use!
+            core_flip
+                .set_project_approval_mode(&project_flip, ApprovalMode::Readonly)
+                .unwrap();
+            let sse = ant_ev(json!({"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"usage":{"input_tokens":50,"output_tokens":0}}}))
+                + &ant_ev(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}))
+                + &ant_ev(json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"signed thought"}}))
+                + &ant_ev(json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc123"}}))
+                + &ant_ev(json!({"type":"content_block_stop","index":0}))
+                + &ant_ev(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tc1","name":"read_file","input":{}}}))
+                + &ant_ev(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":r#"{"path":"a.txt"}"#}}))
+                + &ant_ev(json!({"type":"content_block_stop","index":1}))
+                + &ant_ev(json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":20}}))
+                + &ant_ev(json!({"type":"message_stop"}));
+            (200, "text/event-stream", sse)
+        } else {
+            let sse = ant_ev(json!({"type":"message_start","message":{"id":"m2","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"usage":{"input_tokens":80,"output_tokens":0}}}))
+                + &ant_ev(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}))
+                + &ant_ev(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}))
+                + &ant_ev(json!({"type":"content_block_stop","index":0}))
+                + &ant_ev(json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}))
+                + &ant_ev(json!({"type":"message_stop"}));
+            (200, "text/event-stream", sse)
+        }
+    })
+    .await;
+
+    sessions::write_atomic(
+        &core.data_dir.join("providers.json"),
+        json!({"providers":{"ant":{"wire_api":"anthropic","base_url":url,"models":[{"id":"claude-sonnet-4-5","context_tokens":200000}]}}}).to_string(),
+    )
+    .unwrap();
+    {
+        let mut s = core.settings.lock().unwrap();
+        s.provider = Some("ant".into());
+        s.model = "claude-sonnet-4-5".into();
+        s.max_tokens = 256;
+    }
+    let session = sessions::create(&core, project.display().to_string()).unwrap().id;
+    let events = common::drive_turn(&core, &mut rx, &session, &project, "read a").await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+
+    let captured = bodies.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    let r1: Value = serde_json::from_str(&captured[0]).unwrap();
+    let r2: Value = serde_json::from_str(&captured[1]).unwrap();
+    // Request 1's user message MUST stay byte-identical in Request 2 (no policy notice inserted before it!),
+    // AND the signed thinking block MUST survive intact on Request 2!
+    let strip_cc = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(arr) = v["content"].as_array_mut() {
+            for b in arr {
+                if let Some(obj) = b.as_object_mut() {
+                    obj.remove("cache_control");
+                }
+            }
+        }
+        v
+    };
+    assert_eq!(
+        strip_cc(&r2["messages"][0]),
+        strip_cc(&r1["messages"][0]),
+        "CE-1: Iter-0 user prompt mutated by mid-stream mode flip!\nr1[0]: {}\nr2[0]: {}",
+        r1["messages"][0],
+        r2["messages"][0]
+    );
+    let asst_blocks = r2["messages"][1]["content"].as_array().unwrap();
+    assert!(
+        asst_blocks.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig_abc123"),
+        "CE-1: signed thinking block was stripped due to prefix shift: {asst_blocks:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ============================================================================
+// CE-2 & CE-3 (End-to-End): Non-Object JSON Tool Args & Whitespace Assistant Reply
+// ============================================================================
+#[tokio::test]
+async fn ce2_and_ce3_non_object_tool_args_and_whitespace_reply_safe_on_wire() {
+    let dir = temp_dir("ce2-ce3");
+    let (url, bodies) = common::recording_http_script(vec![
+        (
+            200,
+            "application/json",
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "c_arr", "type": "function", "function": {"name": "read_file", "arguments": "[]"}},
+                            {"id": "c_null", "type": "function", "function": {"name": "read_file", "arguments": "null"}},
+                            {"id": "c_num", "type": "function", "function": {"name": "read_file", "arguments": "123"}},
+                            {"id": "c_str", "type": "function", "function": {"name": "read_file", "arguments": "\"abc\""}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 10}
+            })
+            .to_string(),
+        ),
+        (200, "application/json", ok_reply("   \n\t  ").to_string()),
+        (200, "application/json", ok_reply("final answer").to_string()),
+    ])
+    .await;
+    let (core, mut rx, project, session) = setup_core(&dir, url, ApprovalMode::Auto);
+    let events = common::drive_turn(&core, &mut rx, &session, &project, "test args").await;
+    let done = events.iter().find_map(|e| match e {
+        AgentEvent::Done { stop_reason } => Some(stop_reason.as_str()),
+        _ => None,
+    });
+    assert_eq!(done, Some("stop"), "events: {events:?}");
+    let captured = bodies.lock().unwrap().clone();
+    let req2: Value = serde_json::from_str(&captured[1]).unwrap();
+    let req2_msgs = req2["messages"].as_array().unwrap();
+    assert_chat_message_graph_well_formed(req2_msgs);
+    let asst = req2_msgs.iter().find(|m| m["role"] == "assistant").unwrap();
+    for call in asst["tool_calls"].as_array().unwrap() {
+        let parsed: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert!(parsed.is_object(), "CE-2: non-object tool args escaped sanitization: {call}");
+    }
+    // CE-3: whitespace-only reply must NOT be persisted in final transcript as an assistant text message!
+    let msgs = core.sessions.lock().await[&session].messages.clone();
+    assert!(
+        !msgs.iter().any(|m| m.role == "assistant"
+            && m.tool_calls.is_none()
+            && m.content.as_deref().is_some_and(|c| c.trim().is_empty())),
+        "CE-3: whitespace-only assistant message persisted in transcript: {msgs:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ============================================================================
+// CE-11 (End-to-End): `near` Stop Guard + Stale Refusal Recovery Invariants
+// ============================================================================
+#[tokio::test]
+async fn ce11_near_stop_guard_and_stale_refusal_recovery() {
+    // 11c: Clean finish_reason == "stop" with substantive >= 128B answer near max_tokens MUST NOT be falsely cut!
+    let dir1 = temp_dir("ce11-near");
+    let big_answer = "Complete verified summary: ".to_string() + &"all checks passed cleanly. ".repeat(8);
+    let (url1, bodies1) = common::recording_http_script(vec![(
+        200,
+        "application/json",
+        json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": big_answer},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 250}
+        })
+        .to_string(),
+    )])
+    .await;
+    let (core1, mut rx1, project1, session1) = setup_core(&dir1, url1, ApprovalMode::Auto);
+    let events1 = common::drive_turn(&core1, &mut rx1, &session1, &project1, "summarize").await;
+    assert_eq!(bodies1.lock().unwrap().len(), 1, "CE-11c: clean substantive stop reply must NOT be falsely cut");
+    assert!(events1.iter().any(|e| matches!(e, AgentEvent::Done { stop_reason } if stop_reason == "stop")));
+    let _ = std::fs::remove_dir_all(dir1);
+
+    // 11d: Fresh HTTP 401/429 after a prior refusal must surface the fresh error (never overwritten by stale refusal),
+    // AND an image_refusal must NOT block subsequent 413/400-length size_steps compaction recovery!
+    let dir2 = temp_dir("ce11-stale-refusal");
+    let (url2, bodies2) = common::recording_http_script(vec![
+        (400, "application/json", r#"{"error":{"message":"image input not supported"}}"#.into()),
+        (401, "application/json", r#"{"error":{"message":"invalid_api_key_fresh"}}"#.into()),
+    ])
+    .await;
+    let (core2, mut rx2, project2, session2) = setup_core(&dir2, url2, ApprovalMode::Auto);
+    let mut tool_img = ChatMessage::tool("img1", "read image");
+    tool_img.images = Some(vec![Image {
+        mime: "image/png".into(),
+        data: "AAAA".into(),
+        width: 1,
+        height: 1,
+        label: None,
+    }]);
+    let seeded = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("initial"),
+        ChatMessage::assistant(
+            None,
+            Some(vec![ToolCall {
+                id: "img1".into(),
+                kind: "function".into(),
+                function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.png"}"#.into() },
+                extra_content: None,
+            }]),
+        ),
+        tool_img,
+    ];
+    assert!(sessions::save_messages(&core2, &session2, &seeded, &mut 0, true));
+    let events2 = common::drive_turn(&core2, &mut rx2, &session2, &project2, "continue").await;
+    assert_eq!(bodies2.lock().unwrap().len(), 2);
+    let err_msg = events2.iter().find_map(|e| match e {
+        AgentEvent::Error { message } => Some(message.as_str()),
+        _ => None,
+    });
+    assert!(
+        err_msg.is_some_and(|m| m.contains("invalid_api_key_fresh")),
+        "CE-11d: stale image_refusal overwrote fresh 401 error: {err_msg:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir2);
 }

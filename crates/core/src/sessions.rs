@@ -1,48 +1,4 @@
-//! The on-disk session store: transcripts, manifests, compaction digests,
-//! archives, and token accounting, plus the index that lists them.
-//!
-//! Committed sidecars - compaction digests, the archive, and usage - are
-//! append-only JSONL, so a record there keeps its line number for the life of
-//! the file. That stability is what lets `recall` cite `path:line` and have
-//! the address still resolve later.
-//!
-//! The live transcript is weaker on purpose and the difference matters. It
-//! appends new tail lines when it can, but a prune that trims or drops
-//! messages rewrites the whole file, so line numbers in `*.messages.json`
-//! survive appends and not compaction. The index and manifest are small JSON
-//! documents replaced atomically rather than appended at all. Nothing is lost
-//! when the transcript is rewritten: whatever a prune removed was already
-//! appended to the archive, which is append-only.
-//!
-//! A compaction commits its writes in the one order that keeps history whole
-//! at every cut (`commit_compaction`). Other writes are best-effort and loud:
-//! a failed append surfaces as an agent
-//! warning rather than aborting a turn, since losing accounting must not cost
-//! the user their work. The one thing that is not best-effort is ordering
-//! against deletion. Every writer re-checks under `sessions_lock` that the
-//! session is still indexed, so a session deleted mid-turn cannot be
-//! resurrected by an append that was already in flight. The answer comes from
-//! what this process knows (`StoreMemo`), not from reading the index on every
-//! write.
-//!
-//! The index itself is shared wider than one process: it is one file per data
-//! dir, and parallel openmax processes are normal usage. Its read-modify-write
-//! therefore also holds an exclusive flock (`index.lock`), and a damaged index
-//! is refused rather than defaulted to empty - either failure mode would end
-//! with sessions silently dropped from the index. No lookup finds such a
-//! session again, and the still-indexed gate silently drops the transcript
-//! writes of any claim that did not see it indexed.
-//!
-//! Beside them, each session keeps an event log (`*.events.jsonl`): a format
-//! line, then every event but `tool_progress` a process holding the session
-//! sent its frontend for it, as the line `--print --json` prints, in the order the
-//! frontend read them. It is written when a turn or a compaction ends, before
-//! its receipts are sent, mid-turn once 64 KiB wait, and on release, so a
-//! process that dies mid-turn leaves out what that turn had not written.
-//! Nothing reads it back but `--replay`, which prints it from that one file
-//! on any machine (`replay_events`). No other file changes for it: a session
-//! that predates it loads as before and starts a log when next continued,
-//! and a fork's log starts at the fork, as its usage log does.
+//! On-disk session store: transcripts, manifests, compaction digests, archives, usage, event logs, and index.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -57,54 +13,26 @@ use crate::types::{AgentEvent, AgentEventEnvelope, ChatMessage};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
-    /// Absolute path of the project the session ran in.
     pub project: String,
     pub title: String,
     pub created_at: u64,
     pub updated_at: u64,
-    /// Message indices where a later sitting resumed this session. The TUI
-    /// renders a divider at each on replay, so weeks of sittings stay
-    /// distinguishable instead of collapsing into one stream.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_points: Vec<u64>,
-    /// The session this one was forked from and how many of its messages
-    /// the fork copied. Absent on every session that is not a fork, so an
-    /// index written before forks existed parses unchanged. A binary that
-    /// predates the field drops it when it rewrites the index, which loses
-    /// the picker's fork label and leaves the branch keying the prompt
-    /// cache by its own id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkedFrom>,
-    /// Where each finished turn ends: the message count once its closing
-    /// save landed, so `/rewind n` cuts where turn n's `done` was sent and
-    /// a user message the harness writes mid-turn (a completion gate's
-    /// refusal, a budget note) opens nothing. They move with every edit
-    /// that moves `resume_points`. `None` on an entry written before turn
-    /// ends were recorded, or rewritten by a binary that predates them:
-    /// such a session counts turns from its messages (`turn_ends`) until a
-    /// turn of its own ends, which records its count so far that way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_ends: Option<Vec<u64>>,
 }
 
-/// The session a fork branched from and how many of that session's
-/// messages it copied, which the stdio `forked` line reports, and the
-/// session its conversation began in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkedFrom {
     pub parent_id: String,
     pub message_index: u64,
-    /// The parent's root when the parent is a fork, else the parent. A
-    /// branch repeats that conversation's history, so its requests key the
-    /// provider's prompt cache as the conversation's do (`root_of`). Absent
-    /// on a fork recorded before roots were, or rewritten by a binary that
-    /// predates them, whose root is then its parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<String>,
 }
 
-/// The session whose conversation `meta`'s session continues: the root its
-/// fork recorded, the parent of a fork that recorded none, else itself.
 fn root_of(meta: &SessionMeta) -> &str {
     match &meta.forked_from {
         Some(from) => from.root_id.as_deref().unwrap_or(&from.parent_id),
@@ -112,33 +40,16 @@ fn root_of(meta: &SessionMeta) -> &str {
     }
 }
 
-/// The lock file lives as long as its session: removing the session unlinks
-/// it, while still holding it, under the store lock. Every claim opens and
-/// locks the file under that same lock. A claim that could open the file
-/// before the unlink and lock it after the remover let go would own an inode
-/// no other claim can reach, while the next claim created and locked a fresh
-/// file under the same name: two owners of one session.
-///
-/// An older release takes the same flock(2) (see `lock_index`) but claims
-/// without the store lock and never unlinks. The unlink comes only after the
-/// session has left the index, under the index lock, so for as long as a
-/// session is indexed every binary locks the one file its name holds. An
-/// older binary that races a removal can still lock the unlinked file, but
-/// the session it then owns is no longer indexed, and every release drops
-/// writes to such a session.
+/// Exclusive per-session lock opened/locked/unlinked under `lock_store`.
 pub(crate) struct SessionOwner {
     _file: FileLock,
     detach: bool,
 }
 
-/// Claim a writable attachment before reading its transcript or running hooks.
-/// Repeated calls from this core share ownership, including between turns.
 pub fn attach(core: &Core, id: &str) -> Result<(), String> {
     claim_session(core, id, true, true)
 }
 
-/// A finishing turn may still persist after its frontend detached. Such a
-/// write retains ownership without cancelling the requested cleanup.
 pub(crate) fn ensure_owned(core: &Core, id: &str) -> Result<(), String> {
     claim_session(core, id, true, false)
 }
@@ -152,7 +63,6 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
         }
         return Ok(());
     }
-    // See `SessionOwner`: the open and the lock go under the store lock.
     let (mut memo, _flock) = lock_store(core)?;
     let path = lock_path(core, id);
     let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false)
@@ -167,8 +77,6 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
         load_messages_locked(core, id)?;
         remember_transcript(&mut memo, id, seen);
     }
-    // The one index read the session's writes cost while this claim lasts,
-    // and the one its prompt cache key costs (`conversation_root`).
     if let IndexRead::Loaded(metas) = read_index(core) {
         if let Some(meta) = metas.iter().find(|m| m.id == id) {
             memo.listed.insert(id.to_string(), root_of(meta).to_string());
@@ -179,54 +87,24 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
     Ok(())
 }
 
-/// What this process knows about the session store, so that a steady-state
-/// write reads nothing back to learn it. The index lists every session of
-/// every project and is never pruned: a model request or a save that read it
-/// would cost more with every session ever recorded. Guarded by
-/// `Core::sessions_lock`, the lock every session write and removal holds, so
-/// a write never acts on an answer a removal has already changed.
+/// In-process session store cache guarded by `Core::sessions_lock`.
 #[derive(Default)]
 pub(crate) struct StoreMemo {
-    /// Sessions this process holds and saw indexed when it claimed them,
-    /// each with the session its conversation began in (`root_of`). No
-    /// other process can remove one meanwhile, since every removal claims the
-    /// session first, so only this process's own removal or its release of
-    /// the claim can make an entry stale, and both take the entry out first.
     listed: HashMap<String, String>,
-    /// Sessions this process removed. A write still in flight when its
-    /// session was removed (cancellation is cooperative) is dropped on this
-    /// record alone.
     removed: HashSet<String>,
-    /// Each owned transcript as this process last validated or wrote it.
     transcripts: HashMap<String, Stamp>,
 }
 
-/// The event log lines each session has not written yet, guarded by
-/// `Core::event_log`. A session has an entry while this process holds it and
-/// saw it indexed: a claim adds it with `listed`, and a release (after one
-/// last write) or a removal takes it out, so only an owner writes a log and a
-/// removed session's log is never written again. An event for a session
-/// without an entry, such as a refusal for one open in another process, is
-/// in no log.
+/// Buffered event-log lines per owned session, guarded by `Core::event_log`.
 #[derive(Default)]
 pub(crate) struct EventLog {
     pending: HashMap<String, String>,
 }
 
-/// The bytes of lines a session's event log holds back before writing them
-/// mid-turn: a streamed reply costs no write per token, and what waits stays
-/// this small however long the turn runs.
 const EVENTS_BATCH: usize = 64 * 1024;
-
-/// The format an event log's first line names, and the line itself.
 const EVENTS_FORMAT: &str = "openmax-events/1";
 const EVENTS_HEADER: &str = "{\"format\":\"openmax-events/1\"}\n";
 
-/// Record `envelope` in its session's event log as the line `--print --json`
-/// prints for it ([`AgentEventEnvelope::to_json_line`]), when the session has
-/// an entry (see [`EventLog`]), and write the log once [`EVENTS_BATCH`] bytes
-/// wait. The caller holds `Core::event_log` across this and the send, so the
-/// log holds the events in the order the frontend reads them.
 pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEventEnvelope) {
     let Some(lines) = log.pending.get_mut(&envelope.session_id) else { return };
     push_event(lines, envelope);
@@ -235,14 +113,6 @@ pub(crate) fn record_event(log: &mut EventLog, core: &Core, envelope: &AgentEven
     }
 }
 
-/// Record the receipts that end a turn or a compaction (a turn's `done`; a
-/// compaction's `budget` and `compacted`, or its `error`) in the session's
-/// event log and write it, then hand them back to be sent
-/// (`Core::send_recorded`). The log is written before they are sent, since a
-/// frontend may exit on reading one (print mode exits on `done`), and while
-/// this process still holds the session: a detach the frontend asked for
-/// releases it before they are sent, and from then on another process may
-/// write the log.
 pub(crate) fn record_receipts(core: &Core, id: &str, events: Vec<AgentEvent>) -> Vec<AgentEventEnvelope> {
     let receipts: Vec<_> =
         events.into_iter().map(|event| AgentEventEnvelope { session_id: id.to_string(), event }).collect();
@@ -261,24 +131,12 @@ fn push_event(lines: &mut String, envelope: &AgentEventEnvelope) {
     }
 }
 
-/// Append `lines` to the session's event log, opened with its header when
-/// the file holds no line yet, and free them. Best-effort and silent, like
-/// usage: the events were already shown, so a full disk costs the replay
-/// those lines and never the turn. Called under `Core::event_log`, whose
-/// entries say this process may write the log.
 fn write_events(core: &Core, id: &str, lines: &mut String) {
     if !lines.is_empty() {
         let _ = append_records(&events_path(core, id), EVENTS_HEADER, std::mem::take(lines).as_bytes(), false);
     }
 }
 
-/// Write the lines `path`, an event log, recorded to `out`: each line after
-/// the header, byte for byte, as `--print --json` prints it, in the order the
-/// frontend read them. Reads nothing but `path` (no index, settings, or data
-/// dir), so a log copied to another machine replays the same there. A final
-/// line a crash cut off is passed over, as every reader here passes one over;
-/// any other line that is not a JSON object is refused with its line number,
-/// after the lines before it are written.
 pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     use std::io::BufRead;
     let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
@@ -314,15 +172,8 @@ pub fn replay_events(path: &Path, out: &mut impl Write) -> Result<(), String> {
     out.flush().map_err(|e| format!("cannot write the replay: {e}"))
 }
 
-/// A file as a stat sees it: its length, modification time, and status-change
-/// time. The modification time alone can be put back, as a copy or sync that
-/// preserves timestamps does, while the change time moves on every write and
-/// every timestamp change and no caller can set it. Only a write that keeps
-/// the length within one tick of the file system's clock goes unseen.
 pub(crate) type Stamp = (u64, SystemTime, (i64, i64));
 
-/// None when the file is missing or cannot be stat'ed, which matches no
-/// remembered stamp, so whatever is there gets read.
 pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
@@ -335,8 +186,6 @@ pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     Some((meta.len(), meta.modified().ok()?, changed))
 }
 
-/// Record the transcript this process just validated or wrote, as stamped
-/// before it was read or after it was written.
 fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<Stamp>) {
     match seen {
         Some(seen) => memo.transcripts.insert(id.to_string(), seen),
@@ -344,12 +193,6 @@ fn remember_transcript(memo: &mut StoreMemo, id: &str, seen: Option<Stamp>) {
     };
 }
 
-/// Validate an owned transcript again only when it changed since this
-/// process last validated or wrote it. Every turn start claims its session
-/// again, and reparsing the whole history there made each turn cost more
-/// than the one before. Between turns an owned transcript changes only when
-/// something outside openmax writes it, which moves its stamp, so damage
-/// written then is still refused before the turn runs.
 fn revalidate_if_changed(core: &Core, id: &str) -> Result<(), String> {
     let (mut memo, _flock) = lock_store(core)?;
     let seen = stamp(&messages_path(core, id));
@@ -361,8 +204,6 @@ fn revalidate_if_changed(core: &Core, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Release idle state, or defer release until an in-flight turn has settled.
-/// The caller may switch frontends immediately after requesting cancellation.
 pub fn detach(core: &Core, id: &str) -> Result<(), String> {
     let mut state = core.sessions.try_lock().map_err(|_| "session state is busy; try again")?;
     let running = core.running.lock().unwrap();
@@ -376,7 +217,6 @@ pub fn detach(core: &Core, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Called under both the session map and running locks, after turn cleanup.
 pub(crate) fn finish_detach(core: &Core, id: &str, state: &mut HashMap<String, crate::state::SessionData>) {
     let mut owners = core.session_owners.lock().unwrap();
     if owners.get(id).is_some_and(|owner| owner.detach) {
@@ -385,11 +225,6 @@ pub(crate) fn finish_detach(core: &Core, id: &str, state: &mut HashMap<String, c
     }
 }
 
-/// Let go of a claim. What it let this process know goes first: once the
-/// flock is released another process can claim and remove the session, and
-/// from then on only the index can say whether it still exists. So does its
-/// event log's entry, after the lines it held back are written, since from
-/// then on another process may write that log.
 fn release(core: &Core, owners: &mut HashMap<String, SessionOwner>, id: &str) {
     let mut memo = core.sessions_lock.lock().unwrap();
     memo.listed.remove(id);
@@ -434,7 +269,6 @@ fn events_path(core: &Core, id: &str) -> PathBuf {
     sessions_dir(core).join(format!("{id}.events.jsonl"))
 }
 
-/// One exchange-drop compaction event, append-only for recoverability.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionRecord {
     pub ts: u64,
@@ -442,23 +276,17 @@ pub struct CompactionRecord {
     pub tools: Vec<String>,
     pub paths: Vec<String>,
     pub user_snippets: Vec<String>,
-    /// The prompts of later turns the cuts removed, word for word, oldest
-    /// first, within the digest's cap; carried into every later cut's note.
-    /// Absent from records written before it existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompts: Vec<String>,
-    /// Later prompts the notes so far left out for their cap (the archive keeps them).
     #[serde(default)]
     pub prompts_omitted: usize,
     pub digest: String,
 }
 
-/// Wall-clock seconds since the Unix epoch, for session meta, compaction records and the ledger.
 pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Append a compaction event. Best-effort: failures surface as an agent warning.
 #[cfg(test)]
 pub fn append_compaction(core: &Core, id: &str, record: &CompactionRecord) {
     let memo = core.sessions_lock.lock().unwrap();
@@ -486,33 +314,17 @@ fn usage_path(core: &Core, id: &str) -> PathBuf {
     sessions_dir(core).join(format!("{id}.usage.jsonl"))
 }
 
-/// What one request actually cost, as the server reported it.
-///
-/// The prompt cache is the largest lever a client has over cost and latency,
-/// and it is invisible from this side: the only evidence is `cached` coming
-/// back smaller than it should. A harness that never records it cannot tell a
-/// prefix it broke from a cache the provider evicted, and cannot notice
-/// either one regressing. So this is kept for the same reason the capability
-/// ledger is kept - the numbers are the product's claim.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub ts: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
-    /// Server-reported cached prompt tokens. `None` means the endpoint said
-    /// nothing, which is not the same as zero: most OpenAI-compatible servers
-    /// simply omit the field, and reporting that as a 0% hit rate would be a
-    /// measurement the harness invented.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
-    /// Prompt tokens written to the cache, already inside `prompt_tokens`; `None` when the endpoint said nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
 }
 
-/// Append one request's accounting. Best-effort and silent on failure: usage
-/// is a record of work already done, so a full disk must not fail the turn
-/// that succeeded.
 pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
     if let Err(message) = ensure_owned(core, id) {
         core.send_agent(id, AgentEvent::Error { message });
@@ -530,7 +342,6 @@ pub fn append_usage(core: &Core, id: &str, record: &TokenUsage) {
         .and_then(|mut f| writeln!(f, "{line}"));
 }
 
-/// Every recorded request for a session, oldest first (corrupt lines skipped).
 pub fn load_usage(core: &Core, id: &str) -> Vec<TokenUsage> {
     let Ok(text) = std::fs::read_to_string(usage_path(core, id)) else {
         return Vec::new();
@@ -538,11 +349,6 @@ pub fn load_usage(core: &Core, id: &str) -> Vec<TokenUsage> {
     text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// Prompt tokens served from cache over a whole session, as
-/// `(cached, prompt)`, counting only requests whose endpoint reported the
-/// field. Returns `None` when none did: a session against a server that never
-/// reports cache state has no hit rate, and showing 0% would be a lie about
-/// the server rather than a fact about the session.
 pub fn cache_hit_totals(records: &[TokenUsage]) -> Option<(u64, u64)> {
     let mut cached = 0u64;
     let mut prompt = 0u64;
@@ -557,9 +363,6 @@ pub fn cache_hit_totals(records: &[TokenUsage]) -> Option<(u64, u64)> {
     reported.then_some((cached, prompt))
 }
 
-/// The most recent compaction record, parsing only the final valid line:
-/// carry-forward wants one record, and re-parsing an append-only history
-/// that only ever grows would make every prune slower than the last.
 pub fn last_compaction(core: &Core, id: &str) -> Option<CompactionRecord> {
     let text = std::fs::read_to_string(compaction_path(core, id)).ok()?;
     text.lines()
@@ -568,7 +371,6 @@ pub fn last_compaction(core: &Core, id: &str) -> Option<CompactionRecord> {
         .find_map(|l| serde_json::from_str(l).ok())
 }
 
-/// Load compaction history for a session (corrupt lines skipped).
 #[cfg(test)]
 fn load_compaction(core: &Core, id: &str) -> Vec<CompactionRecord> {
     let Ok(text) = std::fs::read_to_string(compaction_path(core, id)) else {
@@ -584,27 +386,18 @@ fn archive_path(core: &Core, id: &str) -> PathBuf {
     sessions_dir(core).join(format!("{id}.archive.jsonl"))
 }
 
-/// Absolute path of a session's compaction archive: the address the digest
-/// note hands the agent so dropped context stays reachable (bash: grep/tail).
 pub fn archive_display(core: &Core, id: &str) -> String {
     archive_path(core, id).display().to_string()
 }
 
-/// Absolute path of a session's transcript, for recall provenance.
 pub fn messages_display(core: &Core, id: &str) -> String {
     messages_path(core, id).display().to_string()
 }
 
-/// Absolute path of a session's compaction record log, for recall provenance.
 pub fn compaction_display(core: &Core, id: &str) -> String {
     compaction_path(core, id).display().to_string()
 }
 
-/// Append the messages a prune dropped (or truncated in place), oldest
-/// first, one JSON line each. The transcript rewrite that follows the prune
-/// is destructive; this file is the lossless record behind the digest note's
-/// address. A failure warns and returns false; compaction must retain the
-/// original transcript until this preservation step succeeds.
 #[cfg(test)]
 pub fn append_archive(core: &Core, id: &str, messages: &[ChatMessage]) -> bool {
     if messages.is_empty() {
@@ -639,8 +432,6 @@ pub fn append_archive(core: &Core, id: &str, messages: &[ChatMessage]) -> bool {
     }
 }
 
-/// Load a session's archived (compaction-dropped) messages, corrupt lines
-/// skipped, for the tests.
 #[cfg(test)]
 pub fn load_archive(core: &Core, id: &str) -> Vec<ChatMessage> {
     let Ok(text) = std::fs::read_to_string(archive_path(core, id)) else {
@@ -652,10 +443,6 @@ pub fn load_archive(core: &Core, id: &str) -> Vec<ChatMessage> {
         .collect()
 }
 
-/// Persist the frozen registry (including its extension fingerprint).
-/// Written at session creation and rewritten on every re-freeze; absence
-/// means a session that predates manifests and resolves to built-ins until
-/// its first turn re-freezes it from disk.
 pub fn save_manifest(core: &Core, id: &str, manifest: &crate::registry::RegistryManifest) {
     if let Err(message) = ensure_owned(core, id) {
         core.send_agent(id, AgentEvent::Error { message });
@@ -664,9 +451,6 @@ pub fn save_manifest(core: &Core, id: &str, manifest: &crate::registry::Registry
     let Ok(json) = serde_json::to_string_pretty(manifest) else {
         return;
     };
-    // The last of the five session files to take the rule. A refreeze can be
-    // in flight when the session is deleted, and cancellation is cooperative,
-    // so without this the manifest outlives everything it described.
     let memo = core.sessions_lock.lock().unwrap();
     if !still_indexed_locked(&memo, core, id) {
         return;
@@ -688,23 +472,10 @@ pub fn load_manifest(core: &Core, id: &str) -> Option<crate::registry::RegistryM
         .filter(|m| m.version == crate::registry::MANIFEST_VERSION)
 }
 
-/// Some(reason) when a session index exists on disk but cannot be read as
-/// one. Callers that enumerate history (recall) fail loudly on this instead
-/// of reporting an empty past: `load_index`'s silent default is right for
-/// the agent loop, and exactly wrong for a tool whose answer is trusted
-/// when it says nothing was found.
 pub fn index_diagnostic(core: &Core) -> Option<String> {
     load_index_checked(core).err()
 }
 
-/// A frontend's refusal to start, continue, list, discard, or delete a
-/// session, pointing at `--check` when the refusal is the index's damage.
-/// Only frontends add the pointer, never the shared reason: `--check` gives
-/// the repair with the step that makes it safe (close every openmax), while
-/// a bare path acted on under a running session leaves that session listed
-/// nowhere: its later saves land in history no lookup finds, or are dropped
-/// without a word. Any other refusal (a lock or write failure) passes
-/// through as is.
 pub fn refusal_with_repair(core: &Core, reason: String) -> String {
     match read_index(core) {
         IndexRead::Damaged(damage) if damage == reason => {
@@ -714,10 +485,6 @@ pub fn refusal_with_repair(core: &Core, reason: String) -> String {
     }
 }
 
-/// The index under `data_dir` and the reason, when it exists but cannot be
-/// read. For `--check`, which validates without a Core, so this takes no
-/// lock and creates no directory; the index is only ever replaced by an
-/// atomic rename, so an unlocked read sees one whole version or the other.
 pub(crate) fn index_damage(data_dir: &Path) -> Option<(PathBuf, String)> {
     let path = data_dir.join("sessions").join("index.json");
     match read_index_at(&path) {
@@ -726,10 +493,6 @@ pub(crate) fn index_damage(data_dir: &Path) -> Option<(PathBuf, String)> {
     }
 }
 
-/// The three states an index read can land in. A missing file is a normal
-/// empty store. Unreadable and unparseable are not: they are evidence of
-/// history, and writers must refuse to replace that evidence with the empty
-/// default (see `with_index`).
 enum IndexRead {
     Missing,
     Loaded(Vec<SessionMeta>),
@@ -737,7 +500,6 @@ enum IndexRead {
 }
 
 impl IndexRead {
-    /// The sessions listed, none when the index is missing, or the reason it is damaged.
     fn checked(self) -> Result<Vec<SessionMeta>, String> {
         match self {
             Self::Loaded(metas) => Ok(metas),
@@ -751,14 +513,6 @@ fn read_index(core: &Core) -> IndexRead {
     read_index_at(&index_path(core))
 }
 
-/// The reason names the file and the problem, never a repair. It also
-/// reaches live sessions (the save warning of one claimed over the damage,
-/// the compaction refusal, recall), and moving the index aside under one
-/// leaves its session listed nowhere. A session claimed while the index was
-/// healthy keeps saving history that `--continue`, `/resume`, and `--recall`
-/// never find; one claimed over the damage, or claimed again later, has
-/// every later save dropped without a word. The repair is `--check`'s to
-/// give (see `doctor::check_at`).
 fn read_index_at(path: &Path) -> IndexRead {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -785,33 +539,11 @@ fn load_index(core: &Core) -> Vec<SessionMeta> {
     load_index_checked(core).unwrap_or_default()
 }
 
-/// The index for a caller that reports what it finds to the user. A damaged
-/// index is an error naming the file, never an empty list: "no previous
-/// session" over a damaged index sends the user off to start fresh with
-/// nothing saying where their history went.
 fn load_index_checked(core: &Core) -> Result<Vec<SessionMeta>, String> {
     let _store = lock_store(core)?;
     read_index(core).checked()
 }
 
-/// Whether the session still exists, i.e. whether writing a sidecar for it is
-/// still meaningful: Ok(false) once it is gone, Err when only a damaged index
-/// could say.
-///
-/// Every sidecar here is opened with `create`, so a write that lands after
-/// `delete` recreates the file it just removed. Cancellation narrows that
-/// window but cannot close it: a request already on the wire settles when it
-/// settles, and its usage record arrives afterwards. Answering no makes the
-/// write a no-op instead, which is what "deleted" has to mean if it is to
-/// mean anything.
-///
-/// `memo` answers for every session this process holds or removed, so a
-/// steady-state write reads nothing. The index answers only for the rest,
-/// such as a session claimed while the index was damaged or did not list it.
-/// Callers must already hold `sessions_lock` and pass what it guards: an
-/// unlocked check is a time-of-check/time-of-use bug, because `delete` can
-/// remove the entry and the file between the check passing and the write
-/// landing, which recreates exactly the file that was deleted.
 fn indexed_locked(memo: &StoreMemo, core: &Core, id: &str) -> Result<bool, String> {
     if memo.removed.contains(id) {
         return Ok(false);
@@ -831,22 +563,6 @@ fn save_index(core: &Core, metas: &[SessionMeta]) -> Result<(), String> {
     write_atomic(&index_path(core), json)
 }
 
-/// Serialize index read-modify-writes across processes. `sessions_lock` only
-/// covers turns within one process; the index is one file per data dir, and
-/// two openmax processes are normal usage. Without this, their load -> save
-/// cycles interleave, the loser's `create` entry vanishes from the index, and
-/// with it the session: no lookup finds it again, and the still-indexed gate
-/// silently drops the writes, transcript included, of any claim that did not
-/// see it indexed. Same flock discipline as the ledger and trust stores.
-/// std's `File::lock` and `try_lock` are flock(2) on Linux and macOS, the
-/// lock every released binary takes; where std has no file lock (Android,
-/// DragonFly) they return Unsupported, so every store refuses to write rather
-/// than write unlocked.
-///
-/// Callers must already hold `sessions_lock`: flock is per open file
-/// description, so that is what keeps one process from contending with
-/// itself (see the ledger's `with_lock` note). The lock releases when the
-/// returned handle drops.
 fn lock_index(core: &Core) -> Result<FileLock, String> {
     let dir = sessions_dir(core);
     let _ = std::fs::create_dir_all(&dir);
@@ -861,26 +577,14 @@ fn lock_index(core: &Core) -> Result<FileLock, String> {
         .map_err(|e| format!("cannot lock {}: {e}", path.display()))
 }
 
-/// An exclusive lock held on an open lock file, released by an explicit
-/// unlock when dropped, before the file closes. flock(2) belongs to the open
-/// file description, not to one descriptor, and a child being spawned holds
-/// a copy of every descriptor this process has open until it execs (bash,
-/// tools, and hooks all spawn that way, see `configure_process_group`).
-/// Closing only this copy would keep the lock held until that child exec'd:
-/// a session released and reopened in the window is refused as open in
-/// another process, and other processes waiting on the lock stall. The
-/// unlock releases it whatever copies remain. The lock taken is unchanged,
-/// so older binaries still exclude this one and are excluded by it.
 pub(crate) struct FileLock(std::fs::File);
 
 impl FileLock {
-    /// Wait until the lock is free, then take it.
     pub(crate) fn wait(file: std::fs::File) -> std::io::Result<Self> {
         file.lock()?;
         Ok(Self(file))
     }
 
-    /// Take the lock, or fail at once while another holder has it.
     pub(crate) fn try_take(file: std::fs::File) -> Result<Self, std::fs::TryLockError> {
         file.try_lock()?;
         Ok(Self(file))
@@ -889,18 +593,10 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        // Should the unlock fail, closing the file still releases the lock
-        // once no spawning child holds a copy.
         let _ = self.0.unlock();
     }
 }
 
-/// Take a lock file the way every released binary does: an exclusive flock(2)
-/// on its own open file description, without blocking. `None` while another
-/// holder has it. Tests use it to stand in for an older binary sharing the
-/// data dir, because std's `File::lock` must keep excluding that binary. It
-/// is released like the harness's own locks, so a child another test is
-/// spawning cannot hold it past the drop.
 #[cfg(all(test, unix))]
 pub(crate) fn raw_flock(path: &std::path::Path) -> Option<FileLock> {
     use std::os::unix::io::AsRawFd;
@@ -910,12 +606,6 @@ pub(crate) fn raw_flock(path: &std::path::Path) -> Option<FileLock> {
     held.then_some(FileLock(file))
 }
 
-/// Read-modify-write the index under the state lock (concurrent turns in
-/// this process) and the index flock (concurrent processes). A damaged index
-/// is refused, not defaulted: saving the empty fallback over it would erase
-/// every session's metadata, hiding all of them from every lookup and closing
-/// the still-indexed gate to every later claim of one, converting one bad
-/// read into permanent, silent data loss.
 fn with_index<R>(core: &Core, f: impl FnOnce(&mut Vec<SessionMeta>) -> R) -> Result<R, String> {
     let _store = lock_store(core)?;
     let mut metas = read_index(core).checked()?;
@@ -930,20 +620,16 @@ fn lock_store(core: &Core) -> Result<(std::sync::MutexGuard<'_, StoreMemo>, File
     Ok((guard, flock))
 }
 
-/// Move replay boundaries with a prune that kept the first `head` messages
-/// and wrote its digest note at index `head`. Boundaries inside the pinned
-/// head are untouched, since nothing before them changed. A shrink collapses
-/// the rest onto `head + 1`, after the note, never on it, or the divider
-/// would render above the context note instead of below it; a note insert
-/// moves them up by what it added.
-fn shifted_resume_points(points: &[u64], before: usize, after: usize, head: usize) -> Vec<u64> {
+pub(crate) fn shifted_resume_points(points: &[u64], before: usize, after: usize, head: usize) -> Vec<u64> {
     let head = head as u64;
     let mut shifted: Vec<u64> = points.iter().map(|&p| {
-        if after < before && p >= head {
+        if p < head {
+            p
+        } else if after <= before {
             p.saturating_sub((before - after) as u64).max(head + 1)
-        } else if after > before && p >= head {
+        } else {
             p.saturating_add((after - before) as u64)
-        } else { p }
+        }
     }).collect();
     shifted.sort_unstable();
     shifted.dedup();
@@ -964,23 +650,7 @@ thread_local! {
     static TRANSCRIPT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Commit archive, digest record, replay boundaries, and transcript under one
-/// store lock, in the order that keeps history whole at every cut. The archive
-/// gains its lines before the transcript loses them, and the transcript is
-/// replaced atomically, so neither a failure nor a crash can drop a message
-/// that is not already on disk. Every failure leaves the live transcript and
-/// its boundaries as they were: an append or the index write fails before the
-/// transcript is touched, and a transcript rewrite that fails after the index
-/// moved puts the boundaries back. What a failed attempt can leave behind is
-/// an archive line and a digest record for a prune that then did not happen,
-/// duplicates of what the transcript still holds, which the readers tolerate
-/// (`--recall` deduplicates, `last_compaction` takes the newest), and a torn
-/// line the next append cuts (`append_text`). Both appends are synced, with
-/// the directory that names their files, before the rewrite, so they reach
-/// the disk ahead of it: otherwise a power cut could keep the rewrite and
-/// lose the archive lines it relies on, or the archive itself when this
-/// compaction created it. `head` is how many leading messages the prune
-/// kept, which is also where its digest note sits.
+/// Commit archive, digest record, shifted replay boundaries, and transcript atomically under one store lock.
 pub(crate) fn commit_compaction(
     core: &Core,
     id: &str,
@@ -1006,8 +676,6 @@ pub(crate) fn commit_compaction(
         line.push('\n');
         append_text(&compaction_path(core, id), &line, true)?;
     }
-    // Turn ends are boundaries of the same kind: a turn the prune folded
-    // into its digest ends just after it, with every other turn it folded.
     let before = (metas[pos].resume_points.clone(), metas[pos].turn_ends.clone());
     metas[pos].resume_points = shifted_resume_points(&before.0, before_len, messages.len(), head);
     metas[pos].turn_ends = before.1.as_deref().map(|ends| shifted_resume_points(ends, before_len, messages.len(), head));
@@ -1025,9 +693,6 @@ pub(crate) fn commit_compaction(
     #[cfg(not(test))]
     let transcript_written = write_jsonl(&messages_path(core, id), messages);
     if let Err(error) = transcript_written {
-        // The boundaries moved for a prune that did not land: put them back,
-        // and say so if even that write fails, since a boundary that stays
-        // shifted renders a replay divider early until the next prune.
         (metas[pos].resume_points, metas[pos].turn_ends) = before;
         return Err(match save_index(core, &metas) {
             Ok(()) => error,
@@ -1038,32 +703,12 @@ pub(crate) fn commit_compaction(
     Ok(())
 }
 
-/// Write `bytes` via a unique same-directory temp file + rename so readers
-/// never see a partial target. Unique names avoid two processes clobbering
-/// the same `*.tmp`. The temp file is synced (`sync`) before the rename: a
-/// rename can reach the disk before the bytes it points at, and a power cut
-/// between the two leaves an empty or partial file under the final name with
-/// the old contents already gone. Synced, the bytes land first, so a power
-/// cut leaves the old file or the new one, never a mix.
 pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
     replace_atomic(path, bytes.as_ref(), 0o666, |_| Ok(())).map_err(|e| e.to_string())?;
-    // The rename lives in the directory, so syncing the directory puts it on
-    // the disk ahead of whatever is written next. Best effort, and after the
-    // fact: the file is already replaced, and an error here must not report
-    // a write that landed as one that did not.
     let _ = sync_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")));
     Ok(())
 }
 
-/// `write_atomic` without the directory sync. That sync orders the rename
-/// ahead of later writes, which the harness's own files rely on; a file
-/// tool's write needs only to land whole or not at all. `prepare` runs on
-/// the temp file before any byte is written to it, so a caller can give it
-/// the mode and owner of the file it replaces. The temp file is created
-/// with `mode` (Unix, less the umask), so a caller replacing a file other
-/// users may not read passes one they cannot open it with either: a reader
-/// that opens it before `prepare` narrows it keeps reading what is written
-/// after. The error keeps its kind.
 pub(crate) fn replace_atomic(
     path: &Path,
     bytes: &[u8],
@@ -1080,8 +725,6 @@ pub(crate) fn replace_atomic(
         .ok_or_else(|| std::io::Error::other("path has no file name"))?
         .to_string_lossy()
         .into_owned();
-    // The suffix pushes a name near the length limit past it, so the file
-    // could never be written; the id alone keeps the temp name unique.
     while base.len() > 64 {
         base.pop();
     }
@@ -1093,7 +736,6 @@ pub(crate) fn replace_atomic(
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
     #[cfg(not(unix))]
     let _ = mode;
-    // A name already taken is not this call's to remove.
     let mut file = options.open(&tmp)?;
     let written = prepare(&file).and_then(|()| file.write_all(bytes)).and_then(|()| sync(&file, &tmp));
     drop(file);
@@ -1101,7 +743,6 @@ pub(crate) fn replace_atomic(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // Reject directories, including symlinks to directories.
     if path.is_dir() {
         let _ = std::fs::remove_file(&tmp);
         return Err(std::io::Error::other(format!("{} is a directory", path.display())));
@@ -1111,26 +752,10 @@ pub(crate) fn replace_atomic(
     })
 }
 
-/// Put `file`'s writes on the device ahead of every write issued after this
-/// returns. Every barrier in this module goes through here, so a test can
-/// see which ones a write issued and in what order.
-///
-/// Ordering is all the callers in this module need: no rename may land
-/// before the bytes it names, and no transcript rewrite before the archive
-/// it relies on. On Apple targets the standard library's sync is a full
-/// drive cache flush, which would make every atomic write, and so every
-/// turn, wait on the drive; a barrier sync gives the ordering without that
-/// wait. A file system that does not take one gets a plain sync instead.
-/// The file tools' write in place syncs here for the error instead: a file
-/// system that refuses a cached write when it flushes it reports that here.
 pub(crate) fn sync(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
     sync_device(file, path).map_err(|e| cannot_sync(e, path))
 }
 
-/// `sync` with the OS error as it came, so `sync_dir` can read its code.
-/// Unit tests record each barrier and skip the device, as they skip the
-/// ledger's flushes: no test observes a power cut, and the barriers queued
-/// the tests that save behind each other on the drive.
 fn sync_device(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     SYNCED.with(|synced| synced.borrow_mut().push(path.to_path_buf()));
@@ -1143,8 +768,7 @@ fn sync_device(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
     let result = {
         use std::os::fd::AsRawFd;
         let fd = file.as_raw_fd();
-        // SAFETY: `fd` stays open while `file` is borrowed, and neither call
-        // takes a pointer.
+        // SAFETY: `fd` stays open while `file` is borrowed.
         let synced = unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) != -1 || libc::fsync(fd) != -1 };
         if synced { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     };
@@ -1157,12 +781,6 @@ fn cannot_sync(e: std::io::Error, path: &Path) -> std::io::Error {
     std::io::Error::new(e.kind(), format!("cannot sync {}: {e}", path.display()))
 }
 
-/// `sync` a directory, which holds the names of its files: a new name or a
-/// rename reaches the disk through it, not through the file's own sync. Unix
-/// only, since elsewhere a directory cannot be opened as a file to sync. A
-/// file system that cannot sync a directory at all (`dir_sync_unsupported`)
-/// counts as synced: there the sync never succeeds, so failing on it would
-/// fail every ordered append, and so every compaction, for good.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     if !cfg!(unix) {
         return Ok(());
@@ -1177,10 +795,6 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Whether a directory sync failed only because the file system does not
-/// sync directories: some reject it with EINVAL or EBADF (no sync operation
-/// for a directory), others with ENOTSUP. Any other error, such as EIO, is a
-/// real failure to write.
 fn dir_sync_unsupported(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     let unsupported = [libc::EINVAL, libc::EBADF, libc::ENOTSUP, libc::EOPNOTSUPP];
@@ -1203,41 +817,13 @@ fn write_jsonl(path: &Path, messages: &[ChatMessage]) -> Result<(), String> {
 }
 
 fn append_jsonl(path: &Path, messages: &[ChatMessage], ordered: bool) -> Result<(), String> {
-    // Serialize the whole tail first, then one write. Callers must heal on
-    // failure (rewrite the full file) so a partial write cannot be re-appended
-    // and duplicate complete lines when `persisted` is left unchanged.
     append_records(path, "", &serialize_jsonl(messages)?, ordered)
 }
 
-/// Append whole lines to a JSONL file, starting on a fresh line after its
-/// last complete record. A crash or a full disk can leave the file ending
-/// without a newline in two ways. A complete record that lost only its
-/// newline gets one, or the next record would be glued onto it and both
-/// would be unreadable. A torn record (`is_torn`) is cut: no reader can use
-/// it, and left in place it would sit mid-file after this append, where the
-/// transcript loader refuses the whole session. No record moves either way,
-/// and a final line that is neither (damage) is kept and gets a newline like
-/// a complete record, so the loader still refuses it with its bytes intact.
-/// A write that fails part way is cut back off too, since the caller will
-/// append the same records again.
-///
-/// `ordered` syncs the bytes and then the directory (`sync`), so they and the
-/// file's name, which the file's own sync does not cover when this append
-/// created it, reach the disk ahead of any later write. A failed sync fails
-/// the append, before anything that relies on it is written, except a
-/// directory sync the file system does not support (`sync_dir`). A compaction
-/// needs that for what it archives, because the transcript rewrite after it
-/// deletes the same messages. A transcript append does not: a power cut
-/// that loses its tail costs the newest messages, not the session, since the
-/// first save wrote the file whole (`save_messages`) and what remains ends
-/// in a complete record or a torn one the loader drops, and a sync per save
-/// would cost every model request one.
 fn append_text(path: &Path, text: &str, ordered: bool) -> Result<(), String> {
     append_records(path, "", text.as_bytes(), ordered)
 }
 
-/// `append_text`, with `opening` written ahead of `text` when the file holds
-/// no record: it is new, empty, or holds only a torn one, which is cut.
 fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::OpenOptions::new()
@@ -1286,9 +872,6 @@ fn append_records(path: &Path, opening: &str, text: &[u8], ordered: bool) -> Res
     Ok(())
 }
 
-/// Where the final line of a file `len` bytes long starts: `len` itself when
-/// the file is empty or ends in a newline. Reads backwards a block at a time,
-/// so an append never reads the history it extends.
 fn final_line_start(file: &mut std::fs::File, len: u64) -> std::io::Result<u64> {
     use std::io::{Read, Seek, SeekFrom};
     let mut block = [0u8; 4096];
@@ -1306,42 +889,16 @@ fn final_line_start(file: &mut std::fs::File, len: u64) -> std::io::Result<u64> 
     Ok(0)
 }
 
-/// Whether an unterminated final line reads as a record a crash or a full
-/// disk cut off mid-write: its JSON runs out before it closes. A tear keeps
-/// the start of a record and nothing else, so parsing it fails only at the
-/// end of input (a cut inside a multi-byte character included), never at a
-/// wrong byte. A power cut can also leave the end of an append reading as
-/// zeros, which no record contains (the serializer escapes control
-/// characters), so trailing zeros are set aside first. Any other final line
-/// is kept: one that only lost its newline is a record, and one that fails
-/// before its end (a closed record that does not parse) is damage the loader
-/// refuses with the bytes preserved.
 fn is_torn(line: &[u8]) -> bool {
     let end = line.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     serde_json::from_slice::<serde::de::IgnoredAny>(&line[..end]).is_err_and(|e| e.is_eof())
 }
 
-/// How many leading bytes of a JSONL file hold its records: all of them,
-/// unless the final line is unterminated and torn.
 fn records_end(bytes: &[u8]) -> usize {
     let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     if start < bytes.len() && is_torn(&bytes[start..]) { start } else { bytes.len() }
 }
 
-/// Sessions for one project, most recently updated first. Err names a
-/// damaged index rather than listing nothing.
-///
-/// A session belongs to `project` when its stored path is the requested one
-/// as spelled or as resolved (`state::canonical_root`). Frontends store the
-/// working directory as the OS reports it, already resolved, which is the
-/// form trust keys a project by, so a lookup spelled through a symlink
-/// (`/tmp` for `/private/tmp`) still finds them. A stored path is never
-/// resolved again: it names the directory the session was recorded in, and
-/// once a symlink takes that path's place (the directory moved), the path
-/// leads to another project, and resolving it would hand that project this
-/// one's history through `--continue`, `/resume`, and `--recall`. A relative
-/// stored path (the "." a frontend stores when it cannot read its working
-/// directory) therefore matches only its own spelling, never every project.
 pub fn list(core: &Core, project: &str) -> Result<Vec<SessionMeta>, String> {
     let wanted = crate::state::canonical_root(Path::new(project));
     let mut metas: Vec<(usize, SessionMeta)> = load_index_checked(core)?
@@ -1349,15 +906,10 @@ pub fn list(core: &Core, project: &str) -> Result<Vec<SessionMeta>, String> {
         .enumerate()
         .filter(|(_, m)| m.project == project || Path::new(&m.project) == wanted.as_path())
         .collect();
-    // updated_at is whole seconds and the index is append-ordered, so two
-    // sessions touched in the same second tie on the timestamp alone; the
-    // later index entry is the newer one and must sort first, or latest()
-    // hands --continue an older same-second sibling.
     metas.sort_by_key(|(i, m)| std::cmp::Reverse((m.updated_at, *i)));
     Ok(metas.into_iter().map(|(_, m)| m).collect())
 }
 
-/// Most recent session for a project, if any (used by --continue).
 pub fn latest(core: &Core, project: &str) -> Result<Option<SessionMeta>, String> {
     Ok(list(core, project)?.into_iter().next())
 }
@@ -1371,8 +923,6 @@ pub fn create(core: &Core, project: String) -> Result<SessionMeta, String> {
         updated_at: unix_now(),
         resume_points: Vec::new(),
         forked_from: None,
-        // Recorded from the first turn, so none is ever counted the way an
-        // entry that predates recording is.
         turn_ends: Some(Vec::new()),
     };
     let m = meta.clone();
@@ -1380,8 +930,6 @@ pub fn create(core: &Core, project: String) -> Result<SessionMeta, String> {
     Ok(meta)
 }
 
-/// Read a session's transcript and turn boundaries under the store lock,
-/// using the same checked index and cut calculation as a rewind.
 pub fn rewind_history(core: &Core, id: &str) -> Result<(Vec<ChatMessage>, Vec<usize>), String> {
     let (_memo, _flock) = lock_store(core)?;
     let metas = read_index(core).checked()?;
@@ -1395,25 +943,12 @@ fn fork_history(core: &Core, parent: &SessionMeta) -> Result<(Vec<ChatMessage>, 
     Ok((messages, ends))
 }
 
-/// Where a fork cuts its parent: after its last persisted message, or at
-/// the end of turn `n` (1-based, counted as [`turn_ends`] counts them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForkAt {
     End,
     Turn(usize),
 }
 
-/// Branch `parent_id` at `at`: a new session in the same project whose
-/// transcript is the parent's persisted messages up to the cut and whose
-/// turns are the parent's turns up to it. It gets the parent's manifest, so
-/// its first turn re-freezes the same tools, skills and prompt, and the
-/// parent's compaction records, so its first compaction carries forward
-/// what the copied digest condensed. It records the session the
-/// conversation began in, so its requests keep that conversation's prompt
-/// cache key (`conversation_root`). The parent is only read. The child's
-/// files are written before its index entry, under the store lock, so no
-/// reader ever sees it listed without its history. A cut with no message
-/// before it is refused, since that branch would have no history at all.
 pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, String> {
     let (_memo, _flock) = lock_store(core)?;
     let metas = read_index(core).checked()?;
@@ -1429,12 +964,9 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
             None => return Err(format!("no turn {n} to rewind to; the session has {}", ends.len())),
         },
     };
-    // A fork of nothing would list a session with no history behind it,
-    // the entry `discard_if_empty` exists to remove.
     if cut == 0 {
         return Err(format!("nothing to fork: session {parent_id} has no message yet"));
     }
-    // Read before anything is written, so a refusal leaves no file behind.
     let manifest = read_if_present(&manifest_path(core, parent_id))?;
     let compactions = read_if_present(&compaction_path(core, parent_id))?;
     let at = cut as u64;
@@ -1465,9 +997,6 @@ pub fn fork(core: &Core, parent_id: &str, at: ForkAt) -> Result<SessionMeta, Str
     Ok(child)
 }
 
-/// A file's bytes, or `None` when there is no such file. Any other failure
-/// is refused: a copy that skipped a file it could not read would be a
-/// different session than the one asked for.
 fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -1476,13 +1005,6 @@ fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// Where each turn of `messages` ends, in order, as a message count. With
-/// `recorded` (the entry's `turn_ends`) those are the ends, plus one at the
-/// transcript's end when user input follows the last of them: a turn
-/// whose process died before it finished. Without, each run of user
-/// messages opens a turn, which keeps a note the harness inserts ahead of a
-/// prompt in that prompt's turn but also opens one at every user message
-/// the harness writes mid-turn; that is why ends are recorded.
 pub fn turn_ends(recorded: Option<&[u64]>, messages: &[ChatMessage]) -> Vec<usize> {
     let len = messages.len();
     let Some(recorded) = recorded else {
@@ -1501,25 +1023,15 @@ pub fn turn_ends(recorded: Option<&[u64]>, messages: &[ChatMessage]) -> Vec<usiz
     ends
 }
 
-/// One session's index entry, if it exists.
 pub fn meta(core: &Core, id: &str) -> Option<SessionMeta> {
     load_index(core).into_iter().find(|m| m.id == id)
 }
 
-/// The session whose conversation `id` continues, as its claim found it
-/// indexed: `id` itself, or for a `/fork` or `/rewind` branch, which repeats
-/// that conversation's history, the session it began in. Requests key the
-/// provider's prompt cache by it (`ChatClient::for_conversation`). The claim
-/// learned it, so a turn reads no index; a session its claim did not see
-/// indexed is its own root.
 pub(crate) fn conversation_root(core: &Core, id: &str) -> String {
     let memo = core.sessions_lock.lock().unwrap();
     memo.listed.get(id).cloned().unwrap_or_else(|| id.to_string())
 }
 
-/// One message was inserted at index `at`, so the transcript grows by exactly
-/// that message and every boundary at or after it moves up one. Hydration of
-/// a transcript saved without its system prompt inserts that prompt at 0.
 fn shift_points_for_insert(points: &mut [u64], at: u64) {
     for p in points {
         if *p >= at {
@@ -1528,12 +1040,6 @@ fn shift_points_for_insert(points: &mut [u64], at: u64) {
     }
 }
 
-/// One message was removed from index `at`, so the transcript shrinks by
-/// exactly that message and every boundary after it moves down one: the
-/// mirror of [`shift_points_for_insert`]. A boundary on the removed
-/// message stays put and now marks the message that followed it, so two
-/// boundaries can meet there and become one. Hydration removes a tool reply
-/// that was saved after prompts instead of after its call.
 fn shift_points_for_remove(points: &mut Vec<u64>, at: u64) {
     for p in points.iter_mut() {
         if *p > at {
@@ -1544,18 +1050,12 @@ fn shift_points_for_remove(points: &mut Vec<u64>, at: u64) {
     points.dedup();
 }
 
-/// One message inserted into or removed from a transcript, at an index
-/// counted after the edits before it: what a replay boundary has to follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeEdit {
     Insert(u64),
     Remove(u64),
 }
 
-/// Move every replay boundary and recorded turn end through `edits`, in
-/// the order they were made, in one index write: either every edit lands or
-/// none does, so a caller whose write failed keeps the edits and retries
-/// them whole, and no boundary moves twice.
 pub fn apply_resume_edits(core: &Core, id: &str, edits: &[ResumeEdit]) -> Result<(), String> {
     ensure_owned(core, id)?;
     with_index(core, |metas| {
@@ -1572,9 +1072,6 @@ pub fn apply_resume_edits(core: &Core, id: &str, edits: &[ResumeEdit]) -> Result
     })
 }
 
-/// Record that a new sitting resumed this session with `message_index`
-/// messages already on disk. Index zero is an empty session, not a
-/// boundary; repeats (resuming again before any new turn) are deduplicated.
 pub fn record_resume_point(core: &Core, id: &str, message_index: u64) {
     if let Err(message) = ensure_owned(core, id) {
         core.send_agent(id, AgentEvent::Error { message });
@@ -1596,73 +1093,31 @@ pub fn delete(core: &Core, id: &str) -> Result<(), String> {
     remove(core, id, false).map(|_| ())
 }
 
-/// Remove a session that no store backs: no transcript, archive, or
-/// compaction file exists, so nothing could ever be read back from it. A
-/// front end creates its session before the first turn, and a client that
-/// quits first, or a first prompt a gate refuses, leaves an index entry with
-/// nothing behind it; every later `--recall` then reports it as listed but
-/// unreadable, and `--continue` attaches to it. The manifest alone does not
-/// count: a turn that started writes one before anything else, and a turn
-/// that then failed still left no history. Ok(whether it was removed); a
-/// removal the index refused (damaged, unwritable) is the caller's to
-/// report, because the entry it leaves behind is exactly the one this
-/// exists to prevent.
 pub fn discard_if_empty(core: &Core, id: &str) -> Result<bool, String> {
-    // Settled without claiming: a session with history stays, whoever holds it.
     if backed(core, id) {
         return Ok(false);
     }
     remove(core, id, true)
 }
 
-/// Whether session `id` has history: a transcript, archive, or compaction
-/// file exists. Reads no lock, so a run whose stop deadline cut its
-/// `discard_if_empty` short can still tell a session with history, which was
-/// never to be removed, from an empty one it leaves indexed.
 pub fn backed(core: &Core, id: &str) -> bool {
     [messages_path(core, id), archive_path(core, id), compaction_path(core, id)]
         .iter()
         .any(|p| p.exists())
 }
 
-/// `delete`, or with `only_if_empty` the removal half of `discard_if_empty`.
-/// Ok(whether the session was removed).
 fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
-    // Explicit deletion may remove damaged data, but never a foreign writer.
     claim_session(core, id, false, false)?;
-    // Stop the session's work before removing its files. A frontend may
-    // delete the session it is currently running, and a turn that keeps going
-    // keeps writing: every sidecar here is opened with `create`, so an
-    // in-flight append recreates the file that was just deleted. Cancelling
-    // first is also the behaviour a user asking to delete a session expects.
-    //
-    // A request already on the wire can still land after this returns and
-    // append one record. That window is inherent to cooperative cancellation
-    // and predates the usage sidecar - the compaction and archive logs have
-    // always shared it - so it is narrowed here, not claimed closed.
-    //
-    // A discard has not decided yet, and a session it keeps must keep its turn.
     if !only_if_empty {
         core.cancel(id);
     }
-    // The index entry and the files go under one lock. Dropping the entry
-    // first and the files second would let an append pass its check against
-    // the stale index and recreate what this call is removing.
     let (mut memo, flock) = lock_store(core)?;
-    // A turn of this process can save between the caller's look and this
-    // lock. Every transcript write holds the lock, so the answer here is
-    // final: a session that gained history in that window stays.
     if only_if_empty && backed(core, id) {
         return Ok(false);
     }
-    // Deleting one session must not cost every other session its metadata
-    // when the index is damaged; repair the index first.
     let mut metas = read_index(core).checked()?;
     metas.retain(|m| m.id != id);
     save_index(core, &metas)?;
-    // Gone from the index, so gone for every write still in flight here,
-    // which learns it from this record rather than from the index. The event
-    // log's entry goes before its file, so no event written after recreates it.
     memo.listed.remove(id);
     memo.transcripts.remove(id);
     memo.removed.insert(id.to_string());
@@ -1673,8 +1128,6 @@ fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
     let _ = std::fs::remove_file(archive_path(core, id));
     let _ = std::fs::remove_file(usage_path(core, id));
     let _ = std::fs::remove_file(events_path(core, id));
-    // Still held by the claim above, and unlinked under the store lock every
-    // claim opens it under (see `SessionOwner`).
     let _ = std::fs::remove_file(lock_path(core, id));
     drop((memo, flock));
     if only_if_empty {
@@ -1684,7 +1137,6 @@ fn remove(core: &Core, id: &str, only_if_empty: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Set the title from the first user message, once.
 pub fn set_title_if_new(core: &Core, id: &str, title: &str) {
     if let Err(message) = ensure_owned(core, id) {
         core.send_agent(id, AgentEvent::Error { message });
@@ -1695,9 +1147,6 @@ pub fn set_title_if_new(core: &Core, id: &str, title: &str) {
         return;
     }
     let _ = with_index(core, |metas| {
-        // Re-appended for the same reason touch() re-appends: this bump
-        // rides the session's first message, exactly when it becomes the
-        // most recent one.
         if let Some(i) = metas.iter().position(|m| m.id == id) {
             let mut m = metas.remove(i);
             if m.title == UNTITLED {
@@ -1713,11 +1162,6 @@ pub fn touch(core: &Core, id: &str) {
     bump(core, id, None);
 }
 
-/// [`touch`] for a turn that just ended with `messages` on disk, recording
-/// where it ends in the same index write. An entry that never recorded an
-/// end (it predates recording) first records the ends its messages imply
-/// ([`turn_ends`] without any), so its numbering so far stays as it was,
-/// and every later turn counts exactly.
 pub fn end_turn(core: &Core, id: &str, messages: &[ChatMessage]) {
     bump(core, id, Some(messages));
 }
@@ -1728,10 +1172,6 @@ fn bump(core: &Core, id: &str, ended: Option<&[ChatMessage]>) {
         return;
     }
     let _ = with_index(core, |metas| {
-        // Re-append rather than update in place: updated_at is whole
-        // seconds, so within one second only index position can order
-        // sessions, and the position must therefore track last activity,
-        // not creation.
         if let Some(i) = metas.iter().position(|m| m.id == id) {
             let mut m = metas.remove(i);
             m.updated_at = unix_now();
@@ -1750,8 +1190,6 @@ fn bump(core: &Core, id: &str, ended: Option<&[ChatMessage]>) {
     });
 }
 
-/// Test-only backdating: recency ranking needs sessions with known ages, and
-/// production code must never set `updated_at` to anything but now.
 #[cfg(test)]
 pub(crate) fn touch_at(core: &Core, id: &str, ts: u64) {
     let _ = with_index(core, |metas| {
@@ -1761,12 +1199,6 @@ pub(crate) fn touch_at(core: &Core, id: &str, ts: u64) {
     });
 }
 
-/// Load the authoritative transcript. Only a missing file is a fresh session.
-/// A damaged or unreadable record must survive for explicit recovery. A torn
-/// final record (`is_torn`) is not one: it is what a crash mid-append leaves,
-/// it never became a message, and refusing it would strand any session a
-/// crash interrupted mid-save. It is skipped here and cut by the next append,
-/// or replaced by the next rewrite.
 pub fn load_messages(core: &Core, id: &str) -> Result<Option<Vec<ChatMessage>>, String> {
     let _store = lock_store(core)?;
     load_messages_locked(core, id)
@@ -1798,25 +1230,8 @@ fn load_messages_locked(core: &Core, id: &str) -> Result<Option<Vec<ChatMessage>
     Ok(Some(parsed))
 }
 
-/// A `persisted` count past the end of any transcript, for a file known to
-/// differ from memory: [`save_messages`] rewrites whenever `persisted`
-/// exceeds what it is given, so the next save replaces the file whole
-/// instead of appending to it or refusing to.
 pub const PERSISTED_STALE: usize = usize::MAX;
 
-/// Persist messages. Appends only new tail lines when possible; rewrites the
-/// whole file after budget trimming or message drops.
-///
-/// Serializes disk access with `sessions_lock` so concurrent turns in the same
-/// process cannot interleave appends or rewrites of the same file.
-/// True when the transcript on disk cannot now diverge from `messages`:
-/// either the bytes landed, or there is deliberately no recorded transcript
-/// to diverge from (a deleted session's save is a silent no-op, and deletion
-/// removed what a resume would replay). False when a recorded transcript
-/// exists and could not be brought up to date: a damaged index, or a write
-/// that failed after the rewrite fallback. Callers that only fire-and-report
-/// may ignore it; a caller about to act on the recorded state (a refusal
-/// continuation) must not.
 pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted: &mut usize, rewrite: bool) -> bool {
     let fail = |persisted: &mut usize, reason: String| {
         if rewrite && *persisted > 0 { *persisted = PERSISTED_STALE; }
@@ -1829,24 +1244,12 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         Ok(store) => store,
         Err(reason) => return fail(persisted, reason),
     };
-    // Same rule as the sidecars, and for the same reason: cancellation is
-    // cooperative, so a turn keeps running for a while after `delete` and
-    // ends with an unconditional save. Without this the transcript of a
-    // deleted session comes back, which is the one file that made the
-    // deletion visible in the first place.
     match indexed_locked(&memo, core, id) {
         Ok(true) => {}
-        // "Deleted" stays a silent no-op.
         Ok(false) => return true,
-        // A damaged index is a different state: the write is being dropped
-        // for a reason the user can fix, so say so instead of losing the
-        // transcript quietly.
         Err(reason) => return fail(persisted, reason),
     }
     let needs_rewrite = rewrite || messages.len() < *persisted;
-    // Validate before replacing existing bytes. A failed append below may
-    // rewrite our own partial append, but a damaged input is never repaired
-    // implicitly. Ordinary tail appends do not reparse the growing history.
     if needs_rewrite || *persisted == 0 {
         let checked = load_messages_locked(core, id).and_then(|loaded| {
             if loaded.is_some() && *persisted == 0 && !needs_rewrite {
@@ -1855,25 +1258,12 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
         });
         if let Err(message) = checked { return fail(persisted, message); }
     }
-
-    // The first save creates the transcript (the check above refused an
-    // existing one), and is written whole too. An append there that a crash
-    // or a power cut interrupts leaves a fragment or an empty file, with no
-    // complete record to resume from, so the session could never be
-    // resumed; an interrupted rename leaves no transcript, a fresh session.
     let whole = needs_rewrite || (*persisted == 0 && !messages.is_empty());
     let wrote = whole || messages.len() > *persisted;
-    // Whether the file this save leaves holds only what this process
-    // validated or wrote, so the next turn start need not read it again
-    // (`revalidate_if_changed`): a whole write does, and an append does when
-    // nothing else wrote the file since this process last did.
     let known = whole || stamp(&path).is_some_and(|seen| memo.transcripts.get(id) == Some(&seen));
     let result = if whole {
         write_jsonl(&path, messages)
     } else if messages.len() > *persisted {
-        // Append is best-effort for the common path. On any failure (including
-        // partial write_all), rewrite the full transcript atomically so a
-        // later append cannot duplicate complete lines that already landed.
         match append_jsonl(&path, &messages[*persisted..], false) {
             Ok(()) => Ok(()),
             Err(append_err) => write_jsonl(&path, messages).map_err(|rewrite_err| {
@@ -1883,7 +1273,6 @@ pub fn save_messages(core: &Core, id: &str, messages: &[ChatMessage], persisted:
     } else {
         Ok(())
     };
-
     match result {
         Ok(()) => {
             if wrote {
