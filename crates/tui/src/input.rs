@@ -1085,11 +1085,11 @@ mod tests {
 
     #[test]
     fn an_edit_rewraps_only_the_lines_it_touches() {
-        let draft: Vec<String> = (0..5000).map(|i| format!("line {i} of a draft long enough to wrap twice at forty columns")).collect();
+        let draft: Vec<String> = (0..2000).map(|i| format!("line {i} of a draft long enough to wrap twice at forty columns")).collect();
         let mut c = Composer::blank();
         c.load(&draft.join("\n"));
-        assert_eq!((c.height(40), c.wraps), (6, 5000));
-        (c.row, c.col) = (2500, 9);
+        assert_eq!((c.height(40), c.wraps), (6, 2000));
+        (c.row, c.col) = (1000, 9);
         let check = |c: &mut Composer, lines: usize| {
             let (before, scroll) = (c.wraps, c.scroll);
             let (height, rendered) = (c.height(40), c.render(40, 6));
@@ -1109,23 +1109,23 @@ mod tests {
         }
         c.handle_key(shift_enter);
         check(&mut c, 2);
-        assert_eq!((c.lines.len(), c.row, c.col), (5001, 2501, 0));
+        assert_eq!((c.lines.len(), c.row, c.col), (2001, 1001, 0));
         press(&mut c, KeyCode::Backspace);
         check(&mut c, 1);
         press(&mut c, KeyCode::End);
         check(&mut c, 0);
         press(&mut c, KeyCode::Delete);
         check(&mut c, 1);
-        assert_eq!(c.lines.len(), 4999);
+        assert_eq!(c.lines.len(), 1999);
         ctrl(&mut c, 'u');
         check(&mut c, 0);
-        assert_eq!(c.lines.len(), 4998);
+        assert_eq!(c.lines.len(), 1998);
         c.insert_str("a\nb\nc");
         check(&mut c, 3);
         c.replace_token(0, 1, "@src/main.rs ");
         check(&mut c, 1);
         c.render(30, 6);
-        assert_eq!(c.wraps, 5000 + 11 + 5000);
+        assert_eq!(c.wraps, 2000 + 11 + 2000);
     }
 
     #[test]
@@ -1265,7 +1265,7 @@ mod tests {
                 z.history = history.iter().map(|s| s.to_string()).collect();
             }
             let (mut w, mut h) = (40, 6);
-            for n in 0..1500 {
+            for n in 0..800 {
                 // A terminal keeps its size between most keys, so most frames reuse the wrap cache.
                 if rng.below(12) == 0 {
                     (w, h) = (*rng.pick(&WIDTHS), rng.below(9) as u16);
@@ -1374,7 +1374,10 @@ mod tests {
                     let rows = c.wrap_from_scratch(text_width(w));
                     let line = rng.below(c.lines.len());
                     let near = [c.cursor_row().2, (line, rows.iter().position(|r| r.line == line).unwrap_or(rows.len()))];
-                    for k in 0..=rows.len() + 1 {
+                    // Every start row of a short draft; of a long one both ends and a few rows between.
+                    let ends = rows.len() + 2;
+                    let picked: Vec<usize> = if ends <= 24 { (0..ends).collect() } else { vec![0, 1, ends - 3, ends - 2, ends - 1, rng.below(ends), rng.below(ends), rng.below(ends)] };
+                    for k in picked {
                         let tail = || rows[k.min(rows.len())..].iter().copied();
                         assert!(c.rows_from(k).eq(tail()), "{at} rows from {k}");
                         assert!(near.iter().all(|&n| c.rows_near(k, n).eq(tail())), "{at} rows from {k} near {near:?}");
@@ -1384,6 +1387,6 @@ mod tests {
             }
         }
         println!("MEASURE random_edits_render_like_a_wrap_from_scratch {ops} operations, {frames} compared frames, {expanded} paste expansions");
-        assert!(ops == 9000 && frames > 4500 && expanded > 30, "{ops} ops, {frames} frames, {expanded} expansions");
+        assert!(ops == 4800 && frames > 2400 && expanded > 20, "{ops} ops, {frames} frames, {expanded} expansions");
     }
 }

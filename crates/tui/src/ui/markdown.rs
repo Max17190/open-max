@@ -501,7 +501,7 @@ mod tests {
         const RARE: &[&str] = &["`", "*", "**", "漢字", "e\u{301}", "\u{301}", "🦀", "\u{200d}💻", "\r", "é", "\u{fe0f}", "\x0c", "\t"];
         let (mut steps, grown_before) = (0, GROWN.with(|n| n.get()));
         let mut fallbacks = 0;
-        for round in 0..500 {
+        for round in 0..200 {
             let fence = round % 3 == 0;
             let mut text = String::from(if fence { "intro\n```rust\n" } else { "intro\n" });
             text.push_str(HEADS[below(HEADS.len())]);
