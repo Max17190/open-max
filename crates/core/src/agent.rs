@@ -1,20 +1,9 @@
-//! Turn loop (`start_turn`, `reload_session`):
-//! 1. Trust & `user_prompt_submit` hooks; 2. Mid-turn/turn-start refreeze (never inside an iteration);
-//! 3. Budget enforcement (EOQ Epoch Ledger on frontier windows; notes compaction on small/hard limits);
-//! 4. Tool dispatch (read-only batched in `batch.rs`, mutating serialized: hooks -> permissions -> approval -> run), persisting assistant `tool_calls` before execution;
-//! 5. `turn_end` hooks fire on every started-turn exit; only a clean stop can be refused.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-
 use serde_json::Value;
 use tokio::sync::oneshot;
-
-use crate::batch::{
-    batchable_call, execute_readonly_batch, parallel_tool_limit, partition_concurrent_runs,
-    ReadonlyBatchCtx,
-};
+use crate::batch::{batchable_call, execute_readonly_batch, parallel_tool_limit, partition_concurrent_runs, ReadonlyBatchCtx};
 use crate::client::{ChatClient, TRUNCATED};
 use crate::compaction::{
     compact_messages, cut_target, drop_images, over_budget_error_context, refusal_ratio,
@@ -23,962 +12,363 @@ use crate::compaction::{
     CompactionCtx, EpochController, RequestSpend, SizeSteps,
 };
 use crate::config::{ApprovalMode, Settings};
-use crate::hooks::{Hooks, PreToolResult};
+use crate::hooks::{Hooks, PreToolResult, TurnEndAttempt};
 use crate::notes::{
-    append_and_emit_note, hook_clause, insert_startup_note, maybe_closing_check,
+    self, append_and_emit_note, hook_clause, insert_startup_note, maybe_closing_check,
     narrate_approval_policy, narrate_permissions_reload, novel_policy_notices,
     report_hook_failures, report_schemas_over_budget, save_note, settings_drift_note, store_note,
-    ChangeWatch, ClosingCheck, NOTICE_JOINER, POLICY_NOTE_PREFIX,
+    ChangeWatch, ClosingCheck, CutKind, NOTICE_JOINER, POLICY_NOTE_PREFIX,
 };
 use crate::permissions::{PermissionDecision, Permissions, TurnPermissions};
 pub use crate::refreeze::reload_session;
-use crate::refreeze::{
-    refreeze_between_iterations, refreeze_if_extensions_changed, refresh_note_after_memory_write,
-};
+use crate::refreeze::{refreeze_between_iterations, refreeze_if_extensions_changed, refresh_note_after_memory_write};
 use crate::registry::Registry;
 use crate::sessions;
 use crate::state::{CancelToken, Core};
 use crate::stream::{spawn_stale_flusher, TokenBatcher};
-use crate::tools;
-use crate::transcript::{
-    complete_pending_tool_replies, ensure_session_hydrated, save_messages, take_messages,
-    MessageGuard,
-};
+use crate::tools::{self, ToolOutcome};
+use crate::transcript::{complete_pending_tool_replies, ensure_session_hydrated, save_messages, take_messages, MessageGuard};
 use crate::types::{AgentEvent, ChatMessage};
-
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const POLICY_CHANGED_DURING_HOOK: &str = "Execution mode changed during pre-tool checks; this call was not executed. Request it again under the current mode.";
-/// Outcome of a mutating-tool approval prompt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ApprovalOutcome {
-    Approved,
-    Declined,
-    Cancelled,
-    TimedOut,
-}
-
-/// Output-cap retries allowed once the reply limit hits ceiling before ending `length`.
 const MAX_CUT_CONTINUATIONS: usize = 4;
-/// Cap evicted pure-thought retries at the 2x ceiling so a stuck loop stops after 2 retries instead of 4.
 const MAX_THOUGHT_LOOP_STALLS: usize = 2;
-
-/// Persisted without `Error: ` prefix; callers match exact equality so tool output is not misread.
-pub const APPROVAL_TIMEOUT_MESSAGE: &str =
-    "Approval request timed out with no response. Stop and summarize what you were about to do.";
-
+pub const APPROVAL_TIMEOUT_MESSAGE: &str = "Approval request timed out with no response. Stop and summarize what you were about to do.";
+const USER_CANCELLED: &str = "The user cancelled this turn.";
+const DECLINED_MESSAGE: &str = "The user declined this action. Ask them how to proceed instead of retrying.";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalOutcome { Approved, Declined, Cancelled, TimedOut }
 fn tool_message_content(ok: bool, output: &str) -> String {
-    // The note can be stored at the end of this very message, so what a
-    // file or a command printed never carries the note's header.
     let defused = crate::prompt::defuse_note_header(output);
-    if ok || output == APPROVAL_TIMEOUT_MESSAGE {
-        defused.into_owned()
-    } else {
-        format!("Error: {defused}")
-    }
+    if ok || output == APPROVAL_TIMEOUT_MESSAGE { defused.into_owned() } else { format!("Error: {defused}") }
 }
-
-/// Emit redacted diff/`ToolEnd` and push the tool reply (approval timeouts omit `Error:`).
-pub(crate) fn end_call(
-    core: &Core,
-    session_id: &str,
-    call_id: &str,
-    outcome: &tools::ToolOutcome,
-    messages: &mut Vec<ChatMessage>,
-) {
-    let key = core
-        .settings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .api_key
-        .clone();
+pub(crate) fn end_call(core: &Core, sid: &str, call_id: &str, outcome: &ToolOutcome, messages: &mut Vec<ChatMessage>) {
+    let key = core.settings.lock().unwrap_or_else(|e| e.into_inner()).api_key.clone();
     let found = crate::providers::credentials(key.as_deref(), &core.data_dir);
     if let Some(d) = &outcome.diff {
-        let (path, diff, added, removed) = (
-            d.path.clone(),
-            crate::providers::redact(&d.diff, &found).into_owned(),
-            d.added,
-            d.removed,
-        );
-        core.send_agent(
-            session_id,
-            AgentEvent::Diff {
-                call_id: call_id.into(),
-                path,
-                diff,
-                added,
-                removed,
-            },
-        );
+        core.send_agent(sid, AgentEvent::Diff {
+            call_id: call_id.into(), path: d.path.clone(),
+            diff: crate::providers::redact(&d.diff, &found).into_owned(), added: d.added, removed: d.removed,
+        });
     }
     let output = crate::providers::redact(&outcome.output, &found);
-    core.send_agent(
-        session_id,
-        AgentEvent::ToolEnd {
-            call_id: call_id.into(),
-            ok: outcome.ok,
-            output: output.to_string(),
-            duration_ms: None,
-        },
-    );
-    let mut message = ChatMessage::tool(call_id, tool_message_content(outcome.ok, &output));
-    message.images = Some(outcome.images.clone()).filter(|images| !images.is_empty());
-    messages.push(message);
+    core.send_agent(sid, AgentEvent::ToolEnd { call_id: call_id.into(), ok: outcome.ok, output: output.to_string(), duration_ms: None });
+    let mut msg = ChatMessage::tool(call_id, tool_message_content(outcome.ok, &output));
+    msg.images = (!outcome.images.is_empty()).then(|| outcome.images.clone());
+    messages.push(msg);
 }
-
-/// What a call the user cancelled answers, on the wire and to the model.
-const USER_CANCELLED: &str = "The user cancelled this turn.";
-
-/// End a started call the user cancelled. Its reply carries no "Error:"
-/// prefix: nothing failed, and the turn stops here.
-fn end_cancelled(core: &Core, session_id: &str, call_id: &str, messages: &mut Vec<ChatMessage>) {
-    core.send_agent(
-        session_id,
-        AgentEvent::ToolEnd {
-            call_id: call_id.into(),
-            ok: false,
-            output: USER_CANCELLED.into(),
-            duration_ms: None,
-        },
-    );
+fn end_cancelled(core: &Core, sid: &str, call_id: &str, messages: &mut Vec<ChatMessage>) {
+    core.send_agent(sid, AgentEvent::ToolEnd { call_id: call_id.into(), ok: false, output: USER_CANCELLED.into(), duration_ms: None });
     messages.push(ChatMessage::tool(call_id, USER_CANCELLED));
 }
-
-/// Turn-local accumulators the dispatcher fills and turn end flushes: extension
-/// usage feeds `--spec usage`, memory accesses feed the activation log.
 #[derive(Default)]
 pub(crate) struct TurnUsage {
-    usage: crate::sessions::UsageDelta,
+    usage: sessions::UsageDelta,
     memory: Vec<(String, String)>,
 }
-
-/// Record dispatcher usage counters: external tool calls, frozen skill reads, and `.openmax/memory/*.md` accesses.
 pub(crate) fn count_usage(
-    usage: &std::sync::Mutex<TurnUsage>,
-    registry: &Registry,
-    project_root: &Path,
-    name: &str,
-    args: &serde_json::Value,
-    ok: bool,
+    usage: &std::sync::Mutex<TurnUsage>, registry: &Registry, root: &Path, name: &str, args: &Value, ok: bool,
 ) {
     let mut delta = usage.lock().unwrap_or_else(|e| e.into_inner());
-    if registry
-        .get(name)
-        .is_some_and(|spec| matches!(spec.kind, crate::registry::ToolKind::External(_)))
-    {
+    if registry.get(name).is_some_and(|s| matches!(s.kind, crate::registry::ToolKind::External(_))) {
         delta.usage.tools.push((name.to_string(), ok));
         return;
     }
-    if ok {
-        let paths = if name == "read_file" {
-            tools::read_target_paths(args)
-        } else {
-            tools::edit_target_paths(args)
-        };
-        for rel in paths {
-            if name == "read_file" {
-                let absolute = project_root.join(&rel);
-                if let Some(skill) = registry
-                    .skills
-                    .iter()
-                    .find(|skill| skill.path == absolute || skill.path == Path::new(&rel))
-                {
-                    delta.usage.skills.push(skill.name.clone());
-                }
-            }
-            if let Some(event) = crate::memory::access_of(name, &rel, project_root) {
-                delta.memory.push(event);
+    if !ok { return; }
+    let paths = if name == "read_file" { tools::read_target_paths(args) } else { tools::edit_target_paths(args) };
+    for rel in paths {
+        if name == "read_file" {
+            let abs = root.join(&rel);
+            if let Some(sk) = registry.skills.iter().find(|s| s.path == abs || s.path == Path::new(&rel)) {
+                delta.usage.skills.push(sk.name.clone());
             }
         }
+        if let Some(ev) = crate::memory::access_of(name, &rel, root) { delta.memory.push(ev); }
     }
 }
-
-/// Atomically claim `session_id` in a trusted project under `running` and publish its cancel token.
-fn claim_session(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    before: &str,
-    steers: bool,
-) -> Result<Arc<CancelToken>, String> {
-    if !crate::trust::is_trusted(&core.data_dir, project_root)? {
-        return Err(format!(
-            "project {} is not trusted; establish trust before {before}",
-            project_root.display()
-        ));
+fn claim_session(core: &Arc<Core>, sid: &str, root: &Path, before: &str, steers: bool) -> Result<Arc<CancelToken>, String> {
+    if !crate::trust::is_trusted(&core.data_dir, root)? {
+        return Err(format!("project {} is not trusted; establish trust before {before}", root.display()));
     }
     let cancelled = Arc::new(CancelToken::default());
     let mut running = core.running.lock().unwrap();
-    if running.contains(session_id) {
-        return Err("the agent is already working in this session".into());
-    }
-    sessions::attach(core, session_id)?;
-    core.cancel_flags
-        .lock()
-        .unwrap()
-        .insert(session_id.to_string(), cancelled.clone());
-    if steers {
-        core.steers
-            .lock()
-            .unwrap()
-            .insert(session_id.to_string(), Vec::new());
-    }
-    running.insert(session_id.to_string());
+    if running.contains(sid) { return Err("the agent is already working in this session".into()); }
+    sessions::attach(core, sid)?;
+    core.cancel_flags.lock().unwrap().insert(sid.to_string(), cancelled.clone());
+    if steers { core.steers.lock().unwrap().insert(sid.to_string(), Vec::new()); }
+    running.insert(sid.to_string());
     Ok(cancelled)
 }
-
-/// Kick off one agent turn in a session. Errors if that session is already running.
-pub fn start_turn(
-    core: Arc<Core>,
-    session_id: String,
-    project_root: PathBuf,
-    user_text: String,
-) -> Result<(), String> {
-    let cancelled = claim_session(&core, &session_id, &project_root, "starting a turn", true)?;
+pub fn start_turn(core: Arc<Core>, sid: String, root: PathBuf, user_text: String) -> Result<(), String> {
+    let cancelled = claim_session(&core, &sid, &root, "starting a turn", true)?;
     let settings = core.settings.lock().unwrap().clone();
-    // Title is set after user_prompt_submit accepts the text (see run_loop).
-    // Titling here would fail-open secret/PII gates into the session index.
-
-    let turn = {
-        let (core, session_id) = (core.clone(), session_id.clone());
-        async move {
-            run_loop(
-                &core,
-                &session_id,
-                &project_root,
-                user_text,
-                settings,
-                cancelled,
-            )
-            .await
-        }
-    };
-    spawn_guarded_turn(core, session_id, turn);
+    let (c, id) = (core.clone(), sid.clone());
+    let turn = async move { run_loop(&c, &id, &root, user_text, settings, cancelled).await };
+    spawn_guarded_turn(core, sid, turn);
     Ok(())
 }
-
-/// A turn owns the only terminator its clients get, even if the loop panics.
-fn spawn_guarded_turn(
-    core: Arc<Core>,
-    session_id: String,
-    turn: impl std::future::Future<Output = String> + Send + 'static,
-) {
-    spawn_session_work(core, session_id, "the turn", turn, |core, id, result| {
-        let stop_reason = result.unwrap_or_else(|message| {
-            core.send_agent(id, AgentEvent::Error { message });
-            "error".into()
-        });
+fn spawn_guarded_turn(core: Arc<Core>, sid: String, turn: impl std::future::Future<Output = String> + Send + 'static) {
+    spawn_session_work(core, sid, "the turn", turn, |core, id, res| {
+        let stop_reason = res.unwrap_or_else(|message| { core.send_agent(id, AgentEvent::Error { message }); "error".into() });
         vec![AgentEvent::Done { stop_reason }]
     });
 }
-
-/// Isolate panics in session work, then settle before publishing its receipt.
 fn spawn_session_work<T: Send + 'static>(
     core: Arc<Core>,
-    session_id: String,
+    sid: String,
     subject: &'static str,
     work: impl std::future::Future<Output = T> + Send + 'static,
     receipts: impl FnOnce(&Core, &str, Result<T, String>) -> Vec<AgentEvent> + Send + 'static,
 ) {
     tokio::spawn(async move {
-        let result = tokio::spawn(work).await.map_err(|join| {
-            let detail = join_failure(join, subject.trim_start_matches("the "));
-            format!("{subject} ended unexpectedly: {detail}")
-        });
-        finish_session_work(&core, &session_id, receipts(&core, &session_id, result)).await;
+        let res = tokio::spawn(work).await.map_err(|j| format!("{subject} ended unexpectedly: {}", join_failure(j, subject.trim_start_matches("the "))));
+        finish_session_work(&core, &sid, receipts(&core, &sid, res)).await;
     });
 }
-
-/// Both turns and manual compactions publish receipts only after settlement.
 async fn finish_session_work(core: &Core, id: &str, events: Vec<AgentEvent>) {
     let restoration = core.message_restorations.lock().unwrap().remove(id);
-    if let Some(restoration) = restoration {
-        let _ = restoration.await;
-    }
+    if let Some(r) = restoration { let _ = r.await; }
     let mut state = core.sessions.lock().await;
     let mut running = core.running.lock().unwrap();
     core.cancel_flags.lock().unwrap().remove(id);
-    // Closes the steer queue: a steer the turn never reached is dropped here; its frontend saw no SteerAccepted for it.
     core.steers.lock().unwrap().remove(id);
-    core.tool_starts
-        .lock()
-        .unwrap()
-        .retain(|(session, _), _| session != id); // a turn that failed mid-call sent no ToolEnd
+    core.tool_starts.lock().unwrap().retain(|(s, _), _| s != id);
     running.remove(id);
-    // Into the session's event log while this process still holds it: the
-    // detach below can release it (see `sessions::record_receipts`).
     let receipts = sessions::record_receipts(core, id, events);
     sessions::finish_detach(core, id, &mut state);
-    for receipt in receipts {
-        core.send_recorded(receipt);
-    }
+    for r in receipts { core.send_recorded(r); }
 }
-
-/// Drain queued steers through `user_prompt_submit`, persisting before emitting `SteerAccepted`.
 async fn accept_steers(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    hooks: &Hooks,
-    cancelled: &Arc<CancelToken>,
-    messages: &mut Vec<ChatMessage>,
+    core: &Arc<Core>, sid: &str, root: &Path, hooks: &Hooks, cancelled: &Arc<CancelToken>, messages: &mut Vec<ChatMessage>,
 ) -> bool {
-    let queued = std::mem::take(
-        core.steers
-            .lock()
-            .unwrap()
-            .get_mut(session_id)
-            .unwrap_or(&mut Vec::new()),
-    );
+    let queued = std::mem::take(core.steers.lock().unwrap().get_mut(sid).unwrap_or(&mut Vec::new()));
     let mut accepted = Vec::new();
     for text in queued {
-        if cancelled.is_cancelled() {
-            return false;
-        }
-        let (submitted, unchecked) = hooks
-            .user_prompt_submit(session_id, &text, project_root, cancelled)
-            .await;
-        report_hook_failures(core, session_id, unchecked);
+        if cancelled.is_cancelled() { return false; }
+        let (submitted, unchecked) = hooks.user_prompt_submit(sid, &text, root, cancelled).await;
+        report_hook_failures(core, sid, unchecked);
         match submitted {
             PreToolResult::Allow => accepted.push(text),
-            PreToolResult::Block { reason } => {
-                core.send_agent(session_id, AgentEvent::SteerBlocked { text, reason });
-            }
+            PreToolResult::Block { reason } => core.send_agent(sid, AgentEvent::SteerBlocked { text, reason }),
             PreToolResult::Cancelled => {}
         }
     }
-    if accepted.is_empty() || cancelled.is_cancelled() {
-        return false;
-    }
+    if accepted.is_empty() || cancelled.is_cancelled() { return false; }
     messages.extend(accepted.iter().cloned().map(ChatMessage::user));
-    save_messages(core, session_id, messages, false).await;
-    for text in accepted {
-        core.send_agent(session_id, AgentEvent::SteerAccepted { text });
-    }
+    save_messages(core, sid, messages, false).await;
+    for text in accepted { core.send_agent(sid, AgentEvent::SteerAccepted { text }); }
     true
 }
-
-/// Why a guarded `what` task ended without its result, for the error event
-/// that replaces it: the message its panic carried, or that it was dropped.
 fn join_failure(join: tokio::task::JoinError, what: &str) -> String {
-    if join.is_cancelled() {
-        return format!("the {what} task was dropped");
-    }
+    if join.is_cancelled() { return format!("the {what} task was dropped"); }
     let payload = join.into_panic();
-    if let Some(s) = payload.downcast_ref::<&'static str>() {
-        return (*s).to_string();
-    }
-    match payload.downcast::<String>() {
-        Ok(s) => *s,
-        Err(_) => "panic".to_string(),
-    }
+    if let Some(s) = payload.downcast_ref::<&'static str>() { return (*s).into(); }
+    payload.downcast::<String>().map_or_else(|_| "panic".into(), |s| *s)
 }
-
-/// Emitted by the wrapper only after releasing the session claim so queued prompts cannot race it.
-struct CompactReceipt {
-    tokens_before: usize,
-    tokens_after: usize,
-    compacted_messages: usize,
-    context_tokens: usize,
-}
-
-/// Force one compaction cycle outside any turn under the same session claim, emitting `Compacted`/`Error`.
-pub fn compact_session(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-) -> Result<(), String> {
-    let cancelled = claim_session(core, session_id, project_root, "compacting", false)?;
-    let work = {
-        let (core, session_id, project_root) = (
-            core.clone(),
-            session_id.to_string(),
-            project_root.to_path_buf(),
-        );
-        async move { run_compact(&core, &session_id, &project_root, &cancelled).await }
-    };
-    spawn_session_work(
-        core.clone(),
-        session_id.to_string(),
-        "compaction",
-        work,
-        |_, _, result| match result.and_then(std::convert::identity) {
-            Ok(receipt) => vec![
-                AgentEvent::Budget {
-                    used_tokens: receipt.tokens_after,
-                    context_tokens: receipt.context_tokens,
-                },
-                AgentEvent::Compacted {
-                    tokens_before: receipt.tokens_before,
-                    tokens_after: receipt.tokens_after,
-                    compacted_messages: receipt.compacted_messages,
-                },
-            ],
-            Err(message) => vec![AgentEvent::Error { message }],
-        },
-    );
+struct CompactReceipt { tokens_before: usize, tokens_after: usize, compacted_messages: usize, context_tokens: usize }
+pub fn compact_session(core: &Arc<Core>, sid: &str, root: &Path) -> Result<(), String> {
+    let cancelled = claim_session(core, sid, root, "compacting", false)?;
+    let (c, id, r) = (core.clone(), sid.to_string(), root.to_path_buf());
+    let work = async move { run_compact(&c, &id, &r, &cancelled).await };
+    spawn_session_work(core.clone(), sid.to_string(), "compaction", work, |_, _, res| match res.and_then(std::convert::identity) {
+        Ok(r) => vec![
+            AgentEvent::Budget { used_tokens: r.tokens_after, context_tokens: r.context_tokens },
+            AgentEvent::Compacted { tokens_before: r.tokens_before, tokens_after: r.tokens_after, compacted_messages: r.compacted_messages },
+        ],
+        Err(message) => vec![AgentEvent::Error { message }],
+    });
     Ok(())
 }
-
-/// Execute `/compact`: hydrate, prune, settle digest, rewrite transcript, and return the receipt.
-async fn run_compact(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    cancelled: &Arc<CancelToken>,
-) -> Result<CompactReceipt, String> {
-    ensure_session_hydrated(core, session_id, project_root).await?;
+async fn run_compact(core: &Arc<Core>, sid: &str, root: &Path, cancelled: &Arc<CancelToken>) -> Result<CompactReceipt, String> {
+    ensure_session_hydrated(core, sid, root).await?;
     let settings = core.settings.lock().unwrap().clone();
-    let endpoint =
-        crate::providers::resolve(&settings, &core.data_dir).map_err(|e| e.to_string())?;
-    let client = ChatClient::from_endpoint(&endpoint)
-        .for_conversation(&sessions::conversation_root(core, session_id));
+    let ep = crate::providers::resolve(&settings, &core.data_dir).map_err(|e| e.to_string())?;
+    let client = ChatClient::from_endpoint(&ep).for_conversation(&sessions::conversation_root(core, sid));
     let origin = client.origin();
     let (ratio_origin, estimate) = client.message_estimator(&origin);
     let (messages, registry, take_seq, prompt_ratio) = {
-        let mut sessions_map = core.sessions.lock().await;
-        let data = sessions_map
-            .get_mut(session_id)
-            .ok_or_else(|| "session state is unavailable; try /new".to_string())?;
-        // A turn that slipped past the running check owns the transcript
-        // (mem::take leaves it empty); refuse rather than compact nothing.
-        if data.messages.is_empty() {
-            return Err("a turn is in flight; run /compact after it finishes".into());
-        }
-        let registry = data.registry.clone();
-        let prompt_ratio = route_ratio(data.prompt_ratio.as_ref(), &ratio_origin);
-        let (messages, seq) = take_messages(data);
-        (messages, registry, seq, prompt_ratio)
+        let mut map = core.sessions.lock().await;
+        let data = map.get_mut(sid).ok_or_else(|| "session state is unavailable; try /new".to_string())?;
+        if data.messages.is_empty() { return Err("a turn is in flight; run /compact after it finishes".into()); }
+        let ratio = route_ratio(data.prompt_ratio.as_ref(), &ratio_origin);
+        let (reg, (msgs, seq)) = (data.registry.clone(), take_messages(data));
+        (msgs, reg, seq, ratio)
     };
-    let mut guard = MessageGuard::new(core.clone(), session_id, messages, take_seq);
-    // The same overhead the turn loop budgets with: the tool schemas.
-    let schemas_wire = registry.schemas_wire_for(endpoint.image_input);
-    let schema_tokens = request_overhead(&schemas_wire);
-    // In estimator units, like the turn loop's; the receipt converts back.
-    let factor = token_factor(prompt_ratio);
-    let budget = to_estimate(
-        endpoint
-            .context_tokens
-            .saturating_sub(endpoint.reply_reserve + 1024),
-        factor,
-    );
-    // A one-shot command can prune even when the protected tail will not fit
-    // its target. Fall back only when schemas leave no room at the trigger.
-    let trigger = requested_trigger(endpoint.compaction_tokens, prompt_ratio, budget);
-    let trigger = if schemas_exceed_budget(trigger, schema_tokens) {
-        budget
-    } else {
-        trigger
-    };
+    let mut guard = MessageGuard::new(core.clone(), sid, messages, take_seq);
+    let schemas_wire = registry.schemas_wire_for(ep.image_input);
+    let (st, factor) = (request_overhead(&schemas_wire), token_factor(prompt_ratio));
+    let budget = to_estimate(ep.context_tokens.saturating_sub(ep.reply_reserve + 1024), factor);
+    let trig = requested_trigger(ep.compaction_tokens, prompt_ratio, budget);
+    let trig = if schemas_exceed_budget(trig, st) { budget } else { trig };
     let keep = requested_keep(settings.compaction_keep_tokens, prompt_ratio);
-    let tokens_before = schema_tokens + guard.messages().iter().map(&estimate).sum::<usize>();
-    if schemas_exceed_budget(trigger, schema_tokens) {
+    let before = st + guard.messages().iter().map(&estimate).sum::<usize>();
+    if schemas_exceed_budget(trig, st) {
         guard.commit().await;
-        return Err("the frozen tool schemas alone fill the window, so pruning \
-             cannot help; uninstall tools (`openmax --spec usage` ranks what each costs) and \
-             /reload, or raise context_tokens"
-            .into());
+        return Err("the frozen tool schemas alone fill the window, so pruning cannot help; uninstall tools (`openmax --spec usage` ranks what each costs) and /reload, or raise context_tokens".into());
     }
-    let should_cut =
-        tokens_before > cut_target(trigger, keep, schema_tokens, guard.messages(), &estimate);
-    let compacted_messages = if should_cut {
-        let hooks = Hooks::discover_for_mode(
-            project_root,
-            &core.data_dir,
-            core.approval_mode(project_root),
-        );
-        let ctx = CompactionCtx {
-            core,
-            session_id,
-            project_root,
-            client: &client,
-            estimate: &estimate,
-            hooks: &hooks,
-            cancelled,
-            schemas: &schemas_wire,
-            factor,
-            keep,
-            waited: false,
-        };
-        compact_messages(
-            &ctx,
-            guard.messages(),
-            trigger,
-            budget,
-            schema_tokens,
-            true,
-            &mut RequestSpend::new(settings.max_agent_tokens),
-        )
-        .await
+    let cut = before > cut_target(trig, keep, st, guard.messages(), &estimate);
+    let compacted = if cut {
+        let hooks = Hooks::discover_for_mode(root, &core.data_dir, core.approval_mode(root));
+        let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled, schemas: &schemas_wire, factor, keep, waited: false };
+        compact_messages(&ctx, guard.messages(), trig, budget, st, true, &mut RequestSpend::new(settings.max_agent_tokens)).await
     } else {
         Ok(0)
     };
-    let tokens_after = schema_tokens + guard.messages().iter().map(&estimate).sum::<usize>();
-    if should_cut && compacted_messages.is_ok() {
-        sessions::touch(core, session_id);
-    }
+    let after = st + guard.messages().iter().map(&estimate).sum::<usize>();
+    if cut && compacted.is_ok() { sessions::touch(core, sid); }
     guard.commit().await;
-    Ok(CompactReceipt {
-        tokens_before: to_real(tokens_before, factor),
-        tokens_after: to_real(tokens_after, factor),
-        compacted_messages: compacted_messages?,
-        context_tokens: endpoint.context_tokens,
-    })
+    Ok(CompactReceipt { tokens_before: to_real(before, factor), tokens_after: to_real(after, factor), compacted_messages: compacted?, context_tokens: ep.context_tokens })
 }
-
-/// Test helper wrapper around `refresh_approval_policy_canonical` that canonicalizes `project_root`.
 #[cfg(test)]
 async fn refresh_approval_policy(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    mode: &mut ApprovalMode,
-    hooks: &mut Hooks,
-    permissions: &mut TurnPermissions,
-    messages: &mut Vec<ChatMessage>,
+    core: &Arc<Core>, sid: &str, root: &Path, mode: &mut ApprovalMode, hooks: &mut Hooks, permissions: &mut TurnPermissions, messages: &mut Vec<ChatMessage>,
 ) {
-    let canonical_root = crate::state::canonical_root(project_root);
-    refresh_approval_policy_canonical(
-        core,
-        session_id,
-        project_root,
-        &canonical_root,
-        mode,
-        hooks,
-        permissions,
-        messages,
-    )
-    .await;
+    let canon = crate::state::canonical_root(root);
+    refresh_approval_policy_canonical(core, sid, root, &canon, mode, hooks, permissions, messages).await;
 }
-
-/// The first half of a refresh, with no note: read the mode in force into
-/// `mode` and, when it moved, load the hooks and permissions of the new one.
 fn reload_approval_policy(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    canonical_root: &Path,
-    mode: &mut ApprovalMode,
-    hooks: &mut Hooks,
-    permissions: &mut TurnPermissions,
+    core: &Arc<Core>, sid: &str, root: &Path, canon: &Path, mode: &mut ApprovalMode, hooks: &mut Hooks, permissions: &mut TurnPermissions,
 ) {
     core.refresh_saved_approval_modes();
-    let current = core.approval_mode_canonical(canonical_root);
-    if current != *mode {
-        *mode = current;
-        *hooks = Hooks::discover_for_mode(project_root, &core.data_dir, current);
-        permissions.reload(Permissions::discover_for_mode(
-            project_root,
-            &core.data_dir,
-            current,
-        ));
-        report_hook_failures(core, session_id, hooks.notices());
+    let cur = core.approval_mode_canonical(canon);
+    if cur != *mode {
+        *mode = cur;
+        *hooks = Hooks::discover_for_mode(root, &core.data_dir, cur);
+        permissions.reload(Permissions::discover_for_mode(root, &core.data_dir, cur));
+        report_hook_failures(core, sid, hooks.notices());
     }
 }
-
-/// Read mode via `canonical_root` (stats trust store only on change); discover hooks/perms under `project_root`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn refresh_approval_policy_canonical(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    canonical_root: &Path,
-    mode: &mut ApprovalMode,
-    hooks: &mut Hooks,
-    permissions: &mut TurnPermissions,
-    messages: &mut Vec<ChatMessage>,
+    core: &Arc<Core>, sid: &str, root: &Path, canon: &Path, mode: &mut ApprovalMode, hooks: &mut Hooks, permissions: &mut TurnPermissions, messages: &mut Vec<ChatMessage>,
 ) {
-    reload_approval_policy(
-        core,
-        session_id,
-        project_root,
-        canonical_root,
-        mode,
-        hooks,
-        permissions,
-    );
-    narrate_approval_policy(core, session_id, *mode, messages, 0).await;
+    reload_approval_policy(core, sid, root, canon, mode, hooks, permissions);
+    narrate_approval_policy(core, sid, *mode, messages, 0).await;
 }
-
 async fn run_loop(
-    core: &Arc<Core>,
-    session_id: &str,
-    project_root: &Path,
-    user_text: String,
-    settings: Settings,
-    cancelled: Arc<CancelToken>,
+    core: &Arc<Core>, sid: &str, root: &Path, user_text: String, settings: Settings, cancelled: Arc<CancelToken>,
 ) -> String {
-    // Resolve canonical root once per turn for mode-map lookups.
-    let canonical_root = crate::state::canonical_root(project_root);
-    // A stricter mode saved by another process since the last turn gates
-    // this one from its first hook.
+    let send = |ev| core.send_agent(sid, ev);
+    let send_err = |message: String| send(AgentEvent::Error { message });
+    let canon = crate::state::canonical_root(root);
     core.refresh_saved_approval_modes();
-    // Gate input with `user_prompt_submit` before starting the turn (blocked/cancelled -> no session/turn_end).
-    let mut policy_mode = core.approval_mode_canonical(&canonical_root);
-    let mut hooks = Hooks::discover_for_mode(project_root, &core.data_dir, policy_mode);
-    // Surface unloaded/inert hooks every turn so users don't miss silent policy gaps.
-    report_hook_failures(core, session_id, hooks.notices());
-    let (submitted, unchecked) = hooks
-        .user_prompt_submit(session_id, &user_text, project_root, &cancelled)
-        .await;
-    // Gates that could not start let the prompt through unchecked: the
-    // frontend hears it on every prompt, the model in a policy note below.
-    report_hook_failures(core, session_id, unchecked.clone());
+    let mut mode = core.approval_mode_canonical(&canon);
+    let mut hooks = Hooks::discover_for_mode(root, &core.data_dir, mode);
+    report_hook_failures(core, sid, hooks.notices());
+    let (submitted, unchecked) = hooks.user_prompt_submit(sid, &user_text, root, &cancelled).await;
+    report_hook_failures(core, sid, unchecked.clone());
     match submitted {
-        PreToolResult::Block { reason } => {
-            core.send_agent(
-                session_id,
-                AgentEvent::Error {
-                    message: format!("input blocked: {reason}"),
-                },
-            );
-            return "blocked".into();
-        }
-        PreToolResult::Cancelled => {
-            // Esc while the gate runs is cancellation, not policy rejection.
-            return "cancelled".into();
-        }
+        PreToolResult::Block { reason } => { send_err(format!("input blocked: {reason}")); return "blocked".into(); }
+        PreToolResult::Cancelled => return "cancelled".into(),
         PreToolResult::Allow => {}
     }
-
-    // Accepted: title from the first real prompt, then self-modification.
-    sessions::set_title_if_new(core, session_id, &user_text);
-
-    // Hydrate before refreeze check so resumed sessions compare persisted registry against disk.
-    if let Err(message) = ensure_session_hydrated(core, session_id, project_root).await {
-        core.send_agent(session_id, AgentEvent::Error { message });
-        end_turn_hooks(core, session_id, &hooks, project_root, "error", &[]).await;
+    sessions::set_title_if_new(core, sid, &user_text);
+    if let Err(message) = ensure_session_hydrated(core, sid, root).await {
+        send_err(message);
+        end_turn_hooks(core, sid, &hooks, root, "error", &[]).await;
         return "error".into();
     }
-
-    // Self-modification: pick up extension files written since the last
-    // freeze before this turn's schemas and prompt are locked in.
-    let turn_start_receipt = refreeze_if_extensions_changed(core, session_id, project_root).await;
-
-    // Take ownership of the in-memory transcript for this turn (no full clone).
-    // MessageGuard restores it on drop so panic/abort cannot empty the session.
+    let turn_start_receipt = refreeze_if_extensions_changed(core, sid, root).await;
     let (messages, mut registry, mut note, take_seq, first_turn) = {
-        let mut sessions_map = core.sessions.lock().await;
-        let data = sessions_map
-            .get_mut(session_id)
-            .expect("session was hydrated");
+        let mut map = core.sessions.lock().await;
+        let data = map.get_mut(sid).expect("session was hydrated");
         let first_turn = data.messages.len() <= 1;
         data.messages.push(ChatMessage::user(user_text));
         store_note(&mut data.messages, data.trailing_note.as_deref());
         let (messages, seq) = take_messages(data);
-        (
-            messages,
-            data.registry.clone(),
-            data.trailing_note.clone(),
-            seq,
-            first_turn,
-        )
+        (messages, data.registry.clone(), data.trailing_note.clone(), seq, first_turn)
     };
-    let mut guard = MessageGuard::new(core.clone(), session_id, messages, take_seq);
-
-    if let Some(receipt) = turn_start_receipt {
-        // Insert turn-start refreeze receipt before the user prompt (prefix-stable; survives prompt-pop on endpoint failure).
-        insert_startup_note(core, session_id, guard.messages(), receipt);
-    }
-
-    // Permissions narrow monotonically within a turn after mutating calls; lifted rules wait for next turn.
-    let turn_start_policy = Permissions::discover_for_mode(
-        project_root,
-        &core.data_dir,
-        core.approval_mode_canonical(&canonical_root),
-    );
-    let mut startup_notices: Vec<String> = turn_start_policy.notices().to_vec();
-    let mut permissions = TurnPermissions::new(turn_start_policy);
-    // Emit one harness note per distinct hook / permission notice per session.
-    startup_notices.extend(
-        hooks
-            .notices()
-            .iter()
-            .map(|f| format!("hook {}", hook_clause(f, " did not load"))),
-    );
-    startup_notices.extend(
-        unchecked
-            .iter()
-            .map(|f| format!("hook {}", hook_clause(f, ""))),
-    );
-    // A completion gate that cannot start ends each turn `unverified` after
-    // the model's last word, so this is the first point it can be told.
-    let gates = hooks.completion_gates_that_cannot_start(project_root);
-    let unverified = " cannot start, so no turn's end is verified until it is repaired";
-    startup_notices.extend(
-        gates
-            .iter()
-            .map(|f| format!("hook {}", hook_clause(f, unverified))),
-    );
-    startup_notices.extend(
-        hooks
-            .fail_closed_reason()
-            .map(|r| format!("no turn's end is verified until this is repaired: {r}")),
-    );
-    let novel = novel_policy_notices(core, session_id, startup_notices).await;
+    let mut guard = MessageGuard::new(core.clone(), sid, messages, take_seq);
+    if let Some(receipt) = turn_start_receipt { insert_startup_note(core, sid, guard.messages(), receipt); }
+    let policy = Permissions::discover_for_mode(root, &core.data_dir, core.approval_mode_canonical(&canon));
+    let mut notices: Vec<String> = policy.notices().to_vec();
+    let mut perms = TurnPermissions::new(policy);
+    notices.extend(hooks.notices().iter().map(|f| format!("hook {}", hook_clause(f, " did not load"))));
+    notices.extend(unchecked.iter().map(|f| format!("hook {}", hook_clause(f, ""))));
+    let unv = " cannot start, so no turn's end is verified until it is repaired";
+    notices.extend(hooks.completion_gates_that_cannot_start(root).iter().map(|f| format!("hook {}", hook_clause(f, unv))));
+    notices.extend(hooks.fail_closed_reason().map(|r| format!("no turn's end is verified until this is repaired: {r}")));
+    let novel = novel_policy_notices(core, sid, notices).await;
     if !novel.is_empty() {
-        let text = format!("{POLICY_NOTE_PREFIX}{}]", novel.join(NOTICE_JOINER));
-        insert_startup_note(core, session_id, guard.messages(), text);
+        insert_startup_note(core, sid, guard.messages(), format!("{POLICY_NOTE_PREFIX}{}]", novel.join(NOTICE_JOINER)));
     }
-
-    // What a mutating call can change that no refreeze covers, as the turn starts.
-    let mut changes = ChangeWatch::new(core, project_root);
-
-    if let Some(note) = settings_drift_note(core) {
-        // Same channel as the refreeze receipt: before the prompt, once per
-        // distinct on-disk content, and onto the wire for the frontend too.
-        insert_startup_note(core, session_id, guard.messages(), note);
-    }
-
-    // Resolve endpoint once per turn (fail closed on unknown named provider).
-    let mut endpoint = match crate::providers::resolve(&settings, &core.data_dir) {
+    let mut changes = ChangeWatch::new(core, root);
+    if let Some(n) = settings_drift_note(core) { insert_startup_note(core, sid, guard.messages(), n); }
+    let mut ep = match crate::providers::resolve(&settings, &core.data_dir) {
         Ok(ep) => ep,
         Err(e) => {
-            core.send_agent(
-                session_id,
-                AgentEvent::Error {
-                    message: e.to_string(),
-                },
-            );
-            // Pop unprocessed prompt on endpoint resolution error so retry doesn't duplicate it.
-            if guard.messages().last().is_some_and(|m| m.role == "user") {
-                guard.messages().pop();
-            }
+            send_err(e.to_string());
+            if guard.messages().last().is_some_and(|m| m.role == "user") { guard.messages().pop(); }
             guard.commit().await;
-            end_turn_hooks(core, session_id, &hooks, project_root, "error", &[]).await;
+            end_turn_hooks(core, sid, &hooks, root, "error", &[]).await;
             return "error".into();
         }
     };
-    let mut client = ChatClient::from_endpoint(&endpoint)
-        .for_conversation(&sessions::conversation_root(core, session_id));
+    let mut client = ChatClient::from_endpoint(&ep).for_conversation(&sessions::conversation_root(core, sid));
     #[cfg(test)]
     reply_limit_tests::to_fixture(&mut client);
-    // The prompt, still last, records the effort and route its turn runs at (`ChatClient::effort_plan`).
-    if let Some(prompt) = guard.messages().last_mut() {
-        prompt.effort = Some(client.effort_stamp());
-    }
-    // Frozen tool schema wire JSON; kept constant across iterations for prompt-cache stability.
-    let schemas_wire = registry.schemas_wire_for(endpoint.image_input);
-    let caps = tools::OutputCaps {
-        images: endpoint.image_input,
-        ..tools::OutputCaps::from_settings(&settings, Some(endpoint.context_tokens))
-    };
-    // Fires exactly once per session, on the turn that first populates it
-    // (fresh session or a resume that only had its system prompt).
-    if first_turn {
-        report_hook_failures(
-            core,
-            session_id,
-            hooks
-                .session_start(session_id, project_root, &cancelled)
-                .await,
-        );
-    }
-    // Every break assigns a real reason; this survives only if the model kept
-    // calling tools until the iteration cap.
-    let mut stop_reason = String::from("max_iterations");
-    // Turn-scoped spend and `turn_end` refusal budgets (shared across continuations).
-    let mut spend = RequestSpend::for_settings(&settings);
-    let mut honored: Vec<String> = Vec::new();
-    // Set when the model-stopped break already ran the turn_end hooks, so the
-    // late call site does not run them a second time for one end.
-    let mut turn_end_fired = false;
-    // What this turn used, merged into the project usage file at turn end so
-    // the agent (via openmax --spec usage) can prune its own toolbox.
+    if let Some(prompt) = guard.messages().last_mut() { prompt.effort = Some(client.effort_stamp()); }
+    let schemas_wire = registry.schemas_wire_for(ep.image_input);
+    let caps = tools::OutputCaps { images: ep.image_input, ..tools::OutputCaps::from_settings(&settings, Some(ep.context_tokens)) };
+    if first_turn { report_hook_failures(core, sid, hooks.session_start(sid, root, &cancelled).await); }
+    let (mut stop_reason, mut spend, mut honored, mut turn_end_fired) = (String::from("max_iterations"), RequestSpend::for_settings(&settings), Vec::<String>::new(), false);
     let turn_usage = std::sync::Mutex::new(TurnUsage::default());
-    let context_tokens = endpoint.context_tokens;
-    // Seeded from session calibration so subsequent turns reuse learned prompt ratios.
-    let origin = client.origin();
+    let (context_tokens, origin) = (ep.context_tokens, client.origin());
     let (ratio_origin, estimate) = client.message_estimator(&origin);
-    let mut prompt_ratio = route_ratio(
-        core.sessions
-            .lock()
-            .await
-            .get(session_id)
-            .and_then(|d| d.prompt_ratio.as_ref()),
-        &ratio_origin,
-    );
+    let mut prompt_ratio = route_ratio(core.sessions.lock().await.get(sid).and_then(|d| d.prompt_ratio.as_ref()), &ratio_origin);
     let max_iterations = settings.max_agent_iterations.max(1);
-    // The soft request budget: said before the prompt, or set from the turn's pace (`request_budget_cycles`, unless `request_budget` is set, 0 included) on the first round that runs a command after a file change, then at its marks. Both count the loop's requests, as the marks always have: a retry of one request is not another. It ends nothing.
-    let (mut request_budget, mut budget_noted, mut edited, mut ran) = (
-        settings.request_budget.filter(|&budget| budget > 0),
-        0,
-        false,
-        false,
-    );
-    if let Some(budget) = request_budget {
-        insert_startup_note(
-            core,
-            session_id,
-            guard.messages(),
-            crate::notes::request_budget_start_note(budget, 0, &mut budget_noted),
-        );
-    }
-    let mut closing = ClosingCheck::new(project_root);
-    // Tracks unchanged text-only `read_file` calls in the active context window;
-    // cleared on compaction cuts and invalidated on writes/edits or non-inspect bash.
-    let mut read_cache = tools::ReadCache::with_caps(project_root, caps);
-    let mut text_calls = 0;
-    // Cut replies with no call since the last uncut reply, and a silent reply asked again.
+    let (mut req_budget, mut budget_noted, mut edited, mut ran) = (settings.request_budget.filter(|&b| b > 0), 0, false, false);
+    if let Some(b) = req_budget { insert_startup_note(core, sid, guard.messages(), notes::request_budget_start_note(b, 0, &mut budget_noted)); }
+    let (mut closing, mut read_cache, mut text_calls) = (ClosingCheck::new(root), tools::ReadCache::with_caps(root, caps), 0);
     let (mut cs, mut stops, mut asked) = (crate::providers::CutState::default(), Vec::new(), false);
     let (mut at_reserve, mut reserve_only, mut reserve_refusal) = (false, false, None);
-    // A reply cut inside a call or its text gets room once. A refusal or spent room means asking for the rest in parts.
     let (mut room, mut no_room, mut spent) = (None::<usize>, false, false);
     let mut epoch = EpochController::default();
     epoch.semantic_handoff = true;
-    let (mut image_refusal, mut accepted, mut cut_gc_start, mut sent_len) =
-        (None::<String>, 0, None::<usize>, 0usize);
+    let (mut image_refusal, mut accepted, mut cut_gc_start, mut sent_len) = (None::<String>, 0, None::<usize>, 0usize);
     let mut size_steps = SizeSteps::default();
-
-    'turns: for iteration in 0..max_iterations {
-        // Refresh mode before steers (so steers see current hooks), then narrate mode change after steers save.
-        reload_approval_policy(
-            core,
-            session_id,
-            project_root,
-            &canonical_root,
-            &mut policy_mode,
-            &mut hooks,
-            &mut permissions,
-        );
-        accept_steers(
-            core,
-            session_id,
-            project_root,
-            &hooks,
-            &cancelled,
-            guard.messages(),
-        )
-        .await;
-        narrate_approval_policy(core, session_id, policy_mode, guard.messages(), sent_len).await;
-        // A mark the last request reached without a round of calls to carry its note is said now.
-        crate::notes::say_owed_budget_mark(
-            core,
-            session_id,
-            guard.messages(),
-            request_budget,
-            iteration,
-            &mut budget_noted,
-            settings.request_budget.is_none(),
-        )
-        .await;
-        crate::compaction::bound_session_images(
-            core,
-            session_id,
-            guard.messages(),
-            settings.image_bytes,
-        )
-        .await;
-        // Frozen tool schemas ride on every request as fixed overhead.
-        let schema_tokens = request_overhead(&schemas_wire);
-        // The window less the reply reserve, in estimator units; it caps the soft trigger.
-        let factor = token_factor(prompt_ratio);
-        let window_budget = context_tokens.saturating_sub(endpoint.reply_reserve + 1024);
+    'turns: for iter in 0..max_iterations {
+        reload_approval_policy(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms);
+        accept_steers(core, sid, root, &hooks, &cancelled, guard.messages()).await;
+        narrate_approval_policy(core, sid, mode, guard.messages(), sent_len).await;
+        notes::say_owed_budget_mark(core, sid, guard.messages(), req_budget, iter, &mut budget_noted, settings.request_budget.is_none()).await;
+        crate::compaction::bound_session_images(core, sid, guard.messages(), settings.image_bytes).await;
+        let (st, factor) = (request_overhead(&schemas_wire), token_factor(prompt_ratio));
+        let window_budget = context_tokens.saturating_sub(ep.reply_reserve + 1024);
         let budget = to_estimate(window_budget, factor);
-        if schemas_outgrow_budget(budget, schema_tokens) {
-            let schema_real = to_real(schema_tokens, factor);
-            report_schemas_over_budget(
-                core,
-                session_id,
-                guard.messages(),
-                schema_real,
-                window_budget,
-            )
-            .await;
+        if schemas_outgrow_budget(budget, st) {
+            report_schemas_over_budget(core, sid, guard.messages(), to_real(st, factor), window_budget).await;
         }
-        let ctx = CompactionCtx {
-            core,
-            session_id,
-            project_root,
-            client: &client,
-            estimate: &estimate,
-            hooks: &hooks,
-            cancelled: &cancelled,
-            schemas: &schemas_wire,
-            factor,
-            keep: 0,
-            waited: false,
-        };
+        let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep: 0, waited: false };
         epoch.verified_clean = closing.is_clean_verified();
-        let (dropped, used) = match epoch
-            .step(
-                &ctx,
-                &endpoint,
-                &settings,
-                budget,
-                schema_tokens,
-                prompt_ratio,
-                edited,
-                size_steps.cut.take(),
-                guard.messages(),
-                &mut spend,
-                &read_cache,
-            )
-            .await
-        {
+        let (dropped, used) = match epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, size_steps.cut.take(), guard.messages(), &mut spend, &read_cache).await {
             Ok(pair) => pair,
-            Err(message) => {
-                core.send_agent(session_id, AgentEvent::Error { message });
-                stop_reason = "error".into();
-                break 'turns;
-            }
+            Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; }
         };
-        if dropped > 0 {
-            read_cache.mark_epoch_archived();
-            cut_gc_start = None;
-        }
+        if dropped > 0 { read_cache.mark_epoch_archived(); cut_gc_start = None; }
         let used_real = to_real(used, factor);
-        // Enforce turn spend ceiling after compaction so a fold/prune gets its chance first.
-        if !spend.admits(used_real) {
-            stop_reason = "budget_exhausted".into();
-            break 'turns;
-        }
-        core.send_agent(
-            session_id,
-            AgentEvent::Budget {
-                used_tokens: used_real,
-                context_tokens,
-            },
-        );
-
+        if !spend.admits(used_real) { stop_reason = "budget_exhausted".into(); break 'turns; }
+        send(AgentEvent::Budget { used_tokens: used_real, context_tokens });
         let roomy = room.take();
         let mut limit = if at_reserve || reserve_only {
-            endpoint.reply_reserve
+            ep.reply_reserve
         } else {
-            roomy.map_or(endpoint.raised_limit(used_real, cs.raise), |room| {
-                room.min(endpoint.reply_room(used_real))
-                    .max(endpoint.raised_limit(used_real, cs.raise))
-            })
+            roomy.map_or(ep.raised_limit(used_real, cs.raise), |r| r.min(ep.reply_room(used_real)).max(ep.raised_limit(used_real, cs.raise)))
         };
         limit = spend.cap_reply(limit);
-        let batcher = Arc::new(StdMutex::new(TokenBatcher::new(
-            core.clone(),
-            session_id.to_string(),
-        )));
-        let messages = guard.messages().as_slice();
-        sent_len = messages.len();
-        let stream = |limit| {
-            let batcher = batcher.clone();
-            client.stream_chat(
-                messages,
-                limit,
-                &schemas_wire,
-                cancelled.clone(),
-                move |delta| batcher.lock().unwrap().push(delta),
-            )
+        let batcher = Arc::new(StdMutex::new(TokenBatcher::new(core.clone(), sid.to_string())));
+        let msgs = guard.messages().as_slice();
+        sent_len = msgs.len();
+        let stream = |lim| {
+            let b = batcher.clone();
+            client.stream_chat(msgs, lim, &schemas_wire, cancelled.clone(), move |d| b.lock().unwrap().push(d))
         };
         let flusher = spawn_stale_flusher(&batcher);
         let mut result = stream(limit).await;
-        let retry = result
-            .as_ref()
-            .err()
-            .filter(|_| limit == endpoint.reply_reserve)
-            .and_then(|message| {
-                crate::compaction::counted_reply_room(message, limit, endpoint.chatgpt.is_none())
-            });
-        let charge_resends = |spend: &mut RequestSpend| {
-            for usage in std::mem::take(&mut batcher.lock().unwrap().resent) {
-                spend.charge(core, session_id, usage);
-            }
+        let retry = result.as_ref().err().filter(|_| limit == ep.reply_reserve)
+            .and_then(|m| crate::compaction::counted_reply_room(m, limit, ep.chatgpt.is_none()));
+        let charge_resends = |sp: &mut RequestSpend| {
+            for u in std::mem::take(&mut batcher.lock().unwrap().resent) { sp.charge(core, sid, u); }
         };
         charge_resends(&mut spend);
         let admitted = retry.is_none_or(|(input, _)| spend.admits(input));
@@ -989,1080 +379,410 @@ async fn run_loop(
         }
         flusher.abort();
         batcher.lock().unwrap().flush();
-
-        let counted = retry
-            .and_then(|(input, _)| crate::compaction::counted_prompt_ratio(used, input, factor));
+        let counted = retry.and_then(|(i, _)| crate::compaction::counted_prompt_ratio(used, i, factor));
         let next_ratio = match &result {
-            Ok(result) => updated_prompt_ratio(counted.or(prompt_ratio), result, used),
-            Err(message) => counted
-                .or_else(|| {
-                    refusal_ratio(message, used, context_tokens.saturating_sub(limit), factor)
-                })
-                .or(prompt_ratio.filter(|&ratio| ratio >= 1.0)),
+            Ok(r) => updated_prompt_ratio(counted.or(prompt_ratio), r, used),
+            Err(m) => counted.or_else(|| refusal_ratio(m, used, context_tokens.saturating_sub(limit), factor)).or(prompt_ratio.filter(|&r| r >= 1.0)),
         };
         if next_ratio != prompt_ratio {
             prompt_ratio = next_ratio;
-            if let Some(data) = core.sessions.lock().await.get_mut(session_id) {
-                data.prompt_ratio = next_ratio.map(|ratio| (ratio_origin.clone(), ratio));
-            }
+            if let Some(d) = core.sessions.lock().await.get_mut(sid) { d.prompt_ratio = next_ratio.map(|r| (ratio_origin.clone(), r)); }
         }
-        if !admitted {
-            stop_reason = "budget_exhausted".into();
-            break 'turns;
-        }
+        if !admitted { stop_reason = "budget_exhausted".into(); break 'turns; }
         let result = match result {
             Ok(r) => {
                 accepted = limit;
-                reserve_only |= limit == endpoint.reply_reserve && reserve_refusal.is_some();
-                (image_refusal, size_steps, at_reserve, reserve_refusal) =
-                    (None, SizeSteps::default(), false, None);
+                reserve_only |= limit == ep.reply_reserve && reserve_refusal.is_some();
+                (image_refusal, size_steps, at_reserve, reserve_refusal) = (None, SizeSteps::default(), false, None);
                 r
             }
             Err(mut message) => {
-                let status = message
-                    .strip_prefix("backend returned ")
-                    .and_then(|m| m.get(..3)?.parse::<u16>().ok());
+                let status = message.strip_prefix("backend returned ").and_then(|m| m.get(..3)?.parse::<u16>().ok());
                 let length = crate::compaction::refused_for_length(&message);
-                let lone = guard.messages().iter_mut().filter(|m| {
-                    crate::client::blank_on_wire(m, false)
-                        && m.reasoning_origin.as_deref() == Some(origin.as_str())
-                });
-                let lone = !length
-                    && batcher.lock().unwrap().thought_refused
-                    && lone.filter_map(|m| m.reasoning_origin.take()).count() > 0;
-                let try_reserve = endpoint.chatgpt.is_none()
-                    && limit > endpoint.reply_reserve
-                    && iteration + 1 < max_iterations;
-                if status == Some(413) && !(length && try_reserve) {
-                    crate::compaction::learn_image_bytes(core, session_id, guard.messages())
-                        .await;
-                }
-                let size = (status == Some(413) && !(length && try_reserve))
-                    .then(|| size_steps.next(guard.messages(), &message))
-                    .flatten();
-                let images = image_refusal.is_none()
-                    && !length
-                    && status != Some(413)
-                    && status.is_some_and(|code| {
-                        (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429)
-                    })
+                let lone = !length && batcher.lock().unwrap().thought_refused && guard.messages().iter_mut()
+                    .filter(|m| crate::client::blank_on_wire(m, false) && m.reasoning_origin.as_deref() == Some(origin.as_str()))
+                    .filter_map(|m| m.reasoning_origin.take()).count() > 0;
+                let try_reserve = ep.chatgpt.is_none() && limit > ep.reply_reserve && iter + 1 < max_iterations;
+                let handle_413 = status == Some(413) && !(length && try_reserve);
+                if handle_413 { crate::compaction::learn_image_bytes(core, sid, guard.messages()).await; }
+                let size = handle_413.then(|| size_steps.next(guard.messages(), &message)).flatten();
+                let images = image_refusal.is_none() && !length && status != Some(413)
+                    && status.is_some_and(|c| (400..500).contains(&c) && !matches!(c, 401 | 403 | 408 | 429))
                     && drop_images(guard.messages(), &message, false);
                 if lone || images || size.is_some() {
+                    if images { (at_reserve, reserve_refusal, no_room) = (false, None, false); }
+                    if lone || images || size.as_ref().is_some_and(|(_, ch)| *ch) { save_messages(core, sid, guard.messages(), true).await; }
                     if images {
-                        (at_reserve, reserve_refusal, no_room) = (false, None, false);
-                    }
-                    if lone || images || size.as_ref().is_some_and(|(_, changed)| *changed) {
-                        save_messages(core, session_id, guard.messages(), true).await;
-                    }
-                    if images {
-                        core.send_agent(session_id, AgentEvent::Retry { attempt: 2, max_attempts: 2, reason: format!("the provider refused images a tool just returned ({message}); each is now a line saying so") });
+                        send(AgentEvent::Retry { attempt: 2, max_attempts: 2, reason: format!("the provider refused images a tool just returned ({message}); each is now a line saying so") });
                         image_refusal = Some(message.clone());
                     }
-                    if let Some((retry, _)) = size {
-                        core.send_agent(session_id, retry);
-                    }
-                    if iteration + 1 < max_iterations {
-                        continue 'turns;
-                    }
+                    if let Some((retry_ev, _)) = size { send(retry_ev); }
+                    if iter + 1 < max_iterations { continue 'turns; }
                 }
-                if try_reserve
-                    && (length || (image_refusal.is_none() && matches!(status, Some(400 | 422))))
-                {
-                    if !length && reserve_refusal.is_none() {
-                        reserve_refusal = Some(message);
-                    }
-                    if let Some(lower) = roomy
-                        .is_none()
-                        .then(|| cs.step_down(&mut endpoint, used_real, limit, accepted))
-                        .flatten()
-                    {
+                if try_reserve && (length || (image_refusal.is_none() && matches!(status, Some(400 | 422)))) {
+                    if !length && reserve_refusal.is_none() { reserve_refusal = Some(message); }
+                    if let Some(lower) = roomy.is_none().then(|| cs.step_down(&mut ep, used_real, limit, accepted)).flatten() {
                         client.reply_bounds.0 = client.reply_bounds.0.min(lower);
                         continue 'turns;
                     }
-                    if endpoint.reports_cuts
-                        && cs.raise > 0
-                        && (endpoint.max_tokens..limit).contains(&accepted)
-                    {
-                        (
-                            endpoint.reply_ceiling,
-                            client.reply_bounds.0,
-                            no_room,
-                            cs.base_raise,
-                        ) = (accepted, accepted, true, 0);
+                    if ep.reports_cuts && cs.raise > 0 && (ep.max_tokens..limit).contains(&accepted) {
+                        (ep.reply_ceiling, client.reply_bounds.0, no_room, cs.base_raise) = (accepted, accepted, true, 0);
                         continue 'turns;
                     }
-                    let usual = endpoint.reply_limit(used_real);
-                    let raised = roomy.is_some() || cs.raise > 0;
-                    at_reserve = !(endpoint.reply_reserve < usual && usual < limit && raised);
-                    if accepted > 0 && raised {
-                        client.reply_bounds.0 = client.reply_bounds.0.min(accepted);
-                    }
+                    let (usual, raised) = (ep.reply_limit(used_real), roomy.is_some() || cs.raise > 0);
+                    at_reserve = !(ep.reply_reserve < usual && usual < limit && raised);
+                    if accepted > 0 && raised { client.reply_bounds.0 = client.reply_bounds.0.min(accepted); }
                     no_room = true;
                     cs.on_refused();
                     continue 'turns;
                 }
-                if matches!(status, Some(400 | 422)) && !length {
-                    message = reserve_refusal.or(image_refusal).unwrap_or(message);
-                }
+                if matches!(status, Some(400 | 422)) && !length { message = reserve_refusal.or(image_refusal).unwrap_or(message); }
                 if used > budget {
-                    message = format!(
-                        "{message}\n{}",
-                        over_budget_error_context(
-                            used_real,
-                            to_real(schema_tokens, factor),
-                            window_budget,
-                            context_tokens
-                        )
-                    );
+                    message = format!("{message}\n{}", over_budget_error_context(used_real, to_real(st, factor), window_budget, context_tokens));
                 }
-                core.send_agent(session_id, AgentEvent::Error { message });
+                send_err(message);
                 stop_reason = "error".into();
                 break 'turns;
             }
         };
-
-        // Reload mode/hooks/permissions without mutating messages before `reply` is pushed (preserves KV prefix & Anthropic thinking hash).
-        reload_approval_policy(
-            core,
-            session_id,
-            project_root,
-            &canonical_root,
-            &mut policy_mode,
-            &mut hooks,
-            &mut permissions,
-        );
-        // Charged in the units admission used, so a reply without usage pays
-        // the calibrated estimate rather than a raw one that undercounts it.
-        spend.record(
-            core,
-            session_id,
-            retry.map_or(used_real, |(input, _)| input),
-            &result,
-        );
-
-        // Only the API tool_calls field carries executable calls.
+        reload_approval_policy(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms);
+        spend.record(core, sid, retry.map_or(used_real, |(i, _)| i), &result);
         let mut content = result.content.clone();
         let tool_calls = result.tool_calls.clone();
-        // Leaked `<think>` content is display-only; never persist it or copy it into reasoning fields.
-        if let Some(clean) = crate::client::strip_leading_think(&content) {
-            content = clean;
-        }
-        core.send_agent(
-            session_id,
-            AgentEvent::MessageDone {
-                text: content.clone(),
-            },
-        );
-
-        // Skip persisting empty assistant replies; keep cut reasoning for same-endpoint continuation.
-        // Detect unreported output caps on non-vendor endpoints (>=70% limit spent in thought with no call).
-        let (silent, repeated) = (
-            content.trim().is_empty() && tool_calls.is_empty(),
-            result.repeats_a_stop(&mut stops, limit),
-        );
-        let hit = result.hit_output_cap(if endpoint.reports_cuts {
-            usize::MAX
-        } else {
-            limit
-        });
-        let near = !endpoint.reports_cuts
-            && endpoint.chatgpt.is_none()
-            && tool_calls.is_empty()
-            && !hit
-            && content.trim().len() < 256
-            && !(result.finish_reason == "stop"
-                && !content.trim().is_empty()
-                && (closing.st.executed_rounds > 0 || content.trim().len() >= 128))
+        if let Some(clean) = crate::client::strip_leading_think(&content) { content = clean; }
+        send(AgentEvent::MessageDone { text: content.clone() });
+        let (silent, repeated) = (content.trim().is_empty() && tool_calls.is_empty(), result.repeats_a_stop(&mut stops, limit));
+        let hit = result.hit_output_cap(if ep.reports_cuts { usize::MAX } else { limit });
+        let near = !ep.reports_cuts && ep.chatgpt.is_none() && tool_calls.is_empty() && !hit && content.trim().len() < 256
+            && !(result.finish_reason == "stop" && !content.trim().is_empty() && (closing.st.executed_rounds > 0 || content.trim().len() >= 128))
             && !matches!(result.finish_reason.as_str(), "cancelled" | TRUNCATED)
             && result.usage.is_some_and(|u| {
                 u.reasoning_tokens
-                    .unwrap_or_else(|| {
-                        u.completion_tokens
-                            .saturating_sub(2 * crate::types::estimate_tokens(content.len()) as u64)
-                    })
-                    .saturating_mul(10)
-                    >= (limit as u64).saturating_mul(7)
+                    .unwrap_or_else(|| u.completion_tokens.saturating_sub(2 * crate::types::estimate_tokens(content.len()) as u64))
+                    .saturating_mul(10) >= (limit as u64).saturating_mul(7)
             });
         let capped = result.finish_reason != "refusal" && (hit || (silent && repeated) || near);
-        let kind = if near {
-            crate::notes::CutKind::Thought
-        } else {
-            crate::notes::cut_kind(limit, &result)
-        };
-        let cut_thought = capped
-            && (result.reasoning_content.is_some()
-                || result.reasoning.is_some()
-                || result.reasoning_details.is_some());
-        let thought_loop = cs.note_thought_cut(
-            (cut_thought || result.dropped_cut_thinking)
-                && silent
-                && kind == crate::notes::CutKind::Thought,
-            limit,
-            endpoint.reply_ceiling,
-        );
+        let kind = if near { CutKind::Thought } else { notes::cut_kind(limit, &result) };
+        let cut_thought = capped && (result.reasoning_content.is_some() || result.reasoning.is_some() || result.reasoning_details.is_some());
+        let thought_loop = cs.note_thought_cut((cut_thought || result.dropped_cut_thinking) && silent && kind == CutKind::Thought, limit, ep.reply_ceiling);
         let kept = !thought_loop && (cut_thought || !content.trim().is_empty());
         let mut gc_rewrote = false;
         let finished_ok = !cancelled.is_cancelled() && result.finish_reason != TRUNCATED;
         if finished_ok && !capped && (!tool_calls.is_empty() || !content.trim().is_empty()) {
             if let Some(start) = cut_gc_start.take() {
                 let end = guard.messages().len();
-                let anth = endpoint.wire_api == crate::providers::WireApi::Anthropic;
-                let sig = result.reasoning_details.is_some()
-                    || guard.messages()[start..end].iter().any(|m| m.reasoning_details.is_some());
-                if !(anth && sig) {
-                    gc_rewrote = crate::notes::gc_recovered_cut_turns(guard.messages(), start, end);
-                }
+                let anth = ep.wire_api == crate::providers::WireApi::Anthropic;
+                let sig = result.reasoning_details.is_some() || guard.messages()[start..end].iter().any(|m| m.reasoning_details.is_some());
+                if !(anth && sig) { gc_rewrote = notes::gc_recovered_cut_turns(guard.messages(), start, end); }
             }
         } else if finished_ok && capped {
-            if !result.calls_complete && !tool_calls.is_empty() {
-                cut_gc_start.get_or_insert(guard.messages().len());
-            } else {
-                cut_gc_start = None;
-            }
+            if !result.calls_complete && !tool_calls.is_empty() { cut_gc_start.get_or_insert(guard.messages().len()); } else { cut_gc_start = None; }
         }
         if kept || !tool_calls.is_empty() {
-            // Persist malformed or non-object call args as `{}` so re-parsing servers don't reject later requests.
             let mut recorded = tool_calls.clone();
-            for call in recorded.iter_mut().filter(|call| {
-                !serde_json::from_str::<Value>(&call.function.arguments)
-                    .is_ok_and(|v| v.is_object())
-            }) {
+            for call in recorded.iter_mut().filter(|c| !serde_json::from_str::<Value>(&c.function.arguments).is_ok_and(|v| v.is_object())) {
                 call.function.arguments = "{}".into();
             }
-            let mut reply = ChatMessage::assistant(
-                if content.is_empty() {
-                    None
-                } else {
-                    Some(content.clone())
-                },
-                if recorded.is_empty() {
-                    None
-                } else {
-                    Some(recorded)
-                },
-            );
-            // Keep endpoint-stamped reasoning/signatures for same-endpoint replay (DeepSeek/OpenRouter/Gemini).
-            reply.reasoning_content = result.reasoning_content.clone();
-            reply.reasoning = result.reasoning.clone();
-            reply.reasoning_details = result.reasoning_details.clone();
-            let signed_calls = tool_calls.iter().any(|c| c.extra_content.is_some());
-            if reply.reasoning_content.is_some()
-                || reply.reasoning.is_some()
-                || reply.reasoning_details.is_some()
-                || signed_calls
-            {
+            let mut reply = ChatMessage::assistant((!content.is_empty()).then(|| content.clone()), (!recorded.is_empty()).then_some(recorded));
+            (reply.reasoning_content, reply.reasoning, reply.reasoning_details) = (result.reasoning_content.clone(), result.reasoning.clone(), result.reasoning_details.clone());
+            if reply.reasoning_content.is_some() || reply.reasoning.is_some() || reply.reasoning_details.is_some() || tool_calls.iter().any(|c| c.extra_content.is_some()) {
                 reply.reasoning_origin = Some(client.origin());
             }
             guard.messages().push(reply);
-            save_messages(core, session_id, guard.messages(), gc_rewrote).await;
+            save_messages(core, sid, guard.messages(), gc_rewrote).await;
         }
-
-        if cancelled.is_cancelled() {
-            stop_reason = "cancelled".into();
-            break 'turns;
-        }
-        // Truncated stream: dispatch no calls, leave partial text, and stub unrun call ids on exit.
+        if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
         if result.finish_reason == TRUNCATED {
-            let mut message =
-                "provider response was interrupted or exceeded client limits; the reply above is incomplete"
-                    .to_string();
+            let mut msg = "provider response was interrupted or exceeded client limits; the reply above is incomplete".to_string();
             if !tool_calls.is_empty() {
-                let n = tool_calls.len();
-                let noun = if n == 1 { "tool call" } else { "tool calls" };
-                message.push_str(&format!(", so the {n} {noun} it carried did not run"));
+                let (n, s) = (tool_calls.len(), if tool_calls.len() == 1 { "" } else { "s" });
+                msg.push_str(&format!(", so the {n} tool call{s} it carried did not run"));
             }
-            core.send_agent(session_id, AgentEvent::Error { message });
+            send_err(msg);
             stop_reason = TRUNCATED.into();
             break 'turns;
         }
-        // Output-capped reply: earlier completed calls run; only the cut last call is refused with next-reply room.
         if !capped {
-            cs.on_uncut(no_room || endpoint.keeps_base_ask());
-            spent &= !endpoint.keeps_base_ask();
+            cs.on_uncut(no_room || ep.keeps_base_ask());
+            spent &= !ep.keeps_base_ask();
         } else {
             cs.on_cut();
-            if (roomy.is_some() || spent)
-                && (!tool_calls.is_empty() || kind != crate::notes::CutKind::Thought)
-            {
-                (spent, cs.floor) = (true, cs.floor.max(limit))
-            }
+            if (roomy.is_some() || spent) && (!tool_calls.is_empty() || kind != CutKind::Thought) { (spent, cs.floor) = (true, cs.floor.max(limit)); }
         }
-        let grant =
-            (capped && roomy.is_none() && !no_room && !spent && iteration + 1 < max_iterations)
-                .then(|| endpoint.reply_room(used_real + limit))
-                .filter(|&room| room > limit);
+        let grant = (capped && roomy.is_none() && !no_room && !spent && iter + 1 < max_iterations)
+            .then(|| ep.reply_room(used_real + limit)).filter(|&r| r > limit);
         let mut call_room = grant;
         if !tool_calls.is_empty() {
             let prev = cs.stalled;
             room = grant;
-            if capped && (roomy.is_some() || spent) && !no_room && iteration + 1 < max_iterations {
-                let up = cs.advance(&endpoint, used_real + limit, true, false, no_room, false);
-                call_room = up.map(|r| endpoint.raised_limit(used_real + limit, r));
+            if capped && (roomy.is_some() || spent) && !no_room && iter + 1 < max_iterations {
+                call_room = cs.advance(&ep, used_real + limit, true, false, no_room, false).map(|r| ep.raised_limit(used_real + limit, r));
             }
-            if capped && spent && call_room.is_none() {
-                cs.raise = cs.base_raise;
-            }
-            cs.stalled =
-                prev + usize::from(capped && spent && call_room.is_none() && !result.calls_complete);
+            if capped && spent && call_room.is_none() { cs.raise = cs.base_raise; }
+            cs.stalled = prev + usize::from(capped && spent && call_room.is_none() && !result.calls_complete);
         }
         if tool_calls.is_empty() {
-            let mut written_call = (!capped
-                && matches!(result.finish_reason.as_str(), "stop" | "tool_calls"))
-            .then(|| crate::notes::written_call_recovery(&content, registry.tool_schemas_json()))
-            .flatten();
+            let mut written_call = (!capped && matches!(result.finish_reason.as_str(), "stop" | "tool_calls"))
+                .then(|| notes::written_call_recovery(&content, registry.tool_schemas_json())).flatten();
             text_calls = written_call.as_ref().map_or(0, |_| text_calls + 1);
-            if let Some(note) =
-                written_call.take_if(|_| text_calls <= 2 && iteration + 1 < max_iterations)
-            {
-                save_note(core, session_id, guard.messages(), note).await;
+            if let Some(n) = written_call.take_if(|_| text_calls <= 2 && iter + 1 < max_iterations) {
+                save_note(core, sid, guard.messages(), n).await;
                 continue 'turns;
             }
-            // Cut/empty reply before any call: persist continuation note and double limit on consecutive cuts (never on last iteration).
-            if thought_loop && crate::notes::drop_trailing_cut_thoughts(guard.messages()) {
-                save_messages(core, session_id, guard.messages(), true).await;
-            }
-            let next = to_real(
-                schema_tokens + guard.messages().iter().map(&estimate).sum::<usize>(),
-                factor,
-            );
+            if thought_loop && notes::drop_trailing_cut_thoughts(guard.messages()) { save_messages(core, sid, guard.messages(), true).await; }
+            let next = to_real(st + guard.messages().iter().map(&estimate).sum::<usize>(), factor);
             cs.cuts += usize::from(capped);
-            let up = cs.advance(
-                &endpoint,
-                next,
-                capped,
-                kind == crate::notes::CutKind::Thought,
-                no_room,
-                cut_thought,
-            );
-            let max_stalls = if thought_loop && endpoint.keeps_base_ask() {
-                MAX_THOUGHT_LOOP_STALLS
-            } else {
-                MAX_CUT_CONTINUATIONS
-            };
-            if (capped || silent) && !spend.admits_output() {
-                stop_reason = "budget_exhausted".into();
-                break 'turns;
-            }
-            if (capped && cs.stalled < max_stalls || silent && !capped && !asked)
-                && iteration + 1 < max_iterations
-            {
-                room = grant.filter(|_| kind != crate::notes::CutKind::Thought);
-                let ask = room
-                    .into_iter()
-                    .chain(up.map(|_| endpoint.raised_limit(next, cs.raise)))
-                    .max();
-                let rep_th = capped
-                    && kind == crate::notes::CutKind::Thought
-                    && closing.note_thought_cut(iteration)
-                    && closing.st.executed_rounds > 0;
-                let note = crate::notes::continuation_note(
-                    capped,
-                    &mut asked,
-                    limit,
-                    kind,
-                    ask,
-                    kept,
-                    thought_loop,
-                    rep_th,
-                );
-                save_note(core, session_id, guard.messages(), note).await;
+            let up = cs.advance(&ep, next, capped, kind == CutKind::Thought, no_room, cut_thought);
+            let max_stalls = if thought_loop && ep.keeps_base_ask() { MAX_THOUGHT_LOOP_STALLS } else { MAX_CUT_CONTINUATIONS };
+            if (capped || silent) && !spend.admits_output() { stop_reason = "budget_exhausted".into(); break 'turns; }
+            if (capped && cs.stalled < max_stalls || silent && !capped && !asked) && iter + 1 < max_iterations {
+                room = grant.filter(|_| kind != CutKind::Thought);
+                let ask = room.into_iter().chain(up.map(|_| ep.raised_limit(next, cs.raise))).max();
+                let rep_th = capped && kind == CutKind::Thought && closing.note_thought_cut(iter) && closing.st.executed_rounds > 0;
+                let n = notes::continuation_note(capped, &mut asked, limit, kind, ask, kept, thought_loop, rep_th);
+                save_note(core, sid, guard.messages(), n).await;
                 continue 'turns;
             }
-            if silent && !capped {
-                core.send_agent(
-                    session_id,
-                    AgentEvent::Error {
-                        message: result.empty_reply_error(),
-                    },
-                );
-                stop_reason = "empty".into();
-                break 'turns;
-            }
-            // Drain steers arrived mid-reply before `turn_end` (skipped on last iteration).
-            if iteration + 1 < max_iterations
-                && accept_steers(
-                    core,
-                    session_id,
-                    project_root,
-                    &hooks,
-                    &cancelled,
-                    guard.messages(),
-                )
-                .await
+            if silent && !capped { send_err(result.empty_reply_error()); stop_reason = "empty".into(); break 'turns; }
+            if iter + 1 < max_iterations && accept_steers(core, sid, root, &hooks, &cancelled, guard.messages()).await { continue 'turns; }
+            if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
+            if !capped && !silent && spend.admits_output() && written_call.is_none()
+                && maybe_closing_check(&mut closing, core, sid, guard.messages(), (iter, max_iterations), mode == ApprovalMode::Readonly, &content).await
             {
                 continue 'turns;
             }
-            // A cancel while a steer's gate ran is the human stopping the
-            // turn, which the consult below is not to overrule.
-            if cancelled.is_cancelled() {
-                stop_reason = "cancelled".into();
-                break 'turns;
-            }
-            if !capped
-                && !silent
-                && spend.admits_output()
-                && written_call.is_none()
-                && maybe_closing_check(
-                    &mut closing,
-                    core,
-                    session_id,
-                    guard.messages(),
-                    (iteration, max_iterations),
-                    policy_mode == ApprovalMode::Readonly,
-                    &content,
-                )
-                .await
-            {
-                continue 'turns;
-            }
-            // Only clean stop may be refused by blocking `turn_end` hooks (re-discovered from disk to honor repaired gates).
-            if hooks.fail_closed_reason().is_some() {
-                hooks = Hooks::discover_for_mode(project_root, &core.data_dir, policy_mode);
-            }
-            let outcome = hooks
-                .turn_end(
-                    session_id,
-                    project_root,
-                    &result.finish_reason,
-                    crate::hooks::TurnEndAttempt {
-                        refused: &honored,
-                        blockable: true,
-                    },
-                    Some(&cancelled),
-                )
-                .await;
-            // A cancel while a gate ran stopped it: the human ended the turn,
-            // and the late site tells every hook so.
-            if cancelled.is_cancelled() {
-                stop_reason = "cancelled".into();
-                break 'turns;
-            }
-            report_hook_failures(core, session_id, outcome.failures);
+            if hooks.fail_closed_reason().is_some() { hooks = Hooks::discover_for_mode(root, &core.data_dir, mode); }
+            let outcome = hooks.turn_end(sid, root, &result.finish_reason, TurnEndAttempt { refused: &honored, blockable: true }, Some(&cancelled)).await;
+            if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
+            report_hook_failures(core, sid, outcome.failures);
             let refused = outcome.refusal.is_some();
             if let Some(refusal) = outcome.refusal.filter(|r| r.continuations_left > 0) {
-                // Persist refusal as user message before continuing; leave stop_reason unchanged.
-                guard
-                    .messages()
-                    .push(ChatMessage::note(refusal.reason.clone()));
-                if save_messages(core, session_id, guard.messages(), false).await {
-                    // Persist refusal before emitting continuation so resume matches live view.
-                    core.send_agent(
-                        session_id,
-                        AgentEvent::TurnRefused {
-                            hook: refusal.hook.clone(),
-                            reason: refusal.reason,
-                            continuation: honored.len(),
-                            continuations_left: refusal.continuations_left,
-                        },
-                    );
+                guard.messages().push(ChatMessage::note(refusal.reason.clone()));
+                if save_messages(core, sid, guard.messages(), false).await {
+                    send(AgentEvent::TurnRefused { hook: refusal.hook.clone(), reason: refusal.reason, continuation: honored.len(), continuations_left: refusal.continuations_left });
                     honored.push(refusal.hook);
                     continue 'turns;
                 }
-                // Unpersisted refusal cannot be honored; end `unverified` so resume stays consistent.
                 guard.messages().pop();
-                core.send_agent(
-                    session_id,
-                    AgentEvent::HookFailed {
-                        hook: refusal.hook,
-                        event: "turn_end".into(),
-                        detail: format!(
-                            "refusal not honored: the transcript could not be persisted, so the continuation was withheld ({}){}",
-                            refusal.reason,
-                            hooks.fail_closed_reason().map(|r| format!("; this end is not verified: {r}")).unwrap_or_default()
-                        ),
-                    },
-                );
+                let tail = hooks.fail_closed_reason().map(|r| format!("; this end is not verified: {r}")).unwrap_or_default();
+                send(AgentEvent::HookFailed {
+                    hook: refusal.hook, event: "turn_end".into(),
+                    detail: format!("refusal not honored: the transcript could not be persisted, so the continuation was withheld ({}){tail}", refusal.reason),
+                });
             }
-            // Refusal past cap or failing-closed gate ends `unverified` (and suppresses the late `turn_end` fire).
             turn_end_fired = true;
-            stop_reason = if refused || outcome.unverified {
-                "unverified".into()
-            } else if capped {
-                "length".into()
-            } else {
-                result.finish_reason
-            };
-            if written_call.is_some() {
-                core.send_agent(
-                    session_id,
-                    AgentEvent::Error {
-                        message: "The reply wrote a tool call as text. Nothing from it ran.".into(),
-                    },
-                );
-            }
-            // An end that stands with every gate passing names them, so it reads apart from one no gate judged.
-            if !refused && !outcome.unverified && !outcome.passed.is_empty() {
-                core.send_agent(
-                    session_id,
-                    AgentEvent::TurnVerified {
-                        hooks: outcome.passed,
-                    },
-                );
-            }
+            stop_reason = if refused || outcome.unverified { "unverified".into() } else if capped { "length".into() } else { result.finish_reason };
+            if written_call.is_some() { send_err("The reply wrote a tool call as text. Nothing from it ran.".into()); }
+            if !refused && !outcome.unverified && !outcome.passed.is_empty() { send(AgentEvent::TurnVerified { hooks: outcome.passed }); }
             break 'turns;
         }
-
         text_calls = 0;
-        // True once any serial mutating call executed (including failed ones) so
-        // extension fingerprints re-check before the next request.
-        let (mut extensions_touched, mut batch_executed, mut batch_failed, mut edit_failed_in_turn) =
-            (false, false, false, false);
-        // The memory accesses this iteration's calls add after these: a
-        // memory written with the file tools refreshes the note below.
-        let memory_seen = turn_usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .memory
-            .len();
-
-        // Only the last call can be output-cap cut; refuse it even if server closed its JSON.
-        let is_cut = |call: &crate::types::ToolCall| {
-            capped
-                && !result.calls_complete
-                && tool_calls
-                    .last()
-                    .is_some_and(|last| std::ptr::eq(call, last))
-        };
-        let batch_mode = core.approval_mode_canonical(&canonical_root);
-        let segments = partition_concurrent_runs(&tool_calls, |call| {
-            !is_cut(call) && batchable_call(call, &registry, &permissions)
-        });
-
-        'calls: for segment in segments {
-            refresh_approval_policy_canonical(
-                core,
-                session_id,
-                project_root,
-                &canonical_root,
-                &mut policy_mode,
-                &mut hooks,
-                &mut permissions,
-                guard.messages(),
-            )
-            .await;
-            if cancelled.is_cancelled() {
-                stop_reason = "cancelled".into();
-                break 'turns;
-            }
-
-            // The segments were formed under `batch_mode`. A mode change
-            // refreshes `permissions` (e.g. dropping global allow rules when
-            // leaving auto), so fall back to serial dispatch to re-evaluate
-            // each call under the new mode.
-            if segment.concurrent && policy_mode == batch_mode {
-                let mut batch_ctx = ReadonlyBatchCtx {
-                    core,
-                    session_id,
-                    registry: &registry,
-                    project_root,
-                    canonical_root: &canonical_root,
-                    caps,
-                    cancelled: cancelled.clone(),
-                    hooks: &mut hooks,
-                    permissions: &mut permissions,
-                    policy_mode: &mut policy_mode,
-                    parallelism: parallel_tool_limit(settings.max_parallel_tools),
-                    usage: &turn_usage,
-                    executed: &mut batch_executed,
-                    failed: &mut batch_failed,
-                    read_cache: &mut read_cache,
+        let (mut ext_touched, mut batch_executed, mut batch_failed, mut edit_failed) = (false, false, false, false);
+        let mem_seen = turn_usage.lock().unwrap_or_else(|e| e.into_inner()).memory.len();
+        let is_cut = |c: &crate::types::ToolCall| capped && !result.calls_complete && tool_calls.last().is_some_and(|l| std::ptr::eq(c, l));
+        let batch_mode = core.approval_mode_canonical(&canon);
+        let segments = partition_concurrent_runs(&tool_calls, |c| !is_cut(c) && batchable_call(c, &registry, &perms));
+        'calls: for seg in segments {
+            refresh_approval_policy_canonical(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms, guard.messages()).await;
+            if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
+            if seg.concurrent && mode == batch_mode {
+                let mut bctx = ReadonlyBatchCtx {
+                    core, session_id: sid, registry: &registry, project_root: root, canonical_root: &canon,
+                    caps, cancelled: cancelled.clone(), hooks: &mut hooks, permissions: &mut perms,
+                    policy_mode: &mut mode, parallelism: parallel_tool_limit(settings.max_parallel_tools),
+                    usage: &turn_usage, executed: &mut batch_executed, failed: &mut batch_failed, read_cache: &mut read_cache,
                 };
-                if execute_readonly_batch(
-                    &mut batch_ctx,
-                    &tool_calls[segment.start..segment.end],
-                    guard.messages(),
-                )
-                .await
-                {
+                if execute_readonly_batch(&mut bctx, &tool_calls[seg.start..seg.end], guard.messages()).await {
                     stop_reason = "cancelled".into();
                     break 'turns;
                 }
                 continue 'calls;
             }
-
-            for call in &tool_calls[segment.start..segment.end] {
-                refresh_approval_policy_canonical(
-                    core,
-                    session_id,
-                    project_root,
-                    &canonical_root,
-                    &mut policy_mode,
-                    &mut hooks,
-                    &mut permissions,
-                    guard.messages(),
-                )
-                .await;
-                if cancelled.is_cancelled() {
-                    stop_reason = "cancelled".into();
-                    break 'turns;
-                }
+            for call in &tool_calls[seg.start..seg.end] {
+                refresh_approval_policy_canonical(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms, guard.messages()).await;
+                if cancelled.is_cancelled() { stop_reason = "cancelled".into(); break 'turns; }
                 let name = call.function.name.as_str();
-                let skip_bash = name == "bash" && edit_failed_in_turn;
-                let mut finish = |o: &tools::ToolOutcome, m: &mut Vec<ChatMessage>| {
-                    end_call(core, session_id, &call.id, o, m);
-                    edit_failed_in_turn |= matches!(name, "write_file" | "edit_file") && !o.ok;
+                let skip_bash = name == "bash" && edit_failed;
+                let mut finish = |o: &ToolOutcome, m: &mut Vec<ChatMessage>| {
+                    end_call(core, sid, &call.id, o, m);
+                    edit_failed |= matches!(name, "write_file" | "edit_file") && !o.ok;
                 };
                 if name.is_empty() {
-                    let msg = "tool call has an empty function name; use a known tool name from the schema";
-                    core.send_agent(
-                        session_id,
-                        AgentEvent::ToolStart {
-                            call_id: call.id.clone(),
-                            name: String::new(),
-                            args: Value::Null,
-                        },
-                    );
-                    finish(&tools::ToolOutcome::err(msg), guard.messages());
+                    send(AgentEvent::ToolStart { call_id: call.id.clone(), name: String::new(), args: Value::Null });
+                    finish(&ToolOutcome::err("tool call has an empty function name; use a known tool name from the schema"), guard.messages());
                     continue;
                 }
-                let parsed = if is_cut(call) {
-                    Err(None)
-                } else {
-                    serde_json::from_str::<Value>(&call.function.arguments).map_err(Some)
-                };
+                let parsed = if is_cut(call) { Err(None) } else { serde_json::from_str::<Value>(&call.function.arguments).map_err(Some) };
                 let args: Value = match parsed {
                     Ok(v) => v,
                     Err(e) => {
-                        // The transcript can hold this call with `{}`, so the reply is the model's only view of what it sent.
-                        let sent = crate::notes::malformed_args_snippet(
-                            &call.function.arguments,
-                            e.as_ref(),
-                        );
-                        let cause = match e {
-                            None => crate::notes::cut_off_call_error(limit, call_room),
-                            Some(e) => format!(
-                                "invalid JSON in tool arguments: {e}. The call did not run."
-                            ),
-                        };
-                        let msg = format!("{cause} Arguments sent: {sent}");
-                        core.send_agent(
-                            session_id,
-                            AgentEvent::ToolStart {
-                                call_id: call.id.clone(),
-                                name: name.into(),
-                                args: Value::Null,
-                            },
-                        );
-                        finish(&tools::ToolOutcome::err(msg), guard.messages());
+                        let sent = notes::malformed_args_snippet(&call.function.arguments, e.as_ref());
+                        let cause = e.map_or_else(|| notes::cut_off_call_error(limit, call_room), |e| format!("invalid JSON in tool arguments: {e}. The call did not run."));
+                        send(AgentEvent::ToolStart { call_id: call.id.clone(), name: name.into(), args: Value::Null });
+                        finish(&ToolOutcome::err(format!("{cause} Arguments sent: {sent}")), guard.messages());
                         continue;
                     }
                 };
-
-                core.send_agent(
-                    session_id,
-                    AgentEvent::ToolStart {
-                        call_id: call.id.clone(),
-                        name: name.into(),
-                        args: args.clone(),
-                    },
-                );
-                if skip_bash {
-                    finish(
-                        &tools::ToolOutcome::err(crate::notes::EDIT_FAIL_SKIP_BASH),
-                        guard.messages(),
-                    );
+                send(AgentEvent::ToolStart { call_id: call.id.clone(), name: name.into(), args: args.clone() });
+                if let Some(msg) = skip_bash.then_some(notes::EDIT_FAIL_SKIP_BASH).or_else(|| closing.bash_loop_block(name, &args)) {
+                    finish(&ToolOutcome::err(msg), guard.messages());
                     continue;
                 }
-                if let Some(msg) = closing.bash_loop_block(name, &args) {
-                    finish(&tools::ToolOutcome::err(msg), guard.messages());
-                    continue;
-                }
-
-                // Order: hooks pre → permissions → approval_mode → execute.
-                // Denies never prompt the user.
-                // Refuse an admission interrupted by a mode selection. Never
-                // replay completed hooks, which can have side effects.
-                let mode = policy_mode;
-                let mut pre = tools::pre_tool_use_checked(
-                    &hooks,
-                    session_id,
-                    name,
-                    &args,
-                    project_root,
-                    &cancelled,
-                )
-                .await;
-                refresh_approval_policy_canonical(
-                    core,
-                    session_id,
-                    project_root,
-                    &canonical_root,
-                    &mut policy_mode,
-                    &mut hooks,
-                    &mut permissions,
-                    guard.messages(),
-                )
-                .await;
-                if mode != policy_mode && !matches!(pre, PreToolResult::Cancelled) {
-                    pre = PreToolResult::Block {
-                        reason: POLICY_CHANGED_DURING_HOOK.into(),
-                    };
+                let pre_mode = mode;
+                let mut pre = tools::pre_tool_use_checked(&hooks, sid, name, &args, root, &cancelled).await;
+                refresh_approval_policy_canonical(core, sid, root, &canon, &mut mode, &mut hooks, &mut perms, guard.messages()).await;
+                if pre_mode != mode && !matches!(pre, PreToolResult::Cancelled) {
+                    pre = PreToolResult::Block { reason: POLICY_CHANGED_DURING_HOOK.into() };
                 }
                 match pre {
-                    PreToolResult::Block { reason } => {
-                        finish(&tools::ToolOutcome::err(reason), guard.messages());
-                        continue;
-                    }
-                    PreToolResult::Cancelled => {
-                        // Close the emitted `ToolStart` on cancel so frontend/stdio never hang on a dangling call.
-                        end_cancelled(core, session_id, &call.id, guard.messages());
-                        stop_reason = "cancelled".into();
-                        break 'turns;
-                    }
+                    PreToolResult::Block { reason } => { finish(&ToolOutcome::err(reason), guard.messages()); continue; }
+                    PreToolResult::Cancelled => { end_cancelled(core, sid, &call.id, guard.messages()); stop_reason = "cancelled".into(); break 'turns; }
                     PreToolResult::Allow => {}
                 }
-
-                let perm = tools::evaluate_permissions(&permissions, name, &args);
-                if let PermissionDecision::Deny { reason } = &perm {
-                    finish(&tools::ToolOutcome::err(reason.clone()), guard.messages());
-                    continue;
-                }
-
-                // Read live so selecting auto on an approval card takes effect
-                // for the rest of this turn, not just the next one.
-                let approval_mode = core.approval_mode_canonical(&canonical_root);
-                let force_allow = matches!(perm, PermissionDecision::Allow);
-                let force_ask = matches!(perm, PermissionDecision::Ask);
-                let (mut executed, mut pre_bash, mut bash_elapsed) = (false, None, Duration::ZERO);
-                let (mut outcome, turn_cancelled) = if registry.is_mutating(name)
-                    && approval_mode == ApprovalMode::Readonly
-                {
-                    (tools::ToolOutcome::err("This session is read-only; mutating tools are disabled. Explain what you would do instead."), false)
-                } else if approval_mode == ApprovalMode::Readonly && force_ask {
-                    (
-                        tools::ToolOutcome::err(
-                            "This session is read-only; calls requiring approval are disabled.",
-                        ),
-                        false,
-                    )
-                } else if approval_mode == ApprovalMode::Ask
-                    && !force_allow
-                    && (force_ask || registry.is_mutating(name))
-                {
+                let perm = tools::evaluate_permissions(&perms, name, &args);
+                if let PermissionDecision::Deny { reason } = &perm { finish(&ToolOutcome::err(reason.clone()), guard.messages()); continue; }
+                let am = core.approval_mode_canonical(&canon);
+                let (force_allow, force_ask) = (matches!(perm, PermissionDecision::Allow), matches!(perm, PermissionDecision::Ask));
+                let refused = if am == ApprovalMode::Readonly && registry.is_mutating(name) {
+                    Some(("This session is read-only; mutating tools are disabled. Explain what you would do instead.", false))
+                } else if am == ApprovalMode::Readonly && force_ask {
+                    Some(("This session is read-only; calls requiring approval are disabled.", false))
+                } else if am == ApprovalMode::Ask && !force_allow && (force_ask || registry.is_mutating(name)) {
                     let env = match registry.get(name).map(|s| &s.kind) {
                         Some(crate::registry::ToolKind::External(ext)) => ext.env.clone(),
                         _ => Vec::new(),
                     };
-                    let answer =
-                        request_approval(core, session_id, name, &args, env, &cancelled).await;
-                    // A card can wait for minutes. Read the store back so
-                    // readonly saved in another frontend meanwhile refuses
-                    // the action, as readonly selected here does.
+                    let ans = request_approval(core, sid, name, &args, env, &cancelled).await;
                     core.refresh_saved_approval_modes();
-                    match answer {
-                        ApprovalOutcome::Approved if core.approval_mode_canonical(&canonical_root) == ApprovalMode::Readonly => {
-                            (tools::ToolOutcome::err("This session is now read-only; the pending action was not executed."), false)
-                        }
-                        ApprovalOutcome::Approved => {
-                            executed = true;
-                            pre_bash = closing.before_bash(name, &args);
-                            let t0 = std::time::Instant::now();
-                            let outcome = read_cache
-                                .run(&registry, name, &args, core, caps, &cancelled)
-                                .await;
-                            bash_elapsed = t0.elapsed();
-                            (outcome, false)
-                        }
-                        ApprovalOutcome::Declined => (tools::ToolOutcome::err(DECLINED_MESSAGE), false),
-                        ApprovalOutcome::TimedOut => (tools::ToolOutcome::err(APPROVAL_TIMEOUT_MESSAGE), false),
-                        ApprovalOutcome::Cancelled => (tools::ToolOutcome::err(USER_CANCELLED), true),
+                    match ans {
+                        ApprovalOutcome::Approved if core.approval_mode_canonical(&canon) == ApprovalMode::Readonly => Some(("This session is now read-only; the pending action was not executed.", false)),
+                        ApprovalOutcome::Approved => None,
+                        ApprovalOutcome::Declined => Some((DECLINED_MESSAGE, false)),
+                        ApprovalOutcome::TimedOut => Some((APPROVAL_TIMEOUT_MESSAGE, false)),
+                        ApprovalOutcome::Cancelled => Some((USER_CANCELLED, true)),
                     }
                 } else {
-                    executed = true;
-                    pre_bash = closing.before_bash(name, &args);
-                    let t0 = std::time::Instant::now();
-                    let out = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
-                    bash_elapsed = t0.elapsed();
-                    (out, false)
+                    None
                 };
-
-                if turn_cancelled {
-                    end_cancelled(core, session_id, &call.id, guard.messages());
+                if let Some((_, true)) = refused {
+                    end_cancelled(core, sid, &call.id, guard.messages());
                     stop_reason = "cancelled".into();
                     break 'turns;
                 }
-
+                let (mut outcome, executed, pre_bash, bash_elapsed) = match refused {
+                    Some((msg, _)) => (ToolOutcome::err(msg), false, None, Duration::ZERO),
+                    None => {
+                        let pre_bash = closing.before_bash(name, &args);
+                        let t0 = std::time::Instant::now();
+                        let out = read_cache.run(&registry, name, &args, core, caps, &cancelled).await;
+                        (out, true, pre_bash, t0.elapsed())
+                    }
+                };
                 if executed {
                     read_cache.observe(name, &args, &mut outcome, registry.is_mutating(name));
-                    let failures = tools::post_tool_use_checked(
-                        &hooks,
-                        session_id,
-                        name,
-                        &args,
-                        project_root,
-                        &outcome,
-                        &cancelled,
-                    )
-                    .await;
-                    report_hook_failures(core, session_id, failures);
+                    let fs = tools::post_tool_use_checked(&hooks, sid, name, &args, root, &outcome, &cancelled).await;
+                    report_hook_failures(core, sid, fs);
                 }
-
                 finish(&outcome, guard.messages());
-                let mutated =
-                    closing.record(name, &args, executed, outcome.ok, &outcome.output, pre_bash);
-                if executed && name == "bash" && !mutated {
-                    closing.observe_bash_time(bash_elapsed, &outcome.output);
-                }
+                let mutated = closing.record(name, &args, executed, outcome.ok, &outcome.output, pre_bash);
                 if executed {
-                    count_usage(
-                        &turn_usage,
-                        &registry,
-                        project_root,
-                        name,
-                        &args,
-                        outcome.ok,
-                    );
-                    // A command that ran after a file change, whatever its exit, sets a paced budget.
+                    if name == "bash" && !mutated { closing.observe_bash_time(bash_elapsed, &outcome.output); }
+                    count_usage(&turn_usage, &registry, root, name, &args, outcome.ok);
                     ran |= edited && tools::ran_shell_command(name, &args);
                     edited |= mutated;
-                }
-                if executed && registry.is_mutating(name) {
-                    // Any executed mutating call (including a failed bash write) may have touched extensions or policy files.
-                    extensions_touched = true;
-                    // Reload per serial mutating call so later calls in the same response see new rules; snapshots only narrow within a turn.
-                    let current = Permissions::discover_for_mode(
-                        project_root,
-                        &core.data_dir,
-                        core.approval_mode_canonical(&canonical_root),
-                    );
-                    let inert: Vec<String> = current.notices().to_vec();
-                    // Malformed permissions.toml fails closed for the rest of the turn; report it once on the writing call.
-                    let fail_closed_now = current.fail_closed_reason().map(str::to_string);
-                    permissions.reload(current);
-                    narrate_permissions_reload(
-                        core,
-                        session_id,
-                        project_root,
-                        &permissions,
-                        fail_closed_now,
-                        inert,
-                        guard.messages(),
-                    )
-                    .await;
-                    changes.after_mutation(
-                        core,
-                        session_id,
-                        project_root,
-                        &canonical_root,
-                        guard.messages(),
-                    );
+                    if registry.is_mutating(name) {
+                        ext_touched = true;
+                        let cur = Permissions::discover_for_mode(root, &core.data_dir, core.approval_mode_canonical(&canon));
+                        let (inert, fc) = (cur.notices().to_vec(), cur.fail_closed_reason().map(str::to_string));
+                        perms.reload(cur);
+                        narrate_permissions_reload(core, sid, root, &perms, fc, inert, guard.messages()).await;
+                        changes.after_mutation(core, sid, root, &canon, guard.messages());
+                    }
                 }
             }
         }
-
         if closing.end_round(batch_executed) {
             closing.observe_round(&tool_calls);
-            if let Some(hint) = closing.take_loop_hint() {
-                append_and_emit_note(core, session_id, guard.messages(), &hint);
-            }
+            if let Some(hint) = closing.take_loop_hint() { append_and_emit_note(core, sid, guard.messages(), &hint); }
             epoch.observe_round(guard.messages(), factor, &estimate);
         }
-        let paced = settings
-            .request_budget_cycles
-            .filter(|&cycles| cycles > 0.0 && settings.request_budget.is_none() && ran);
-        if let Some(text) = crate::notes::round_budget_note(
-            &mut request_budget,
-            paced,
-            iteration + 1,
-            &mut budget_noted,
-        ) {
-            append_and_emit_note(core, session_id, guard.messages(), &text);
+        let paced = settings.request_budget_cycles.filter(|&c| c > 0.0 && settings.request_budget.is_none() && ran);
+        if let Some(text) = notes::round_budget_note(&mut req_budget, paced, iter + 1, &mut budget_noted) {
+            append_and_emit_note(core, sid, guard.messages(), &text);
         }
-
-        // Mid-turn refreeze: activate newly written extensions before the next iteration (hooks stay per-turn).
-        let refrozen = extensions_touched
-            && refreeze_between_iterations(
-                core,
-                session_id,
-                project_root,
-                &mut registry,
-                &mut note,
-                guard.messages(),
-            )
-            .await;
-        let memory_written = turn_usage.lock().unwrap_or_else(|e| e.into_inner()).memory
-            [memory_seen..]
-            .iter()
-            .any(|(_, kind)| kind == "write");
-        if !refrozen && memory_written {
-            // A memory write changes no extension byte, so no refreeze ran,
-            // and the note, the harness's account of what changed, must not
-            // go on presenting the line it replaced.
-            refresh_note_after_memory_write(core, session_id, project_root, &registry, &mut note)
-                .await;
-        }
-        narrate_approval_policy(core, session_id, policy_mode, guard.messages(), sent_len).await;
+        let refrozen = ext_touched && refreeze_between_iterations(core, sid, root, &mut registry, &mut note, guard.messages()).await;
+        let mem_written = turn_usage.lock().unwrap_or_else(|e| e.into_inner()).memory[mem_seen..].iter().any(|(_, k)| k == "write");
+        if !refrozen && mem_written { refresh_note_after_memory_write(core, sid, root, &registry, &mut note).await; }
+        narrate_approval_policy(core, sid, mode, guard.messages(), sent_len).await;
         store_note(guard.messages(), note.as_deref());
-        save_messages(core, session_id, guard.messages(), false).await;
+        save_messages(core, sid, guard.messages(), false).await;
         if capped && spent && !result.calls_complete && cs.stalled >= MAX_CUT_CONTINUATIONS {
             stop_reason = "length".into();
             break 'turns;
         }
     }
-
-    // A turn can end with the last assistant's tool_calls persisted but never
-    // answered: cancel mid-turn (siblings after an approval cancel, or cancel
-    // before tools ran), or a truncated response whose calls were refused.
-    // Stub the orphans so resume templates stay well-formed.
-    let unanswered_note = if stop_reason == "cancelled" || cancelled.is_cancelled() {
+    let unanswered = if stop_reason == "cancelled" || cancelled.is_cancelled() {
         Some(USER_CANCELLED)
     } else if stop_reason == TRUNCATED {
         Some("The provider stream ended before this call could run; it was not executed.")
     } else {
         None
     };
-    let stubs = unanswered_note
-        .map(|note| complete_pending_tool_replies(guard.messages(), note))
-        .unwrap_or_default();
-    // Stub orphan tool_calls at the tail (appending if at tail, rewriting if earlier).
-    let tail = guard.messages().len() - stubs.len();
-    let rewrite = stubs.iter().any(|&at| at < tail);
-
-    // The turn's end is recorded in the index write that dates the session
-    // anyway, and only once the transcript it counts is on disk: a turn
-    // whose closing save failed is counted with the next one that lands.
-    if save_messages(core, session_id, guard.messages(), rewrite).await {
-        sessions::end_turn(core, session_id, guard.messages());
-    } else {
-        sessions::touch(core, session_id);
-    }
-    // Restore in-memory transcript under the async lock (Drop is try_lock only).
+    let stubs = unanswered.map(|n| complete_pending_tool_replies(guard.messages(), n)).unwrap_or_default();
+    let rewrite = stubs.iter().any(|&at| at < guard.messages().len() - stubs.len());
+    if save_messages(core, sid, guard.messages(), rewrite).await { sessions::end_turn(core, sid, guard.messages()); }
+    else { sessions::touch(core, sid); }
     guard.commit().await;
     {
         let delta = std::mem::take(&mut *turn_usage.lock().unwrap_or_else(|e| e.into_inner()));
-        let _ = crate::sessions::record_extension_usage(&core.data_dir, project_root, &delta.usage);
-        crate::memory::record_accesses(project_root, &delta.memory);
+        let _ = sessions::record_extension_usage(&core.data_dir, root, &delta.usage);
+        crate::memory::record_accesses(root, &delta.memory);
     }
-    // Every exit that did not already consult fires here, exactly once, with
-    // the reason the turn is actually ending on. A refusal at this point has
-    // nothing left to spend on doing what it asks, so it is reported and the
-    // turn ends anyway.
-    if !turn_end_fired {
-        end_turn_hooks(
-            core,
-            session_id,
-            &hooks,
-            project_root,
-            &stop_reason,
-            &honored,
-        )
-        .await;
-    }
+    if !turn_end_fired { end_turn_hooks(core, sid, &hooks, root, &stop_reason, &honored).await; }
     stop_reason
 }
-
-/// Run non-blockable `turn_end` hooks and report any hook failures.
-async fn end_turn_hooks(
-    core: &Arc<Core>,
-    session_id: &str,
-    hooks: &Hooks,
-    root: &Path,
-    stop_reason: &str,
-    refused: &[String],
-) {
-    let attempt = crate::hooks::TurnEndAttempt {
-        refused,
-        blockable: false,
-    };
-    report_hook_failures(
-        core,
-        session_id,
-        hooks
-            .turn_end(session_id, root, stop_reason, attempt, None)
-            .await
-            .failures,
-    );
+async fn end_turn_hooks(core: &Arc<Core>, sid: &str, hooks: &Hooks, root: &Path, stop_reason: &str, refused: &[String]) {
+    let attempt = TurnEndAttempt { refused, blockable: false };
+    report_hook_failures(core, sid, hooks.turn_end(sid, root, stop_reason, attempt, None).await.failures);
 }
-
-const DECLINED_MESSAGE: &str =
-    "The user declined this action. Ask them how to proceed instead of retrying.";
-
 async fn request_approval(
-    core: &Arc<Core>,
-    session_id: &str,
-    name: &str,
-    args: &Value,
-    env: Vec<String>,
-    cancelled: &Arc<CancelToken>,
+    core: &Arc<Core>, sid: &str, name: &str, args: &Value, env: Vec<String>, cancelled: &Arc<CancelToken>,
 ) -> ApprovalOutcome {
     let approval_id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel::<bool>();
-    core.approvals
-        .lock()
-        .unwrap()
-        .insert(approval_id.clone(), tx);
-    let summary = crate::registry::summarize_call(name, args);
-    let detail = approval_detail(args);
-    core.send_agent(
-        session_id,
-        AgentEvent::ApprovalRequest {
-            approval_id: approval_id.clone(),
-            name: name.to_string(),
-            summary,
-            detail,
-            reason: "gate".to_string(),
-            source_path: String::new(),
-            source_sha: String::new(),
-            env,
-        },
-    );
-
+    core.approvals.lock().unwrap().insert(approval_id.clone(), tx);
+    core.send_agent(sid, AgentEvent::ApprovalRequest {
+        approval_id: approval_id.clone(), name: name.into(), summary: crate::registry::summarize_call(name, args),
+        detail: approval_detail(args), reason: "gate".into(), source_path: String::new(), source_sha: String::new(), env,
+    });
     let outcome = tokio::select! {
-        r = rx => match r {
-            Ok(true) => ApprovalOutcome::Approved,
-            Ok(false) => ApprovalOutcome::Declined,
-            Err(_) => ApprovalOutcome::Declined,
-        },
+        r = rx => if matches!(r, Ok(true)) { ApprovalOutcome::Approved } else { ApprovalOutcome::Declined },
         _ = cancelled.cancelled() => ApprovalOutcome::Cancelled,
         _ = tokio::time::sleep(APPROVAL_TIMEOUT) => ApprovalOutcome::TimedOut,
     };
-
     core.approvals.lock().unwrap().remove(&approval_id);
-    let outcome_label = match outcome {
+    let label = match outcome {
         ApprovalOutcome::Approved => "approved",
         ApprovalOutcome::Declined => "declined",
         ApprovalOutcome::TimedOut => "timed_out",
         ApprovalOutcome::Cancelled => "cancelled",
     };
-    core.send_agent(
-        session_id,
-        AgentEvent::ApprovalSettled {
-            approval_id,
-            outcome: outcome_label.into(),
-        },
-    );
+    core.send_agent(sid, AgentEvent::ApprovalSettled { approval_id, outcome: label.into() });
     outcome
 }
-
-/// Compact args preview for the approval card (paths, command head, etc.).
 fn approval_detail(args: &Value) -> String {
     if let Some(obj) = args.as_object() {
-        let mut parts = Vec::new();
-        for &key in tools::APPROVAL_DETAIL_KEYS {
-            if let Some(v) = obj.get(key) {
-                let s = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let one = s.replace(['\n', '\r'], " ");
-                let clipped: String = one.chars().take(120).collect();
-                if !clipped.is_empty() {
-                    parts.push(format!("{key}={clipped}"));
-                }
-            }
-        }
-        if !parts.is_empty() {
-            return parts.join(" · ");
-        }
+        let parts: Vec<String> = tools::APPROVAL_DETAIL_KEYS.iter().filter_map(|&k| {
+            let v = obj.get(k)?;
+            let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            let clipped: String = s.replace(['\n', '\r'], " ").chars().take(120).collect();
+            (!clipped.is_empty()).then(|| format!("{k}={clipped}"))
+        }).collect();
+        if !parts.is_empty() { return parts.join(" · "); }
     }
     let raw = args.to_string();
-    if raw == "null" || raw == "{}" {
-        String::new()
-    } else {
-        raw.chars().take(160).collect()
-    }
+    if matches!(raw.as_str(), "null" | "{}") { String::new() } else { raw.chars().take(160).collect() }
 }
-
 #[cfg(test)]
 #[path = "reply_limit_tests.rs"]
 mod reply_limit_tests;

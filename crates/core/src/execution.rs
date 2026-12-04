@@ -1,27 +1,43 @@
-//! Native child-process supervision shared by agent-dispatched commands.
-
 use std::{
-    ffi::OsString,
-    io,
+    collections::VecDeque,
+    ffi::{OsStr, OsString},
+    fs, io,
     path::{Path, PathBuf},
-    process::ExitStatus,
-    sync::{atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering}, Arc, Mutex},
-    time::Duration,
+    process::{ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
+    time::{Duration, SystemTime},
 };
-use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::{Child, Command}};
+use tokio::{
+    fs as tfs,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+    time::{sleep, timeout, Instant},
+};
 use crate::state::CancelToken;
 use crate::types::{AgentEvent, AgentEventEnvelope};
-
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const TERMINATION_GRACE: Duration = Duration::from_millis(250);
+const EXIT_SPAWN_WAIT: Duration = TERMINATION_GRACE;
 pub const LEFT_BEHIND_GRACE: Duration = Duration::from_millis(50);
 const GROUP_EXIT_POLL: Duration = Duration::from_millis(2);
 const LEFT_RUNNING_AFTER: Duration = Duration::from_millis(50);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 const DETACHED_DRAIN_GRACE: Duration = Duration::from_millis(150);
-pub const CANCEL_SETTLE: Duration = TERMINATION_GRACE.saturating_mul(4).saturating_add(OUTPUT_DRAIN_GRACE);
+pub const CANCEL_SETTLE: Duration =
+    TERMINATION_GRACE.saturating_mul(4).saturating_add(OUTPUT_DRAIN_GRACE);
 const SPILL_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
+const REDRAW_LINE_BYTES: usize = 8 * 1024;
+const SPAM_CHUNK_BYTES: usize = 1024;
+const SPAM_WINDOW_CHUNKS: usize = 32;
+const SPAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const SPAM_MIN_ELAPSED_SECS: u64 = 15;
+const SPAM_GAP_RESET_SECS: u64 = 5;
+const RECORD_CUT_BYTES: u64 = 4096;
+const RECORD_CLOSE_WAIT: Duration = Duration::from_millis(100);
+pub const LIFELINE_FLAG: &str = "--lifeline";
 pub(crate) fn timeout_secs(secs: u64) -> Duration {
     #[cfg(not(test))]
     let second = Duration::from_secs(1);
@@ -29,31 +45,27 @@ pub(crate) fn timeout_secs(secs: u64) -> Duration {
     let second = TEST_SECOND.with(std::cell::Cell::get);
     second.saturating_mul(u32::try_from(secs).unwrap_or(u32::MAX))
 }
-
 #[cfg(test)]
 thread_local! {
     static TEST_SECOND: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_secs(1)) };
 }
-
 #[cfg(test)]
-pub(crate) const TRIAL_SECONDS: [Duration; 4] =
-    [Duration::from_millis(10), Duration::from_millis(50), Duration::from_millis(250), Duration::from_secs(1)];
-
+pub(crate) const TRIAL_SECONDS: [Duration; 4] = [
+    Duration::from_millis(10),
+    Duration::from_millis(50),
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+];
 #[cfg(test)]
 pub(crate) fn short_seconds(second: Duration) -> ShortSeconds {
     ShortSeconds(TEST_SECOND.with(|cell| cell.replace(second)))
 }
-
 #[cfg(test)]
 pub(crate) struct ShortSeconds(Duration);
-
 #[cfg(test)]
 impl Drop for ShortSeconds {
-    fn drop(&mut self) {
-        TEST_SECOND.with(|cell| cell.set(self.0));
-    }
+    fn drop(&mut self) { TEST_SECOND.with(|cell| cell.set(self.0)); }
 }
-
 pub(crate) struct ProcessRequest {
     pub program: OsString,
     pub args: Vec<OsString>,
@@ -62,18 +74,11 @@ pub(crate) struct ProcessRequest {
     pub timeout: Duration,
     pub idle_watch: IdleWatch,
     pub capture: CaptureSpec,
-    /// `None` = full host env with `GIT_TERMINAL_PROMPT=0`; `Some(names)` = baseline + named vars.
     pub env_allowlist: Option<Vec<String>>,
-    /// Prepend self-link dir to `PATH` (agent shell only; never hooks/tools).
     pub self_link: bool,
     pub env: Vec<(OsString, OsString)>,
 }
-
-pub(crate) enum StdinMode {
-    Null,
-    Bytes(Vec<u8>),
-}
-
+pub(crate) enum StdinMode { Null, Bytes(Vec<u8>) }
 impl StdinMode {
     pub(crate) fn json_line(value: &serde_json::Value) -> Self {
         let mut bytes = value.to_string().into_bytes();
@@ -81,7 +86,6 @@ impl StdinMode {
         Self::Bytes(bytes)
     }
 }
-
 #[derive(Clone, Default)]
 pub(crate) struct CaptureSpec {
     pub head_bytes: usize,
@@ -90,28 +94,15 @@ pub(crate) struct CaptureSpec {
     pub spill_bytes_per_stream: usize,
     pub redraws: bool,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IdleWatch {
-    Off,
-    AfterIdle(Duration),
-    AfterMemoryKill,
-    AfterMemoryKillOrIdle(Duration),
-}
-
+pub enum IdleWatch { Off, AfterIdle(Duration), AfterMemoryKill, AfterMemoryKillOrIdle(Duration) }
 pub(crate) enum Termination {
     Exited(ExitStatus),
     Cancelled,
     TimedOut,
     Stuck { idle: Duration, running: Vec<String>, after_memory_kill: bool },
 }
-
-pub(crate) struct CapturedStream {
-    pub total_bytes: u64,
-    pub head: Vec<u8>,
-    pub tail: Vec<u8>,
-}
-
+pub(crate) struct CapturedStream { pub total_bytes: u64, pub head: Vec<u8>, pub tail: Vec<u8> }
 impl CapturedStream {
     pub(crate) fn rendered_bytes(&self) -> Vec<u8> {
         let total = usize::try_from(self.total_bytes).unwrap_or(usize::MAX);
@@ -119,19 +110,13 @@ impl CapturedStream {
         if total <= retained {
             if total <= self.head.len() { return self.head[..total].to_vec(); }
             if total <= self.tail.len() { return self.tail[self.tail.len() - total..].to_vec(); }
-            let mut rendered = self.head.clone();
-            rendered.extend_from_slice(&self.tail[retained - total..]);
-            return rendered;
+            return [self.head.as_slice(), &self.tail[retained - total..]].concat();
         }
         if self.head.is_empty() { return self.tail.clone(); }
         if self.tail.is_empty() { return self.head.clone(); }
-        let mut rendered = self.head.clone();
-        rendered.extend_from_slice(b"\n[openmax: output truncated]\n");
-        rendered.extend_from_slice(&self.tail);
-        rendered
+        [self.head.as_slice(), b"\n[openmax: output truncated]\n", self.tail.as_slice()].concat()
     }
 }
-
 pub(crate) struct ProcessOutput {
     pub termination: Termination,
     pub stdout: CapturedStream,
@@ -146,16 +131,10 @@ pub(crate) struct ProcessOutput {
     pub had_output: bool,
     pub spam_loop: Option<(u64, String)>,
 }
-
 #[derive(Debug, Default)]
 pub(crate) struct LeftRunning { pub stopped: Vec<String>, pub detached: Vec<String> }
-
 #[derive(Debug)]
-pub(crate) enum ProcessError {
-    Spawn(io::Error),
-    Wait(io::Error),
-}
-
+pub(crate) enum ProcessError { Spawn(io::Error), Wait(io::Error) }
 impl std::fmt::Display for ProcessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -164,124 +143,119 @@ impl std::fmt::Display for ProcessError {
         }
     }
 }
-
 impl std::error::Error for ProcessError {}
-
 struct StreamCapture {
     stream: CapturedStream,
     redraws: Option<(Redraws, Vec<u8>)>,
     prefix: Vec<u8>,
     spill_path: Option<PathBuf>,
-    spill_file: Option<tokio::fs::File>,
-    written_to_spill: usize,
-    omitted_from_spill: u64,
+    spill_file: Option<tfs::File>,
+    written: usize,
+    omitted: u64,
     spill_disabled: bool,
     capture: CaptureSpec,
-    stream_name: &'static str,
+    name: &'static str,
 }
-
 impl StreamCapture {
-    fn new(capture: CaptureSpec, stream_name: &'static str) -> Self {
+    fn new(capture: CaptureSpec, name: &'static str) -> Self {
+        let head = Vec::with_capacity(capture.head_bytes);
+        let tail = Vec::with_capacity(capture.tail_bytes);
+        let prefix = Vec::with_capacity(capture.head_bytes.max(capture.tail_bytes));
         Self {
-            stream: CapturedStream { total_bytes: 0, head: Vec::with_capacity(capture.head_bytes), tail: Vec::with_capacity(capture.tail_bytes) },
+            stream: CapturedStream { total_bytes: 0, head, tail },
             redraws: capture.redraws.then(Default::default),
-            prefix: Vec::with_capacity(capture.head_bytes.max(capture.tail_bytes)),
-            spill_path: None, spill_file: None, written_to_spill: 0, omitted_from_spill: 0, spill_disabled: false,
-            capture, stream_name,
+            prefix,
+            spill_path: None,
+            spill_file: None,
+            written: 0,
+            omitted: 0,
+            spill_disabled: false,
+            capture,
+            name,
         }
     }
-
-    fn threshold(&self) -> usize {
-        self.capture.head_bytes.saturating_add(self.capture.tail_bytes)
-    }
-
     async fn push(&mut self, chunk: &[u8]) {
-        let Some((mut redraws, mut shown)) = self.redraws.take() else { return self.keep(chunk).await };
+        let Some((mut r, mut shown)) = self.redraws.take() else { return self.keep(chunk).await };
         shown.clear();
-        redraws.push(chunk, &mut shown);
+        r.push(chunk, &mut shown);
         self.keep(&shown).await;
-        self.redraws = Some((redraws, shown));
+        self.redraws = Some((r, shown));
     }
-
     async fn keep(&mut self, chunk: &[u8]) {
         self.stream.total_bytes = self.stream.total_bytes.saturating_add(chunk.len() as u64);
         let head_rem = self.capture.head_bytes.saturating_sub(self.stream.head.len());
         self.stream.head.extend_from_slice(&chunk[..chunk.len().min(head_rem)]);
-        push_tail(&mut self.stream.tail, self.capture.tail_bytes, chunk);
-        if self.spill_file.is_none() {
-            let avail = self.threshold().saturating_sub(self.prefix.len());
-            self.prefix.extend_from_slice(&chunk[..chunk.len().min(avail)]);
-            if self.stream.total_bytes <= self.threshold() as u64 { return; }
-            self.start_spill().await;
-        }
-        let already = self.prefix.len().saturating_sub(self.stream.total_bytes.saturating_sub(chunk.len() as u64) as usize);
-        if already < chunk.len() { self.write_spill(&chunk[already..]).await; }
-    }
-
-    async fn start_spill(&mut self) {
-        if self.spill_disabled { return; }
-        let Some(dir) = self.capture.spill_dir.as_ref() else { self.spill_disabled = true; return; };
-        if tokio::fs::create_dir_all(dir).await.is_err() { self.spill_disabled = true; return; }
-        let path = dir.join(format!(".openmax-{}-{}.tmp", self.stream_name, uuid::Uuid::new_v4()));
-        let Ok(mut file) = tokio::fs::File::create(&path).await else { self.spill_disabled = true; return; };
-        let prefix = self.prefix.clone();
-        if self.write_spill_to(&mut file, &prefix).await.is_err() {
-            let _ = tokio::fs::remove_file(&path).await;
-            self.spill_disabled = true;
-            return;
-        }
-        (self.spill_path, self.spill_file) = (Some(path), Some(file));
-    }
-
-    async fn write_spill(&mut self, bytes: &[u8]) {
-        if let Some(mut file) = self.spill_file.take() {
-            if self.write_spill_to(&mut file, bytes).await.is_ok() {
-                self.spill_file = Some(file);
+        let lim = self.capture.tail_bytes;
+        if lim > 0 {
+            if chunk.len() >= lim {
+                self.stream.tail.clear();
+                self.stream.tail.extend_from_slice(&chunk[chunk.len() - lim..]);
             } else {
-                if let Some(path) = self.spill_path.take() { let _ = tokio::fs::remove_file(path).await; }
+                let over = self.stream.tail.len().saturating_add(chunk.len()).saturating_sub(lim);
+                if over > 0 { self.stream.tail.drain(..over); }
+                self.stream.tail.extend_from_slice(chunk);
+            }
+        }
+        let thresh = self.capture.head_bytes.saturating_add(lim);
+        if self.spill_file.is_none() {
+            let avail = thresh.saturating_sub(self.prefix.len());
+            self.prefix.extend_from_slice(&chunk[..chunk.len().min(avail)]);
+            if self.stream.total_bytes <= thresh as u64 { return; }
+        }
+        let prev = self.stream.total_bytes.saturating_sub(chunk.len() as u64) as usize;
+        let already = self.prefix.len().saturating_sub(prev);
+        self.spill(if already < chunk.len() { &chunk[already..] } else { &[] }).await;
+    }
+    async fn spill(&mut self, tail: &[u8]) {
+        if self.spill_disabled { return; }
+        let cap = self.capture.spill_bytes_per_stream;
+        if self.spill_file.is_none() {
+            let Some(dir) = self.capture.spill_dir.as_ref() else { self.spill_disabled = true; return; };
+            let path = dir.join(format!(".openmax-{}-{}.tmp", self.name, uuid::Uuid::new_v4()));
+            let opened = match tfs::create_dir_all(dir).await {
+                Ok(()) => tfs::File::create(&path).await.ok(),
+                Err(_) => None,
+            };
+            let Some(mut file) = opened else { self.spill_disabled = true; return; };
+            if write_spill_bytes(&mut file, &self.prefix, cap, &mut self.written, &mut self.omitted).await.is_err() {
+                let _ = tfs::remove_file(&path).await;
+                self.spill_disabled = true;
+                return;
+            }
+            (self.spill_path, self.spill_file) = (Some(path), Some(file));
+        }
+        if let Some(file) = self.spill_file.as_mut().filter(|_| !tail.is_empty()) {
+            if write_spill_bytes(file, tail, cap, &mut self.written, &mut self.omitted).await.is_err() {
+                self.spill_file = None;
+                if let Some(p) = self.spill_path.take() { let _ = tfs::remove_file(p).await; }
                 self.spill_disabled = true;
             }
         }
     }
-
-    async fn write_spill_to(&mut self, file: &mut tokio::fs::File, bytes: &[u8]) -> io::Result<()> {
-        let kept = bytes.len().min(self.capture.spill_bytes_per_stream.saturating_sub(self.written_to_spill));
-        if kept > 0 {
-            file.write_all(&bytes[..kept]).await?;
-            self.written_to_spill += kept;
-        }
-        self.omitted_from_spill = self.omitted_from_spill.saturating_add(bytes.len().saturating_sub(kept) as u64);
-        Ok(())
-    }
-
     async fn finish(mut self) -> io::Result<FinishedStream> {
-        if let Some((redraws, _)) = self.redraws.take() { self.keep(&redraws.finish()).await; }
+        if let Some((r, _)) = self.redraws.take() { self.keep(&r.finish()).await; }
         if let Some(mut file) = self.spill_file.take() {
-            if self.omitted_from_spill > 0 {
-                let _ = file.write_all(format!("\n[openmax: {} bytes omitted from {} output log]\n", self.omitted_from_spill, self.stream_name).as_bytes()).await;
+            if self.omitted > 0 {
+                let note = format!("\n[openmax: {} bytes omitted from {} output log]\n", self.omitted, self.name);
+                let _ = file.write_all(note.as_bytes()).await;
             }
             let _ = file.flush().await;
         }
-        Ok(FinishedStream { stream: self.stream, spill_path: self.spill_path, omitted: self.omitted_from_spill > 0 })
+        Ok(FinishedStream { stream: self.stream, spill_path: self.spill_path, omitted: self.omitted > 0 })
     }
 }
-
-struct FinishedStream {
-    stream: CapturedStream,
-    spill_path: Option<PathBuf>,
-    omitted: bool,
+async fn write_spill_bytes(file: &mut tfs::File, bytes: &[u8], cap: usize, written: &mut usize, omitted: &mut u64) -> io::Result<()> {
+    let kept = bytes.len().min(cap.saturating_sub(*written));
+    if kept > 0 {
+        file.write_all(&bytes[..kept]).await?;
+        *written += kept;
+    }
+    *omitted = omitted.saturating_add(bytes.len().saturating_sub(kept) as u64);
+    Ok(())
 }
-
-const REDRAW_LINE_BYTES: usize = 8 * 1024;
-
-/// Collapse `\r`-redrawn progress frames to their final text while preserving `\r\n` and bounding held lines.
+struct FinishedStream { stream: CapturedStream, spill_path: Option<PathBuf>, omitted: bool }
 #[derive(Default)]
-struct Redraws {
-    line: Vec<u8>,
-    returned: bool,
-    passing: bool,
-}
-
+struct Redraws { line: Vec<u8>, returned: bool, passing: bool }
 impl Redraws {
     fn push(&mut self, mut rest: &[u8], out: &mut Vec<u8>) {
         if !self.returned && !rest.contains(&b'\r') {
@@ -294,10 +268,10 @@ impl Redraws {
             return self.text(rest, out);
         }
         let mut start = 0;
-        for (at, &byte) in rest.iter().enumerate() {
-            if byte != b'\r' && byte != b'\n' { continue; }
+        for (at, &b) in rest.iter().enumerate() {
+            if b != b'\r' && b != b'\n' { continue; }
             self.text(&rest[start..at], out);
-            if byte == b'\n' {
+            if b == b'\n' {
                 out.append(&mut self.line);
                 if std::mem::take(&mut self.returned) { out.push(b'\r'); }
                 out.push(b'\n');
@@ -309,7 +283,6 @@ impl Redraws {
         }
         self.text(&rest[start..], out);
     }
-
     fn text(&mut self, text: &[u8], out: &mut Vec<u8>) {
         if text.is_empty() { return; }
         if std::mem::take(&mut self.returned) {
@@ -324,114 +297,74 @@ impl Redraws {
             self.line.extend_from_slice(text);
         }
     }
-
     fn finish(self) -> Vec<u8> { self.line }
 }
-
-fn push_tail(tail: &mut Vec<u8>, limit: usize, bytes: &[u8]) {
-    if limit == 0 { return; }
-    if bytes.len() >= limit {
-        tail.clear();
-        tail.extend_from_slice(&bytes[bytes.len() - limit..]);
-        return;
-    }
-    let excess = tail.len().saturating_add(bytes.len()).saturating_sub(limit);
-    if excess > 0 { tail.drain(..excess); }
-    tail.extend_from_slice(bytes);
-}
-
 pub(crate) struct Progress {
     pub(crate) events: tokio::sync::mpsc::UnboundedSender<AgentEventEnvelope>,
     pub(crate) ids: (String, String),
     pub(crate) found: Vec<(String, String)>,
-    pub(crate) seen: Mutex<(Option<tokio::time::Instant>, u64, String, bool)>,
+    pub(crate) seen: Mutex<(Option<Instant>, u64, String, bool)>,
 }
-
 impl Progress {
-    fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<tokio::time::Instant> {
+    fn saw(&self, chunk: &[u8], mid: &mut bool, closed: bool) -> Option<Instant> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let (sent, lines, last, grew) = &mut *seen;
         let raw = String::from_utf8_lossy(chunk);
         let text = crate::providers::redact(&raw, &self.found);
         let end = |c: char| matches!(c, '\n' | '\r');
         let ends = text.matches(end).count();
-        let mut parts = vec![];
-        for (_, v) in self.found.iter().filter(|(_, v)| v.trim().len() >= 12) {
-            parts.extend(v.split(end).map(str::trim).filter(|p| !p.is_empty()));
+        let mut parts = Vec::new();
+        for (_, v) in &self.found {
+            if v.trim().len() >= 12 {
+                parts.extend(v.split(end).map(str::trim).filter(|p| !p.is_empty()));
+            }
         }
-        let cut = |t: &str| parts.iter().any(|p| t.starts_with(p) || t.ends_with(p));
-        let shown = text.split(end).take(ends).skip(usize::from(*mid)).filter(|t| !t.trim().is_empty() && !cut(t.trim())).last();
-        *last = shown.map_or(std::mem::take(last), |t| t.trim().into());
+        let shown = text.split(end).take(ends).skip(usize::from(*mid)).map(str::trim)
+            .filter(|t| !t.is_empty() && !parts.iter().any(|p| t.starts_with(p) || t.ends_with(p)))
+            .last();
+        if let Some(t) = shown { *last = t.into(); }
         *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
-        *mid = text.chars().last().map_or(*mid, |c| !end(c));
+        if let Some(c) = text.chars().last() { *mid = !end(c); }
         *grew |= ends > 0;
         let next = sent.map(|at| at + Duration::from_millis(250));
-        if !*grew || next.is_some_and(|n| !closed && tokio::time::Instant::now() < n) {
+        if !*grew || next.is_some_and(|n| !closed && Instant::now() < n) {
             return next.filter(|_| *grew);
         }
         let (session_id, call_id) = self.ids.clone();
-        let _ = self.events.send(AgentEventEnvelope { session_id, event: AgentEvent::ToolProgress { call_id, line: last.clone(), lines: *lines } });
-        (*sent, *grew) = (Some(tokio::time::Instant::now()), false);
+        let event = AgentEvent::ToolProgress { call_id, line: last.clone(), lines: *lines };
+        let _ = self.events.send(AgentEventEnvelope { session_id, event });
+        (*sent, *grew) = (Some(Instant::now()), false);
         None
     }
 }
-
-const SPAM_CHUNK_BYTES: usize = 1024;
-const SPAM_WINDOW_CHUNKS: usize = 32;
-const SPAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
-const SPAM_MIN_ELAPSED_SECS: u64 = 15;
-const SPAM_GAP_RESET_SECS: u64 = 5;
-
 fn fnv1a_64(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
+    for &b in bytes { h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3); }
     h
 }
-
+fn inner_lines(chunk: &[u8]) -> Option<&[u8]> {
+    let first = chunk.iter().position(|&b| b == b'\n')?;
+    let last = chunk.iter().rposition(|&b| b == b'\n')?;
+    (last > first).then(|| &chunk[first + 1..last])
+}
 fn chunk_spam_signature(chunk: &[u8]) -> (u64, u64) {
     let raw = fnv1a_64(0xcbf29ce484222325, chunk);
-    let line_sig = chunk
-        .iter()
-        .position(|&b| b == b'\n')
-        .zip(chunk.iter().rposition(|&b| b == b'\n'))
-        .filter(|&(first, last)| last > first && last - first > SPAM_CHUNK_BYTES / 2)
-        .and_then(|(first, last)| {
-            let mut uniq: Vec<&[u8]> = Vec::with_capacity(16);
-            for raw_line in chunk[first + 1..last].split(|&b| b == b'\n') {
-                let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-                if line.is_empty() || uniq.contains(&line) {
-                    continue;
-                }
-                if uniq.len() == 16 {
-                    return None;
-                }
-                uniq.push(line);
-            }
-            if uniq.is_empty() {
-                return None;
-            }
-            uniq.sort_unstable();
-            let mut h = fnv1a_64(0xcbf29ce484222325, b"L");
-            for line in uniq {
-                h = fnv1a_64(h, line);
-                h = fnv1a_64(h, b"\n");
-            }
-            Some(h)
-        });
+    let line_sig = inner_lines(chunk).filter(|s| s.len() + 1 > SPAM_CHUNK_BYTES / 2).and_then(|s| {
+        let mut uniq: Vec<&[u8]> = Vec::with_capacity(16);
+        for l in s.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)) {
+            if l.is_empty() || uniq.contains(&l) { continue; }
+            if uniq.len() == 16 { return None; }
+            uniq.push(l);
+        }
+        if uniq.is_empty() { return None; }
+        uniq.sort_unstable();
+        Some(uniq.into_iter().fold(fnv1a_64(0xcbf29ce484222325, b"L"), |h, l| fnv1a_64(fnv1a_64(h, l), b"\n")))
+    });
     (line_sig.unwrap_or(raw), raw)
 }
-
 fn extract_spam_sample(chunk: &[u8]) -> String {
-    let slice = chunk
-        .iter()
-        .position(|&b| b == b'\n')
-        .zip(chunk.iter().rposition(|&b| b == b'\n'))
-        .filter(|&(first, last)| last > first)
-        .and_then(|(first, last)| {
-            chunk[first + 1..last]
-                .split(|&b| b == b'\n')
+    let slice = inner_lines(chunk)
+        .and_then(|s| {
+            s.split(|&b| b == b'\n')
                 .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
                 .find(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
         })
@@ -440,17 +373,15 @@ fn extract_spam_sample(chunk: &[u8]) -> String {
     let one = crate::text::one_line(raw.trim()).replace('"', "'");
     if one.is_empty() { "(whitespace)".into() } else { crate::client::truncate(&one, 60) }
 }
-
 struct SpamWatchState {
-    ring: std::collections::VecDeque<(u64, u64)>,
+    ring: VecDeque<(u64, u64)>,
     last_chunk_at: Duration,
     streak_started: Option<Duration>,
     repeated_bytes: u64,
     fired: Option<(Duration, u64, String)>,
 }
-
 struct SpamWatch {
-    started: tokio::time::Instant,
+    started: Instant,
     min_bytes: u64,
     min_elapsed: Duration,
     gap_reset: Duration,
@@ -459,125 +390,76 @@ struct SpamWatch {
     state: Mutex<SpamWatchState>,
     notify: tokio::sync::Notify,
 }
-
 impl SpamWatch {
     #[cfg(test)]
-    fn new(started: tokio::time::Instant, min_bytes: u64, min_elapsed: Duration, gap_reset: Duration) -> Self {
+    fn new(started: Instant, min_bytes: u64, min_elapsed: Duration, gap_reset: Duration) -> Self {
         Self::with_disabled(started, min_bytes, min_elapsed, gap_reset, false)
     }
-
     fn with_disabled(
-        started: tokio::time::Instant,
-        min_bytes: u64,
-        min_elapsed: Duration,
-        gap_reset: Duration,
-        disabled: bool,
+        started: Instant, min_bytes: u64, min_elapsed: Duration, gap_reset: Duration, disabled: bool,
     ) -> Self {
+        let state = SpamWatchState {
+            ring: VecDeque::with_capacity(SPAM_WINDOW_CHUNKS),
+            last_chunk_at: Duration::ZERO,
+            streak_started: None,
+            repeated_bytes: 0,
+            fired: None,
+        };
         Self {
-            started,
-            min_bytes,
-            min_elapsed,
-            gap_reset,
-            disabled,
+            started, min_bytes, min_elapsed, gap_reset, disabled,
             triggered: AtomicBool::new(false),
-            state: Mutex::new(SpamWatchState {
-                ring: std::collections::VecDeque::with_capacity(SPAM_WINDOW_CHUNKS),
-                last_chunk_at: Duration::ZERO,
-                streak_started: None,
-                repeated_bytes: 0,
-                fired: None,
-            }),
+            state: Mutex::new(state),
             notify: tokio::sync::Notify::new(),
         }
     }
-
     fn observe_chunk(&self, chunk: &[u8]) {
-        if self.disabled || self.triggered.load(Ordering::Relaxed) {
-            return;
-        }
-        let elapsed = self.started.elapsed();
-        let (sig, raw) = chunk_spam_signature(chunk);
+        if self.disabled || self.triggered.load(Ordering::Relaxed) { return; }
+        let (elapsed, (sig, raw)) = (self.started.elapsed(), chunk_spam_signature(chunk));
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.fired.is_some() {
-            return;
-        }
+        if s.fired.is_some() { return; }
         if !s.ring.is_empty() && elapsed.saturating_sub(s.last_chunk_at) > self.gap_reset {
             s.ring.clear();
-            s.repeated_bytes = 0;
-            s.streak_started = None;
+            (s.repeated_bytes, s.streak_started) = (0, None);
         }
         s.last_chunk_at = elapsed;
-        if s.ring.len() == SPAM_WINDOW_CHUNKS {
-            s.ring.pop_front();
-        }
+        if s.ring.len() == SPAM_WINDOW_CHUNKS { s.ring.pop_front(); }
         s.ring.push_back((sig, raw));
-        if s.ring.len() < SPAM_WINDOW_CHUNKS {
+        if s.ring.len() < SPAM_WINDOW_CHUNKS { return; }
+        let repetitive = s.ring.iter().filter(|&&(x, _)| x == sig).count() * 10 > SPAM_WINDOW_CHUNKS * 9
+            || (s.ring.iter().filter(|&&(_, r)| r == raw).count() >= 2 && {
+                let (mut uniq, mut n) = ([0u64; SPAM_WINDOW_CHUNKS], 0usize);
+                for &(_, r) in &s.ring {
+                    if !uniq[..n].contains(&r) { uniq[n] = r; n += 1; }
+                }
+                (SPAM_WINDOW_CHUNKS - n) * 10 > SPAM_WINDOW_CHUNKS * 9
+            });
+        if !repetitive {
+            (s.repeated_bytes, s.streak_started) = (0, None);
             return;
         }
-        let sig_hits = s.ring.iter().filter(|&&(x, _)| x == sig).count();
-        let repetitive = if sig_hits * 10 > SPAM_WINDOW_CHUNKS * 9 {
-            true
-        } else if s.ring.iter().filter(|&&(_, r)| r == raw).count() >= 2 {
-            let mut uniq_raw = [0u64; SPAM_WINDOW_CHUNKS];
-            let mut n_uniq = 0usize;
-            for &(_, r) in &s.ring {
-                if !uniq_raw[..n_uniq].contains(&r) {
-                    uniq_raw[n_uniq] = r;
-                    n_uniq += 1;
-                }
-            }
-            (SPAM_WINDOW_CHUNKS - n_uniq) * 10 > SPAM_WINDOW_CHUNKS * 9
-        } else {
-            false
-        };
-        if repetitive {
-            let streak_start = *s.streak_started.get_or_insert(elapsed);
-            let add = if s.repeated_bytes == 0 {
-                (SPAM_WINDOW_CHUNKS * SPAM_CHUNK_BYTES) as u64
-            } else {
-                SPAM_CHUNK_BYTES as u64
-            };
-            s.repeated_bytes = s.repeated_bytes.saturating_add(add);
-            if s.repeated_bytes >= self.min_bytes && elapsed.saturating_sub(streak_start) >= self.min_elapsed {
-                s.fired = Some((elapsed, s.repeated_bytes, extract_spam_sample(chunk)));
-                self.triggered.store(true, Ordering::Release);
-                drop(s);
-                self.notify.notify_waiters();
-            }
-        } else {
-            s.repeated_bytes = 0;
-            s.streak_started = None;
+        let streak = *s.streak_started.get_or_insert(elapsed);
+        let add = if s.repeated_bytes == 0 { SPAM_WINDOW_CHUNKS * SPAM_CHUNK_BYTES } else { SPAM_CHUNK_BYTES };
+        s.repeated_bytes = s.repeated_bytes.saturating_add(add as u64);
+        if s.repeated_bytes >= self.min_bytes && elapsed.saturating_sub(streak) >= self.min_elapsed {
+            s.fired = Some((elapsed, s.repeated_bytes, extract_spam_sample(chunk)));
+            self.triggered.store(true, Ordering::Release);
+            drop(s);
+            self.notify.notify_waiters();
         }
     }
-
     async fn wait_triggered(&self) {
         let notified = self.notify.notified();
-        if self.triggered.load(Ordering::Acquire) {
-            return;
-        }
-        notified.await;
+        if !self.triggered.load(Ordering::Acquire) { notified.await; }
     }
-
     fn info(&self) -> Option<(Duration, u64, String)> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).fired.clone()
     }
 }
-
-struct SpamChunker {
-    watch: Arc<SpamWatch>,
-    buf: [u8; SPAM_CHUNK_BYTES],
-    len: usize,
-}
-
+struct SpamChunker { watch: Arc<SpamWatch>, buf: [u8; SPAM_CHUNK_BYTES], len: usize }
 impl SpamChunker {
-    fn new(watch: Arc<SpamWatch>) -> Self {
-        Self { watch, buf: [0u8; SPAM_CHUNK_BYTES], len: 0 }
-    }
-
+    fn new(watch: Arc<SpamWatch>) -> Self { Self { watch, buf: [0; SPAM_CHUNK_BYTES], len: 0 } }
     fn push(&mut self, mut bytes: &[u8]) {
-        if self.watch.triggered.load(Ordering::Relaxed) {
-            return;
-        }
+        if self.watch.triggered.load(Ordering::Relaxed) { return; }
         if self.len > 0 {
             let take = bytes.len().min(SPAM_CHUNK_BYTES - self.len);
             self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
@@ -598,229 +480,251 @@ impl SpamChunker {
         }
     }
 }
-
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone)]
+struct DrainWatch {
+    progress: Option<Arc<Progress>>,
+    output_bytes: Arc<AtomicU64>,
+    started: Instant,
+    last_output_ms: Arc<AtomicU64>,
+    spam: Arc<SpamWatch>,
+}
 async fn drain_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     capture: CaptureSpec,
     name: &'static str,
     stop: Arc<CancelToken>,
-    progress: Option<Arc<Progress>>,
-    output_bytes: Option<Arc<AtomicU64>>,
-    activity: Option<(tokio::time::Instant, Arc<AtomicU64>)>,
-    spam: Option<Arc<SpamWatch>>,
+    watch: Option<DrainWatch>,
 ) -> io::Result<FinishedStream> {
-    let (mut buffered, mut chunk, mut mid, mut due) = (StreamCapture::new(capture, name), [0_u8; READ_CHUNK_BYTES], false, None);
-    let mut spam_chunker = spam.map(SpamChunker::new);
+    let (mut buf, mut chunk, mut mid, mut due) =
+        (StreamCapture::new(capture, name), [0_u8; READ_CHUNK_BYTES], false, None);
+    let mut spam = watch.as_ref().map(|w| SpamChunker::new(w.spam.clone()));
+    let prog = watch.as_ref().and_then(|w| w.progress.as_ref());
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => return buffered.finish().await,
+            _ = stop.cancelled() => return buf.finish().await,
             count = reader.read(&mut chunk) => {
-                let count = count?;
-                if count == 0 {
-                    if let (Some(p), Some(_)) = (&progress, due) { p.saw(&[], &mut mid, true); }
-                    return buffered.finish().await;
+                let n = count?;
+                if n == 0 {
+                    if let (Some(p), Some(_)) = (prog, due) { p.saw(&[], &mut mid, true); }
+                    return buf.finish().await;
                 }
-                if let Some(c) = &output_bytes { c.fetch_add(count as u64, Ordering::Relaxed); }
-                if let Some((started, last_ms)) = &activity { last_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed); }
-                if let Some(sc) = &mut spam_chunker { sc.push(&chunk[..count]); }
-                buffered.push(&chunk[..count]).await;
-                due = progress.as_ref().and_then(|p| p.saw(&chunk[..count], &mut mid, false));
+                if let Some(w) = &watch {
+                    w.output_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    w.last_output_ms.store(w.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                if let Some(sc) = &mut spam { sc.push(&chunk[..n]); }
+                buf.push(&chunk[..n]).await;
+                due = prog.and_then(|p| p.saw(&chunk[..n], &mut mid, false));
             }
-            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
-                due = progress.as_ref().and_then(|p| p.saw(&[], &mut mid, false));
+            _ = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                due = prog.and_then(|p| p.saw(&[], &mut mid, false));
             }
         }
     }
 }
-
-/// Private per-account/per-build dir holding only `openmax -> current_exe()` for shell PATH.
 #[cfg(unix)]
 fn self_link_dir() -> Option<PathBuf> {
-    static TARGET: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
+    static TARGET: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
     let (exe, dir) = TARGET.get_or_init(|| {
         let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
         let digest = crate::text::sha256_hex(exe.as_os_str().as_encoded_bytes());
         let uid = unsafe { libc::geteuid() };
-        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()).unwrap_or_else(std::env::temp_dir);
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute() && d.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
         Some((exe, base.join(format!("openmax-{uid}-{}", &digest[..16]))))
     }).as_ref()?;
     ensure_self_link(dir, exe).ok()?;
     Some(dir.clone())
 }
-
 #[cfg(not(unix))]
 fn self_link_dir() -> Option<PathBuf> { None }
-
 #[cfg(unix)]
 fn ensure_self_link(dir: &Path, exe: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(dir) {
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir) {
         if e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
     }
-    let meta = std::fs::symlink_metadata(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
         return Err(io::Error::other("self link directory is not private to this account"));
     }
-    for entry in std::fs::read_dir(dir)? {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "openmax" || is_staged_link(&name) { continue; }
+        let staged = name.to_str().and_then(|n| n.strip_prefix(".openmax-")).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        if name == "openmax" || staged { continue; }
         let res = match entry.file_type() {
-            Ok(k) if k.is_dir() => std::fs::remove_dir_all(entry.path()),
-            _ => std::fs::remove_file(entry.path()),
+            Ok(k) if k.is_dir() => fs::remove_dir_all(entry.path()),
+            _ => fs::remove_file(entry.path()),
         };
         if let Err(e) = res { if e.kind() != io::ErrorKind::NotFound { return Err(e); } }
     }
     let link = dir.join("openmax");
-    if std::fs::read_link(&link).ok().as_deref() != Some(exe) {
+    if fs::read_link(&link).ok().as_deref() != Some(exe) {
         let staged = dir.join(format!(".openmax-{}", uuid::Uuid::new_v4()));
         std::os::unix::fs::symlink(exe, &staged)?;
-        if let Err(e) = std::fs::rename(&staged, &link) {
-            let _ = std::fs::remove_file(&staged);
+        if let Err(e) = fs::rename(&staged, &link) {
+            let _ = fs::remove_file(&staged);
             return Err(e);
         }
     }
-    std::fs::metadata(&link).map(|_| ())
+    fs::metadata(&link).map(|_| ())
 }
-
-#[cfg(unix)]
-fn is_staged_link(name: &std::ffi::OsStr) -> bool {
-    name.to_str().and_then(|n| n.strip_prefix(".openmax-")).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+fn path_with_self_link(dir: &Path, inherited: &OsStr) -> Option<OsString> {
+    let entries = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(inherited).filter(|e| e != dir));
+    std::env::join_paths(entries).ok()
 }
-
-fn child_path() -> Option<OsString> {
-    let inherited = std::env::var_os("PATH")?;
-    self_link_dir().and_then(|dir| path_with_self_link(&dir, &inherited)).or(Some(inherited))
-}
-
-fn path_with_self_link(dir: &Path, inherited: &std::ffi::OsStr) -> Option<OsString> {
-    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(inherited).filter(|e| e != dir))).ok()
-}
-
 #[inline(never)]
 fn command_defaults(command: &mut Command) {
-    for (name, fallback) in [("EMAIL", "openmax@localhost"), ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never"), ("PYTHONUNBUFFERED", "1"), ("DEBIAN_FRONTEND", "noninteractive")] {
-        if std::env::var_os(name).is_none() { command.env(name, fallback); }
+    for (k, v) in [
+        ("EMAIL", "openmax@localhost"),
+        ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never"),
+        ("PYTHONUNBUFFERED", "1"),
+        ("DEBIAN_FRONTEND", "noninteractive"),
+    ] {
+        if std::env::var_os(k).is_none() { command.env(k, v); }
     }
 }
-
-pub(crate) async fn run_process(request: ProcessRequest, cancel: Arc<CancelToken>) -> Result<ProcessOutput, ProcessError> {
+pub(crate) async fn run_process(
+    request: ProcessRequest, cancel: Arc<CancelToken>,
+) -> Result<ProcessOutput, ProcessError> {
     run_process_watching(request, cancel, Vec::new(), None).await
 }
-
 pub(crate) async fn run_process_watching(
     request: ProcessRequest,
     cancel: Arc<CancelToken>,
     wake_on_exit: Vec<(u32, u64)>,
     progress: Option<Progress>,
 ) -> Result<ProcessOutput, ProcessError> {
-    let mut command = Command::new(&request.program);
-    command.args(&request.args).current_dir(&request.cwd).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    let mut cmd = Command::new(&request.program);
+    cmd.args(&request.args).current_dir(&request.cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(names) = &request.env_allowlist {
-        command.env_clear();
-        for name in ["PATH", "HOME", "LANG", "TERM"].into_iter().chain(names.iter().map(String::as_str)) {
-            if let Some(v) = std::env::var_os(name) { command.env(name, v); }
+        cmd.env_clear();
+        for n in ["PATH", "HOME", "LANG", "TERM"].into_iter().chain(names.iter().map(String::as_str)) {
+            if let Some(v) = std::env::var_os(n) { cmd.env(n, v); }
         }
     } else {
-        command.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
     }
-    for (name, value) in &request.env { command.env(name, value); }
-    // Mark every child as agent-spawned and strip human attestation unconditionally.
-    command.env("OPENMAX_SESSION", "1").env_remove("OPENMAX_HUMAN_ATTEST");
-    command_defaults(&mut command);
-    if request.self_link { if let Some(path) = child_path() { command.env("PATH", path); } }
-    if let Ok(exe) = std::env::current_exe() { command.env("OPENMAX_BIN", exe); }
+    for (k, v) in &request.env { cmd.env(k, v); }
+    // Always mark agent-spawned child and strip human attestation.
+    cmd.env("OPENMAX_SESSION", "1").env_remove("OPENMAX_HUMAN_ATTEST");
+    command_defaults(&mut cmd);
+    if request.self_link {
+        if let Some(inh) = std::env::var_os("PATH") {
+            let p = self_link_dir().and_then(|d| path_with_self_link(&d, &inh)).unwrap_or(inh);
+            cmd.env("PATH", p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() { cmd.env("OPENMAX_BIN", exe); }
     #[cfg(target_os = "linux")]
     let call_tag = (request.self_link && request.env_allowlist.is_none()).then(|| {
-        static CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
         let tag = format!("{}-{}", std::process::id(), CALL_SEQ.fetch_add(1, Ordering::Relaxed));
-        command.env("OPENMAX_CALL_ID", &tag);
+        cmd.env("OPENMAX_CALL_ID", &tag);
         tag
     });
     #[cfg(not(target_os = "linux"))]
     let call_tag: Option<String> = None;
-    command.stdin(match request.stdin { StdinMode::Null => std::process::Stdio::null(), StdinMode::Bytes(_) => std::process::Stdio::piped() });
-    configure_process_group(command.as_std_mut());
+    cmd.stdin(match request.stdin { StdinMode::Null => Stdio::null(), StdinMode::Bytes(_) => Stdio::piped() });
+    configure_process_group(cmd.as_std_mut());
     #[cfg(all(test, unix))]
-    hold_before_exec(&mut command);
-
+    hold_before_exec(&mut cmd);
     let oom_before = if cfg!(target_os = "linux") { memory_kill_counter() } else { None };
-    let memory = match request.idle_watch { IdleWatch::AfterMemoryKill | IdleWatch::AfterMemoryKillOrIdle(_) => oom_before.clone(), _ => None };
-    let (mut child, group) = GroupGuard::spawn(&mut command)?;
-    let (started, pid) = (tokio::time::Instant::now(), child.id());
+    let memory = match request.idle_watch {
+        IdleWatch::AfterMemoryKill | IdleWatch::AfterMemoryKillOrIdle(_) => oom_before.clone(),
+        _ => None,
+    };
+    let (mut child, group) = GroupGuard::spawn(&mut cmd)?;
+    let (started, pid) = (Instant::now(), child.id());
     let leader_start = pid.and_then(start_time);
     let stdout = child.stdout.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stdout pipe unavailable")))?;
     let stderr = child.stderr.take().ok_or_else(|| ProcessError::Wait(io::Error::other("stderr pipe unavailable")))?;
-    let (drain_stop, output_bytes, last_output_ms, progress) = (Arc::new(CancelToken::default()), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), progress.map(Arc::new));
-    let spam_disabled = std::env::var("OPENMAX_DISABLE_SPAM_WATCH")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let spam_watch = Arc::new(SpamWatch::with_disabled(
-        started,
-        SPAM_MIN_BYTES,
-        timeout_secs(SPAM_MIN_ELAPSED_SECS),
-        timeout_secs(SPAM_GAP_RESET_SECS),
-        spam_disabled,
+    let drain_stop = Arc::new(CancelToken::default());
+    let output_bytes = Arc::new(AtomicU64::new(0));
+    let last_output_ms = Arc::new(AtomicU64::new(0));
+    let spam_off = std::env::var("OPENMAX_DISABLE_SPAM_WATCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let spam = Arc::new(SpamWatch::with_disabled(
+        started, SPAM_MIN_BYTES, timeout_secs(SPAM_MIN_ELAPSED_SECS), timeout_secs(SPAM_GAP_RESET_SECS), spam_off,
     ));
-    let stdout_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), progress.clone(), Some(output_bytes.clone()), Some((started, last_output_ms.clone())), Some(spam_watch.clone())));
-    let stderr_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), progress, Some(output_bytes.clone()), Some((started, last_output_ms.clone())), Some(spam_watch.clone())));
+    let watch = DrainWatch {
+        progress: progress.map(Arc::new),
+        output_bytes: output_bytes.clone(),
+        started,
+        last_output_ms: last_output_ms.clone(),
+        spam: spam.clone(),
+    };
+    let out_task = tokio::spawn(drain_stream(stdout, request.capture.clone(), "stdout", drain_stop.clone(), Some(watch.clone())));
+    let err_task = tokio::spawn(drain_stream(stderr, request.capture.clone(), "stderr", drain_stop.clone(), Some(watch)));
     let stdin_task = match request.stdin {
         StdinMode::Null => None,
         StdinMode::Bytes(bytes) => child.stdin.take().map(|mut stdin| tokio::spawn(async move {
             match stdin.write_all(&bytes).await {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-                Err(e) => Err(e),
+                Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e),
+                _ => Ok(()),
             }
         })),
     };
-    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop) =
-        supervise_child(&mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit, &output_bytes, &spam_watch).await?;
+    let (termination, left_running, mut detached_pids, woke_sleep, spam_loop) = supervise_child(
+        &mut child, pid, request.timeout, (request.idle_watch, memory), &cancel, wake_on_exit, &output_bytes, &spam,
+    ).await?;
     group.settled();
     let elapsed_at_end = started.elapsed();
     if let Some(tag) = call_tag.as_deref() { detached_pids.extend(detached_with_tag(tag, leader_start)); }
     if let Some(task) = stdin_task { finish_stdin_task(task).await; }
-    let drain_grace = if detached_pids.is_empty() { OUTPUT_DRAIN_GRACE } else { DETACHED_DRAIN_GRACE };
-    let (stdout, stderr) = join_streams(stdout_task, stderr_task, drain_stop, drain_grace).await?;
+    let grace = if detached_pids.is_empty() { OUTPUT_DRAIN_GRACE } else { DETACHED_DRAIN_GRACE };
+    let (stdout, stderr) = join_streams(out_task, err_task, drain_stop, grace).await?;
     let cgroup_oom = oom_before.as_ref().is_some_and(|(p, b)| read_memory_kills(p).is_some_and(|n| n > *b));
     let oom_killed = cgroup_oom
         || matches!(&termination, Termination::Stuck { after_memory_kill: true, .. })
         || matches!(&termination, Termination::Exited(s) if status_is_oom_or_sigkill(s));
-    let had_output = stdout.stream.total_bytes.saturating_add(stderr.stream.total_bytes) > 0;
-    let silent_before_timeout = matches!(termination, Termination::TimedOut).then(|| elapsed_at_end.saturating_sub(Duration::from_millis(last_output_ms.load(Ordering::Relaxed))));
-    let log_truncated = stdout.omitted || stderr.omitted;
-    let retained_limit = request.capture.head_bytes.saturating_add(request.capture.tail_bytes) as u64;
-    let force_combined = stdout.spill_path.is_none() && stderr.spill_path.is_none()
-        && stdout.stream.total_bytes <= retained_limit && stderr.stream.total_bytes <= retained_limit
-        && stdout.stream.total_bytes.saturating_add(stderr.stream.total_bytes) > retained_limit;
-    let log_path = combine_logs(&request.capture.spill_dir, stdout.spill_path, stderr.spill_path, &stdout.stream, &stderr.stream, force_combined).await?;
+    let total = stdout.stream.total_bytes.saturating_add(stderr.stream.total_bytes);
+    let silent_before_timeout = matches!(termination, Termination::TimedOut)
+        .then(|| elapsed_at_end.saturating_sub(Duration::from_millis(last_output_ms.load(Ordering::Relaxed))));
+    let limit = request.capture.head_bytes.saturating_add(request.capture.tail_bytes) as u64;
+    let force = stdout.spill_path.is_none() && stderr.spill_path.is_none()
+        && stdout.stream.total_bytes <= limit && stderr.stream.total_bytes <= limit && total > limit;
+    let log_path = combine_logs(
+        &request.capture.spill_dir, stdout.spill_path, stderr.spill_path, &stdout.stream, &stderr.stream, force,
+    ).await?;
     Ok(ProcessOutput {
-        termination, stdout: stdout.stream, stderr: stderr.stream, log_path, log_truncated,
-        left_running, woke_sleep, detached_pids, oom_killed, silent_before_timeout, had_output, spam_loop,
+        termination,
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+        log_path,
+        log_truncated: stdout.omitted || stderr.omitted,
+        left_running,
+        woke_sleep,
+        detached_pids,
+        oom_killed,
+        silent_before_timeout,
+        had_output: total > 0,
+        spam_loop,
     })
 }
-
 fn status_is_oom_or_sigkill(status: &ExitStatus) -> bool {
     #[cfg(unix)]
     if std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGKILL) { return true; }
     status.code() == Some(137)
 }
-
 async fn finish_stdin_task(mut task: tokio::task::JoinHandle<io::Result<()>>) {
-    if tokio::time::timeout(TERMINATION_GRACE, &mut task).await.is_err() {
+    if timeout(TERMINATION_GRACE, &mut task).await.is_err() {
         task.abort();
         let _ = task.await;
     }
 }
-
 type Drain = tokio::task::JoinHandle<io::Result<FinishedStream>>;
-async fn join_streams(mut stdout: Drain, mut stderr: Drain, stop: Arc<CancelToken>, drain_grace: Duration) -> Result<(FinishedStream, FinishedStream), ProcessError> {
+async fn join_streams(
+    mut stdout: Drain, mut stderr: Drain, stop: Arc<CancelToken>, drain_grace: Duration,
+) -> Result<(FinishedStream, FinishedStream), ProcessError> {
     let joined = {
         let mut both = std::pin::pin!(async { tokio::join!(&mut stdout, &mut stderr) });
-        match tokio::time::timeout(drain_grace, &mut both).await {
-            Ok(joined) => Some(joined),
-            Err(_) => { stop.cancel(); tokio::time::timeout(TERMINATION_GRACE, &mut both).await.ok() }
+        match timeout(drain_grace, &mut both).await {
+            Ok(j) => Some(j),
+            Err(_) => { stop.cancel(); timeout(TERMINATION_GRACE, &mut both).await.ok() }
         }
     };
     let Some((so, se)) = joined else {
@@ -828,69 +732,70 @@ async fn join_streams(mut stdout: Drain, mut stderr: Drain, stop: Arc<CancelToke
         stderr.abort();
         return Err(ProcessError::Wait(io::Error::other("output drains did not stop after process termination")));
     };
-    let fin = |r: Result<io::Result<FinishedStream>, tokio::task::JoinError>| r.map_err(|e| ProcessError::Wait(io::Error::other(e)))?.map_err(ProcessError::Wait);
+    let fin = |r: Result<io::Result<FinishedStream>, tokio::task::JoinError>| {
+        r.map_err(|e| ProcessError::Wait(io::Error::other(e)))?.map_err(ProcessError::Wait)
+    };
     Ok((fin(so)?, fin(se)?))
 }
-
-async fn combine_logs(spill_dir: &Option<PathBuf>, stdout: Option<PathBuf>, stderr: Option<PathBuf>, stdout_stream: &CapturedStream, stderr_stream: &CapturedStream, force: bool) -> Result<Option<PathBuf>, ProcessError> {
+async fn combine_logs(
+    spill_dir: &Option<PathBuf>,
+    stdout: Option<PathBuf>,
+    stderr: Option<PathBuf>,
+    out_s: &CapturedStream,
+    err_s: &CapturedStream,
+    force: bool,
+) -> Result<Option<PathBuf>, ProcessError> {
     if stdout.is_none() && stderr.is_none() && !force { return Ok(None); }
     let Some(dir) = spill_dir else { return Ok(None) };
-    if tokio::fs::create_dir_all(dir).await.is_err() { discard_spills(stdout, stderr).await; return Ok(None); }
-    prune_spill_dir(dir).await;
-    let path = dir.join(format!("cmd-{}.log", uuid::Uuid::new_v4()));
-    let Ok(mut target) = tokio::fs::File::create(&path).await else { discard_spills(stdout, stderr).await; return Ok(None); };
-    let copied = async {
-        match stdout.as_ref() { Some(p) => append_file(&mut target, p).await?, None => target.write_all(&stdout_stream.rendered_bytes()).await? }
-        if let Some(p) = stderr.as_ref() {
-            target.write_all(b"\n[stderr]\n").await?;
-            append_file(&mut target, p).await?;
-        } else if stderr_stream.total_bytes > 0 {
-            target.write_all(b"\n[stderr]\n").await?;
-            target.write_all(&stderr_stream.rendered_bytes()).await?;
+    let created = match tfs::create_dir_all(dir).await {
+        Ok(()) => {
+            prune_spill_dir(dir).await;
+            let p = dir.join(format!("cmd-{}.log", uuid::Uuid::new_v4()));
+            tfs::File::create(&p).await.ok().map(|f| (p, f))
         }
-        target.flush().await
-    }.await;
-    if copied.is_err() {
+        Err(_) => None,
+    };
+    let mut res = None;
+    if let Some((path, mut target)) = created {
+        let copied = async {
+            for (spill, stream, header) in [(&stdout, out_s, false), (&stderr, err_s, true)] {
+                if header {
+                    if spill.is_none() && stream.total_bytes == 0 { continue; }
+                    target.write_all(b"\n[stderr]\n").await?;
+                }
+                match spill {
+                    Some(p) => { tokio::io::copy(&mut tfs::File::open(p).await?, &mut target).await?; }
+                    None => target.write_all(&stream.rendered_bytes()).await?,
+                }
+            }
+            target.flush().await
+        }.await;
         drop(target);
-        let _ = tokio::fs::remove_file(&path).await;
-        discard_spills(stdout, stderr).await;
-        return Ok(None);
+        if copied.is_ok() { res = Some(path); } else { let _ = tfs::remove_file(&path).await; }
     }
-    discard_spills(stdout, stderr).await;
-    Ok(Some(path))
+    for p in [stdout, stderr].into_iter().flatten() { let _ = tfs::remove_file(p).await; }
+    Ok(res)
 }
-
 async fn prune_spill_dir(dir: &Path) {
-    let Ok(mut entries) = tokio::fs::read_dir(dir).await else { return };
-    let now = std::time::SystemTime::now();
+    let Ok(mut entries) = tfs::read_dir(dir).await else { return };
+    let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let ours = (name.starts_with("cmd-") && name.ends_with(".log")) || (name.starts_with(".openmax-") && name.ends_with(".tmp"));
+        let n = name.to_string_lossy();
+        let ours = (n.starts_with("cmd-") && n.ends_with(".log")) || (n.starts_with(".openmax-") && n.ends_with(".tmp"));
         if !ours { continue; }
-        let Ok(modified) = entry.metadata().await.and_then(|m| m.modified()) else { continue };
-        if now.duration_since(modified).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
-            let _ = tokio::fs::remove_file(entry.path()).await;
+        let Ok(m) = entry.metadata().await.and_then(|m| m.modified()) else { continue };
+        if now.duration_since(m).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
+            let _ = tfs::remove_file(entry.path()).await;
         }
     }
 }
-
-async fn discard_spills(stdout: Option<PathBuf>, stderr: Option<PathBuf>) {
-    for p in [stdout, stderr].into_iter().flatten() { let _ = tokio::fs::remove_file(p).await; }
-}
-
-async fn append_file(target: &mut tokio::fs::File, path: &Path) -> io::Result<()> {
-    tokio::io::copy(&mut tokio::fs::File::open(path).await?, target).await?;
-    Ok(())
-}
-
 type SupervisedResult = (Termination, Option<LeftRunning>, Vec<(u32, u64)>, Option<i32>, Option<(u64, String)>);
-
 #[allow(clippy::too_many_arguments)]
 async fn supervise_child(
     child: &mut Child,
     pid: Option<u32>,
-    timeout: Duration,
+    limit: Duration,
     (idle_watch, memory): (IdleWatch, Option<(PathBuf, u64)>),
     cancel: &CancelToken,
     wake_on_exit: Vec<(u32, u64)>,
@@ -899,33 +804,23 @@ async fn supervise_child(
 ) -> Result<SupervisedResult, ProcessError> {
     let stuck = async {
         let Some(pid) = pid else { return std::future::pending::<(Duration, Vec<String>, bool)>().await };
-        match (idle_watch, memory) {
-            (IdleWatch::AfterIdle(after), _) => {
+        let mem_after = |mem: Option<(PathBuf, u64)>, secs: u64| async move {
+            let Some((path, before)) = mem else { return std::future::pending().await };
+            while !read_memory_kills(&path).is_some_and(|now| now > before) { sleep(timeout_secs(5)).await; }
+            let (idle, running) = watch_for_stuck(pid, timeout_secs(secs), false, output_bytes).await;
+            (idle, running, true)
+        };
+        match idle_watch {
+            IdleWatch::Off => std::future::pending().await,
+            IdleWatch::AfterIdle(after) => {
                 let (idle, running) = watch_for_stuck(pid, after, false, output_bytes).await;
                 (idle, running, false)
             }
-            (IdleWatch::AfterMemoryKill, Some((path, before))) => {
-                wait_for_memory_kill(&path, before).await;
-                let (idle, running) = watch_for_stuck(pid, timeout_secs(60), false, output_bytes).await;
-                (idle, running, true)
-            }
-            (IdleWatch::AfterMemoryKillOrIdle(after), mem) => {
-                let mem_watch = async {
-                    let Some((path, before)) = mem else { return std::future::pending().await };
-                    wait_for_memory_kill(&path, before).await;
-                    let (idle, running) = watch_for_stuck(pid, timeout_secs(30), false, output_bytes).await;
-                    (idle, running, true)
-                };
-                let idle_fallback = async {
-                    let (idle, running) = watch_for_stuck(pid, after, true, output_bytes).await;
-                    (idle, running, false)
-                };
-                tokio::select! {
-                    res = mem_watch => res,
-                    res = idle_fallback => res,
-                }
-            }
-            _ => std::future::pending().await,
+            IdleWatch::AfterMemoryKill => mem_after(memory, 60).await,
+            IdleWatch::AfterMemoryKillOrIdle(after) => tokio::select! {
+                res = mem_after(memory, 30) => res,
+                (idle, running) = watch_for_stuck(pid, after, true, output_bytes) => (idle, running, false),
+            },
         }
     };
     let woke_sleep = AtomicI32::new(0);
@@ -936,18 +831,18 @@ async fn supervise_child(
         std::future::pending::<()>().await
     };
     let (termination, spam_loop) = tokio::select! {
-        result = child.wait() => {
-            let status = result.map_err(ProcessError::Wait)?;
-            let woke = match woke_sleep.load(Ordering::Acquire) { 0 => None, sig => Some(sig) };
+        res = child.wait() => {
+            let status = res.map_err(ProcessError::Wait)?;
+            let woke = match woke_sleep.load(Ordering::Acquire) { 0 => None, s => Some(s) };
             let (left, detached) = stop_what_was_left_running(pid).await;
             return Ok((Termination::Exited(status), left, detached, woke, None));
         }
         _ = cancel.cancelled() => (Termination::Cancelled, None),
-        _ = tokio::time::sleep(timeout) => (Termination::TimedOut, None),
+        _ = sleep(limit) => (Termination::TimedOut, None),
         (idle, running, after_memory_kill) = stuck => (Termination::Stuck { idle, running, after_memory_kill }, None),
         _ = spam_watch.wait_triggered() => {
-            let (elapsed, bytes, sample) = spam_watch.info().unwrap_or_else(|| (spam_watch.started.elapsed(), 0, String::new()));
-            (Termination::Stuck { idle: elapsed, running: Vec::new(), after_memory_kill: false }, Some((bytes, sample)))
+            let (idle, bytes, sample) = spam_watch.info().unwrap_or_else(|| (spam_watch.started.elapsed(), 0, String::new()));
+            (Termination::Stuck { idle, running: Vec::new(), after_memory_kill: false }, Some((bytes, sample)))
         }
         _ = watch_detached => unreachable!(),
     };
@@ -959,84 +854,73 @@ async fn supervise_child(
     terminate_process_group(child, pid).await?;
     Ok((termination, None, Vec::new(), None, spam_loop))
 }
-
-async fn wait_for_memory_kill(path: &Path, before: u64) {
-    while !read_memory_kills(path).is_some_and(|now| now > before) {
-        tokio::time::sleep(timeout_secs(5)).await;
-    }
-}
-
 #[inline(never)]
 pub(crate) fn memory_kill_counter() -> Option<(PathBuf, u64)> {
     memory_kill_counter_at(Path::new("/proc/self/cgroup"), Path::new("/proc/self/mountinfo")).or_else(|| {
         let fallback = PathBuf::from("/sys/fs/cgroup/memory.events");
-        read_memory_kills(&fallback).map(|count| (fallback, count))
+        read_memory_kills(&fallback).map(|n| (fallback, n))
     })
 }
-
 fn memory_kill_counter_at(cgroup: &Path, mountinfo: &Path) -> Option<(PathBuf, u64)> {
-    let groups = std::fs::read_to_string(cgroup).ok()?;
-    let mounts = std::fs::read_to_string(mountinfo).ok()?;
-    let has_memory = |controllers: &str| controllers.split(',').any(|name| name == "memory");
+    let (groups, mounts) = (fs::read_to_string(cgroup).ok()?, fs::read_to_string(mountinfo).ok()?);
+    let has_mem = |c: &str| c.split(',').any(|n| n == "memory");
+    let clean = |p: &str| p.starts_with('/') && !p.contains('\\') && !p.split('/').any(|s| s == "..");
     mounts.lines().find_map(|line| {
         let (fields, fs_fields) = line.split_once(" - ")?;
-        let mut fs_fields = fs_fields.split_ascii_whitespace();
-        let (unified, file) = match fs_fields.next()? {
+        let mut fs_it = fs_fields.split_ascii_whitespace();
+        let (unified, file) = match fs_it.next()? {
             "cgroup2" => (true, "memory.events"),
-            "cgroup" if has_memory(fs_fields.nth(1)?) => (false, "memory.oom_control"),
+            "cgroup" if has_mem(fs_it.nth(1)?) => (false, "memory.oom_control"),
             _ => return None,
         };
-        let (_, group) = groups.lines().filter_map(|line| line.split_once(':')?.1.split_once(':'))
-            .find(|(controllers, _)| if unified { controllers.is_empty() } else { has_memory(controllers) })?;
-        let mut fields = fields.split_ascii_whitespace().skip(3);
-        let (root, mount) = (fields.next()?, fields.next()?);
-        // Do not guess for escaped mount paths or paths outside the cgroup namespace.
-        let clean = |path: &str| path.starts_with('/') && !path.contains('\\')
-            && !path.split('/').any(|part| part == "..");
-        if !clean(root) || !clean(mount) || !clean(group) {
-            return None;
-        }
-        let relative = Path::new(group).strip_prefix(root).ok()?;
-        let path = Path::new(mount).join(relative).join(file);
-        read_memory_kills(&path).map(|count| (path, count))
+        let (_, group) = groups
+            .lines()
+            .filter_map(|l| l.split_once(':')?.1.split_once(':'))
+            .find(|(c, _)| if unified { c.is_empty() } else { has_mem(c) })?;
+        let mut it = fields.split_ascii_whitespace().skip(3);
+        let (root, mount) = (it.next()?, it.next()?);
+        if !clean(root) || !clean(mount) || !clean(group) { return None; }
+        let path = Path::new(mount).join(Path::new(group).strip_prefix(root).ok()?).join(file);
+        read_memory_kills(&path).map(|n| (path, n))
     })
 }
-
 fn read_memory_kills(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
+    fs::read_to_string(path).ok()?.lines().find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
-
-/// Resolves once the processes of the session `session` leads have emitted no stdout/stderr bytes,
-/// used no CPU, read or written nothing, and had no thread in a protected wait (`timed_wait`, plus
-/// socket/network/futex/poll/hrtimer waits when `conservative` is true) for `after`, sampled every
-/// twelfth of it; returns how long and what still ran.
-async fn watch_for_stuck(session: u32, after: Duration, conservative: bool, output_bytes: &AtomicU64) -> (Duration, Vec<String>) {
-    let (sample, mut last, mut idle) = ((after / 12).clamp(Duration::from_millis(50), Duration::from_secs(5)), None, Duration::ZERO);
+async fn watch_for_stuck(
+    session: u32, after: Duration, conservative: bool, output_bytes: &AtomicU64,
+) -> (Duration, Vec<String>) {
+    let sample = (after / 12).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let (mut last, mut idle) = (None, Duration::ZERO);
     loop {
-        tokio::time::sleep(sample).await;
+        sleep(sample).await;
         let bytes = output_bytes.load(Ordering::Relaxed);
         let now = tokio::task::spawn_blocking(move || session_activity(session, conservative)).await.ok().flatten();
-        let snap = now.map(|(counters, protected, running)| ((counters, bytes), protected, running));
-        idle = match (&snap, &last) { (Some((now, false, _)), Some((last, _, _))) if now == last => idle + sample, _ => Duration::ZERO };
-        if idle >= after { return (idle, snap.map(|n| n.2).unwrap_or_default()) }
+        let snap = now.map(|(c, p, r)| ((c, bytes), p, r));
+        idle = match (&snap, &last) {
+            (Some((n, false, _)), Some((l, _, _))) if n == l => idle + sample,
+            _ => Duration::ZERO,
+        };
+        if idle >= after { return (idle, snap.map(|n| n.2).unwrap_or_default()); }
         last = snap;
     }
 }
-
 type Activity = Option<(Vec<(u32, u64, u64, u64)>, bool, Vec<String>)>;
-/// Per process of the session, zombies too, in pid order: its threads' CPU ns (`schedstat`) and its `io` rchar and wchar; whether a
-/// thread is in a protected wait ([`timed_wait`], or [`conservative_wait`] when `conservative`); and each one's `name (pid)`. `None` when any of it cannot be read.
 #[cfg(target_os = "linux")]
 fn session_activity(session: u32, conservative: bool) -> Activity {
-    let read = |p: PathBuf| std::fs::read_to_string(p).ok();
-    let mut pids: Vec<(u32, String)> = std::fs::read_dir("/proc").ok()?.flatten().filter_map(|e| { let stat = read(e.path().join("stat"))?; matches!(stat_group(&stat), Some((_, of, _)) if of == session).then_some((e.file_name().to_str()?.parse().ok()?, stat)) }).collect();
+    let read = |p: PathBuf| fs::read_to_string(p).ok();
+    let mut pids: Vec<(u32, String)> = fs::read_dir("/proc").ok()?.flatten().filter_map(|e| {
+        let stat = read(e.path().join("stat"))?;
+        matches!(stat_group(&stat), Some((_, of, _)) if of == session)
+            .then_some((e.file_name().to_str()?.parse().ok()?, stat))
+    }).collect();
     pids.sort_unstable_by_key(|p| p.0);
     let (mut counters, mut protected, mut running) = (Vec::new(), false, Vec::new());
     for (pid, stat) in pids {
         let (dir, mut cpu) = (Path::new("/proc").join(pid.to_string()), 0);
         let io = read(dir.join("io"))?;
-        let field = |key| io.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok());
-        for task in std::fs::read_dir(dir.join("task")).ok()?.flatten().map(|t| t.path()) {
+        let field = |k| io.lines().find_map(|l| l.strip_prefix(k)?.trim().parse::<u64>().ok());
+        for task in fs::read_dir(dir.join("task")).ok()?.flatten().map(|t| t.path()) {
             cpu += read(task.join("schedstat"))?.split_whitespace().next()?.parse::<u64>().ok()?;
             let syscall = read(task.join("syscall"))?;
             let wchan = read(task.join("wchan")).unwrap_or_default();
@@ -1047,69 +931,45 @@ fn session_activity(session: u32, conservative: bool) -> Activity {
             };
         }
         counters.push((pid, cpu, field("rchar:")?, field("wchar:")?));
-        running.push(format!("{} ({pid})", stat.split_once('(').and_then(|(_, r)| r.rsplit_once(')')).map_or("?", |n| n.0)));
+        let name = stat.split_once('(').and_then(|(_, r)| r.rsplit_once(')')).map_or("?", |n| n.0);
+        running.push(format!("{name} ({pid})"));
     }
     (!counters.is_empty()).then_some((counters, protected, running))
 }
-
-/// True when a thread is in a legitimate timed, network/socket, poll, or futex wait
-/// that the conservative always-on watchdog must not interrupt. Stopped tasks (`SIGSTOP`)
-/// return false even if their interrupted syscall slot holds a sleep/poll syscall.
 #[cfg(target_os = "linux")]
 fn conservative_wait(wchan: &str, syscall_line: &str) -> bool {
-    let w = wchan.trim();
-    if w == "do_signal_stop" {
-        return false;
-    }
-    if timed_wait(syscall_line) {
-        return true;
-    }
     const WCHANS: &[&str] = &[
-        "tcp_recvmsg",
-        "sk_wait_data",
-        "unix_stream_read_generic",
-        "unix_dgram_recvmsg",
-        "inet_csk_accept",
-        "poll",
-        "ep_poll",
-        "select",
-        "hrtimer",
-        "futex_wait_queue",
-        "futex_do_wait",
+        "tcp_recvmsg", "sk_wait_data", "unix_stream_read_generic", "unix_dgram_recvmsg",
+        "inet_csk_accept", "poll", "ep_poll", "select", "hrtimer", "futex_wait_queue", "futex_do_wait"
     ];
-    if WCHANS.iter().any(|pat| w.contains(pat)) {
-        return true;
-    }
     const SOCK_SYSCALLS: &[u64] = if cfg!(target_arch = "x86_64") {
         &[42, 43, 45, 47, 288, 299]
     } else if cfg!(target_arch = "aarch64") {
         &[202, 203, 207, 212, 242, 243]
-    } else {
-        &[]
-    };
-    syscall_line
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .is_some_and(|n| SOCK_SYSCALLS.contains(&n))
+    } else { &[] };
+    let w = wchan.trim();
+    if w == "do_signal_stop" { return false; }
+    if timed_wait(syscall_line) || WCHANS.iter().any(|p| w.contains(p)) { return true; }
+    syscall_line.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| SOCK_SYSCALLS.contains(&n))
 }
-
-/// A `/proc/<pid>/task/<tid>/syscall` line of a thread blocked in nanosleep, or in select, poll, epoll or futex given a timeout:
-/// (number, index of the timeout argument, whether it is a pointer rather than milliseconds where -1 waits forever).
 #[cfg(target_os = "linux")]
 fn timed_wait(line: &str) -> bool {
-    const WAITS: &[(u64, usize, bool)] = if cfg!(target_arch = "x86_64") { &[(35, 0, true), (230, 2, true), (23, 4, true), (7, 2, false), (271, 2, true), (270, 4, true), (232, 3, false), (281, 3, false), (441, 3, true), (202, 3, true)] }
-        else if cfg!(target_arch = "aarch64") { &[(101, 0, true), (115, 2, true), (73, 2, true), (72, 4, true), (22, 3, false), (441, 3, true), (98, 3, true)] } else { &[] };
-    let mut fields = line.split_whitespace();
-    let (Some(Ok(number)), args) = (fields.next().map(str::parse::<u64>), fields.map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect::<Vec<_>>()) else { return false };
-    WAITS.iter().any(|&(n, i, pointer)| n == number && args.get(i).copied().flatten().is_some_and(|a| if pointer { a != 0 } else { a as u32 as i32 >= 0 }))
+    const WAITS: &[(u64, usize, bool)] = if cfg!(target_arch = "x86_64") {
+        &[(35, 0, true), (230, 2, true), (23, 4, true), (7, 2, false), (271, 2, true),
+          (270, 4, true), (232, 3, false), (281, 3, false), (441, 3, true), (202, 3, true)]
+    } else if cfg!(target_arch = "aarch64") {
+        &[(101, 0, true), (115, 2, true), (73, 2, true), (72, 4, true),
+          (22, 3, false), (441, 3, true), (98, 3, true)]
+    } else { &[] };
+    let mut f = line.split_whitespace();
+    let Some(Ok(num)) = f.next().map(str::parse::<u64>) else { return false };
+    let args: Vec<_> = f.map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
+    WAITS.iter().any(|&(n, i, ptr)| {
+        n == num && args.get(i).copied().flatten().is_some_and(|a| if ptr { a != 0 } else { a as u32 as i32 >= 0 })
+    })
 }
-
 #[cfg(not(target_os = "linux"))]
 fn session_activity(_: u32, _: bool) -> Activity { None }
-
-/// Add newly detached `(pid, start_time)` entries, prune exited or reused pids,
-/// and return the live snapshot.
 pub(crate) fn track_detached(tracked: &Mutex<Vec<(u32, u64)>>, added: &[(u32, u64)]) -> Vec<(u32, u64)> {
     let mut list = tracked.lock().unwrap_or_else(|e| e.into_inner());
     list.extend_from_slice(added);
@@ -1118,97 +978,75 @@ pub(crate) fn track_detached(tracked: &Mutex<Vec<(u32, u64)>>, added: &[(u32, u6
     list.dedup();
     list.clone()
 }
-
+async fn poll_while(dur: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + dur;
+    while cond() {
+        if Instant::now() >= deadline { return true; }
+        sleep(GROUP_EXIT_POLL).await;
+    }
+    false
+}
 #[cfg(unix)]
 fn pid_alive(pid: u32, was: Option<u64>) -> bool {
     was.map_or_else(|| unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }, |t| started(pid) == Some((t, false)))
 }
-
-/// Wait until every watched detached process exits, then keep watching
-/// `leader`'s group until the call ends or enters a `sleep`-only wait; when it
-/// does, signal those `sleep` processes once so commands after `;` still run.
 #[cfg(unix)]
 async fn wake_sleep_on_exit(leader: u32, watched: &[(u32, u64)], woke_sleep: &AtomicI32) {
     let (mut all_exited, mut checks) = (false, 0u8);
     loop {
-        let interval = if checks >= 10 { 250 } else { 100 };
-        tokio::time::sleep(Duration::from_millis(interval)).await;
+        sleep(Duration::from_millis(if checks >= 10 { 250 } else { 100 })).await;
         checks = checks.saturating_add(1);
         if !all_exited {
-            if watched.iter().any(|&(p, t)| started(p) == Some((t, false))) {
-                continue;
-            }
+            if watched.iter().any(|&(p, t)| started(p) == Some((t, false))) { continue; }
             all_exited = true;
         }
         let members = tokio::task::spawn_blocking(move || group_members(leader)).await.unwrap_or_default();
-        if members.is_empty() {
-            return;
-        }
-        let allowed = ["sleep", "bash", "sh", "dash", "zsh"];
-        if !members.iter().all(|m| allowed.contains(&m.2.as_str())) {
-            continue;
-        }
+        if members.is_empty() { return; }
+        if !members.iter().all(|m| matches!(m.2.as_str(), "sleep" | "bash" | "sh" | "dash" | "zsh")) { continue; }
         let sleeps: Vec<_> = members.iter().filter(|m| m.2 == "sleep").map(|m| (m.0, m.1)).collect();
-        if sleeps.is_empty() {
-            continue;
-        }
+        if sleeps.is_empty() { continue; }
         let mut woke = false;
         for (sig, ms) in [(libc::SIGPIPE, 50), (libc::SIGTERM, 50), (libc::SIGKILL, 0)] {
             let mut any = false;
             for &(p, was) in &sleeps {
                 if pid_alive(p, was) && unsafe { libc::kill(p as libc::pid_t, sig) == 0 } {
                     woke_sleep.store(sig, Ordering::Release);
-                    any = true;
-                    woke = true;
+                    (any, woke) = (true, true);
                 }
             }
             if !any || ms == 0 { break; }
-            let until = tokio::time::Instant::now() + Duration::from_millis(ms);
-            while sleeps.iter().any(|&(p, was)| pid_alive(p, was)) && tokio::time::Instant::now() < until {
-                tokio::time::sleep(GROUP_EXIT_POLL).await;
-            }
+            poll_while(Duration::from_millis(ms), || sleeps.iter().any(|&(p, w)| pid_alive(p, w))).await;
         }
         if woke { return; }
     }
 }
-
 #[cfg(not(unix))]
 async fn wake_sleep_on_exit(_: u32, _: &[(u32, u64)], _: &AtomicI32) {}
-
-/// On a timeout or stuck kill, stop the leader shell and upstream producers
-/// before a trailing `tail` or `head` so the filter flushes without later
-/// shell commands running after the timeout.
 #[cfg(unix)]
 async fn flush_trailing_filter(leader: u32, cancel: &CancelToken) {
     let filter = |n: &str| matches!(n, "tail" | "head");
     let (filters, producers): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || group_members(leader))
         .await.unwrap_or_default().into_iter().filter(|m| m.0 != leader || filter(&m.2)).partition(|m| filter(&m.2));
     if cancel.is_cancelled() || filters.is_empty() || producers.is_empty() { return; }
-    let signal = |sig| for (p, was, _) in &producers { if pid_alive(*p, *was) { unsafe { libc::kill(*p as libc::pid_t, sig) }; } };
+    let sig_all = |sig| {
+        for (p, w, _) in &producers { if pid_alive(*p, *w) { unsafe { libc::kill(*p as libc::pid_t, sig) }; } }
+    };
     if !filters.iter().any(|(p, _, _)| *p == leader) { unsafe { libc::kill(leader as libc::pid_t, libc::SIGKILL) }; }
-    signal(libc::SIGTERM);
-    for (pids, ms, kill) in [(&producers, 100, true), (&filters, 150, false)] {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
-        while pids.iter().any(|(p, was, _)| pid_alive(*p, *was)) && !cancel.is_cancelled() {
-            if tokio::time::Instant::now() >= deadline { if kill { signal(libc::SIGKILL); } break; }
-            tokio::time::sleep(GROUP_EXIT_POLL).await;
-        }
+    sig_all(libc::SIGTERM);
+    if poll_while(Duration::from_millis(100), || !cancel.is_cancelled() && producers.iter().any(|(p, w, _)| pid_alive(*p, *w))).await {
+        sig_all(libc::SIGKILL);
     }
+    poll_while(Duration::from_millis(150), || !cancel.is_cancelled() && filters.iter().any(|(p, w, _)| pid_alive(*p, *w))).await;
 }
-
 #[cfg(not(unix))]
 async fn flush_trailing_filter(_: u32, _: &CancelToken) {}
-
 #[cfg(unix)]
 fn group_members(leader: u32) -> Vec<(u32, Option<u64>, String)> {
     if cfg!(target_os = "linux") {
-        std::fs::read_dir("/proc").into_iter().flatten().flatten()
-            .filter_map(|e| proc_stat(&e.path()))
-            .filter(|p| !p.2 && (p.4 == leader || p.5 == leader))
-            .map(|p| (p.0, start_time(p.0), p.1)).collect()
+        read_proc_stats().into_iter().filter(|p| p.4 == leader || p.5 == leader).map(|p| (p.0, start_time(p.0), p.1)).collect()
     } else {
-        let text = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,comm="]).output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let out = std::process::Command::new("ps").args(["-axo", "pid=,pgid=,comm="]).output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         text.lines().filter_map(|l| {
             let (p, rest) = l.trim().split_once(char::is_whitespace)?;
             let (g, comm) = rest.trim_start().split_once(char::is_whitespace)?;
@@ -1219,13 +1057,11 @@ fn group_members(leader: u32) -> Vec<(u32, Option<u64>, String)> {
         }).collect()
     }
 }
-
 async fn terminate_process_group(child: &mut Child, pid: Option<u32>) -> Result<(), ProcessError> {
     stop_group(Some(child), pid, false);
-    let reaped = tokio::time::timeout(TERMINATION_GRACE, child.wait()).await;
-    match reaped {
+    match timeout(TERMINATION_GRACE, child.wait()).await {
         Ok(Ok(_)) => {}
-        Ok(Err(error)) => return Err(ProcessError::Wait(error)),
+        Ok(Err(e)) => return Err(ProcessError::Wait(e)),
         Err(_) => {
             stop_group(Some(child), pid, true);
             child.wait().await.map_err(ProcessError::Wait)?;
@@ -1234,104 +1070,115 @@ async fn terminate_process_group(child: &mut Child, pid: Option<u32>) -> Result<
     let _ = terminate_remaining_group(pid).await;
     Ok(())
 }
-
-/// Stop group members left running past `LEFT_RUNNING_AFTER` after a normal shell exit.
 async fn stop_what_was_left_running(pid: Option<u32>) -> (Option<LeftRunning>, Vec<(u32, u64)>) {
-    let deadline = tokio::time::Instant::now() + LEFT_RUNNING_AFTER;
-    while group_has_running_member(pid) {
-        if tokio::time::Instant::now() >= deadline {
-            let (stopped, mut detached) = pid.map(members_and_their_children_outside).unwrap_or_default();
-            if !terminate_remaining_group(pid).await { return (None, Vec::new()); }
-            detached.retain(|(p, s, _)| started(*p) == Some((*s, false)));
-            let detached_pids = detached.iter().map(|(p, s, _)| (*p, *s)).collect();
-            return (Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.2).collect() }), detached_pids);
-        }
-        tokio::time::sleep(GROUP_EXIT_POLL).await;
+    if !poll_while(LEFT_RUNNING_AFTER, || group_has_running_member(pid)).await {
+        return (None, Vec::new());
     }
-    (None, Vec::new())
+    let (stopped, mut detached) = pid.map(members_and_their_children_outside).unwrap_or_default();
+    if !terminate_remaining_group(pid).await { return (None, Vec::new()); }
+    detached.retain(|(p, s, _)| started(*p) == Some((*s, false)));
+    let pids = detached.iter().map(|(p, s, _)| (*p, *s)).collect();
+    (Some(LeftRunning { stopped, detached: detached.into_iter().map(|d| d.2).collect() }), pids)
 }
-
 #[cfg(target_os = "linux")]
 fn detached_with_tag(tag: &str, min_start: Option<u64>) -> Vec<(u32, u64)> {
     let (needle, me) = (format!("OPENMAX_CALL_ID={tag}"), std::process::id());
-    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
         let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-        let (start, zombie) = (pid != me).then(|| started(pid))??;
-        if zombie || min_start.is_some_and(|min| start < min) { return None; }
-        std::fs::read(e.path().join("environ")).ok()?.split(|b| *b == 0).any(|v| v == needle.as_bytes()).then_some((pid, start))
+        let (start, z) = (pid != me).then(|| started(pid))??;
+        if z || min_start.is_some_and(|min| start < min) { return None; }
+        fs::read(e.path().join("environ")).ok()?.split(|&b| b == 0).any(|v| v == needle.as_bytes()).then_some((pid, start))
     }).collect()
 }
-
 #[cfg(not(target_os = "linux"))]
 fn detached_with_tag(_: &str, _: Option<u64>) -> Vec<(u32, u64)> { Vec::new() }
-
+type ProcRow = (u32, String, bool, u32, u32, u32);
+fn read_proc_stats() -> Vec<ProcRow> {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| proc_stat(&e.path())).filter(|p| !p.2).collect()
+}
 fn members_and_their_children_outside(group: u32) -> (Vec<String>, Vec<(u32, u64, String)>) {
-    let running: Vec<_> = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| proc_stat(&e.path())).filter(|p| !p.2).collect();
-    let named = |p: &(u32, String, bool, u32, u32, u32)| format!("{} ({})", p.1, p.0);
-    let member = |p: &&(u32, String, bool, u32, u32, u32)| p.4 == group || p.5 == group;
+    let running = read_proc_stats();
+    let named = |p: &ProcRow| format!("{} ({})", p.1, p.0);
+    let member = |p: &&ProcRow| p.4 == group || p.5 == group;
     let members: Vec<_> = running.iter().filter(member).collect();
-    let outside = running.iter().filter(|p| !member(p) && members.iter().any(|m| m.0 == p.3)).filter_map(|p| Some((p.0, start_time(p.0)?, named(p))));
+    let outside = running.iter().filter(|p| !member(p) && members.iter().any(|m| m.0 == p.3))
+        .filter_map(|p| Some((p.0, start_time(p.0)?, named(p))));
     (members.iter().copied().map(named).collect(), outside.collect())
 }
-
-fn proc_stat(dir: &Path) -> Option<(u32, String, bool, u32, u32, u32)> {
-    let stat = String::from_utf8_lossy(&std::fs::read(dir.join("stat")).ok()?).into_owned();
+fn proc_stat(dir: &Path) -> Option<ProcRow> {
+    let stat = String::from_utf8_lossy(&fs::read(dir.join("stat")).ok()?).into_owned();
     let (head, fields) = stat.rsplit_once(')')?;
-    let ((pid, name), f) = (head.split_once(" (")?, fields.split_whitespace().take(4).collect::<Vec<_>>());
-    let exited = *f.first()? == "Z" && std::fs::read_dir(dir.join("task")).is_ok_and(|t| t.count() <= 1);
+    let (pid, name) = head.split_once(" (")?;
+    let f: Vec<_> = fields.split_whitespace().take(4).collect();
+    let exited = *f.first()? == "Z" && fs::read_dir(dir.join("task")).is_ok_and(|t| t.count() <= 1);
     let n = |i: usize| f.get(i)?.parse().ok();
     Some((pid.parse().ok()?, name.into(), exited, n(1)?, n(2)?, n(3)?))
 }
-
 async fn terminate_remaining_group(pid: Option<u32>) -> bool {
     if !group_has_running_member(pid) { return false; }
     stop_group(None, pid, false);
-    let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
-    while group_has_running_member(pid) {
-        if tokio::time::Instant::now() >= deadline { stop_group(None, pid, true); break; }
-        tokio::time::sleep(GROUP_EXIT_POLL).await;
+    if poll_while(TERMINATION_GRACE, || group_has_running_member(pid)).await {
+        stop_group(None, pid, true);
     }
     true
 }
-
-/// Put child in its own process group (and session when `new_session`), resetting SIGINT/SIGQUIT.
 #[cfg(unix)]
 fn configure_process_group(command: &mut std::process::Command) {
+    configure_process_group_opts(command, true);
+}
+#[cfg(unix)]
+fn configure_process_group_opts(command: &mut std::process::Command, raise_oom: bool) {
     use std::os::unix::process::CommandExt;
+    #[cfg(target_os = "linux")]
+    let oom_adj: Option<([u8; 8], usize)> = raise_oom.then(|| {
+        let parent = fs::read_to_string("/proc/self/oom_score_adj").ok().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
+        let child = (parent + 500).min(1000);
+        (child > parent).then(|| {
+            let s = child.to_string();
+            let mut buf = [0u8; 8];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            (buf, s.len())
+        })
+    }).flatten();
+    #[cfg(not(target_os = "linux"))]
+    let _ = raise_oom;
+    // SAFETY: signal, setsid, open, write, and close are async-signal-safe with zero heap allocation.
     unsafe {
         command.pre_exec(move || {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            #[cfg(target_os = "linux")]
+            if let Some((buf, len)) = oom_adj {
+                let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd >= 0 {
+                    let _ = libc::write(fd, buf.as_ptr().cast(), len);
+                    libc::close(fd);
+                }
+            }
             if libc::setsid() != -1 { Ok(()) } else { Err(io::Error::last_os_error()) }
         });
     }
 }
-
 #[cfg(not(unix))]
 fn configure_process_group(_: &mut std::process::Command) {}
-
 static LIVE_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static SPAWNING: Mutex<()> = Mutex::new(());
 static EXITING: AtomicBool = AtomicBool::new(false);
-const EXIT_SPAWN_WAIT: Duration = TERMINATION_GRACE;
-
 fn live_groups() -> std::sync::MutexGuard<'static, Vec<u32>> {
     LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner())
 }
-
-/// Kill every live command group and block new spawns before exit.
 pub fn kill_process_groups() {
     EXITING.store(true, Ordering::SeqCst);
     let deadline = std::time::Instant::now() + EXIT_SPAWN_WAIT;
-    while !matches!(SPAWNING.try_lock(), Ok(_) | Err(std::sync::TryLockError::Poisoned(_))) && std::time::Instant::now() < deadline {
+    while !matches!(SPAWNING.try_lock(), Ok(_) | Err(std::sync::TryLockError::Poisoned(_)))
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(5));
     }
-    for pid in live_groups().iter() { stop_group(None, Some(*pid), true); }
+    for &pid in live_groups().iter() { stop_group(None, Some(pid), true); }
     change_record(RecordChange::Clear);
 }
-
 struct GroupGuard(Option<u32>);
-
 impl GroupGuard {
     fn spawn(command: &mut Command) -> Result<(Child, Self), ProcessError> {
         let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1342,37 +1189,26 @@ impl GroupGuard {
         if let Some(pid) = pid { record(pid); }
         Ok((child, Self(pid)))
     }
-
-    fn settled(mut self) {
-        if let Some(pid) = self.0.take() { forget(&mut live_groups(), pid); unrecord(pid); }
-    }
-}
-
-fn forget(live: &mut Vec<u32>, pid: u32) {
-    if let Some(at) = live.iter().position(|leader| *leader == pid) { live.swap_remove(at); }
-}
-
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
+    fn release(&mut self, kill: bool) {
         if let Some(pid) = self.0.take() {
-            let mut live = live_groups();
-            forget(&mut live, pid);
-            stop_group(None, Some(pid), true);
-            unrecord(pid);
+            forget(&mut live_groups(), pid);
+            if kill { stop_group(None, Some(pid), true); }
+            change_record(RecordChange::Strike(pid));
         }
     }
+    fn settled(mut self) { self.release(false); }
 }
-
-static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-static RECORDER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<RecordChange>>> = std::sync::OnceLock::new();
-
-enum RecordChange { Add(u32, u64), Strike(u32), Clear, Close(std::sync::mpsc::Sender<()>) }
-
-fn change_record(change: RecordChange) {
-    if let Some(Some(recorder)) = RECORDER.get() { let _ = recorder.send(change); }
+fn forget(live: &mut Vec<u32>, pid: u32) {
+    if let Some(at) = live.iter().position(|&l| l == pid) { live.swap_remove(at); }
 }
-
-fn keep_record(mut record: GroupRecord, changes: std::sync::mpsc::Receiver<RecordChange>) {
+impl Drop for GroupGuard {
+    fn drop(&mut self) { self.release(true); }
+}
+static RUN_DIR: OnceLock<PathBuf> = OnceLock::new();
+static RECORDER: OnceLock<Option<mpsc::Sender<RecordChange>>> = OnceLock::new();
+enum RecordChange { Add(u32, u64), Strike(u32), Clear, Close(mpsc::Sender<()>) }
+fn change_record(c: RecordChange) { if let Some(Some(r)) = RECORDER.get() { let _ = r.send(c); } }
+fn keep_record(mut record: GroupRecord, changes: mpsc::Receiver<RecordChange>) {
     for change in changes {
         match change {
             RecordChange::Add(pid, start) => record.add(pid, start),
@@ -1384,32 +1220,25 @@ fn keep_record(mut record: GroupRecord, changes: std::sync::mpsc::Receiver<Recor
         if record.file.is_some() { start_lifeline(&record.path, record.own_start); }
     }
 }
-
-const RECORD_CUT_BYTES: u64 = 4096;
-
-/// Append-only `{data_dir}/run/{pid}.groups` ledger of live process groups for crash/SIGKILL reaping.
 struct GroupRecord {
-    path: PathBuf,
-    own_start: u64,
-    file: Option<std::fs::File>,
-    len: u64,
-    first_len: u64,
-    live: Vec<(u32, u64)>,
+    path: PathBuf, own_start: u64, file: Option<fs::File>, len: u64, first_len: u64, live: Vec<(u32, u64)>,
 }
-
 impl GroupRecord {
-    fn new(path: PathBuf, own_start: u64) -> Self { Self { path, own_start, file: None, len: 0, first_len: 0, live: Vec::new() } }
-
-    fn add(&mut self, pid: u32, start: u64) { self.live.push((pid, start)); self.write(&format!("{pid} {start}\n")); }
-
+    fn new(path: PathBuf, own_start: u64) -> Self {
+        Self { path, own_start, file: None, len: 0, first_len: 0, live: Vec::new() }
+    }
+    fn add(&mut self, pid: u32, start: u64) {
+        self.live.push((pid, start));
+        self.write(&format!("{pid} {start}\n"));
+    }
     fn strike(&mut self, pid: u32) {
         let Some(at) = self.live.iter().position(|(l, _)| *l == pid) else { return };
         let (pid, start) = self.live.swap_remove(at);
         if self.live.is_empty() && self.len > RECORD_CUT_BYTES {
             use std::io::Seek;
-            if let Some(mut file) = self.file.as_ref() {
+            if let Some(mut f) = self.file.as_ref() {
                 #[expect(clippy::disallowed_methods, reason = "cuts back to the first line only while no group is listed")]
-                if file.set_len(self.first_len).and_then(|()| file.seek(io::SeekFrom::Start(self.first_len))).is_ok() {
+                if f.set_len(self.first_len).and_then(|()| f.seek(io::SeekFrom::Start(self.first_len))).is_ok() {
                     self.len = self.first_len;
                     return;
                 }
@@ -1417,52 +1246,43 @@ impl GroupRecord {
         }
         self.write(&format!("-{pid} {start}\n"));
     }
-
     fn write(&mut self, line: &str) {
         use std::io::Write;
-        if let Some(mut file) = self.file.as_ref() {
-            if file.write_all(line.as_bytes()).is_ok() { self.len += line.len() as u64; return; }
+        if let Some(mut f) = self.file.as_ref() {
+            if f.write_all(line.as_bytes()).is_ok() { self.len += line.len() as u64; return; }
             self.file = None;
         }
         let first = first_line(self.own_start, boot_id().as_deref());
         let mut text = format!("{first}\n");
         for (pid, start) in &self.live { text.push_str(&format!("{pid} {start}\n")); }
         #[expect(clippy::disallowed_methods, reason = "rewrites the record whole after a failed append and keeps this handle to append to")]
-        let create = || std::fs::File::create(&self.path);
-        let created = create().or_else(|_| { std::fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?; create() });
-        if let Ok(mut file) = created {
-            if file.write_all(text.as_bytes()).is_ok() {
-                (self.len, self.first_len, self.file) = (text.len() as u64, first.len() as u64 + 1, Some(file));
+        let create = || fs::File::create(&self.path);
+        let created = create().or_else(|_| { fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?; create() });
+        if let Ok(mut f) = created {
+            if f.write_all(text.as_bytes()).is_ok() {
+                (self.len, self.first_len, self.file) = (text.len() as u64, first.len() as u64 + 1, Some(f));
             }
         }
     }
 }
-
 fn record(pid: u32) {
     let Some(run) = RUN_DIR.get() else { return };
-    if let (Some(recorder), Some(start)) = (RECORDER.get_or_init(|| start_recording(run)), start_time(pid)) {
-        let _ = recorder.send(RecordChange::Add(pid, start));
-    }
+    let rec = RECORDER.get_or_init(|| {
+        let me = std::process::id();
+        let rec = GroupRecord::new(run.join(format!("{me}.groups")), start_time(me)?);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("record".into()).spawn(move || keep_record(rec, rx)).ok()?;
+        #[cfg(unix)]
+        unsafe { libc::atexit(close_groups_record) };
+        Some(tx)
+    });
+    if let (Some(tx), Some(start)) = (rec, start_time(pid)) { let _ = tx.send(RecordChange::Add(pid, start)); }
 }
-
-fn start_recording(run: &Path) -> Option<std::sync::mpsc::Sender<RecordChange>> {
-    let pid = std::process::id();
-    let record = GroupRecord::new(run.join(format!("{pid}.groups")), start_time(pid)?);
-    let (recorder, changes) = std::sync::mpsc::channel();
-    std::thread::Builder::new().name("record".into()).spawn(move || keep_record(record, changes)).ok()?;
-    #[cfg(unix)]
-    unsafe { libc::atexit(close_groups_record) };
-    Some(recorder)
-}
-
-pub const LIFELINE_FLAG: &str = "--lifeline";
 #[cfg(unix)]
 static SERVES_LIFELINE: AtomicBool = AtomicBool::new(false);
-
-/// Spawn detached `--lifeline` watcher holding a pipe read end so SIGKILL triggers group reaping.
 #[cfg(unix)]
 fn start_lifeline(record: &Path, own_start: u64) {
-    static LIFELINE: std::sync::OnceLock<Option<std::io::PipeWriter>> = std::sync::OnceLock::new();
+    static LIFELINE: OnceLock<Option<io::PipeWriter>> = OnceLock::new();
     LIFELINE.get_or_init(|| {
         if !SERVES_LIFELINE.load(Ordering::SeqCst) { return None; }
         #[cfg(target_os = "linux")]
@@ -1471,16 +1291,15 @@ fn start_lifeline(record: &Path, own_start: u64) {
         let exe = std::env::current_exe().ok()?;
         let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
         if EXITING.load(Ordering::SeqCst) { return None; }
-        let (reader, writer) = std::io::pipe().ok()?;
-        let mut watcher = std::process::Command::new(exe);
-        std::os::unix::process::CommandExt::arg0(&mut watcher, "openmax");
-        watcher.arg(LIFELINE_FLAG).arg(record).arg(own_start.to_string()).stdin(reader)
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).current_dir("/").env_clear();
-        configure_process_group(&mut watcher);
-        watcher.spawn().ok().map(|_| writer)
+        let (reader, writer) = io::pipe().ok()?;
+        let mut w = std::process::Command::new(exe);
+        std::os::unix::process::CommandExt::arg0(&mut w, "openmax");
+        w.arg(LIFELINE_FLAG).arg(record).arg(own_start.to_string())
+            .stdin(reader).stdout(Stdio::null()).stderr(Stdio::null()).current_dir("/").env_clear();
+        configure_process_group_opts(&mut w, false);
+        w.spawn().ok().map(|_| writer)
     });
 }
-
 #[cfg(unix)]
 pub fn lifeline(args: &[OsString]) -> bool {
     let Some((run, owner, start)) = watched(args) else { return false };
@@ -1488,18 +1307,15 @@ pub fn lifeline(args: &[OsString]) -> bool {
     watch(run, owner, start);
     true
 }
-
 #[cfg(not(unix))]
 pub fn lifeline(_: &[OsString]) -> bool { false }
-
 #[cfg(unix)]
 fn watched(args: &[OsString]) -> Option<(&Path, u32, u64)> {
     let [flag, record, start] = args else { return None };
-    let record = Path::new(record);
-    let owner = record.file_name()?.to_str()?.strip_suffix(".groups").and_then(positive_pid)?;
-    (flag == LIFELINE_FLAG).then_some((record.parent()?, owner, start.to_str()?.parse().ok()?))
+    let rec = Path::new(record);
+    let owner = rec.file_name()?.to_str()?.strip_suffix(".groups").and_then(positive_pid)?;
+    (flag == LIFELINE_FLAG).then_some((rec.parent()?, owner, start.to_str()?.parse().ok()?))
 }
-
 #[cfg(unix)]
 fn watch(run: &Path, owner: u32, owner_start: u64) {
     let (start, deadline) = (owner_start.to_string(), std::time::Instant::now() + TERMINATION_GRACE);
@@ -1509,10 +1325,6 @@ fn watch(run: &Path, owner: u32, owner_start: u64) {
     }
     reap(run);
 }
-
-fn unrecord(pid: u32) { change_record(RecordChange::Strike(pid)); }
-
-/// Reap tool groups left behind by crashed harnesses and initialize recording for this launch.
 #[cfg(unix)]
 pub fn reap_left_behind_groups(data_dir: &Path, serves_lifeline: bool) {
     let Ok(run) = std::path::absolute(data_dir.join("run")) else { return };
@@ -1520,44 +1332,35 @@ pub fn reap_left_behind_groups(data_dir: &Path, serves_lifeline: bool) {
     SERVES_LIFELINE.store(serves_lifeline, Ordering::SeqCst);
     let _ = RUN_DIR.set(run);
 }
-
 #[cfg(not(unix))]
 pub fn reap_left_behind_groups(_: &Path, _: bool) {}
-
 #[cfg(unix)]
 extern "C" fn close_groups_record() {
-    let (closed, done) = std::sync::mpsc::channel();
-    change_record(RecordChange::Close(closed));
-    let _ = done.recv_timeout(RECORD_CLOSE_WAIT);
+    let (tx, rx) = mpsc::channel();
+    change_record(RecordChange::Close(tx));
+    let _ = rx.recv_timeout(RECORD_CLOSE_WAIT);
 }
-
-const RECORD_CLOSE_WAIT: Duration = Duration::from_millis(100);
-
 #[cfg(unix)]
 fn close(record: GroupRecord) {
     if record.file.is_some() && record.live.is_empty() {
-        let _ = std::fs::remove_file(&record.path);
-        if let Some(run) = record.path.parent() { let _ = std::fs::remove_dir(run); }
+        let _ = fs::remove_file(&record.path);
+        if let Some(run) = record.path.parent() { let _ = fs::remove_dir(run); }
     }
 }
-
 #[cfg(unix)]
-fn reap(run: &Path) {
-    if run.exists() { reap_in_boot(run, boot_id().as_deref()); }
-}
-
+fn reap(run: &Path) { if run.exists() { reap_in_boot(run, boot_id().as_deref()); } }
 #[cfg(unix)]
 fn reap_in_boot(run: &Path, boot: Option<&str>) {
     let (own_group, mut groups, mut stale) = (unsafe { libc::getpgrp() } as u32, Vec::new(), Vec::new());
-    for entry in std::fs::read_dir(run).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(run).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name());
         let Some(owner) = name.to_str().and_then(|n| n.strip_suffix(".groups")).and_then(positive_pid) else { continue };
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = fs::read_to_string(&path) else { continue };
         let mut lines = text.lines();
         let first = lines.next();
-        if written_in(boot, first) {
+        if match (boot, first.and_then(|l| l.split_once(' '))) { (Some(b), Some((_, r))) => r == b, _ => true } {
             if owner_is_running(owner, first) { continue; }
-            let listed = recorded_groups(lines).into_iter().filter(|&(pid, start)| start_time(pid) == Some(start));
+            let listed = recorded_groups(lines).into_iter().filter(|&(pid, s)| start_time(pid) == Some(s));
             let (own, others): (Vec<_>, Vec<_>) = listed.partition(|&(pid, _)| pid == own_group);
             groups.extend(others);
             if !own.is_empty() { continue; }
@@ -1565,11 +1368,11 @@ fn reap_in_boot(run: &Path, boot: Option<&str>) {
         stale.push(path);
     }
     stop_groups(&groups, LEFT_BEHIND_GRACE, is_recorded_group);
-    if stale.is_empty() { return; }
-    for path in stale { let _ = std::fs::remove_file(path); }
-    let _ = std::fs::remove_dir(run);
+    if !stale.is_empty() {
+        for p in stale { let _ = fs::remove_file(p); }
+        let _ = fs::remove_dir(run);
+    }
 }
-
 #[cfg(unix)]
 fn recorded_groups<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<(u32, u64)> {
     let mut groups = Vec::new();
@@ -1582,39 +1385,33 @@ fn recorded_groups<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<(u32, u64)> 
     }
     groups
 }
-
 #[cfg(unix)]
 fn positive_pid(text: &str) -> Option<u32> {
-    text.parse::<libc::pid_t>().ok().filter(|&pid| pid > 0).map(|pid| pid as u32)
+    text.parse::<libc::pid_t>().ok().filter(|&p| p > 0).map(|p| p as u32)
 }
-
 #[cfg(unix)]
-fn leader_pid(text: &str) -> Option<u32> { positive_pid(text).filter(|&pid| pid > 1) }
-
+fn leader_pid(text: &str) -> Option<u32> { positive_pid(text).filter(|&p| p > 1) }
 #[cfg(unix)]
 fn owner_is_running(pid: u32, recorded_start: Option<&str>) -> bool {
     if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 { return false; }
     match (started(pid), recorded_start.and_then(|l| l.split(' ').next()?.parse::<u64>().ok())) {
         (Some((_, true)), _) => false,
-        (Some((start, false)), Some(recorded)) => start == recorded,
+        (Some((s, false)), Some(rec)) => s == rec,
         _ => true,
     }
 }
-
 #[cfg(unix)]
 fn stop_groups(groups: &[(u32, u64)], grace: Duration, mut recorded: impl FnMut(u32, u64) -> bool) {
-    let mut stopping: Vec<_> = groups.iter().copied().filter(|&(pid, start)| recorded(pid, start)).collect();
-    for (pid, _) in &stopping { stop_group(None, Some(*pid), false); }
+    let mut stopping: Vec<_> = groups.iter().copied().filter(|&(p, s)| recorded(p, s)).collect();
+    for &(pid, _) in &stopping { stop_group(None, Some(pid), false); }
     let deadline = std::time::Instant::now() + grace;
     loop {
-        stopping.retain(|&(pid, start)| recorded(pid, start) || !session_groups(Path::new("/proc"), pid).is_empty());
+        stopping.retain(|&(p, s)| recorded(p, s) || !session_groups(Path::new("/proc"), p).is_empty());
         if stopping.is_empty() || std::time::Instant::now() >= deadline { break; }
         sleep_on_time(GROUP_EXIT_POLL);
     }
     for (pid, _) in stopping { stop_group(None, Some(pid), true); }
 }
-
-/// High-precision timer sleep on macOS (NOTE_CRITICAL kevent avoids QoS clamping).
 #[cfg(target_os = "macos")]
 pub fn sleep_on_time(time: Duration) {
     let mut timer: libc::kevent = unsafe { std::mem::zeroed() };
@@ -1622,105 +1419,79 @@ pub fn sleep_on_time(time: Duration) {
     (timer.fflags, timer.data) = (libc::NOTE_USECONDS | libc::NOTE_CRITICAL, time.as_micros() as libc::intptr_t);
     let mut fired = timer;
     unsafe {
-        let queue = libc::kqueue();
-        libc::kevent(queue, &timer, 1, &mut fired, 1, std::ptr::null());
-        libc::close(queue);
+        let q = libc::kqueue();
+        libc::kevent(q, &timer, 1, &mut fired, 1, std::ptr::null());
+        libc::close(q);
     }
     if fired.flags & libc::EV_ERROR != 0 { std::thread::sleep(time); }
 }
-
 #[cfg(not(target_os = "macos"))]
 pub fn sleep_on_time(time: Duration) { std::thread::sleep(time); }
-
 #[cfg(unix)]
 fn is_recorded_group(pid: u32, start: u64) -> bool {
     process_group_exists(Some(pid)) && start_time(pid).is_none_or(|now| now == start)
 }
-
 fn first_line(own_start: u64, boot: Option<&str>) -> String {
     boot.map_or_else(|| own_start.to_string(), |b| format!("{own_start} {b}"))
 }
-
-#[cfg(unix)]
-fn written_in(boot: Option<&str>, first_line: Option<&str>) -> bool {
-    match (boot, first_line.and_then(|l| l.split_once(' '))) { (Some(b), Some((_, r))) => r == b, _ => true }
-}
-
 #[cfg(target_os = "linux")]
 fn boot_id() -> Option<String> {
-    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let id = id.trim();
     (!id.is_empty() && !id.contains(' ')).then(|| id.to_owned())
 }
-
 #[cfg(not(target_os = "linux"))]
 fn boot_id() -> Option<String> { None }
-
 #[cfg(target_os = "macos")]
 fn started(pid: u32) -> Option<(u64, bool)> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let read = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
-    (read == size).then(|| (info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, info.pbi_status == libc::SZOMB))
+    let r = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
+    (r == size).then(|| (info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, info.pbi_status == libc::SZOMB))
 }
-
 #[cfg(target_os = "linux")]
 fn started(pid: u32) -> Option<(u64, bool)> {
-    stat_started(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    stat_started(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
-
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn started(_: u32) -> Option<(u64, bool)> { None }
-
-pub(crate) fn start_time(pid: u32) -> Option<u64> { started(pid).map(|(start, _)| start) }
-
+pub(crate) fn start_time(pid: u32) -> Option<u64> { started(pid).map(|(s, _)| s) }
 #[cfg(any(target_os = "linux", test))]
 fn stat_started(stat: &str) -> Option<(u64, bool)> {
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-    let exited = fields.next()? == "Z";
-    Some((fields.nth(22 - 4)?.parse().ok()?, exited))
+    let mut f = stat.rsplit_once(')')?.1.split_whitespace();
+    let z = f.next()? == "Z";
+    Some((f.nth(22 - 4)?.parse().ok()?, z))
 }
-
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn stat_group(stat: &str) -> Option<(u32, u32, bool)> {
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-    let exited = fields.next()? == "Z";
-    Some((fields.nth(1)?.parse().ok()?, fields.next()?.parse().ok()?, exited))
+    let mut f = stat.rsplit_once(')')?.1.split_whitespace();
+    let z = f.next()? == "Z";
+    Some((f.nth(1)?.parse().ok()?, f.next()?.parse().ok()?, z))
 }
-
 #[cfg(target_os = "linux")]
 fn session_groups(proc: &Path, session: u32) -> Vec<u32> {
-    let mut groups: Vec<u32> = std::fs::read_dir(proc).into_iter().flatten().flatten()
-        .filter_map(|e| std::fs::read(e.path().join("stat")).ok())
+    let mut g: Vec<u32> = fs::read_dir(proc).into_iter().flatten().flatten()
+        .filter_map(|e| fs::read(e.path().join("stat")).ok())
         .filter_map(|s| stat_group(&String::from_utf8_lossy(&s)))
         .filter(|&(g, of, _)| of == session && g != session).map(|g| g.0).collect();
-    groups.sort_unstable();
-    groups.dedup();
-    groups
+    g.sort_unstable();
+    g.dedup();
+    g
 }
-
 #[cfg(not(target_os = "linux"))]
 fn session_groups(_: &Path, _: u32) -> Vec<u32> { Vec::new() }
-
 #[cfg(all(test, unix))]
 thread_local! {
-    /// Set by [`PausedSpawn`] for the next spawn on its thread: the pipe the
-    /// child reports its fork on, the pipe it waits on before exec, and that
-    /// pipe's write end.
     static PAUSE_BEFORE_EXEC: std::cell::Cell<Option<[std::os::fd::RawFd; 3]>> =
         const { std::cell::Cell::new(None) };
 }
-
 #[cfg(all(test, unix))]
 fn hold_before_exec(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     let Some([forked, resume, resume_writer]) = PAUSE_BEFORE_EXEC.take() else { return };
-    // SAFETY: close, write, and read are async-signal-safe, the only kind of
-    // call allowed between fork and exec.
+    // SAFETY: close, write, and read are async-signal-safe between fork and exec.
     unsafe {
         command.as_std_mut().pre_exec(move || {
-            // The child's own copy of the write end would keep it waiting
-            // forever if the test let go without writing.
             libc::close(resume_writer);
             let mut byte = 0_u8;
             libc::write(forked, (&raw const byte).cast(), 1);
@@ -1729,24 +1500,18 @@ fn hold_before_exec(command: &mut Command) {
         });
     }
 }
-
-/// A command started through [`run_process`] and held between fork and exec,
-/// the window in which a spawning child holds a copy of every descriptor the
-/// harness has open. Dropping it lets the child exec and waits for the
-/// command to finish.
 #[cfg(all(test, unix))]
 pub(crate) struct PausedSpawn {
-    resume: Option<std::io::PipeWriter>,
+    resume: Option<io::PipeWriter>,
     spawner: Option<std::thread::JoinHandle<()>>,
 }
-
 #[cfg(all(test, unix))]
 impl PausedSpawn {
     pub(crate) fn start() -> Self {
         use std::io::Read;
         use std::os::fd::AsRawFd;
-        let (mut forked, forked_writer) = std::io::pipe().unwrap();
-        let (resume_reader, resume) = std::io::pipe().unwrap();
+        let (mut forked, forked_writer) = io::pipe().unwrap();
+        let (resume_reader, resume) = io::pipe().unwrap();
         let fds = [forked_writer.as_raw_fd(), resume_reader.as_raw_fd(), resume.as_raw_fd()];
         let spawner = std::thread::spawn(move || {
             PAUSE_BEFORE_EXEC.set(Some(fds));
@@ -1758,14 +1523,12 @@ impl PausedSpawn {
                 timeout: Duration::from_secs(30),
                 idle_watch: IdleWatch::Off,
                 capture: CaptureSpec { head_bytes: 64, tail_bytes: 64, spill_dir: None, spill_bytes_per_stream: 1024, redraws: false },
-                    env_allowlist: None,
+                env_allowlist: None,
                 self_link: false,
                 env: Vec::new(),
             };
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let output = runtime.block_on(run_process(request, Arc::new(CancelToken::default())));
-            // Held until the spawn returns, so a spawn that never forked
-            // reads as end of file instead of a wait that never ends.
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let output = rt.block_on(run_process(request, Arc::new(CancelToken::default())));
             drop((forked_writer, resume_reader));
             assert!(output.is_ok(), "the held command failed once resumed");
         });
@@ -1773,55 +1536,46 @@ impl PausedSpawn {
         Self { resume: Some(resume), spawner: Some(spawner) }
     }
 }
-
 #[cfg(all(test, unix))]
 impl Drop for PausedSpawn {
     fn drop(&mut self) {
         use std::io::Write;
-        if let Some(mut resume) = self.resume.take() {
-            let _ = resume.write_all(&[0]);
-        }
-        if let Some(spawner) = self.spawner.take() {
-            let finished = spawner.join();
-            if !std::thread::panicking() {
-                finished.unwrap();
-            }
+        if let Some(mut r) = self.resume.take() { let _ = r.write_all(&[0]); }
+        if let Some(s) = self.spawner.take() {
+            let fin = s.join();
+            if !std::thread::panicking() { fin.unwrap(); }
         }
     }
 }
-
 fn stop_group(child: Option<&mut Child>, pid: Option<u32>, kill: bool) {
     #[cfg(unix)]
-    {
+    if let Some(p) = pid {
         let _ = child;
-        signal_group(pid, if kill { libc::SIGKILL } else { libc::SIGTERM });
+        let sig = if kill { libc::SIGKILL } else { libc::SIGTERM };
+        unsafe { libc::kill(-(p as libc::pid_t), sig) };
+        for g in session_groups(Path::new("/proc"), p) { unsafe { libc::kill(-(g as libc::pid_t), sig) }; }
     }
     #[cfg(not(unix))]
     let _ = (pid, kill, child.map(|c| c.start_kill()));
 }
-
 #[cfg(unix)]
 fn process_group_exists(pid: Option<u32>) -> bool {
     pid.is_some_and(|p| unsafe { libc::kill(-(p as libc::pid_t), 0) == 0 })
 }
-
 #[cfg(not(unix))]
 fn process_group_exists(_: Option<u32>) -> bool { false }
-
 #[cfg(target_os = "linux")]
 fn group_has_running_member(pid: Option<u32>) -> bool {
     let proc = Path::new("/proc");
-    let Some(group) = pid.filter(|&g| process_group_exists(pid) || !session_groups(proc, g).is_empty()) else { return false };
-    !(only_exited_members(proc, group) && only_exited_members(proc, group))
+    let Some(g) = pid.filter(|&g| process_group_exists(pid) || !session_groups(proc, g).is_empty()) else { return false };
+    !(only_exited_members(proc, g) && only_exited_members(proc, g))
 }
-
 #[cfg(not(target_os = "linux"))]
 fn group_has_running_member(pid: Option<u32>) -> bool { process_group_exists(pid) }
-
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn only_exited_members(proc: &Path, group: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir(proc) else { return false };
-    let exited = |stat: &Path| stat_group(&std::fs::read_to_string(stat).unwrap_or_default()).map(|(m, s, z)| (m == group || s == group, z));
+    let Ok(entries) = fs::read_dir(proc) else { return false };
+    let exited = |s: &Path| stat_group(&fs::read_to_string(s).unwrap_or_default()).map(|(m, s, z)| (m == group || s == group, z));
     let mut found = false;
     for entry in entries.flatten() {
         if entry.file_name().to_str().and_then(positive_pid).is_none() { continue; }
@@ -1830,18 +1584,10 @@ fn only_exited_members(proc: &Path, group: u32) -> bool {
             Some((true, true)) => found = true,
             _ => continue,
         }
-        let Ok(tasks) = std::fs::read_dir(entry.path().join("task")) else { return false };
+        let Ok(tasks) = fs::read_dir(entry.path().join("task")) else { return false };
         if !tasks.flatten().all(|t| exited(&t.path().join("stat")).is_some_and(|(_, z)| z)) { return false; }
     }
     found
-}
-
-#[cfg(unix)]
-fn signal_group(pid: Option<u32>, signal: libc::c_int) {
-    if let Some(pid) = pid {
-        unsafe { libc::kill(-(pid as libc::pid_t), signal) };
-        session_groups(Path::new("/proc"), pid).into_iter().for_each(|g| unsafe { libc::kill(-(g as libc::pid_t), signal); });
-    }
 }
 
 #[cfg(test)]
@@ -3270,9 +3016,6 @@ mod tests {
             "stdout",
             stop.clone(),
             None,
-            None,
-            None,
-            None,
         ));
         writer.write_all(b"partial").await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4415,5 +4158,21 @@ mod tests {
         assert!(sustained.info().is_some(), "sustained newline-free period-3 spam must trigger");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn spawned_child_raises_oom_score_adj_above_parent() {
+        let Ok(raw) = std::fs::read_to_string("/proc/self/oom_score_adj") else { return };
+        let Ok(parent) = raw.trim().parse::<i32>() else { return };
+        if parent >= 1000 { return; }
+        let out = run_process(
+            request("cat", &["/proc/self/oom_score_adj"]),
+            Arc::new(CancelToken::default()),
+        ).await.unwrap();
+        assert!(matches!(out.termination, Termination::Exited(s) if s.success()));
+        let child: i32 = String::from_utf8_lossy(&out.stdout.rendered_bytes()).trim().parse().unwrap();
+        assert!(child > parent, "expected child oom_score_adj ({child}) > parent ({parent})");
+        assert_eq!(child, (parent + 500).min(1000));
     }
 }
