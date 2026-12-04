@@ -24,6 +24,10 @@ RELAY_PORT = 18080
 EVAL_HOME = "/tmp/eval-home"
 PROMPT_FILE = "/tmp/eval-prompt.txt"
 
+SUPPORTED_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
+_OPENCODE_OPENAI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
+_OPENCODE_ANTHROPIC_EFFORTS = frozenset({"low", "medium", "high", "max"})
+
 
 @dataclass(frozen=True)
 class ArmSpec:
@@ -113,6 +117,68 @@ def load_custom_arm(spec_str: str) -> ArmSpec:
     return ArmSpec(name=name, kind="custom", artifact=artifact, custom_config=cfg)
 
 
+def split_vs_spec(entry: str) -> List[str]:
+    """Split a comma-separated `--vs` spec without splitting inside `{...}` JSON objects."""
+    raw = entry.strip()
+    if not raw:
+        return []
+    items: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"' and depth > 0:
+            in_string = True
+            buf.append(ch)
+        elif ch == "{":
+            depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            tok = "".join(buf).strip()
+            if tok:
+                items.append(tok)
+            buf.clear()
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def validate_arm_effort(arm: ArmSpec, wire_api: str, effort: Optional[str]) -> Optional[str]:
+    """Normalize and validate `--effort` for `arm` + `wire_api`, raising ValueError if unsupported."""
+    eff = effort.strip().lower() if isinstance(effort, str) and effort.strip() else None
+    if eff is None or eff == "default":
+        return None
+    if eff not in SUPPORTED_EFFORTS:
+        raise ValueError(
+            f"unsupported --effort {effort!r}: expected 'default' or one of {sorted(SUPPORTED_EFFORTS)}"
+        )
+    wire = normalize_wire_api(wire_api)
+    if arm.kind == "opencode":
+        allowed = _OPENCODE_ANTHROPIC_EFFORTS if wire == "anthropic" else _OPENCODE_OPENAI_EFFORTS
+        if eff not in allowed:
+            raise ValueError(
+                f"opencode on {wire} wire does not support --effort {eff!r}; "
+                f"expected one of {sorted(allowed)}"
+            )
+    return eff
+
+
 def resolve_arms(
     openmax_spec: Optional[str],
     vs_specs: List[str],
@@ -126,10 +192,7 @@ def resolve_arms(
 
     seen = {"openmax"}
     for entry in vs_specs:
-        for item in entry.split(","):
-            tok = item.strip()
-            if not tok:
-                continue
+        for tok in split_vs_spec(entry):
             if tok.startswith("{") or tok.endswith(".json") or Path(tok).is_file():
                 arm = load_custom_arm(tok)
             else:
@@ -142,7 +205,7 @@ def resolve_arms(
                 if rival_name not in RIVAL_PINS:
                     raise ValueError(
                         f"unknown --vs arm {tok!r}: expected one of {sorted(RIVAL_PINS)} "
-                        f"(optionally with @version) or a custom .json file"
+                        f"(optionally with @version) or a custom .json file / inline JSON"
                     )
                 art = resolve_rival(
                     rival_name,
@@ -178,9 +241,7 @@ def build_arm_invocation(
     """Build container mounts, config files, env, and command for an arm trial."""
     base_url = trial_base_url(trial_id)
     wire = normalize_wire_api(wire_api)
-    eff = effort.strip().lower() if isinstance(effort, str) and effort.strip() else None
-    if eff == "default":
-        eff = None
+    eff = validate_arm_effort(arm, wire, effort)
 
     common_env = {
         "HOME": EVAL_HOME,
@@ -263,7 +324,7 @@ def build_arm_invocation(
             ]
         )
         cmd_parts = [
-            "/opt/eval-tools/codex/node_modules/.bin/codex",
+            "/opt/eval-tools/codex/bin/codex",
             "exec",
             "--dangerously-bypass-approvals-and-sandbox",
             "--skip-git-repo-check",
@@ -273,7 +334,10 @@ def build_arm_invocation(
         if eff is not None:
             cmd_parts.extend(["-c", f"model_reasoning_effort={eff}"])
         cmd_parts.append("-")
-        shell_cmd = f"{' '.join(shlex.quote(p) for p in cmd_parts)} < {shlex.quote(PROMPT_FILE)}"
+        shell_cmd = (
+            'PATH="/opt/eval-tools/codex/bin:$PATH" '
+            f"{' '.join(shlex.quote(p) for p in cmd_parts)} < {shlex.quote(PROMPT_FILE)}"
+        )
         env = dict(common_env)
         env["OPENAI_BASE_URL"] = base_url
         env["OPENAI_API_KEY"] = trial_token
@@ -300,7 +364,7 @@ def build_arm_invocation(
             }
         }
         cmd_parts = [
-            "/opt/eval-tools/pi/node_modules/.bin/pi",
+            "/opt/eval-tools/pi/bin/pi",
             "-p",
             "--no-session",
             "--provider",
@@ -310,7 +374,10 @@ def build_arm_invocation(
         ]
         if eff is not None:
             cmd_parts.extend(["--thinking", eff])
-        shell_cmd = f"{' '.join(shlex.quote(p) for p in cmd_parts)} < {shlex.quote(PROMPT_FILE)}"
+        shell_cmd = (
+            'PATH="/opt/eval-tools/pi/bin:$PATH" '
+            f"{' '.join(shlex.quote(p) for p in cmd_parts)} < {shlex.quote(PROMPT_FILE)}"
+        )
         env = dict(common_env)
         env["EVAL_TRIAL_TOKEN"] = trial_token
         env["OPENAI_BASE_URL"] = base_url
@@ -328,7 +395,20 @@ def build_arm_invocation(
 
     if arm.kind == "opencode":
         assert arm.artifact is not None
-        npm_pkg = "@ai-sdk/anthropic" if wire == "anthropic" else "@ai-sdk/openai-compatible"
+        if wire == "anthropic":
+            npm_pkg = "@ai-sdk/anthropic"
+        elif wire == "responses":
+            npm_pkg = "@ai-sdk/openai"
+        else:
+            npm_pkg = "@ai-sdk/openai-compatible"
+        model_cfg: Dict[str, Any] = {"name": model}
+        if eff is not None:
+            if wire == "anthropic":
+                model_cfg["options"] = {"effort": eff}
+                model_cfg["variants"] = {eff: {"effort": eff}}
+            else:
+                model_cfg["options"] = {"reasoningEffort": eff}
+                model_cfg["variants"] = {eff: {"reasoningEffort": eff}}
         oc_cfg = {
             "$schema": "https://opencode.ai/config.json",
             "provider": {
@@ -339,21 +419,31 @@ def build_arm_invocation(
                         "apiKey": "{env:EVAL_TRIAL_TOKEN}",
                     },
                     "models": {
-                        model: {"name": model},
+                        model: model_cfg,
                     },
                 }
             },
             "model": f"eval/{model}",
         }
-        bin_path = "/opt/eval-tools/opencode/node_modules/.bin/opencode"
+        cmd_parts = [
+            "/opt/eval-tools/opencode/bin/opencode",
+            "run",
+            "--model",
+            f"eval/{model}",
+        ]
+        if eff is not None:
+            cmd_parts.extend(["--variant", eff])
         shell_cmd = (
-            f"{shlex.quote(bin_path)} run --model {shlex.quote('eval/' + model)} "
+            'PATH="/opt/eval-tools/opencode/bin:$PATH" '
+            f"{' '.join(shlex.quote(p) for p in cmd_parts)} "
             f'"$(cat {shlex.quote(PROMPT_FILE)})"'
         )
         env = dict(common_env)
         env["EVAL_TRIAL_TOKEN"] = trial_token
         env["OPENAI_BASE_URL"] = base_url
         env["OPENAI_API_KEY"] = trial_token
+        env["ANTHROPIC_BASE_URL"] = base_url
+        env["ANTHROPIC_API_KEY"] = trial_token
         env["XDG_CONFIG_HOME"] = f"{EVAL_HOME}/.config"
         files = {f"{EVAL_HOME}/.config/opencode/opencode.json": json.dumps(oc_cfg, indent=2) + "\n"}
         return ArmInvocation(
@@ -367,7 +457,7 @@ def build_arm_invocation(
     if arm.kind == "claude":
         assert arm.artifact is not None
         cmd_parts = [
-            "/opt/eval-tools/claude/node_modules/.bin/claude",
+            "/opt/eval-tools/claude/bin/claude",
             "-p",
             "--dangerously-skip-permissions",
             "--model",
@@ -375,7 +465,10 @@ def build_arm_invocation(
         ]
         if eff is not None:
             cmd_parts.extend(["--effort", eff])
-        shell_cmd = f"{' '.join(shlex.quote(p) for p in cmd_parts)} < {shlex.quote(PROMPT_FILE)}"
+        shell_cmd = (
+            'PATH="/opt/eval-tools/claude/bin:$PATH" '
+            f"{' '.join(shlex.quote(p) for p in cmd_parts)} < {shlex.quote(PROMPT_FILE)}"
+        )
         env = dict(common_env)
         env["ANTHROPIC_BASE_URL"] = base_url
         env["ANTHROPIC_API_KEY"] = trial_token

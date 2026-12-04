@@ -5,11 +5,13 @@ from __future__ import annotations
 import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import hashlib
 import io
 import json
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -29,7 +31,11 @@ from evals.repro.adapters import (
     build_arm_invocation,
 )
 from evals.repro.meter import MeterProxy
-from evals.repro.tasks import TaskSpec, stage_agent_build_context
+from evals.repro.tasks import (
+    TaskSpec,
+    stage_agent_build_context,
+    validate_and_stage_workspace,
+)
 
 SOCAT_IMAGE = "alpine/socat"
 
@@ -150,6 +156,18 @@ def _slug(text: str, max_len: int = 36) -> str:
     return (cleaned or "x")[:max_len]
 
 
+def make_trial_id(arm_name: str, task_id: str) -> str:
+    """Build a deterministic, collision-free trial_id with an 8-char SHA-256 task suffix."""
+    arm_slug = _slug(arm_name, 20)
+    if arm_slug != arm_name.lower():
+        arm_hash = hashlib.sha256(arm_name.encode("utf-8")).hexdigest()[:6]
+        arm_part = f"{_slug(arm_name, 13)}-{arm_hash}"
+    else:
+        arm_part = arm_slug
+    task_hash = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:8]
+    return f"{arm_part}__{_slug(task_id, 32)}-{task_hash}"
+
+
 def _scrub_text(text: str, secrets_to_mask: List[str]) -> str:
     out = text
     for sec in secrets_to_mask:
@@ -221,7 +239,8 @@ def ensure_task_image(task: TaskSpec, offline: bool, registry: _CleanupRegistry)
         _ensure_image_present(task.docker_image, offline=offline)
         return task.docker_image
 
-    tag = f"repro-task-{_slug(task.task_id, 40)}:{task.content_sha256[:12]}"
+    task_hash = hashlib.sha256(task.task_id.encode("utf-8")).hexdigest()[:8]
+    tag = f"repro-task-{_slug(task.task_id, 32)}-{task_hash}:{task.content_sha256[:12]}"
     probe = subprocess.run(
         ["docker", "image", "inspect", tag],
         stdout=subprocess.DEVNULL,
@@ -328,6 +347,133 @@ def _run_with_timeout(
     )
 
 
+_KILL_NON_PID1_SCRIPT = r'''
+self=$$
+i=0
+while [ "$i" -lt 20 ]; do
+  found=0
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    [ "$pid" = "1" ] && continue
+    [ "$pid" = "$self" ] && continue
+    [ -r "$p/status" ] || continue
+    state=""
+    while IFS= read -r line; do
+      case "$line" in
+        State:*) state=$line; break ;;
+      esac
+    done < "$p/status" 2>/dev/null || continue
+    case "$state" in
+      *"Z ("*|*"X ("*) continue ;;
+    esac
+    kill -STOP "$pid" 2>/dev/null || true
+    found=1
+  done
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    [ "$pid" = "1" ] && continue
+    [ "$pid" = "$self" ] && continue
+    [ -r "$p/status" ] || continue
+    state=""
+    while IFS= read -r line; do
+      case "$line" in
+        State:*) state=$line; break ;;
+      esac
+    done < "$p/status" 2>/dev/null || continue
+    case "$state" in
+      *"Z ("*|*"X ("*) continue ;;
+    esac
+    kill -9 "$pid" 2>/dev/null || true
+  done
+  [ "$found" -eq 0 ] && exit 0
+  i=$((i + 1))
+  sleep 0.05 2>/dev/null || sleep 1
+done
+exit 1
+'''
+
+
+def _terminate_container_processes(container: str) -> None:
+    """SIGSTOP+SIGKILL every live non-PID-1 process inside `container` before grading."""
+    proc = subprocess.run(
+        ["docker", "exec", "-u", "0", container, "sh", "-c", _KILL_NON_PID1_SCRIPT],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        # Fallback without `-u 0` for restricted runtimes; still fail closed if processes survive.
+        proc = subprocess.run(
+            ["docker", "exec", container, "sh", "-c", _KILL_NON_PID1_SCRIPT],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to terminate all non-PID-1 processes in {container} before grading: "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+
+
+def _prepare_verifier_dirs(container: str) -> None:
+    """Clear any agent-created /tests or /logs/verifier (including forged reward.txt) before grading."""
+    script = (
+        "chmod -R u+rwx /tests /logs/verifier 2>/dev/null || true; "
+        "if [ -L /logs ] || { [ -e /logs ] && [ ! -d /logs ]; }; then rm -f /logs; fi && "
+        "rm -rf /tests /logs/verifier && "
+        "mkdir -p /tests /logs/verifier"
+    )
+    proc = subprocess.run(
+        ["docker", "exec", container, "sh", "-c", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to reset verifier directories in {container}: "
+            f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+
+
+def _compute_verification_outcome(
+    task_fmt: str,
+    verify_exit: Optional[int],
+    verify_timed_out: bool,
+    harbor_reward: Optional[float],
+) -> Tuple[bool, float]:
+    """Score verifier exit status; read reward.txt ONLY for Harbor tasks."""
+    if verify_timed_out:
+        return False, 0.0
+    if task_fmt == "harbor" and harbor_reward is not None:
+        return harbor_reward >= 1.0, harbor_reward
+    passed = verify_exit == 0
+    return passed, (1.0 if passed else 0.0)
+
+
+def _copy_minimal_workspace(
+    container: str,
+    task: TaskSpec,
+    registry: _CleanupRegistry,
+) -> None:
+    """Validate and stage minimal image.txt workspace/ before copying into `container`."""
+    if task.fmt != "minimal" or task.dockerfile is not None or task.workspace_dir is None:
+        return
+    tmp_ws = Path(tempfile.mkdtemp(prefix=f"repro-ws-{_slug(task.task_id, 20)}-"))
+    registry.add_temp_dir(tmp_ws)
+    try:
+        staged_ws = validate_and_stage_workspace(task.workspace_dir, tmp_ws / "ws")
+        subprocess.run(
+            ["docker", "cp", f"{staged_ws}/.", f"{container}:{task.workdir}/"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    finally:
+        registry.remove_temp_dir(tmp_ws)
+
+
 def _check_container_pre_agent_clean(container: str, task: TaskSpec) -> bool:
     """Confirm benchmark tests/verify scripts do not exist inside the agent container before execution."""
     checks = [
@@ -335,7 +481,9 @@ def _check_container_pre_agent_clean(container: str, task: TaskSpec) -> bool:
         "test ! -e /solution",
     ]
     if task.fmt == "minimal":
-        checks.append(f"test ! -e {task.workdir}/verify.sh")
+        wd = shlex.quote(task.workdir)
+        for forbidden in ("verify.sh", "test.sh", "tests", "solution"):
+            checks.append(f"test ! -e {wd}/{forbidden}")
     script = " && ".join(checks)
     proc = subprocess.run(
         ["docker", "exec", container, "sh", "-c", script],
@@ -379,7 +527,7 @@ def _run_single_trial(
     offline: bool,
     registry: _CleanupRegistry,
 ) -> TrialResult:
-    trial_id = f"{_slug(arm.name, 20)}__{_slug(task.task_id, 40)}"
+    trial_id = make_trial_id(arm.name, task.task_id)
     suffix = f"{run_id}-{_slug(arm.name, 12)}-{_slug(task.task_id, 24)}-{secrets.token_hex(3)}"
     net_name = f"repro-net-{suffix}"
     relay_name = f"repro-relay-{suffix}"
@@ -479,7 +627,7 @@ def _run_single_trial(
         for host_p, container_p, ro in invocation.mounts:
             mode = "ro" if ro else "rw"
             agent_cmd.extend(["-v", f"{host_p}:{container_p}:{mode}"])
-        agent_cmd.extend([image, "sh", "-c", "while :; do sleep 3600; done"])
+        agent_cmd.extend([image, "sh", "-c", "exec sleep 8640000"])
 
         proc = subprocess.run(agent_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -494,14 +642,8 @@ def _run_single_trial(
             stderr=subprocess.PIPE,
         )
 
-        # Copy workspace/ for image.txt minimal tasks that did not bake workspace via Dockerfile.
-        if task.fmt == "minimal" and task.dockerfile is None and task.workspace_dir is not None:
-            subprocess.run(
-                ["docker", "cp", f"{task.workspace_dir}/.", f"{agent_name}:{task.workdir}/"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
+        # Validate + stage workspace/ for image.txt minimal tasks before copying into container.
+        _copy_minimal_workspace(agent_name, task, registry)
 
         # Inject prompt + arm config files (strictly NO tests/ or solution/).
         inject_map = dict(invocation.files)
@@ -525,21 +667,9 @@ def _run_single_trial(
             timeout_secs=effective_timeout,
             stop_event=registry.stop_event,
         )
-        if timed_out:
-            # Terminate any surviving child processes inside the container before grading.
-            subprocess.run(
-                [
-                    "docker",
-                    "exec",
-                    agent_name,
-                    "sh",
-                    "-c",
-                    "for p in openmax codex pi opencode claude node; do pkill -9 -x \"$p\" 2>/dev/null || true; done",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+        # Unconditionally terminate ALL non-PID-1 processes (including detached background code)
+        # before revoking token or copying hidden /tests into the container.
+        _terminate_container_processes(agent_name)
 
         (trial_dir / "agent.stdout.log").write_text(
             _scrub_text(agent_stdout, secrets_to_mask), encoding="utf-8"
@@ -552,13 +682,8 @@ def _run_single_trial(
         ledger_summary = meter.revoke_trial(trial_id)
         token_revoked_at = float(ledger_summary.get("revoked_at") or time.time())
 
-        # 6. Copy tests/ or verify.sh AFTER revocation and run verifier.
-        subprocess.run(
-            ["docker", "exec", agent_name, "mkdir", "-p", "/tests", "/logs/verifier"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        # 6. Clear /tests and /logs/verifier, copy tests/ or verify.sh AFTER revocation, and grade.
+        _prepare_verifier_dirs(agent_name)
         tests_copied_at = time.time()
         if task.fmt == "harbor" and task.tests_dir is not None:
             subprocess.run(
@@ -612,17 +737,17 @@ def _run_single_trial(
             _scrub_text(v_err, secrets_to_mask), encoding="utf-8"
         )
 
-        if v_timed_out:
-            passed = False
-            reward = 0.0
-        else:
-            harbor_reward = _read_harbor_reward(agent_name)
-            if harbor_reward is not None:
-                reward = harbor_reward
-                passed = harbor_reward >= 1.0
-            else:
-                passed = verify_exit == 0
-                reward = 1.0 if passed else 0.0
+        harbor_reward = (
+            _read_harbor_reward(agent_name)
+            if (task.fmt == "harbor" and not v_timed_out)
+            else None
+        )
+        passed, reward = _compute_verification_outcome(
+            task.fmt,
+            verify_exit,
+            v_timed_out,
+            harbor_reward,
+        )
 
         # Refresh ledger summary after grading so post_exit_attempts (if any) are captured.
         ledger_summary = meter.get_trial_summary(trial_id)

@@ -2,28 +2,56 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import hashlib
 import http.client
 import http.server
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from evals.repro.adapters import ArmSpec, build_arm_invocation, load_custom_arm, trial_base_url
-from evals.repro.cli import infer_upstream_and_wire
-from evals.repro.meter import MeterProxy, MockUpstreamServer
-from evals.repro.prices import compute_cost_usd, parse_price_override, resolve_price
+from evals.repro.adapters import (
+    ArmSpec,
+    build_arm_invocation,
+    load_custom_arm,
+    resolve_arms,
+    split_vs_spec,
+    trial_base_url,
+    validate_arm_effort,
+)
+from evals.repro.cli import infer_upstream_and_wire, main as cli_main
+from evals.repro.meter import MeterProxy, MockUpstreamServer, _TRIAL_PATH_RE
+from evals.repro.prices import (
+    compute_cost_usd,
+    parse_price_override,
+    require_price_for_run,
+    resolve_price,
+)
+from evals.repro.runner import (
+    _KILL_NON_PID1_SCRIPT,
+    _CleanupRegistry,
+    _compute_verification_outcome,
+    _copy_minimal_workspace,
+    _prepare_verifier_dirs,
+    _terminate_container_processes,
+    make_trial_id,
+)
 from evals.repro.scorecard import (
     bootstrap_paired_diff,
     bootstrap_paired_ratio,
@@ -33,19 +61,23 @@ from evals.repro.scorecard import (
 )
 from evals.repro.tasks import (
     TaskLeakError,
+    TaskSpec,
     assert_no_forbidden_files,
     discover_tasks,
     load_task,
     parse_toml,
     stage_agent_build_context,
+    validate_and_stage_workspace,
     validate_dockerfile_no_forbidden_refs,
 )
 from evals.repro.tools import (
     ChecksumVerificationError,
     ToolArtifact,
+    build_rival_install_script,
     detect_linux_arch,
     parse_sha256_sum,
     resolve_openmax,
+    resolve_rival,
     sha256_file,
     verify_file_against_sha256_sum,
 )
@@ -756,6 +788,617 @@ class TestScorecardAndAudit(unittest.TestCase):
             )
             by_name = {c["name"]: c["passed"] for c in audit["checks"]}
             self.assertFalse(by_name["paired_completeness"])
+
+
+class TestGreptileReviewRegressions(unittest.TestCase):
+    """Targeted regression tests for all 12 Greptile PR #723 review findings."""
+
+    # #1: Only read /logs/verifier/reward.txt for Harbor tasks AND clear /logs/verifier before grading.
+    def test_fix1_reward_txt_harbor_only_and_verifier_dir_reset(self) -> None:
+        # Minimal task MUST ignore forged harbor_reward=1.0 when verify.sh exits non-zero.
+        self.assertEqual(_compute_verification_outcome("minimal", 1, False, 1.0), (False, 0.0))
+        self.assertEqual(_compute_verification_outcome("minimal", 0, False, 0.0), (True, 1.0))
+        # Harbor task honors reward.txt when present, and falls back to exit code when absent.
+        self.assertEqual(_compute_verification_outcome("harbor", 1, False, 1.0), (True, 1.0))
+        self.assertEqual(_compute_verification_outcome("harbor", 0, False, 0.0), (False, 0.0))
+        self.assertEqual(_compute_verification_outcome("harbor", 0, False, None), (True, 1.0))
+        self.assertEqual(_compute_verification_outcome("harbor", 0, True, 1.0), (False, 0.0))
+
+        # _prepare_verifier_dirs MUST wipe /tests and /logs/verifier before recreating them.
+        with mock.patch("evals.repro.runner.subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            _prepare_verifier_dirs("repro-agent-test")
+            mock_run.assert_called_once()
+            cmd = mock_run.call_args[0][0]
+            self.assertEqual(cmd[:4], ["docker", "exec", "repro-agent-test", "sh"])
+            script = cmd[-1]
+            self.assertIn("rm -rf /tests /logs/verifier", script)
+            self.assertIn("mkdir -p /tests /logs/verifier", script)
+            self.assertLess(script.index("rm -rf /tests /logs/verifier"), script.index("mkdir -p /tests /logs/verifier"))
+
+    # #2: Terminate ALL non-PID-1 processes unconditionally via /proc SIGSTOP+SIGKILL before copying /tests.
+    def test_fix2_terminate_all_non_pid1_processes_unconditionally(self) -> None:
+        self.assertIn("/proc/[0-9]*", _KILL_NON_PID1_SCRIPT)
+        self.assertIn("kill -STOP", _KILL_NON_PID1_SCRIPT)
+        self.assertIn("kill -9", _KILL_NON_PID1_SCRIPT)
+        self.assertNotIn("pkill", _KILL_NON_PID1_SCRIPT)
+
+        # Succeeds cleanly when docker exec returns 0.
+        with mock.patch("evals.repro.runner.subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            _terminate_container_processes("repro-agent-test")
+            cmd = mock_run.call_args[0][0]
+            self.assertIn("repro-agent-test", cmd)
+            self.assertIn(_KILL_NON_PID1_SCRIPT, cmd)
+
+        # Fails closed if surviving processes cannot be killed.
+        with mock.patch("evals.repro.runner.subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess([], 1, "", "survivor")
+            with self.assertRaises(RuntimeError):
+                _terminate_container_processes("repro-agent-test")
+
+    # #3: Bundle portable Node runtime + ld-linux + wrappers for npm-based rivals.
+    def test_fix3_rival_bundles_portable_node_runtime(self) -> None:
+        script = build_rival_install_script("@openai/codex@0.121.0", "codex")
+        self.assertIn("cp -L \"$NODE_BIN\" /out/runtime/node", script)
+        self.assertIn("/out/runtime/ld-linux", script)
+        self.assertIn("/out/runtime/lib/", script)
+        self.assertIn("/out/bin/node", script)
+        self.assertIn("--library-path", script)
+        self.assertIn("export PATH=\"$SELF_DIR/bin:$PATH\"", script)
+        self.assertIn("/out/bin/codex --version", script)
+
+        # Every npm rival invocation routes through /opt/eval-tools/<rival>/bin/<rival> with PATH prepended.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir = Path(tmp) / "prefix"
+            fake_dir.mkdir()
+            art = ToolArtifact("x", "npm:test", fake_dir, False, "1.0", "0" * 64, "x86_64")
+            for kind in ("codex", "pi", "opencode", "claude"):
+                inv = build_arm_invocation(
+                    ArmSpec(name=kind, kind=kind, artifact=art),
+                    trial_id="t-node",
+                    trial_token="tok_node",
+                    model="gpt-6.1",
+                    wire_api="anthropic" if kind == "claude" else "responses",
+                    effort="medium",
+                    workdir="/workspace",
+                )
+                cmd_str = " ".join(inv.command)
+                self.assertIn(f"/opt/eval-tools/{kind}/bin/{kind}", cmd_str)
+                self.assertIn(f'PATH="/opt/eval-tools/{kind}/bin:$PATH"', cmd_str)
+
+            # Old pre-fix rival cache missing bin/node MUST NOT pass offline cache check.
+            arch = detect_linux_arch()
+            stale_entry = Path(tmp) / "rivals" / f"codex-0.121.0-{arch}"
+            (stale_entry / "prefix" / "node_modules" / ".bin").mkdir(parents=True)
+            (stale_entry / "prefix" / "node_modules" / ".bin" / "codex").write_text("#!/bin/sh\n", encoding="utf-8")
+            (stale_entry / "artifact.json").write_text(json.dumps({"sha256": "0" * 64}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                resolve_rival("codex", cache_dir=Path(tmp), offline=True, arch_override=arch)
+
+    # #4: In-flight spend reservation prevents parallel requests from exceeding cap_usd.
+    def test_fix4_parallel_calls_cannot_exceed_cap_via_reservation(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_responder(_path: str, _wire: str, _hdrs: dict, body: dict) -> tuple[int, str, list[bytes]]:
+            started.set()
+            release.wait(timeout=5.0)
+            payload = {
+                "id": "resp_slow",
+                "model": body.get("model", "gpt-6.1"),
+                "usage": {
+                    "input_tokens": 100,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 50,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            }
+            return 200, "application/json", [json.dumps(payload).encode("utf-8")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            secret = "sk-parallel-cap-test-secret-1234567890"
+            price = parse_price_override("100.0,10.0,100.0")
+            with MockUpstreamServer(expected_api_key=secret, custom_responder=slow_responder) as upstream:
+                with MeterProxy(
+                    upstream_base_url=upstream.base_url,
+                    upstream_api_key=secret,
+                    out_dir=out_dir,
+                    wire_api="responses",
+                    price=price,
+                    cap_usd=0.05,
+                ) as meter:
+                    tok = meter.register_trial("t-par", "openmax", "task-par")
+                    req_body = {
+                        "model": "gpt-6.1",
+                        "max_output_tokens": 400,
+                        "input": "hello",
+                    }
+                    headers = {"Authorization": f"Bearer {tok}"}
+
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        f0 = pool.submit(_http_post, meter.port, "/t/t-par/v1/responses", req_body, headers)
+                        self.assertTrue(started.wait(timeout=5.0))
+                        # Reservation must be active while request #0 is in flight.
+                        self.assertGreater(meter.reserved_usd, 0.0)
+                        others = [
+                            pool.submit(_http_post, meter.port, "/t/t-par/v1/responses", req_body, headers)
+                            for _ in range(5)
+                        ]
+                        other_statuses = [f.result()[0] for f in others]
+                        self.assertEqual(other_statuses, [402, 402, 402, 402, 402])
+                        release.set()
+                        st0, _ = f0.result()
+                        self.assertEqual(st0, 200)
+
+                    # Only the single admitted request reached upstream; reservation cleanly released.
+                    self.assertEqual(len(upstream.received_requests), 1)
+                    self.assertAlmostEqual(meter.reserved_usd, 0.0, places=9)
+                    self.assertGreater(meter.total_cost_usd, 0.0)
+
+    # #5: Unlisted models without --prices fail fast at CLI startup on paid runs.
+    def test_fix5_unlisted_model_fails_fast_on_paid_runs(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            require_price_for_run("unlisted-mystery-model-9000", override=None, allow_unpriced=False)
+        self.assertIn("--prices in,cached,out[,write]", str(ctx.exception))
+
+        # Passing explicit --prices succeeds, and --mock-upstream (allow_unpriced=True) succeeds.
+        p = require_price_for_run("unlisted-mystery-model-9000", override="1.5,0.15,6.0", allow_unpriced=False)
+        self.assertIsNotNone(p)
+        self.assertEqual(p.input_per_m, 1.5)
+        self.assertIsNone(require_price_for_run("unlisted-mystery-model-9000", override=None, allow_unpriced=True))
+
+        # CLI main() fails fast with exit code 1 and clear stderr message before touching Docker.
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = cli_main(["--model", "unlisted-mystery-model-9000", "--tasks", "smoke"])
+        self.assertEqual(rc, 1)
+        self.assertIn("--prices in,cached,out[,write]", err_buf.getvalue())
+
+        # MeterProxy defense-in-depth rejects require_price=True with price=None.
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                MeterProxy(
+                    upstream_base_url="http://127.0.0.1:9/v1",
+                    upstream_api_key="sk-dummy",
+                    out_dir=Path(tmp),
+                    price=None,
+                    require_price=True,
+                )
+
+    # #6: Disconnected clients still record observed TokenUsage and charge spent_usd.
+    def test_fix6_disconnected_client_preserves_observed_usage_and_cost(self) -> None:
+        first_chunk_sent = threading.Event()
+        allow_second_chunk = threading.Event()
+
+        def chunked_anthropic_responder(
+            _path: str, _wire: str, _hdrs: dict, body: dict
+        ) -> tuple[int, str, list[bytes]]:
+            # Emit message_start first, then wait briefly so client drops before message_delta.
+            ev1 = {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_disc",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": body.get("model", "claude-sonnet-5"),
+                    "content": [],
+                    "usage": {
+                        "input_tokens": 800,
+                        "cache_read_input_tokens": 200,
+                        "cache_creation_input_tokens": 100,
+                        "output_tokens": 1,
+                    },
+                },
+            }
+            ev2 = {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "x" * 16384},
+            }
+            ev3 = {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 60},
+            }
+            chunks = [
+                f"event: message_start\ndata: {json.dumps(ev1)}\n\n".encode("utf-8"),
+                f"event: content_block_delta\ndata: {json.dumps(ev2)}\n\n".encode("utf-8"),
+                f"event: message_delta\ndata: {json.dumps(ev3)}\n\n".encode("utf-8"),
+                b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]
+            return 200, "text/event-stream", chunks
+
+        class _SlowMockUpstream(MockUpstreamServer):
+            def _write_response(self, handler, status, content_type, chunks):
+                handler.send_response(status)
+                handler.send_header("Content-Type", content_type)
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                for idx, chunk in enumerate(chunks):
+                    handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                    handler.wfile.write(chunk)
+                    handler.wfile.write(b"\r\n")
+                    handler.wfile.flush()
+                    if idx == 0:
+                        first_chunk_sent.set()
+                        allow_second_chunk.wait(timeout=3.0)
+                handler.wfile.write(b"0\r\n\r\n")
+                handler.wfile.flush()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            secret = "sk-disconnect-test-secret-1234567890"
+            price = parse_price_override("3.0,0.3,15.0,3.75")
+            with _SlowMockUpstream(
+                expected_api_key=secret,
+                custom_responder=chunked_anthropic_responder,
+            ) as upstream:
+                with MeterProxy(
+                    upstream_base_url=upstream.base_url,
+                    upstream_api_key=secret,
+                    out_dir=out_dir,
+                    wire_api="anthropic",
+                    price=price,
+                    cap_usd=10.0,
+                    disconnect_drain_secs=2.0,
+                ) as meter:
+                    tok = meter.register_trial("t-disc", "openmax", "task-disc")
+                    payload = json.dumps(
+                        {
+                            "model": "claude-sonnet-5",
+                            "stream": True,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        }
+                    ).encode("utf-8")
+                    raw_req = (
+                        f"POST /t/t-disc/v1/messages HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{meter.port}\r\n"
+                        f"x-api-key: {tok}\r\n"
+                        f"anthropic-version: 2023-06-01\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(payload)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("utf-8") + payload
+
+                    sock = socket.create_connection(("127.0.0.1", meter.port), timeout=5)
+                    sock.sendall(raw_req)
+                    self.assertTrue(first_chunk_sent.wait(timeout=5.0))
+                    # Read headers + first event, then abruptly close TCP socket with RST/FIN.
+                    first_bytes = sock.recv(4096)
+                    self.assertIn(b"200", first_bytes)
+                    sock.close()
+                    allow_second_chunk.set()
+
+                    # Wait for MeterProxy to finish draining and record the request.
+                    deadline = time.monotonic() + 5.0
+                    summary = meter.get_trial_summary("t-disc")
+                    while summary["requests"] < 1 and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        summary = meter.get_trial_summary("t-disc")
+
+                    self.assertEqual(summary["requests"], 1)
+                    self.assertEqual(summary["uncached_input_tokens"], 800)
+                    self.assertEqual(summary["cached_input_tokens"], 200)
+                    self.assertEqual(summary["cache_write_tokens"], 100)
+                    self.assertEqual(summary["output_tokens"], 60)
+                    self.assertGreater(summary["cost_usd"], 0.0)
+                    self.assertAlmostEqual(meter.total_cost_usd, summary["cost_usd"], places=6)
+                    self.assertAlmostEqual(meter.reserved_usd, 0.0, places=9)
+
+                    rows = [
+                        json.loads(line)
+                        for line in (out_dir / "meter-requests.jsonl").read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["status"], 499)
+                    self.assertEqual(rows[0]["error_type"], "client_disconnected")
+                    self.assertGreater(rows[0]["cost_usd"], 0.0)
+
+    # #7: HTTP 200 without usage records usage_missing=True and FAILS integrity audit.
+    def test_fix7_missing_usage_marked_and_fails_integrity_audit(self) -> None:
+        def no_usage_responder(
+            _path: str, _wire: str, _hdrs: dict, body: dict
+        ) -> tuple[int, str, list[bytes]]:
+            resp = {
+                "id": "chatcmpl_no_usage",
+                "object": "chat.completion",
+                "model": body.get("model", "gpt-6.1"),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            }
+            return 200, "application/json", [json.dumps(resp).encode("utf-8")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            secret = "sk-nousage-secret-1234567890"
+            price = parse_price_override("2.5,0.25,15.0")
+            with MockUpstreamServer(expected_api_key=secret, custom_responder=no_usage_responder) as upstream:
+                with MeterProxy(
+                    upstream_base_url=upstream.base_url,
+                    upstream_api_key=secret,
+                    out_dir=out_dir,
+                    wire_api="chat",
+                    price=price,
+                ) as meter:
+                    tok = meter.register_trial("t-nousage", "openmax", "task-1")
+                    st, _ = _http_post(
+                        meter.port,
+                        "/t/t-nousage/v1/chat/completions",
+                        {"model": "gpt-6.1", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                        {"Authorization": f"Bearer {tok}"},
+                    )
+                    self.assertEqual(st, 200)
+                    summary = meter.revoke_trial("t-nousage")
+
+            self.assertEqual(summary["usage_missing_count"], 1)
+            rows = [
+                json.loads(line)
+                for line in (out_dir / "meter-requests.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]["usage_missing"])
+            self.assertEqual(rows[0]["cost_source"], "usage_missing")
+
+            now = time.time()
+            trials = [
+                {
+                    "trial_id": "t-nousage",
+                    "task_id": "task-1",
+                    "arm": "openmax",
+                    "passed": True,
+                    "reward": 1.0,
+                    "wall_secs": 1.0,
+                    "agent_exit_code": 0,
+                    "verify_exit_code": 0,
+                    "timed_out": False,
+                    "infra_error": None,
+                    "token_revoked_at": now,
+                    "tests_copied_at": now + 0.1,
+                    "tests_injected_after_revoke": True,
+                    "pre_agent_leak_check_passed": True,
+                    "meter_summary": summary,
+                }
+            ]
+            audit = run_integrity_audit(
+                out_dir=out_dir,
+                trials=trials,
+                expected_arms=["openmax"],
+                expected_tasks=["task-1"],
+                expected_model="gpt-6.1",
+                expected_effort=None,
+            )
+            by_name = {c["name"]: c for c in audit["checks"]}
+            self.assertFalse(by_name["http_200_only"]["passed"])
+            self.assertFalse(audit["all_passed"])
+            self.assertTrue(any("usage_missing=True" in v for v in by_name["http_200_only"]["violations"]))
+
+    # #8: Editing any workspace/ or environment/ file invalidates task.content_sha256 (Docker build tag).
+    def test_fix8_edited_workspace_or_environment_changes_task_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Minimal Dockerfile task
+            mdir = Path(tmp) / "min-task"
+            (mdir / "workspace").mkdir(parents=True)
+            (mdir / "prompt.txt").write_text("Fix app.py\n", encoding="utf-8")
+            (mdir / "verify.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (mdir / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /workspace\nCOPY workspace/ /workspace/\n", encoding="utf-8")
+            (mdir / "workspace" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+            h1 = load_task(mdir).content_sha256
+            (mdir / "workspace" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            h2 = load_task(mdir).content_sha256
+            self.assertNotEqual(h1, h2)
+
+            (mdir / "workspace" / "extra.py").write_text("y = 3\n", encoding="utf-8")
+            h3 = load_task(mdir).content_sha256
+            self.assertNotEqual(h2, h3)
+
+            # Harbor task
+            hdir = Path(tmp) / "harbor-task"
+            (hdir / "environment").mkdir(parents=True)
+            (hdir / "tests").mkdir()
+            (hdir / "solution").mkdir()
+            (hdir / "task.toml").write_text('[environment]\nworkdir = "/app"\n', encoding="utf-8")
+            (hdir / "instruction.md").write_text("Fix setup.py\n", encoding="utf-8")
+            (hdir / "tests" / "test.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (hdir / "environment" / "Dockerfile").write_text("FROM alpine:3.20\nWORKDIR /app\nCOPY setup.py /app/\n", encoding="utf-8")
+            (hdir / "environment" / "setup.py").write_text("v = 1\n", encoding="utf-8")
+            (hdir / "solution" / "solve.sh").write_text("#!/bin/sh\necho a\n", encoding="utf-8")
+
+            hh1 = load_task(hdir).content_sha256
+            (hdir / "environment" / "setup.py").write_text("v = 2\n", encoding="utf-8")
+            hh2 = load_task(hdir).content_sha256
+            self.assertNotEqual(hh1, hh2)
+            # Editing excluded solution/ must not affect build context hash.
+            (hdir / "solution" / "solve.sh").write_text("#!/bin/sh\necho b\n", encoding="utf-8")
+            hh3 = load_task(hdir).content_sha256
+            self.assertEqual(hh2, hh3)
+
+    # #9: Image-only minimal tasks reject nested tests/, solution/, verify.sh, test.sh, and escaping symlinks.
+    def test_fix9_image_only_minimal_task_rejects_forbidden_workspace_files(self) -> None:
+        for rel_bad in (
+            "tests/test_secret.py",
+            "solution/solve.sh",
+            "verify.sh",
+            "test.sh",
+            "nested/tests/leak.txt",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp) / "img-task"
+                ws = tdir / "workspace"
+                ws.mkdir(parents=True)
+                (tdir / "prompt.txt").write_text("Do the task\n", encoding="utf-8")
+                (tdir / "verify.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (tdir / "image.txt").write_text("python:3.12-slim\n", encoding="utf-8")
+                (ws / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+                # Clean task loads and stages cleanly first.
+                clean_spec = load_task(tdir)
+                staged = validate_and_stage_workspace(ws, Path(tmp) / "staged-clean")
+                self.assertTrue((staged / "app.py").is_file())
+
+                # Plant forbidden file inside workspace/ -> load_task, validate_and_stage_workspace,
+                # AND _copy_minimal_workspace MUST all reject with TaskLeakError before docker cp!
+                bad_path = ws / rel_bad
+                bad_path.parent.mkdir(parents=True, exist_ok=True)
+                bad_path.write_text("SECRET\n", encoding="utf-8")
+
+                with self.assertRaises(TaskLeakError, msg=f"load_task failed to reject {rel_bad}"):
+                    load_task(tdir)
+                with self.assertRaises(TaskLeakError, msg=f"stage failed to reject {rel_bad}"):
+                    validate_and_stage_workspace(ws, Path(tmp) / "staged-bad")
+                with mock.patch("evals.repro.runner.subprocess.run") as mock_run:
+                    with self.assertRaises(TaskLeakError):
+                        _copy_minimal_workspace("fake-container", clean_spec, _CleanupRegistry())
+                    mock_run.assert_not_called()
+
+        # Escaping symlink inside workspace/ -> rejected fail-closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "img-symlink"
+            ws = tdir / "workspace"
+            ws.mkdir(parents=True)
+            (tdir / "prompt.txt").write_text("Do the task\n", encoding="utf-8")
+            (tdir / "verify.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (tdir / "image.txt").write_text("python:3.12-slim\n", encoding="utf-8")
+            os.symlink("../verify.sh", ws / "escape_link")
+            with self.assertRaises(TaskLeakError):
+                load_task(tdir)
+            with self.assertRaises(TaskLeakError):
+                validate_and_stage_workspace(ws, Path(tmp) / "staged-link")
+
+    # #10: OpenCode forwards --effort into opencode.json + --variant and rejects unsupported efforts.
+    def test_fix10_opencode_forwards_effort_and_rejects_unsupported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "prefix"
+            fake.mkdir()
+            art = ToolArtifact("opencode", "npm:opencode-ai", fake, False, "1.2.15", "0" * 64, "x86_64")
+            arm = ArmSpec(name="opencode", kind="opencode", artifact=art)
+
+            # OpenAI Responses wire -> @ai-sdk/openai + options.reasoningEffort + variants + --variant
+            inv_resp = build_arm_invocation(
+                arm,
+                trial_id="t-oc-1",
+                trial_token="tok_oc",
+                model="gpt-6.1",
+                wire_api="responses",
+                effort="high",
+                workdir="/workspace",
+            )
+            cfg_resp = json.loads(inv_resp.files["/tmp/eval-home/.config/opencode/opencode.json"])
+            self.assertEqual(cfg_resp["provider"]["eval"]["npm"], "@ai-sdk/openai")
+            self.assertEqual(cfg_resp["provider"]["eval"]["models"]["gpt-6.1"]["options"]["reasoningEffort"], "high")
+            self.assertEqual(cfg_resp["provider"]["eval"]["models"]["gpt-6.1"]["variants"]["high"]["reasoningEffort"], "high")
+            self.assertIn("--variant high", " ".join(inv_resp.command))
+
+            # OpenAI Chat wire -> @ai-sdk/openai-compatible + reasoningEffort
+            inv_chat = build_arm_invocation(
+                arm,
+                trial_id="t-oc-2",
+                trial_token="tok_oc",
+                model="deepseek-v4",
+                wire_api="chat",
+                effort="xhigh",
+                workdir="/workspace",
+            )
+            cfg_chat = json.loads(inv_chat.files["/tmp/eval-home/.config/opencode/opencode.json"])
+            self.assertEqual(cfg_chat["provider"]["eval"]["npm"], "@ai-sdk/openai-compatible")
+            self.assertEqual(cfg_chat["provider"]["eval"]["models"]["deepseek-v4"]["options"]["reasoningEffort"], "xhigh")
+            self.assertIn("--variant xhigh", " ".join(inv_chat.command))
+
+            # Anthropic wire -> @ai-sdk/anthropic + options.effort + variants + --variant
+            inv_anth = build_arm_invocation(
+                arm,
+                trial_id="t-oc-3",
+                trial_token="tok_oc",
+                model="claude-opus-5",
+                wire_api="anthropic",
+                effort="max",
+                workdir="/workspace",
+            )
+            cfg_anth = json.loads(inv_anth.files["/tmp/eval-home/.config/opencode/opencode.json"])
+            self.assertEqual(cfg_anth["provider"]["eval"]["npm"], "@ai-sdk/anthropic")
+            self.assertEqual(cfg_anth["provider"]["eval"]["models"]["claude-opus-5"]["options"]["effort"], "max")
+            self.assertIn("--variant max", " ".join(inv_anth.command))
+
+            # Unsupported effort levels MUST fail closed.
+            with self.assertRaises(ValueError):
+                validate_arm_effort(arm, "responses", "max")
+            with self.assertRaises(ValueError):
+                validate_arm_effort(arm, "anthropic", "minimal")
+            with self.assertRaises(ValueError):
+                validate_arm_effort(arm, "responses", "turbo-invalid")
+
+    # #11: Tasks sharing first 40+ characters produce distinct, deterministic trial_ids.
+    def test_fix11_similar_long_task_names_produce_distinct_trial_ids(self) -> None:
+        t1 = "django__django-very-long-shared-prefix-exceeding-forty-characters-case-alpha"
+        t2 = "django__django-very-long-shared-prefix-exceeding-forty-characters-case-beta"
+        id1 = make_trial_id("openmax", t1)
+        id2 = make_trial_id("openmax", t2)
+        self.assertNotEqual(id1, id2)
+        self.assertEqual(id1, make_trial_id("openmax", t1))
+        self.assertTrue(id1.endswith("-" + hashlib.sha256(t1.encode("utf-8")).hexdigest()[:8]))
+        self.assertTrue(id2.endswith("-" + hashlib.sha256(t2.encode("utf-8")).hexdigest()[:8]))
+        self.assertRegex(f"/t/{id1}/v1/responses", _TRIAL_PATH_RE)
+        self.assertRegex(f"/t/{id2}/v1/responses", _TRIAL_PATH_RE)
+
+        # Even punctuation/case-only differences never collide.
+        self.assertNotEqual(make_trial_id("openmax", "task_a"), make_trial_id("openmax", "task-a"))
+        self.assertNotEqual(make_trial_id("openmax", "TaskA"), make_trial_id("openmax", "taska"))
+
+        # Both register cleanly in MeterProxy without ValueError.
+        with tempfile.TemporaryDirectory() as tmp:
+            meter = MeterProxy(
+                upstream_base_url="http://127.0.0.1:9/v1",
+                upstream_api_key="sk-dummy",
+                out_dir=Path(tmp),
+            )
+            try:
+                tok1 = meter.register_trial(id1, "openmax", t1)
+                tok2 = meter.register_trial(id2, "openmax", t2)
+                self.assertNotEqual(tok1, tok2)
+            finally:
+                meter._server.server_close()
+
+    # #12: Inline custom arm JSON works via --vs without comma-splitting inside {...}.
+    def test_fix12_inline_vs_arm_json_parses_cleanly(self) -> None:
+        inline = json.dumps(
+            {
+                "name": "inline-arm",
+                "env": {"MY_URL": "{base_url}", "TAGS": "a,b,c"},
+                "command": ["sh", "-c", "echo '{model},ok' && cat {prompt_file}"],
+            }
+        )
+        self.assertEqual(split_vs_spec(inline), [inline])
+        combined = f"codex,{inline},pi@0.67.6"
+        self.assertEqual(split_vs_spec(combined), ["codex", inline, "pi@0.67.6"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_om = Path(tmp) / "openmax"
+            fake_om.write_text("#!/bin/sh\necho 'openmax 2026.12.11'\n", encoding="utf-8")
+            os.chmod(fake_om, 0o755)
+
+            arms = resolve_arms(
+                openmax_spec=f"local:{fake_om}",
+                vs_specs=[inline],
+                cache_dir=Path(tmp) / "cache",
+                offline=True,
+            )
+            self.assertEqual([a.name for a in arms], ["openmax", "inline-arm"])
+            inv = build_arm_invocation(
+                arms[1],
+                trial_id="t-inline",
+                trial_token="tok_inline",
+                model="gpt-6.1",
+                wire_api="responses",
+                effort=None,
+                workdir="/workspace",
+            )
+            self.assertEqual(inv.env["MY_URL"], "http://127.0.0.1:18080/t/t-inline/v1")
+            self.assertEqual(inv.env["TAGS"], "a,b,c")
+            self.assertIn("echo 'gpt-6.1,ok'", inv.command[-1])
 
 
 if __name__ == "__main__":

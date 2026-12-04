@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -318,6 +319,52 @@ def resolve_openmax(
     )
 
 
+_SAFE_BIN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def build_rival_install_script(pkg: str, bin_name: str) -> str:
+    """Build POSIX shell script run in node:22-slim to install an npm rival plus portable Node runtime."""
+    if not _SAFE_BIN_RE.match(bin_name):
+        raise ValueError(f"unsafe rival binary name: {bin_name!r}")
+    q_pkg = shlex.quote(pkg)
+    return (
+        "set -eu\n"
+        f"npm install --prefix /out --no-audit --no-fund --loglevel=error {q_pkg}\n"
+        "NODE_BIN=$(command -v node)\n"
+        "mkdir -p /out/runtime/lib /out/bin\n"
+        'cp -L "$NODE_BIN" /out/runtime/node\n'
+        "chmod 755 /out/runtime/node\n"
+        'ldd "$NODE_BIN" | while read -r col1 col2 col3 _rest; do\n'
+        '  if [ "$col2" = "=>" ]; then\n'
+        '    case "$col1" in */*) continue ;; esac\n'
+        '    case "$col3" in /*) [ -r "$col3" ] && cp -L "$col3" "/out/runtime/lib/$col1" ;; esac\n'
+        "  else\n"
+        '    case "$col1" in /*) [ -r "$col1" ] && cp -L "$col1" /out/runtime/ld-linux && chmod 755 /out/runtime/ld-linux ;; esac\n'
+        "  fi\n"
+        "done\n"
+        "cat > /out/bin/node <<'EOF'\n"
+        "#!/bin/sh\n"
+        'SELF_DIR=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)\n'
+        'if "$SELF_DIR/runtime/node" -v >/dev/null 2>&1; then\n'
+        '  exec "$SELF_DIR/runtime/node" "$@"\n'
+        "fi\n"
+        'if [ -x "$SELF_DIR/runtime/ld-linux" ] && [ -d "$SELF_DIR/runtime/lib" ]; then\n'
+        '  exec "$SELF_DIR/runtime/ld-linux" --library-path "$SELF_DIR/runtime/lib" "$SELF_DIR/runtime/node" "$@"\n'
+        "fi\n"
+        'exec "$SELF_DIR/runtime/node" "$@"\n'
+        "EOF\n"
+        "chmod 755 /out/bin/node\n"
+        f"cat > /out/bin/{bin_name} <<'EOF'\n"
+        "#!/bin/sh\n"
+        'SELF_DIR=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)\n'
+        'export PATH="$SELF_DIR/bin:$PATH"\n'
+        f'exec "$SELF_DIR/node_modules/.bin/{bin_name}" "$@"\n'
+        "EOF\n"
+        f"chmod 755 /out/bin/{bin_name}\n"
+        f"/out/bin/{bin_name} --version\n"
+    )
+
+
 def resolve_rival(
     name: str,
     cache_dir: Path,
@@ -325,7 +372,7 @@ def resolve_rival(
     version_override: Optional[str] = None,
     arch_override: Optional[str] = None,
 ) -> ToolArtifact:
-    """Install a pinned rival CLI inside a disposable container and cache with SHA-256 + --version."""
+    """Install a pinned rival CLI + portable Node runtime inside a disposable container and cache with SHA-256."""
     arch = detect_linux_arch(arch_override)
     key = name.strip().lower()
     if key not in RIVAL_PINS:
@@ -342,10 +389,17 @@ def resolve_rival(
     bundle_dir = entry_dir / "prefix"
     meta_path = entry_dir / "artifact.json"
 
-    if bundle_dir.is_dir() and meta_path.is_file():
+    if (
+        bundle_dir.is_dir()
+        and meta_path.is_file()
+        and (bundle_dir / "bin" / "node").is_file()
+        and (bundle_dir / "bin" / bin_name).is_file()
+    ):
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         actual_sha = sha256_tree(bundle_dir)
-        if hmac.compare_digest(actual_sha, str(meta.get("sha256", ""))):
+        if meta.get("bundled_node") is True and hmac.compare_digest(
+            actual_sha, str(meta.get("sha256", ""))
+        ):
             return ToolArtifact(
                 name=key,
                 source=f"npm:{pkg}",
@@ -365,10 +419,7 @@ def resolve_rival(
     entry_dir.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f"{key}-stage-", dir=str(entry_dir)))
     try:
-        install_cmd = (
-            f"npm install --prefix /out --no-audit --no-fund --loglevel=error '{pkg}' "
-            f"&& /out/node_modules/.bin/{bin_name} --version"
-        )
+        install_cmd = build_rival_install_script(pkg, bin_name)
         proc = subprocess.run(
             [
                 "docker",
@@ -409,6 +460,7 @@ def resolve_rival(
         "sha256": tree_sha,
         "arch": arch,
         "installer_image": installer_image,
+        "bundled_node": True,
         "cached_at": time.time(),
     }
     meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")

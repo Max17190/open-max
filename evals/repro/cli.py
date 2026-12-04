@@ -19,9 +19,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from evals.repro import __version__
-from evals.repro.adapters import resolve_arms
+from evals.repro.adapters import resolve_arms, validate_arm_effort
 from evals.repro.meter import MeterProxy, MockUpstreamServer, normalize_wire_api
-from evals.repro.prices import normalize_model_name, resolve_price
+from evals.repro.prices import normalize_model_name, require_price_for_run
 from evals.repro.runner import run_eval_suite
 from evals.repro.scorecard import emit_scorecard_bundle
 from evals.repro.tasks import discover_tasks
@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--vs",
         action="append",
         default=[],
-        help="Rival arm(s) to compare (codex, pi, opencode, claude, optional @ver, or custom .json). Repeatable or comma-separated.",
+        help="Rival arm(s) to compare (codex, pi, opencode, claude, optional @ver, or custom .json / inline JSON). Repeatable or comma-separated.",
     )
     p.add_argument(
         "--openmax",
@@ -241,7 +241,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.out
         else (_REPO_ROOT / "eval-out" / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")).resolve()
     )
-    out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = (_REPO_ROOT / ".eval-cache").resolve()
 
     upstream_name, base_url, wire_api, api_key_env = infer_upstream_and_wire(
@@ -252,7 +251,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         api_key_env=args.api_key_env,
     )
 
-    price = resolve_price(args.model, override=args.prices)
+    try:
+        price = require_price_for_run(
+            args.model,
+            override=args.prices,
+            allow_unpriced=bool(args.mock_upstream),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if not args.mock_upstream and not base_url:
+        parser.error("--base-url is required when --upstream=custom without --mock-upstream")
+
     tasks = discover_tasks(
         args.tasks,
         repo_root=_REPO_ROOT,
@@ -266,6 +277,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         offline=args.offline,
     )
 
+    for arm in arms:
+        try:
+            validate_arm_effort(arm, wire_api, args.effort)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
     mock_server: Optional[MockUpstreamServer] = None
     if args.mock_upstream:
         mock_key = f"mock-upstream-{secrets.token_hex(16)}"
@@ -275,8 +293,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         upstream_api_key = mock_key
         upstream_name = "mock"
     else:
-        if not base_url:
-            parser.error("--base-url is required when --upstream=custom without --mock-upstream")
         upstream_url = base_url
         upstream_api_key = os.environ.get(api_key_env, "").strip()
         if not upstream_api_key:
@@ -287,6 +303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 1
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     cap_usd = args.cap_usd if args.cap_usd > 0 else None
     meter = MeterProxy(
         upstream_base_url=upstream_url,
@@ -298,6 +315,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cap_usd=cap_usd,
         bind_host="0.0.0.0",
         bind_port=0,
+        require_price=not args.mock_upstream,
     )
 
     def _log(msg: str) -> None:

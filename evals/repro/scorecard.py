@@ -312,7 +312,7 @@ def run_integrity_audit(
     if norm_effort == "default":
         norm_effort = None
 
-    # 1. 100% HTTP 200
+    # 1. 100% HTTP 200 with complete usage metering
     http_violations: List[str] = []
     if trials and not requests_log:
         http_violations.append("no requests recorded in meter-requests.jsonl")
@@ -325,14 +325,22 @@ def run_integrity_audit(
             http_violations.append(
                 f"seq={rec.get('seq')} trial={rec.get('trial_id')} status={status} error={rec.get('error_type')}"
             )
+        elif rec.get("usage_missing") is True or rec.get("cost_source") == "usage_missing":
+            http_violations.append(
+                f"seq={rec.get('seq')} trial={rec.get('trial_id')} status=200 usage_missing=True"
+            )
     for t in trials:
         ms = t.get("meter_summary") or {}
         if int(ms.get("requests", 0)) < 1:
             http_violations.append(f"trial={t.get('trial_id')} made 0 metered requests")
+        if int(ms.get("usage_missing_count", 0)) > 0:
+            http_violations.append(
+                f"trial={t.get('trial_id')} recorded {int(ms['usage_missing_count'])} HTTP 200 request(s) with usage_missing=True"
+            )
     check_http_200 = {
         "name": "http_200_only",
         "passed": len(http_violations) == 0,
-        "details": f"{len(requests_log)} requests inspected; {len(http_violations)} non-200/missing",
+        "details": f"{len(requests_log)} requests inspected; {len(http_violations)} non-200/missing-usage",
         "violations": http_violations[:50],
     }
 

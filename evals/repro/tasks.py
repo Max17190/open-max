@@ -22,6 +22,7 @@ FORBIDDEN_AGENT_NAMES = frozenset(
         "solution",
         "solutions",
         "verify.sh",
+        "test.sh",
         "expected",
         "gold",
         "answers",
@@ -180,6 +181,37 @@ def _compute_task_hash(parts: List[Tuple[str, bytes]]) -> str:
     return h.hexdigest()
 
 
+def _collect_context_hash_parts(
+    root: Path,
+    *,
+    top_exclude: frozenset,
+    prefix: str,
+) -> List[Tuple[str, bytes]]:
+    """Hash all files, symlinks, modes, and directories in a staged build context."""
+    parts: List[Tuple[str, bytes]] = []
+    base = root.resolve()
+
+    def _walk(cur: Path, exclude: frozenset) -> None:
+        for entry in sorted(cur.iterdir(), key=lambda p: p.name):
+            if entry.name in exclude:
+                continue
+            rel = entry.relative_to(base).as_posix()
+            label = f"{prefix}/{rel}"
+            if entry.is_symlink():
+                target = os.readlink(entry).encode("utf-8", errors="surrogateescape")
+                parts.append((f"L:{label}", target))
+            elif entry.is_dir():
+                parts.append((f"D:{label}", b""))
+                _walk(entry, FORBIDDEN_AGENT_NAMES)
+            elif entry.is_file():
+                mode_bits = entry.stat().st_mode & 0o777
+                parts.append((f"F:{label}", f"{mode_bits:o}\0".encode("ascii") + entry.read_bytes()))
+
+    if base.is_dir():
+        _walk(base, top_exclude)
+    return parts
+
+
 def _detect_workdir_from_dockerfile(dockerfile: Optional[Path], default: str = "/workspace") -> str:
     if dockerfile is None or not dockerfile.is_file():
         return default
@@ -262,7 +294,16 @@ def load_task(task_dir: Path) -> TaskSpec:
             ("instruction.md", instruction_path.read_bytes()),
             ("tests/test.sh", harbor_test_sh.read_bytes()),
         ]
-        if dockerfile is not None:
+        env_dir = root / "environment"
+        if env_dir.is_dir():
+            hash_parts.extend(
+                _collect_context_hash_parts(
+                    env_dir,
+                    top_exclude=FORBIDDEN_AGENT_NAMES,
+                    prefix="environment",
+                )
+            )
+        elif dockerfile is not None:
             hash_parts.append(("environment/Dockerfile", dockerfile.read_bytes()))
         return TaskSpec(
             task_id=task_id,
@@ -302,15 +343,31 @@ def load_task(task_dir: Path) -> TaskSpec:
         workdir = _detect_workdir_from_dockerfile(dockerfile, default="/workspace")
         ws_dir = root / "workspace"
         workspace_dir = ws_dir if ws_dir.is_dir() else None
+        if dockerfile is None and workspace_dir is not None:
+            validate_workspace_no_forbidden_paths(workspace_dir)
         prompt = prompt_path.read_text(encoding="utf-8")
         hash_parts = [
             ("prompt.txt", prompt_path.read_bytes()),
             ("verify.sh", verify_path.read_bytes()),
         ]
         if dockerfile is not None:
-            hash_parts.append(("Dockerfile", dockerfile.read_bytes()))
+            hash_parts.extend(
+                _collect_context_hash_parts(
+                    root,
+                    top_exclude=_MINIMAL_NON_BUILD_NAMES,
+                    prefix="context",
+                )
+            )
         elif docker_image is not None:
             hash_parts.append(("image.txt", docker_image.encode("utf-8")))
+            if workspace_dir is not None:
+                hash_parts.extend(
+                    _collect_context_hash_parts(
+                        workspace_dir,
+                        top_exclude=FORBIDDEN_AGENT_NAMES,
+                        prefix="workspace",
+                    )
+                )
         return TaskSpec(
             task_id=task_id,
             fmt="minimal",
@@ -395,12 +452,38 @@ def discover_tasks(
 
 
 def assert_no_forbidden_files(directory: Path) -> None:
-    """Assert recursively that no `tests/`, `solution/`, or `verify.sh` exists in `directory`."""
+    """Assert recursively that no `tests/`, `solution/`, `verify.sh`, or `test.sh` exists in `directory`."""
     root = directory.resolve()
     for dirpath, dirnames, filenames in os.walk(root):
         for name in list(dirnames) + list(filenames):
             if name in FORBIDDEN_AGENT_NAMES:
                 raise TaskLeakError(f"forbidden path detected in agent context: {Path(dirpath) / name}")
+
+
+def validate_workspace_no_forbidden_paths(workspace_dir: Path) -> None:
+    """Fail closed if `workspace_dir` contains forbidden paths or escaping symlinks."""
+    root = workspace_dir.resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"workspace directory does not exist: {root}")
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        for name in list(dirnames) + list(filenames):
+            entry = cur / name
+            if name in FORBIDDEN_AGENT_NAMES:
+                raise TaskLeakError(f"forbidden path detected in workspace: {entry}")
+            if entry.is_symlink():
+                target = entry.resolve(strict=False)
+                try:
+                    rel_target = target.relative_to(root)
+                except ValueError as exc:
+                    raise TaskLeakError(
+                        f"symlink {entry} escapes workspace to {target}"
+                    ) from exc
+                for part in rel_target.parts:
+                    if part in FORBIDDEN_AGENT_NAMES:
+                        raise TaskLeakError(
+                            f"symlink {entry} points into forbidden path {target}"
+                        )
 
 
 def _copy_safe_tree(src: Path, dst: Path, allowed_root: Path, exclude_names: frozenset) -> None:
@@ -426,6 +509,18 @@ def _copy_safe_tree(src: Path, dst: Path, allowed_root: Path, exclude_names: fro
             _copy_safe_tree(entry, target_dst, allowed_root, FORBIDDEN_AGENT_NAMES)
         else:
             shutil.copy2(entry, target_dst)
+
+
+def validate_and_stage_workspace(workspace_dir: Path, dest_dir: Path) -> Path:
+    """Validate and stage a minimal `image.txt` workspace guaranteed free of forbidden files/symlinks."""
+    src = workspace_dir.resolve()
+    validate_workspace_no_forbidden_paths(src)
+    dst = dest_dir.resolve()
+    if dst.exists():
+        shutil.rmtree(dst)
+    _copy_safe_tree(src, dst, allowed_root=src, exclude_names=frozenset())
+    assert_no_forbidden_files(dst)
+    return dst
 
 
 def stage_agent_build_context(task: TaskSpec, dest_dir: Path) -> Path:

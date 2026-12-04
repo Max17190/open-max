@@ -361,6 +361,7 @@ class TrialLedger:
     cache_write_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
+    usage_missing_count: int = 0
     cost_usd: float = 0.0
     latency_ms_total: float = 0.0
     finalized: bool = False
@@ -374,6 +375,7 @@ class TrialLedger:
             "http_200": self.http_200,
             "non_200": self.non_200,
             "post_exit_attempts": self.post_exit_attempts,
+            "usage_missing_count": self.usage_missing_count,
             "models_seen": list(self.models_seen),
             "efforts_seen": list(self.efforts_seen),
             "uncached_input_tokens": self.uncached_input_tokens,
@@ -393,6 +395,25 @@ class TrialLedger:
         }
 
 
+def _estimate_request_reserve_usd(
+    body_obj: Any,
+    raw_body: bytes,
+    price: Optional[ModelPrice],
+) -> float:
+    """Conservative in-flight spend reservation estimate from prompt size and max output tokens."""
+    if price is None:
+        return 0.0
+    est_input = max(1, len(raw_body) // 3)
+    est_output = 4096
+    if isinstance(body_obj, dict):
+        for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"):
+            val = _as_int(body_obj.get(key))
+            if val > 0:
+                est_output = val
+                break
+    return compute_cost_usd(price, est_input, 0, est_output)
+
+
 class MeterProxy:
     """Host-side streaming HTTP metering proxy with split 256-bit admin/trial auth."""
 
@@ -408,6 +429,8 @@ class MeterProxy:
         bind_host: str = "127.0.0.1",
         bind_port: int = 0,
         upstream_timeout_secs: float = 300.0,
+        require_price: bool = False,
+        disconnect_drain_secs: float = 2.0,
     ) -> None:
         parsed = urllib.parse.urlsplit(upstream_base_url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -422,6 +445,12 @@ class MeterProxy:
         self.price_override = price_override
         self.cap_usd = cap_usd
         self.upstream_timeout_secs = upstream_timeout_secs
+        self.require_price = bool(require_price)
+        self.disconnect_drain_secs = max(0.1, float(disconnect_drain_secs))
+        if self.require_price and self.default_price is None and not self.price_override:
+            raise ValueError(
+                "MeterProxy requires a known model price or --prices override for paid runs"
+            )
 
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -435,6 +464,7 @@ class MeterProxy:
         self._lock = threading.Lock()
         self._seq = 0
         self._total_cost_usd = 0.0
+        self._reserved_usd = 0.0
         self._trials: Dict[str, TrialLedger] = {}
         self._known_secrets: List[str] = [self.admin_token]
         if self._upstream_api_key:
@@ -491,6 +521,18 @@ class MeterProxy:
     def total_cost_usd(self) -> float:
         with self._lock:
             return self._total_cost_usd
+
+    @property
+    def reserved_usd(self) -> float:
+        with self._lock:
+            return self._reserved_usd
+
+    def _resolve_request_price(self, model_name: Optional[str]) -> Optional[ModelPrice]:
+        if self.default_price is not None:
+            return self.default_price
+        if model_name:
+            return resolve_price(model_name, self.price_override)
+        return None
 
     def active_secrets(self) -> List[str]:
         """Return secrets strictly in-memory for audit scanning (never persisted)."""
@@ -690,6 +732,32 @@ class MeterProxy:
             return
         self._send_json(handler, 404, {"error": {"message": "unknown admin route"}})
 
+    def _drain_upstream_after_disconnect(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        tracker: SseUsageTracker,
+    ) -> int:
+        """Briefly drain remaining upstream SSE bytes on client disconnect so usage is preserved."""
+        drained = 0
+        max_bytes = 4 * 1024 * 1024
+        deadline = time.monotonic() + self.disconnect_drain_secs
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(min(0.5, self.disconnect_drain_secs))
+        except Exception:
+            pass
+        while time.monotonic() < deadline and drained < max_bytes:
+            try:
+                chunk = resp.readline()
+            except Exception:
+                break
+            if not chunk:
+                break
+            drained += len(chunk)
+            tracker.feed(chunk)
+        return drained
+
     def _record_request(
         self,
         *,
@@ -708,11 +776,10 @@ class MeterProxy:
         response_bytes: int,
         error_type: Optional[str],
         count_as_post_exit: bool = False,
+        usage_missing: bool = False,
+        release_reservation_usd: float = 0.0,
     ) -> None:
-        model_name = meta.get("model") or ""
-        price = self.default_price or (
-            resolve_price(model_name, self.price_override) if model_name else None
-        )
+        price = self._resolve_request_price(meta.get("model"))
         cost = compute_cost_usd(
             price,
             usage.uncached_input_tokens,
@@ -720,15 +787,26 @@ class MeterProxy:
             usage.output_tokens,
             usage.cache_write_tokens,
         )
+        if usage_missing:
+            cost_source = "usage_missing"
+        elif price is not None:
+            cost_source = price.source
+        else:
+            cost_source = "unpriced"
+
         with self._lock:
             self._seq += 1
             seq = self._seq
+            if release_reservation_usd > 0.0:
+                self._reserved_usd = max(0.0, self._reserved_usd - release_reservation_usd)
             self._total_cost_usd += cost
             cum_cost = self._total_cost_usd
             ledger = self._trials.get(trial_id)
             if ledger is not None:
                 if count_as_post_exit:
                     ledger.post_exit_attempts += 1
+                if usage_missing:
+                    ledger.usage_missing_count += 1
                 ledger.requests += 1
                 if status == 200:
                     ledger.http_200 += 1
@@ -768,6 +846,8 @@ class MeterProxy:
                 "cache_write_tokens": usage.cache_write_tokens,
                 "output_tokens": usage.output_tokens,
                 "reasoning_tokens": usage.reasoning_tokens,
+                "usage_missing": bool(usage_missing),
+                "cost_source": cost_source,
                 "cost_usd": round(cost, 8),
                 "cumulative_cost_usd": round(cum_cost, 8),
                 "request_bytes": request_bytes,
@@ -794,8 +874,12 @@ class MeterProxy:
             except (UnicodeDecodeError, json.JSONDecodeError):
                 body_obj = None
         meta = extract_request_metadata(body_obj, wire_api)
+        req_price = self._resolve_request_price(meta.get("model"))
 
         presented = self._extract_presented_token(handler)
+        reserve_usd = 0.0
+        unpriced = False
+        over_cap = False
         with self._lock:
             ledger = self._trials.get(trial_id)
             arm = ledger.arm if ledger else "unknown"
@@ -807,11 +891,21 @@ class MeterProxy:
                 and hmac.compare_digest(presented, ledger.token)
             )
             revoked = ledger is not None and ledger.revoked_at is not None
-            over_cap = (
-                self.cap_usd is not None
-                and self.cap_usd > 0.0
-                and self._total_cost_usd >= self.cap_usd
-            )
+            if token_ok and not revoked:
+                unpriced = self.require_price and req_price is None
+                if not unpriced and self.cap_usd is not None and self.cap_usd > 0.0:
+                    est_usd = _estimate_request_reserve_usd(body_obj, raw_body, req_price)
+                    committed = self._total_cost_usd + self._reserved_usd
+                    if committed >= self.cap_usd or (
+                        self._reserved_usd > 0.0
+                        and est_usd > 0.0
+                        and committed + est_usd > self.cap_usd
+                    ):
+                        over_cap = True
+                    else:
+                        remaining = self.cap_usd - committed
+                        reserve_usd = min(remaining, est_usd) if est_usd > 0.0 else 0.0
+                        self._reserved_usd += reserve_usd
 
         if not token_ok:
             elapsed = (time.monotonic() - t0) * 1000.0
@@ -861,6 +955,36 @@ class MeterProxy:
                 handler,
                 403,
                 {"error": {"message": "trial token revoked", "type": "trial_revoked"}},
+            )
+            return
+
+        if unpriced:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            self._record_request(
+                trial_id=trial_id,
+                arm=arm,
+                task_id=task_id,
+                wire_api=wire_api,
+                method=method,
+                subpath=subpath,
+                status=400,
+                meta=meta,
+                latency_ms=elapsed,
+                ttft_ms=None,
+                usage=TokenUsage(),
+                request_bytes=len(raw_body),
+                response_bytes=0,
+                error_type="unpriced_model",
+            )
+            self._send_json(
+                handler,
+                400,
+                {
+                    "error": {
+                        "message": f"no pricing available for model {meta.get('model')!r}; pass --prices in,cached,out[,write]",
+                        "type": "unpriced_model",
+                    }
+                },
             )
             return
 
@@ -928,8 +1052,12 @@ class MeterProxy:
 
         target_path = _build_upstream_path(self.upstream_base_path, subpath)
         conn: Optional[http.client.HTTPConnection] = None
+        tracker: Optional[SseUsageTracker] = None
         ttft_ms: Optional[float] = None
         response_bytes = 0
+        reserved_this_req = reserve_usd
+        response_headers_sent = False
+        client_disconnected = False
         try:
             if self.upstream_scheme == "https":
                 ctx = ssl.create_default_context()
@@ -953,32 +1081,47 @@ class MeterProxy:
             is_sse = "text/event-stream" in resp_content_type.lower()
             tracker = SseUsageTracker(wire_api=wire_api, is_sse=is_sse)
 
+            final_tail: Optional[bytes] = None
             if is_sse and resp_encoding != "gzip":
-                handler.send_response(status)
-                for hk, hv in resp.getheaders():
-                    hkl = hk.lower()
-                    if hkl in _HOP_BY_HOP_HEADERS or hkl == "content-length":
-                        continue
-                    handler.send_header(hk, hv)
-                handler.send_header("Transfer-Encoding", "chunked")
-                handler.send_header("Cache-Control", "no-cache")
-                handler.send_header("Connection", "close")
-                handler.end_headers()
+                try:
+                    handler.send_response(status)
+                    for hk, hv in resp.getheaders():
+                        hkl = hk.lower()
+                        if hkl in _HOP_BY_HOP_HEADERS or hkl == "content-length":
+                            continue
+                        handler.send_header(hk, hv)
+                    handler.send_header("Transfer-Encoding", "chunked")
+                    handler.send_header("Cache-Control", "no-cache")
+                    handler.send_header("Connection", "close")
+                    handler.end_headers()
+                    response_headers_sent = True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_disconnected = True
 
-                while True:
-                    chunk = resp.readline()
-                    if not chunk:
-                        break
-                    if ttft_ms is None:
-                        ttft_ms = (time.monotonic() - t0) * 1000.0
-                    response_bytes += len(chunk)
-                    tracker.feed(chunk)
-                    handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
-                    handler.wfile.write(chunk)
-                    handler.wfile.write(b"\r\n")
-                    handler.wfile.flush()
-                handler.wfile.write(b"0\r\n\r\n")
-                handler.wfile.flush()
+                if client_disconnected:
+                    response_bytes += self._drain_upstream_after_disconnect(conn, resp, tracker)
+                else:
+                    while True:
+                        chunk = resp.readline()
+                        if not chunk:
+                            break
+                        if ttft_ms is None:
+                            ttft_ms = (time.monotonic() - t0) * 1000.0
+                        response_bytes += len(chunk)
+                        tracker.feed(chunk)
+                        try:
+                            handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                            handler.wfile.write(chunk)
+                            handler.wfile.write(b"\r\n")
+                            handler.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            client_disconnected = True
+                            response_bytes += self._drain_upstream_after_disconnect(conn, resp, tracker)
+                            break
+                    if not client_disconnected:
+                        # Emit the chunked EOF marker AFTER recording ledger/cost so the client
+                        # never observes EOF before accounting and reservation release commit.
+                        final_tail = b"0\r\n\r\n"
             else:
                 raw_resp = resp.read()
                 ttft_ms = (time.monotonic() - t0) * 1000.0
@@ -989,40 +1132,83 @@ class MeterProxy:
                 response_bytes = len(decoded)
                 tracker.feed(decoded)
 
-                handler.send_response(status)
-                for hk, hv in resp.getheaders():
-                    hkl = hk.lower()
-                    if hkl in _HOP_BY_HOP_HEADERS or hkl in ("content-length", "content-encoding"):
-                        continue
-                    handler.send_header(hk, hv)
-                handler.send_header("Content-Length", str(len(decoded)))
-                handler.send_header("Connection", "close")
-                handler.end_headers()
-                if decoded:
-                    handler.wfile.write(decoded)
-                    handler.wfile.flush()
+                try:
+                    handler.send_response(status)
+                    for hk, hv in resp.getheaders():
+                        hkl = hk.lower()
+                        if hkl in _HOP_BY_HOP_HEADERS or hkl in ("content-length", "content-encoding"):
+                            continue
+                        handler.send_header(hk, hv)
+                    handler.send_header("Content-Length", str(len(decoded)))
+                    handler.send_header("Connection", "close")
+                    if decoded:
+                        handler.end_headers()
+                        response_headers_sent = True
+                        if len(decoded) > 1:
+                            handler.wfile.write(decoded[:-1])
+                            handler.wfile.flush()
+                        final_tail = decoded[-1:]
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_disconnected = True
 
             usage = tracker.finish()
             elapsed = (time.monotonic() - t0) * 1000.0
-            self._record_request(
-                trial_id=trial_id,
-                arm=arm,
-                task_id=task_id,
-                wire_api=wire_api,
-                method=method,
-                subpath=subpath,
-                status=status,
-                meta=meta,
-                latency_ms=elapsed,
-                ttft_ms=ttft_ms,
-                usage=usage,
-                request_bytes=len(forward_body),
-                response_bytes=response_bytes,
-                error_type=None if status == 200 else "upstream_http_error",
-            )
+            rel = reserved_this_req
+            reserved_this_req = 0.0
+            if client_disconnected:
+                self._record_request(
+                    trial_id=trial_id,
+                    arm=arm,
+                    task_id=task_id,
+                    wire_api=wire_api,
+                    method=method,
+                    subpath=subpath,
+                    status=499,
+                    meta=meta,
+                    latency_ms=elapsed,
+                    ttft_ms=ttft_ms,
+                    usage=usage,
+                    request_bytes=len(forward_body),
+                    response_bytes=response_bytes,
+                    error_type="client_disconnected",
+                    usage_missing=False,
+                    release_reservation_usd=rel,
+                )
+            else:
+                usage_missing = status == 200 and not tracker.saw_usage
+                self._record_request(
+                    trial_id=trial_id,
+                    arm=arm,
+                    task_id=task_id,
+                    wire_api=wire_api,
+                    method=method,
+                    subpath=subpath,
+                    status=status,
+                    meta=meta,
+                    latency_ms=elapsed,
+                    ttft_ms=ttft_ms,
+                    usage=usage,
+                    request_bytes=len(forward_body),
+                    response_bytes=response_bytes,
+                    error_type=None if status == 200 else "upstream_http_error",
+                    usage_missing=usage_missing,
+                    release_reservation_usd=rel,
+                )
+                try:
+                    if not response_headers_sent:
+                        handler.end_headers()
+                        response_headers_sent = True
+                    if final_tail:
+                        handler.wfile.write(final_tail)
+                    handler.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
         except Exception as exc:
             elapsed = (time.monotonic() - t0) * 1000.0
             safe_msg = self._scrub(str(exc))
+            observed_usage = tracker.finish() if tracker is not None else TokenUsage()
+            rel = reserved_this_req
+            reserved_this_req = 0.0
             self._record_request(
                 trial_id=trial_id,
                 arm=arm,
@@ -1034,20 +1220,27 @@ class MeterProxy:
                 meta=meta,
                 latency_ms=elapsed,
                 ttft_ms=ttft_ms,
-                usage=TokenUsage(),
+                usage=observed_usage,
                 request_bytes=len(forward_body),
                 response_bytes=response_bytes,
                 error_type="upstream_connection_error",
+                usage_missing=False,
+                release_reservation_usd=rel,
             )
-            try:
-                self._send_json(
-                    handler,
-                    502,
-                    {"error": {"message": f"upstream error: {safe_msg}", "type": "bad_gateway"}},
-                )
-            except Exception:
-                pass
+            if not response_headers_sent and not client_disconnected:
+                try:
+                    self._send_json(
+                        handler,
+                        502,
+                        {"error": {"message": f"upstream error: {safe_msg}", "type": "bad_gateway"}},
+                    )
+                except Exception:
+                    pass
         finally:
+            if reserved_this_req > 0.0:
+                with self._lock:
+                    self._reserved_usd = max(0.0, self._reserved_usd - reserved_this_req)
+                reserved_this_req = 0.0
             if conn is not None:
                 try:
                     conn.close()

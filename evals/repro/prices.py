@@ -152,6 +152,26 @@ def resolve_price(model: str, override: Optional[str] = None) -> Optional[ModelP
     return None
 
 
+lookup_price = resolve_price
+
+
+def require_price_for_run(
+    model: str,
+    override: Optional[str] = None,
+    *,
+    allow_unpriced: bool = False,
+) -> Optional[ModelPrice]:
+    """Resolve model price; fail closed on paid runs when the model is unlisted and --prices is omitted."""
+    price = resolve_price(model, override=override)
+    if price is None and not allow_unpriced:
+        raise ValueError(
+            f"unlisted model {model!r} has no built-in pricing; pass "
+            f"--prices in,cached,out[,write] (USD per 1M tokens) so spend metering "
+            f"and --cap-usd can be enforced (or use --mock-upstream for offline E2E)"
+        )
+    return price
+
+
 def compute_cost_usd(
     price: Optional[ModelPrice],
     uncached_input_tokens: int,
