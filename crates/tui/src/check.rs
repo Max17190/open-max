@@ -1363,9 +1363,12 @@ fn matches_skipped(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf], contains: bo
     skip.iter().any(|s| hit(abs, s)) || cskip.iter().any(|s| hit(&canon_location(abs), s))
 }
 
-fn scan_tree(root: &Path, skip: &[PathBuf]) -> (BTreeMap<PathBuf, Stamp>, BTreeMap<PathBuf, u32>) {
+type TreeScan = (BTreeMap<PathBuf, Stamp>, BTreeMap<PathBuf, u32>, bool, bool);
+
+fn scan_tree(root: &Path, skip: &[PathBuf]) -> TreeScan {
     let cskip = canonical_skips(skip);
     let (mut files, mut dirs, mut stack) = (BTreeMap::new(), BTreeMap::new(), vec![PathBuf::new()]);
+    let (mut trunc_f, mut trunc_d) = (false, false);
     while let Some(dir) = stack.pop() {
         for e in dir_entries(root.join(&dir)) {
             let name = e.file_name();
@@ -1376,16 +1379,22 @@ fn scan_tree(root: &Path, skip: &[PathBuf]) -> (BTreeMap<PathBuf, Stamp>, BTreeM
             };
             if m.is_dir() {
                 let vend = name.to_str().is_some_and(|n| has_word(VENDOR, n));
-                if !vend && !matches_skipped(&abs, skip, &cskip, false) && dirs.len() < MAX_FILES {
-                    dirs.insert(rel.clone(), mode(&m));
-                    stack.push(rel);
+                if !vend && !matches_skipped(&abs, skip, &cskip, false) {
+                    if dirs.len() < MAX_FILES {
+                        dirs.insert(rel.clone(), mode(&m));
+                        stack.push(rel);
+                    } else {
+                        trunc_d = true;
+                    }
                 }
             } else if files.len() < MAX_FILES {
                 files.insert(rel, (m.len(), mode(&m), m.modified().ok()));
+            } else {
+                trunc_f = true;
             }
         }
     }
-    (files, dirs)
+    (files, dirs, trunc_f, trunc_d)
 }
 
 fn capture_start_state(root: &Path, skip: &[PathBuf]) -> StartState {
@@ -1506,11 +1515,11 @@ impl WorkspaceSnapshot {
         ensure_private_dir(&copy).map_err(|e| format!("snapshot dir: {e}"))?;
         let (mut entries, mut head, mut git_index) = (BTreeMap::new(), None, None);
         let (cskip, files_root) = (canonical_skips(skip), copy.join("files"));
-        let (tree_files, mut dirs) = scan_tree(root, skip);
+        let (tree_files, mut dirs, trunc_f, trunc_d) = scan_tree(root, skip);
         if let Ok(m) = fs::symlink_metadata(root) {
             dirs.insert(PathBuf::new(), mode(&m));
         }
-        let (mut rem, mut complete) = (64u64 << 20, true);
+        let (mut rem, mut complete) = (64u64 << 20, !trunc_d);
         let mut save = |rel: PathBuf, budgeted: bool| -> Result<bool, String> {
             if entries.contains_key(&rel) {
                 return Ok(true);
@@ -1567,8 +1576,8 @@ impl WorkspaceSnapshot {
                         continue;
                     };
                     if m.is_dir() {
-                        let sub_files = scan_tree(&abs, skip).0;
-                        complete &= sub_files.len() < MAX_FILES;
+                        let (sub_files, _, sf, sd) = scan_tree(&abs, skip);
+                        complete &= !(sf || sd);
                         for full in sub_files.into_keys().map(|s| rel.join(s)) {
                             if !matches_skipped(&root.join(&full), skip, &cskip, false) {
                                 complete &= save(full, true)?;
@@ -1582,6 +1591,7 @@ impl WorkspaceSnapshot {
                 }
             }
         } else {
+            complete &= !trunc_f;
             for rel in changed.iter().cloned().chain(tree_files.into_keys()) {
                 complete &= save(rel, true)?;
             }
@@ -1605,7 +1615,7 @@ impl WorkspaceSnapshot {
         cskip: &[PathBuf],
         rec: &mut impl FnMut(bool, String),
     ) {
-        let (nf, nd) = scan_tree(&root.join(base), skip);
+        let (nf, nd, _, _) = scan_tree(&root.join(base), skip);
         let mut drop_extra = |full: PathBuf, contains: bool| {
             let abs = root.join(&full);
             if fs::symlink_metadata(&abs).is_ok() && !matches_skipped(&abs, skip, cskip, contains) {
