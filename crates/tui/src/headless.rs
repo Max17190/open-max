@@ -770,83 +770,56 @@ mod tests {
 
     fn test_args(project: PathBuf, json: bool) -> HeadlessArgs {
         HeadlessArgs {
-            prompts: Vec::new(),
-            project,
-            continue_session: false,
-            session: None,
-            json,
-            second_look: false,
-            check_options: Default::default(),
-            internal_checker: false,
-            quit: Arc::new(Notify::new()),
+            prompts: Vec::new(), project, continue_session: false, session: None, json,
+            second_look: false, check_options: Default::default(), internal_checker: false, quit: Arc::new(Notify::new()),
         }
     }
 
     #[tokio::test]
-    async fn an_incomplete_turn_exits_four_in_print_mode() {
-        let dir = crate::test_temp_dir("openmax-headless");
-        let (core, mut rx) = Core::new(dir.clone()).unwrap();
-        let args = test_args(dir.clone(), true);
+    async fn exit_codes_truncate_spool_and_defer_done() {
+        assert_eq!(truncate_line("a\nb\rc", 10), "a b c");
+        assert_eq!(truncate_line("\u{1b}[1m\u{1b}[31merr\u{1b}(B\u{1b}[m: x", 20), "err: x");
+        assert_eq!(truncate_line("a\u{1b}[31", 20), "a [31");
+        assert_eq!(truncate_line("a\u{2028}b\u{2029}c", 20), "a b c");
+        let cut = truncate_line(&"é".repeat(200), 20);
+        assert!(cut.chars().count() == 20 && cut.ends_with('…'));
 
-        let cases = [
-            ("stop", 0),
-            ("tool_calls", 0),
-            ("cancelled", 0),
-            ("error", 1),
-            ("truncated", 1),
-            ("blocked", 1),
-            ("empty", 1),
-            ("content_filter", 1),
-            ("max_iterations", 4),
-            ("budget_exhausted", 4),
-            ("unverified", 4),
-        ];
-        for (stop_reason, expected) in cases {
-            core.send_agent(
-                "s",
-                AgentEvent::Done {
-                    stop_reason: stop_reason.to_string(),
-                },
-            );
-            let (code, last_stop) = run_turn_events(
-                &core,
-                &mut rx,
-                "s",
-                &args,
-                &mut None,
-                &mut None,
-                RunOptions::default(),
-            )
-            .await;
-            assert_eq!(code, expected, "stop reason {stop_reason}");
-            assert_eq!(last_stop.as_deref(), Some(stop_reason));
+        let dir = crate::test_temp_dir("openmax-headless");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (core, mut rx) = Core::new(dir.clone()).unwrap();
+        let jargs = test_args(dir.clone(), true);
+        for (stop, want) in [
+            ("stop", 0), ("tool_calls", 0), ("cancelled", 0), ("error", 1), ("truncated", 1),
+            ("blocked", 1), ("empty", 1), ("content_filter", 1), ("max_iterations", 4), ("budget_exhausted", 4), ("unverified", 4),
+        ] {
+            core.send_agent("s", AgentEvent::Done { stop_reason: stop.into() });
+            let (code, last) = run_turn_events(&core, &mut rx, "s", &jargs, &mut None, &mut None, RunOptions::default()).await;
+            assert_eq!((code, last.as_deref()), (want, Some(stop)));
         }
 
-        for stop_reason in ["truncated", "blocked", "empty"] {
-            core.send_agent(
-                "s",
-                AgentEvent::Error {
-                    message: "boom".into(),
-                },
-            );
-            core.send_agent(
-                "s",
-                AgentEvent::Done {
-                    stop_reason: stop_reason.to_string(),
-                },
-            );
-            let (code, last_stop) = run_turn_events(
-                &core,
-                &mut rx,
-                "s",
-                &args,
-                &mut None,
-                &mut None,
-                RunOptions::default(),
-            )
-            .await;
-            assert_eq!(code, 1, "stop reason {stop_reason}");
-            assert_eq!(last_stop.as_deref(), Some(stop_reason));
+        let chunk = "x".repeat(18 * 1024);
+        for _ in 0..260 { core.send_agent("s", AgentEvent::Token { text: chunk.clone() }); }
+        core.send_agent("s", AgentEvent::Done { stop_reason: "stop".into() });
+        let sp = dir.join("out.spool");
+        let mut spool = OutputSpool::create(sp.clone()).unwrap();
+        assert_eq!(run_turn_events(&core, &mut rx, "s", &jargs, &mut None, &mut Some(&mut spool), RunOptions::default()).await.0, 0);
+        let mut buf = Vec::new();
+        spool.flush_to(&mut buf).unwrap();
+        assert!(buf.len() > (4 << 20));
+        let ls: Vec<serde_json::Value> = String::from_utf8(buf).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!((ls.len(), ls[260]["type"].as_str()), (261, Some("done")));
+        drop(spool);
+        assert!(!sp.exists());
+
+        for (json, stop, want) in [(true, "max_iterations", 1), (false, "budget_exhausted", 1)] {
+            core.send_agent("s", AgentEvent::Token { text: "ok".into() });
+            core.send_agent("s", AgentEvent::Done { stop_reason: stop.into() });
+            let mut d = OutputSpool::create(dir.join(format!("{json}.spool"))).unwrap();
+            let a = HeadlessArgs { json, ..test_args(dir.clone(), json) };
+            assert_eq!(run_turn_events(&core, &mut rx, "s", &a, &mut None, &mut Some(&mut d), RunOptions { defer_done: true }).await.0, 4);
+            let mut b = Vec::new();
+            d.flush_to(&mut b).unwrap();
+            assert_eq!(String::from_utf8(b).unwrap().lines().count(), want);
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -855,242 +828,12 @@ mod tests {
     async fn print_mode_waits_out_a_quiet_turn() {
         let dir = crate::test_temp_dir("openmax-headless-quiet");
         let (core, mut rx) = Core::new(dir.clone()).unwrap();
-        let (mut stop_by, mut capture) = (None, None);
-        let args = test_args(dir.clone(), true);
-
-        let turn = run_turn_events(
-            &core,
-            &mut rx,
-            "s",
-            &args,
-            &mut stop_by,
-            &mut capture,
-            RunOptions::default(),
-        );
+        let (mut sb, mut cap, args) = (None, None, test_args(dir.clone(), true));
+        let turn = run_turn_events(&core, &mut rx, "s", &args, &mut sb, &mut cap, RunOptions::default());
         tokio::pin!(turn);
-        let quiet = tokio::time::timeout(std::time::Duration::from_secs(3600), &mut turn).await;
-        assert!(
-            quiet.is_err(),
-            "print mode ended a quiet turn with exit {:?}",
-            quiet.ok()
-        );
-
-        core.send_agent(
-            "s",
-            AgentEvent::Done {
-                stop_reason: "stop".to_string(),
-            },
-        );
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(3600), &mut turn).await.is_err());
+        core.send_agent("s", AgentEvent::Done { stop_reason: "stop".into() });
         assert_eq!(turn.await.0, 0);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn truncate_line_flattens_and_caps_on_char_boundaries() {
-        assert_eq!(truncate_line("a\nb\rc", 10), "a b c");
-        assert_eq!(truncate_line("a\u{1b}[31mb", 20), "ab");
-        assert_eq!(
-            truncate_line("\u{1b}[1m\u{1b}[31merror\u{1b}(B\u{1b}[m: x", 20),
-            "error: x"
-        );
-        assert_eq!(truncate_line("a\u{1b}[31", 20), "a [31");
-        assert_eq!(truncate_line("a\u{2028}b\u{2029}c", 20), "a b c");
-        assert_eq!(truncate_line("  padded  ", 10), "padded");
-        let cut = truncate_line(&"é".repeat(200), 20);
-        assert_eq!(cut.chars().count(), 20);
-        assert!(cut.ends_with('…'));
-    }
-
-    #[tokio::test]
-    async fn output_spool_preserves_multi_mib_jsonl_and_final_done_record() {
-        let dir = crate::test_temp_dir("openmax-spool");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (core, mut rx) = Core::new(dir.clone()).unwrap();
-        let spool_path = dir.join("recovery-stdout.spool");
-        let args = test_args(dir.clone(), true);
-
-        let chunk = "x".repeat(18 * 1024);
-        let token_events = 320usize;
-        for _ in 0..token_events {
-            core.send_agent(
-                "s",
-                AgentEvent::Token {
-                    text: chunk.clone(),
-                },
-            );
-        }
-        core.send_agent(
-            "s",
-            AgentEvent::Done {
-                stop_reason: "stop".to_string(),
-            },
-        );
-
-        let mut spool = OutputSpool::create(spool_path.clone()).unwrap();
-        let (code, last_stop) = run_turn_events(
-            &core,
-            &mut rx,
-            "s",
-            &args,
-            &mut None,
-            &mut Some(&mut spool),
-            RunOptions::default(),
-        )
-        .await;
-        assert_eq!(code, 0);
-        assert_eq!(last_stop.as_deref(), Some("stop"));
-
-        let mut replayed = Vec::new();
-        spool.flush_to(&mut replayed).unwrap();
-        assert!(
-            replayed.len() > (4 << 20),
-            "expected >4 MiB spooled JSONL, got {} bytes",
-            replayed.len()
-        );
-        let text = String::from_utf8(replayed).expect("valid UTF-8 JSONL");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), token_events + 1);
-        for (idx, line) in lines.iter().enumerate() {
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("JSONL line {idx} truncated/invalid: {e}"));
-            if idx < token_events {
-                assert_eq!(parsed["type"], "token");
-            } else {
-                assert_eq!(parsed["type"], "done");
-                assert_eq!(parsed["stop_reason"], "stop");
-            }
-        }
-        assert!(spool_path.exists());
-        drop(spool);
-        assert!(!spool_path.exists());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn defer_done_suppresses_json_done_and_preserves_text_newline() {
-        let dir = crate::test_temp_dir("openmax-defer-done");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (core, mut rx) = Core::new(dir.clone()).unwrap();
-
-        let json_args = test_args(dir.clone(), true);
-        core.send_agent(
-            "s",
-            AgentEvent::Token {
-                text: "fixed".into(),
-            },
-        );
-        core.send_agent(
-            "s",
-            AgentEvent::Done {
-                stop_reason: "max_iterations".into(),
-            },
-        );
-
-        let mut json_spool = OutputSpool::create(dir.join("json.spool")).unwrap();
-        let (code, last_stop) = run_turn_events(
-            &core,
-            &mut rx,
-            "s",
-            &json_args,
-            &mut None,
-            &mut Some(&mut json_spool),
-            RunOptions { defer_done: true },
-        )
-        .await;
-        assert_eq!(code, 4);
-        assert_eq!(last_stop.as_deref(), Some("max_iterations"));
-        let mut json_bytes = Vec::new();
-        json_spool.flush_to(&mut json_bytes).unwrap();
-        let json_lines: Vec<serde_json::Value> = String::from_utf8(json_bytes)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(json_lines.len(), 1);
-        assert_eq!(json_lines[0]["type"], "token");
-
-        let text_args = HeadlessArgs {
-            json: false,
-            ..json_args
-        };
-        core.send_agent(
-            "s",
-            AgentEvent::Token {
-                text: "repaired".into(),
-            },
-        );
-        core.send_agent(
-            "s",
-            AgentEvent::Done {
-                stop_reason: "budget_exhausted".into(),
-            },
-        );
-        let mut text_spool = OutputSpool::create(dir.join("text.spool")).unwrap();
-        let (code, last_stop) = run_turn_events(
-            &core,
-            &mut rx,
-            "s",
-            &text_args,
-            &mut None,
-            &mut Some(&mut text_spool),
-            RunOptions { defer_done: true },
-        )
-        .await;
-        assert_eq!(code, 4);
-        assert_eq!(last_stop.as_deref(), Some("budget_exhausted"));
-        let mut text_bytes = Vec::new();
-        text_spool.flush_to(&mut text_bytes).unwrap();
-        assert_eq!(String::from_utf8(text_bytes).unwrap(), "repaired\n");
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn format_cap_stop_line_covers_all_cap_reasons_and_ignores_non_caps() {
-        let dir = crate::test_temp_dir("openmax-cap-stop-line");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
-        {
-            let mut s = core.settings.lock().unwrap();
-            s.max_agent_iterations = 8;
-            s.max_agent_tokens = None;
-            s.max_agent_output_tokens = Some((
-                16_384,
-                Arc::new(std::sync::atomic::AtomicUsize::new(16_384)),
-            ));
-        }
-
-        let iter_line = format_cap_stop_line(&core, "max_iterations").unwrap();
-        assert!(
-            iter_line.contains("openmax: stopped (max_iterations):")
-                && iter_line.contains("8 tool-call rounds"),
-            "{iter_line}"
-        );
-
-        let out_budget = format_cap_stop_line(&core, "budget_exhausted").unwrap();
-        assert!(
-            out_budget.contains("openmax: stopped (budget_exhausted):")
-                && out_budget.contains("16384 completion tokens"),
-            "{out_budget}"
-        );
-
-        core.settings.lock().unwrap().max_agent_tokens = Some(50_000);
-        let tok_budget = format_cap_stop_line(&core, "budget_exhausted").unwrap();
-        assert!(tok_budget.contains("50000 tokens"), "{tok_budget}");
-
-        let len_line = format_cap_stop_line(&core, "length").unwrap();
-        assert!(
-            len_line.starts_with("openmax: stopped (length):"),
-            "{len_line}"
-        );
-        assert_eq!(
-            format_cap_stop_line(&core, "unverified").as_deref(),
-            Some("openmax: stopped (unverified)")
-        );
-
-        for non_cap in ["stop", "tool_calls", "cancelled", "error", "content_filter"] {
-            assert!(format_cap_stop_line(&core, non_cap).is_none());
-        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

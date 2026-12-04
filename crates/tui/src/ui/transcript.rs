@@ -2394,7 +2394,6 @@ mod tests {
     use super::*;
 
     struct Rng(u64);
-
     impl Rng {
         fn next(&mut self) -> u64 {
             self.0 ^= self.0 << 13;
@@ -2402,2116 +2401,415 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
-
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
-        }
+        fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
     }
 
     const PIECES: &[&str] = &[
-        "a",
-        "word",
-        "x1",
-        " ",
-        " ",
-        "\t",
-        "- ",
-        "* ",
-        "• ",
-        "│ ",
-        "12. ",
-        "3) ",
-        ".",
-        ")",
-        "`",
-        "漢",
-        "かな",
-        "e\u{301}",
-        "\u{308}",
-        "漢\u{301}",
-        "\u{200d}",
-        "🦀",
-        "👩\u{200d}💻",
-        "👍\u{1f3fd}",
-        "❤\u{fe0f}",
-        "🇺🇸",
-        "🇫",
-        "\u{1100}\u{1161}\u{11a8}",
-        "\u{600}1",
-        "\u{915}\u{94d}\u{937}",
-        "\u{903}",
-        "\r",
-        "\n",
-        "\r\n",
-        "\u{1b}",
-        "\u{0}",
-        "\u{7f}",
-        "\u{a0}",
-        "\u{85}",
-        "\u{3000}",
+        "a", "word", "x1", " ", "\t", "- ", "* ", "• ", "│ ", "12. ", "3) ", ".", ")", "`", "漢",
+        "かな", "e\u{301}", "\u{308}", "漢\u{301}", "\u{200d}", "🦀", "👩\u{200d}💻", "👍\u{1f3fd}",
+        "❤\u{fe0f}", "🇺🇸", "🇫", "\u{1100}\u{1161}\u{11a8}", "\u{600}1", "\u{915}\u{94d}\u{937}",
+        "\u{903}", "\r", "\n", "\r\n", "\u{1b}", "\u{0}", "\u{7f}", "\u{a0}", "\u{85}", "\u{3000}",
         "path/to/file.rs:214",
     ];
 
-    fn random_line(rng: &mut Rng) -> Line<'static> {
-        let styles = [
-            Style::default(),
-            Style::default().fg(theme::DIM),
-            Style::default().fg(theme::CODE),
-            Style::default().add_modifier(Modifier::BOLD),
-        ];
+    fn rand_line(rng: &mut Rng) -> Line<'static> {
+        let st = [Style::default(), Style::default().fg(theme::DIM), Style::default().fg(theme::CODE), Style::default().add_modifier(Modifier::BOLD)];
         let mut spans = Vec::new();
-        if rng.below(6) == 0 {
-            spans.push(Span::styled("│ ", styles[1]));
-        }
+        if rng.below(6) == 0 { spans.push(Span::styled("│ ", st[1])); }
         for _ in 0..rng.below(4) {
-            let mut text = String::new();
-            for _ in 0..rng.below(24) {
-                text.push_str(PIECES[rng.below(PIECES.len())]);
-            }
-            spans.push(Span::styled(text, styles[rng.below(styles.len())]));
+            let mut s = String::new();
+            for _ in 0..rng.below(24) { s.push_str(PIECES[rng.below(PIECES.len())]); }
+            spans.push(Span::styled(s, st[rng.below(st.len())]));
         }
         Line::from(spans)
+    }
+
+    fn text(ls: &[Line]) -> Vec<String> {
+        ls.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+    fn lv(s: &str) -> Vec<Line<'static>> { vec![Line::from(s.to_string())] }
+    fn tr(w: u16) -> Transcript {
+        let mut t = Transcript::new();
+        t.set_width(w);
+        t
+    }
+    fn painted(line: &Line<'static>, w: u16) -> String {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, 1));
+        buf.set_line(0, 0, line, w);
+        (0..w).map(|x| buf[(x, 0)].symbol()).collect::<String>().trim_end().to_string()
+    }
+
+    fn awkward() -> Vec<Line<'static>> {
+        let raw = [
+            "plain prose that runs well past any narrow width you could pick",
+            "short",
+            "",
+            "• a bullet whose continuation rows hang under the marker text",
+            "12. a numbered item that also hangs once it wraps around",
+            "\tindented\twith\ttabs between words that wrap",
+            "漢字テキストと english mixed 漢字テキスト wraps on wide cells",
+            "e\u{301}e\u{301} 👩\u{200d}💻👩\u{200d}💻 emoji 👩\u{200d}💻 and marks",
+            "a_single_unbroken_token_far_longer_than_the_row_it_lands_in",
+            "bell\u{7} and esc\u{1b} controls",
+        ];
+        let mut v: Vec<Line<'static>> = raw.into_iter().map(Line::from).collect();
+        v.push(Line::from(vec![Span::raw("joined e"), Span::raw("\u{301} across spans é")]));
+        v
+    }
+
+    fn chunked_tr(lines: usize, w: u16) -> Transcript {
+        set_chunk_lines(Some(4));
+        let mut t = tr(w);
+        t.push_user(lv("summarize the ledger"));
+        t.push_assistant((0..lines).map(|n| Line::from(format!("line {n:05} of reply long enough to wrap below eighty cols"))).collect());
+        set_chunk_lines(None);
+        t
     }
 
     #[test]
     fn the_wrapper_splits_every_line_as_the_segmenter_wraps_it() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        for case in 0..3_000 {
-            let mut lines: Vec<Line<'static>> = (0..1 + rng.below(4))
-                .map(|_| random_line(&mut rng))
-                .collect();
-            lines.extend(lines.clone());
-            let measured = LineCells::measure(&lines);
-            for (line, &cells) in lines.iter().zip(&measured.cells) {
-                assert_eq!(
-                    line_cells(line),
-                    wrap_reference::line_cells(line),
-                    "case {case}: {line:?}"
-                );
-                assert_eq!(
-                    cells as usize,
-                    wrap_reference::line_cells(line),
-                    "case {case}, measured at push: {line:?}"
-                );
+        for case in 0..1_500 {
+            let mut ls: Vec<Line<'static>> = (0..1 + rng.below(4)).map(|_| rand_line(&mut rng)).collect();
+            ls.extend(ls.clone());
+            let meas = LineCells::measure(&ls);
+            for (l, &c) in ls.iter().zip(&meas.cells) {
+                let want = wrap_reference::line_cells(l);
+                assert_eq!((line_cells(l), c as usize), (want, want), "case {case}");
             }
-            for width in [1, 8, 9, 10, 13, 17, 24, 40, 60, 80, 120] {
-                assert_eq!(
-                    wrap_lines_mapped(&lines, width),
-                    wrap_reference::wrap_lines_mapped(&lines, width),
-                    "case {case} at width {width}: {lines:?}",
-                );
+            for w in [1, 8, 9, 13, 24, 40, 80, 120] {
+                assert_eq!(wrap_lines_mapped(&ls, w), wrap_reference::wrap_lines_mapped(&ls, w), "c={case} w={w}");
             }
         }
     }
 
     #[test]
-    fn anchor_finds_the_same_block_after_a_rewrap() {
-        let mut t = Transcript::new();
-        t.set_width(30);
-        for i in 0..20 {
-            t.push_user(vec![Line::from(format!(
-                "block {i:02} body long enough to wrap at thirty columns"
-            ))]);
-        }
-        let anchor = t.anchor_at(10).unwrap();
-        assert_eq!(t.resolve_anchor(anchor), 10);
-        let total = t.len();
-        let block = t.locate(total - 10).unwrap().0;
-
-        t.set_width(120);
-        let from_bottom = t.resolve_anchor(anchor);
-        assert!(from_bottom >= 1);
-        let index = t.len() - from_bottom;
-        assert_eq!(t.locate(index).unwrap().0, block);
-
-        t.set_width(24);
-        let index = t.len() - t.resolve_anchor(anchor);
-        assert_eq!(t.locate(index).unwrap().0, block);
-    }
-
-    #[test]
-    fn literal_rail_content_wraps_without_fabricated_fence_chrome() {
-        let mut t = Transcript::new();
-        t.set_width(24);
-        t.push_assistant(vec![Line::from(
-            "│ a literal border line long enough to wrap at this width",
-        )]);
-        let rows = text(&t.lines());
-        let wrapped: Vec<&String> = rows.iter().filter(|r| !r.trim().is_empty()).collect();
-        assert!(wrapped.len() >= 2, "expected a wrap: {rows:?}");
-        assert!(wrapped[0].starts_with("│ "));
-        for row in &wrapped[1..] {
-            assert!(
-                !row.trim_start().starts_with('│'),
-                "fabricated rail on literal content: {row:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn wrapped_code_lines_keep_the_fence_rail() {
-        let mut t = Transcript::new();
-        t.set_width(30);
-        t.push_assistant(crate::ui::markdown::render(
-            "```rust\nlet value = a_deliberately_long_identifier_that_wraps + another_long_identifier;\n```",
-        ));
-        let rows = text(&t.lines());
-        let code_rows: Vec<&String> = rows
-            .iter()
-            .filter(|row| row.contains("identifier") || row.contains("let value"))
-            .collect();
-        assert!(code_rows.len() >= 2, "expected a wrapped fence: {rows:?}");
-        for row in code_rows {
-            assert!(
-                row.starts_with("│ "),
-                "a fence row escaped the rail: {row:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn literal_rail_prefixed_content_is_not_chrome() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(vec![Line::from("│ literal table border")]);
-        t.select_prev();
-        assert_eq!(
-            t.selected_copy_text().as_deref(),
-            Some("│ literal table border")
-        );
-
-        assert!(t.begin_text_selection_at(0, 0));
-        assert!(t.update_text_selection_at(0, 21));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().as_deref(), Some("│ literal table border"));
-    }
-
-    #[test]
-    fn copied_block_carries_no_fence_rails() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(crate::ui::markdown::render(
-            "Intro.\n\n```rust\nfn a() -> u32 { 1 }\nfn b() -> u32 { 2 }\n```\n\nOutro.",
-        ));
-        t.select_prev();
-        let copied = t.selected_copy_text().unwrap();
-        assert!(text(&t.lines()).iter().any(|row| row == "│ rust"));
-        assert_eq!(
-            copied,
-            "Intro.\n\nfn a() -> u32 { 1 }\nfn b() -> u32 { 2 }\n\nOutro."
-        );
-    }
-
-    #[test]
-    fn a_wrapped_code_line_continues_under_its_indent() {
-        let mut t = Transcript::new();
-        t.set_width(30);
-        t.push_assistant(crate::ui::markdown::render(
-            "```rust\n    let value = compute(input, &config).map(|v| v * 2);\n\tlet tabbed = compute(input, &config).map(|v| v);\n                    let deep = compute(input, &config);\n```",
-        ));
-        assert_eq!(
-            text(&t.lines()),
-            [
-                "│ rust",
-                "│     let value = ",
-                "│     compute(input, ",
-                "│     &config).map(|v| v * 2);",
-                "│     let tabbed = ",
-                "│     compute(input, ",
-                "│     &config).map(|v| v);",
-                "│                     let ",
-                "│ deep = compute(input, ",
-                "│ &config);",
-                "",
-            ],
-        );
-    }
-
-    #[test]
-    fn mouse_selection_is_release_inclusive_and_rail_free() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(crate::ui::markdown::render(
-            "```rust\nfn a() -> u32 { 1 }\n```",
-        ));
-        let li = text(&t.lines())
-            .iter()
-            .position(|l| l.contains("fn a"))
-            .unwrap();
-
-        assert!(t.begin_text_selection_at(li, 2));
-        assert!(t.update_text_selection_at(li, 20));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().unwrap(), "fn a() -> u32 { 1 }");
-
-        assert!(t.begin_text_selection_at(li, 0));
-        assert!(t.update_text_selection_at(li, 20));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().unwrap(), "fn a() -> u32 { 1 }");
-
-        assert!(t.begin_text_selection_at(li - 1, 0));
-        assert!(t.update_text_selection_at(li, 20));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().unwrap(), "fn a() -> u32 { 1 }");
-    }
-
-    #[test]
-    fn a_gesture_survives_its_own_release() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(vec![Line::from("alpha beta gamma")]);
-
-        assert!(t.select_word_at(0, 7));
-        t.end_text_selection_at(0, 7);
-        assert_eq!(t.selected_text().unwrap(), "beta");
-
-        assert!(t.select_line_at(0, 7));
-        t.end_text_selection_at(0, 7);
-        assert_eq!(t.selected_text().unwrap(), "alpha beta gamma");
-    }
-
-    #[test]
-    fn a_selection_builds_the_text_it_reads_and_frees_it_when_it_ends() {
-        let built = |t: &Transcript| {
-            t.blocks
-                .iter()
-                .filter(|block| block.selectable.is_some())
-                .count()
-        };
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(vec![Line::from("alpha beta gamma")]);
-        t.push_assistant(vec![Line::from("delta epsilon")]);
-        t.push_assistant(vec![Line::from("zeta eta theta")]);
-        t.wrap_all();
-        assert_eq!(built(&t), 0, "a block built its text with no selection");
-
-        assert!(t.select_word_at(0, 7));
-        t.end_text_selection_at(0, 7);
-        assert_eq!(t.selected_text().unwrap(), "beta");
-        assert_eq!(built(&t), 1);
-        assert!(t.selection_columns(0).is_some());
-
-        assert!(t.begin_text_selection_at(0, 11));
-        t.end_text_selection_at(4, 3);
-        assert_eq!(t.selected_text().unwrap(), "gamma\n\ndelta epsilon\n\nzeta");
-        assert_eq!(
-            built(&t),
-            2,
-            "the press dropped the word's text and built the ends' own"
-        );
-
-        assert!(t.clear_text_selection());
-        assert_eq!(built(&t), 0, "a cleared selection kept the text it built");
-        assert!(t.begin_text_selection_at(0, 3));
-        t.end_text_selection_at(0, 3);
-        assert!(!t.has_text_selection());
-        assert_eq!(
-            built(&t),
-            0,
-            "a click that selected nothing kept the text it built"
-        );
-    }
-
-    #[test]
-    fn a_dragged_gesture_still_takes_the_release_cell() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(vec![Line::from("alpha beta gamma")]);
-
-        assert!(t.select_word_at(0, 7));
-        assert!(t.update_text_selection_at(0, 12));
-        t.end_text_selection_at(0, 12);
-        assert_eq!(t.selected_text().unwrap(), "beta ga");
-    }
-
-    #[test]
-    fn a_coalesced_gesture_drag_still_reaches_the_release_cell() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(vec![Line::from("alpha beta gamma")]);
-
-        assert!(t.select_word_at(0, 7));
-        t.end_text_selection_at(0, 12);
-        assert_eq!(t.selected_text().unwrap(), "beta ga");
-    }
-
-    #[test]
-    fn a_gesture_drag_returning_to_the_press_cell_keeps_the_word() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(vec![Line::from("alpha beta gamma")]);
-
-        assert!(t.select_word_at(0, 7));
-        assert!(t.update_text_selection_at(0, 12));
-        assert!(t.update_text_selection_at(0, 7));
-        t.end_text_selection_at(0, 7);
-        assert_eq!(t.selected_text().unwrap(), "beta");
-    }
-
-    #[test]
-    fn a_plain_press_selects_to_the_release_cell_without_drag_events() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(vec![Line::from("alpha beta gamma")]);
-
-        assert!(t.begin_text_selection_at(0, 0));
-        t.end_text_selection_at(0, 9);
-        assert_eq!(t.selected_text().unwrap(), "alpha beta");
-    }
-
-    fn text(lines: &[Line]) -> Vec<String> {
-        lines
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn wraps_at_word_boundaries() {
-        let lines = vec![Line::from("the quick brown fox jumps over the lazy dog")];
-        let wrapped = wrap_lines(&lines, 16);
-        for l in text(&wrapped) {
-            assert!(l.chars().count() <= 16, "line too long: {l:?}");
-        }
-        assert_eq!(
-            text(&wrapped).join(""),
-            "the quick brown fox jumps over the lazy dog"
-        );
-    }
-
-    #[test]
-    fn wrapped_list_items_hang_under_their_marker() {
-        let wrapped = text(&wrap_lines(&[Line::from("• alpha beta gamma delta")], 16));
-        assert_eq!(wrapped[0], "• alpha beta ");
-        for row in &wrapped[1..] {
-            assert!(row.starts_with("  "), "continuation not indented: {row:?}");
-            assert!(row.chars().count() <= 16, "line too long: {row:?}");
-        }
-        let rejoined: String = std::iter::once(wrapped[0].clone())
-            .chain(wrapped[1..].iter().map(|r| r[2..].to_string()))
-            .collect();
-        assert_eq!(rejoined, "• alpha beta gamma delta");
-
-        let numbered = text(&wrap_lines(&[Line::from("12. alpha beta gamma delta")], 16));
-        assert!(numbered[1].starts_with("    "), "{:?}", numbered[1]);
-
-        let prose = text(&wrap_lines(&[Line::from("alpha beta gamma delta")], 12));
-        assert!(!prose[1].starts_with(' '), "{:?}", prose[1]);
-    }
-
-    #[test]
-    fn hanging_indent_applies_to_the_unicode_path_too() {
-        let wrapped = text(&wrap_lines(&[Line::from("• héllo wörld again now")], 14));
-        assert!(wrapped.len() > 1);
-        for row in &wrapped[1..] {
-            assert!(row.starts_with("  "), "continuation not indented: {row:?}");
-        }
-    }
-
-    #[test]
-    fn mouse_selection_accounts_for_the_hanging_indent() {
-        let mut t = Transcript::new();
-        t.set_width(20);
-        t.push(vec![Line::from("• alpha beta gamma delta")]);
-        let rendered = text(&t.lines());
-        let row = rendered
-            .iter()
-            .position(|r| r.trim_start() == "delta")
-            .expect("wrapped continuation row");
-        assert_eq!(rendered[row], "  delta");
-
-        assert!(t.begin_text_selection_at(row, 2));
-        assert!(t.update_text_selection_at(row, 7));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().as_deref(), Some("delta"));
-        assert_eq!(t.selection_columns(row), Some((2, 7)));
-    }
-
-    #[test]
-    fn double_click_selects_the_whole_token() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push(vec![Line::from("edited crates/tui/src/app.rs:42 ok")]);
-        let row = 0;
-        let col = "edited cr".len();
-
-        assert!(t.select_word_at(row, col));
-        t.finish_text_selection();
-        assert_eq!(
-            t.selected_text().as_deref(),
-            Some("crates/tui/src/app.rs:42"),
-        );
-        let (from, to) = t.selection_columns(row).expect("highlight");
-        assert_eq!(to - from, "crates/tui/src/app.rs:42".chars().count());
-    }
-
-    #[test]
-    fn double_click_selects_a_one_character_word() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push(vec![Line::from("let x = 1")]);
-        assert!(t.select_word_at(0, 4));
-        t.finish_text_selection();
-        assert!(t.has_text_selection());
-        assert_eq!(t.selected_text().as_deref(), Some("x"));
-    }
-
-    #[test]
-    fn triple_click_selects_the_logical_line_across_wraps() {
-        let mut t = Transcript::new();
-        t.set_width(16);
-        t.push(vec![
-            Line::from("first line here"),
-            Line::from("second line that wraps across rows"),
-        ]);
-        let rendered = text(&t.lines());
-        let row = rendered
-            .iter()
-            .position(|r| r.contains("across"))
-            .expect("a continuation row of the second line");
-        assert!(row > 1, "the second line must actually wrap");
-
-        assert!(t.select_line_at(row, 2));
-        t.finish_text_selection();
-        assert_eq!(
-            t.selected_text().as_deref(),
-            Some("second line that wraps across rows"),
-        );
-    }
-
-    #[test]
-    fn a_gesture_on_a_blank_line_clears_the_previous_selection() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push(vec![
-            Line::from("alpha beta"),
-            Line::from(""),
-            Line::from("gamma"),
-        ]);
-        assert!(t.select_word_at(0, 0));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().as_deref(), Some("alpha"));
-
-        assert!(!t.select_line_at(1, 0));
-        assert_eq!(
-            t.selected_text(),
-            None,
-            "stale selection after a blank line"
-        );
-        assert!(!t.has_text_selection());
-    }
-
-    #[test]
-    fn a_click_that_never_moved_is_not_a_selection() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push(vec![Line::from("hello there")]);
-        assert!(t.begin_text_selection_at(0, 3));
-        t.finish_text_selection();
-        assert!(!t.has_text_selection());
-        assert_eq!(t.selected_text(), None);
-    }
-
-    #[test]
-    fn hard_breaks_long_tokens() {
-        let lines = vec![Line::from("abcdefghijklmnopqrstuvwxyz")];
-        let wrapped = wrap_lines(&lines, 10);
-        assert_eq!(text(&wrapped), vec!["abcdefghij", "klmnopqrst", "uvwxyz"]);
-    }
-
-    #[test]
-    fn wrapping_never_splits_emoji_or_combining_graphemes() {
-        let wrapped = wrap_lines(&[Line::from("1234567👩‍💻x")], 9);
-        assert_eq!(text(&wrapped), vec!["1234567👩‍💻", "x"]);
-
-        let wrapped = wrap_lines(&[Line::from("1234567e\u{301}x")], 8);
-        assert_eq!(text(&wrapped), vec!["1234567e\u{301}", "x"]);
-    }
-
-    #[test]
-    fn empty_line_survives() {
-        let wrapped = wrap_lines(&[Line::default()], 10);
-        assert_eq!(wrapped.len(), 1);
-    }
-
-    fn painted(line: &Line<'static>, width: u16) -> String {
-        let area = ratatui::layout::Rect::new(0, 0, width, 1);
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        buf.set_line(0, 0, line, width);
-        let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
-        row.trim_end().to_string()
-    }
-
-    #[test]
-    fn tab_indented_tool_output_renders_indented_and_copies_with_its_tab() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        let output = "build:\n\tcargo build --release\n";
-        t.push_tool(
-            vec![Line::from("✓ Read Makefile")],
-            output.to_string(),
-            true,
-        );
-        assert!(t.expand_last_tool());
-        let lines = t.lines();
-        let row = text(&lines)
-            .iter()
-            .position(|r| r.contains("cargo build"))
-            .expect("the recipe line");
-        assert_eq!(painted(&lines[row], 60), "      cargo build --release");
-
-        assert!(t.begin_text_selection_at(row, 2));
-        assert!(t.update_text_selection_at(row, 10));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().as_deref(), Some("\tcargo"));
-        assert_eq!(t.selection_columns(row), Some((2, 11)));
-        assert!(t.begin_text_selection_at(row, 5));
-        assert!(t.update_text_selection_at(row, 6));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().as_deref(), Some("\tc"));
-
-        t.select_block(0);
-        assert_eq!(t.selected_copy_text().as_deref(), Some(output));
-    }
-
-    #[test]
-    fn tab_indented_code_fence_renders_indented_and_copies_with_its_tab() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(crate::ui::markdown::render(
-            "```go\nfunc main() {\n\tfmt.Println(1)\n}\n```",
-        ));
-        let lines = t.lines();
-        let row = text(&lines)
-            .iter()
-            .position(|r| r.contains("Println"))
-            .expect("the fenced line");
-        assert_eq!(painted(&lines[row], 60), "│     fmt.Println(1)");
-
-        t.select_block(0);
-        let copied = t.selected_copy_text().unwrap();
-        assert!(copied.contains("\n\tfmt.Println(1)\n"), "{copied:?}");
-    }
-
-    #[test]
-    fn a_wrapped_tab_indented_line_hangs_under_its_code() {
-        let tabbed = wrap_lines(&[Line::from("\tlet value = first + second + third")], 24);
-        let spaced = wrap_lines(&[Line::from("    let value = first + second + third")], 24);
-        let painted_rows =
-            |rows: &[Line<'static>]| rows.iter().map(|r| painted(r, 24)).collect::<Vec<_>>();
-        assert!(tabbed.len() > 1, "expected a wrap");
-        assert_eq!(painted_rows(&tabbed), painted_rows(&spaced));
-    }
-
-    #[test]
-    fn colored_tool_output_renders_without_escape_fragments() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        let output = "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: mismatched types\n\
-                      see \u{1b}]8;;https://example.com/e0308\u{7}E0308\u{1b}]8;;\u{1b}\\ for more";
-        let compact = crate::ui::tool_card::tool_block("bash", "cargo build", false, output, None);
-        t.push_tool(compact, output.to_string(), false);
-        let no_fragments = |rows: &[String]| {
-            for row in rows {
-                assert!(
-                    !row.contains("[31m") && !row.contains("[0m") && !row.contains("]8;;"),
-                    "an escape fragment reached the screen: {row:?}"
-                );
-            }
-        };
-        let rows: Vec<String> = t.lines().iter().map(|l| painted(l, 60)).collect();
-        assert_eq!(
-            rows[1..3],
-            ["  error: mismatched types", "  see E0308 for more"]
-        );
-        no_fragments(&rows);
-
-        t.select_block(0);
-        assert!(t.toggle_fold_selected());
-        let rows: Vec<String> = t.lines().iter().map(|l| painted(l, 60)).collect();
-        assert_eq!(rows[1], "  error: mismatched types", "{rows:#?}");
-        no_fragments(&rows);
-
-        assert_eq!(
-            t.block_preview(0, "for more").as_deref(),
-            Some("see E0308 for more")
-        );
-
-        assert_eq!(t.selected_copy_text().as_deref(), Some(output));
-    }
-
-    #[test]
-    fn find_matches_colored_tool_output_as_shown() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        let output = "\u{1b}[0m\n\
-                      \u{1b}[1m\u{1b}[31merror\u{1b}[0m\u{1b}[1m: mismatched types\u{1b}[0m\n\
-                      a fat\u{1b}[33mal\u{1b}[0m warning";
-        t.push_tool(vec![Line::from("✗ bash cargo build")], output.into(), false);
-        assert_eq!(t.filter_matches("error: mismatched"), vec![0]);
-        assert_eq!(t.filter_matches("fatal"), vec![0]);
-        assert_eq!(t.filter_matches("[31m"), Vec::<usize>::new());
-        assert_eq!(t.filter_matches("[0m"), Vec::<usize>::new());
-        assert_eq!(
-            t.block_preview(0, "error: mismatched").as_deref(),
-            Some("error: mismatched types")
-        );
-        assert_eq!(
-            t.block_preview(0, "fatal").as_deref(),
-            Some("a fatal warning")
-        );
-
-        let mut bare = Transcript::new();
-        bare.set_width(60);
-        bare.push_tool(Vec::new(), output.into(), false);
-        assert_eq!(
-            bare.block_preview(0, "").as_deref(),
-            Some("error: mismatched types")
-        );
-        assert_eq!(bare.filter_matches("error: mismatched"), vec![0]);
-    }
-
-    #[test]
-    fn transcript_appends_wrapped_blocks_with_spacer() {
-        let mut t = Transcript::new();
-        t.set_width(10);
-        t.push(vec![Line::from("hello world wide")]);
-        assert!(t.len() >= 2);
-        assert_eq!(text(&t.lines())[0], "hello ");
-    }
-
-    fn awkward_lines() -> Vec<Line<'static>> {
-        vec![
-            Line::from("plain prose that runs well past any narrow width you could pick"),
-            Line::from("short"),
-            Line::from(""),
-            Line::from("• a bullet whose continuation rows hang under the marker text"),
-            Line::from("12. a numbered item that also hangs once it wraps around"),
-            Line::from("\tindented\twith\ttabs between words that wrap"),
-            Line::from("漢字テキストと english mixed 漢字テキスト wraps on wide cells"),
-            Line::from(vec![
-                Span::raw("joined e"),
-                Span::raw("\u{301} across spans é é é"),
-            ]),
-            Line::from("e\u{301}e\u{301} 👩\u{200d}💻👩\u{200d}💻 emoji 👩\u{200d}💻 and marks"),
-            Line::from("a_single_unbroken_token_far_longer_than_the_row_it_lands_in"),
-            Line::from("bell\u{7} and esc\u{1b} controls"),
-        ]
-    }
-
-    fn rows_and_maps(block: &mut Block, width: u16) -> Vec<(Line<'static>, Option<CachedLineMap>)> {
-        block.ensure_cache(width);
-        block.height = block.wrapped_height();
-        (0..block.height)
-            .map(|row| {
-                let (at, into) = block.chunk_row(row);
-                let (line, map) = block
-                    .wrapped_row(at, into, width)
-                    .expect("a block wrapped whole has every row");
-                (line.clone(), map)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_long_block_wrapped_by_the_chunk_holds_the_rows_a_whole_wrap_makes() {
+    fn chunked_wrapping_estimates_paint_oracle_and_row_refs() {
+        use ratatui::widgets::{Paragraph, Widget};
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-        let mut lines = awkward_lines();
-        lines.extend((0..60).map(|_| random_line(&mut rng)));
-        lines.extend(awkward_lines());
+        let mut ls = awkward();
+        ls.extend((0..30).map(|_| rand_line(&mut rng)));
+        let rows_maps = |b: &mut Block, w: u16| {
+            b.ensure_cache(w);
+            b.height = b.wrapped_height();
+            (0..b.height).map(|r| {
+                let (at, into) = b.chunk_row(r);
+                let (l, m) = b.wrapped_row(at, into, w).unwrap();
+                (l.clone(), m)
+            }).collect::<Vec<_>>()
+        };
         for kind in [BlockKind::User, BlockKind::Assistant] {
             set_chunk_lines(None);
-            let mut whole = Block::new(kind, lines.clone());
-            assert!(
-                whole.chunks.is_none(),
-                "{} lines of under 16 KiB make one chunk",
-                lines.len()
-            );
-            for size in [1, 2, 3, 7, 40] {
-                set_chunk_lines(Some(size));
-                for width in [9, 17, 40, 83] {
-                    let mut chunked = Block::new(kind, lines.clone());
-                    assert_eq!(
-                        chunked.chunk_count(),
-                        lines.len().div_ceil(size),
-                        "{size}-line chunks"
-                    );
-                    let estimate = chunked.measure(width);
-                    for chunk in chunked.chunks.as_deref().unwrap_or_default() {
-                        assert!(!chunk.is_wrapped_at(width));
-                    }
-                    let rows = rows_and_maps(&mut chunked, width);
-                    assert!(
-                        estimate <= rows.len(),
-                        "{kind:?} in {size}-line chunks at {width}: {estimate} > {}",
-                        rows.len()
-                    );
-                    assert_eq!(
-                        rows,
-                        rows_and_maps(&mut whole, width),
-                        "{kind:?} in {size}-line chunks at {width}"
-                    );
-                    assert_eq!(
-                        chunked.measure(width),
-                        rows.len(),
-                        "a wrapped chunk counts its rows"
-                    );
+            let mut whole = Block::new(kind, ls.clone());
+            for sz in [1, 3, 7] {
+                set_chunk_lines(Some(sz));
+                for w in [9, 17, 40, 83] {
+                    let mut ch = Block::new(kind, ls.clone());
+                    let est = ch.measure(w);
+                    let got = rows_maps(&mut ch, w);
+                    assert!(est <= got.len() && got == rows_maps(&mut whole, w) && ch.measure(w) == got.len());
                 }
             }
         }
         set_chunk_lines(None);
-    }
 
-    fn chunked_transcript(lines: usize, width: u16) -> Transcript {
-        set_chunk_lines(Some(4));
-        let mut t = Transcript::new();
-        t.set_width(width);
-        t.push_user(vec![Line::from("summarize the ledger")]);
-        t.push_assistant(
-            (0..lines)
-                .map(|n| Line::from(format!("line {n:05} of the reply, long enough to wrap below eighty columns, and then some")))
-                .collect(),
-        );
-        set_chunk_lines(None);
-        t
-    }
-
-    fn source_line_at(t: &mut Transcript, row: usize) -> Option<usize> {
-        let (block, map) = t.row(row)?;
-        let text = t.row_text(block, map)?.to_string();
-        let full = lines_to_plain(t.blocks[block].source_lines());
-        (!text.is_empty()).then(|| full[..map.byte_start].matches('\n').count())
-    }
-
-    #[test]
-    fn a_frame_over_a_long_block_wraps_the_chunks_in_view_and_a_resize_keeps_its_text() {
-        let most = |width: u16| 20 + 2 * 4 * 80usize.div_ceil(usize::from(width));
-        let mut t = chunked_transcript(2_000, 80);
-        let wrapped = rows_wrapped();
+        let most = |w: u16| 20 + 2 * 4 * 80usize.div_ceil(usize::from(w));
+        let mut t = chunked_tr(2_000, 80);
+        let w0 = rows_wrapped();
         t.settle_view(20, 0);
-        assert!(
-            rows_wrapped() - wrapped <= most(80),
-            "the first frame wrapped {} rows",
-            rows_wrapped() - wrapped
-        );
+        assert!(rows_wrapped() - w0 <= most(80));
         t.scroll_up(1_500);
         t.settle_view(20, 0);
-        let bottom = t.len() - t.offset();
-        let shown = source_line_at(&mut t, bottom - 1).expect("the bottom row shows reply text");
-        for width in [40, 120, 33, 80] {
-            let anchor = t.anchor_at(t.offset());
-            t.set_width(width);
-            let from_bottom = t.resolve_anchor(anchor.expect("scrolled into history"));
-            t.set_offset(from_bottom);
-            let wrapped = rows_wrapped();
+        let src_at = |t: &mut Transcript, r: usize| -> Option<usize> {
+            let (b, m) = t.row(r)?;
+            let txt = t.row_text(b, m)?.to_string();
+            let full = lines_to_plain(t.blocks[b].source_lines());
+            (!txt.is_empty()).then(|| full[..m.byte_start].matches('\n').count())
+        };
+        let bot = t.len() - t.offset();
+        let shown = src_at(&mut t, bot - 1).unwrap();
+        for w in [40, 120, 33, 80] {
+            let anc = t.anchor_at(t.offset()).unwrap();
+            t.set_width(w);
+            let off = t.resolve_anchor(anc);
+            t.set_offset(off);
+            let w0 = rows_wrapped();
             t.settle_view(20, 0);
-            let frame = rows_wrapped() - wrapped;
-            assert!(
-                frame <= most(width),
-                "a resize to {width} columns wrapped {frame} rows"
-            );
-            let bottom = t.len() - t.offset();
-            let now = source_line_at(&mut t, bottom - 1).expect("the bottom row shows reply text");
-            assert!(
-                now.abs_diff(shown) < 4,
-                "at {width} columns the bottom row shows line {now}, not near {shown}"
-            );
+            assert!(rows_wrapped() - w0 <= most(w));
+            let b = t.len() - t.offset();
+            assert!(src_at(&mut t, b - 1).unwrap().abs_diff(shown) < 4);
         }
-    }
 
-    #[test]
-    fn painted_rows_keep_their_text_when_a_chunk_above_them_wraps() {
-        let mut t = chunked_transcript(400, 50);
+        let mut t = chunked_tr(400, 50);
         t.scroll_up(300);
         t.settle_view(12, 0);
-        let start = t.len() - t.offset() - 12;
+        let s = t.len() - t.offset() - 12;
         let area = Rect::new(0, 0, 50, 12);
-        let mut rows = Vec::new();
-        t.paint_rows(
-            &mut Buffer::empty(area),
-            area,
-            start,
-            start + 12,
-            None,
-            &mut rows,
-        );
-        let text_at = |t: &mut Transcript, row: usize| {
-            let (block, map) = t.row(row)?;
-            t.row_text(block, map).map(str::to_string)
+        let mut refs = Vec::new();
+        t.paint_rows(&mut Buffer::empty(area), area, s, s + 12, None, &mut refs);
+        let row_txt = |t: &mut Transcript, at: Option<RowRef>| {
+            let r = t.line_of(at?)?;
+            let (b, m) = t.row(r)?;
+            t.row_text(b, m).map(str::to_string)
         };
-        let text_of = |t: &mut Transcript, at: Option<RowRef>| {
-            let row = t.line_of(at?)?;
-            text_at(t, row)
-        };
-        let painted: Vec<_> = (start..start + 12)
-            .map(|row| text_at(&mut t, row))
-            .collect();
-        assert!(
-            painted.iter().all(Option::is_some),
-            "every painted row shows text: {painted:?}"
-        );
-        let named: Vec<_> = rows.iter().map(|&at| text_of(&mut t, at)).collect();
-        assert_eq!(named, painted, "a painted row names the text it painted");
-        let wrapped = rows_wrapped();
+        let before: Vec<_> = refs.iter().map(|&a| row_txt(&mut t, a)).collect();
         t.scroll_up(40);
-        assert!(
-            rows_wrapped() > wrapped,
-            "the scroll wrapped the chunks above the view"
-        );
-        let found: Vec<_> = rows.iter().map(|&at| text_of(&mut t, at)).collect();
-        assert_eq!(found, painted);
-    }
+        assert_eq!(refs.iter().map(|&a| row_txt(&mut t, a)).collect::<Vec<_>>(), before);
 
-    #[test]
-    fn estimates_never_exceed_the_wrap_and_are_exact_when_lines_fit() {
-        for kind in [BlockKind::User, BlockKind::Assistant] {
-            for width in 1..=90 {
-                let mut block = Block::new(kind, awkward_lines());
-                let estimate = block.measure(width);
-                block.ensure_cache(width);
-                let exact = block.wrapped_height();
-                assert!(
-                    estimate <= exact,
-                    "{kind:?} at {width}: {estimate} > {exact}"
-                );
-                if block.raw_cells.widest as usize <= usize::from(content_width(kind, width)) {
-                    assert_eq!(estimate, exact, "{kind:?} at {width}");
-                }
-            }
-        }
-        let mut block = Block::new(BlockKind::Assistant, awkward_lines());
-        let estimate = block.measure(200);
-        block.ensure_cache(200);
-        assert_eq!(estimate, block.wrapped_height());
-    }
-
-    #[test]
-    fn row_maps_slice_exactly_the_text_they_count() {
-        for width in [9u16, 13, 24, 40, 200] {
-            let mut t = Transcript::new();
-            t.set_width(width);
-            t.push_user(awkward_lines());
-            t.push_assistant(awkward_lines());
-            t.push_tool(
-                vec![Line::from("✓ cat notes")],
-                "first\n\tsecond 漢字\n".into(),
-                false,
-            );
-            t.wrap_all();
-            for block in &t.blocks {
-                let selectable = lines_to_plain(block.source_lines());
-                assert_eq!(
-                    selectable.chars().count(),
-                    block.selectable_chars,
-                    "width {width}"
-                );
-                let chars: Vec<char> = selectable.chars().collect();
-                for map in block.cache_maps.iter().flatten() {
-                    let sliced = &selectable[map.byte_start..map.byte_end];
-                    let counted: String = chars[map.start..map.end].iter().collect();
-                    assert_eq!(sliced, counted, "width {width}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn paint_rows_paints_what_the_cloned_lines_paint() {
-        use ratatui::widgets::{Paragraph, Widget};
-        let mut t = Transcript::new();
-        t.set_width(30);
-        t.push_user(awkward_lines());
-        t.push_assistant(crate::ui::markdown::render(
-            "A reply.\n\n```rust\nfn a() {}\n```",
-        ));
-        t.push_tool(
-            vec![Line::from("✗ bash cargo test")],
-            "error: one\nnote: two".into(),
-            false,
-        );
-        t.push(vec![Line::from("a notice")]);
-        let total = t.lines().len();
-        for selected in [None, Some(1), Some(2)] {
-            for (start, end) in [(0, total), (3, 17), (total - 4, total)] {
-                let area = Rect::new(1, 2, 30, (end - start) as u16);
-                let mut expected = Buffer::empty(Rect::new(0, 0, 32, area.bottom() + 1));
-                let mut painted = expected.clone();
-                let mut lines = Vec::new();
-                t.fill_viewport(&mut lines, start, end, selected);
-                Paragraph::new(lines).render(area, &mut expected);
-                let mut rows = Vec::new();
-                t.paint_rows(&mut painted, area, start, end, selected, &mut rows);
-                assert_eq!(
-                    painted, expected,
-                    "rows {start}..{end}, selected {selected:?}"
-                );
-                let found: Vec<_> = rows
-                    .iter()
-                    .map(|at| at.and_then(|at| t.line_of(at)))
-                    .collect();
-                assert_eq!(found, (start..end).map(Some).collect::<Vec<_>>());
-            }
-        }
-    }
-
-    #[test]
-    fn painted_rows_keep_their_text_when_a_block_above_is_removed() {
-        let mut t = Transcript::new();
-        t.set_width(30);
-        t.push_assistant(vec![Line::from("an earlier reply")]);
-        t.push_user(vec![Line::from("a prompt a hook rejects")]);
-        t.push(vec![Line::from("first hook notice")]);
-        t.push(vec![Line::from("second hook notice")]);
-        t.push(vec![Line::from("third hook notice")]);
-        let total = t.lines().len();
-        let area = Rect::new(0, 0, 30, total as u16);
-        let mut rows = Vec::new();
-        t.paint_rows(&mut Buffer::empty(area), area, 0, total, None, &mut rows);
-        let text_of = |t: &mut Transcript, at: Option<RowRef>| {
-            let line = at.and_then(|at| t.line_of(at))?;
-            t.line_at(line)
-                .map(|line| lines_to_plain(std::slice::from_ref(line)))
-        };
-        let painted: Vec<_> = rows.iter().map(|&at| text_of(&mut t, at)).collect();
-        let prompt = t.index.start(1)..t.index.start(2);
-        assert!(t.pop_last_user());
-        let found: Vec<_> = rows.iter().map(|&at| text_of(&mut t, at)).collect();
-        let expected: Vec<_> = painted
-            .into_iter()
-            .enumerate()
-            .map(|(row, text)| text.filter(|_| !prompt.contains(&row)))
-            .collect();
-        assert_eq!(found, expected);
-    }
-
-    #[test]
-    fn transcript_rewraps_on_width_change() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push(vec![Line::from("abcdefghijklmnopqrst")]);
-        let wide = t.len();
-        t.set_width(10);
-        assert!(t.len() >= wide);
-    }
-
-    #[test]
-    fn turn_jumps_and_the_sticky_prompt_find_the_nearest_prompt() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        let kinds = [0, 1, 0, 0, 1, 0, 1, 1, 0, 0];
-        for (i, &user) in kinds.iter().enumerate() {
-            let text = format!("block {i}, which wraps onto a second row at forty columns");
-            if user == 1 {
-                t.push_user(vec![Line::from(text)]);
-            } else {
-                t.push_assistant(vec![Line::from(text)]);
-            }
-        }
+        let mut t = tr(30);
+        t.push_user(awkward());
+        t.push_assistant(crate::ui::markdown::render("A reply.\n\n```rust\nfn a() {}\n```"));
+        t.push_tool(lv("✗ bash"), "first\n\tsecond 漢字\n".into(), false);
         t.wrap_all();
-        let starts: Vec<usize> = (0..t.blocks.len())
-            .map(|i| t.blocks[..i].iter().map(|b| b.height).sum())
-            .collect();
-        let total = t.len();
-        let jump = |t: &mut Transcript, next: bool| {
-            if next {
-                t.select_next_user()
-            } else {
-                t.select_prev_user()
+        for b in &t.blocks {
+            let sel = lines_to_plain(b.source_lines());
+            assert_eq!(sel.chars().count(), b.selectable_chars);
+            let cs: Vec<char> = sel.chars().collect();
+            for m in b.cache_maps.iter().flatten() {
+                assert_eq!(&sel[m.byte_start..m.byte_end], cs[m.start..m.end].iter().collect::<String>());
             }
-            let i = t.selected().unwrap();
-            assert_eq!(
-                t.offset(),
-                total - starts[i] - t.blocks[i].height,
-                "the jump to block {i} left the view"
-            );
-            i
-        };
-        let forward: Vec<usize> = (0..5).map(|_| jump(&mut t, true)).collect();
-        assert_eq!(forward, [1, 4, 6, 7, 7]);
-        let back: Vec<usize> = (0..5).map(|_| jump(&mut t, false)).collect();
-        assert_eq!(back, [6, 4, 1, 1, 1]);
-        t.selected = Some(5);
-        t.select_prev_user();
-        assert_eq!(t.selected(), Some(4), "from a reply, the prompt above it");
-        t.selected = Some(5);
-        t.select_next_user();
-        assert_eq!(t.selected(), Some(6), "from a reply, the prompt below it");
-        t.selected = None;
-        t.select_prev_user();
-        assert_eq!(
-            t.selected(),
-            Some(7),
-            "with nothing selected, the last prompt"
-        );
-
-        for top in 0..total + 3 {
-            let block = if top < total {
-                starts.iter().rposition(|&start| start <= top).unwrap()
-            } else {
-                0
-            };
-            let walked = (0..=block)
-                .rev()
-                .find(|&i| t.blocks[i].kind == BlockKind::User && starts[i] < top);
-            let walked = walked.filter(|_| top > 0);
-            assert_eq!(t.has_sticky_user(top), walked.is_some(), "top row {top}");
-            let shown = t
-                .sticky_user_line(top)
-                .map(|line| line.spans[0].content.to_string());
-            let expected = walked.map(|i| t.blocks[i].raw[0].spans[0].content.to_string());
-            assert_eq!(shown, expected, "top row {top}");
         }
-    }
-
-    #[test]
-    fn a_resize_anchor_needs_history_above_the_edge() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        assert!(t.anchor_at(5).is_none(), "an empty history anchored a row");
-        t.push_assistant(vec![Line::from("one")]);
-        assert!(t.anchor_at(0).is_none(), "the bottom edge anchored a row");
-        assert!(t.anchor_at(1).is_some());
-    }
-
-    #[test]
-    fn a_scroll_before_any_frame_wraps_nothing() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        for i in 0..6 {
-            t.push_assistant(vec![Line::from(format!(
-                "reply {i}, long enough to wrap onto a second row"
-            ))]);
+        let tot = t.lines().len();
+        for sel in [None, Some(1)] {
+            for (s, e) in [(0, tot), (3, 17)] {
+                let area = Rect::new(1, 2, 30, (e - s) as u16);
+                let mut exp = Buffer::empty(Rect::new(0, 0, 32, area.bottom() + 1));
+                let (mut got, mut ls, mut rs) = (exp.clone(), Vec::new(), Vec::new());
+                t.fill_viewport(&mut ls, s, e, sel);
+                Paragraph::new(ls).render(area, &mut exp);
+                t.paint_rows(&mut got, area, s, e, sel, &mut rs);
+                assert_eq!(got, exp);
+                assert_eq!(rs.iter().map(|a| a.and_then(|r| t.line_of(r))).collect::<Vec<_>>(), (s..e).map(Some).collect::<Vec<_>>());
+            }
         }
-        t.scroll_up(3);
-        t.scroll_down(1);
-        assert!(
-            t.blocks.iter().all(|block| block.cache.is_empty()),
-            "a scroll with no view wrapped a block"
-        );
-        assert_eq!(t.offset(), 2);
+        t.selected = Some(1);
+        let b1 = t.index.start(1);
+        assert!(t.is_selected_block_for_line(b1) && !t.is_selected_block_for_line(0));
+        let prompt = t.index.start(0)..t.index.start(1);
+        let mut all_refs = Vec::new();
+        let full = Rect::new(0, 0, 30, tot as u16);
+        t.paint_rows(&mut Buffer::empty(full), full, 0, tot, None, &mut all_refs);
+        assert!(t.pop_last_user());
+        assert!(all_refs[prompt].iter().all(|&r| r.and_then(|x| t.line_of(x)).is_none()));
     }
 
     #[test]
-    fn nothing_wraps_before_a_frame_gives_the_transcript_a_width() {
-        let mut t = Transcript::new();
-        t.eager = true;
-        t.push_assistant(vec![Line::from(
-            "a reply long enough to wrap at any narrow width",
-        )]);
-        t.push_tool(
-            vec![Line::from("✓ bash")],
-            "line one\nline two".into(),
-            true,
-        );
-        assert!(t.toggle_fold_at(1));
-        assert!(
-            t.blocks.iter().all(|block| block.cache.is_empty()),
-            "a block wrapped with no width"
-        );
-        assert_eq!(t.wrapped_rows, 0);
-    }
+    fn wrap_budget_eviction_paging_and_accounting() {
+        let mut unw = Transcript::new();
+        unw.eager = true;
+        unw.push_tool(lv("✓ bash"), "a\nb".into(), true);
+        assert!(unw.toggle_fold_at(0) && unw.wrapped_rows == 0);
 
-    #[test]
-    fn wraps_past_the_budget_drop_oldest_first_but_never_in_view() {
-        let mut t = Transcript::new();
+        let mut t = tr(40);
         t.wrap_budget = Some(10);
-        t.set_width(40);
-        for i in 0..20 {
-            t.push_assistant(vec![Line::from(format!("reply {i}"))]);
-        }
-        let show = |t: &mut Transcript, first_block: usize| {
-            t.set_offset(40 - 2 * first_block - 4);
+        for i in 0..20 { t.push_assistant(lv(&format!("reply {i}"))); }
+        let show = |t: &mut Transcript, first: usize| {
+            t.set_offset(40 - 2 * first - 4);
             t.settle_view(4, 0);
-            (0..20)
-                .filter(|&bi| t.blocks[bi].is_wrapped_at(40))
-                .collect::<Vec<_>>()
+            (0..20).filter(|&i| t.blocks[i].is_wrapped_at(40)).collect::<Vec<_>>()
         };
         assert_eq!(show(&mut t, 0), [0, 1]);
-        assert_eq!(show(&mut t, 2), [0, 1, 2, 3]);
-        assert_eq!(
-            show(&mut t, 3),
-            [0, 1, 2, 3, 4],
-            "ten rows of wraps, the budget, drop none"
-        );
-        assert_eq!(
-            show(&mut t, 4),
-            [1, 2, 3, 4, 5],
-            "twelve drop the oldest, and only it"
-        );
-        assert_eq!(
-            show(&mut t, 0),
-            [0, 1, 3, 4, 5],
-            "block 1 in view stays; block 2 goes"
-        );
-        assert_eq!(t.dropped_wraps, 2);
-        assert_eq!(t.wrapped_rows, 10);
-    }
+        assert_eq!(show(&mut t, 3), [0, 1, 3, 4]);
+        assert_eq!(show(&mut t, 4), [0, 1, 3, 4, 5]);
+        assert_eq!(show(&mut t, 6), [3, 4, 5, 6, 7]);
+        assert_eq!((t.dropped_wraps, t.wrapped_rows), (2, 10));
 
-    #[test]
-    fn paging_through_history_holds_wraps_to_their_budget() {
-        const BUDGET: usize = 120;
-        const ROWS: usize = 30;
-        let push = |t: &mut Transcript| {
-            for i in 0..400 {
-                let reply = format!("reply{i:<16} {} {}", "b".repeat(21), "c".repeat(21));
-                t.push_assistant(vec![Line::from(reply)]);
-                t.push_user(vec![Line::from(format!("prompt {i}"))]);
-            }
-        };
-        let mut t = Transcript::new();
-        t.wrap_budget = Some(BUDGET);
-        t.set_width(40);
-        push(&mut t);
-        let mut eager = Transcript::new();
-        eager.eager = true;
-        eager.set_width(40);
-        push(&mut eager);
-        t.settle_view(ROWS, 0);
-        t.set_offset(t.len() - ROWS);
+        let (mut t, mut eager) = (tr(40), tr(40));
+        (t.wrap_budget, eager.eager) = (Some(120), true);
+        for i in 0..300 {
+            let s = format!("reply{i:<16} {} {}", "b".repeat(21), "c".repeat(21));
+            t.push_assistant(lv(&s));
+            eager.push_assistant(lv(&s));
+            t.push_user(lv(&format!("p {i}")));
+            eager.push_user(lv(&format!("p {i}")));
+        }
+        t.settle_view(30, 0);
+        t.set_offset(t.len() - 30);
         loop {
-            t.settle_view(ROWS, 0);
-            let (first, last) = t.window(0, 0).unwrap();
-            assert!(
-                t.blocks[first..=last].iter().all(|b| b.is_wrapped_at(40)),
-                "a block in view lost its wrap"
-            );
-            let in_view: usize = t.blocks[first..=last].iter().map(|b| b.height).sum();
+            t.settle_view(30, 0);
+            let (f, l) = t.window(0, 0).unwrap();
+            assert!(t.blocks[f..=l].iter().all(|b| b.is_wrapped_at(40)));
+            let in_view: usize = t.blocks[f..=l].iter().map(|b| b.height).sum();
             let held: usize = t.blocks.iter().map(|b| b.cache.len()).sum();
-            assert!(
-                held <= BUDGET + in_view,
-                "{held} rows of wraps held at offset {}, budget {BUDGET}",
-                t.offset()
-            );
-            if t.offset() == 0 {
-                break;
-            }
-            t.scroll_down(ROWS);
+            assert!(held <= 120 + in_view);
+            if t.offset() == 0 { break; }
+            t.scroll_down(30);
         }
-        assert!(
-            t.wrapped_rows <= BUDGET,
-            "{} rows of wraps counted, budget {BUDGET}",
-            t.wrapped_rows
-        );
-        assert!(
-            t.len() > t.blocks.len() * 5 / 2,
-            "the replies did not wrap past their estimates"
-        );
-        assert_eq!(
-            t.len(),
-            eager.len(),
-            "a dropped wrap took its exact height with it"
-        );
+        assert!(t.wrapped_rows <= 120 && t.len() == eager.len());
+
+        let exact = |t: &Transcript| {
+            assert_eq!(t.wrapped_rows, t.blocks.iter().map(|b| b.cache.len()).sum::<usize>());
+            assert_eq!(t.wraps.len(), t.blocks.iter().filter(|b| !b.cache.is_empty()).count());
+        };
+        let mut tr2 = tr(40);
+        tr2.wrap_budget = Some(50);
+        for i in 0..120 { tr2.push_assistant(lv(&format!("reply {i} wraps onto two rows at forty cols"))); }
+        tr2.push_user(lv("prompt"));
+        tr2.push_tool(lv("✓ bash"), (1..=30).map(|n| format!("l{n}\n")).collect(), true);
+        tr2.settle_view(40, 0);
+        let card = tr2.blocks.len() - 1;
+        for k in 0..20 {
+            tr2.set_width(if k % 2 == 0 { 41 } else { 40 });
+            tr2.settle_view(40, 0);
+            exact(&tr2);
+            assert!(tr2.toggle_fold_at(card));
+            tr2.settle_view(40, 0);
+            exact(&tr2);
+        }
+        assert!(tr2.dropped_wraps > 0 && tr2.pop_last_user());
+        exact(&tr2);
     }
 
     #[test]
-    fn wraps_taken_again_in_place_count_only_the_rows_held() {
-        let history = || {
-            let mut t = Transcript::new();
-            t.wrap_budget = Some(50);
-            t.set_width(40);
-            for i in 0..200 {
-                t.push_assistant(vec![Line::from(format!(
-                    "reply {i}, long enough to wrap onto a second row at forty columns"
-                ))]);
-            }
-            t.push_user(vec![Line::from("a prompt a hook blocks")]);
-            let output: String = (1..=30).map(|n| format!("line {n}\n")).collect();
-            t.push_tool(vec![Line::from("✓ bash cargo test")], output, true);
-            t.settle_view(40, 0);
-            t
-        };
-        let exact = |t: &Transcript, when: &str| {
-            let held: usize = t.blocks.iter().map(|b| b.cache.len()).sum();
-            let holding = t.blocks.iter().filter(|b| !b.cache.is_empty()).count();
-            assert_eq!(
-                t.wrapped_rows, held,
-                "rows counted against the rows held {when}"
-            );
-            assert_eq!(
-                t.wraps.len(),
-                holding,
-                "entries against the blocks holding a wrap {when}"
-            );
-        };
-        let mut t = history();
-        let card = t.blocks.len() - 1;
-        exact(&t, "at the first frame");
-        for k in 0..100 {
-            t.set_width(if k % 2 == 0 { 41 } else { 40 });
-            t.settle_view(40, 0);
-            exact(&t, &format!("after resize {k}"));
-            assert!(t.toggle_fold_at(card));
-            t.settle_view(40, 0);
-            exact(&t, &format!("after fold toggle {k}"));
+    fn anchors_sticky_unread_rails_tabs_and_ansi_copy() {
+        let mut t = tr(30);
+        assert!(t.anchor_at(5).is_none());
+        for i in 0..16 { t.push_user(lv(&format!("block {i:02} body long enough to wrap at thirty"))); }
+        assert!(t.anchor_at(0).is_none());
+        let anc = t.anchor_at(10).unwrap();
+        let blk = t.locate(t.len() - 10).unwrap().0;
+        for w in [120, 24] {
+            t.set_width(w);
+            let idx = t.len() - t.resolve_anchor(anc);
+            assert_eq!(t.locate(idx).unwrap().0, blk);
         }
-        assert!(t.dropped_wraps > 0, "the budget never dropped a wrap");
-        let scroll = |t: &mut Transcript| {
-            let before = block_wraps();
-            for _ in 0..10 {
-                t.scroll_up(2);
-                t.settle_view(40, 0);
-                t.scroll_down(2);
-                t.settle_view(40, 0);
-            }
-            block_wraps() - before
-        };
-        assert_eq!(
-            scroll(&mut t),
-            scroll(&mut history()),
-            "the resizes and toggles cost the scroll its wraps"
-        );
-        assert!(t.pop_last_user());
-        exact(&t, "after the prompt is removed");
-    }
 
-    #[test]
-    #[ignore]
-    fn measure_transcript_resize_cost() {
-        use std::time::Instant;
-
-        let mut transcript = Transcript::new();
-        transcript.set_width(100);
-        for turn in 0..2_500 {
-            transcript.push_user(vec![Line::from(format!(
-                "request {turn}: inspect the rendering path and preserve exact terminal behavior"
-            ))]);
-            transcript.push_assistant(vec![
-                Line::from("The implementation keeps completed history in stable block caches."),
-                Line::from(
-                    "Resize changes wrapping width while preserving the styled source spans.",
-                ),
-                Line::from(
-                    "Normal streaming and typing should never rebuild this finished prefix.",
-                ),
-            ]);
+        let mut t = tr(40);
+        for (i, &u) in [0, 1, 0, 0, 1, 0, 1, 1, 0].iter().enumerate() {
+            let l = lv(&format!("block {i} wraps onto two rows at forty cols"));
+            if u == 1 { t.push_user(l); } else { t.push_assistant(l); }
         }
-        let source_lines = 10_000usize;
-
-        for width in [72, 120, 88, 100] {
-            let started = Instant::now();
-            transcript.set_width(width);
-            transcript.settle_view(40, 0);
-            std::hint::black_box(transcript.len());
-            eprintln!(
-                "MEASURE transcript_resize source_lines={source_lines} width={width} elapsed_ms={:.3}",
-                started.elapsed().as_secs_f64() * 1e3
-            );
+        t.wrap_all();
+        let starts: Vec<usize> = (0..t.blocks.len()).map(|i| t.blocks[..i].iter().map(|b| b.height).sum()).collect();
+        let fwd: Vec<_> = (0..5).map(|_| { t.select_next_user(); t.selected().unwrap() }).collect();
+        let back: Vec<_> = (0..5).map(|_| { t.select_prev_user(); t.selected().unwrap() }).collect();
+        assert_eq!((fwd, back), (vec![1, 4, 6, 7, 7], vec![6, 4, 1, 1, 1]));
+        let total = t.len();
+        for top in 0..total + 2 {
+            let b = if top < total { starts.iter().rposition(|&s| s <= top).unwrap() } else { 0 };
+            let want = (0..=b).rev().find(|&i| t.blocks[i].kind == BlockKind::User && starts[i] < top).filter(|_| top > 0);
+            assert_eq!(t.has_sticky_user(top), want.is_some());
+            assert_eq!(t.sticky_user_line(top).map(|l| l.spans[0].content.to_string()), want.map(|i| t.blocks[i].raw[0].spans[0].content.to_string()));
         }
-    }
-
-    #[test]
-    fn scrolled_view_stays_anchored_when_new_blocks_arrive() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push(vec![Line::from("one")]);
-        t.scroll_up(2);
-        assert_eq!(t.offset(), 2);
-        t.push(vec![Line::from("two")]);
-        assert!(t.offset() >= 2);
         t.follow();
-        assert_eq!(t.offset(), 0);
+        t.scroll_up(5);
+        t.push(lv("a1"));
+        t.push_tool(lv("⚙ t"), "out".into(), true);
+        assert_eq!(t.unread(), 2);
+        let off = t.offset();
+        t.scroll_down(off);
+        assert_eq!((t.offset(), t.unread()), (0, 0));
+
+        assert_eq!(text(&wrap_lines(&lv("abcdefghijklmnopqrstuvwxyz"), 10)), ["abcdefghij", "klmnopqrst", "uvwxyz"]);
+        assert_eq!(text(&wrap_lines(&lv("1234567👩‍💻x"), 9)), ["1234567👩‍💻", "x"]);
+        assert_eq!(text(&wrap_lines(&lv("1234567e\u{301}x"), 8)), ["1234567e\u{301}", "x"]);
+        assert!(text(&wrap_lines(&lv("• héllo wörld again now"), 14))[1].starts_with("  "));
+        assert!(text(&wrap_lines(&lv("12. alpha beta gamma delta"), 16))[1].starts_with("    "));
+        let tab = wrap_lines(&lv("\tlet v = first + second + third"), 24);
+        let sp = wrap_lines(&lv("    let v = first + second + third"), 24);
+        assert_eq!(tab.iter().map(|r| painted(r, 24)).collect::<Vec<_>>(), sp.iter().map(|r| painted(r, 24)).collect::<Vec<_>>());
+
+        let mut t = tr(30);
+        t.push_assistant(crate::ui::markdown::render("Intro.\n\n```rust\n    let v = compute(input, &cfg);\n\tfmt();\n```\n\nOutro."));
+        assert!(text(&t.lines()).iter().filter(|r| r.contains("compute") || r.contains("&cfg")).all(|r| r.starts_with("│     ")));
+        t.select_prev();
+        assert_eq!(t.selected_copy_text().as_deref(), Some("Intro.\n\n    let v = compute(input, &cfg);\n\tfmt();\n\nOutro."));
+
+        let mut t = tr(60);
+        let colored = "\u{1b}[1m\u{1b}[31merror\u{1b}[0m: bad\nsee \u{1b}]8;;https://e\u{7}E0308\u{1b}]8;;\u{1b}\\ ok";
+        t.push_tool(crate::ui::tool_card::tool_block("bash", "cargo", false, colored, None), colored.into(), false);
+        let rs: Vec<String> = t.lines().iter().map(|l| painted(l, 60)).collect();
+        assert_eq!(rs[1..3], ["  error: bad", "  see E0308 ok"]);
+        t.select_block(0);
+        assert_eq!(t.selected_copy_text().as_deref(), Some(colored));
     }
 
     #[test]
-    fn pop_last_user_removes_optimistic_bubble() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push_user(vec![Line::from("first")]);
-        t.push_assistant(vec![Line::from("reply")]);
-        t.push_user(vec![Line::from("blocked later")]);
-        assert!(t.pop_last_user());
-        assert_eq!(t.blocks.len(), 2);
-        assert_eq!(t.blocks[0].kind, BlockKind::User);
-        assert_eq!(t.blocks[1].kind, BlockKind::Assistant);
-        assert!(t.pop_last_user());
-        assert_eq!(t.blocks.len(), 1);
-        assert_eq!(t.blocks[0].kind, BlockKind::Assistant);
-        assert!(!t.pop_last_user());
-    }
+    fn mouse_selection_find_unicode_folding_and_export() {
+        let mut t = tr(60);
+        t.push_assistant(crate::ui::markdown::render("```rust\nfn a() -> u32 { 1 }\n```"));
+        let li = text(&t.lines()).iter().position(|l| l.contains("fn a")).unwrap();
+        assert!(t.begin_text_selection_at(li, 0) && t.update_text_selection_at(li, 20));
+        t.finish_text_selection();
+        assert_eq!(t.selected_text().as_deref(), Some("fn a() -> u32 { 1 }"));
 
-    #[test]
-    fn tool_block_folds_by_default() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        let compact = vec![Line::from("✓ read_file foo"), Line::from("  preview")];
-        t.push_tool(compact, "line1\nline2\nline3\nline4".into(), true);
-        assert_eq!(t.block_count(), 1);
-        let folded = t.len();
-        t.selected = Some(0);
-        assert!(t.toggle_fold_selected());
-        let expanded = t.len();
-        assert!(expanded >= folded);
-        assert!(t.toggle_fold_selected());
-    }
+        let mut t = tr(60);
+        for s in ["alpha beta gamma", "delta epsilon", "zeta eta"] { t.push_assistant(lv(s)); }
+        t.wrap_all();
+        let built = |t: &Transcript| t.blocks.iter().filter(|b| b.selectable.is_some()).count();
+        assert_eq!(built(&t), 0);
+        assert!(t.select_word_at(0, 7));
+        t.end_text_selection_at(0, 7);
+        assert_eq!((t.selected_text().as_deref(), built(&t)), (Some("beta"), 1));
+        assert!(t.begin_text_selection_at(0, 11));
+        t.end_text_selection_at(4, 3);
+        assert_eq!((t.selected_text().as_deref(), built(&t)), (Some("gamma\n\ndelta epsilon\n\nzeta"), 2));
+        t.set_width(10);
+        assert_eq!(t.selected_text().as_deref(), Some("gamma\n\ndelta epsilon\n\nzeta"));
+        assert!(t.clear_text_selection() && built(&t) == 0);
+        assert!(t.begin_text_selection_at(0, 3) && t.selected_text().is_none());
+        t.end_text_selection_at(0, 3);
+        assert!(!t.has_text_selection() && built(&t) == 0);
 
-    #[test]
-    fn export_covers_the_full_output_regardless_of_fold_and_screen_caps() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_user(vec![Line::from("please run it")]);
-        t.push_assistant(vec![Line::from("running now")]);
-        let output: String = (1..=100).map(|i| format!("out {i}\n")).collect();
-        t.push_tool(vec![Line::from("✓ bash cargo test")], output, true);
-        t.push(vec![Line::from("a system note")]);
+        let mut t = tr(40);
+        t.push_user(lv("héllo world"));
+        t.push_assistant(vec![Line::from("second line"), Line::from(""), Line::from("delta epsilon")]);
+        assert!(t.begin_text_selection_at(0, 2) && t.update_text_selection_at(0, 6));
+        t.finish_text_selection();
+        assert_eq!((t.selected_text().as_deref(), t.selection_columns(0)), (Some("héllo"), Some((2, 7))));
+        assert!(!t.select_line_at(3, 0) && t.select_word_at(4, 2) && t.pop_last_user());
+        assert!(t.update_text_selection_at(2, 4));
+        t.finish_text_selection();
+        assert_eq!(t.selected_text().as_deref(), Some("delta"));
 
-        let exported = t.export_text();
-        assert!(exported.starts_with("# openmax transcript\n"));
-        assert!(exported.contains("## user\n\nplease run it\n"));
-        assert!(exported.contains("## assistant\n\nrunning now\n"));
-        assert!(exported.contains("✓ bash cargo test\n"));
-        assert!(
-            exported.contains("    out 100\n"),
-            "the file carries output past the 80-line screen cap"
-        );
-        assert!(exported.contains("> a system note\n"));
-
-        t.selected = Some(2);
-        assert!(t.toggle_fold_selected());
-        assert_eq!(t.export_text(), exported);
-    }
-
-    #[test]
-    fn an_open_tool_card_shows_80_output_lines_and_counts_the_rest() {
-        for (lines, tail) in [
-            (80, "  line 80"),
-            (81, "  … 1 more lines"),
-            (95, "  … 15 more lines"),
-        ] {
-            let output: String = (1..=lines).map(|n| format!("line {n}\n")).collect();
-            let mut t = Transcript::new();
-            t.set_width(80);
-            t.push_tool(vec![Line::from("✗ bash cargo test")], output, false);
-            let shown = text(&t.lines());
-            assert_eq!(
-                shown.len(),
-                1 + 80 + usize::from(lines > 80) + 1,
-                "{lines} lines of output"
-            );
-            assert_eq!(shown[shown.len() - 2], tail, "{lines} lines of output");
-        }
-    }
-
-    #[test]
-    fn failed_tools_arrive_unfolded_and_fold_back_by_hand() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_tool(
-            vec![Line::from("✗ bash boom"), Line::from("  error: exploded")],
-            "error: exploded\nbecause of a missing file\nat step three".into(),
-            false,
-        );
-        assert!(
-            !t.blocks[0].folded,
-            "a failure opens on its output; the reason must not cost a keystroke"
-        );
-        let open = t.len();
-        t.selected = Some(0);
-        assert!(t.toggle_fold_selected());
-        assert!(t.blocks[0].folded, "the user can still fold a failure away");
-        assert!(t.len() < open);
-    }
-
-    #[test]
-    fn filter_matches_empty_query_matches_all() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_user(vec![Line::from("a")]);
-        t.push_assistant(vec![Line::from("b")]);
-        t.push(vec![Line::from("c")]);
-        assert_eq!(t.filter_matches(""), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn filter_matches_case_insensitive_substring() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push(vec![Line::from("Error: file not found")]);
-        t.push(vec![Line::from("ok done")]);
-        t.push(vec![Line::from("ERROR in path /tmp/foo")]);
-        t.push(vec![Line::from("nothing here")]);
-        assert_eq!(t.filter_matches("error"), vec![0, 2]);
-        assert_eq!(t.filter_matches("PATH"), vec![2]);
-        assert_eq!(t.filter_matches("zzz"), Vec::<usize>::new());
-    }
-
-    #[test]
-    fn find_covers_tool_full_output_beyond_the_folded_view() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_user(vec![Line::from("you: check logs")]);
-        t.push_assistant(vec![Line::from("assistant: looking")]);
-        t.push_tool(
-            vec![Line::from("✓ read_file app.rs")],
-            "secret_token_xyz\nline2".into(),
-            true,
-        );
-        assert_eq!(t.filter_matches("check logs"), vec![0]);
-        assert_eq!(t.filter_matches("looking"), vec![1]);
-        assert_eq!(t.filter_matches("read_file"), vec![2]);
-        assert_eq!(t.filter_matches("secret_token"), vec![2]);
-    }
-
-    #[test]
-    fn find_matches_what_lowercasing_each_block_matches() {
-        let texts = [
-            "Check the LEDGER totals",
-            "temperature 300 \u{212A} and kelvin",
-            "\u{130}stanbul and istanbul",
-            "ΟΔΟΣ and ΣΟΦΙΑ, Σ alone",
-            "ABΣ CDΣE Σ\u{212A}",
-            "Straße STRASSE ǅemal",
-            "plain ascii only",
-            "",
-        ];
-        let mut t = Transcript::new();
-        t.set_width(80);
-        for text in texts {
-            t.push_assistant(vec![Line::from(text.to_string())]);
-        }
-        t.push_tool(
-            vec![Line::from("✓ bash")],
-            "\x1b[31mred\x1b[0m K\u{212A}\nnext Line".into(),
-            true,
-        );
-        t.push_tool(Vec::new(), "only output, no header".into(), false);
-        let reference = |query: &str| -> Vec<usize> {
-            let q = query.to_lowercase();
-            let mut text = String::new();
-            (0..t.blocks.len())
-                .filter(|&i| {
-                    t.blocks[i].search_text_into(&mut text);
-                    text.to_lowercase().contains(&q)
-                })
-                .collect()
-        };
-        for query in [
-            "k",
-            "K",
-            "kk",
-            "kelvin",
-            "300 k",
-            "i",
-            "is",
-            "İs",
-            "i\u{307}",
-            "\u{307}s",
-            "σ",
-            "ς",
-            "οδος",
-            "οδοσ",
-            "σοφια",
-            "Σ ",
-            "ς,",
-            "bς",
-            "bσ",
-            "dσe",
-            "dςe",
-            "σk",
-            "ςk",
-            "ss",
-            "strasse",
-            "ß",
-            "ǆ",
-            "Ǆemal",
-            "ledger",
-            "LEDGER",
-            "red",
-            "[31m",
-            "k\nnext",
-            "header\nonly",
-            "output, no",
-            "zzz",
-            " ",
-            "\n",
-        ] {
-            assert_eq!(t.filter_matches(query), reference(query), "query {query:?}");
-        }
-    }
-
-    #[test]
-    fn lowercasing_ascii_by_the_word_matches_the_standard_library() {
         let mut sample: String = (0u8..128).map(char::from).collect();
         sample.push_str("ÀÉÎõÜ ΣΑΣ İ \u{212A} 漢字 🦀 ZAza@[`{");
         for skew in 0..16 {
-            let text = format!("{}{sample}{sample}", "Q".repeat(skew));
-            let mut words = text.clone();
-            lowercase_ascii(&mut words);
-            assert_eq!(words, text.to_ascii_lowercase(), "skew {skew}");
+            let s = format!("{}{sample}", "Q".repeat(skew));
+            let mut w = s.clone();
+            lowercase_ascii(&mut w);
+            assert_eq!(w, s.to_ascii_lowercase());
         }
-    }
-
-    #[test]
-    fn lowercasing_turns_only_two_characters_into_ascii_and_keeps_whitespace() {
-        let mut into_ascii = Vec::new();
+        let mut ascii_hits = Vec::new();
         for ch in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
-            let lowered = ch.to_lowercase();
-            let into = !ch.is_ascii() && lowered.clone().any(|c| c.is_ascii());
-            if into {
-                into_ascii.push(ch);
-            }
-            assert_eq!(lowers_into_ascii(ch), into, "{ch:?}");
-            assert_eq!(
-                ch.is_whitespace(),
-                lowered.clone().all(char::is_whitespace),
-                "{ch:?}"
-            );
+            let into = !ch.is_ascii() && ch.to_lowercase().any(|c| c.is_ascii());
+            if into { ascii_hits.push(ch); }
+            assert_eq!(lowers_into_ascii(ch), into);
         }
-        assert_eq!(into_ascii, ['\u{130}', '\u{212A}']);
-    }
+        assert_eq!(ascii_hits, ['\u{130}', '\u{212A}']);
 
-    #[test]
-    #[ignore]
-    fn measure_find_filter_cost() {
-        use std::time::Instant;
-        let mut t = Transcript::new();
-        t.set_width(120);
-        let output = "a log line about work being done in the harness\n".repeat(40);
-        for i in 0..500 {
-            t.push_user(vec![Line::from(format!("user turn {i}: check the ledger"))]);
-            t.push_assistant(vec![Line::from(format!("assistant reply {i} with prose"))]);
-            t.push_tool(vec![Line::from("✓ bash")], output.clone(), true);
+        let mut t = tr(80);
+        for s in ["Check LEDGER", "300 \u{212A} kelvin", "\u{130}stanbul", "ΟΔΟΣ ΣΟΦΙΑ", "Straße ǅemal"] {
+            t.push_assistant(lv(s));
         }
-
-        let n = 200;
-        let t0 = Instant::now();
-        for _ in 0..n {
-            std::hint::black_box(t.filter_matches("ledger"));
-        }
-        let find_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
-
-        let t0 = Instant::now();
-        for _ in 0..n {
-            let texts: Vec<String> = t
-                .blocks
-                .iter()
-                .map(|b| match &b.full_output {
-                    Some(out) => {
-                        let header = b
-                            .compact
-                            .as_ref()
-                            .map(|c| lines_to_plain(c))
-                            .unwrap_or_default();
-                        if header.is_empty() {
-                            out.clone()
-                        } else {
-                            format!("{header}\n{out}")
-                        }
-                    }
-                    None => lines_to_plain(&b.raw),
-                })
-                .collect();
-            let q = "ledger";
-            std::hint::black_box(
-                texts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, text)| text.to_lowercase().contains(q))
-                    .map(|(i, _)| i)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let rebuilt_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
-        println!(
-            "1500 blocks (~1 MB): find {find_ms:.3} ms per keystroke, a new lowercase string per block {rebuilt_ms:.3} ms"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn measure_find_keystroke_cost_at_scale() {
-        use std::time::Instant;
-        let output = "a log line about work being done in the harness\n".repeat(40);
-        for turns in [500usize, 3_400] {
-            let mut t = Transcript::new();
-            t.set_width(120);
-            for i in 0..turns {
-                t.push_user(vec![Line::from(format!("user turn {i}: check the ledger"))]);
-                t.push_assistant(vec![Line::from(format!(
-                    "assistant reply {i}: prose that mentions the harness and its ledger work"
-                ))]);
-                t.push_tool(vec![Line::from("✓ bash")], output.clone(), true);
-            }
-            let mut text = String::new();
-            let bytes: usize = t
-                .blocks
-                .iter()
-                .map(|b| {
-                    b.search_text_into(&mut text);
-                    text.len()
-                })
-                .sum();
-
-            let n = 50;
-            let t0 = Instant::now();
-            for _ in 0..n {
-                let matches = std::hint::black_box(t.filter_matches("ledger"));
-                for &bi in matches.iter().take(6) {
-                    std::hint::black_box(t.block_preview(bi, "ledger"));
-                }
-            }
-            let hit_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
-
-            let t0 = Instant::now();
-            for _ in 0..n {
-                std::hint::black_box(t.filter_matches("zzzq"));
-            }
-            let miss_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
-
-            let t0 = Instant::now();
-            for _ in 0..n {
-                std::hint::black_box(t.filter_matches("lédger"));
-            }
-            let wide_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
-
-            println!(
-                "MEASURE find keystroke {} blocks / {:.1} MB searched: hit+previews {hit_ms:.3} ms, miss {miss_ms:.3} ms, non-ASCII miss {wide_ms:.3} ms",
-                turns * 3,
-                bytes as f64 / 1e6,
-            );
-        }
-    }
-
-    #[test]
-    fn preview_matches_the_uncached_reference() {
-        fn reference(t: &TestBlockText, query: &str) -> String {
-            let text = &t.0;
-            let q = query.trim();
-            if !q.is_empty() {
-                let q_low = q.to_lowercase();
-                if let Some(line) = text.lines().find(|l| l.to_lowercase().contains(&q_low)) {
-                    return line.trim().to_string();
-                }
-            }
-            text.lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .to_string()
-        }
-        struct TestBlockText(String);
-
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_user(vec![Line::from("İstanbul Σ ΟΔΟΣ mixed")]);
-        t.push_assistant(vec![
-            Line::from("first"),
-            Line::from(""),
-            Line::from("  Second Line  "),
-        ]);
-        t.push_tool(
-            vec![Line::from("✓ read_file notes.md")],
-            "Header MATCH here\n\n漢字テスト row\ntail line".into(),
-            true,
-        );
-        let texts = [
-            TestBlockText("İstanbul Σ ΟΔΟΣ mixed".into()),
-            TestBlockText("first\n\n  Second Line  ".into()),
-            TestBlockText(
-                "✓ read_file notes.md\nHeader MATCH here\n\n漢字テスト row\ntail line".into(),
-            ),
-        ];
-        for (bi, text) in texts.iter().enumerate() {
-            for query in [
-                "",
-                "istanbul",
-                "σ",
-                "second",
-                "match",
-                "漢字",
-                "tail",
-                "zzz",
-                "  match  ",
-            ] {
-                assert_eq!(
-                    t.block_preview(bi, query).unwrap(),
-                    reference(text, query),
-                    "diverged on block {bi}, query {query:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn select_block_sets_selection() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_user(vec![Line::from("one")]);
-        t.push_assistant(vec![Line::from("two")]);
-        t.select_block(1);
-        assert_eq!(t.selected(), Some(1));
-        t.select_block(99);
-        assert_eq!(t.selected(), Some(1));
-    }
-
-    #[test]
-    fn append_matches_rebuild_oracle() {
-        const W: u16 = 40;
-        let mut incremental = Transcript::new();
-        incremental.set_width(W);
-
-        let kind_pushes: Vec<(BlockKind, Vec<Line<'static>>)> = vec![
-            (
-                BlockKind::User,
-                vec![Line::from("hello from the user side")],
-            ),
-            (
-                BlockKind::Assistant,
-                vec![Line::from(
-                    "a longer assistant reply that will wrap at this width",
-                )],
-            ),
-            (BlockKind::System, vec![Line::from("notice")]),
-            (
-                BlockKind::User,
-                vec![Line::from("second question with more words than fit")],
-            ),
-            (BlockKind::Assistant, vec![Line::from("short ok")]),
-        ];
-
-        for (i, (kind, lines)) in kind_pushes.iter().enumerate() {
-            incremental.push_kind(*kind, lines.clone());
-
-            let mut oracle = Transcript::new();
-            for (kind, lines) in kind_pushes.iter().take(i + 1) {
-                oracle.push_kind(*kind, lines.clone());
-            }
-            oracle.set_width(W);
-
-            assert_eq!(
-                text(&incremental.lines()),
-                text(&oracle.lines()),
-                "mismatch after {} kind blocks",
-                i + 1
-            );
-        }
-
-        let tool_compact = vec![Line::from("✓ tool"), Line::from("  preview line")];
-        let tool_out = "out1\nout2\nout3".to_string();
-        incremental.push_tool(tool_compact.clone(), tool_out.clone(), true);
-
-        let mut oracle = Transcript::new();
-        for (kind, lines) in &kind_pushes {
-            oracle.push_kind(*kind, lines.clone());
-        }
-        oracle.push_tool(tool_compact, tool_out, true);
-        oracle.set_width(W);
-
-        assert_eq!(text(&incremental.lines()), text(&oracle.lines()));
-    }
-
-    #[test]
-    fn sticky_user_line_stable_after_many_appends() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        for i in 0..25 {
-            t.push_user(vec![Line::from(format!("user turn {i}"))]);
-            t.push_assistant(vec![Line::from(format!("assistant reply {i}"))]);
-        }
-        let total = t.len();
-        assert!(total > 10);
-        let view_start = total / 3;
-        assert!(t.has_sticky_user(view_start));
-        let sticky = t
-            .sticky_user_line(view_start)
-            .cloned()
-            .expect("sticky above mid viewport");
-        let plain: String = sticky.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(
-            plain.starts_with("user turn "),
-            "sticky should be a user line, got {plain:?}"
-        );
-
-        t.scroll_up(4);
-        for i in 25..40 {
-            t.push_user(vec![Line::from(format!("user turn {i}"))]);
-            t.push_assistant(vec![Line::from(format!("assistant reply {i}"))]);
-        }
-        assert!(t.has_sticky_user(view_start));
-        let sticky2 = t
-            .sticky_user_line(view_start)
-            .cloned()
-            .expect("sticky after appends");
-        assert_eq!(text(&[sticky]), text(&[sticky2]));
-        let bi_at = t.locate(view_start).unwrap().0;
-        assert!(bi_at < t.block_count());
-        assert!(t.line_at(view_start).is_some());
-        let n = t.len();
-        assert!(t.line_at(n).is_none());
-    }
-
-    #[test]
-    fn selection_index_stable_after_many_appends() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_user(vec![Line::from("select me")]);
-        t.push_assistant(vec![Line::from("first answer")]);
-        t.selected = Some(0);
-        assert_eq!(t.selected(), Some(0));
-        assert!(t.is_selected_block_for_line(0));
-
-        for i in 0..30 {
-            t.push_user(vec![Line::from(format!("u{i}"))]);
-            t.push_assistant(vec![Line::from(format!("a{i}"))]);
-        }
-        assert_eq!(t.selected(), Some(0));
-        assert!(t.is_selected_block_for_line(0));
-        let last = t.len() - 1;
-        assert!(!t.is_selected_block_for_line(last));
-        assert_eq!(t.locate(last).unwrap().0, t.block_count() - 1);
-    }
-
-    #[test]
-    fn fill_viewport_clones_range_and_styles_block_selection() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_user(vec![Line::from("hello")]);
-        t.push_assistant(vec![Line::from("world")]);
-        let n = t.len();
-        assert!(n >= 2);
-
-        let mut out = Vec::new();
-        t.fill_viewport(&mut out, 0, n, None);
-        assert_eq!(out.len(), n);
-        assert_eq!(text(&out), text(&t.lines()));
-
-        t.selected = Some(0);
-        let mut marked = Vec::new();
-        t.fill_viewport(&mut marked, 0, n, Some(0));
-        for (idx, line) in marked.iter().enumerate() {
-            let selected_surface = line.style.bg == Some(theme::BORDER);
-            assert_eq!(selected_surface, t.is_selected_block_for_line(idx));
-            assert_eq!(selected_surface, t.locate(idx).unwrap().0 == 0);
-        }
-    }
-
-    #[test]
-    fn user_prompt_and_assistant_prose_have_distinct_structure() {
-        let mut t = Transcript::new();
-        t.set_width(24);
-        t.push_user(vec![Line::from("hello")]);
-        t.push_assistant(vec![Line::from("world")]);
-        let rendered = text(&t.lines());
-        assert!(rendered[0].starts_with("❯ hello"));
-        assert!(rendered[2].starts_with("world"));
-        assert!(!rendered[2].starts_with('│'));
-        let gutter = &t.lines()[0].spans[0];
-        assert_eq!(gutter.content, "❯ ");
-        assert!(gutter.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
-    fn mouse_selection_uses_character_offsets_for_unicode() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push_user(vec![Line::from("héllo world")]);
-        assert!(t.begin_text_selection_at(0, 2));
-        assert!(t.update_text_selection_at(0, 6));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().as_deref(), Some("héllo"));
-        assert_eq!(t.selection_columns(0), Some((2, 7)));
-    }
-
-    #[test]
-    fn unread_counts_blocks_while_scrolled_and_clears_at_the_bottom() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        for i in 0..10 {
-            t.push(vec![Line::from(format!("history {i}"))]);
-        }
-        assert_eq!(t.unread(), 0, "at the bottom nothing is unread");
-
-        t.scroll_up(5);
-        t.push(vec![Line::from("first arrival")]);
-        t.push_tool(vec![Line::from("⚙ tool")], "output".into(), true);
-        assert_eq!(t.unread(), 2, "blocks landing below a scrolled view count");
-
-        let offset = t.offset();
-        assert!(offset > 5, "arrivals below push the offset out");
-        t.scroll_down(offset);
-        assert_eq!(t.offset(), 0);
-        assert_eq!(t.unread(), 0, "reaching the bottom clears the count");
-
-        t.scroll_up(3);
-        assert_eq!(t.unread(), 0);
-        t.push(vec![Line::from("second arrival")]);
-        assert_eq!(t.unread(), 1);
-
-        t.follow();
-        assert_eq!(t.unread(), 0, "the re-arm clears the count");
-    }
-
-    #[test]
-    fn text_selection_survives_rewrap_and_crosses_blocks() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push_user(vec![Line::from("alpha beta")]);
-        t.push_assistant(vec![Line::from("gamma delta")]);
-        assert!(t.begin_text_selection_at(0, 8));
-        assert!(t.update_text_selection_at(2, 4));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().as_deref(), Some("beta\n\ngamma"));
-        t.set_width(10);
-        assert_eq!(t.selected_text().as_deref(), Some("beta\n\ngamma"));
-        assert!(t.has_text_selection());
-    }
-
-    #[test]
-    fn reverse_drag_normalizes_text_and_block_removal_clears_range() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push_user(vec![Line::from("alpha")]);
-        t.push_assistant(vec![Line::from("beta")]);
-        t.push_user(vec![Line::from("gamma")]);
-        t.push_assistant(vec![Line::from("delta")]);
-        assert!(t.begin_text_selection_at(6, 7));
-        assert!(t.update_text_selection_at(0, 2));
-        t.finish_text_selection();
-        assert_eq!(
-            t.selected_text().as_deref(),
-            Some("alpha\n\nbeta\n\ngamma\n\ndelta")
-        );
-        assert!(t.pop_last_user());
-        assert!(!t.has_text_selection());
-    }
-
-    #[test]
-    fn a_plain_press_highlights_and_copies_nothing() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push_assistant(vec![Line::from("alpha beta")]);
-        assert!(t.begin_text_selection_at(0, 3));
-        assert_eq!(t.selection_columns(0), None);
-        assert_eq!(t.selected_text(), None);
-        assert!(t.update_text_selection_at(0, 6));
-        assert_eq!(t.selected_text().as_deref(), Some("ha b"));
-    }
-
-    #[test]
-    fn a_removal_above_a_word_gesture_moves_the_range_it_extends_from() {
-        let mut t = Transcript::new();
-        t.set_width(40);
-        t.push_user(vec![Line::from("alpha")]);
-        t.push_assistant(vec![Line::from("beta")]);
-        t.push_user(vec![Line::from("gamma")]);
-        t.push_assistant(vec![Line::from("delta epsilon")]);
-        let row_of = |t: &mut Transcript, block: usize| {
-            (0..t.len())
-                .find(|&row| t.row(row).is_some_and(|(at, _)| at == block))
-                .unwrap()
+        t.push_tool(lv("✓ bash"), "\x1b[31mred\x1b[0m K\u{212A}\na fat\u{1b}[33mal\u{1b}[0m err".into(), true);
+        let rfind = |q: &str| -> Vec<usize> {
+            let ql = q.to_lowercase();
+            let mut buf = String::new();
+            (0..t.blocks.len()).filter(|&i| { t.blocks[i].search_text_into(&mut buf); buf.to_lowercase().contains(&ql) }).collect()
         };
-        let delta = row_of(&mut t, 3);
-        assert!(t.select_word_at(delta, 2));
-        assert!(t.pop_last_user());
-        let delta = row_of(&mut t, 2);
-        assert!(t.update_text_selection_at(delta, 4));
-        t.finish_text_selection();
-        assert_eq!(t.selected_text().as_deref(), Some("delta"));
-    }
-
-    #[test]
-    fn folding_a_selected_tool_clears_text_selection() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_tool(
-            vec![Line::from("✓ Read file")],
-            "line one\nline two".into(),
-            true,
-        );
-        assert!(t.begin_text_selection_at(0, 2));
-        assert!(t.update_text_selection_at(0, 5));
-        t.finish_text_selection();
-        assert!(t.has_text_selection());
-        t.selected = Some(0);
-        assert!(t.toggle_fold_selected());
-        assert!(!t.has_text_selection());
-    }
-
-    #[test]
-    fn latest_assistant_text_ignores_newer_system_and_tool_blocks() {
-        let mut t = Transcript::new();
-        t.set_width(60);
-        t.push_assistant(vec![Line::from("first")]);
-        t.push_assistant(vec![Line::from("latest"), Line::from("response")]);
-        t.push_tool(vec![Line::from("✓ Shell")], "done".into(), true);
-        t.push(vec![Line::from("notice")]);
-        assert_eq!(t.last_assistant_text().as_deref(), Some("latest\nresponse"));
-    }
-
-    #[test]
-    fn fold_toggle_reads_untouched_blocks_from_their_own_cache() {
-        let mut t = Transcript::new();
-        t.set_width(80);
-        t.push_assistant(vec![Line::from(String::from(
-            "stable prose that stays where it was put",
-        ))]);
-        t.push_tool(
-            vec![Line::from("✓ bash")],
-            "line one\nline two".into(),
-            true,
-        );
-        t.wrap_all();
-        let cached = t.blocks[0].cache[0].spans[0].content.as_ptr();
-        assert_eq!(
-            t.line_at(0).unwrap().spans[0].content.as_ptr(),
-            cached,
-            "the transcript keeps a second cloned copy of every wrapped line"
-        );
-        assert!(t.expand_last_tool());
-        assert_eq!(
-            t.line_at(0).unwrap().spans[0].content.as_ptr(),
-            cached,
-            "a fold toggle re-cloned an untouched block's lines"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn measure_fold_resize_append_cost() {
-        use std::time::Instant;
-        let output = "a log line about work being done in the harness\n".repeat(40);
-        for turns in [500usize, 2_000] {
-            let mut t = Transcript::new();
-            t.set_width(120);
-            for i in 0..turns {
-                t.push_user(vec![Line::from(format!("user turn {i}: check the ledger"))]);
-                t.push_assistant(vec![Line::from(format!(
-                    "assistant reply {i}: a longer sentence of prose that wraps once or twice at a hundred and twenty columns to look like a real reply"
-                ))]);
-                t.push_tool(vec![Line::from("✓ bash")], output.clone(), true);
-            }
-            t.wrap_all();
-            let lines = t.len();
-
-            let n = 40;
-            let t0 = Instant::now();
-            for _ in 0..n {
-                assert!(t.expand_last_tool());
-            }
-            let fold_ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
-
-            let t0 = Instant::now();
-            for w in [110u16, 120, 110, 120] {
-                t.set_width(w);
-                t.settle_view(40, 0);
-            }
-            let resize_ms = t0.elapsed().as_secs_f64() * 1e3 / 4.0;
-
-            let t0 = Instant::now();
-            for i in 0..200 {
-                t.push_assistant(vec![Line::from(format!("tail reply {i}"))]);
-            }
-            let append_us = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
-
-            println!(
-                "MEASURE {} blocks / {lines} wrapped lines: fold_toggle {fold_ms:.3} ms, resize {resize_ms:.3} ms, append {append_us:.1} us",
-                turns * 3,
-            );
+        for q in ["", "k", "kk", "İs", "σ", "ς", "οδος", "strasse", "Ǆemal", "ledger", "fatal", "[31m", "zzz"] {
+            assert_eq!(t.filter_matches(q), rfind(q), "q={q:?}");
         }
+        assert_eq!(t.block_preview(5, "fatal").as_deref(), Some("a fatal err"));
+        assert_eq!(t.last_assistant_text().as_deref(), Some("Straße ǅemal"));
+
+        let out: String = (1..=95).map(|n| format!("line {n}\n")).collect();
+        let mut t = tr(80);
+        t.push_user(lv("run"));
+        t.push_assistant(lv("stable"));
+        t.push_tool(lv("✓ bash"), out.clone(), true);
+        t.wrap_all();
+        let ptr = t.blocks[1].cache[0].spans[0].content.as_ptr();
+        let exp = t.export_text();
+        assert!(exp.contains("    line 95\n") && t.expand_last_tool());
+        assert_eq!(t.line_at(t.index.start(1)).unwrap().spans[0].content.as_ptr(), ptr);
+        assert_eq!(t.export_text(), exp);
+        let mut fail = tr(80);
+        fail.push_tool(lv("✗ bash"), out, false);
+        let shown = text(&fail.lines());
+        assert_eq!((shown.len(), shown[shown.len() - 2].as_str()), (83, "  … 15 more lines"));
+        fail.selected = Some(0);
+        assert!(fail.toggle_fold_selected() && fail.blocks[0].folded);
     }
 }

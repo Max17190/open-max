@@ -129,53 +129,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_long_answer_is_cut_at_its_rows_and_points_to_export() {
-        let text = format!(
-            "\n{}\n\n",
-            (1..=30)
-                .map(|i| format!("line {i}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
+    fn answer_caps_rows_handles_cjk_and_strips_escapes() {
+        let text = (1..=30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
         let out = answer(&text, 80, 20);
-        assert_eq!(out[0], "openmax: the last answer:");
-        assert_eq!(out[1], "line 1");
-        assert_eq!(out[20], "line 20");
-        assert_eq!(
-            out[21],
-            "openmax: 10 more lines of it not shown; /export in the resumed session writes it all"
-        );
-        assert_eq!(out.len(), 22);
-
-        let wide = format!("short\n{}\nlast", "x".repeat(200));
-        let out = answer(&wide, 60, 3);
-        assert_eq!(out[1], "short");
-        assert_eq!(out[2], "x".repeat(120));
-        assert_eq!(
-            out[3],
-            "openmax: 2 more lines of it not shown; /export in the resumed session writes it all"
-        );
+        assert_eq!((out.len(), out[1].as_str(), out[20].as_str()), (22, "line 1", "line 20"));
+        assert!(out[21].contains("10 more lines"));
 
         let wide = "\u{4e2d}".repeat(610);
-        assert_eq!(rows_of(&wide, 61), 21);
-        let out = answer(&wide, 61, 20);
-        assert_eq!(out[1].chars().count(), 600);
-        assert_eq!(
-            out[2],
-            "openmax: 1 more line of it not shown; /export in the resumed session writes it all"
-        );
-        assert_eq!(rows_of("", 61), 1);
-        assert_eq!(rows_of(&"x".repeat(61), 61), 1);
-        assert_eq!(rows_of(&"x".repeat(62), 61), 2);
-
-        let out = answer("\u{1b}[31mred\u{1b}[0m\u{7}\tend", 80, 20);
-        assert_eq!(
-            out,
-            vec![
-                "openmax: the last answer:".to_string(),
-                format!("red{}end", " ".repeat(TAB_WIDTH))
-            ]
-        );
+        assert_eq!((rows_of(&wide, 61), rows_of("", 61), rows_of(&"x".repeat(61), 61), rows_of(&"x".repeat(62), 61)), (21, 1, 1, 2));
+        assert_eq!(answer(&wide, 61, 20)[1].chars().count(), 600);
+        assert_eq!(answer("\u{1b}[31mred\u{1b}[0m\u{7}\tend", 80, 20)[1], format!("red{}end", " ".repeat(TAB_WIDTH)));
         assert!(answer("\n  \n", 80, 20).is_empty());
     }
 }

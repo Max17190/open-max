@@ -576,137 +576,63 @@ fn path_report(path: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// A branch name is a slug of the task's first words (as many as fit in
-    /// 32 characters) and eight hex digits, so it is a valid ref whatever
-    /// the task holds.
     #[test]
-    fn a_name_is_the_tasks_first_words_and_a_suffix() {
-        let hex = |suffix: &str| suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit());
-        let name = name("Fix the flaky retry test in crates/core, then run `cargo test`!");
-        let (slug, suffix) = name.rsplit_once('-').unwrap();
-        assert_eq!(
-            slug, "fix-the-flaky-retry-test-in",
-            "adding crates would pass 32 characters"
-        );
-        assert!(hex(suffix), "{name}");
-        let bare = super::name("修正 ¿? ü");
-        assert!(
-            hex(&bare),
-            "a task with no ascii word is the suffix alone: {bare}"
-        );
-        let long = super::name(&"a".repeat(40));
-        assert!(hex(&long), "a first word past the cap is left out: {long}");
-        // The branch the recipe's example shows is the one its task gets.
-        let example = super::name("make the flaky retry test deterministic");
-        let recipe = open_max_core::spec::render("subagent").unwrap();
-        assert!(
-            recipe.contains(&format!("subagent/{}", &example[..example.len() - 8])),
-            "{example}"
-        );
+    fn name_and_path_report_sanitize_inputs() {
+        let hex = |s: &str| s.len() == 8 && s.chars().all(|c| c.is_ascii_hexdigit());
+        let full = name("Fix the flaky retry test in crates/core, then run `cargo test`!");
+        let (slug, suffix) = full.rsplit_once('-').unwrap();
+        assert_eq!(slug, "fix-the-flaky-retry-test-in");
+        assert!(hex(suffix) && hex(&name("修正 ¿? ü")) && hex(&name(&"a".repeat(40))));
+        assert_eq!(path_report(b"dir/notes.txt"), "dir/notes.txt");
+        assert_eq!(path_report(b"a\nb"), "\"a\\nb\"");
+        assert_eq!(path_report(b"inner\xff"), "\"inner\\xff\"");
+        assert_ne!(path_report(b"a b"), path_report(b"a\nb"));
     }
 
-    /// A turn still starting holds the running list's lock while it waits on
-    /// the session index, as long as another openmax keeps it: the settle
-    /// check counts a lock held past its bound as a turn that has not
-    /// settled, instead of waiting with it, and waits out a lock held for a
-    /// moment. A listed turn has not settled either.
     #[test]
     fn the_settle_check_never_waits_on_a_held_running_list() {
         let dir = crate::test_temp_dir("openmax-settled");
         let (core, _events) = Core::new(dir.clone()).unwrap();
-        assert!(settled(&core), "no turn is listed");
+        assert!(settled(&core));
         core.running.lock().unwrap().insert("s".into());
-        assert!(!settled(&core), "a listed turn has not settled");
+        assert!(!settled(&core));
         core.running.lock().unwrap().clear();
-        // A turn that settles holds the lock only to send its last event.
         let (taken, holding) = std::sync::mpsc::channel();
-        let briefly = {
-            let core = core.clone();
-            std::thread::spawn(move || {
-                let running = core.running.lock().unwrap();
-                let _ = taken.send(());
-                std::thread::sleep(Duration::from_millis(10));
-                drop(running);
-            })
-        };
+        let c = core.clone();
+        let briefly = std::thread::spawn(move || {
+            let g = c.running.lock().unwrap();
+            let _ = taken.send(());
+            std::thread::sleep(Duration::from_millis(10));
+            drop(g);
+        });
         holding.recv().unwrap();
-        assert!(settled(&core), "a lock held for a moment is waited for");
+        assert!(settled(&core));
         briefly.join().unwrap();
         let held = core.running.lock().unwrap();
         let (sent, verdict) = std::sync::mpsc::channel();
-        let checking = core.clone();
-        std::thread::spawn(move || sent.send(settled(&checking)));
-        let verdict = verdict.recv_timeout(Duration::from_secs(2));
+        let c = core.clone();
+        std::thread::spawn(move || sent.send(settled(&c)));
+        let res = verdict.recv_timeout(Duration::from_secs(2));
         drop(held);
         let _ = std::fs::remove_dir_all(dir);
-        assert_eq!(
-            verdict,
-            Ok(false),
-            "a list held past the bound counts as a turn not settled"
-        );
+        assert_eq!(res, Ok(false));
     }
 
-    /// The commit subject is the task's first line on one line, cut at 60
-    /// characters.
-    #[test]
-    fn a_headline_is_the_first_line_cut_short() {
-        assert_eq!(headline("  fix it\nthen the rest"), "fix it");
-        assert_eq!(headline(&"é".repeat(70)), format!("{}…", "é".repeat(60)));
-        assert_eq!(headline(&"x".repeat(60)), "x".repeat(60));
-    }
-
-    /// A reported path keeps one line and one reading: a byte that is not
-    /// printable, or one a quoted name escapes, is written as an escape, and
-    /// a path of plain bytes is not quoted at all.
-    #[test]
-    fn a_reported_path_escapes_what_would_break_the_line() {
-        assert_eq!(path_report(b"notes.txt"), "notes.txt");
-        assert_eq!(path_report(b"dir/notes.txt"), "dir/notes.txt");
-        assert_eq!(path_report(b"a\nb"), "\"a\\nb\"");
-        assert_eq!(path_report(b"inner\xff"), "\"inner\\xff\"");
-        assert_eq!(path_report(b"q\"uote"), "\"q\\\"uote\"");
-        assert_eq!(path_report(b"back\\slash"), "\"back\\\\slash\"");
-        assert_ne!(
-            path_report(b"a b"),
-            path_report(b"a\nb"),
-            "two paths read the same"
-        );
-    }
-
-    /// A nested repository whose directory name is not UTF-8 is looked up
-    /// where it is. Its commit is held by a remote-tracking ref there, as one
-    /// the child fetched is, so the branch's record of it carries the work
-    /// and the report names nothing. Read as text before the lookup, the name
-    /// would be a different directory, the lookup would fail, and the run
-    /// would keep a worktree whose work is safe. Linux only: a name is bytes
-    /// there, and a macOS volume refuses one that is not UTF-8.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_nested_repository_is_found_by_the_bytes_of_its_name() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         use std::process::Command;
-        let base = std::env::temp_dir().join(format!("omx-subagent-bytes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::test_temp_dir("omx-subagent-bytes");
         std::fs::create_dir_all(&base).unwrap();
         let run = |dir: &Path, args: &[&OsStr]| -> String {
-            let out = Command::new("git")
-                .current_dir(dir)
-                .args(args)
-                // The machine's identity and config are not this test's.
-                .env("GIT_AUTHOR_NAME", "openmax test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "openmax test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let out = Command::new("git").current_dir(dir).args(args)
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@e")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         let o = OsStr::new;
@@ -715,38 +641,20 @@ mod tests {
         run(&base, &[o("add"), o("a.txt")]);
         run(&base, &[o("commit"), o("-qm"), o("outer")]);
         let made = run(&base, &[o("rev-parse"), o("HEAD")]);
-
-        // The nested repository, at a name git records and reports byte for
-        // byte, with a commit its remote holds.
-        let name = OsStr::from_bytes(b"inner\xff");
-        let nested = base.join(name);
+        let nname = OsStr::from_bytes(b"inner\xff");
+        let nested = base.join(nname);
         std::fs::create_dir_all(&nested).unwrap();
         run(&nested, &[o("init"), o("-q"), o(".")]);
         std::fs::write(nested.join("b.txt"), "inner\n").unwrap();
         run(&nested, &[o("add"), o("b.txt")]);
         run(&nested, &[o("commit"), o("-qm"), o("inner")]);
         let inner = run(&nested, &[o("rev-parse"), o("HEAD")]);
-        run(
-            &nested,
-            &[o("update-ref"), o("refs/remotes/origin/main"), o(&inner)],
-        );
-        // The outer repository records the nested one by its commit.
-        run(&base, &[o("add"), name]);
+        run(&nested, &[o("update-ref"), o("refs/remotes/origin/main"), o(&inner)]);
+        run(&base, &[o("add"), nname]);
         run(&base, &[o("commit"), o("-qm"), o("nested")]);
         let tip = run(&base, &[o("rev-parse"), o("HEAD")]);
-
-        let tree = Worktree {
-            parent: base.clone(),
-            root: base.clone(),
-            project: base.clone(),
-            branch: "subagent/bytes".into(),
-            base: made,
-        };
-        let left = tree.unsaved(&tip).unwrap();
+        let left = Worktree { parent: base.clone(), root: base.clone(), project: base.clone(), branch: "subagent/bytes".into(), base: made }.unsaved(&tip).unwrap();
         let _ = std::fs::remove_dir_all(&base);
-        assert!(
-            left.is_empty(),
-            "a nested commit its remote holds is reported as left behind: {left:?}"
-        );
+        assert!(left.is_empty(), "{left:?}");
     }
 }

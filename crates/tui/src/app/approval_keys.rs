@@ -200,26 +200,24 @@ pub(super) fn hit_regions(step: Step, row: Rect) -> [Option<Rect>; 3] {
 mod tests {
     use super::*;
 
-    /// The rule on its own clock: a letter answers only on a card shown for
-    /// the settle time, after a pause of as long since the last letter.
     #[test]
     fn a_letter_answers_only_after_the_card_settles_and_a_pause() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut keys = ApprovalKeys::default();
         keys.show(Step::Choose);
-        assert!(!keys.letter(at(1_000)), "no frame has shown the card");
+        assert!(!keys.letter(at(1_000)));
         keys.drawn(at(1_000));
-        assert!(!keys.letter(at(1_200)), "a letter 200 ms after the last is typing");
-        assert!(keys.letter(at(1_600)), "a letter after a pause on a settled card answers");
+        assert!(!keys.letter(at(1_200)));
+        assert!(keys.letter(at(1_600)));
         keys.show(Step::Choose);
         keys.drawn(at(2_000));
-        assert!(!keys.letter(at(2_100)), "a card up for 100 ms has not settled");
+        assert!(!keys.letter(at(2_100)));
         keys.drawn(at(2_400));
-        assert!(keys.letter(at(2_500)), "the first frame counts, not the latest");
+        assert!(keys.letter(at(2_500)));
         keys.show(Step::ConfirmAuto);
         keys.drawn(at(2_510));
-        assert!(!keys.letter(at(2_700)), "the confirmation needs its own pause after the letter before");
-        assert!(keys.letter(at(3_100)), "a pause on the settled confirmation answers it");
+        assert!(!keys.letter(at(2_700)));
+        assert!(keys.letter(at(3_100)));
     }
 }

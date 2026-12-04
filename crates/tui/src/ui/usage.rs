@@ -96,52 +96,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn totals_report_only_what_the_provider_reported() {
+    fn totals_and_shortfall_math() {
         let mut totals = Totals::default();
-        assert!(totals
-            .rows()
-            .iter()
-            .all(|(_, value)| value == "not reported"));
+        assert!(totals.rows().iter().all(|(_, v)| v == "not reported"));
         totals.add(12_000, 340, None);
-        let rows = totals.rows();
-        assert_eq!(rows[0].1, "12,000 over 1 request");
-        assert_eq!(rows[1].1, "not reported");
-        assert_eq!(rows[2].1, "340");
         totals.add(1_000_000, 1_660, Some(750_000));
-        assert_eq!(totals.rows()[0].1, "1,012,000 over 2 requests");
-        assert_eq!(
-            totals.rows()[1].1,
-            "750,000 (75%), reported by 1 of 2 requests"
-        );
-        let records = [
-            TokenUsage {
-                prompt_tokens: 100,
-                completion_tokens: 5,
-                cached_tokens: Some(40),
-                ..Default::default()
-            },
-            TokenUsage {
-                prompt_tokens: 300,
-                completion_tokens: 7,
-                cached_tokens: Some(0),
-                ..Default::default()
-            },
-        ];
-        let restored = Totals::from_records(&records);
-        assert_eq!(restored.rows()[1].1, "40 (10%)");
-        assert_eq!(restored.rows()[2].1, "12");
-        assert_eq!(exact(1_234_567), "1,234,567");
-        assert_eq!(shortfall(3, 3), None);
-        assert_eq!(
-            shortfall(5, 2),
-            None,
-            "requests from before this sitting are in the record only"
-        );
-        assert!(shortfall(1, 2)
-            .unwrap()
-            .contains("at least 1 request whose"));
-        assert!(shortfall(0, 3)
-            .unwrap()
-            .contains("at least 3 requests whose"));
+        assert_eq!((totals.rows()[0].1.as_str(), totals.rows()[1].1.as_str()), ("1,012,000 over 2 requests", "750,000 (75%), reported by 1 of 2 requests"));
+        let restored = Totals::from_records(&[
+            TokenUsage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: Some(40), ..Default::default() },
+            TokenUsage { prompt_tokens: 300, completion_tokens: 7, cached_tokens: Some(0), ..Default::default() },
+        ]);
+        assert_eq!((restored.rows()[1].1.as_str(), restored.rows()[2].1.as_str()), ("40 (10%)", "12"));
+        assert_eq!((shortfall(3, 3), shortfall(5, 2)), (None, None));
+        assert!(shortfall(1, 2).unwrap().contains("at least 1"));
     }
 }

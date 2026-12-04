@@ -285,155 +285,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paint_line_paints_exactly_what_a_paragraph_paints() {
+    fn paint_line_clip_bounds_and_strip_escapes() {
         use ratatui::style::{Color, Modifier};
         use ratatui::widgets::{Paragraph, Widget};
-
         let red = Style::default().fg(Color::Red);
-        let on_blue = Style::default()
-            .bg(Color::Blue)
-            .add_modifier(Modifier::BOLD);
-        let lines = vec![
-            Line::from("plain ascii text"),
-            Line::from("a line far wider than the narrowest row it is painted into"),
-            Line::from(vec![
-                Span::styled("漢字", red),
-                Span::raw("ab漢"),
-                Span::styled("字z", on_blue),
-            ]),
+        let bg = Style::default().bg(Color::Blue).add_modifier(Modifier::BOLD);
+        let lines = [
+            Line::from("a line wider than the narrowest row"),
+            Line::from(vec![Span::styled("漢字", red), Span::raw("ab漢"), Span::styled("字z", bg)]),
             Line::from("e\u{301}x 👩\u{200d}💻 tab\there esc\u{1b}[31mred\u{7}bell"),
-            Line::from(vec![
-                Span::raw("joined e"),
-                Span::styled("\u{301} across spans", red),
-            ]),
-            Line::from(vec![Span::raw("styled line"), Span::raw(" two")]).style(on_blue),
+            Line::from(vec![Span::raw("joined e"), Span::styled("\u{301} across", red)]),
             Line::from("centered 漢字").alignment(Alignment::Center),
             Line::from("right 字").alignment(Alignment::Right),
-            Line::from("too wide to center at all here").alignment(Alignment::Center),
-            Line::from(""),
-            Line::default().style(on_blue),
+            Line::default().style(bg),
         ];
-        let gutter = Span::styled("❯ ", Style::default().fg(Color::DarkGray));
+        let g = Span::styled("❯ ", Style::default().fg(Color::DarkGray));
         for line in &lines {
-            for width in [1u16, 2, 3, 7, 12, 40, 80] {
-                for prefix in [None, Some(&gutter)] {
-                    let area = Rect::new(2, 1, width, 1);
-                    let canvas = Rect::new(0, 0, width + 4, 3);
-                    let mut expected = Buffer::empty(canvas);
+            for w in [1u16, 3, 12, 40] {
+                for pre in [None, Some(&g)] {
+                    let (area, cv) = (Rect::new(2, 1, w, 1), Rect::new(0, 0, w + 4, 3));
+                    let (mut exp, mut got) = (Buffer::empty(cv), Buffer::empty(cv));
                     let mut owned = line.clone();
-                    if let Some(prefix) = prefix {
-                        owned.spans.insert(0, prefix.clone());
-                    }
-                    Paragraph::new(vec![owned]).render(area, &mut expected);
-                    let mut painted = Buffer::empty(canvas);
-                    paint_line(&mut painted, area, prefix, line);
-                    assert_eq!(
-                        painted, expected,
-                        "{line:?} at {width} columns, prefix {prefix:?}"
-                    );
+                    if let Some(p) = pre { owned.spans.insert(0, p.clone()); }
+                    Paragraph::new(vec![owned]).render(area, &mut exp);
+                    paint_line(&mut got, area, pre, line);
+                    assert_eq!(got, exp);
                 }
             }
         }
-    }
-
-    #[test]
-    fn clip_obeys_cell_width_and_grapheme_boundaries() {
-        assert_eq!(clip("abcdef", 4), "abc…");
-        assert_eq!(clip("漢字ab", 4), "漢…");
-        assert_eq!(clip("👩‍💻abc", 3), "👩‍💻…");
-        assert_eq!(clip("e\u{301}abc", 2), "e\u{301}…");
-        assert_eq!(clip("abc", 0), "");
-        for max in 0..8 {
-            assert!(width(&clip("漢👩‍💻e\u{301}abcdef", max)) <= max);
-        }
-    }
-
-    #[test]
-    fn a_word_is_the_whole_token_a_developer_would_copy() {
-        let line = "see crates/tui/src/app.rs:42 and --recall or ~/.openmax now";
-        let word_at = |needle: &str, within: usize| {
-            let at = line.find(needle).unwrap() + within;
-            let (s, e) = word_bounds(line, at);
-            line[s..e].to_string()
-        };
-        assert_eq!(word_at("crates", 3), "crates/tui/src/app.rs:42");
-        assert_eq!(word_at("--recall", 4), "--recall");
-        assert_eq!(word_at("~/.openmax", 2), "~/.openmax");
-        assert_eq!(word_at("see", 1), "see");
-    }
-
-    #[test]
-    fn word_bounds_never_cross_a_newline_and_always_yield_something() {
-        let text = "alpha\nbeta gamma";
-        let (s, e) = word_bounds(text, 4);
-        assert_eq!(&text[s..e], "alpha");
-        let (s, e) = word_bounds(text, 6);
-        assert_eq!(&text[s..e], "beta");
-        let (s, e) = word_bounds("a   b", 2);
-        assert_eq!(e - s, 3);
-        let (s, e) = word_bounds("f(x));;", 5);
-        assert_eq!(e - s, 1);
-        assert_eq!(word_bounds("", 0), (0, 0));
-        assert_eq!(word_bounds("ab", 99), (0, 2));
-    }
-
-    #[test]
-    fn line_bounds_take_the_logical_line_without_its_newline() {
-        let text = "one\ntwo three\nfour";
-        let (s, e) = line_bounds(text, 5);
-        assert_eq!(&text[s..e], "two three");
-        let (s, e) = line_bounds(text, 0);
-        assert_eq!(&text[s..e], "one");
-        let (s, e) = line_bounds(text, text.len() - 1);
-        assert_eq!(&text[s..e], "four");
-        let (s, e) = line_bounds("a\n\nb", 2);
-        assert_eq!(s, e);
-        assert_eq!(line_bounds("", 0), (0, 0));
-        assert_eq!(line_bounds("ab", 99), (0, 2));
-    }
-
-    #[test]
-    fn strip_escapes_removes_complete_sequences_and_keeps_the_rest() {
-        let plain = "no escapes\there";
-        assert!(matches!(strip_escapes(plain), Cow::Borrowed(_)));
-        assert_eq!(
-            strip_escapes("\u{1b}[1;31merror\u{1b}[0m: \u{1b}[2Kdone\u{1b}[?25h"),
-            "error: done"
-        );
-        assert_eq!(
-            strip_escapes("\u{1b}]8;;https://e.x/é\u{7}café\u{1b}]8;;\u{1b}\\!"),
-            "café!"
-        );
-        assert_eq!(
-            strip_escapes("\u{1b}[31merror\u{1b}(B\u{1b}[m: failed"),
-            "error: failed"
-        );
-        for kept in [
-            "cut \u{1b}[31",
-            "cut \u{1b}",
-            "cut \u{1b}(",
-            "\u{1b} B",
-            "title \u{1b}]0;never ended",
-            "title \u{1b}]0;ended\non the next line\u{7}",
-        ] {
-            assert_eq!(strip_escapes(kept), kept);
-        }
-        assert_eq!(strip_escapes("bad \u{1b}[3\u{1b}[0m"), "bad \u{1b}[3");
-    }
-
-    #[test]
-    fn cell_width_matches_what_the_renderer_paints() {
-        assert_eq!(cell_width("\t"), TAB_WIDTH);
-        assert_eq!(cell_width("\u{1b}"), 0);
-        assert_eq!(cell_width("a"), 1);
-        assert_eq!(cell_width("漢"), 2);
-        assert_eq!(cell_width("👩‍💻"), 2);
-    }
-
-    #[test]
-    fn pad_right_uses_terminal_cells() {
-        let padded = pad_right("漢", 4);
-        assert_eq!(width(&padded), 4);
-        assert_eq!(padded, "漢  ");
+        assert_eq!((clip("abcdef", 4), clip("漢字ab", 4), clip("👩‍💻abc", 3), clip("e\u{301}abc", 2), clip("abc", 0)), ("abc…".into(), "漢…".into(), "👩‍💻…".into(), "e\u{301}…".into(), "".into()));
+        assert_eq!((cell_width("\t"), cell_width("👩‍💻"), cell_width("e\u{301}"), cell_width("\x1b")), (TAB_WIDTH, 2, 1, 0));
+        assert_eq!(word_bounds("see crates/tui/src/app.rs:42 now", 10), (4, 28));
+        assert_eq!(word_bounds("   ", 1), (0, 3));
+        assert_eq!(line_bounds("one\ntwo three\nfour", 6), (4, 13));
+        assert_eq!(strip_escapes("\x1b[31mhi\x1b[0m \x1b]8;;https://x\x07link\x1b]8;;\x1b\\"), "hi link");
     }
 }

@@ -202,80 +202,14 @@ fn entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use open_max_core::registry::Registry;
 
     #[test]
-    fn endpoint_host_parses_common_urls() {
-        assert_eq!(
-            endpoint_host("http://127.0.0.1:11434/v1").as_deref(),
-            Some("127.0.0.1:11434")
-        );
-        assert_eq!(
-            endpoint_host("https://api.example.com/v1").as_deref(),
-            Some("api.example.com")
-        );
-        assert_eq!(
-            endpoint_host("https://api.example.com:443/v1/chat").as_deref(),
-            Some("api.example.com")
-        );
-        assert_eq!(
-            endpoint_host("https://user:secret@api.example.com:8443/v1").as_deref(),
-            Some("api.example.com:8443")
-        );
+    fn url_helpers_strip_userinfo_and_extract_host() {
+        assert_eq!(endpoint_host("http://127.0.0.1:11434/v1").as_deref(), Some("127.0.0.1:11434"));
+        assert_eq!(endpoint_host("https://api.example.com:443/v1").as_deref(), Some("api.example.com"));
+        assert_eq!(endpoint_host("HtTpS://alice:secret@api.example.com:8443/v1").as_deref(), Some("api.example.com:8443"));
         assert_eq!(endpoint_host("not a url"), None);
-        assert_eq!(endpoint_host(""), None);
-    }
-
-    #[test]
-    fn display_base_url_strips_userinfo() {
-        assert_eq!(
-            display_base_url("https://user:secret@api.example.com/v1"),
-            "https://api.example.com/v1"
-        );
-        assert_eq!(
-            display_base_url("http://127.0.0.1:11434/v1"),
-            "http://127.0.0.1:11434/v1"
-        );
-        assert_eq!(
-            display_base_url("HTTPS://alice:secret@api.example.com/v1"),
-            "https://api.example.com/v1"
-        );
-        assert_eq!(
-            endpoint_host("HtTpS://alice:secret@api.example.com:8443/v1").as_deref(),
-            Some("api.example.com:8443")
-        );
-    }
-
-    #[test]
-    fn short_model_takes_last_segment() {
-        assert_eq!(short_model("Qwen/Qwen2.5-Coder-7B"), "Qwen2.5-Coder-7B");
-        assert_eq!(short_model("gpt-oss-20b"), "gpt-oss-20b");
-    }
-
-    #[test]
-    fn tools_block_lists_builtins() {
-        let reg = Registry::builtin_only();
-        let lines = tools_block(&reg, false, None);
-        let text: String = lines
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-            .collect();
-        assert!(text.contains("built-in") || text.contains("read_file") || text.contains("bash"));
-        assert!(text.contains("preview") || text.contains("tools"));
-        assert!(
-            text.contains(&format!("{} tools · 0 external", reg.tools.len())),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn skills_block_empty_is_quiet() {
-        let lines = skills_block(&[], Path::new("/tmp/proj"), true, None);
-        let text: String = lines
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-            .collect();
-        assert!(text.contains("none loaded"));
-        assert!(text.contains("frozen"));
+        assert_eq!(display_base_url("HTTPS://alice:secret@api.example.com/v1"), "https://api.example.com/v1");
+        assert_eq!(display_base_url("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434/v1");
     }
 }

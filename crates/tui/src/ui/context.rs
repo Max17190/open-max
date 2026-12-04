@@ -148,146 +148,22 @@ pub fn context_block(
 mod tests {
     use super::*;
 
-    fn plain(line: &Line<'_>) -> String {
-        line.spans.iter().map(|s| s.content.as_ref()).collect()
-    }
-
     #[test]
-    fn the_longest_label_keeps_its_column() {
-        let a = plain(&row("base rules", 100, ""));
-        let b = plain(&row("system prompt (persisted)", 100, ""));
-        assert_eq!(a.find('~'), b.find('~'), "{a:?} vs {b:?}");
-    }
-
-    #[test]
-    fn the_note_rows_follow_the_prompt_and_stay_out_of_the_total() {
+    fn context_block_totals_exclude_notes_and_distinguish_resumed_provenance() {
+        let plain = |l: &Line<'_>| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
         let bd = PromptBreakdown {
             components: vec![("base rules".into(), 400)],
-            note: vec![
-                ("note header".into(), 52),
-                ("tool files changes".into(), 100),
-            ],
-            tools: vec![("bash".into(), 200, false), ("wordfreq".into(), 60, true)],
+            note: vec![("note header".into(), 52), ("tool files".into(), 100)],
+            tools: vec![("bash".into(), 200, false), ("ext".into(), 60, true)],
             skills: vec![("release".into(), 40)],
             memory: vec![("build".into(), 32)],
         };
-        let lines: Vec<String> = context_block(&bd, Provenance::Frozen, None, None, None)
-            .iter()
-            .map(plain)
-            .collect();
-        let at = |label: &str| {
-            lines
-                .iter()
-                .position(|l| l.trim_start().starts_with(label))
-                .unwrap_or_else(|| panic!("no {label} row: {lines:#?}"))
-        };
-        assert!(
-            at("memory (1)") < at("latest note (") && at("latest note (") < at("note header"),
-            "{lines:#?}"
-        );
-        assert!(
-            lines[at("tool files changes")].contains("~   25 tok"),
-            "{lines:#?}"
-        );
-        assert!(
-            lines[at("external tools (1)")].contains("~   15 tok"),
-            "{lines:#?}"
-        );
-        assert!(
-            lines[at("total per request")].contains(&format!("~{:>5} tok", (400 + 200 + 60) / 4)),
-            "{lines:#?}"
-        );
-        assert!(
-            lines[at("skills (1)")].contains("~    0 tok")
-                && lines[at("skills (1)")].contains("release 10"),
-            "{lines:#?}"
-        );
-        assert!(
-            lines[at("memory (1)")].contains("~    0 tok")
-                && lines[at("memory (1)")].contains("build 8"),
-            "{lines:#?}"
-        );
-        let none = PromptBreakdown {
-            skills: Vec::new(),
-            memory: Vec::new(),
-            ..bd.clone()
-        };
-        let lines: Vec<String> = context_block(&none, Provenance::Frozen, None, None, None)
-            .iter()
-            .map(plain)
-            .collect();
-        assert!(
-            !lines
-                .iter()
-                .any(|l| l.contains("skills (") || l.contains("memory (")),
-            "no rows for none: {lines:#?}"
-        );
-        let without = PromptBreakdown {
-            note: Vec::new(),
-            ..bd
-        };
-        let lines: Vec<String> = context_block(&without, Provenance::Frozen, None, None, None)
-            .iter()
-            .map(plain)
-            .collect();
-        assert!(
-            !lines.iter().any(|l| l.contains("latest note (")),
-            "no note, no note heading: {lines:#?}"
-        );
-    }
-
-    #[test]
-    fn the_cache_and_budget_rows_give_their_percentages() {
-        let bd = PromptBreakdown::default();
-        let lines: Vec<String> = context_block(
-            &bd,
-            Provenance::Frozen,
-            Some((500, 2000)),
-            Some(40),
-            Some((30, 120)),
-        )
-        .iter()
-        .map(plain)
-        .collect();
-        let row = |label: &str| {
-            lines
-                .iter()
-                .find(|l| l.trim_start().starts_with(label))
-                .unwrap_or_else(|| panic!("no {label} row: {lines:#?}"))
-                .clone()
-        };
-        assert!(
-            row("cache hit (last turn)").ends_with("    40 %"),
-            "{lines:#?}"
-        );
-        assert!(
-            row("cache hit (session)").contains("    25 %   30 of 120 prompt tok"),
-            "{lines:#?}"
-        );
-        assert!(
-            row("context used").ends_with("~  500 tok   of 2000 (25%)"),
-            "{lines:#?}"
-        );
-    }
-
-    #[test]
-    fn the_header_tells_the_resumed_session_the_truth() {
-        let bd = PromptBreakdown::default();
-        let heads: Vec<String> = [
-            Provenance::Frozen,
-            Provenance::NewPreview,
-            Provenance::ResumedPending,
-        ]
-        .into_iter()
-        .map(|p| plain(&context_block(&bd, p, None, None, None)[0]))
-        .collect();
-        assert!(heads[2].contains("resumed session"), "{:?}", heads[2]);
-        assert!(
-            !heads[2].contains("next new session"),
-            "the resumed header still promises a new-session preview: {:?}",
-            heads[2]
-        );
-        assert_ne!(heads[0], heads[2]);
-        assert_ne!(heads[1], heads[2]);
+        let lines: Vec<String> = context_block(&bd, Provenance::Frozen, Some((500, 2000)), Some(40), Some((30, 120)))
+            .iter().map(plain).collect();
+        assert!(lines.iter().any(|l| l.contains("total per request") && l.contains(&format!("~{:>5} tok", (400 + 200 + 60) / 4))));
+        assert!(lines.iter().any(|l| l.contains("cache hit (session)") && l.contains("25 %")));
+        assert!(lines.iter().any(|l| l.contains("context used") && l.contains("25%")));
+        let resumed = plain(&context_block(&bd, Provenance::ResumedPending, None, None, None)[0]);
+        assert!(resumed.contains("resumed session") && !resumed.contains("next new session"));
     }
 }

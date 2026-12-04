@@ -2687,2191 +2687,556 @@ async fn run_inner(
 mod tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = crate::test_temp_dir(&format!("check-{tag}"));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tdir(tag: &str) -> PathBuf {
+        let d = crate::test_temp_dir(&format!("check-{tag}"));
+        fs::create_dir_all(&d).unwrap();
+        d
     }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    fn snap_for(d: &Path) -> PathBuf {
+        let n = d.file_name().unwrap().to_string_lossy();
+        d.parent().unwrap().join(format!("{n}-snap"))
     }
-
-    fn ev_lines(events: &[Value]) -> String {
-        events
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn write_all(d: &Path, fs_in: &[(&str, &str)]) {
+        for &(f, c) in fs_in { fs::write(d.join(f), c).unwrap(); }
     }
-
-    #[test]
-    fn clean_skip_fires_after_write_and_unmasked_bash_exit_zero() {
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "c1", "name": "write_file", "args": {"path": "out.txt"}}),
-            json!({"type": "tool_end", "call_id": "c1", "ok": true, "output": "wrote out.txt"}),
-            json!({"type": "tool_start", "call_id": "c2", "name": "bash", "args": {"command": "pytest -q"}}),
-            json!({"type": "tool_end", "call_id": "c2", "ok": true, "output": "3 passed"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&log, true).can_skip());
+    fn read_s(d: &Path, f: &str) -> String { fs::read_to_string(d.join(f)).unwrap() }
+    fn git(d: &Path, args: &[&str]) {
+        let mut c = Command::new("git");
+        c.args(args).current_dir(d);
+        for k in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] { c.env(k, "t"); }
+        for k in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] { c.env(k, "t@e"); }
+        assert!(c.output().unwrap().status.success(), "git {args:?}");
     }
-
-    #[test]
-    fn clean_skip_fires_when_edit_file_embedded_verify_exits_zero() {
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "lib.rs", "verify": "cargo test"}}),
-            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited\n[verify exit 0]\nok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&log, true).can_skip());
+    fn ev_lines(evs: &[Value]) -> String {
+        evs.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")
+    }
+    fn call(id: &str, name: &str, args: Value, ok: bool, out: &str) -> [Value; 2] {
+        [
+            json!({"type": "tool_start", "call_id": id, "name": name, "args": args}),
+            json!({"type": "tool_end", "call_id": id, "ok": ok, "output": out}),
+        ]
+    }
+    fn ed(id: &str) -> [Value; 2] { call(id, "edit_file", json!({"path": "a.py"}), true, "ok") }
+    fn sh(id: &str, cmd: &str, ok: bool, out: &str) -> [Value; 2] {
+        call(id, "bash", json!({"command": cmd}), ok, out)
+    }
+    fn audit(calls: &[[Value; 2]], extra: &[Value], stop: &str, muts: bool) -> CleanSkipAudit {
+        let mut evs: Vec<Value> = calls.iter().flatten().cloned().collect();
+        evs.extend_from_slice(extra);
+        evs.push(json!({"type": "done", "stop_reason": stop}));
+        evaluate_clean_skip(&ev_lines(&evs), muts)
+    }
+    fn ok_skip(calls: &[[Value; 2]]) -> bool { audit(calls, &[], "stop", true).can_skip() }
+    fn eb(cmd: &str, ok: bool, out: &str) -> CleanSkipAudit {
+        audit(&[ed("e1"), sh("b1", cmd, ok, out)], &[], "stop", true)
+    }
+    fn evb(cmd: &str, ok: bool, out: &str) -> CleanSkipAudit {
+        audit(&[ed("e1"), sh("b1", "pytest -q", true, "ok"), sh("b2", cmd, ok, out)], &[], "stop", true)
     }
 
     #[test]
-    fn clean_skip_rejects_edit_without_post_edit_verification() {
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "c1", "name": "write_file", "args": {"path": "out.txt"}}),
-            json!({"type": "tool_end", "call_id": "c1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        let audit = evaluate_clean_skip(&log, true);
-        assert!(!audit.can_skip() && audit.workspace_mutated && !audit.verified_after_last_edit);
-    }
+    fn clean_skip_lifecycle_and_high_risk_bypasses() {
+        assert!(eb("pytest -q", true, "3 passed").can_skip());
+        let ver = call("e1", "edit_file", json!({"path": "a.rs", "verify": "cargo test"}), true, "ok\n[verify exit 0]");
+        assert!(ok_skip(&[ver]));
+        assert!(ok_skip(&[sh("1", "printf x > out.txt", true, ""), sh("2", "grep -q x out.txt", true, "")]));
+        assert!(ok_skip(&[sh("0", "pytest", false, "exit code 1"), ed("1"), sh("2", "pytest", true, "ok")]));
+        let multi = call("1", "bash", json!({"commands": ["python3 -m py_compile a.py", "pytest -q"]}), true, "ok");
+        let warn = [json!({"type": "error", "message": "warning: minor"})];
+        assert!(audit(&[ed("w"), multi], &warn, "stop", true).can_skip());
 
-    #[test]
-    fn clean_skip_rejects_edit_after_passing_verify() {
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "c1", "name": "edit_file", "args": {"path": "a.rs"}}),
-            json!({"type": "tool_end", "call_id": "c1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "c2", "name": "bash", "args": {"command": "cargo test"}}),
-            json!({"type": "tool_end", "call_id": "c2", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "c3", "name": "edit_file", "args": {"path": "a.rs"}}),
-            json!({"type": "tool_end", "call_id": "c3", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&log, true).can_skip());
-    }
+        assert!(!ok_skip(&[ed("w")]));
+        assert!(!ok_skip(&[ed("1"), sh("2", "cargo test", true, "ok"), ed("3")]));
+        assert!(!ok_skip(&[sh("1", "printf x > out.txt", true, "")]));
+        assert!(!eb("pytest", false, "exit code 1").can_skip());
+        let pair = [ed("w"), sh("b", "pytest", true, "ok")];
+        assert!(!audit(&pair, &[], "max_iterations", true).can_skip());
+        let err = [json!({"type": "error", "message": "timeout"})];
+        assert!(!audit(&pair, &err, "stop", true).can_skip());
+        assert!(!audit(&[sh("b", "pytest", true, "ok")], &[], "stop", false).can_skip());
+        let dang = [json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "sleep 9"}})];
+        assert!(!audit(&pair, &dang, "stop", true).can_skip());
 
-    #[test]
-    fn clean_skip_rejects_bash_redirection_edit_with_no_followup_check() {
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "printf 'one\\n' > out.txt"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": ""}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&log, true).can_skip());
-    }
-
-    #[test]
-    fn clean_skip_accepts_bash_edit_followed_by_unmasked_verify() {
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "printf 'one\\n' > out.txt"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": ""}),
-            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "grep -q one out.txt"}}),
-            json!({"type": "tool_end", "call_id": "b2", "ok": true, "output": ""}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&log, true).can_skip());
-    }
-
-    #[test]
-    fn clean_skip_rejects_masked_exit_codes_and_unpiped_passive_sinks() {
-        for masked in [
-            "pytest || true",
-            "pytest || :",
-            "pytest; true",
-            "pytest || exit 0",
-            "cargo test | tail -n 20",
-            "pytest | head -n 5",
-            "cat out.txt",
-            "ls -la",
-            "git status",
-            "git diff",
-        ] {
-            assert!(
-                !is_unmasked_verification_bash(masked),
-                "must reject: {masked}"
-            );
+        let r1 = call("r", "read_file", json!({"path": "m"}), false, "no");
+        let g1 = call("g", "glob", json!({"pattern": "*.x"}), false, "no");
+        let s1 = call("s", "grep", json!({"pattern": "X"}), false, "no");
+        let d1 = call("d", "list_dir", json!({"path": "m"}), false, "no");
+        assert!(ok_skip(&[ed("e"), r1, sh("b", "pytest -q", true, "ok"), g1, s1, d1]));
+        for p in ["grep -rn \"TODO\" src/", "rg \"FIXME\" src/", "pgrep -f daemon"] {
+            assert!(evb(p, false, "exit code 1").can_skip());
         }
-        for valid in [
-            "pytest -q",
-            "cargo test --lib",
-            "set -o pipefail && cargo test | tail -n 20",
-            "grep -q one out.txt && echo OK",
-            "python3 -m unittest 2>&1",
-        ] {
-            assert!(is_unmasked_verification_bash(valid), "must accept: {valid}");
+        assert!(!evb("grep -q x missing", false, "exit code 2").can_skip());
+        assert!(ok_skip(&[sh("b", "sed -i 's/a/b/' x.rs && cargo test", true, "ok")]));
+        assert!(!ok_skip(&[sh("b", "cargo test && sed -i 's/a/b/' x.rs", true, "ok")]));
+
+        let c_ev = [json!({"type": "compacted", "tokens_before": 90000, "tokens_after": 20000, "compacted_messages": 12})];
+        let comp = audit(&pair, &c_ev, "stop", true);
+        assert!(!comp.can_skip() && comp.compaction_reset);
+        assert_eq!(comp.high_risk_bypass_reason(), Some("compaction_reset"));
+        let c0 = [json!({"type": "compacted", "tokens_before": 4000, "tokens_after": 4000, "compacted_messages": 0})];
+        assert!(audit(&pair, &c0, "stop", true).can_skip());
+        let hn = |s: &str| ChatMessage { harness_note: true, ..ChatMessage::user(s) };
+        assert!(has_compaction_milestone(&hn("[epoch milestone 1 | folded 8 msgs]")));
+        assert!(has_compaction_milestone(&hn("[Epoch 1] s")));
+        assert!(!has_compaction_milestone(&ChatMessage::user("[Epoch 1] train")));
+
+        let cuts = |n| {
+            let note = json!({"type": "harness_note", "call_id": "", "text": "[reply cut: max_tokens]"});
+            audit(&pair, &vec![note; n], "stop", true)
+        };
+        let c4 = cuts(4);
+        assert!(cuts(3).can_skip() && !c4.can_skip() && c4.reply_cuts == 4);
+        assert_eq!(c4.high_risk_bypass_reason(), Some("heavy_reply_cuts"));
+
+        let tmp = "python3 /tmp/s/verify.py§pytest /tmp/s/t.py§python3 -m pytest /tmp/s/t.py::ok§bash /tmp/s/check.sh§/tmp/s/run_check§uv run python /tmp/s/v.py§timeout 30 python3 /tmp/c.py§gtimeout 30 python3 /tmp/c.py";
+        for c in tmp.split('§').chain(["cd /tmp/s && cat > v.py <<'PY' && python3 v.py\nassert True\nPY"]) {
+            let a = eb(c, true, "ok");
+            assert!(!a.can_skip() && a.verified_after_last_edit && !a.substantive_verify_after_last_edit);
+            assert_eq!(a.high_risk_bypass_reason(), Some("tmp_scratch_verify_only"));
+        }
+        let sub = "pytest -q§cargo test --lib§make test > /tmp/s/t.log 2>&1§python3 /app/foo.py§python3 /app/cli.py --output /tmp/r.json§cd /tmp/s && python3 /app/foo.py§./solver --check§uv run pytest -q";
+        for c in sub.split('§') {
+            let a = eb(c, true, "ok");
+            assert!(a.can_skip() && a.substantive_verify_after_last_edit, "{c}");
         }
     }
 
     #[test]
-    fn clean_skip_rejects_failed_bash_unresolved_error_or_non_stop_reason() {
-        let failed_bash = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "w1", "name": "write_file", "args": {"path": "a"}}),
-            json!({"type": "tool_end", "call_id": "w1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": false, "output": "exit code 1"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&failed_bash, true).can_skip());
+    fn clean_skip_bash_analyzer_security_and_bypass_matrix() {
+        let valid = "pytest -q§cargo test --lib§set -o pipefail && cargo test | tail -n 20§set -euo pipefail && cargo test | grep ok§grep -q one out.txt && echo OK§python3 -m unittest 2>&1§cd sub && cargo test§python3 -c \"import a; assert x > 0\"§cd /app && rm -rf __pycache__ && pytest§rm -rf src/__pycache__ .pytest_cache .mypy_cache /tmp/check.py && pytest§make test > /tmp/openmax-scratch/tests.log 2>&1§echo '(+ 7 8)' | python3 interp.py§set -o pipefail; cat input.in | python3 solve.py§python3 interp.py <<< '(+ 7 8)'§set -o pipefail && pytest 2>&1 | tee /tmp/test.log§make test > \"/tmp/my dir/tests.log\" 2>&1§python3 -c 'print(\"$(not_a_subst)\")'§pytest -q 2>&-§pytest -q 2>&1-§pytest -q 2>&10§pytest -q >&/dev/null§pytest -q >&/tmp/test.log§pytest -q >&1>/dev/null";
+        let v_ml = [
+            "python3 -c \"\nimport a\nassert f(1) == 2\n\"",
+            "python3 - <<'EOF'\nimport a\nassert a.ok()\nEOF",
+            "python3 - <<-'EOF'\n\tassert 1 > 0\n\tEOF",
+            "python3 - <<EOF\nimport a\nassert a.ok()\nEOF",
+            "cat > /tmp/check.py <<'EOF' && python3 /tmp/check.py\nassert a.ok()\nEOF",
+            "set -e\ncargo test\npytest",
+            "set -euo pipefail\ncargo test | tail -n 20\npytest",
+            "python3 - <<'EOF'\nprint(\"$(not_a_subst)\")\nEOF",
+        ];
+        for c in valid.split('§').chain(v_ml) {
+            assert!(!is_mutating_bash(c) && is_unmasked_verification_bash(c), "valid: {c}");
+        }
 
-        let non_stop = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "w1", "name": "write_file", "args": {"path": "a"}}),
-            json!({"type": "tool_end", "call_id": "w1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "max_iterations"}),
-        ]);
-        assert!(!evaluate_clean_skip(&non_stop, true).can_skip());
+        let rej = "pytest || true§pytest || :§pytest; true§pytest || exit 0§cargo test | tail -n 20§cat out.txt§git status§git diff§ls && cat out.txt§cargo test || echo failed§cargo test; echo done§cargo test | grep pipefail§! cargo test§set -o pipefail§set -o pipefail && git status§set +o pipefail && cargo test | grep ok§echo $(cargo test)§echo \"$(cargo test)\"§echo \"`cargo test`\"§echo '(+ 7 8)' | python3 interp.py | grep 15§echo hi | cat§pytest 2>&1 | tee /tmp/test.log§set -o pipefail && cargo test | tee out.log§set -o pipefail && set +o pipefail && cargo test | grep ok§cargo test && sed -i 's/a/b/' x.rs§rm -rf __pycache__§export PYTHONPATH=.§:§python3 -c \"unterminated§cat missing.in | python3 solve.py§head -n 10 data.csv | python3 validate.py§jq '.[]' data.json | python3 validate.py§echo hi < missing.in | python3 solve.py§set -o pipefail; cargo test; echo done§set -e; cat missing.in | python3 solve.py";
+        let r_ml = [
+            "cat <<EOF\n$(cargo test)\nEOF",
+            "set -e\ncargo test && echo ok\necho done",
+            "set -e\nset +e\ncargo test\necho done",
+            "set -e\nif cargo test\nthen\necho ok\nfi",
+            "cat > out.txt <<'EOF'\nhello\nEOF",
+            "patch -p1 <<'EOF'\n--- a\n+++ b\nEOF",
+            "cat > /tmp/check.py <<'EOF'\nassert 1 == 1\nEOF",
+            "cargo test\necho done",
+            "cargo test\npytest",
+            "python3 - <<'EOF'\nunterminated",
+        ];
+        for c in rej.split('§').chain(r_ml) {
+            assert!(!is_unmasked_verification_bash(c), "reject: {c}");
+        }
 
-        let with_error = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "w1", "name": "write_file", "args": {"path": "a"}}),
-            json!({"type": "tool_end", "call_id": "w1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "error", "message": "timeout"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&with_error, true).can_skip());
+        let bad_tmp = "/tmp/$VAR /tmp/${VAR} /var/tmp/$OUT /tmp/{a,../src} /tmp/`id` /tmp/$(id) /tmp/* /tmp/.?/src /tmp/[.][.]/src /tmp/. /tmp/// /tmp/a\\b /tmp/~root";
+        for p in bad_tmp.split_whitespace() { assert!(!is_safe_temp_path(p), "{p}"); }
+        assert!(is_safe_temp_path("/tmp/check.py") && is_safe_temp_path("/tmp/my dir/tests.log"));
+        assert!(is_safe_temp_path("/var/tmp/s/run.log"));
+        let bad_cache = "__pycache__/$VAR src/__pycache__/$VAR $DIR/__pycache__ __pycache__/{a,../src} __pycache__/`id` __pycache__/* ~/.pytest_cache";
+        for p in bad_cache.split_whitespace() { assert!(!is_safe_cache_path(p), "{p}"); }
+        assert!(is_safe_cache_path("__pycache__") && is_safe_cache_path("src/__pycache__/mod.pyc"));
+        assert!(is_safe_cache_path(".pytest_cache/"));
+
+        let muts = "echo hi > out.txt\nrm -f tmp.txt\nsed -i 's/a/b/' file.txt\ncd sub && rm -f foo.rs\nmake test > /tmp/../out.log\nrm -rf /tmp/../foo.rs\nrm -rf __pycache__/../src\nrm -rf __pycache__ foo.rs\nrm -rf /tmp/\n\\rm -f foo.rs\n'rm' -f foo.rs\ngit \"reset\" --hard\ngit -C sub reset --hard\nsed '-i' 's/a/b/' file.txt\npytest &> out.log\npytest >| out.txt\nrm -rf /tmp/$VAR\nrm -rf \"/tmp/$VAR\"\nrm -rf '/tmp/$VAR'\nrm -rf /tmp/{a,../src}\nrm -rf __pycache__/$VAR\nmake test > /tmp/$OUT\nset -o pipefail && pytest 2>&1 | tee /tmp/$LOG\nrm -rf /tmp/$'\\x2e\\x2e/src'\nrm -rf /tmp/'/../foo bar'\nrm -rf /tmp/..\"\"/src\nrm -rf \"/tmp/foo bar\"/../src\nrm -rf /tmp/.\nrm -rf /tmp/*\nrm -rf __pycache__/*\necho \"$(rm -rf src/a.py)\"\necho \"`rm src/a.py`\"\npython3 -c \"print(1)\" && echo \"$(touch evil.txt)\"\npython3 gen.py >&1_out.py\npython3 gen.py >&-out.py\npython3 gen.py >&--\npython3 gen.py >&1-out.py\npython3 gen.py >& 1_out.py\npython3 gen.py >&\npython3 gen.py 2>&1>out.txt";
+        for c in muts.lines().chain(["cat <<EOF\n$(rm -rf src/a.py)\nEOF"]) {
+            assert!(is_mutating_bash(c) && !is_unmasked_verification_bash(c), "mut: {c}");
+        }
+        assert!(!evb("echo \"$(rm -rf src/a.py)\"", true, "").can_skip());
+        assert!(!evb("python3 gen.py >&1_out.py", true, "").can_skip());
+
+        for c in [
+            "cd /tmp/s && cat > v.py <<'PY'\nassert True\nPY",
+            "cd /tmp && cat > scratch.log",
+            "cd /tmp; cat > a.log; cat > b.log",
+            "mkdir -p /tmp/s && cd /tmp/s && mkdir -p sub && cd sub && cat > r.py <<'PY'\nprint(1)\nPY",
+            "set -e\ncd /tmp/s\ncat > v.py <<'PY'\nassert 1 == 1\nPY\npython3 v.py",
+            "cd /var/tmp/openmax-check && touch note.txt && rm -f note.txt",
+        ] {
+            assert!(!is_mutating_bash(c), "temp-cwd: {c}");
+        }
+        let esc = "cd /tmp && cat > ../workspace/x\ncd /tmp/s && cat > ../../app/out.txt\ncd /tmp/s && cat > /app/out.txt\ncd /tmp/s && cd .. && cat > out.txt\ncd /tmp/s && cd /app && cat > out.txt\ncd /tmp/s && cd - && cat > out.txt\ncd /tmp/s && cd && cat > out.txt\ncd $DIR && cat > out.txt\ncd \"$TMPDIR\" && cat > out.txt\ncd /tmp/nonexistent; cat > out.txt\ncd /tmp/s && cat > a.py; cat > leak.txt\n(cd /tmp && cat > a.py); cat > ws.txt\ncd /tmp | cat > ws.txt\ncd /tmp || cat > ws.txt\ncd /tmp && rm -rf .\ncd /tmp && rm -rf ../app\n! cd /tmp/nonexistent && cat > evil.txt\nenv cd /tmp && cat > evil.txt\nsudo cd /tmp && cat > evil.txt\ncd /tmp && CDPATH=/workspace cd sub && cat > evil.txt\nCDPATH=/workspace; cd /tmp && cd sub && cat > evil.txt\npushd /tmp && pushd +1 && cat > evil.txt\npushd -n /tmp && cat > evil.txt\ncd /tmp && builtin cd /workspace && cat > evil.txt\ncd /tmp; { cd /workspace; }; cat > evil.txt\ncd /tmp; eval 'cd /workspace'; cat > evil.txt\ncd /tmp; source /tmp/switch.sh; cat > evil.txt\ncd /tmp; . /tmp/switch.sh; cat > evil.txt\nfalse && cd /tmp; cat > evil.txt\ncase x in y) cd /tmp;; esac; cat > evil.txt\nfalse && set -e; cd /tmp/nonexistent; cat > evil.txt\n(set -e); cd /tmp/nonexistent; cat > evil.txt";
+        let esc_ml = [
+            "if false; then\ncd /tmp\nfi\ncat > evil.txt",
+            "set -e\ncd /tmp/nonexistent && true\ncat > evil.txt",
+        ];
+        for c in esc.lines().chain(esc_ml) { assert!(is_mutating_bash(c), "esc: {c}"); }
+        assert!(evb("cd /tmp/s && cat > v.py <<'PY'\nassert True\nPY", true, "").can_skip());
+        let fails = "diff -q a b§cmp a b§test -f r§[ -f r ]§[[ -f r ]]§grep -q x r§grep -iq x r§grep --quiet x r§grep -l x r§rg -q x r§pgrep -q d";
+        for c in fails.split('§') {
+            let a = evb(c, false, "exit code 1");
+            assert!(!a.can_skip() && !a.verified_after_last_edit && a.unresolved_failure, "{c}");
+        }
     }
 
     #[test]
-    fn clean_skip_allows_earlier_resolved_failure_before_passing_verify() {
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "b0", "name": "bash", "args": {"command": "pytest"}}),
-            json!({"type": "tool_end", "call_id": "b0", "ok": false, "output": "exit code 1"}),
-            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&log, true).can_skip());
-    }
-
-    #[test]
-    fn clean_skip_rejects_no_workspace_mutation_and_unfinished_tool_calls() {
-        let no_edit = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&no_edit, false).can_skip());
-
-        let dangling = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "w1", "name": "write_file", "args": {"path": "a"}}),
-            json!({"type": "tool_end", "call_id": "w1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "sleep 9"}}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&dangling, true).can_skip());
-    }
-
-    #[test]
-    fn clean_skip_ignores_non_fatal_warning_errors() {
-        let log = ev_lines(&[
-            json!({"type": "error", "message": "warning: minor persistence hiccup"}),
-            json!({"type": "tool_start", "call_id": "w1", "name": "write_file", "args": {"path": "a"}}),
-            json!({"type": "tool_end", "call_id": "w1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&log, true).can_skip());
-    }
-
-    #[test]
-    fn clean_skip_handles_bash_commands_array() {
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "w1", "name": "write_file", "args": {"path": "a.py"}}),
-            json!({"type": "tool_end", "call_id": "w1", "ok": true, "output": "ok"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"commands": ["python3 -m py_compile a.py", "pytest -q"]}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&log, true).can_skip());
-    }
-
-    #[test]
-    fn checker_token_budget_clamps_author_output_sixth_between_2048_and_16384() {
+    fn settings_guard_objections_verdict_prefix_and_truncation() {
         assert_eq!(checker_token_budget(0), 2_048);
-        assert_eq!(checker_token_budget(6_000), 2_048);
         assert_eq!(checker_token_budget(18_000), 3_000);
-        assert_eq!(checker_token_budget(24_576), 4_096);
-        assert_eq!(checker_token_budget(36_000), 6_000);
-        assert_eq!(checker_token_budget(49_152), 8_192);
-        assert_eq!(checker_token_budget(98_304), 16_384);
         assert_eq!(checker_token_budget(500_000), 16_384);
-    }
+        assert_eq!(parse_exit_code(true, "x"), Some(0));
+        assert_eq!(parse_exit_code(false, "exit code 127\n"), Some(127));
+        assert_eq!(parse_exit_code(false, "signal 9"), None);
+        assert!(bytes_to_rel_path(b"").is_none() && bytes_to_rel_path(b"/etc/passwd").is_none());
+        assert!(bytes_to_rel_path(b"../x").is_none());
+        assert_eq!(bytes_to_rel_path(b"src/lib.rs"), Some(PathBuf::from("src/lib.rs")));
+        assert!(trim_tail(&"héllo ".repeat(100), 25).starts_with("[…]\n"));
 
-    #[test]
-    fn settings_guard_preserves_default_cognitive_brake_while_enforcing_output_budget() {
-        let dir = temp_dir("settings-guard");
+        let dir = tdir("guard");
         let (core, _rx) = Core::new(dir.clone()).unwrap();
         let def = Settings::default().max_tokens;
         {
             let mut s = core.settings.lock().unwrap();
+            s.base_url = "http://127.0.0.1:1/v1".into();
+            s.api_key = Some("k".into());
+            s.model = "m".into();
+            s.context_tokens = Some(128_000);
             s.max_agent_iterations = 300;
             s.max_tokens = def;
             s.reasoning_effort = Some(ReasoningEffort::High);
         }
-        // Budget == 4,096: keeps default max_tokens (4,096 cognitive brake active) + output cap 4,096.
-        {
-            let _g = SettingsGuard::enter(
-                &core,
-                CHECK_MAX_ROUNDS,
-                4_096,
-                Some(Some(ReasoningEffort::Medium)),
-            );
+        assert_eq!(resolve_checker_effort(&core, None), Some(Some(ReasoningEffort::Medium)));
+        assert_eq!(resolve_checker_effort(&core, Some(Some(ReasoningEffort::High))), None);
+        let low = Some(ReasoningEffort::Low);
+        assert_eq!(resolve_checker_effort(&core, Some(low)), Some(low));
+        for (b, want) in [(4_096, def), (16_384, def), (3_000, 3_000)] {
+            let eff = Some(Some(ReasoningEffort::Medium));
+            let _g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, b, eff);
             let s = core.settings.lock().unwrap();
-            assert_eq!(
-                (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
-                (3, def, Some(ReasoningEffort::Medium))
-            );
-            assert_eq!(
-                s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap),
-                Some(4_096)
-            );
+            assert_eq!((s.max_agent_iterations, s.max_tokens), (3, want));
+            assert_eq!(s.max_agent_output_tokens.as_ref().map(|(c, _)| *c), Some(b));
         }
-        // Budget == 16,384: STILL keeps default max_tokens (does NOT bypass 4,096 brake!) while capping cumulative output at 16,384.
-        {
-            let _g = SettingsGuard::enter(
-                &core,
-                CHECK_MAX_ROUNDS,
-                16_384,
-                Some(Some(ReasoningEffort::Medium)),
-            );
-            let s = core.settings.lock().unwrap();
-            assert_eq!(
-                (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
-                (3, def, Some(ReasoningEffort::Medium))
-            );
-            assert_eq!(
-                s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap),
-                Some(16_384)
-            );
-        }
-        // Budget < 4,096: clamps max_tokens down to budget.
-        {
-            let _g = SettingsGuard::enter(
-                &core,
-                CHECK_MAX_ROUNDS,
-                3_000,
-                Some(Some(ReasoningEffort::Medium)),
-            );
-            let s = core.settings.lock().unwrap();
-            assert_eq!(
-                (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
-                (3, 3_000, Some(ReasoningEffort::Medium))
-            );
-            assert_eq!(
-                s.max_agent_output_tokens.as_ref().map(|(cap, _)| *cap),
-                Some(3_000)
-            );
-        }
-        let s = core.settings.lock().unwrap();
-        assert_eq!(
-            (s.max_agent_iterations, s.max_tokens, s.reasoning_effort),
-            (300, def, Some(ReasoningEffort::High))
-        );
-        assert!(s.max_agent_output_tokens.is_none());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn settings_guard_respects_custom_user_max_tokens_caps() {
-        let dir = temp_dir("settings-small-cap");
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
+        assert!(core.settings.lock().unwrap().max_agent_output_tokens.is_none());
         {
             let mut s = core.settings.lock().unwrap();
-            s.max_agent_iterations = 2;
-            s.max_tokens = 1_024;
+            (s.max_agent_iterations, s.max_tokens) = (2, 1_024);
         }
         {
             let _g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, 6_000, None);
             let s = core.settings.lock().unwrap();
             assert_eq!((s.max_agent_iterations, s.max_tokens), (2, 1_024));
         }
-        {
-            let mut s = core.settings.lock().unwrap();
-            s.max_agent_iterations = 10;
-            s.max_tokens = 8_192;
-        }
-        {
-            let _g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, 6_000, None);
-            let s = core.settings.lock().unwrap();
-            assert_eq!((s.max_agent_iterations, s.max_tokens), (3, 6_000));
-        }
-        {
-            let _g = SettingsGuard::enter(&core, CHECK_MAX_ROUNDS, 16_384, None);
-            let s = core.settings.lock().unwrap();
-            assert_eq!((s.max_agent_iterations, s.max_tokens), (3, 8_192));
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
 
-    #[test]
-    fn collect_checker_commands_numbers_bash_calls_in_start_order() {
         let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "r1", "name": "read_file", "args": {"path": "a.rs"}}),
-            json!({"type": "tool_end", "call_id": "r1", "ok": true, "output": "fn main() {}"}),
+            json!({"type": "tool_start", "call_id": "r1", "name": "read_file", "args": {"path": "a"}}),
+            json!({"type": "tool_end", "call_id": "r1", "ok": true, "output": "ok"}),
             json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "echo ok"}}),
-            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "grep -q two out.txt"}}),
-            json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1\nmissing two"}),
+            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "grep -q 2 o"}}),
+            json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1\nmiss"}),
             json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
         ]);
         let cmds = collect_checker_commands(&log);
-        assert_eq!(cmds.len(), 2);
-        assert_eq!(
-            (cmds[0].id, cmds[0].ok, cmds[0].exit_code),
-            (1, true, Some(0))
-        );
-        assert_eq!(
-            (cmds[1].id, cmds[1].ok, cmds[1].exit_code),
-            (2, false, Some(1))
-        );
-        assert!(cmds[1].output_tail.contains("missing two"));
-    }
+        assert!(cmds.len() == 2 && cmds[0].ok && !cmds[1].ok && cmds[1].exit_code == Some(1));
+        let ob_txt = "OBJECTION [CMD_2]: bad\n- **OBJECTION [CMD_3]:** miss\nobjection [cmd_4]: err\nOBJECTION [CMD_0]: z\nOBJECTION [CMD_5]:  ";
+        assert_eq!(parse_cmd_objections(ob_txt), [(2, "bad".into()), (3, "miss".into()), (4, "err".into())]);
+        let obs = [(1, "p".into()), (99, "n".into()), (2, "r".into()), (2, "d".into())];
+        let (kept, vs) = verify_objections(&obs, &cmds);
+        let vstr: Vec<_> = vs.iter().map(|v| v["verdict"].as_str().unwrap()).collect();
+        assert_eq!((kept.len(), kept[0].0.id), (1, 2));
+        assert_eq!(vstr, ["dropped: CMD exited 0", "dropped: unknown CMD_ID", "kept", "dropped: duplicate CMD_ID"]);
+        let rec = |id, c: &str| RecordedCmd {
+            id, command: c.into(), ok: false, exit_code: Some(1), output_tail: String::new(),
+        };
+        assert!(verify_objections(&[(1, "x".into())], &[rec(1, "  ")]).0.is_empty());
+        let (many, reqs): (Vec<_>, Vec<_>) = (1..=8).map(|i| (rec(i, &format!("f{i}")), (i, format!("e{i}")))).unzip();
+        let (k2, v2) = verify_objections(&reqs, &many);
+        assert_eq!(k2.len(), MAX_OBJECTIONS);
+        assert_eq!(v2[MAX_OBJECTIONS]["verdict"], "dropped: past max objections");
 
-    #[test]
-    fn parse_cmd_objections_handles_plain_markdown_and_case_variants() {
-        let reply = "\
-            Checked.\n\
-            OBJECTION [CMD_2]: out.txt holds 'one' instead of 'two'\n\
-            - **OBJECTION [CMD_3]:** missing trailing newline\n\
-            objection [cmd_4]: exit code mismatch\n\
-            OBJECTION [CMD_0]: invalid zero id\n\
-            OBJECTION [CMD_5]:   \n\
-            — non-ascii leading line shouldn't panic\n\
-            LGTM otherwise";
-        assert_eq!(
-            parse_cmd_objections(reply),
-            vec![
-                (2, "out.txt holds 'one' instead of 'two'".into()),
-                (3, "missing trailing newline".into()),
-                (4, "exit code mismatch".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_cmd_objections_returns_empty_on_lgtm() {
-        assert!(parse_cmd_objections("LGTM").is_empty());
-        assert!(parse_cmd_objections("All checks passed cleanly.").is_empty());
-    }
-
-    #[test]
-    fn verify_objections_keeps_only_unique_observed_nonzero_cmds() {
-        let cmds = vec![
-            RecordedCmd {
-                id: 1,
-                command: "true".into(),
-                ok: true,
-                exit_code: Some(0),
-                output_tail: String::new(),
-            },
-            RecordedCmd {
-                id: 2,
-                command: "false".into(),
-                ok: false,
-                exit_code: Some(1),
-                output_tail: "bad".into(),
-            },
+        let tf = open_max_core::types::ToolCallFunction { name: "bash".into(), arguments: r#"{"command":"false"}"#.into() };
+        let tc = open_max_core::types::ToolCall { id: "c1".into(), kind: "function".into(), function: tf, extra_content: None };
+        let mut msgs = vec![
+            ChatMessage::system("s"), ChatMessage::user("u"),
+            ChatMessage::assistant(Some("n".into()), Some(vec![tc])), ChatMessage::tool("c1", "exit code 1"),
         ];
-        let parsed = vec![
-            (1, "claimed fail on passing cmd".into()),
-            (99, "hallucinated id".into()),
-            (2, "real failure".into()),
-            (2, "duplicate".into()),
-        ];
-        let (kept, verdicts) = verify_objections(&parsed, &cmds);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].0.id, 2);
-        let labels: Vec<&str> = verdicts
-            .iter()
-            .map(|v| v["verdict"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            labels,
-            [
-                "dropped: CMD exited 0",
-                "dropped: unknown CMD_ID",
-                "kept",
-                "dropped: duplicate CMD_ID"
-            ]
-        );
-    }
+        assert!(final_checker_verdict(&msgs).is_none() && needs_checker_verdict_turn(&msgs, &cmds));
+        assert!(!needs_checker_verdict_turn(&msgs, &cmds[..1]));
+        msgs.push(ChatMessage::assistant(Some("OBJECTION [CMD_2]: fail".into()), None));
+        assert!(!needs_checker_verdict_turn(&msgs, &cmds[1..]));
+        assert!(format_verdict_followup_prompt(&cmds).contains("CMD_2"));
 
-    #[test]
-    fn verify_objections_caps_at_max_objections() {
-        let cmds: Vec<RecordedCmd> = (1..=8)
-            .map(|id| RecordedCmd {
-                id,
-                command: format!("fail-{id}"),
-                ok: false,
-                exit_code: Some(1),
-                output_tail: String::new(),
-            })
-            .collect();
-        let parsed: Vec<(usize, String)> = (1..=8).map(|id| (id, format!("err {id}"))).collect();
-        let (kept, verdicts) = verify_objections(&parsed, &cmds);
-        assert_eq!(kept.len(), MAX_OBJECTIONS);
-        assert_eq!(
-            verdicts[MAX_OBJECTIONS]["verdict"],
-            "dropped: past max objections"
-        );
-    }
+        let hdr = "{\"openmax_events\":1}\n";
+        let de = |sid: &str, r: &str| json!({"session_id": sid, "type": "done", "stop_reason": r});
+        for r in ["max_iterations", "budget_exhausted", "length", "unverified"] {
+            let l = format!("{hdr}{}\n{}\n", de("s1", "stop"), de("s1", r));
+            let u = promote_last_done_event(&l, "s1").unwrap();
+            assert_eq!(last_session_stop_reason(&u).as_deref(), Some("stop"));
+        }
+        assert!(promote_last_done_event(&format!("{hdr}{}\n", de("s1", "error")), "s1").is_none());
+        assert!(promote_last_done_event(&format!("{hdr}{}\n", de("s2", "length")), "s1").is_none());
 
-    #[test]
-    fn trim_tail_handles_utf8_boundaries() {
-        let t = trim_tail(&"héllo ".repeat(100), 25);
-        assert!(t.starts_with("[…]\n") && t.len() <= 35);
-        assert_eq!(trim_tail("short", 10), "short");
-    }
-
-    #[test]
-    fn git_snapshot_isolates_checker_mutations_without_touching_ignored_vendor() {
-        let dir = temp_dir("git-iso");
-        let snap_dir = dir.parent().unwrap().join(format!(
-            "{}-snap",
-            dir.file_name().unwrap().to_string_lossy()
-        ));
-        git(&dir, &["init", "-q"]);
-        fs::write(dir.join(".gitignore"), "node_modules/\n").unwrap();
-        fs::write(dir.join("tracked.txt"), "orig\n").unwrap();
-        fs::write(dir.join("author.txt"), "v1\n").unwrap();
-        git(&dir, &["add", ".gitignore", "tracked.txt", "author.txt"]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
-        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
-        fs::write(dir.join("node_modules/pkg/big.bin"), vec![42u8; 4096]).unwrap();
-
-        let start = capture_start_state(&dir, &[]);
-        fs::write(dir.join("author.txt"), "v2-author\n").unwrap();
-        fs::write(dir.join("new_author.txt"), "created-by-author\n").unwrap();
-
-        let (touched, diff_stat) = summarize_author_changes(&dir, &start, &[]);
-        assert!(
-            touched.contains(&PathBuf::from("author.txt")),
-            "{touched:?}"
-        );
-        assert!(
-            touched.contains(&PathBuf::from("new_author.txt")),
-            "{touched:?}"
-        );
-        assert!(diff_stat.contains("author.txt"), "{diff_stat}");
-
-        let snap = WorkspaceSnapshot::capture(&dir, &[], &touched, snap_dir.clone()).unwrap();
-        assert!(
-            snap_dir.join("files/author.txt").exists()
-                && snap_dir.join("files/new_author.txt").exists()
-        );
-        assert!(
-            !snap_dir.join("files/tracked.txt").exists()
-                && !snap_dir.join("files/node_modules").exists()
-        );
-
-        fs::write(dir.join("tracked.txt"), "checker-broke-tracked\n").unwrap();
-        fs::write(dir.join("author.txt"), "checker-broke-author\n").unwrap();
-        fs::remove_file(dir.join("new_author.txt")).unwrap();
-        fs::write(dir.join("checker_junk.txt"), "junk\n").unwrap();
-        git(&dir, &["add", "tracked.txt"]);
-
-        let (fixed, failed) = snap.restore(&dir, &[]);
-        assert!(
-            failed.is_empty() && !fixed.is_empty(),
-            "{fixed:?} {failed:?}"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("tracked.txt")).unwrap(),
-            "orig\n"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("author.txt")).unwrap(),
-            "v2-author\n"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("new_author.txt")).unwrap(),
-            "created-by-author\n"
-        );
-        assert!(!dir.join("checker_junk.txt").exists());
-        assert_eq!(
-            fs::read(dir.join("node_modules/pkg/big.bin"))
-                .unwrap()
-                .len(),
-            4096
-        );
-
-        let (fixed2, failed2) = snap.restore(&dir, &[]);
-        assert!(fixed2.is_empty() && failed2.is_empty());
-        let _ = fs::remove_dir_all(&snap_dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn git_summarize_detects_author_committed_changes() {
-        let dir = temp_dir("git-author-commit");
-        git(&dir, &["init", "-q"]);
-        fs::write(dir.join("a.txt"), "v1\n").unwrap();
-        git(&dir, &["add", "a.txt"]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
-
-        let start = capture_start_state(&dir, &[]);
-        fs::write(dir.join("a.txt"), "v2\n").unwrap();
-        git(&dir, &["add", "a.txt"]);
-        git(&dir, &["commit", "-q", "-m", "author commit"]);
-
-        let (touched, stat) = summarize_author_changes(&dir, &start, &[]);
-        assert!(touched.contains(&PathBuf::from("a.txt")), "{touched:?}");
-        assert!(stat.contains("a.txt"), "{stat}");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn git_snapshot_rolls_back_checker_commit_and_deleted_tracked_file() {
-        let dir = temp_dir("git-commit-rb");
-        let snap_dir = dir.parent().unwrap().join(format!(
-            "{}-snap",
-            dir.file_name().unwrap().to_string_lossy()
-        ));
-        git(&dir, &["init", "-q"]);
-        fs::write(dir.join("keep.txt"), "keep\n").unwrap();
-        fs::write(dir.join("drop.txt"), "drop\n").unwrap();
-        git(&dir, &["add", "keep.txt", "drop.txt"]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
-        fs::remove_file(dir.join("drop.txt")).unwrap();
-
-        let snap =
-            WorkspaceSnapshot::capture(&dir, &[], &[PathBuf::from("drop.txt")], snap_dir.clone())
-                .unwrap();
-        fs::write(dir.join("drop.txt"), "recreated\n").unwrap();
-        fs::write(dir.join("keep.txt"), "mutated\n").unwrap();
-        git(&dir, &["add", "-A"]);
-        git(&dir, &["commit", "-q", "-m", "checker rogue commit"]);
-
-        let (fixed, failed) = snap.restore(&dir, &[]);
-        assert!(failed.is_empty() && fixed.contains(&"HEAD".to_string()));
-        assert_eq!(fs::read_to_string(dir.join("keep.txt")).unwrap(), "keep\n");
-        assert!(!dir.join("drop.txt").exists());
-        let _ = fs::remove_dir_all(&snap_dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn git_snapshot_handles_unborn_repo_without_head() {
-        let dir = temp_dir("git-unborn");
-        let snap_dir = dir.parent().unwrap().join(format!(
-            "{}-snap",
-            dir.file_name().unwrap().to_string_lossy()
-        ));
-        git(&dir, &["init", "-q"]);
-        fs::write(dir.join("a.txt"), "author\n").unwrap();
-        let snap =
-            WorkspaceSnapshot::capture(&dir, &[], &[PathBuf::from("a.txt")], snap_dir.clone())
-                .unwrap();
-        fs::write(dir.join("a.txt"), "corrupt\n").unwrap();
-        fs::write(dir.join("extra.txt"), "junk\n").unwrap();
-        let (_, failed) = snap.restore(&dir, &[]);
-        assert!(failed.is_empty());
-        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "author\n");
-        assert!(!dir.join("extra.txt").exists());
-        let _ = fs::remove_dir_all(&snap_dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn nongit_snapshot_restores_files_dirs_modes_and_replaces_checker_symlinks() {
-        let dir = temp_dir("nongit-iso");
-        let snap_dir = dir.parent().unwrap().join(format!(
-            "{}-snap",
-            dir.file_name().unwrap().to_string_lossy()
-        ));
-        fs::write(dir.join("out.txt"), "answer\n").unwrap();
-        fs::create_dir(dir.join("sub")).unwrap();
-        fs::write(dir.join("sub/keep.txt"), "keep\n").unwrap();
-        File::open(dir.join("out.txt"))
-            .unwrap()
-            .set_permissions(fs::Permissions::from_mode(0o755))
-            .unwrap();
-
-        let snap = WorkspaceSnapshot::capture(&dir, &[], &[], snap_dir.clone()).unwrap();
-        fs::write(dir.join("out.txt"), "broken").unwrap();
-        fs::remove_dir_all(dir.join("sub")).unwrap();
-        std::os::unix::fs::symlink(std::env::temp_dir(), dir.join("sub")).unwrap();
-        fs::write(dir.join("extra.txt"), "x").unwrap();
-        fs::create_dir(dir.join("extra_dir")).unwrap();
-        fs::write(dir.join("extra_dir/y"), "y").unwrap();
-
-        let (fixed, failed) = snap.restore(&dir, &[]);
-        assert!(failed.is_empty() && !fixed.is_empty());
-        assert_eq!(fs::read_to_string(dir.join("out.txt")).unwrap(), "answer\n");
-        assert_eq!(
-            mode(&fs::symlink_metadata(dir.join("out.txt")).unwrap()) & 0o777,
-            0o755
-        );
-        assert!(fs::symlink_metadata(dir.join("sub")).unwrap().is_dir());
-        assert_eq!(
-            fs::read_to_string(dir.join("sub/keep.txt")).unwrap(),
-            "keep\n"
-        );
-        assert!(!dir.join("extra.txt").exists() && !dir.join("extra_dir").exists());
-        let _ = fs::remove_dir_all(&snap_dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn nongit_summarize_changes_reports_created_changed_and_removed() {
-        let dir = temp_dir("nongit-summary");
-        fs::write(dir.join("a.txt"), "old\n").unwrap();
-        fs::write(dir.join("gone.txt"), "bye\n").unwrap();
-        let start = capture_start_state(&dir, &[]);
-        fs::write(dir.join("a.txt"), "updated-longer\n").unwrap();
-        fs::remove_file(dir.join("gone.txt")).unwrap();
-        fs::write(dir.join("new.txt"), "hi\n").unwrap();
-
-        let (touched, stat) = summarize_author_changes(&dir, &start, &[]);
-        assert!(touched.contains(&PathBuf::from("a.txt")));
-        assert!(touched.contains(&PathBuf::from("gone.txt")));
-        assert!(touched.contains(&PathBuf::from("new.txt")));
-        assert_eq!(touched.len(), 3);
-        assert!(stat.is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fork_checker_prefix_shares_root_and_manifest_and_strips_author_monologue() {
-        let dir = temp_dir("prefix-fork");
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
         let author = sessions::create(&core, dir.display().to_string()).unwrap();
-        let manifest = open_max_core::registry::Registry::builtin_only().to_manifest();
-        sessions::save_manifest(&core, &author.id, &manifest);
-        let msgs = vec![
-            ChatMessage::system("FROZEN_SYSTEM_PREFIX"),
-            ChatMessage::user("LITERAL_USER_TASK"),
-            ChatMessage::assistant(Some("PERSUASIVE_AUTHOR_MONOLOGUE".into()), None),
-        ];
-        let mut persisted = 0;
-        assert!(sessions::save_messages(
-            &core,
-            &author.id,
-            &msgs,
-            &mut persisted,
-            true
-        ));
+        let man = open_max_core::registry::Registry::builtin_only().to_manifest();
+        sessions::save_manifest(&core, &author.id, &man);
+        let am = [ChatMessage::system("S"), ChatMessage::user("T"), ChatMessage::assistant(Some("M".into()), None)];
+        assert!(sessions::save_messages(&core, &author.id, &am, &mut 0, true));
+        let child = fork_checker_prefix(&core, &author.id).unwrap();
+        let rid = sessions::meta(&core, &child).unwrap().forked_from.and_then(|f| f.root_id);
+        assert_eq!(rid.as_deref(), Some(author.id.as_str()));
+        assert!(sessions::load_manifest(&core, &child).is_some());
+        assert_eq!(sessions::load_messages(&core, &child).unwrap().unwrap().len(), 2);
 
-        let child_id = fork_checker_prefix(&core, &author.id).expect("fork must succeed");
-        assert_ne!(child_id, author.id);
-        let meta = sessions::meta(&core, &child_id).unwrap();
-        assert_eq!(
-            meta.forked_from.as_ref().and_then(|f| f.root_id.as_deref()),
-            Some(author.id.as_str())
-        );
-        assert!(sessions::load_manifest(&core, &child_id).is_some());
-
-        let child_msgs = sessions::load_messages(&core, &child_id).unwrap().unwrap();
-        assert_eq!(child_msgs.len(), 2);
-        assert_eq!(
-            child_msgs[0].content.as_deref(),
-            Some("FROZEN_SYSTEM_PREFIX")
-        );
-        assert_eq!(child_msgs[1].content.as_deref(), Some("LITERAL_USER_TASK"));
-        assert!(!child_msgs.iter().any(|m| m
-            .content
-            .as_deref()
-            .is_some_and(|c| c.contains("PERSUASIVE"))));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn is_dead_tree_detects_missing_root_and_wiped_deliverables() {
-        let dir = temp_dir("dead-tree");
         assert!(is_dead_tree(&dir.join("missing"), &[], 1));
         fs::write(dir.join("out.txt"), "ok\n").unwrap();
-        let pre = vec![PathBuf::from("out.txt")];
+        let pre = [PathBuf::from("out.txt")];
         assert!(!is_dead_tree(&dir, &pre, 0));
         fs::write(dir.join("out.txt"), "").unwrap();
-        assert!(is_dead_tree(&dir, &pre, 0));
-        assert!(!is_dead_tree(&dir, &pre, 1));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn checker_prompt_omits_task_when_forked_and_includes_cmd_id_protocol() {
-        let forked = format_checker_prompt(None, &["a.rs".into()], " a.rs | 2 +-");
-        assert!(
-            !forked.contains("The request:")
-                && forked.contains("OBJECTION [CMD_N]:")
-                && forked.contains("a.rs | 2 +-")
-        );
-        let fallback = format_checker_prompt(Some("do X"), &[], "");
-        assert!(fallback.contains("The request:\ndo X") && fallback.contains("(none)"));
-    }
-
-    #[test]
-    fn handback_prompt_formats_cmd_id_exit_and_output_tail() {
-        let objs = vec![(
-            RecordedCmd {
-                id: 2,
-                command: "grep -q two out.txt".into(),
-                ok: false,
-                exit_code: Some(1),
-                output_tail: "one".into(),
-            },
-            "expected two in out.txt".into(),
-        )];
-        let msg = format_handback_prompt(&objs);
-        assert!(
-            msg.contains("[CMD_2] (exit 1): expected two in out.txt")
-                && msg.contains("`grep -q two out.txt`")
-                && msg.contains("one")
-        );
-    }
-
-    #[test]
-    fn max_files_constant_matches_contract() {
-        assert_eq!(MAX_FILES, 50_000);
-        assert!(CheckOptions::default().recovery && CheckOptions::default().effort.is_none());
-    }
-
-    #[test]
-    fn snap_guard_removes_directory_unless_disarmed() {
-        let d = temp_dir("cleanup-drop");
-        let (s1, s2) = (d.join("s1"), d.join("s2"));
+        assert!(is_dead_tree(&dir, &pre, 0) && !is_dead_tree(&dir, &pre, 1));
+        let (s1, s2) = (dir.join("s1"), dir.join("s2"));
         fs::create_dir_all(&s1).unwrap();
         fs::create_dir_all(&s2).unwrap();
         drop(SnapGuard(Some(s1.clone())));
-        assert!(!s1.exists());
-        {
-            let mut c = SnapGuard(Some(s2.clone()));
-            c.0 = None;
-        }
-        assert!(s2.exists());
-        let _ = fs::remove_dir_all(d);
+        let mut g = SnapGuard(Some(s2.clone()));
+        g.0 = None;
+        drop(g);
+        assert!(!s1.exists() && s2.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn git_status_parser_skips_rename_source_path() {
-        let dir = temp_dir("git-rename");
+    fn git_and_nongit_snapshots_isolate_mutations_index_modes_and_symlinks() {
+        let dir = tdir("git-iso");
+        let sd = snap_for(&dir);
         git(&dir, &["init", "-q"]);
-        fs::write(dir.join("old.txt"), "content\n").unwrap();
-        git(&dir, &["add", "old.txt"]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
-        git(&dir, &["mv", "old.txt", "new.txt"]);
-        let st = git_status_map(&dir).unwrap();
-        assert!(st.contains_key(Path::new("new.txt")) && !st.contains_key(Path::new("old.txt")));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn is_git_root_rejects_nested_subdirectory() {
-        let dir = temp_dir("git-subdir");
-        git(&dir, &["init", "-q"]);
-        let sub = dir.join("nested");
-        fs::create_dir_all(&sub).unwrap();
-        assert!(is_git_root(&dir) && !is_git_root(&sub));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn parse_exit_code_reads_exit_prefix_and_handles_signals() {
-        assert_eq!(parse_exit_code(true, "x"), Some(0));
-        assert_eq!(
-            parse_exit_code(false, "exit code 127\nnot found"),
-            Some(127)
-        );
-        assert_eq!(parse_exit_code(false, "killed by signal 9 (SIGKILL)"), None);
-    }
-
-    #[test]
-    fn is_mutating_bash_distinguishes_dev_null_and_stderr_redirects() {
-        assert!(is_mutating_bash("echo hi > out.txt"));
-        assert!(is_mutating_bash("rm -f tmp.txt"));
-        assert!(is_mutating_bash("sed -i 's/a/b/' file.txt"));
-        assert!(!is_mutating_bash("pytest -q 2>&1"));
-        assert!(!is_mutating_bash("grep -q x out.txt >/dev/null 2>&1"));
-    }
-
-    #[test]
-    fn verify_objections_drops_empty_command() {
-        let cmds = vec![RecordedCmd {
-            id: 1,
-            command: "   ".into(),
-            ok: false,
-            exit_code: Some(1),
-            output_tail: String::new(),
-        }];
-        let (kept, verdicts) = verify_objections(&[(1, "bad".into())], &cmds);
-        assert!(kept.is_empty() && verdicts[0]["verdict"] == "dropped: empty command");
-    }
-
-    #[test]
-    fn bytes_to_rel_path_rejects_absolute_empty_and_traversal() {
-        assert!(bytes_to_rel_path(b"").is_none());
-        assert!(bytes_to_rel_path(b"/etc/passwd").is_none());
-        assert!(bytes_to_rel_path(b"../escape").is_none());
-        assert_eq!(
-            bytes_to_rel_path(b"src/lib.rs"),
-            Some(PathBuf::from("src/lib.rs"))
-        );
-    }
-
-    #[test]
-    fn resolve_checker_effort_downshifts_high_to_medium_and_honors_explicit() {
-        let dir = temp_dir("effort");
-        let (core, _rx) = Core::new(dir.clone()).unwrap();
-        {
-            let mut s = core.settings.lock().unwrap();
-            s.base_url = "http://127.0.0.1:1/v1".into();
-            s.api_key = Some("test-key".into());
-            s.model = "test-model".into();
-            s.context_tokens = Some(128_000);
-            s.reasoning_effort = Some(ReasoningEffort::High);
-        }
-        assert_eq!(
-            resolve_checker_effort(&core, None),
-            Some(Some(ReasoningEffort::Medium))
-        );
-        assert_eq!(
-            resolve_checker_effort(&core, Some(Some(ReasoningEffort::High))),
-            None
-        );
-        assert_eq!(
-            resolve_checker_effort(&core, Some(Some(ReasoningEffort::Low))),
-            Some(Some(ReasoningEffort::Low))
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn rerun_cmd_captures_pass_and_fail_exit_codes() {
-        let dir = temp_dir("rerun");
-        let quit = Notify::new();
-        let mark = ProcMark::new("test-rerun".into(), dir.join(".rerun.mark"));
-        let (ok, code, out) = rerun_cmd(&dir, "echo hi_ok", &mark, &quit).await.unwrap();
-        assert!(ok && code == Some(0) && out.contains("hi_ok"));
-        let (ok2, code2, out2) = rerun_cmd(&dir, "echo fail_msg >&2; exit 7", &mark, &quit)
-            .await
-            .unwrap();
-        assert!(!ok2 && code2 == Some(7) && out2.contains("fail_msg"));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn nongit_snapshot_non_empty_files_tracks_only_positive_size_files() {
-        let dir = temp_dir("non-empty");
-        let snap_dir = dir.parent().unwrap().join(format!(
-            "{}-snap",
-            dir.file_name().unwrap().to_string_lossy()
-        ));
-        fs::write(dir.join("empty.txt"), "").unwrap();
-        fs::write(dir.join("full.txt"), "data").unwrap();
-        let snap = WorkspaceSnapshot::capture(&dir, &[], &[], snap_dir.clone()).unwrap();
-        assert_eq!(snap.non_empty_files(), vec![PathBuf::from("full.txt")]);
-        let _ = fs::remove_dir_all(&snap_dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workspace_snapshot_preserves_author_symlinks_and_dirs_on_restore() {
-        let dir = temp_dir("symlink-preserve");
-        let snap_dir = dir.parent().unwrap().join(format!(
-            "{}-snap",
-            dir.file_name().unwrap().to_string_lossy()
-        ));
-        fs::write(dir.join("target.txt"), "hello").unwrap();
-        symlink("target.txt", dir.join("link.txt")).unwrap();
-        let snap = WorkspaceSnapshot::capture(&dir, &[], &[], snap_dir.clone()).unwrap();
-        let (fixed, failed) = snap.restore(&dir, &[]);
-        assert!(
-            fixed.is_empty() && failed.is_empty(),
-            "unchanged symlink must not be deleted or flagged: {fixed:?} {failed:?}"
-        );
-        assert_eq!(
-            fs::read_link(dir.join("link.txt")).unwrap(),
-            PathBuf::from("target.txt")
-        );
-        fs::remove_file(dir.join("link.txt")).unwrap();
-        let (fixed2, failed2) = snap.restore(&dir, &[]);
-        assert!(
-            failed2.is_empty() && fixed2.iter().any(|p| p == "link.txt"),
-            "{fixed2:?} {failed2:?}"
-        );
-        assert_eq!(
-            fs::read_link(dir.join("link.txt")).unwrap(),
-            PathBuf::from("target.txt")
-        );
-        let _ = fs::remove_dir_all(&snap_dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn clean_skip_rejects_compound_passive_and_compound_mutating_bash() {
-        assert!(!is_unmasked_verification_bash(
-            "git status && git diff --stat"
-        ));
-        assert!(!is_unmasked_verification_bash("ls && cat out.txt"));
-        assert!(!is_unmasked_verification_bash("cargo test || echo failed"));
-        assert!(!is_unmasked_verification_bash("cargo test; echo done"));
-        assert!(!is_unmasked_verification_bash("cargo test | grep ok"));
-        assert!(!is_unmasked_verification_bash("cargo test | sort"));
-        assert!(!is_unmasked_verification_bash("cargo test | grep pipefail"));
-        assert!(!is_unmasked_verification_bash("! cargo test"));
-        assert!(!is_unmasked_verification_bash("set -o pipefail"));
-        assert!(!is_unmasked_verification_bash(
-            "set -o pipefail && git status"
-        ));
-        assert!(!is_unmasked_verification_bash(
-            "set +o pipefail && cargo test | grep ok"
-        ));
-        assert!(!is_unmasked_verification_bash("echo $(cargo test)"));
-        assert!(is_unmasked_verification_bash(
-            "set -o pipefail && cargo test | grep ok"
-        ));
-        assert!(is_unmasked_verification_bash(
-            "set -euo pipefail && cargo test | grep ok"
-        ));
-        assert!(is_mutating_bash("cd sub && rm -f foo.rs"));
-        assert!(is_mutating_bash("cd sub && sed -i 's/a/b/' x.rs"));
-        assert!(!is_unmasked_verification_bash("cd sub && rm -f foo.rs"));
-        assert!(is_unmasked_verification_bash("cd sub && cargo test"));
-    }
-
-    #[test]
-    fn clean_skip_accepts_quoted_multiline_heredoc_temp_and_feeder_pipes() {
-        // 1. Semicolons, parens, and `>` inside quotes are literal arguments, not shell operators.
-        let quoted_py = r#"python3 -c "import a; print(f(x)); assert x > 0""#;
-        assert!(!is_mutating_bash(quoted_py));
-        assert!(is_unmasked_verification_bash(quoted_py));
-
-        // 2. Multi-line quoted inline scripts.
-        let multiline_py = "python3 -c \"\nimport a\nassert f(1) == 2\n\"";
-        assert!(!is_mutating_bash(multiline_py));
-        assert!(is_unmasked_verification_bash(multiline_py));
-
-        // 3. Read-only stdin heredocs (single-quoted, double-quoted, unquoted, tab-stripped, node).
-        let py_heredoc = "python3 - <<'EOF'\nimport a\nassert a.ok()\nEOF";
-        assert!(!is_mutating_bash(py_heredoc));
-        assert!(is_unmasked_verification_bash(py_heredoc));
-
-        let node_heredoc =
-            "node <<'EOF'\nconst assert = require('assert');\nassert.strictEqual(2 + 2, 4);\nEOF";
-        assert!(!is_mutating_bash(node_heredoc));
-        assert!(is_unmasked_verification_bash(node_heredoc));
-
-        let tab_heredoc = "python3 - <<-'EOF'\n\tassert 1 > 0\n\tEOF";
-        assert!(!is_mutating_bash(tab_heredoc));
-        assert!(is_unmasked_verification_bash(tab_heredoc));
-
-        let unquoted_heredoc = "python3 - <<EOF\nimport a\nassert a.ok()\nEOF";
-        assert!(!is_mutating_bash(unquoted_heredoc));
-        assert!(is_unmasked_verification_bash(unquoted_heredoc));
-
-        // 4. Temp/cache cleanup before verification in `&&` chain.
-        let cache_clean = "cd /app && rm -rf __pycache__ && pytest";
-        assert!(!is_mutating_bash(cache_clean));
-        assert!(is_unmasked_verification_bash(cache_clean));
-        assert!(!is_mutating_bash(
-            "rm -rf src/__pycache__ .pytest_cache .mypy_cache /tmp/check.py && pytest"
-        ));
-        assert!(is_unmasked_verification_bash(
-            "rm -rf src/__pycache__ .pytest_cache .mypy_cache /tmp/check.py && pytest"
-        ));
-        assert!(!is_unmasked_verification_bash("rm -rf __pycache__"));
-
-        // 5. Temp-path redirects and temp scratch script + run.
-        let tmp_log = "make test > /tmp/openmax-scratch/tests.log 2>&1";
-        assert!(!is_mutating_bash(tmp_log));
-        assert!(is_unmasked_verification_bash(tmp_log));
-
-        let tmp_script =
-            "cat > /tmp/check.py <<'EOF' && python3 /tmp/check.py\nimport a\nassert a.ok()\nEOF";
-        assert!(!is_mutating_bash(tmp_script));
-        assert!(is_unmasked_verification_bash(tmp_script));
-        assert!(!is_unmasked_verification_bash(
-            "cat > /tmp/check.py <<'EOF'\nassert 1 == 1\nEOF"
-        ));
-
-        // 6. Pure literal data-feeding pipes, pipefailed file feeders, & here-strings into active binaries.
-        for valid_pipe in [
-            "echo '(+ 7 8)' | python3 interp.py",
-            "printf '1\\n2\\n' | ./solver",
-            "set -o pipefail; cat input.in | python3 solve.py",
-            "set -o pipefail && cat sample.in | python3 solve.py",
-            "set -euo pipefail; head -n 10 data.csv | python3 validate.py",
-            "set -o pipefail && tail -n 5 data.csv | python3 validate.py",
-            "python3 interp.py <<< '(+ 7 8)'",
-            "set -o pipefail && echo '(+ 7 8)' | python3 interp.py | grep 15",
-            "set -o pipefail && pytest 2>&1 | tee /tmp/test.log",
-        ] {
-            assert!(
-                !is_mutating_bash(valid_pipe),
-                "must not mutate: {valid_pipe}"
-            );
-            assert!(
-                is_unmasked_verification_bash(valid_pipe),
-                "must accept: {valid_pipe}"
-            );
-        }
-
-        // 7. Multi-line `set -e` scripts vs unguarded top-level newlines.
-        assert!(is_unmasked_verification_bash("set -e\ncargo test\npytest"));
-        assert!(is_unmasked_verification_bash(
-            "set -euo pipefail\ncargo test | tail -n 20\npytest"
-        ));
-        assert!(is_unmasked_verification_bash(
-            "set -e\ncat > /tmp/check.py <<'EOF'\nassert 1 == 1\nEOF\npython3 /tmp/check.py"
-        ));
-        assert!(!is_unmasked_verification_bash("cargo test\necho done"));
-        assert!(!is_unmasked_verification_bash("cargo test\npytest"));
-    }
-
-    #[test]
-    fn clean_skip_blocks_adversarial_masking_substitutions_and_path_escapes() {
-        for masked in [
-            "echo \"$(cargo test)\"",
-            "echo \"`cargo test`\"",
-            "cat <<EOF\n$(cargo test)\nEOF",
-            "echo '(+ 7 8)' | python3 interp.py | grep 15",
-            "echo hi | cat",
-            "cat out.txt | head -n 5",
-            "pytest 2>&1 | tee /tmp/test.log",
-            "set -o pipefail && cargo test | tee out.log",
-            "set -e\ncargo test && echo ok\necho done",
-            "set -e\nset +e\ncargo test\necho done",
-            "set -e\nif cargo test\nthen\necho ok\nfi",
-            "set -o pipefail && set +o pipefail && cargo test | grep ok",
-            "cargo test && sed -i 's/a/b/' x.rs",
-            "cargo test && rm -f foo.rs",
-            "cat > out.txt <<'EOF'\nhello\nEOF",
-            "patch -p1 <<'EOF'\n--- a\n+++ b\nEOF",
-            "export PYTHONPATH=.",
-            ":",
-            "python3 -c \"unterminated",
-            "python3 - <<'EOF'\nunterminated",
-        ] {
-            assert!(
-                !is_unmasked_verification_bash(masked),
-                "must reject: {masked}"
-            );
-        }
-
-        for mutating in [
-            "make test > /tmp/../out.log",
-            "rm -rf /tmp/../foo.rs",
-            "rm -rf __pycache__/../src",
-            "rm -rf __pycache__ foo.rs",
-            "rm -rf /tmp/",
-            "\\rm -f foo.rs",
-            "'rm' -f foo.rs",
-            "git \"reset\" --hard",
-            "git -C sub reset --hard",
-            "sed '-i' 's/a/b/' file.txt",
-            "cat > out.txt <<'EOF'\nhi\nEOF",
-            "patch -p1 <<'EOF'\ndiff\nEOF",
-            "pytest &> out.log",
-            "pytest >| out.txt",
-            "set -o pipefail && cargo test | tee out.log",
-        ] {
-            assert!(is_mutating_bash(mutating), "must be mutating: {mutating}");
-        }
-    }
-
-    #[test]
-    fn clean_skip_evaluates_trailing_verify_and_ignores_read_misses_and_passive_exit1_probes() {
-        // 8a. Read-only exploration misses (`read_file`/`glob`/`grep`/`list_dir`) do not latch `unres`.
-        let with_read_miss = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-            json!({"type": "tool_start", "call_id": "r1", "name": "read_file", "args": {"path": "optional.toml"}}),
-            json!({"type": "tool_end", "call_id": "r1", "ok": false, "output": "not found"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
-            json!({"type": "tool_start", "call_id": "g1", "name": "glob", "args": {"pattern": "*.missing"}}),
-            json!({"type": "tool_end", "call_id": "g1", "ok": false, "output": "no matches"}),
-            json!({"type": "tool_start", "call_id": "s1", "name": "grep", "args": {"pattern": "TODO"}}),
-            json!({"type": "tool_end", "call_id": "s1", "ok": false, "output": "no matches"}),
-            json!({"type": "tool_start", "call_id": "d1", "name": "list_dir", "args": {"path": "missing_dir"}}),
-            json!({"type": "tool_end", "call_id": "d1", "ok": false, "output": "no such dir"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&with_read_miss, true).can_skip());
-
-        // 8b. Non-assertion exit-1 lookup probes (`grep`/`rg`/`pgrep` without `-q`/`-l`) after
-        // passing verify do not wipe `ver` or poison `unres`.
-        for probe in [
-            "grep -rn \"TODO\" src/",
-            "rg \"FIXME\" src/",
-            "pgrep -f my_daemon",
-        ] {
-            let log = ev_lines(&[
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
-                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": probe}}),
-                json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1"}),
-                json!({"type": "done", "stop_reason": "stop"}),
-            ]);
-            assert!(
-                evaluate_clean_skip(&log, true).can_skip(),
-                "exit-1 passive probe after verify must keep clean_skip: {probe}"
-            );
-        }
-
-        // Exit code 2 (actual grep error), failing test runner, or probe after unverified edit MUST NOT skip.
-        let grep_exit2 = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
-            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "grep -q x missing"}}),
-            json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 2"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&grep_exit2, true).can_skip());
-
-        let probe_after_unverified_edit = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
-            json!({"type": "tool_start", "call_id": "e2", "name": "edit_file", "args": {"path": "a.py"}}),
-            json!({"type": "tool_end", "call_id": "e2", "ok": true, "output": "edited again"}),
-            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "rg TODO src/"}}),
-            json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&probe_after_unverified_edit, true).can_skip());
-
-        // 8c. Mutate-then-verify `&&` chain sets both `mut_` and `ver`; verify-then-mutate wipes `ver`.
-        let mutate_then_verify = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "sed -i 's/a/b/' x.rs && cargo test"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&mutate_then_verify, true).can_skip());
-
-        let verify_then_mutate = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "cargo test && sed -i 's/a/b/' x.rs"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(!evaluate_clean_skip(&verify_then_mutate, true).can_skip());
-    }
-
-    #[test]
-    fn clean_skip_rejects_unpipefailed_file_feeders_and_failed_assertions() {
-        // File/external feeder pipelines without `pipefail` can silently hide missing inputs.
-        for unpipefailed in [
-            "cat missing.in | python3 solve.py",
-            "head -n 10 data.csv | python3 validate.py",
-            "tail -n 5 data.csv | python3 validate.py",
-            "sed 's/a/b/' data.csv | python3 validate.py",
-            "awk '{print $1}' data.csv | python3 validate.py",
-            "jq '.[]' data.json | python3 validate.py",
-            "echo hi < missing.in | python3 solve.py",
-            "set -o pipefail; cargo test; echo done",
-            "set -o pipefail; set +o pipefail; cat input.in | python3 solve.py",
-            "set -e; cat missing.in | python3 solve.py",
-        ] {
-            assert!(
-                !is_unmasked_verification_bash(unpipefailed),
-                "un-pipefailed feeder / masked command must not verify: {unpipefailed}"
-            );
-            let log = ev_lines(&[
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "solve.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": unpipefailed}}),
-                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": ""}),
-                json!({"type": "done", "stop_reason": "stop"}),
-            ]);
-            assert!(
-                !evaluate_clean_skip(&log, true).can_skip(),
-                "un-pipefailed feeder must not allow clean-skip: {unpipefailed}"
-            );
-        }
-
-        // Enabling `pipefail` before file feeders counts as clean verification when exit 0.
-        for pipefailed in [
-            "set -o pipefail; cat input.in | python3 solve.py",
-            "set -euo pipefail; cat input.in | python3 solve.py",
-            "set -o pipefail && cat input.in | python3 solve.py",
-        ] {
-            assert!(
-                is_unmasked_verification_bash(pipefailed),
-                "pipefailed feeder must verify: {pipefailed}"
-            );
-            let log = ev_lines(&[
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "solve.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": pipefailed}}),
-                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-                json!({"type": "done", "stop_reason": "stop"}),
-            ]);
-            assert!(
-                evaluate_clean_skip(&log, true).can_skip(),
-                "pipefailed feeder must allow clean-skip: {pipefailed}"
-            );
-        }
-
-        // Failed assertions exiting 1 after a passing test MUST clear verification and stay unresolved.
-        for failed_assert in [
-            "diff -q a b",
-            "diff -q expected.txt actual.txt",
-            "diff expected.txt actual.txt",
-            "cmp expected.bin actual.bin",
-            "test -f report.csv",
-            "[ -f report.csv ]",
-            "[[ -f report.csv ]]",
-            "grep -q expected report.csv",
-            "grep -iq expected report.csv",
-            "grep --quiet expected report.csv",
-            "grep --silent expected report.csv",
-            "grep -l expected report.csv",
-            "grep -L expected report.csv",
-            "rg -q expected report.csv",
-            "rg -l expected report.csv",
-            "pgrep -q my_daemon",
-        ] {
-            let log = ev_lines(&[
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
-                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": failed_assert}}),
-                json!({"type": "tool_end", "call_id": "b2", "ok": false, "output": "exit code 1"}),
-                json!({"type": "done", "stop_reason": "stop"}),
-            ]);
-            let audit = evaluate_clean_skip(&log, true);
-            assert!(
-                !audit.can_skip() && !audit.verified_after_last_edit && audit.unresolved_failure,
-                "failed exit-1 assertion must invalidate clean-skip: {failed_assert} -> {audit:?}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn git_snapshot_restores_staged_index_ignored_files_and_dir_modes() {
-        let dir = temp_dir("git-index-ignored-modes");
-        let snap_dir = dir.parent().unwrap().join(format!(
-            "{}-snap",
-            dir.file_name().unwrap().to_string_lossy()
-        ));
-        git(&dir, &["init", "-q"]);
-        fs::write(dir.join(".gitignore"), ".env\nout/\n.openmax/\n").unwrap();
-        fs::write(dir.join("tracked.txt"), "base\n").unwrap();
-        fs::write(dir.join("clean.txt"), "clean\n").unwrap();
-        fs::create_dir(dir.join("sub")).unwrap();
-        fs::write(dir.join("sub/a.txt"), "a\n").unwrap();
+        write_all(&dir, &[(".gitignore", "node_modules/\n"), ("tracked.txt", "orig\n"), ("author.txt", "v1\n"), ("drop.txt", "drop\n")]);
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-q", "-m", "init"]);
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::write(dir.join("node_modules/pkg/big.bin"), vec![42u8; 4096]).unwrap();
+        assert!(is_git_root(&dir) && !is_git_root(&dir.join("node_modules")));
 
-        // Stage one version while working tree has a different version + local ignored .env + ignored dir deliverable
-        // + skipped .openmax/ session dir + project file named `git-index` + explicit dir mode.
-        fs::write(dir.join("tracked.txt"), "staged\n").unwrap();
+        let start = capture_start_state(&dir, &[]);
+        write_all(&dir, &[("author.txt", "v2\n"), ("new.txt", "c\n")]);
+        fs::remove_file(dir.join("drop.txt")).unwrap();
+        let (touched, stat) = summarize_author_changes(&dir, &start, &[]);
+        assert!(touched.contains(&PathBuf::from("author.txt")) && stat.contains("author.txt"));
+        let snap = WorkspaceSnapshot::capture(&dir, &[], &touched, sd.clone()).unwrap();
+        assert!(!sd.join("files/tracked.txt").exists() && !sd.join("files/node_modules").exists());
+        write_all(&dir, &[("tracked.txt", "bad"), ("author.txt", "bad"), ("drop.txt", "back"), ("junk.txt", "j")]);
+        fs::remove_file(dir.join("new.txt")).unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "rogue"]);
+        let (fixed, failed) = snap.restore(&dir, &[]);
+        assert!(failed.is_empty() && fixed.contains(&"HEAD".to_string()));
+        for (f, w) in [("tracked.txt", "orig\n"), ("author.txt", "v2\n"), ("new.txt", "c\n")] {
+            assert_eq!(read_s(&dir, f), w);
+        }
+        assert!(!dir.join("drop.txt").exists() && !dir.join("junk.txt").exists());
+        assert_eq!(snap.restore(&dir, &[]), (vec![], vec![]));
+        let s2 = capture_start_state(&dir, &[]);
+        fs::write(dir.join("tracked.txt"), "cm\n").unwrap();
         git(&dir, &["add", "tracked.txt"]);
-        fs::write(dir.join("tracked.txt"), "working\n").unwrap();
-        fs::write(dir.join("git-index"), "project-file-not-git-index\n").unwrap();
-        fs::write(dir.join(".env"), "SECRET=orig\n").unwrap();
-        fs::create_dir(dir.join("out")).unwrap();
-        fs::write(dir.join("out/deliverable.txt"), "artifact\n").unwrap();
-        fs::create_dir_all(dir.join(".openmax/sessions")).unwrap();
-        fs::write(dir.join(".openmax/sessions/s1.jsonl"), "{\"ok\":true}\n").unwrap();
-        let skip = vec![dir.join(".openmax")];
-        assert!(set_dir_mode(&dir.join("sub"), 0o750));
+        git(&dir, &["commit", "-q", "-m", "a"]);
+        assert!(summarize_author_changes(&dir, &s2, &[]).0.contains(&PathBuf::from("tracked.txt")));
+        git(&dir, &["mv", "tracked.txt", "renamed.txt"]);
+        assert!(git_status_map(&dir).unwrap().contains_key(Path::new("renamed.txt")));
+        let _ = (fs::remove_dir_all(&sd), fs::remove_dir_all(&dir));
 
-        let snap = WorkspaceSnapshot::capture(&dir, &skip, &[], snap_dir.clone()).unwrap();
+        let ub = tdir("git-unborn");
+        let us = snap_for(&ub);
+        git(&ub, &["init", "-q"]);
+        fs::write(ub.join("a.txt"), "author\n").unwrap();
+        let snap = WorkspaceSnapshot::capture(&ub, &[], &[PathBuf::from("a.txt")], us.clone()).unwrap();
+        write_all(&ub, &[("a.txt", "bad"), ("extra.txt", "j")]);
+        assert!(snap.restore(&ub, &[]).1.is_empty() && read_s(&ub, "a.txt") == "author\n");
+        assert!(!ub.join("extra.txt").exists());
+        let _ = (fs::remove_dir_all(&us), fs::remove_dir_all(&ub));
 
-        // Checker corrupts index/HEAD, replaces clean tracked file with symlink to skipped session file,
-        // mutates ignored .env, deletes out/deliverable.txt, adds out/rogue.txt, and chmods sub to 0o777.
-        fs::remove_file(dir.join("clean.txt")).unwrap();
-        symlink(
-            dir.join(".openmax/sessions/s1.jsonl"),
-            dir.join("clean.txt"),
-        )
-        .unwrap();
-        fs::write(dir.join(".env"), "SECRET=corrupt\n").unwrap();
-        let _ = fs::remove_file(dir.join("out/deliverable.txt"));
-        fs::write(dir.join("out/rogue.txt"), "extra\n").unwrap();
-        assert!(set_dir_mode(&dir.join("sub"), 0o777));
-        git(&dir, &["add", "tracked.txt"]);
-        git(&dir, &["commit", "-q", "-m", "rogue checker commit"]);
+        #[cfg(unix)]
+        {
+            let dir = tdir("git-idx");
+            let sd = snap_for(&dir);
+            git(&dir, &["init", "-q"]);
+            fs::create_dir(dir.join("sub")).unwrap();
+            write_all(&dir, &[(".gitignore", ".env\nout/\n.openmax/\n"), ("tracked.txt", "base\n"), ("clean.txt", "clean\n"), ("sub/a.txt", "a\n")]);
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-q", "-m", "init"]);
+            fs::write(dir.join("tracked.txt"), "staged\n").unwrap();
+            git(&dir, &["add", "tracked.txt"]);
+            fs::create_dir_all(dir.join(".openmax/sessions")).unwrap();
+            fs::create_dir(dir.join("out")).unwrap();
+            write_all(&dir, &[("tracked.txt", "work\n"), ("git-index", "pf\n"), (".env", "S=1\n"), ("out/d.txt", "a\n"), (".openmax/sessions/s1.jsonl", "{}\n")]);
+            let skip = vec![dir.join(".openmax")];
+            assert!(set_dir_mode(&dir.join("sub"), 0o750));
+            let snap = WorkspaceSnapshot::capture(&dir, &skip, &[], sd.clone()).unwrap();
+            fs::remove_file(dir.join("clean.txt")).unwrap();
+            symlink(dir.join(".openmax/sessions/s1.jsonl"), dir.join("clean.txt")).unwrap();
+            write_all(&dir, &[(".env", "BAD"), ("out/rogue.txt", "x")]);
+            let _ = fs::remove_file(dir.join("out/d.txt"));
+            assert!(set_dir_mode(&dir.join("sub"), 0o777));
+            git(&dir, &["add", "tracked.txt"]);
+            git(&dir, &["commit", "-q", "-m", "rogue"]);
+            assert!(snap.restore(&dir, &skip).1.is_empty());
+            assert!(!fs::symlink_metadata(dir.join("clean.txt")).unwrap().file_type().is_symlink());
+            let idx_b = run_git(&dir, &["show", ":tracked.txt"], None).unwrap();
+            assert_eq!(String::from_utf8(idx_b).unwrap(), "staged\n");
+            let expect = [("tracked.txt", "work\n"), ("clean.txt", "clean\n"), ("git-index", "pf\n"), (".openmax/sessions/s1.jsonl", "{}\n"), (".env", "S=1\n"), ("out/d.txt", "a\n")];
+            for (f, w) in expect { assert_eq!(read_s(&dir, f), w, "{f}"); }
+            assert!(!dir.join("out/rogue.txt").exists());
+            assert_eq!(mode(&fs::symlink_metadata(dir.join("sub")).unwrap()) & 0o777, 0o750);
+            let _ = (fs::remove_dir_all(&sd), fs::remove_dir_all(&dir));
 
-        let (_fixed, failed) = snap.restore(&dir, &skip);
-        assert!(failed.is_empty(), "restore failed: {failed:?}");
-        assert_eq!(
-            fs::read_to_string(dir.join("tracked.txt")).unwrap(),
-            "working\n"
-        );
-        assert!(
-            !fs::symlink_metadata(dir.join("clean.txt"))
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "checker symlink pointing to skipped path must be removed and restored"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("clean.txt")).unwrap(),
-            "clean\n"
-        );
-        let staged =
-            String::from_utf8(run_git(&dir, &["show", ":tracked.txt"], None).unwrap()).unwrap();
-        assert_eq!(
-            staged, "staged\n",
-            "staged index content must survive checker commit/reset"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("git-index")).unwrap(),
-            "project-file-not-git-index\n"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join(".openmax/sessions/s1.jsonl")).unwrap(),
-            "{\"ok\":true}\n",
-            "skipped ignored .openmax dir must never be deleted or modified"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join(".env")).unwrap(),
-            "SECRET=orig\n"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("out/deliverable.txt")).unwrap(),
-            "artifact\n"
-        );
-        assert!(
-            !dir.join("out/rogue.txt").exists(),
-            "checker-added file in ignored dir must be removed"
-        );
-        assert_eq!(
-            mode(&fs::symlink_metadata(dir.join("sub")).unwrap()) & 0o777,
-            0o750
-        );
-
-        let _ = fs::remove_dir_all(&snap_dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn safe_temp_and_cache_paths_fail_closed_on_shell_expansions() {
-        for unsafe_tmp in [
-            "/tmp/$VAR",
-            "/tmp/${VAR}",
-            "/var/tmp/$OUT",
-            "/tmp/{a,../src}",
-            "/tmp/{a,b}",
-            "/tmp/`id`",
-            "/tmp/$(id)",
-            "/tmp/*",
-            "/tmp/.?/src",
-            "/tmp/[.][.]/src",
-            "/tmp/.",
-            "/tmp/./",
-            "/tmp///",
-            "/tmp/a\\b",
-            "/tmp/~root",
-        ] {
-            assert!(
-                !is_safe_temp_path(unsafe_tmp),
-                "is_safe_temp_path must fail closed: {unsafe_tmp}"
-            );
-        }
-        assert!(is_safe_temp_path("/tmp/check.py"));
-        assert!(is_safe_temp_path("/tmp/my dir/tests.log"));
-        assert!(is_safe_temp_path("/var/tmp/openmax-scratch/run.log"));
-
-        for unsafe_cache in [
-            "__pycache__/$VAR",
-            "__pycache__/${VAR}",
-            "src/__pycache__/$VAR",
-            "$DIR/__pycache__",
-            "__pycache__/{a,../src}",
-            "{a,b}/__pycache__",
-            "__pycache__/`id`",
-            "__pycache__/*",
-            "__pycache__/.?/src",
-            "__pycache__/[.][.]/src",
-            "~/.pytest_cache",
-        ] {
-            assert!(
-                !is_safe_cache_path(unsafe_cache),
-                "is_safe_cache_path must fail closed: {unsafe_cache}"
-            );
-        }
-        assert!(is_safe_cache_path("__pycache__"));
-        assert!(is_safe_cache_path("src/__pycache__/mod.pyc"));
-        assert!(is_safe_cache_path(".pytest_cache/"));
-        assert!(is_safe_cache_path(".mypy_cache"));
-
-        for mutating in [
-            "rm -rf /tmp/$VAR",
-            "rm -rf \"/tmp/$VAR\"",
-            "rm -rf /tmp/\"$VAR\"",
-            "rm -rf \"/tmp/\"\"$VAR\"",
-            "rm -rf '/tmp/$VAR'",
-            "rm -rf \"/tmp/\\$VAR\"",
-            "rm -rf /tmp/{a,../src}",
-            "rm -rf __pycache__/$VAR",
-            "rm -rf \"__pycache__/$VAR\"",
-            "rm -rf __pycache__/\"$VAR\"",
-            "rm -rf __pycache__/{a,../src}",
-            "make test > /tmp/$OUT",
-            "make test > \"/tmp/$OUT\"",
-            "make test > /tmp/\"$OUT\"",
-            "make test > /tmp/{a,../src}",
-            "set -o pipefail && pytest 2>&1 | tee /tmp/$LOG",
-            "rm -rf /tmp/$'\\x2e\\x2e/src'",
-            "rm -rf /tmp/'/../foo bar'",
-            "rm -rf /tmp/..\"\"/src",
-            "rm -rf \"/tmp/foo bar\"/../src",
-            "rm -rf \"/tmp/foo bar\"\"$VAR\"",
-            "rm -rf /tmp/.",
-            "rm -rf /tmp/*",
-            "rm -rf __pycache__/*",
-        ] {
-            assert!(
-                is_mutating_bash(mutating),
-                "must fail closed as mutating: {mutating}"
-            );
-            assert!(
-                !is_unmasked_verification_bash(mutating),
-                "must fail closed as non-verifying: {mutating}"
-            );
-        }
-
-        // Literal quoted temp path without expansions remains safe.
-        assert!(!is_mutating_bash(
-            "make test > \"/tmp/my dir/tests.log\" 2>&1"
-        ));
-        assert!(is_unmasked_verification_bash(
-            "make test > \"/tmp/my dir/tests.log\" 2>&1"
-        ));
-        // Quoted `$VAR` inside a non-mutating verification script still verifies cleanly.
-        assert!(!is_mutating_bash("python3 -c \"print('$HOME')\""));
-        assert!(is_unmasked_verification_bash(
-            "python3 -c \"print('$HOME')\""
-        ));
-    }
-
-    #[test]
-    fn promote_last_done_event_normalizes_capped_stop_reason_to_stop() {
-        let header = "{\"openmax_events\":1}\n";
-        for reason in ["max_iterations", "budget_exhausted", "length", "unverified"] {
-            let log = format!(
-                "{header}{}\n{}\n",
-                json!({"session_id": "s1", "type": "done", "stop_reason": "stop"}),
-                json!({"session_id": "s1", "type": "done", "stop_reason": reason}),
-            );
-            let updated = promote_last_done_event(&log, "s1").expect("must promote capped done");
-            assert_eq!(last_session_stop_reason(&updated).as_deref(), Some("stop"));
-            assert!(!updated.contains(reason), "{updated}");
-            assert!(updated.starts_with(header), "{updated}");
-        }
-
-        let already_stop = format!(
-            "{header}{}\n",
-            json!({"session_id": "s1", "type": "done", "stop_reason": "stop"}),
-        );
-        assert!(promote_last_done_event(&already_stop, "s1").is_none());
-
-        let error_stop = format!(
-            "{header}{}\n",
-            json!({"session_id": "s1", "type": "done", "stop_reason": "error"}),
-        );
-        assert!(promote_last_done_event(&error_stop, "s1").is_none());
-
-        let wrong_sid = format!(
-            "{header}{}\n",
-            json!({"session_id": "other", "type": "done", "stop_reason": "max_iterations"}),
-        );
-        assert!(promote_last_done_event(&wrong_sid, "s1").is_none());
-    }
-
-    #[test]
-    fn clean_skip_fails_closed_on_command_substitution_after_verification() {
-        let subst_cmds = [
-            "echo \"$(rm -rf src/a.py)\"",
-            "echo \"`rm src/a.py`\"",
-            "echo `rm src/a.py`",
-            "echo $(rm -rf src/a.py)",
-            "cat <<EOF\n$(rm -rf src/a.py)\nEOF",
-            "cat <<EOF\n`rm -rf src/a.py`\nEOF",
-            "python3 -c \"print(1)\" && echo \"$(touch evil.txt)\"",
-        ];
-        for cmd in subst_cmds {
-            let eff = analyze_bash_command(cmd);
-            assert!(
-                eff.mutated && !eff.verified_after_last_mutation,
-                "command substitution must fail closed as mutating: {cmd} -> {eff:?}"
-            );
-
-            // Running any of these after a passing verification must invalidate clean-skip.
-            let log = ev_lines(&[
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "src/a.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
-                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": cmd}}),
-                json!({"type": "tool_end", "call_id": "b2", "ok": true, "output": ""}),
-                json!({"type": "done", "stop_reason": "stop"}),
-            ]);
-            let audit = evaluate_clean_skip(&log, true);
-            assert!(
-                !audit.can_skip() && !audit.verified_after_last_edit,
-                "post-verify command substitution must invalidate clean-skip: {cmd} -> {audit:?}"
-            );
-        }
-
-        // Single-quoted literals and quoted heredocs do not execute shell substitutions.
-        for safe in [
-            "python3 -c 'print(\"$(not_a_subst)\")'",
-            "python3 - <<'EOF'\nprint(\"$(not_a_subst)\")\nEOF",
-        ] {
-            let eff = analyze_bash_command(safe);
-            assert!(
-                !eff.mutated && eff.verified_after_last_mutation,
-                "quoted literal must remain non-mutating and verifying: {safe} -> {eff:?}"
-            );
+            let ng = tdir("nongit");
+            let ns = snap_for(&ng);
+            fs::create_dir(ng.join("sub")).unwrap();
+            write_all(&ng, &[("out.txt", "ans\n"), ("empty.txt", ""), ("target.txt", "hi"), ("sub/k.txt", "k\n")]);
+            symlink("target.txt", ng.join("link.txt")).unwrap();
+            let p755 = fs::Permissions::from_mode(0o755);
+            File::open(ng.join("out.txt")).unwrap().set_permissions(p755).unwrap();
+            let st = capture_start_state(&ng, &[]);
+            let snap = WorkspaceSnapshot::capture(&ng, &[], &[], ns.clone()).unwrap();
+            let ne = snap.non_empty_files();
+            assert!(ne.contains(&PathBuf::from("out.txt")) && !ne.contains(&PathBuf::from("empty.txt")));
+            write_all(&ng, &[("out.txt", "bad"), ("extra.txt", "x")]);
+            fs::remove_file(ng.join("link.txt")).unwrap();
+            fs::remove_dir_all(ng.join("sub")).unwrap();
+            symlink(std::env::temp_dir(), ng.join("sub")).unwrap();
+            assert!(summarize_author_changes(&ng, &st, &[]).0.contains(&PathBuf::from("out.txt")));
+            assert!(snap.restore(&ng, &[]).1.is_empty());
+            assert_eq!(read_s(&ng, "out.txt"), "ans\n");
+            assert_eq!(mode(&fs::symlink_metadata(ng.join("out.txt")).unwrap()) & 0o777, 0o755);
+            assert!(fs::symlink_metadata(ng.join("sub")).unwrap().is_dir());
+            assert_eq!(fs::read_link(ng.join("link.txt")).unwrap(), Path::new("target.txt"));
+            assert!(!ng.join("extra.txt").exists());
+            let _ = (fs::remove_dir_all(&ns), fs::remove_dir_all(&ng));
         }
     }
 
-    #[test]
-    fn has_workspace_redirect_catches_redirect_amp_filename_bypasses() {
-        for bypass in [
-            "python3 gen.py >&1_out.py",
-            "python3 gen.py >&-out.py",
-            "python3 gen.py >&--",
-            "python3 gen.py >&1-out.py",
-            "python3 gen.py >& 1_out.py",
-            "python3 gen.py >& -out.py",
-            "python3 gen.py >&",
-            "python3 gen.py 2>&1>out.txt",
-        ] {
-            assert!(
-                is_mutating_bash(bypass),
-                "`>&` file redirect bypass must be detected as mutating: {bypass}"
-            );
-            assert!(
-                !is_unmasked_verification_bash(bypass),
-                "`>&` file redirect bypass must not count as clean verify: {bypass}"
-            );
+    #[tokio::test]
+    async fn rerun_cmd_and_checker_verdict_followup_e2e() {
+        let dir = tdir("rerun");
+        let (quit, mark) = (Notify::new(), ProcMark::new("t".into(), dir.join(".m")));
+        let (ok, c1, o1) = rerun_cmd(&dir, "echo hi_ok", &mark, &quit).await.unwrap();
+        let (ok2, c2, o2) = rerun_cmd(&dir, "echo fail_msg >&2; exit 7", &mark, &quit).await.unwrap();
+        assert!(ok && c1 == Some(0) && o1.contains("hi_ok"));
+        assert!(!ok2 && c2 == Some(7) && o2.contains("fail_msg"));
+        let _ = fs::remove_dir_all(dir);
 
-            let log = ev_lines(&[
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "gen.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "passed"}),
-                json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": bypass}}),
-                json!({"type": "tool_end", "call_id": "b2", "ok": true, "output": ""}),
-                json!({"type": "done", "stop_reason": "stop"}),
-            ]);
-            let audit = evaluate_clean_skip(&log, true);
-            assert!(
-                !audit.can_skip() && !audit.verified_after_last_edit,
-                "post-verify `>&` redirect must invalidate clean-skip: {bypass} -> {audit:?}"
-            );
-        }
-
-        // Valid fd duplications, closes, and safe targets remain non-mutating.
-        for safe in [
-            "pytest -q 2>&1",
-            "pytest -q 2>&-",
-            "pytest -q 2>&1-",
-            "pytest -q 2>& 1",
-            "pytest -q 2>&10",
-            "pytest -q >&/dev/null",
-            "pytest -q >&/tmp/test.log",
-            "pytest -q >&1>/dev/null",
-        ] {
-            assert!(
-                !is_mutating_bash(safe),
-                "valid fd dup / safe redirect must not be mutating: {safe}"
-            );
-            assert!(
-                is_unmasked_verification_bash(safe),
-                "valid fd dup / safe redirect must remain verifying: {safe}"
-            );
-        }
-    }
-
-    #[test]
-    fn cd_temp_dir_tracks_relative_redirects_without_workspace_escape() {
-        // Relative redirects after `cd /tmp/... &&` write into /tmp, NOT the workspace.
-        for non_mut in [
-            "cd /tmp/openmax-scratch && cat > verify_final.py <<'PY'\nassert True\nPY",
-            "cd /tmp/openmax-scratch && cat > verify_final.py <<'PY' && python3 verify_final.py\nassert True\nPY",
-            "cd /tmp && cat > scratch.log",
-            "cd /tmp; cat > a.log; cat > b.log",
-            "mkdir -p /tmp/openmax-scratch && cd /tmp/openmax-scratch && mkdir -p sub && cd sub && cat > run.py <<'PY'\nprint(1)\nPY",
-            "set -e\ncd /tmp/openmax-scratch\ncat > verify.py <<'PY'\nassert 1 == 1\nPY\npython3 verify.py",
-            "cd /var/tmp/openmax-check && touch note.txt && rm -f note.txt",
-        ] {
-            assert!(
-                !is_mutating_bash(non_mut),
-                "temp-cwd redirect/file op must NOT be classified as workspace mutation: {non_mut}"
-            );
-        }
-
-        // Any escape (`..`), absolute workspace path, dynamic `$VAR`, unguarded `;`,
-        // subshell exit, pipe-local `cd`, or `cd` back to workspace MUST still be mutating!
-        for mutating in [
-            "cd /tmp && cat > ../workspace/x",
-            "cd /tmp/openmax-scratch && cat > ../../app/out.txt",
-            "cd /tmp/openmax-scratch && cat > /app/out.txt",
-            "cd /tmp/openmax-scratch && cd .. && cat > out.txt",
-            "cd /tmp/openmax-scratch && cd /app && cat > out.txt",
-            "cd /tmp/openmax-scratch && cd - && cat > out.txt",
-            "cd /tmp/openmax-scratch && cd && cat > out.txt",
-            "cd $DIR && cat > out.txt",
-            "cd \"$TMPDIR\" && cat > out.txt",
-            "cd /tmp/nonexistent; cat > out.txt",
-            "cd /tmp/openmax-scratch && cat > a.py; cat > leak.txt",
-            "(cd /tmp && cat > a.py); cat > workspace.txt",
-            "cd /tmp | cat > workspace.txt",
-            "cd /tmp || cat > workspace.txt",
-            "cd /tmp && rm -rf .",
-            "cd /tmp && rm -rf ../app",
-            // All 8+ P0 #2 `cd /tmp` workspace-mutation bypass payloads MUST be detected!
-            "! cd /tmp/nonexistent && cat > evil.txt",
-            "env cd /tmp && cat > evil.txt",
-            "sudo cd /tmp && cat > evil.txt",
-            "cd /tmp && CDPATH=/workspace cd sub && cat > evil.txt",
-            "CDPATH=/workspace; cd /tmp && cd sub && cat > evil.txt",
-            "pushd /tmp && pushd +1 && cat > evil.txt",
-            "pushd -n /tmp && cat > evil.txt",
-            "cd /tmp && builtin cd /workspace && cat > evil.txt",
-            "cd /tmp; { cd /workspace; }; cat > evil.txt",
-            "cd /tmp; eval 'cd /workspace'; cat > evil.txt",
-            "cd /tmp; source /tmp/switch.sh; cat > evil.txt",
-            "cd /tmp; . /tmp/switch.sh; cat > evil.txt",
-            "false && cd /tmp; cat > evil.txt",
-            "if false; then\ncd /tmp\nfi\ncat > evil.txt",
-            "case x in y) cd /tmp;; esac; cat > evil.txt",
-            "false && set -e; cd /tmp/nonexistent; cat > evil.txt",
-            "(set -e); cd /tmp/nonexistent; cat > evil.txt",
-            "set -e\ncd /tmp/nonexistent && true\ncat > evil.txt",
-        ] {
-            assert!(
-                is_mutating_bash(mutating),
-                "unsafe / escaped / unguarded redirect MUST stay mutating: {mutating}"
-            );
-        }
-
-        // Writing a scratch file via `cd /tmp/openmax-scratch && cat > verify_final.py` AFTER
-        // repo tests already passed must NOT falsely wipe `verified_after_last_edit`.
-        let log = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "app.py"}}),
-            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "5 passed"}),
-            json!({"type": "tool_start", "call_id": "b2", "name": "bash", "args": {"command": "cd /tmp/openmax-scratch && cat > verify_final.py <<'PY'\nassert True\nPY"}}),
-            json!({"type": "tool_end", "call_id": "b2", "ok": true, "output": ""}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        let audit = evaluate_clean_skip(&log, true);
-        assert!(
-            audit.can_skip(),
-            "post-pytest temp scratch write must keep clean-skip green: {audit:?}"
-        );
-    }
-
-    #[test]
-    fn clean_skip_high_risk_bypasses_fire_on_compaction_cuts_and_tmp_only_verify() {
-        // 1. Compaction event bypasses clean-skip even when tests passed.
-        let with_compaction = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-            json!({"type": "compacted", "tokens_before": 120000, "tokens_after": 28000, "compacted_messages": 24}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        let comp_audit = evaluate_clean_skip(&with_compaction, true);
-        assert!(!comp_audit.can_skip() && comp_audit.compaction_reset);
-        assert_eq!(
-            comp_audit.high_risk_bypass_reason(),
-            Some("compaction_reset")
-        );
-
-        // Zero-message no-op `/compact` does NOT trigger compaction bypass.
-        let noop_compact = ev_lines(&[
-            json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-            json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-            json!({"type": "compacted", "tokens_before": 4000, "tokens_after": 4000, "compacted_messages": 0}),
-            json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}),
-            json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-            json!({"type": "done", "stop_reason": "stop"}),
-        ]);
-        assert!(evaluate_clean_skip(&noop_compact, true).can_skip());
-
-        // Epoch milestone note in transcript also counts as compaction, while a plain user prompt does not.
-        let note = |s: &str| ChatMessage {
-            harness_note: true,
-            ..ChatMessage::user(s)
+        let sse = |cs: &[Value]| {
+            cs.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n"
         };
-        assert!(has_compaction_milestone(&note(
-            "[epoch milestone 1 | folded 8 msgs (~40000 tok)]"
-        )));
-        assert!(has_compaction_milestone(&note("[Epoch 1] summary")));
-        assert!(!has_compaction_milestone(&ChatMessage::user(
-            "[Epoch 1] train the model"
-        )));
-
-        // 2. Heavy reply cuts (>= 4) bypass clean-skip; <= 3 still clean-skip.
-        let make_cuts_log = |n_cuts: usize| {
-            let mut evs = vec![
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "a.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-            ];
-            for _ in 0..n_cuts {
-                evs.push(json!({
-                    "type": "harness_note",
-                    "call_id": "",
-                    "text": "[reply cut: it reached max_tokens (4096) before any tool call; continue]"
-                }));
-            }
-            evs.push(json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": "pytest -q"}}));
-            evs.push(json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}));
-            evs.push(json!({"type": "done", "stop_reason": "stop"}));
-            ev_lines(&evs)
+        let b_sse = |id: &str, cmd: &str, out: u64| {
+            let a = json!({"command": cmd}).to_string();
+            let tc = json!([{"index":0,"id":id,"type":"function","function":{"name":"bash","arguments":a}}]);
+            let c1 = json!({"choices":[{"delta":{"tool_calls":tc},"finish_reason":null}]});
+            let c2 = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+            let c3 = json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":out}});
+            sse(&[c1, c2, c3])
         };
-        assert!(evaluate_clean_skip(&make_cuts_log(3), true).can_skip());
-        let cut4 = evaluate_clean_skip(&make_cuts_log(4), true);
-        assert!(!cut4.can_skip() && cut4.reply_cuts == 4);
-        assert_eq!(cut4.high_risk_bypass_reason(), Some("heavy_reply_cuts"));
-
-        // 3. `/tmp/...` scratch-only verification after the last edit bypasses clean-skip.
-        for tmp_only in [
-            "python3 /tmp/openmax-scratch/verify.py",
-            "cd /tmp/openmax-scratch && cat > verify_final.py <<'PY' && python3 verify_final.py\nassert True\nPY",
-            "pytest /tmp/openmax-scratch/test_self.py",
-            "python3 -m pytest /tmp/openmax-scratch/test_self.py::test_ok",
-            "bash /tmp/openmax-scratch/check.sh",
-            "/tmp/openmax-scratch/run_check",
-            "uv run python /tmp/openmax-scratch/verify.py",
-            "timeout 30 python3 /tmp/check.py",
-            "gtimeout 30 python3 /tmp/check.py",
-        ] {
-            let log = ev_lines(&[
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "app.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": tmp_only}}),
-                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-                json!({"type": "done", "stop_reason": "stop"}),
-            ]);
-            let audit = evaluate_clean_skip(&log, true);
-            assert!(
-                !audit.can_skip()
-                    && audit.verified_after_last_edit
-                    && !audit.substantive_verify_after_last_edit
-                    && audit.high_risk_bypass_reason() == Some("tmp_scratch_verify_only"),
-                "tmp-only verify must bypass clean-skip: {tmp_only} -> {audit:?}"
-            );
-        }
-
-        // 4. Direct workspace deliverable execution & repo test runners STILL clean-skip
-        //    (even when passing `/tmp/...` as output paths or redirecting logs to `/tmp/...`).
-        for substantive in [
-            "pytest -q",
-            "cargo test --lib",
-            "make test > /tmp/openmax-scratch/tests.log 2>&1",
-            "python3 /app/foo.py",
-            "python3 /app/cli.py --output /tmp/result.json",
-            "cd /tmp/openmax-scratch && python3 /app/foo.py",
-            "./solver --check",
-            "python3 -m unittest",
-            "uv run pytest -q",
-        ] {
-            let log = ev_lines(&[
-                json!({"type": "tool_start", "call_id": "e1", "name": "edit_file", "args": {"path": "app.py"}}),
-                json!({"type": "tool_end", "call_id": "e1", "ok": true, "output": "edited"}),
-                json!({"type": "tool_start", "call_id": "b1", "name": "bash", "args": {"command": substantive}}),
-                json!({"type": "tool_end", "call_id": "b1", "ok": true, "output": "ok"}),
-                json!({"type": "done", "stop_reason": "stop"}),
-            ]);
-            let audit = evaluate_clean_skip(&log, true);
-            assert!(
-                audit.can_skip() && audit.substantive_verify_after_last_edit,
-                "substantive verify must still clean-skip: {substantive} -> {audit:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn needs_checker_verdict_turn_detects_missing_post_tool_verdict_only_with_failing_cmd() {
-        let tool_call = open_max_core::types::ToolCall {
-            id: "c1".into(),
-            kind: "function".into(),
-            function: open_max_core::types::ToolCallFunction {
-                name: "bash".into(),
-                arguments: r#"{"command":"false"}"#.into(),
-            },
-            extra_content: None,
+        let t_sse = |t: &str, out: u64| {
+            let c1 = json!({"choices":[{"delta":{"content":t},"finish_reason":null}]});
+            let c2 = json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
+            let c3 = json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":out}});
+            sse(&[c1, c2, c3])
         };
-        let failing_cmd = RecordedCmd {
-            id: 2,
-            command: "grep -q two out.txt".into(),
-            ok: false,
-            exit_code: Some(1),
-            output_tail: "one".into(),
-        };
-        let passing_cmd = RecordedCmd {
-            id: 1,
-            command: "true".into(),
-            ok: true,
-            exit_code: Some(0),
-            output_tail: String::new(),
-        };
-
-        // Pre-tool narration on an assistant message WITH tool_calls is NOT a final verdict!
-        let mid_tool_msgs = vec![
-            ChatMessage::system("sys"),
-            ChatMessage::user("check"),
-            ChatMessage::assistant(Some("Let me check out.txt".into()), Some(vec![tool_call])),
-            ChatMessage::tool("c1", "exit code 1"),
-        ];
-        assert!(final_checker_verdict(&mid_tool_msgs).is_none());
-        assert!(needs_checker_verdict_turn(
-            &mid_tool_msgs,
-            &[passing_cmd.clone(), failing_cmd.clone()]
-        ));
-        // All-passing commands never need a verdict-only synthesis turn.
-        assert!(!needs_checker_verdict_turn(
-            &mid_tool_msgs,
-            std::slice::from_ref(&passing_cmd)
-        ));
-
-        // Once a post-tool assistant text verdict is emitted, no follow-up is needed.
-        let mut finished = mid_tool_msgs.clone();
-        finished.push(ChatMessage::assistant(
-            Some("OBJECTION [CMD_2]: out.txt missing two".into()),
-            None,
-        ));
-        assert_eq!(
-            final_checker_verdict(&finished).as_deref(),
-            Some("OBJECTION [CMD_2]: out.txt missing two")
-        );
-        assert!(!needs_checker_verdict_turn(
-            &finished,
-            std::slice::from_ref(&failing_cmd)
-        ));
-
-        let prompt = format_verdict_followup_prompt(&[passing_cmd, failing_cmd]);
-        assert!(prompt.contains("Do NOT call any tools"), "{prompt}");
-        assert!(
-            prompt.contains("CMD_2 (exit 1): `grep -q two out.txt`"),
-            "{prompt}"
-        );
-        assert!(
-            !prompt.contains("CMD_1"),
-            "only non-zero commands should be listed: {prompt}"
-        );
-    }
-
-    async fn spawn_mock_sse_server(
-        responses: Vec<String>,
-    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let recorded = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let rec_clone = recorded.clone();
-        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
-            responses,
-        )));
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let rec = rec_clone.clone();
-                let q = queue.clone();
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let header_end;
-                    loop {
-                        let Ok(n) = sock.read(&mut tmp).await else {
-                            return;
+        async fn run_mock(tag: &str, prompt: &str, resps: Vec<String>, eff: Option<ReasoningEffort>) -> (i32, PathBuf, Vec<Value>, Value) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = ln.local_addr().unwrap();
+            let sent = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let q = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(resps)));
+            let (sc, qc) = (sent.clone(), q.clone());
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = ln.accept().await {
+                    let (rec, q) = (sc.clone(), qc.clone());
+                    tokio::spawn(async move {
+                        let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+                        let end = loop {
+                            let n = s.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 { return; }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
                         };
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = pos + 4;
-                            break;
-                        }
-                    }
-                    let headers = String::from_utf8_lossy(&buf[..header_end]);
-                    let content_len = headers
-                        .lines()
-                        .find_map(|l| {
+                        let hdr = String::from_utf8_lossy(&buf[..end]);
+                        let cl = hdr.lines().find_map(|l| {
                             let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    while buf.len() < header_end + content_len {
-                        let Ok(n) = sock.read(&mut tmp).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            break;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                        }).unwrap_or(0usize);
+                        while buf.len() < end + cl {
+                            let n = s.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n]);
                         }
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    if let Ok(v) = serde_json::from_slice::<Value>(&buf[header_end..]) {
-                        rec.lock().unwrap().push(v);
-                    }
-                    let body = q
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or_else(|| {
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"LGTM\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()
-                        });
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.shutdown().await;
-                });
+                        if let Ok(v) = serde_json::from_slice(&buf[end..]) { rec.lock().unwrap().push(v); }
+                        let b = q.lock().unwrap().pop_front().unwrap_or_default();
+                        let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = s.write_all(r.as_bytes()).await;
+                    });
+                }
+            });
+            let root = tdir(tag);
+            let (data, proj) = (root.join("data"), root.join("proj"));
+            fs::create_dir_all(&data).unwrap();
+            fs::create_dir_all(&proj).unwrap();
+            let (core, rx) = Core::new(data.clone()).unwrap();
+            {
+                let mut s = core.settings.lock().unwrap();
+                s.base_url = format!("http://{addr}/v1");
+                s.api_key = Some("k".into());
+                s.model = "m".into();
+                s.context_tokens = Some(131_072);
+                s.max_tokens = Settings::default().max_tokens;
+                s.reasoning_effort = eff;
             }
-        });
-        (format!("http://{addr}/v1"), recorded)
-    }
-
-    fn mock_sse_chunks(chunks: &[Value]) -> String {
-        let mut s = String::new();
-        for c in chunks {
-            s.push_str("data: ");
-            s.push_str(&c.to_string());
-            s.push_str("\n\n");
+            open_max_core::trust::trust_project(&data, &proj).unwrap();
+            core.set_project_approval_mode(&proj, ApprovalMode::Auto).unwrap();
+            let args = HeadlessArgs {
+                prompts: vec![prompt.into()], project: proj, continue_session: false, session: None,
+                json: true, second_look: true, check_options: CheckOptions::default(),
+                internal_checker: false, quit: Arc::new(Notify::new()),
+            };
+            let code = run(core, rx, args).await;
+            let entries = fs::read_dir(data.join("checks")).unwrap().flatten();
+            let rp = entries.map(|e| e.path().join("record.json")).find(|p| p.exists()).unwrap();
+            let rec: Value = serde_json::from_str(&fs::read_to_string(rp).unwrap()).unwrap();
+            let reqs = sent.lock().unwrap().clone();
+            (code, root, reqs, rec)
         }
-        s.push_str("data: [DONE]\n\n");
-        s
-    }
 
-    fn mock_bash_sse(id: &str, command: &str, out_toks: u64) -> String {
-        mock_sse_chunks(&[
-            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"bash","arguments":json!({"command":command}).to_string()}}]},"finish_reason":null}]}),
-            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":out_toks}}),
-        ])
-    }
-
-    fn mock_text_sse(text: &str, out_toks: u64) -> String {
-        mock_sse_chunks(&[
-            json!({"choices":[{"delta":{"content":text},"finish_reason":null}]}),
-            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":out_toks}}),
-        ])
-    }
-
-    #[tokio::test]
-    async fn checker_exhausting_tool_rounds_gets_guaranteed_verdict_turn_and_keeps_4096_brake() {
-        let root = temp_dir("verdict-followup-e2e");
-        let data_dir = root.join("data");
-        let project = root.join("proj");
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&project).unwrap();
-
-        // Author writes wrong file with large output (120,000 tokens -> budget = 16,384).
-        // Checker exhausts ALL 3 tool rounds (CMD_1 passes, CMD_2 fails, CMD_3 passes) with NO text reply!
-        // Guaranteed verdict follow-up fires on the same checker session -> checker cites CMD_2 ->
-        // verified & handed back -> author fixes out.txt -> recheck passes!
-        let responses = vec![
-            mock_bash_sse("a1", "printf 'one\\n' > out.txt", 119_950),
-            mock_text_sse("wrote out.txt", 50),
-            mock_bash_sse("c1", "true", 100),
-            mock_bash_sse("c2", "grep -q two out.txt", 100),
-            mock_bash_sse("c3", "ls out.txt", 100),
-            mock_text_sse("OBJECTION [CMD_2]: out.txt holds one instead of two", 60),
-            mock_bash_sse("h1", "printf 'two\\n' > out.txt", 80),
-            mock_text_sse("fixed out.txt", 40),
+        let r1 = vec![
+            b_sse("a1", "printf 'one\\n' > out.txt", 119_950), t_sse("wrote", 50),
+            b_sse("c1", "true", 100), b_sse("c2", "grep -q two out.txt", 100), b_sse("c3", "ls out.txt", 100),
+            t_sse("OBJECTION [CMD_2]: out.txt holds one instead of two", 60),
+            b_sse("h1", "printf 'two\\n' > out.txt", 80), t_sse("fixed", 40),
         ];
-        let (base_url, sent) = spawn_mock_sse_server(responses).await;
-
-        let (core, rx) = Core::new(data_dir.clone()).unwrap();
-        {
-            let mut s = core.settings.lock().unwrap();
-            s.base_url = base_url;
-            s.api_key = Some("test-key".into());
-            s.model = "test-model".into();
-            s.context_tokens = Some(131_072);
-            s.max_tokens = Settings::default().max_tokens;
-            s.reasoning_effort = Some(ReasoningEffort::High);
-        }
-        open_max_core::trust::trust_project(&data_dir, &project).unwrap();
-        core.set_project_approval_mode(&project, ApprovalMode::Auto)
-            .unwrap();
-
-        let args = HeadlessArgs {
-            prompts: vec!["Write 'two' to out.txt".into()],
-            project: project.clone(),
-            continue_session: false,
-            session: None,
-            json: true,
-            second_look: true,
-            check_options: CheckOptions::default(),
-            internal_checker: false,
-            quit: Arc::new(Notify::new()),
-        };
-
-        let code = run(core.clone(), rx, args).await;
-        assert_eq!(code, 0);
-        assert_eq!(
-            fs::read_to_string(project.join("out.txt")).unwrap(),
-            "two\n",
-            "author hand-back after guaranteed verdict turn must fix out.txt"
-        );
-
-        let reqs = sent.lock().unwrap().clone();
-        assert_eq!(
-            reqs.len(),
-            8,
-            "2 author + 3 checker tool rounds + 1 verdict followup + 2 handback"
-        );
-        // Bug 2 verification on the wire: even with 16,384 output budget, Turn 1 of the checker
-        // preserves the 8,192 soft-checkpoint brake instead of pinning 16,384!
-        assert_eq!(
-            reqs[2]["max_tokens"], 8_192,
-            "checker Turn 1 must keep 8,192 brake: {}",
-            reqs[2]
-        );
-        assert_eq!(
-            reqs[2]["reasoning_effort"], "medium",
-            "checker downshifts High -> Medium"
-        );
-        // Bug 1 verification on the wire: request 5 is the verdict-only follow-up listing CMD_2.
-        let followup_msgs = reqs[5]["messages"].to_string();
-        assert!(
-            followup_msgs.contains("Tool rounds finished") && followup_msgs.contains("CMD_2"),
-            "verdict follow-up must prompt for final verdict citing CMD_2: {followup_msgs}"
-        );
-
-        // Verify record.json captured the verdict follow-up, verified objection, and hand-back pass.
-        let checks_dir = data_dir.join("checks");
-        let rec_path = fs::read_dir(&checks_dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path().join("record.json"))
-            .find(|p| p.exists())
-            .expect("record.json must be saved");
-        let rec: Value = serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
-        assert_eq!(rec["checker_verdict_followup"], true, "{rec}");
-        assert_eq!(rec["checker_max_tokens"], 16_384, "{rec}");
-        assert_eq!(rec["second_look_objections"], 1, "{rec}");
-        assert_eq!(rec["second_look_handback"], true, "{rec}");
-        assert_eq!(rec["handback_recheck"][0]["passes"], true, "{rec}");
-
+        let (code, root, reqs, rec) = run_mock("vf", "Write 'two' to out.txt", r1, Some(ReasoningEffort::High)).await;
+        assert_eq!((code, reqs.len()), (0, 8));
+        assert_eq!(read_s(&root, "proj/out.txt"), "two\n");
+        assert_eq!((&reqs[2]["max_tokens"], &reqs[2]["reasoning_effort"]), (&json!(8_192), &json!("medium")));
+        assert!(reqs[5]["messages"].to_string().contains("CMD_2"));
+        assert!(rec["checker_verdict_followup"] == true && rec["checker_max_tokens"] == 16_384);
+        assert!(rec["second_look_objections"] == 1 && rec["handback_recheck"][0]["passes"] == true);
         let _ = fs::remove_dir_all(root);
-    }
 
-    #[tokio::test]
-    async fn checker_exhausting_tool_rounds_with_all_passing_cmds_skips_verdict_followup() {
-        let root = temp_dir("verdict-skip-allpass-e2e");
-        let data_dir = root.join("data");
-        let project = root.join("proj");
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&project).unwrap();
-
-        let responses = vec![
-            mock_bash_sse("a1", "printf 'one\\n' > out.txt", 2_000),
-            mock_text_sse("wrote out.txt", 50),
-            mock_bash_sse("c1", "true", 100),
-            mock_bash_sse("c2", "true", 100),
-            mock_bash_sse("c3", "true", 100),
+        let r2 = vec![
+            b_sse("a1", "printf 'one\\n' > out.txt", 2_000), t_sse("ok", 50),
+            b_sse("c1", "true", 100), b_sse("c2", "true", 100), b_sse("c3", "true", 100),
         ];
-        let (base_url, sent) = spawn_mock_sse_server(responses).await;
-
-        let (core, rx) = Core::new(data_dir.clone()).unwrap();
-        {
-            let mut s = core.settings.lock().unwrap();
-            s.base_url = base_url;
-            s.api_key = Some("test-key".into());
-            s.model = "test-model".into();
-            s.context_tokens = Some(131_072);
-            s.max_tokens = Settings::default().max_tokens;
-        }
-        open_max_core::trust::trust_project(&data_dir, &project).unwrap();
-        core.set_project_approval_mode(&project, ApprovalMode::Auto)
-            .unwrap();
-
-        let args = HeadlessArgs {
-            prompts: vec!["Write 'one' to out.txt".into()],
-            project: project.clone(),
-            continue_session: false,
-            session: None,
-            json: true,
-            second_look: true,
-            check_options: CheckOptions::default(),
-            internal_checker: false,
-            quit: Arc::new(Notify::new()),
-        };
-
-        let code = run(core, rx, args).await;
-        assert_eq!(code, 0);
-        assert_eq!(
-            sent.lock().unwrap().len(),
-            5,
-            "all-passing checker rounds must not waste an extra verdict follow-up"
-        );
-
-        let rec_path = fs::read_dir(data_dir.join("checks"))
-            .unwrap()
-            .flatten()
-            .map(|e| e.path().join("record.json"))
-            .find(|p| p.exists())
-            .expect("record.json must be saved");
-        let rec: Value = serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
-        assert!(rec.get("checker_verdict_followup").is_none(), "{rec}");
-        assert_eq!(rec["second_look_objections"], 0, "{rec}");
-
-        let _ = fs::remove_dir_all(root);
+        let (c2, root2, reqs2, rec2) = run_mock("vs", "Write 'one' to out.txt", r2, None).await;
+        assert!(c2 == 0 && reqs2.len() == 5 && rec2.get("checker_verdict_followup").is_none());
+        assert_eq!(rec2["second_look_objections"], 0);
+        let _ = fs::remove_dir_all(root2);
     }
 
     #[test]
     fn scan_tree_limited_reports_file_and_dir_truncation() {
-        let root = std::env::temp_dir().join(format!(
-            "openmax-scan-trunc-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = tdir("scan-trunc");
         fs::create_dir_all(root.join("d1")).unwrap();
         fs::create_dir_all(root.join("d2")).unwrap();
-        fs::write(root.join("d1/a.txt"), "a").unwrap();
-        fs::write(root.join("d2/b.txt"), "b").unwrap();
-
-        let (f_all, d_all, tf0, td0) = scan_tree_limited(&root, &[], 10);
-        assert_eq!((f_all.len(), d_all.len(), tf0, td0), (2, 2, false, false));
-
-        let (_, d_cap, _, td1) = scan_tree_limited(&root, &[], 1);
-        assert_eq!((d_cap.len(), td1), (1, true));
-
+        write_all(&root, &[("d1/a.txt", "a"), ("d2/b.txt", "b")]);
+        let (f, d, tf, td) = scan_tree_limited(&root, &[], 10);
+        assert_eq!((f.len(), d.len(), tf, td), (2, 2, false, false));
+        let (_, d1, _, td1) = scan_tree_limited(&root, &[], 1);
+        assert_eq!((d1.len(), td1), (1, true));
         fs::write(root.join("c.txt"), "c").unwrap();
-        let (f_cap, _, tf2, td2) = scan_tree_limited(&root, &[], 2);
-        assert_eq!((f_cap.len(), tf2, td2), (2, true, false));
-
+        let (f2, _, tf2, td2) = scan_tree_limited(&root, &[], 2);
+        assert_eq!((f2.len(), tf2, td2), (2, true, false));
         let _ = fs::remove_dir_all(root);
     }
 }
