@@ -17,6 +17,10 @@ pub(crate) const MICRO_STEP_NOTE: &str = "[harness: 3+ single-call inspection tu
 pub(crate) const SLICE_SPIN_NOTE: &str = "[harness: repeated small slices on the same file. Read the full needed section in one read_file/ranges call or one bash command.]";
 pub(crate) const CLEAN_PASS_CONVERGE_NOTE: &str = "[harness: verification already passed with no new edits. If requirements are satisfied, stop tool calls and give a brief final summary.]";
 pub(crate) const SINGLE_EDIT_BATCH_NOTE: &str = "[harness: 3+ consecutive single-file edit_file calls. Batch multi-file edits with edit_file.files[] and pass verify=\"<cmd>\" to check in the same turn.]";
+pub(crate) const SPEC_AUDIT_NOTE: &str = "[harness: before finishing, re-read the original request line by line and run one check verifying: (1) every exact format, syntax, naming, and domain requirement on your deliverables; (2) edge cases beyond any single example; (3) any previously failing tests. Fix any gap and re-verify before replying.]";
+pub(crate) const EDIT_BASH_VERIFY_NOTE: &str = "[harness: alternating edit_file and bash turns. Pass verify=\"<cmd>\" on edit_file to edit and check in one turn.]";
+pub(crate) const BASH_EDIT_BYPASS_NOTE: &str = "[harness: 3+ workspace file edits via bash. Prefer edit_file (with edits[] / files[] and verify=\"<cmd>\") for safer, cleaner edits.]";
+pub(crate) const LONG_BASH_PACE_NOTE: &str = "[harness: long bash exploration with repeated timeouts since the last workspace edit. Apply your best validated finding to disk and run a concise end-to-end check.]";
 pub(crate) const BUDGET_NOTE_MARK: &str = "[harness: request budget:";
 const BUDGET_MARKS: [usize; 4] = [50, 75, 90, 100];
 pub(crate) const SPLIT_ADVICE: &str = "Send large content in parts: for a file, write_file the first part, then append the rest with edit_file (old_string is the last few lines you wrote, enough to be unique; new_string is those lines followed by the next part).";
@@ -155,7 +159,7 @@ pub(crate) fn rehydrate_approval_mode(msgs: &[ChatMessage]) -> Opt<ApprovalMode>
     let mut ls = rev.flat_map(|c| c.lines().rev());
     ls.find_map(|l| ns.iter().find(|(_, t)| l == t).map(|(m, _)| *m))
 }
-pub(crate) async fn narrate_approval_policy(c: &AC, s: &str, cur: ApprovalMode, m: &mut Msgs) {
+pub(crate) async fn narrate_approval_policy(c: &AC, s: &str, cur: ApprovalMode, m: &mut Msgs, sent: usize) {
     let role = m.last().map(|m| m.role.as_str());
     let Some(last) = role.filter(|&r| r == "tool" || r == "user") else { return };
     let (len, mut saved) = (m.len(), false);
@@ -166,7 +170,8 @@ pub(crate) async fn narrate_approval_policy(c: &AC, s: &str, cur: ApprovalMode, 
     });
     if !changed { return; }
     let text = execution_policy_note(cur);
-    if last == "tool" && !saved { append_and_emit_note(c, s, m, &text); } else { insert_note(c, s, m, if saved { len } else { len - 1 }, text); }
+    let frozen = saved || sent >= len;
+    if last == "tool" && !frozen { append_and_emit_note(c, s, m, &text); } else { insert_note(c, s, m, if frozen { len } else { len - 1 }, text); }
 }
 pub(crate) type Stamp = Option<[u8; 32]>;
 type Daemon = (u32, u64, String);
@@ -254,7 +259,14 @@ pub(crate) fn is_meta(rel: &str) -> bool {
     rel.split('/').any(dir) || is_ephemeral_ext(Path::new(rel))
 }
 fn is_scratch(p: &str) -> bool {
-    p.starts_with("/tmp/openmax-scratch/") || p == "/tmp/openmax-scratch"
+    let path = Path::new(p);
+    let td = std::env::temp_dir();
+    p.starts_with("/tmp/openmax-scratch/")
+        || p == "/tmp/openmax-scratch"
+        || p.starts_with("/tmp/openmax-check/")
+        || p == "/tmp/openmax-check"
+        || path.starts_with(td.join("openmax-scratch"))
+        || path.starts_with(td.join("openmax-check"))
 }
 fn is_outside_meta(p: &Path) -> bool {
     let dir = p.components().any(|c| c.as_os_str().to_str().is_some_and(is_shared_meta_dir));
@@ -506,16 +518,33 @@ fn discards_stderr(s: &str) -> bool {
         r.is_some_and(|t| err || (out && t.match_indices("2>&1").any(|(j, _)| nd(t.as_bytes(), j.wrapping_sub(1)) && nd(t.as_bytes(), j + 4))))
     })
 }
+fn seg_args<'a>(s: &'a str, w: &str) -> Vec<&'a str> {
+    let ws: Vec<&str> = s.split_whitespace().collect();
+    let pos = ws.iter().position(|t| t.rsplit('/').next() == Some(w)).unwrap_or(0);
+    ws[pos.saturating_add(1).min(ws.len())..].to_vec()
+}
 pub(crate) fn is_pure_file_write_cmd(cmd: &str) -> bool {
-    const WR: &str = "cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|dd|tee|truncate|install|echo|printf|cat|sed|cd|export|true|:|perl|patch|awk|sort|uniq|cut|tr|ls|stat|head|tail|wc|pwd|find|nl|grep|egrep|fgrep|rg";
+    const WR: &str = "cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|dd|tee|truncate|install|echo|printf|cat|sed|cd|export|unset|set|shopt|local|readonly|true|:|perl|patch|awk|sort|uniq|cut|tr|ls|stat|head|tail|wc|pwd|find|nl";
     let segs = split_shell_segments(cmd);
     let mut it = segs.iter().map(|(s, _)| s.trim().trim_matches(['(', '{', ')', '}', ' ', '\t'])).filter(|s| !s.is_empty());
     let ok = |s: &str| {
         let w = cmd_head(s).0;
-        let git_ro = w == "git" && s.split_whitespace().any(|x| "status|diff|log|show|grep".split('|').any(|k| k == x));
-        w.is_empty() || w.starts_with('>') || git_ro || WR.split('|').any(|k| k == w)
+        let git_ro = w == "git" && crate::compaction::git_subcommand(&seg_args(s, w))
+            .is_some_and(|sub| "status|diff|log|show|grep".split('|').any(|k| k == sub));
+        let grep_ro = matches!(w, "grep" | "egrep" | "fgrep" | "rg")
+            && (s.contains('>') || !crate::compaction::is_quiet_grep(&seg_args(s, w)));
+        w.is_empty() || w.starts_with('>') || git_ro || grep_ro || WR.split('|').any(|k| k == w)
     };
     it.next().is_some_and(ok) && it.all(ok)
+}
+fn is_bash_file_edit(cmd: &str) -> bool {
+    split_shell_segments(cmd).into_iter().any(|(raw, _)| {
+        let w = cmd_head(raw).0;
+        matches!(w, "python" | "python3")
+            || (w == "cat" && (raw.contains('>') || raw.contains("<<")))
+            || (matches!(w, "sed" | "perl")
+                && seg_args(raw, w).iter().any(|f| f.starts_with("--in-place") || (f.starts_with('-') && !f.starts_with("--") && f.contains('i'))))
+    })
 }
 fn is_single_chain_ro_bash(cmd: &str) -> bool {
     crate::compaction::is_trivial_inspect_bash(cmd)
@@ -598,6 +627,7 @@ fn read_slice_target(args: &serde_json::Value) -> Opt<String> {
 }
 pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
     const SINKS: &str = "tail|head|cat|wc|tee|cut|tr|true|:|awk|sed";
+    const FILTER_SINKS: &str = "grep|rg|egrep|fgrep|sort|uniq";
     const KWS: &str = "cd|set|shopt|export|unset|local|readonly|if|elif|else|then|fi|for|while|until|do|done|case|esac";
     const SETUP: &str = "chmod|mkdir|rm|touch|ln";
     const TESTS: &str = "pytest|ctest|vitest|jest|mocha|rspec|phpunit|unittest|tox|nox|mypy|ruff|flake8|eslint|tsc|pyright|shellcheck";
@@ -619,16 +649,21 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
         let local = c.split_whitespace().find(|t| !matches!(*t, "builtin" | "command" | "env") && !t.contains('=')).is_some_and(|t| t.starts_with("./"));
         !triv(c) && (has(TESTS, w) || has(RUNNERS, w) || local)
     };
-    let and_gated = |from: usize| {
-        let (mut p, mut j) = (from, from);
-        while p > 0 && segs[p - 1].1 == ShellOp::Pipe { p -= 1; }
-        while j < segs.len() && segs[j].1 == ShellOp::Pipe { j += 1; }
-        if is_test_head(segs[p].0) || segs.get(j).is_none_or(|(_, o)| *o != ShellOp::And) { return false; }
-        for &(s, o) in &segs[j + 1..] {
+    let and_has_gate = |start: usize| {
+        for &(s, o) in &segs[start..] {
             if real_gate(s) { return true; }
             if !matches!(o, ShellOp::And | ShellOp::Pipe) { break; }
         }
         false
+    };
+    let pipe_head = |mut p: usize| {
+        while p > 0 && segs[p - 1].1 == ShellOp::Pipe { p -= 1; }
+        p
+    };
+    let and_gated = |from: usize| {
+        let (p, mut j) = (pipe_head(from), from);
+        while j < segs.len() && segs[j].1 == ShellOp::Pipe { j += 1; }
+        !is_test_head(segs[p].0) && segs.get(j).is_some_and(|(_, o)| *o == ShellOp::And) && and_has_gate(j + 1)
     };
     let (mut pf, mut ee, mut work, mut semi, mut saved_rc) = (false, false, false, false, None::<&str>);
     for (idx, &(raw, op)) in segs.iter().enumerate() {
@@ -658,15 +693,22 @@ pub(crate) fn is_masked_verify_cmd(cmd: &str) -> bool {
                 let (up, _) = cmd_head(seg);
                 if seg.contains('<') || !matches!(up, "echo" | "printf") {
                     let down = segs[idx + 1..].iter().find(|(s, _)| !s.trim().is_empty()).map_or("", |(s, _)| cmd_head(s).0);
-                    if (discards_stderr(seg) || has(SINKS, down)) && !and_gated(idx) { return true; }
+                    let test_filter = is_test_head(segs[pipe_head(idx)].0) && has(FILTER_SINKS, down);
+                    if (discards_stderr(seg) || has(SINKS, down) || test_filter) && !and_gated(idx) { return true; }
                 }
             }
             ShellOp::Semi | ShellOp::Newline if !ee && work => semi = true,
             ShellOp::Or => {
                 if let Some((r, rop)) = segs.get(idx + 1) {
-                    let (w, a) = cmd_head(r);
-                    let ok_next = *rop == ShellOp::And && segs[idx + 2..].iter().any(|(s, _)| !s.trim().is_empty() && !triv(s.trim()));
-                    if ex0(w, a) || (matches!(w, "true" | ":" | "echo" | "printf") && !ok_next) { return true; }
+                    let rt = r.trim();
+                    let (w, a) = cmd_head(rt);
+                    let ok_next = !is_test_head(seg) && *rop == ShellOp::And && and_has_gate(idx + 2);
+                    let masks = ex0(w, a)
+                        || matches!(w, "true" | ":" | "echo" | "printf")
+                        || has(SINKS, w)
+                        || triv(rt)
+                        || is_pure_file_write_cmd(rt);
+                    if ex0(w, a) || (masks && !ok_next) { return true; }
                 }
             }
             _ => {}
@@ -752,6 +794,16 @@ pub(crate) struct ClosingState {
     post_verify_ro: u8,
     converge_nudged: Opt<u32>,
     round_mutated: bool,
+    spec_audited_cycle: Opt<u32>,
+    edit_bash_wait: bool,
+    edit_bash_pairs: u8,
+    edit_bash_next: usize,
+    bash_edit_streak: u8,
+    bash_edit_next: usize,
+    bash_ms_since_edit: u64,
+    bash_timeouts_since_edit: u8,
+    long_bash_nudged_cycle: Opt<u32>,
+    thought_cut_iters: Vec<usize>,
 }
 pub(crate) struct ClosingCheck<'a> {
     project_root: &'a Path,
@@ -795,6 +847,23 @@ impl<'a> ClosingCheck<'a> {
             let (cur, v) = (file_stamp(p, true), ver.get(p).copied());
             v.map_or(cur.is_some() || rec.is_none(), |v| cur != v)
         })
+    }
+    pub(crate) fn is_clean_verified(&self) -> bool {
+        self.st.had_passing_bash && !self.is_dirty() && !self.st.last_bash_failed
+    }
+    pub(crate) fn observe_bash_time(&mut self, elapsed: std::time::Duration, output: &str) {
+        self.st.bash_ms_since_edit = self.st.bash_ms_since_edit.saturating_add(elapsed.as_millis() as u64);
+        if output.contains("timed out after ") {
+            self.st.bash_timeouts_since_edit = self.st.bash_timeouts_since_edit.saturating_add(1);
+        }
+    }
+    pub(crate) fn note_thought_cut(&mut self, iter: usize) -> bool {
+        self.st.thought_cut_iters.retain(|&at| iter.saturating_sub(at) < 15);
+        self.st.thought_cut_iters.push(iter);
+        self.st.thought_cut_iters.len() >= 2
+    }
+    fn has_ws_edit(&self) -> bool {
+        self.st.mutated.keys().any(|p| p.starts_with(&self.root_canon))
     }
     pub(crate) fn bash_loop_block(&self, name: &str, args: &serde_json::Value) -> Opt<&'static str> {
         let ((prev_cmd, _, _), streak, _) = self.st.bash_repeat?;
@@ -849,10 +918,23 @@ impl<'a> ClosingCheck<'a> {
             let a = arg(&calls[0]);
             a.get("files").is_none() && crate::tools::verify_command(&a).is_none()
         };
+        let unverified_edit = calls.len() == 1 && calls[0].function.name == "edit_file"
+            && crate::tools::verify_command(&arg(&calls[0])).is_none();
+        let single_bash = calls.len() == 1 && calls[0].function.name == "bash";
+        let has_ws_edit = self.has_ws_edit();
         let s = &mut self.st;
         s.single_ro_streak = u8::from(micro) * s.single_ro_streak.saturating_add(1);
         s.insp_streak = u8::from(insp_step) * s.insp_streak.saturating_add(1);
         s.single_edit_streak = u8::from(single_edit) * s.single_edit_streak.saturating_add(1);
+        if unverified_edit {
+            if s.edit_bash_wait { s.edit_bash_pairs = 0; }
+            s.edit_bash_wait = true;
+        } else if single_bash && s.edit_bash_wait {
+            s.edit_bash_wait = false;
+            s.edit_bash_pairs = s.edit_bash_pairs.saturating_add(1);
+        } else {
+            (s.edit_bash_wait, s.edit_bash_pairs) = (false, 0);
+        }
         match (slice, &mut s.slice_target) {
             (Some(p), Some((prev, n))) if *prev == p => *n = n.saturating_add(1),
             (Some(p), slot) => *slot = Some((p, 1)),
@@ -863,7 +945,7 @@ impl<'a> ClosingCheck<'a> {
             (Some((h, c)), slot) => *slot = Some((h, c, 1)),
             (None, slot) => *slot = None,
         }
-        let post = all_ro && s.edit_cycle > 0 && s.had_passing_bash && !s.last_bash_failed && !self.is_dirty();
+        let post = all_ro && has_ws_edit && s.edit_cycle > 0 && s.had_passing_bash && !s.last_bash_failed && !self.is_dirty();
         self.st.post_verify_ro = u8::from(post) * self.st.post_verify_ro.saturating_add(1);
     }
     pub(crate) fn take_loop_hint(&mut self) -> Opt<String> {
@@ -884,6 +966,18 @@ impl<'a> ClosingCheck<'a> {
             }
         }
         let (r, s) = (self.st.executed_rounds, &mut self.st);
+        if s.bash_ms_since_edit >= 180_000 && s.bash_timeouts_since_edit >= 2 && s.long_bash_nudged_cycle != Some(s.edit_cycle) {
+            s.long_bash_nudged_cycle = Some(s.edit_cycle);
+            return Some(LONG_BASH_PACE_NOTE.into());
+        }
+        if s.bash_edit_streak >= 3 && r >= s.bash_edit_next {
+            (s.bash_edit_streak, s.bash_edit_next) = (0, r + 8);
+            return Some(BASH_EDIT_BYPASS_NOTE.into());
+        }
+        if s.edit_bash_pairs >= 2 && r >= s.edit_bash_next {
+            (s.edit_bash_pairs, s.edit_bash_next) = (0, r + 8);
+            return Some(EDIT_BASH_VERIFY_NOTE.into());
+        }
         if s.post_verify_ro >= 6 && s.converge_nudged != Some(s.edit_cycle) {
             (s.converge_nudged, s.post_verify_ro, s.single_ro_streak, s.insp_streak) = (Some(s.edit_cycle), 0, 0, 0);
             return Some(CLEAN_PASS_CONVERGE_NOTE.into());
@@ -991,11 +1085,23 @@ impl<'a> ClosingCheck<'a> {
             if mutated {
                 (self.st.edit_cycle, self.st.edited_after_bash, self.st.post_verify_ro, self.st.round_mutated) =
                     (self.st.edit_cycle.saturating_add(1), true, 0, true);
+                (self.st.bash_edit_streak, self.st.bash_ms_since_edit, self.st.bash_timeouts_since_edit) = (0, 0, 0);
+                self.st.thought_cut_iters.clear();
             }
             if let Some(vcmd) = crate::tools::verify_command(args) {
-                if let Some((_, rest)) = output.split_once("\n[verify exit 0]") {
-                    if !is_masked_verify_cmd(vcmd) && !has_unhandled_crash_output(rest) { self.mark_verified(); }
-                } else if output.split_once("\n[verify ").is_some_and(|(_, r)| !r.starts_with("skipped:")) { self.mark_bash_fail(true); }
+                if let Some((_, rest)) = output.rsplit_once("\n[verify ") {
+                    if let Some(body) = rest.strip_prefix("exit 0]") {
+                        if !is_masked_verify_cmd(vcmd)
+                            && !crate::compaction::is_trivial_inspect_bash(vcmd)
+                            && !is_pure_file_write_cmd(vcmd)
+                            && !has_unhandled_crash_output(body)
+                        {
+                            self.mark_verified();
+                        }
+                    } else if !rest.starts_with("skipped:") {
+                        self.mark_bash_fail(true);
+                    }
+                }
             }
             return mutated || targets.iter().any(|p| !is_scratch(p));
         }
@@ -1005,7 +1111,7 @@ impl<'a> ClosingCheck<'a> {
         if let Some(before) = pre.as_ref().and_then(|s| s.before_pids.as_ref()) {
             self.add_daemons(proc_watch::new_daemons(before, &self.root_canon), &cmd);
         }
-        let (mut changed_paths, mut deleted_tracked, mut post_ws) = (Vec::new(), false, None);
+        let (mut changed_paths, mut deleted_any, mut deleted_tracked, mut post_ws) = (Vec::new(), false, false, None);
         if let Some(snap) = pre {
             let after = snapshot_ws(&self.root_canon, self.is_git, &self.st.mutated);
             for (p, st) in &after {
@@ -1020,30 +1126,37 @@ impl<'a> ClosingCheck<'a> {
                     self.st.verified.remove(p);
                     self.st.edit_counts.remove(p);
                 }
+                deleted_any = true;
             }
             post_ws = Some(after);
         }
         let was_dirty = self.is_dirty();
-        let changed = deleted_tracked || !changed_paths.is_empty();
+        let changed = deleted_any || !changed_paths.is_empty();
         let triv = crate::compaction::is_trivial_inspect_bash;
         let clean_pass = ok && !is_masked_verify_cmd(&cmd) && !has_unhandled_crash_output(output);
         let redir = cmd.contains('>') || cmd.contains("<<");
         let artifact_only = clean_pass
-            && !deleted_tracked
+            && !deleted_any
             && !changed_paths.is_empty()
             && !triv(&cmd)
             && !is_pure_file_write_cmd(&cmd)
             && !(was_dirty && redir)
             && changed_paths.iter().all(|p| is_artifact_path(p));
+        let ws_code_edit = !artifact_only && changed_paths.iter().any(|p| p.starts_with(&self.root_canon) && !is_artifact_path(p));
         for p in changed_paths {
             let st = file_stamp(&p, true);
             if artifact_only { self.st.mutated.insert(p, st); } else { self.bump_edit(p, st); }
         }
         if changed {
             self.st.round_mutated = true;
-            if !artifact_only {
+            if !artifact_only && (deleted_tracked || ws_code_edit || self.is_dirty()) {
                 (self.st.edit_cycle, self.st.edited_after_bash, self.st.post_verify_ro) =
                     (self.st.edit_cycle.saturating_add(1), true, 0);
+                (self.st.bash_ms_since_edit, self.st.bash_timeouts_since_edit) = (0, 0);
+                self.st.thought_cut_iters.clear();
+            }
+            if ws_code_edit && is_bash_file_edit(&cmd) {
+                self.st.bash_edit_streak = self.st.bash_edit_streak.saturating_add(1);
             }
             (self.st.bash_repeat, self.st.bash_repeat_ws) = (None, None);
         } else if !cmd.trim().is_empty() {
@@ -1054,16 +1167,24 @@ impl<'a> ClosingCheck<'a> {
             }
             self.st.bash_repeat_ws = post_ws;
         }
-        let trailing_v = cmd.rsplit_once("&&").is_some_and(|(_, t)| {
-            let t = t.trim();
-            !t.is_empty() && !t.contains('>') && !t.contains("<<") && !triv(t)
+        let segs = split_shell_segments(&cmd);
+        let trailing_v = segs.iter().rposition(|(_, op)| *op == ShellOp::And).is_some_and(|idx| {
+            let rest = &segs[idx + 1..];
+            !rest.is_empty()
+                && rest.iter().all(|(s, _)| !s.contains('>') && !s.contains("<<"))
+                && rest.iter().any(|(s, _)| { let s = s.trim(); !s.is_empty() && !triv(s) && !is_pure_file_write_cmd(s) })
+        });
+        let quiet_assert = segs.iter().any(|(s, _)| {
+            let w = cmd_head(s).0;
+            matches!(w, "cmp" | "diff" | "test" | "[" | "[[")
+                || (matches!(w, "grep" | "egrep" | "fgrep" | "rg") && crate::compaction::is_quiet_grep(&seg_args(s, w)))
         });
         let t = output.trim();
         let e1 = matches!(t.strip_prefix("Error: ").unwrap_or(t), "exit code 1" | "exit code 1\n(no output)");
         let ro_triv = self.st.mutated.is_empty() && !changed && triv(&cmd);
         if !ok {
-            if !ro_triv && !(self.st.had_passing_bash && !changed && e1) { self.mark_bash_fail(!changed); }
-        } else if clean_pass && ((artifact_only && !was_dirty) || (changed && trailing_v) || (!changed && !triv(&cmd))) {
+            if !ro_triv && !(self.st.had_passing_bash && !changed && e1 && !quiet_assert) { self.mark_bash_fail(!changed); }
+        } else if clean_pass && ((artifact_only && !was_dirty) || (changed && trailing_v) || (!changed && !triv(&cmd) && !is_pure_file_write_cmd(&cmd))) {
             self.mark_verified();
         }
         changed
@@ -1081,12 +1202,13 @@ impl<'a> ClosingCheck<'a> {
     fn note_if_due_with_env(&mut self, i: usize, n: usize, ro: bool, e: Opt<&str>) -> Opt<String> {
         self.note_if_due_full(i, n, ro, "Completed.", e)
     }
-    fn note_if_due_full(&mut self, i: usize, n: usize, ro: bool, reply: &str, e: Opt<&str>) -> Opt<String> {
+    pub(crate) fn note_if_due_full(&mut self, i: usize, n: usize, ro: bool, reply: &str, e: Opt<&str>) -> Opt<String> {
         let chk = e.is_some_and(|v| !v.is_empty() && !v.ends_with("-author"));
         if ro || chk || self.st.executed_rounds < 3 || i + 1 >= n || self.st.emitted_count >= 2 {
             return None;
         }
         let dirty = self.is_dirty();
+        let has_ws_edit = self.has_ws_edit();
         let zero_edit_due = !self.st.asked_zero_edit
             && self.st.executed_rounds >= 5
             && self.st.mutated.is_empty()
@@ -1095,6 +1217,12 @@ impl<'a> ClosingCheck<'a> {
         let s = &mut self.st;
         let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
         let failed_bash = !s.mutated.is_empty() && s.last_bash_failed && !s.asked_failure;
+        let spec_audit_due = !dirty
+            && has_ws_edit
+            && !s.last_bash_failed
+            && s.spec_audited_cycle != Some(s.edit_cycle)
+            && s.asked_cycle != Some(s.edit_cycle)
+            && s.converge_nudged != Some(s.edit_cycle);
         let note = if unverified && (s.edited_after_bash || !failed_bash) {
             Some(UNVERIFIED_EDIT_NOTE.into())
         } else if failed_bash {
@@ -1107,7 +1235,9 @@ impl<'a> ClosingCheck<'a> {
         } else {
             None
         };
-        let note = note.or_else(|| zero_edit_due.then(|| { s.asked_zero_edit = true; ZERO_EDIT_STOP_NOTE.into() }));
+        let note = note
+            .or_else(|| zero_edit_due.then(|| { s.asked_zero_edit = true; ZERO_EDIT_STOP_NOTE.into() }))
+            .or_else(|| spec_audit_due.then(|| { s.spec_audited_cycle = Some(s.edit_cycle); SPEC_AUDIT_NOTE.into() }));
         if note.is_some() {
             (s.asked_cycle, s.asked_failure, s.asked_daemon, s.emitted_count) = (Some(s.edit_cycle), true, true, s.emitted_count.saturating_add(1));
         }
@@ -1274,10 +1404,13 @@ pub(crate) fn malformed_args_snippet(raw: &str, err: Opt<&serde_json::Error>) ->
 pub(crate) enum CutKind {
     Thought,
     Text,
+    Call,
     Lost,
     Unseen,
 }
 pub(crate) fn cut_kind(max: usize, r: &crate::client::CompletionResult) -> CutKind {
+    if r.dropped_cut_tool_use { return CutKind::Call; }
+    if r.dropped_cut_thinking { return CutKind::Thought; }
     let a = r.reasoning_content.as_deref().unwrap_or("");
     let b = r.reasoning.as_deref().unwrap_or("");
     let th = if b.len() > a.len() { b } else { a };
@@ -1343,7 +1476,7 @@ fn written_call_note(valid: bool) -> String {
 }
 pub(crate) fn reply_cut_note(max: usize, kind: CutKind, room: OU, kept: bool) -> String {
     let b = match kind {
-        CutKind::Lost => {
+        CutKind::Call | CutKind::Lost => {
             let t = room.map_or_else(|| format!(", and written again whole it will be cut the same way. {SPLIT_ADVICE}"), |r| format!(". The next reply alone may be up to {r} tokens: send that call again now, whole."));
             format!("while writing something that did not arrive here, most likely one tool call larger than the limit; nothing of it ran{t}")
         }
@@ -1370,9 +1503,13 @@ pub(crate) fn thought_loop_note(max: usize) -> String {
     const ACT: &str = "run a short script or tool call to inspect, compute, or edit instead of deriving in thought, or give your final answer now.";
     format!("[reply cut: it reached max_tokens ({max}) in reasoning repeatedly without emitting a tool call, so the circular thought was not retained. Immediately {ACT}]")
 }
-pub(crate) fn continuation_note(cap: bool, ask: &mut bool, lim: usize, k: CutKind, r: OU, kept: bool, lp: bool) -> String {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn continuation_note(cap: bool, ask: &mut bool, lim: usize, k: CutKind, r: OU, kept: bool, lp: bool, rep_th: bool) -> String {
     if cap && lp && k == CutKind::Thought {
         thought_loop_note(lim)
+    } else if cap && rep_th && k == CutKind::Thought {
+        let mid = if kept { "" } else { " and was not retained" };
+        format!("[reply cut: it reached max_tokens ({lim}) in reasoning before any tool call{mid}; write a short script to compute or test directly instead of deriving in prose, or emit your tool call now.]")
     } else if cap {
         reply_cut_note(lim, k, r, kept)
     } else {
@@ -1750,7 +1887,7 @@ mod tests {
             match kind {
                 CutKind::Thought => assert_eq!(roomy, before, "{case}"),
                 CutKind::Text => assert_eq!(roomy, "[reply cut: it reached max_tokens (4096) while writing text. The next reply alone may be up to 16384 tokens: continue the text from exactly where it stopped, without repeating any of it.]", "{case}"),
-                CutKind::Lost | CutKind::Unseen => assert!(roomy.contains("The next reply alone may be up to 16384 tokens") && roomy.ends_with("again now, whole.]") && !roomy.contains("in parts"), "{case}: {roomy}"),
+                CutKind::Call | CutKind::Lost | CutKind::Unseen => assert!(roomy.contains("The next reply alone may be up to 16384 tokens") && roomy.ends_with("again now, whole.]") && !roomy.contains("in parts"), "{case}: {roomy}"),
             }
             assert_eq!(kind == CutKind::Text, want == "text", "{case}");
         }
@@ -1771,6 +1908,7 @@ mod tests {
             Some(32_768),
             false,
             true,
+            false,
         );
         assert_eq!(loop_with_room, thought_loop_note(16_384));
         assert!(
@@ -2103,6 +2241,10 @@ mod tests {
             "ok",
             pre,
         );
+        assert_eq!(
+            cc.note_if_due_with_env(3, 20, false, None).as_deref(),
+            Some(SPEC_AUDIT_NOTE)
+        );
         assert!(cc.note_if_due_with_env(3, 20, false, None).is_none());
 
         // Edit to v2, then revert back to v1 -> on-disk SHA-256 matches verified!
@@ -2125,9 +2267,15 @@ mod tests {
             None,
         );
         assert!(
-            cc.note_if_due_with_env(4, 20, false, None).is_none(),
+            !cc.is_dirty(),
             "reverted file matches verified SHA-256"
         );
+        assert_eq!(
+            cc.note_if_due_with_env(4, 20, false, None).as_deref(),
+            Some(SPEC_AUDIT_NOTE),
+            "reverted edit cycle stays clean (only warm 1-shot spec audit, never UNVERIFIED_EDIT_NOTE)"
+        );
+        assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2225,20 +2373,25 @@ mod tests {
             Some(UNVERIFIED_EDIT_NOTE)
         );
 
-        // Compound write + verify clears dirty state!
+        // Compound write + real verify clears dirty state!
         let pre2 = cc.before_bash(
             "bash",
-            &serde_json::json!({"command": "echo c > f.txt && true"}),
+            &serde_json::json!({"command": "echo c > f.txt && test -s f.txt"}),
         );
         std::fs::write(dir.join("f.txt"), "c\n").unwrap();
         assert!(cc.record(
             "bash",
-            &serde_json::json!({"command": "echo c > f.txt && true"}),
+            &serde_json::json!({"command": "echo c > f.txt && test -s f.txt"}),
             true,
             true,
             "",
             pre2
         ));
+        assert!(!cc.is_dirty());
+        assert_eq!(
+            cc.note_if_due_with_env(4, 20, false, None).as_deref(),
+            Some(SPEC_AUDIT_NOTE)
+        );
         assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2278,13 +2431,18 @@ mod tests {
         bump_rounds(&mut cc, 3);
         cc.record(
             "write_file",
-            &serde_json::json!({"path": "a.txt", "verify": "true"}),
+            &serde_json::json!({"path": "a.txt", "verify": "test -s a.txt"}),
             true,
             true,
             "wrote\n[verify exit 0]\nok",
             None,
         );
-        assert!(cc.note_if_due_with_env(3, 20, false, None).is_none());
+        assert!(!cc.is_dirty());
+        assert_eq!(
+            cc.note_if_due_with_env(3, 20, false, None).as_deref(),
+            Some(SPEC_AUDIT_NOTE)
+        );
+        cc.st.emitted_count = 0;
 
         std::fs::write(dir.join("a.txt"), "v2\n").unwrap();
         cc.record(
@@ -2345,10 +2503,10 @@ mod tests {
             Some(FAILING_BASH_NOTE)
         );
         // Clean pass clears failure & verifies v1.
-        let pre2 = cc.before_bash("bash", &serde_json::json!({"command": "true"}));
+        let pre2 = cc.before_bash("bash", &serde_json::json!({"command": "test -s a.txt"}));
         cc.record(
             "bash",
-            &serde_json::json!({"command": "true"}),
+            &serde_json::json!({"command": "test -s a.txt"}),
             true,
             true,
             "",
@@ -2856,8 +3014,12 @@ mod tests {
             "",
             pre_rm,
         );
-        assert!(!rm_changed, "cleanup rm of non-tool-edited file must not dirty ClosingCheck");
+        assert!(rm_changed, "CE-4c: non-git rm of untracked file reports changed=true without dirtying clean state");
         assert!(!cc.is_dirty());
+        assert_eq!(
+            cc.note_if_due_with_env(4, 20, false, None).as_deref(),
+            Some(SPEC_AUDIT_NOTE)
+        );
         assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
 
         // Deleting a file that WAS edited via edit_file/write_file in this session DOES dirty ClosingCheck.
@@ -2979,6 +3141,7 @@ mod tests {
             "pytest; rc=$?; echo done",
             "pytest; rc=$?; rc=0; exit $rc",
             "cargo check; rc=$?; cargo test; exit $rc",
+            "pytest 2>&1 >/dev/null | grep ok",
         ] {
             assert!(is_masked_verify_cmd(masked), "expected masked: {masked}");
         }
@@ -2998,7 +3161,6 @@ mod tests {
             "cd /app; pytest && echo done",
             "curl -s http://localhost:8000 | sort | uniq -c",
             "python3 test.py | python3 validator.py",
-            "pytest 2>&1 >/dev/null | grep ok",
             "set -e; pytest; echo done",
             "set -e\npytest tests/\necho done",
             "set -e\npython3 - <<'EOF'\nassert 1 == 1\nEOF\necho done",
@@ -3590,6 +3752,10 @@ mod tests {
         let pre_chk = cc.before_bash("bash", &serde_json::json!({"command": "python3 -m py_compile steal.py"}));
         cc.record("bash", &serde_json::json!({"command": "python3 -m py_compile steal.py"}), true, true, "ok", pre_chk);
         assert!(!cc.is_dirty());
+        assert_eq!(
+            cc.note_if_due_with_env(4, 20, false, None).as_deref(),
+            Some(SPEC_AUDIT_NOTE)
+        );
         assert!(cc.note_if_due_with_env(4, 20, false, None).is_none());
 
         // 2. Already clean: `./cli_tool` writing `.png` / `.csv` / `.txt` stays clean and does NOT bump edit_cycle.

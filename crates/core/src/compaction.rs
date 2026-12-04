@@ -18,7 +18,8 @@ pub(crate) const DIGEST_PREFIX: &str = "[context note:";
 pub(crate) const MILESTONE_PREFIX: &str = "[epoch milestone ";
 pub(crate) const EPOCH_FRONTIER_WINDOW: usize = 32_768;
 pub(crate) const EOQ_MIN_TOKENS: usize = 80_000;
-pub(crate) const EOQ_MAX_TOKENS: usize = 240_000;
+pub(crate) const EOQ_LARGE_MIN_TOKENS: usize = 180_000;
+pub(crate) const EOQ_MAX_TOKENS: usize = 320_000;
 pub(crate) const EOQ_WORKSET_FLOOR_TOKENS: usize = 160_000;
 pub(crate) const EOQ_WORKSET_READ_TOKENS: usize = 25_000;
 pub(crate) const EPOCH_KEEP_EXCHANGES: usize = 5;
@@ -216,7 +217,8 @@ async fn ask_notes(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spend) -> Opt<
         }
     }
 }
-async fn summarize_compaction(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spend) -> Res<Notes> {
+pub(crate) async fn summarize_compaction(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spend) -> Res<Notes> {
+    use crate::config::ReasoningEffort as E;
     let (low, mut msgs) = match c.client.low_effort_notes(s) {
         Some((cl, m)) => (Some(cl), m),
         None => (None, notes_messages(c.client, s)),
@@ -227,33 +229,40 @@ async fn summarize_compaction(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spe
     if !sp.admits(est) {
         return Err("the notes request would pass the turn's token ceiling".into());
     }
-    let (mut lim, mut again) = (sp.cap_reply(nc.reply_reserve), true);
+    let hi_eff = low.is_none() && matches!(nc.reasoning_effort, Some(E::Medium | E::High | E::XHigh | E::Max));
+    let start = if hi_eff {
+        let win_room = nc.reply_bounds.1.saturating_sub(1024 + est).max(nc.reply_reserve);
+        nc.reply_reserve.max(8_192).min(nc.reply_bounds.0).min(win_room)
+    } else {
+        nc.reply_reserve
+    };
+    let (mut lim, mut again, mut prev) = (sp.cap_reply(start), true, None::<Notes>);
     let (res, body) = loop {
         let mut us = Vec::new();
-        let on = |d| {
-            if let StreamDelta::Usage(u) = d {
-                us.push(u);
-            }
-        };
+        let on = |d| { if let StreamDelta::Usage(u) = d { us.push(u); } };
         let out = nc.stream_chat(&msgs, lim, c.schemas, c.cancelled.clone(), on).await;
         us.into_iter().for_each(|u| sp.charge(core, sid, u));
-        let r = out.map_err(|e| {
-            sp.tokens = sp.tokens.saturating_add(est + lim);
-            format!("the notes request failed: {}", crate::text::one_line(&e))
-        })?;
+        let r = match out {
+            Ok(r) => r,
+            Err(e) => {
+                sp.tokens = sp.tokens.saturating_add(est + lim);
+                if let Some(best) = prev { return Ok(best); }
+                return Err(format!("the notes request failed: {}", crate::text::one_line(&e)));
+            }
+        };
         sp.record(core, sid, est, &r);
         let can = again && !c.cancelled.is_cancelled() && sp.admits(est);
         if !r.tool_calls.is_empty() && can && *f {
             (lim, again, *f) = (sp.cap_reply(lim), false, false);
-            if let Some(a) = msgs.last_mut() {
-                a.content = Some(format!("{NOTES_ASK}\n\n{NOTES_ONLY}"));
-            }
+            if let Some(a) = msgs.last_mut() { a.content = Some(format!("{NOTES_ASK}\n\n{NOTES_ONLY}")); }
             continue;
         }
         let body = crate::client::strip_leading_think(&r.content).unwrap_or_else(|| r.content.clone());
         let cap = (lim * 2).min(nc.reply_bounds.0).min(nc.reply_bounds.1.saturating_sub(1024 + est));
-        let (room, empty) = (sp.cap_reply(cap), body.trim().is_empty());
-        if r.finish_reason == "length" && empty && can && room > lim {
+        let room = sp.cap_reply(cap);
+        if r.finish_reason == "length" && can && room > lim {
+            let trimmed = body.trim().replace('\r', "");
+            if !trimmed.is_empty() && r.tool_calls.is_empty() { prev = Some((trimmed, true)); }
             (lim, again) = (room, false);
             continue;
         }
@@ -261,7 +270,7 @@ async fn summarize_compaction(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spe
     };
     let fr = &res.finish_reason;
     if matches!(fr.as_str(), TRUNCATED | "cancelled") {
-        return Err(format!("the notes reply ended {fr}"));
+        return prev.ok_or_else(|| format!("the notes reply ended {fr}"));
     }
     let (cut, no_calls) = (fr == "length", res.tool_calls.is_empty());
     let mut sum = body;
@@ -270,6 +279,7 @@ async fn summarize_compaction(c: &Ctx<'_>, s: &[Msg], f: &mut bool, sp: &mut Spe
     }
     let sum = sum.trim().replace('\r', "");
     if sum.is_empty() || !no_calls {
+        if let Some(best) = prev { return Ok(best); }
         let why = ["made a call", "had no text"][usize::from(no_calls)];
         return Err(format!("the notes reply {why} (finish_reason {fr})"));
     }
@@ -554,6 +564,7 @@ fn eoq_calc(
     w: usize,
     la: Opt<usize>,
     lo_cap: usize,
+    hi_cap: usize,
     payback: bool,
 ) -> usize {
     let fin = |v: f64, lo: f64, d: f64| if v.is_finite() { v.max(lo) } else { d };
@@ -562,14 +573,15 @@ fn eoq_calc(
     let k = (r - 1.0) * re + r * 0.40 * rd + 12_000.0 * ocr;
     let eoq = (2.0 * k * d).max(0.0).sqrt();
     let raw = if payback { eoq.max(k / 6.0) } else { eoq };
-    let hi = eoq_cap(w, la, EOQ_MAX_TOKENS);
+    let lo_cap = if w >= 512_000 { lo_cap.max(EOQ_LARGE_MIN_TOKENS) } else { lo_cap };
+    let hi = eoq_cap(w, la, hi_cap);
     let lo = ((w as f64 * 0.65).floor() as usize).clamp(16_384, lo_cap).min(hi);
     (raw.round() as usize).clamp(lo, hi)
 }
 #[cfg(test)]
 pub(crate) fn eoq_threshold(r: f64, re: f64, em: f64, rd: f64, w: usize, la: Opt<usize>) -> usize {
     let ocr = if r.is_finite() { (r.max(1.0) * 4.0).clamp(1.0, 200.0) } else { DEFAULT_OUTPUT_CACHE_RATIO };
-    eoq_calc(r, ocr, re, em, rd, w, la, EOQ_MIN_TOKENS, true)
+    eoq_calc(r, ocr, re, em, rd, w, la, EOQ_MIN_TOKENS, EOQ_MAX_TOKENS, true)
 }
 #[derive(Default)]
 pub(crate) struct EpochController {
@@ -580,6 +592,7 @@ pub(crate) struct EpochController {
     pub(crate) turns_since_fold: u32,
     pub(crate) ema_delta: f64,
     pub(crate) semantic_handoff: bool,
+    pub(crate) verified_clean: bool,
     prev_tier2_tok: Opt<usize>,
 }
 impl EpochController {
@@ -609,10 +622,17 @@ impl EpochController {
         let aged = (rd < EOQ_WORKSET_READ_TOKENS && age >= EPOCH_AGED_LOW_RD_TURNS) || age >= EPOCH_AGED_TURNS;
         let active_ws = rd >= EOQ_WORKSET_READ_TOKENS && age < EPOCH_AGED_TURNS;
         let eff_rd = if aged { 0.0 } else { rd as f64 };
-        let lo_cap = if active_ws { EOQ_WORKSET_FLOOR_TOKENS } else { EOQ_MIN_TOKENS };
-        let base = eoq_calc(r, ocr, 1_000.0 + t_tok as f64, ema, eff_rd, w, la, lo_cap, !aged);
+        let lo_cap = if ep.context_tokens >= 512_000 {
+            EOQ_LARGE_MIN_TOKENS
+        } else if active_ws {
+            EOQ_WORKSET_FLOOR_TOKENS
+        } else {
+            EOQ_MIN_TOKENS
+        };
+        let hi_cap = EOQ_MAX_TOKENS.min(ep.compaction_tokens);
+        let base = eoq_calc(r, ocr, 1_000.0 + t_tok as f64, ema, eff_rd, w, la, lo_cap, hi_cap, !aged);
         let scale = 1.10_f64.powi(self.folds.min(32) as i32);
-        let c = ((base as f64 * scale).round() as usize).min(eoq_cap(w, la, usize::MAX));
+        let c = ((base as f64 * scale).round() as usize).min(eoq_cap(w, la, ep.compaction_tokens));
         (t1, tail, act, t_tok, c)
     }
     pub(crate) fn next_epoch_num(&self, msgs: &[Msg]) -> u32 {
@@ -660,6 +680,7 @@ impl EpochController {
             let age = self.epoch_turns(ms, t1_end(ms));
             self.eligible(ep, s, age) && {
                 let (t1, tail, act, tail_tok, c) = self.metrics(ep, win, ms, f, est);
+                let c = if self.verified_clean { c.saturating_add(c / 2) } else { c };
                 act >= c && tail > t1 && act > 0 && act.saturating_sub(tail_tok) * 2 >= act
             }
         };
@@ -989,6 +1010,22 @@ fn push_unique(xs: &mut Vec<String>, item: String, cap: usize) {
         xs.remove(0);
     }
 }
+pub(crate) fn git_subcommand<'a>(r: &[&'a str]) -> Opt<&'a str> {
+    const VAL: &str = "-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix";
+    let mut i = 0;
+    while let Some(&w) = r.get(i) {
+        if w == "--" { return None; }
+        if VAL.split('|').any(|f| f == w) { i += 2; continue; }
+        if w.starts_with('-') { i += 1; continue; }
+        return Some(w);
+    }
+    None
+}
+pub(crate) fn is_quiet_grep(r: &[&str]) -> bool {
+    r.iter()
+        .take_while(|&&f| f != "--")
+        .any(|&f| f == "--quiet" || f == "--silent" || (f.starts_with('-') && !f.starts_with("--") && f.contains('q')))
+}
 pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
     const INS: &str = "ls|stat|cat|head|tail|wc|pwd|echo|printf|find|nl|less|more|file|which";
     const F_WR: &str = "-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls";
@@ -1009,13 +1046,10 @@ pub(crate) fn is_trivial_inspect_bash(cmd: &str) -> bool {
         let a: Vec<&str> = seg.split_whitespace().skip_while(env).collect();
         let r = a.get(1..).unwrap_or(&[]);
         match a.first().map(|x| x.rsplit('/').next().unwrap_or(x)) {
-            Some("git") => {
-                let sub = r.iter().find(|w| !w.starts_with('-'));
-                !r.iter().any(out) && sub.is_some_and(|s| has(&[*s], "status|diff|log|show|grep"))
-            }
+            Some("git") => !r.iter().any(out) && git_subcommand(r).is_some_and(|s| has(&[s], "status|diff|log|show|grep")),
             Some("find") => !has(r, F_WR),
             Some("sed") => has(r, "-n|--quiet|--silent") && !r.iter().any(ip),
-            Some("grep" | "egrep" | "fgrep" | "rg") => !has(r, "-q|--quiet|--silent"),
+            Some("grep" | "egrep" | "fgrep" | "rg") => !is_quiet_grep(r),
             Some(p) => INS.split('|').any(|i| i == p),
             None => false,
         }
@@ -1114,10 +1148,10 @@ impl WorkspaceProjection {
                     continue;
                 }
                 if is_v {
-                    if let Some((_, out)) = body.split_once("\n[verify exit 0]\n") {
-                        last_v = Some(format_bash_outcome(&cmd, out));
-                    } else if let Some((_, r)) = body.split_once("\n[verify ") {
-                        if !r.starts_with("skipped:") {
+                    if let Some((_, r)) = body.rsplit_once("\n[verify ") {
+                        if let Some(out) = r.strip_prefix("exit 0]\n") {
+                            last_v = Some(format_bash_outcome(&cmd, out));
+                        } else if !r.starts_with("skipped:") {
                             last_v = Some(format_bash_outcome(&cmd, &format!("Error: {r}")));
                         }
                     }
@@ -1198,12 +1232,24 @@ fn rollup_milestones(old: &[Msg], archive: &str) -> Msg {
     let s = format!("{MILESTONE_PREFIX}{a}..{b} | rolled up {n} epochs]{sep}{body}\nArchive: {archive}");
     Msg::note(s)
 }
-fn scrub_dangling_unchanged(m: &mut Msg) {
+fn is_collapsed_unchanged(seg: &str) -> bool {
+    let line = seg.trim_end_matches(['\r', '\n']);
+    line.strip_prefix("[lines ")
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.split_once(" unchanged"))
+        .is_some_and(|(r, t)| {
+            (t.is_empty() || t == " since earlier read")
+                && r.split_once('-').is_some_and(|(a, b)| {
+                    !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+                })
+        })
+}
+pub(crate) fn scrub_dangling_unchanged(m: &mut Msg) {
     let pre = crate::tools::UNCHANGED_READ_PREFIX;
-    let Some(c) = (m.role == "tool").then_some(m.content.as_deref()).flatten().filter(|c| c.contains(pre)) else { return };
+    let Some(c) = (m.role == "tool").then_some(m.content.as_deref()).flatten().filter(|c| c.contains(pre) || c.contains("[lines ")) else { return };
     let (mut out, mut hit) = (String::with_capacity(c.len()), false);
     for seg in c.split_inclusive('\n') {
-        if seg.starts_with(pre) {
+        if seg.starts_with(pre) || is_collapsed_unchanged(seg) {
             out.push_str(ARCHIVED_READ_STUB);
             if seg.ends_with('\n') { out.push('\n'); }
             hit = true;
@@ -1213,7 +1259,7 @@ fn scrub_dangling_unchanged(m: &mut Msg) {
     }
     if hit { m.content = Some(out); }
 }
-async fn fold_core(
+pub(crate) async fn fold_core(
     ctx: &Ctx<'_>,
     msgs: &mut Vec<Msg>,
     st: usize,
@@ -1245,14 +1291,26 @@ async fn fold_core(
     }
     let before = st + sum_tok(msgs, ctx.estimate);
     let (dropped, tail) = (&msgs[t1_at..tail_at], &msgs[tail_at..]);
+    let rest_idx = (!tail.iter().any(|m| m.effort.is_some()))
+        .then(|| dropped.iter().rposition(|m| m.effort.is_some()))
+        .flatten();
+    let actual: Vec<Msg> = dropped
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| rest_idx != Some(i))
+        .map(|(_, m)| m.clone())
+        .collect();
+    if actual.is_empty() {
+        return Ok(0);
+    }
     let arch_path = sessions::archive_display(ctx.core, ctx.session_id);
-    let drop_tok = to_real(sum_tok(dropped, ctx.estimate), ctx.factor);
-    let mut proj = WorkspaceProjection::build(ctx.project_root, dropped, outlines).await;
+    let drop_tok = to_real(sum_tok(&actual, ctx.estimate), ctx.factor);
+    let mut proj = WorkspaceProjection::build(ctx.project_root, &actual, outlines).await;
     proj.semantic_handoff = owned;
-    let text = proj.format(num, dropped.len(), drop_tok, &arch_path);
+    let text = proj.format(num, actual.len(), drop_tok, &arch_path);
     let ms = Msg::note(text.clone());
     let mut d = CompactionDigest::default();
-    dropped.iter().for_each(|m| d.record_message(m));
+    actual.iter().for_each(|m| d.record_message(m));
     let t1 = &msgs[head..t1_at];
     let (mut cand, mut arch) = (Vec::new(), Vec::new());
     cand.extend_from_slice(&msgs[..head]);
@@ -1260,7 +1318,7 @@ async fn fold_core(
     let over = |s: &[Msg], ex: usize| {
         to_real(sum_tok(s, ctx.estimate) + ex, ctx.factor) > TIER1_TOKEN_CAP
     };
-    let commit_head = if t1.len() >= 2 && over(t1, ms_tok) {
+    if t1.len() >= 2 && over(t1, ms_tok) {
         let (mut n, mut roll) = (2usize, rollup_milestones(&t1[..2], &arch_path));
         while n < t1.len() && over(&t1[n..], (ctx.estimate)(&roll) + ms_tok) {
             n += 1;
@@ -1269,14 +1327,13 @@ async fn fold_core(
         arch.extend_from_slice(&t1[..n]);
         cand.push(roll);
         cand.extend_from_slice(&t1[n..]);
-        head
     } else {
         cand.extend_from_slice(t1);
-        t1_at
-    };
+    }
+    let commit_head = cand.len();
     cand.push(ms);
-    arch.extend_from_slice(dropped);
-    cand.extend(restored_prompt(tail, dropped).cloned());
+    arch.extend_from_slice(&actual);
+    cand.extend(rest_idx.map(|i| dropped[i].clone()));
     let tail_start = cand.len();
     cand.extend_from_slice(tail);
     cand[tail_start..].iter_mut().for_each(scrub_dangling_unchanged);
@@ -1497,7 +1554,7 @@ fn enforce_budget(ms: &mut Vec<Msg>, b: usize, k: usize, st: usize, g: usize, e:
     }
     prune_transcript(ms, b, k, st, total, g, e)
 }
-fn prune_transcript(
+pub(crate) fn prune_transcript(
     ms: &mut Vec<Msg>,
     b: usize,
     k: usize,
@@ -1508,7 +1565,7 @@ fn prune_transcript(
 ) -> Opt<CompactionDigest> {
     let (target, head) = (cut_target(b, k, st, ms, est), pinned_head(ms));
     let prot = ms.len().saturating_sub(protected_tail_start(ms, head));
-    let has_note = ms.get(head).is_some_and(is_digest_message);
+    let notes = ms[head.min(ms.len())..].iter().take_while(|m| is_compaction_digest(m)).count();
     let mut d = CompactionDigest::default();
     let step = |ms: &[Msg], d: &mut CompactionDigest, at: usize, le: Opt<usize>| {
         let tools = || ms[at + 1..].iter().take_while(|m| m.role == "tool").count();
@@ -1517,14 +1574,14 @@ fn prune_transcript(
         let cost = |m: &Msg| { d.record_message(m); usize::from(!(m.effort.is_some() && !has_eff)) * est(m) };
         (end, ms[at..end].iter().map(cost).sum::<usize>())
     };
-    let can = ms.len() > head + prot + usize::from(has_note);
+    let can = ms.len() > head + prot + notes;
     let (mut cut, le) = (head, ms.iter().rposition(|x| x.effort.is_some()));
-    while can && total > target && ms.len() + head - cut > (head + 4).max(head + prot) {
+    while can && (total > target || cut <= head + notes) && ms.len() + head - cut > (head + 4).max(head + prot) {
         let (next, cost) = step(ms, &mut d, cut, le);
         (total, cut) = (total.saturating_sub(cost), next);
     }
+    if cut <= head + notes { return None; }
     ms.drain(head..cut);
-    if d.message_count == 0 { return None; }
     let note = Msg::note(d.format(None, None));
     match ms.get_mut(head).filter(|m| is_digest_message(m)) {
         Some(m) => *m = note,
@@ -1547,6 +1604,7 @@ fn prune_transcript(
             ms[head] = Msg::note(d.format(None, None));
         }
     }
+    ms[head + 1..].iter_mut().for_each(scrub_dangling_unchanged);
     Some(d)
 }
 
@@ -2881,14 +2939,9 @@ pub(crate) mod tests {
         assert_eq!(to_estimate(100_000, token_factor(None)), 100_000);
 
         let completion = |usage| CompletionResult {
-            content: String::new(),
-            tool_calls: Vec::new(),
-            reasoning_content: None,
-            reasoning: None,
-            reasoning_details: None,
             finish_reason: "stop".into(),
             usage,
-            calls_complete: false,
+            ..Default::default()
         };
         let reported = |prompt_tokens| {
             completion(Some(crate::client::Usage {
@@ -4844,11 +4897,16 @@ pub(crate) mod tests {
 
     #[test]
     fn eoq_threshold_formula_and_default_cache_ratio() {
-        assert_eq!((EOQ_MIN_TOKENS, EOQ_MAX_TOKENS), (80_000, 240_000));
-        // On >=256k windows with low ratio (r=5, ocr=20), modest inputs clamp to EOQ_MIN_TOKENS (80_000).
+        assert_eq!((EOQ_MIN_TOKENS, EOQ_LARGE_MIN_TOKENS, EOQ_MAX_TOKENS), (80_000, 180_000, 320_000));
+        // On <512k windows (>=256k), modest inputs clamp to EOQ_MIN_TOKENS (80_000);
+        // on >=512k windows, the safe large-context floor is EOQ_LARGE_MIN_TOKENS (180_000).
+        assert_eq!(
+            eoq_threshold(5.0, 5_000.0, 4_000.0, 0.0, 400_000, None),
+            EOQ_MIN_TOKENS
+        );
         assert_eq!(
             eoq_threshold(5.0, 5_000.0, 4_000.0, 0.0, 1_000_000, None),
-            EOQ_MIN_TOKENS
+            EOQ_LARGE_MIN_TOKENS
         );
         // Includes explicit output-amnesia penalty (12k * out_cache_ratio) + 0.40 re-read coupling:
         // r=10 (ocr=40), re=40_000, d=20_000, rd=40_000 => k = 360k + 160k + 480k = 1_000_000, sqrt(2*1e6*20k) = 200_000.
@@ -4856,37 +4914,41 @@ pub(crate) mod tests {
             eoq_threshold(10.0, 40_000.0, 20_000.0, 40_000.0, 1_000_000, None),
             200_000
         );
-        // Huge inputs clamp to EOQ_MAX_TOKENS (240_000) when long_above is unset.
+        // Huge inputs clamp to EOQ_MAX_TOKENS (320_000) when long_above is unset.
         assert_eq!(
             eoq_threshold(10.0, 100_000.0, 30_000.0, 200_000.0, 1_000_000, None),
             EOQ_MAX_TOKENS
         );
         // Price-aware Luna regime (r=12.5, ocr=50, rd=65k, d=2.5k, w=1M, la=272k) lands in ~180k-230k;
         // GLM regime (r=5, ocr=16.7, rd=0, d=2k, w=200k) lands in ~80k-135k; DeepSeek (w=128k) caps at ~109k.
-        let luna = eoq_calc(12.5, 50.0, 20_000.0, 2_500.0, 65_000.0, 1_000_000, Some(272_000), EOQ_MIN_TOKENS, true);
+        let luna = eoq_calc(12.5, 50.0, 20_000.0, 2_500.0, 65_000.0, 1_000_000, Some(272_000), EOQ_MIN_TOKENS, EOQ_MAX_TOKENS, true);
         assert!((180_000..=230_000).contains(&luna), "Luna C*={luna}");
-        let glm = eoq_calc(5.0, 16.7, 15_000.0, 2_000.0, 0.0, 200_000, None, EOQ_MIN_TOKENS, true);
+        let glm = eoq_calc(5.0, 16.7, 15_000.0, 2_000.0, 0.0, 200_000, None, EOQ_MIN_TOKENS, EOQ_MAX_TOKENS, true);
         assert!((80_000..=135_000).contains(&glm), "GLM C*={glm}");
-        let ds_cap = eoq_calc(10.0, 15.0, 80_000.0, 20_000.0, 80_000.0, 128_000, None, EOQ_MIN_TOKENS, true);
+        let ds_cap = eoq_calc(10.0, 15.0, 80_000.0, 20_000.0, 80_000.0, 128_000, None, EOQ_MIN_TOKENS, EOQ_MAX_TOKENS, true);
         assert_eq!(ds_cap, 108_800, "DeepSeek 128k caps at 0.85 * 128k = 108.8k");
     }
 
     #[test]
     fn eoq_threshold_read_risk_coupling_raises_threshold() {
+        let base_mid = eoq_threshold(10.0, 35_000.0, 20_000.0, 0.0, 400_000, None);
+        let with_reads_mid = eoq_threshold(10.0, 35_000.0, 20_000.0, 40_000.0, 400_000, None);
+        assert_eq!((base_mid, with_reads_mid), (178_326, 195_448));
         let base = eoq_threshold(10.0, 35_000.0, 20_000.0, 0.0, 1_000_000, None);
         let with_reads = eoq_threshold(10.0, 35_000.0, 20_000.0, 40_000.0, 1_000_000, None);
         assert!(
             with_reads > base,
             "active read risk should raise C*: base={base}, with_reads={with_reads}"
         );
-        assert_eq!((base, with_reads), (178_326, 195_448));
+        assert_eq!((base, with_reads), (EOQ_LARGE_MIN_TOKENS, 195_448));
     }
 
     #[test]
     fn eoq_threshold_is_monotonic_in_cache_ratio_and_caps_at_240k() {
-        // Modest delta on low-ratio endpoints stays lean at EOQ_MIN_TOKENS (80k).
+        // Modest delta stays at EOQ_MIN_TOKENS (80k) on <512k windows and EOQ_LARGE_MIN_TOKENS (180k) on >=512k.
         for (r, d, rd) in [(2.0, 2_000.0, 30_000.0), (5.0, 2_000.0, 30_000.0)] {
-            assert_eq!(eoq_threshold(r, 22_000.0, d, rd, 1_000_000, None), EOQ_MIN_TOKENS);
+            assert_eq!(eoq_threshold(r, 22_000.0, d, rd, 400_000, None), EOQ_MIN_TOKENS);
+            assert_eq!(eoq_threshold(r, 22_000.0, d, rd, 1_000_000, None), EOQ_LARGE_MIN_TOKENS);
         }
         // Strictly monotonic in r_cw across realistic heavy growth & read pressure.
         let rs = [1.0, 2.0, 5.0, 6.67, 8.0, 10.0, 11.25, 12.5, 20.0];
@@ -4948,8 +5010,12 @@ pub(crate) mod tests {
             EOQ_MAX_TOKENS
         );
         assert_eq!(
-            eoq_threshold(0.5, 0.0, 0.0, -10.0, 1_000_000, None),
+            eoq_threshold(0.5, 0.0, 0.0, -10.0, 400_000, None),
             EOQ_MIN_TOKENS
+        );
+        assert_eq!(
+            eoq_threshold(0.5, 0.0, 0.0, -10.0, 1_000_000, None),
+            EOQ_LARGE_MIN_TOKENS
         );
         assert_eq!(eoq_threshold(10.0, 20_000.0, 2_000.0, 0.0, 0, None), 0);
     }
@@ -5112,11 +5178,11 @@ pub(crate) mod tests {
             "0 proactive folds at ~45k (< 72k EOQ_MIN_TOKENS on a 1M window)"
         );
 
-        // Push to ~170k tok (17 bash exchanges * ~10k tok): blocked before Fold #0 24-turn cooldown,
+        // Push to ~190k tok (19 bash exchanges * ~10k tok, above 180k large-window floor): blocked before Fold #0 24-turn cooldown,
         // then once turns_since_fold >= 24 both r=5 and r=10 fold cleanly pre-edit and post-edit!
-        let mut msgs_170k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
-        for i in 0..17 {
-            msgs_170k.extend(tool_exchange(
+        let mut msgs_190k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..19 {
+            msgs_190k.extend(tool_exchange(
                 &format!("b{i}"),
                 "bash",
                 r#"{"command":"echo x"}"#,
@@ -5135,33 +5201,33 @@ pub(crate) mod tests {
             }),
         );
         let mut glm_ctrl = EpochController::default();
-        glm_ctrl.observe_round(&msgs_170k, 1.0, &ChatMessage::estimated_tokens);
+        glm_ctrl.observe_round(&msgs_190k, 1.0, &ChatMessage::estimated_tokens);
         assert!(
-            !glm_ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_170k, &ChatMessage::estimated_tokens).2,
+            !glm_ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_190k, &ChatMessage::estimated_tokens).2,
             "Fold #0 cooldown blocks premature fold before 24 turns"
         );
         glm_ctrl.turns_since_fold = EPOCH_FIRST_COOLDOWN_TURNS;
         assert!(
-            glm_ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_170k, &ChatMessage::estimated_tokens).2,
-            "r=5 session at ~170k folds cleanly once Fold #0 cooldown elapses"
+            glm_ctrl.plan(&glm_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_190k, &ChatMessage::estimated_tokens).2,
+            "r=5 session at ~190k folds cleanly once Fold #0 cooldown elapses"
         );
         assert!(
-            glm_ctrl.plan(&mega_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_170k, &ChatMessage::estimated_tokens).2,
-            "r=10 large-window session at ~170k folds cleanly once Fold #0 cooldown elapses"
+            glm_ctrl.plan(&mega_ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_190k, &ChatMessage::estimated_tokens).2,
+            "r=10 large-window session at ~190k folds cleanly once Fold #0 cooldown elapses"
         );
 
-        // Gentle 1.10^folds backoff across Fold 0 -> Fold 1 -> Fold 2 for low-read epochs.
+        // Gentle 1.10^folds backoff across Fold 0 -> Fold 1 -> Fold 2 for low-read epochs on >=512k windows.
         let mut c0 = EpochController { turns_since_fold: EPOCH_AGED_LOW_RD_TURNS, ..Default::default() };
-        let (_, _, _, _, t0) = c0.metrics(&glm_ep, 980_000, &msgs_170k, 1.0, &ChatMessage::estimated_tokens);
+        let (_, _, _, _, t0) = c0.metrics(&glm_ep, 980_000, &msgs_190k, 1.0, &ChatMessage::estimated_tokens);
         c0.folds = 1;
-        let (_, _, _, _, t1) = c0.metrics(&glm_ep, 980_000, &msgs_170k, 1.0, &ChatMessage::estimated_tokens);
+        let (_, _, _, _, t1) = c0.metrics(&glm_ep, 980_000, &msgs_190k, 1.0, &ChatMessage::estimated_tokens);
         c0.folds = 2;
-        let (_, _, _, _, t2) = c0.metrics(&glm_ep, 980_000, &msgs_170k, 1.0, &ChatMessage::estimated_tokens);
-        assert_eq!(t0, EOQ_MIN_TOKENS);
-        assert_eq!(t1, 88_000, "Fold 1 scales 1.10x to 88k");
-        assert_eq!(t2, 96_800, "Fold 2 scales 1.10^2 to 96.8k");
+        let (_, _, _, _, t2) = c0.metrics(&glm_ep, 980_000, &msgs_190k, 1.0, &ChatMessage::estimated_tokens);
+        assert_eq!(t0, EOQ_LARGE_MIN_TOKENS);
+        assert_eq!(t1, 198_000, "Fold 1 scales 1.10x to 198k");
+        assert_eq!(t2, 217_800, "Fold 2 scales 1.10^2 to 217.8k");
 
-        let msgs = msgs_170k;
+        let msgs = msgs_190k;
         let mut small_ctrl = EpochController { turns_since_fold: EPOCH_FIRST_COOLDOWN_TURNS, ..Default::default() };
         let small_ep = frontier_endpoint(EPOCH_FRONTIER_WINDOW, None);
         assert!(
@@ -5304,8 +5370,9 @@ pub(crate) mod tests {
             (24, 16, 40, 50, 3)
         );
         let settings = crate::config::Settings::default();
+        // Use a tight-context (<256k) endpoint so 80k floor + 1.10x backoff (88k / 96.8k) apply directly.
         let ep = frontier_endpoint(
-            1_000_000,
+            200_000,
             Some(crate::providers::Prices {
                 input: 1.0,
                 cached_input: 0.2,
@@ -5340,44 +5407,44 @@ pub(crate) mod tests {
         for _ in 0..EPOCH_FIRST_COOLDOWN_TURNS - 1 {
             ctrl.observe_round(&msgs_84k, 1.0, &ChatMessage::estimated_tokens);
             assert!(
-                !ctrl.plan(&ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_84k, &ChatMessage::estimated_tokens).2,
+                !ctrl.plan(&ep, &settings, 190_000, 100, 1.0, None, true, false, &msgs_84k, &ChatMessage::estimated_tokens).2,
                 "Fold #0 cooldown must block before 24 turns"
             );
         }
         ctrl.observe_round(&msgs_84k, 1.0, &ChatMessage::estimated_tokens);
         assert!(
-            ctrl.plan(&ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_84k, &ChatMessage::estimated_tokens).2,
+            ctrl.plan(&ep, &settings, 190_000, 100, 1.0, None, true, false, &msgs_84k, &ChatMessage::estimated_tokens).2,
             "Fold #0 allowed at turn 24 on ~84k low-read epoch"
         );
         ctrl.on_cut(false, true, &msgs_84k, 1.0, &ChatMessage::estimated_tokens);
         for _ in 0..EPOCH_COOLDOWN_TURNS - 1 {
             ctrl.observe_round(&msgs_84k, 1.0, &ChatMessage::estimated_tokens);
             assert!(
-                !ctrl.plan(&ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_107k, &ChatMessage::estimated_tokens).2,
+                !ctrl.plan(&ep, &settings, 190_000, 100, 1.0, None, true, false, &msgs_107k, &ChatMessage::estimated_tokens).2,
                 "cooldown must block Fold #1 before 16 rounds"
             );
         }
         ctrl.observe_round(&msgs_84k, 1.0, &ChatMessage::estimated_tokens);
         // After 16 rounds, ~84k is blocked by 1.10x backoff (88k), while ~107k folds cleanly!
         assert!(
-            !ctrl.plan(&ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_84k, &ChatMessage::estimated_tokens).2,
+            !ctrl.plan(&ep, &settings, 190_000, 100, 1.0, None, true, false, &msgs_84k, &ChatMessage::estimated_tokens).2,
             "1.10x fold backoff raises second fold threshold to 88k"
         );
         assert!(
-            ctrl.plan(&ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_107k, &ChatMessage::estimated_tokens).2,
+            ctrl.plan(&ep, &settings, 190_000, 100, 1.0, None, true, false, &msgs_107k, &ChatMessage::estimated_tokens).2,
             "fold #2 allowed once 16-turn cooldown elapses and 1.10x backoff threshold passed"
         );
         // Fold #2 and Fold #3 exhaust MAX_AUTO_FOLDS = 3; Fold #4 is blocked automatically.
         ctrl.on_cut(false, true, &msgs_107k, 1.0, &ChatMessage::estimated_tokens);
         ctrl.turns_since_fold = EPOCH_COOLDOWN_TURNS;
         assert!(
-            ctrl.plan(&ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_107k, &ChatMessage::estimated_tokens).2,
+            ctrl.plan(&ep, &settings, 190_000, 100, 1.0, None, true, false, &msgs_107k, &ChatMessage::estimated_tokens).2,
             "fold #3 allowed at ~107k (>= 96.8k = 80k * 1.10^2)"
         );
         ctrl.on_cut(false, true, &msgs_107k, 1.0, &ChatMessage::estimated_tokens);
         ctrl.turns_since_fold = EPOCH_COOLDOWN_TURNS;
         assert!(
-            !ctrl.plan(&ep, &settings, 980_000, 100, 1.0, None, true, false, &msgs_107k, &ChatMessage::estimated_tokens).2,
+            !ctrl.plan(&ep, &settings, 190_000, 100, 1.0, None, true, false, &msgs_107k, &ChatMessage::estimated_tokens).2,
             "MAX_AUTO_FOLDS = 3 blocks automatic proactive fold #4"
         );
     }
@@ -5421,16 +5488,27 @@ pub(crate) mod tests {
             "active SWE working set must NOT prematurely fold at ~130k before turn 50"
         );
 
-        // Once the same heavy-read session ages to >= 50 turns, floor drops to 80k and it folds cleanly!
+        // Once the same heavy-read session ages to >= 50 turns, >=512k keeps 180k large floor (never drops to 80k!),
+        // while a mid-window (<512k) aged epoch drops to 80k and folds cleanly!
         ctrl.turns_since_fold = EPOCH_AGED_TURNS;
-        let (_, _, _, _, c_aged) = ctrl.metrics(&luna_ep, 980_000, &read_130k, 1.0, est);
-        assert_eq!(c_aged, EOQ_MIN_TOKENS, "aged epoch (>=50 turns) drops floor to 80k");
+        let (_, _, _, _, c_aged_mega) = ctrl.metrics(&luna_ep, 980_000, &read_130k, 1.0, est);
+        assert_eq!(c_aged_mega, EOQ_LARGE_MIN_TOKENS, ">=512k never drops EOQ floor below 180k even when aged");
         assert!(
-            ctrl.plan(&luna_ep, &settings, 980_000, 100, 1.0, None, true, false, &read_130k, est).2,
-            "aged epoch (>=50 turns) folds cleanly even with high read_file tokens"
+            !ctrl.plan(&luna_ep, &settings, 980_000, 100, 1.0, None, true, false, &read_130k, est).2,
+            "large-context (>=512k) resists premature fold at ~130k (< 180k floor)"
+        );
+        let mid_luna = frontier_endpoint(
+            400_000,
+            luna_ep.prices,
+        );
+        let (_, _, _, _, c_aged_mid) = ctrl.metrics(&mid_luna, 380_000, &read_130k, 1.0, est);
+        assert_eq!(c_aged_mid, EOQ_MIN_TOKENS, "aged mid-window (<512k) drops floor to 80k");
+        assert!(
+            ctrl.plan(&mid_luna, &settings, 380_000, 100, 1.0, None, true, false, &read_130k, est).2,
+            "aged mid-window (<512k) folds cleanly at ~130k"
         );
 
-        // Low-read bash loop aged to >= 40 turns also folds cleanly at 80k even on high output/cache ratio!
+        // Low-read bash loop aged to >= 40 turns folds cleanly at 80k on <512k windows, while >=512k keeps 180k floor!
         let mut bash_90k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
         for i in 0..12 {
             bash_90k.extend(tool_exchange(
@@ -5442,14 +5520,33 @@ pub(crate) mod tests {
         }
         ctrl.turns_since_fold = 35;
         assert!(
-            !ctrl.plan(&luna_ep, &settings, 980_000, 100, 1.0, None, true, false, &bash_90k, est).2,
+            !ctrl.plan(&mid_luna, &settings, 380_000, 100, 1.0, None, true, false, &bash_90k, est).2,
             "young (<40t) high-ocr bash epoch resists premature fold at ~90k"
         );
         ctrl.turns_since_fold = EPOCH_AGED_LOW_RD_TURNS;
         assert!(
-            ctrl.plan(&luna_ep, &settings, 980_000, 100, 1.0, None, true, false, &bash_90k, est).2,
-            "aged (>=40t) low-rd bash loop folds cleanly at ~90k (>=80k)"
+            ctrl.plan(&mid_luna, &settings, 380_000, 100, 1.0, None, true, false, &bash_90k, est).2,
+            "aged (>=40t) low-rd bash loop on <512k folds cleanly at ~90k (>=80k)"
         );
+        assert!(
+            !ctrl.plan(&luna_ep, &settings, 980_000, 100, 1.0, None, true, false, &bash_90k, est).2,
+            ">=512k never folds at ~90k (<180k large floor)"
+        );
+
+        // Verified-clean post-verify state multiplies EOQ threshold by 1.5x (180k -> 270k), suppressing late folds!
+        let mut bash_210k = vec![ChatMessage::system("sys"), ChatMessage::user("task")];
+        for i in 0..21 {
+            bash_210k.extend(tool_exchange(&format!("v{i}"), "bash", r#"{"command":"pytest"}"#, &"v".repeat(40_000)));
+        }
+        ctrl.turns_since_fold = EPOCH_FIRST_COOLDOWN_TURNS;
+        ctrl.verified_clean = false;
+        assert!(ctrl.plan(&mega_ep, &settings, 980_000, 100, 1.0, None, true, false, &bash_210k, est).2);
+        ctrl.verified_clean = true;
+        assert!(
+            !ctrl.plan(&mega_ep, &settings, 980_000, 100, 1.0, None, true, false, &bash_210k, est).2,
+            "verified_clean suppresses late EOQ fold below 1.5x threshold (~270k)"
+        );
+        ctrl.verified_clean = false;
 
         // High-rd working set (<50 turns) still respects long_above - 24k cliff cap.
         let tiered_ep = frontier_endpoint(

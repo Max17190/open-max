@@ -4,7 +4,7 @@ use ring::digest::{Context, SHA256};
 use serde_json::json;
 
 #[cfg(test)]
-pub(super) fn serialize(
+pub(crate) fn serialize(
     client: &ChatClient,
     messages: &[ChatMessage],
     limit: usize,
@@ -93,16 +93,16 @@ pub(super) fn serialize_with_prefix(
                 };
                 blocks.push(json!({"type":"tool_result","tool_use_id":id,"content":content}));
             } else {
-                if !text.is_empty() {
+                if !text.is_empty() && !(role == "assistant" && text.trim().is_empty()) {
                     blocks.push(json!({"type":"text","text":text}));
                 }
                 if let Some(calls) = &message.tool_calls {
                     for call in calls {
-                        let arguments: Value = serde_json::from_str(&call.function.arguments)
-                            .map_err(|_| "invalid Messages tool arguments")?;
-                        if !arguments.is_object() {
-                            return Err("Messages tool arguments must be an object".into());
-                        }
+                        let arguments = match serde_json::from_str::<Value>(&call.function.arguments) {
+                            Ok(v) if v.is_object() => v,
+                            Ok(v) => json!({"_raw": v}),
+                            Err(_) => json!({}),
+                        };
                         blocks.push(json!({"type":"tool_use","id":call.id,"name":call.function.name,"input":arguments}));
                     }
                 }
@@ -367,6 +367,7 @@ pub(super) async fn read(
     }
     let (mut stream, mut events, mut received, mut started) = (resp.bytes_stream(), SseEvents::default(), 0usize, false);
     let (mut blocks, mut reason, mut usage) = (Vec::<Block>::new(), None, json!({}));
+    let (mut dropped_cut_tool_use, mut dropped_cut_thinking) = (false, false);
     loop {
         let next = tokio::select! {
             next = tokio::time::timeout(idle, stream.next()) => next,
@@ -499,6 +500,15 @@ pub(super) async fn read(
                         {
                             blocks.retain_mut(|b| {
                                 b.closed |= b.value["type"] == "text";
+                                if !b.closed {
+                                    match b.value["type"].as_str() {
+                                        Some("tool_use") => dropped_cut_tool_use = true,
+                                        Some("thinking" | "redacted_thinking") => {
+                                            dropped_cut_thinking = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 b.closed
                             });
                         }
@@ -542,7 +552,11 @@ pub(super) async fn read(
                     reason.as_deref().unwrap_or(""),
                     usage,
                 ) {
-                    Ok(done) => (done, None),
+                    Ok(mut done) => {
+                        done.dropped_cut_tool_use = dropped_cut_tool_use;
+                        done.dropped_cut_thinking = dropped_cut_thinking;
+                        (done, None)
+                    }
                     Err(error) => (reply, failed(error)),
                 };
             }

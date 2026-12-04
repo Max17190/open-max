@@ -1,7 +1,7 @@
 //! Streaming HTTP client for Chat Completions, Responses, and native Messages.
 //! Serializes request bodies once before retries; enforces HTTPS for remote credentials and same-origin redirects.
 
-mod anthropic;
+pub(crate) mod anthropic;
 mod responses;
 
 use std::collections::HashMap;
@@ -121,7 +121,7 @@ fn chat_replay(message: &ChatMessage, origin: &str, prefer_details: bool) -> (bo
 /// True for an assistant turn that would serialize empty (no text, calls, or replayed reasoning).
 pub(crate) fn blank_on_wire(message: &ChatMessage, replay: bool) -> bool {
     message.role == "assistant"
-        && message.content.as_deref().is_none_or(str::is_empty)
+        && message.content.as_deref().is_none_or(|c| c.trim().is_empty())
         && message.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
         && !(replay
             && (message.reasoning_content.is_some()
@@ -379,6 +379,8 @@ pub struct CompletionResult {
     /// True when the protocol (Responses / native Messages) verified every call
     /// in `tool_calls` completed before a `max_tokens` cut, so all kept calls run.
     pub calls_complete: bool,
+    pub dropped_cut_tool_use: bool,
+    pub dropped_cut_thinking: bool,
 }
 
 impl CompletionResult {
@@ -1582,7 +1584,7 @@ async fn read_sse(
         .and_then(|d| serde_json::value::to_raw_value(&d).ok());
     let mut result = CompletionResult {
         content, tool_calls, reasoning_content, reasoning, reasoning_details,
-        finish_reason, usage, calls_complete: false,
+        finish_reason, usage, ..Default::default()
     };
     result.take_refusal(refusal, on_delta);
     (result, unfinished)
@@ -1804,7 +1806,7 @@ fn parse_complete_response(
     let reasoning_details = Some(&msg["reasoning_details"]).filter(|d| d.as_array().is_some_and(|a| !a.is_empty())).and_then(opaque);
     let mut result = CompletionResult {
         content, tool_calls, reasoning_content, reasoning, reasoning_details,
-        finish_reason, usage: parse_usage(&v["usage"]), calls_complete: false,
+        finish_reason, usage: parse_usage(&v["usage"]), ..Default::default()
     };
     result.take_refusal(msg["refusal"].as_str().unwrap_or_default().to_string(), on_delta);
     Ok(result)

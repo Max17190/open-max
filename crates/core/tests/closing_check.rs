@@ -250,9 +250,10 @@ async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
             "write_file",
             json!({ "path": "a.txt", "content": "v2\n" }),
         ),
-        call("c2", "bash", json!({ "command": "true" })),
+        call("c2", "bash", json!({ "command": "test -s a.txt" })),
         call("c3", "bash", json!({ "command": "exit 1" })),
         text("verified and clean"),
+        text("spec audit confirmed"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -268,8 +269,8 @@ async fn empty_exit_one_after_passing_bash_does_not_trigger_closing_check() {
 
     assert_eq!(
         bodies.len(),
-        4,
-        "post-pass empty exit-1 probe should not trigger an extra turn"
+        5,
+        "post-pass empty exit-1 probe should not trigger FAILING_BASH_NOTE (3 tool rounds + 1-shot spec audit + stop)"
     );
     let closing_notes: Vec<&str> = events
         .iter()
@@ -305,7 +306,7 @@ async fn real_failure_after_passing_bash_and_edit_after_failure_trigger_expected
             "write_file",
             json!({ "path": "a.txt", "content": "v2\n" }),
         ),
-        call("c2", "bash", json!({ "command": "true" })),
+        call("c2", "bash", json!({ "command": "test -s a.txt" })),
         call(
             "c3",
             "bash",
@@ -460,7 +461,7 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
             "write_file",
             json!({ "path": "a.txt", "content": "v2\n" }),
         ),
-        call("ok", "bash", json!({ "command": "true" })),
+        call("ok", "bash", json!({ "command": "test -s a.txt" })),
         call(
             "e1",
             "edit_file",
@@ -472,6 +473,7 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
             json!({ "path": "a.txt", "old_string": "v3", "new_string": "v2" }),
         ),
         text("reverted to verified state"),
+        text("spec audit confirmed"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -484,8 +486,8 @@ async fn reverting_edit_to_verified_sha256_skips_closing_check() {
     let _ = std::fs::remove_dir_all(dir);
 
     assert_eq!(
-        reqs, 5,
-        "SHA-256 match with verified state skips closing check (4 rounds + stop)"
+        reqs, 6,
+        "SHA-256 match with verified state skips UNVERIFIED_EDIT_NOTE (4 rounds + 1-shot spec audit + stop)"
     );
     assert!(!events.iter().any(
         |e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)
@@ -517,7 +519,7 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
             json!({ "path": "a.txt", "old_string": "v2", "new_string": "v3" }),
         ),
         text("done without testing"),
-        call("t1_4", "bash", json!({ "command": "true" })),
+        call("t1_4", "bash", json!({ "command": "test -s a.txt" })),
         text("verified t1"),
         // Turn 2
         call("t2_1", "read_file", json!({ "path": "a.txt" })),
@@ -539,7 +541,7 @@ async fn silent_file_edits_and_bash_edits_trigger_closing_check_and_compound_ver
         call(
             "t3_3",
             "bash",
-            json!({ "command": "echo v5 > a.txt && true" }),
+            json!({ "command": "echo v5 > a.txt && test -s a.txt" }),
         ),
         text("edited and verified in one call"),
     ])
@@ -1103,8 +1105,9 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
         call("e1", "edit_file", json!({ "path": "note.txt", "old_string": "v1", "new_string": "v2" })),
         // 8th call runs again after workspace edit!
         call("f8_unblocked", "bash", json!({ "command": failing_cmd })),
-        call("ok", "bash", json!({ "command": "true" })),
+        call("ok", "bash", json!({ "command": "test -s note.txt" })),
         text("recovered cleanly"),
+        text("spec audit confirmed"),
     ])
     .await;
     configure(&data, &project, &url);
@@ -1116,7 +1119,7 @@ async fn repeated_failing_bash_hints_at_3x_and_blocks_locally_at_6x_until_change
     let reqs = bodies.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir);
 
-    assert_eq!(reqs, 11);
+    assert_eq!(reqs, 12);
     assert_eq!(
         exec_lines, 7,
         "f1..f6 (6 spawns) + f7 blocked locally (0 spawns!) + f8 unblocked after edit (1 spawn) = 7"
@@ -1151,8 +1154,9 @@ async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fe
     let (url1, bodies1) = recording_endpoint(vec![
         call("r1", "read_file", json!({ "path": "app.txt" })),
         call("w1", "write_file", json!({ "path": "app.txt", "content": "v2\n" })),
-        call("v1", "bash", json!({ "command": "echo '=== verify ==='\ntrue" })),
+        call("v1", "bash", json!({ "command": "echo '=== verify ==='\ntest -s app.txt" })),
         text("verified cleanly"),
+        text("spec audit confirmed"),
     ])
     .await;
     configure(&data1, &proj1, &url1);
@@ -1162,7 +1166,7 @@ async fn multiline_verify_clears_edits_and_readonly_qa_grep_exit1_with_nested_fe
     let reqs1 = bodies1.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(dir1);
 
-    assert_eq!(reqs1, 4, "multi-line verify script must verify without extra wakeup");
+    assert_eq!(reqs1, 5, "multi-line verify script clears dirty (3 rounds + 1-shot spec audit + stop)");
     assert!(
         !ev1.iter().any(|e| matches!(e, AgentEvent::HarnessNote { text, .. } if text == UNVERIFIED_EDIT_NOTE)),
         "no spurious UNVERIFIED_EDIT_NOTE after multi-line verify"

@@ -971,7 +971,7 @@ async fn prop_agent_turn_cut_tool_call_never_executes_and_masked_verify_triggers
                         "type": "function",
                         "function": {
                             "name": "bash",
-                            "arguments": json!({ "command": "true" }).to_string()
+                            "arguments": json!({ "command": "test -s a.txt" }).to_string()
                         }
                     }]
                 },
