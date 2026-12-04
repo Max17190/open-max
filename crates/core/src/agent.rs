@@ -907,7 +907,7 @@ async fn run_loop(
             keep: 0,
             waited: false,
         };
-        let read_outlines = read_cache.outlines_summary(1_600);
+        let read_outlines = read_cache.outlines_summary(3_200);
         let (dropped, used) = match epoch
             .step(
                 &ctx,
