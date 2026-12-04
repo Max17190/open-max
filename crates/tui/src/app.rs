@@ -1976,7 +1976,8 @@ impl App {
                     match sessions::delete(&self.core, &id) {
                         Ok(()) => {
                             panel.remove(&id);
-                            if self.session_id.as_deref() == Some(id.as_str()) {
+                            let current = self.session_id.as_deref() == Some(id.as_str());
+                            if current {
                                 self.session_id = None;
                                 self.core.reset_session_effort();
                                 self.aux.created_session = false;
@@ -1992,6 +1993,9 @@ impl App {
                                 self.mode = Mode::Chat;
                                 self.sessions_panel = None;
                                 self.note("no sessions left in this project");
+                            }
+                            if current {
+                                self.end_deleted_turn();
                             }
                         }
                         Err(e) => self.error(&sessions::refusal_with_repair(&self.core, e)),
@@ -2207,7 +2211,12 @@ impl App {
         }
         let start = match self.aux.starting.take_if(|s| s.seq == done.seq) {
             Some(start) if !deleted => start,
-            _ => return self.abandon_start(done, deleted),
+            current => {
+                if current.is_some() {
+                    self.end_deleted_turn();
+                }
+                return self.abandon_start(done, deleted);
+            }
         };
         let early = std::mem::take(&mut self.aux.early_events);
         if let Some(id) = done.session.clone().filter(|_| done.created) {
@@ -2251,6 +2260,15 @@ impl App {
             self.on_agent_event(env.event);
         }
         self.flush_queue_if_due();
+    }
+
+    /// Ends on screen, as a cancelled turn ends, the turn of a session deleted
+    /// under it: the app has left that session, so its Done never arrives.
+    fn end_deleted_turn(&mut self) {
+        if self.running {
+            self.compacting = false;
+            self.on_agent_event(AgentEvent::Done { stop_reason: "cancelled".into() });
+        }
     }
 
     /// A start the app no longer waits for, after /new, /resume, a quit or a

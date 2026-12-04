@@ -1019,10 +1019,13 @@ async fn a_turn_ending_before_its_start_lands_flushes_the_queue_after_it() {
 
 /// Deleting, from /resume, the session a first turn's start just created,
 /// before the start lands, leaves the app out of that session, as deleting
-/// the current session does, and nothing writes it back.
+/// the current session does, and nothing writes it back. Either way the
+/// deleted session's turn ends on screen as cancelled, so the app is not left
+/// working on a turn whose end can no longer reach it, and the next prompt
+/// starts a session of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_the_session_a_start_created_keeps_the_app_out_of_it() {
-    let (mut app, dir, _rx) = live_app("openmax-start-delete");
+    let (mut app, dir, mut rx) = live_app("openmax-start-delete");
     let bodies = answering_endpoint(&app);
     app.handle_submit("hello".into()).await.unwrap();
     let project = dir.display().to_string();
@@ -1042,6 +1045,28 @@ async fn deleting_the_session_a_start_created_keeps_the_app_out_of_it() {
     assert!(sessions::list(&app.core, &project).unwrap().is_empty());
     let left: Vec<_> = std::fs::read_dir(dir.join("sessions")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     assert!(left.iter().all(|f| f == "index.json" || f == "index.lock"), "{left:?}");
+    let cancelled = |app: &App| app.transcript.export_text().matches("cancelled").count();
+    assert!(!app.running && app.aux.pending_submit.is_none() && cancelled(&app) == 1, "the deleted session's turn ended on screen");
+
+    // The next prompt runs in a session of its own.
+    press(&mut app, key(KeyCode::Esc)).await;
+    app.handle_submit("again".into()).await.unwrap();
+    app.settle_starts().await;
+    let second = app.session_id.clone().expect("the next prompt starts a session");
+    assert!(second != created && app.running);
+    until_done(&mut app, &mut rx, &second).await;
+    assert!(!app.running && bodies.lock().unwrap().len() == 2);
+
+    // Deleting the current session while its turn runs ends that turn on screen too.
+    app.handle_submit("once more".into()).await.unwrap();
+    app.settle_starts().await;
+    assert!(app.running);
+    app.handle_submit("/resume".into()).await.unwrap();
+    press(&mut app, ctrl('d')).await;
+    press(&mut app, key(KeyCode::Enter)).await;
+    assert!(app.session_id.is_none() && !app.running && cancelled(&app) == 2);
+    until_stopped(&app, &second).await;
+    assert!(sessions::list(&app.core, &project).unwrap().is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 
