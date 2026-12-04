@@ -4,7 +4,7 @@
 
 use crate::compaction::{
     eoq_threshold, epoch_tail, pinned_head, take_note_bytes, tier1_end, WorkspaceProjection,
-    MILESTONE_PREFIX,
+    MAX_MILESTONE_BYTES, MILESTONE_PREFIX,
 };
 use crate::config::ReasoningEffort;
 use crate::notes::{cmd_head, is_masked_verify_cmd, is_pure_file_write_cmd, ClosingCheck};
@@ -422,8 +422,8 @@ fn prop_eoq_milestone_cap_and_epoch_tail_invariants() {
         };
         let out = proj.format(case + 1, 42, 80_000, "/tmp/archive/session.jsonl");
         assert!(
-            out.len() <= 6_144,
-            "milestone exceeded 6,144 B cap: len={}",
+            out.len() <= MAX_MILESTONE_BYTES,
+            "milestone exceeded {MAX_MILESTONE_BYTES} B cap: len={}",
             out.len()
         );
         assert!(
