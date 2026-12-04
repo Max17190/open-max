@@ -508,11 +508,12 @@ async fn artifact_aware_closing_check_and_inline_pacing_nudges_emit_zero_extra_t
             call("p5", "read_file", json!({ "files": [{"path": "steal.sh"}, {"path": "a.txt"}] })),
             call("p6", "grep", json!({ "pattern": "BIN" })),
             text("generated stolen_A1.npy and verified"),
+            text("spec audit confirmed"),
         ],
         "inspect, edit, generate artifact",
     )
     .await;
-    assert_eq!(reqs.len(), 16);
+    assert_eq!(reqs.len(), 17);
     assert_eq!(count_note(&events, MICRO_STEP_NOTE), 1);
     assert_eq!(count_note(&events, SLICE_SPIN_NOTE), 1);
     assert_eq!(count_note(&events, CLEAN_PASS_CONVERGE_NOTE), 1);

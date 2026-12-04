@@ -46,7 +46,7 @@ fn seed_exchanges(pairs: usize, payload_chars: usize) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system("Rules."), ChatMessage::user(TASK)];
     for i in 0..pairs {
         let id = format!("seed_{i}");
-        let mut a = ChatMessage::assistant(None, Some(vec![tool_call_msg(&id, "bash", r#"{"command":"echo step"}"#)]));
+        let mut a = ChatMessage::assistant(None, Some(vec![tool_call_msg(&id, "bash", r#"{"command":"cargo test"}"#)]));
         a.reasoning_content = Some(format!("seed-thought-{i}"));
         messages.push(a);
         messages.push(ChatMessage::tool(id, format!("seed-out-{i}: {}", "x".repeat(payload_chars))));
@@ -188,13 +188,13 @@ async fn frontier_window_folds_epoch_with_cached_semantic_handoff() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn semantic_handoff_falls_back_cleanly_to_deterministic_projection_on_error_or_empty() {
     for (handoff, label) in [(error_reply(400, "handoff refused"), "http-400"), (text_reply("   \n", 194_500), "empty")] {
-        let mut seeded = seed_exchanges(18, 36_000);
+        let mut seeded = seed_exchanges(16, 36_000);
         seeded.push(ChatMessage::assistant(
             Some("State: fallback gloss preserved from dropped zone.".into()),
             Some(vec![tool_call_msg("gl", "bash", r#"{"command":"true"}"#)]),
         ));
         seeded.push(ChatMessage::tool("gl", "ok"));
-        seeded.extend(seed_exchanges(5, 22_000).into_iter().skip(2));
+        seeded.extend(seed_exchanges(8, 18_000).into_iter().skip(2));
 
         let replies = vec![edit_reply("e1", "work.txt", "ok\n", 194_000), handoff, text_reply("done", 55_000)];
         let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
@@ -215,7 +215,7 @@ async fn frontier_window_works_with_universal_default_ratio_without_declared_pri
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multi_epoch_folds_append_immutable_milestones_preserving_prior_milestone_bytes() {
+async fn multi_epoch_folds_replace_single_slot_milestone_and_archive_prior_losslessly() {
     let mut replies = vec![edit_reply("e1", "work.txt", "v1\n", 192_000), text_reply("Changed: work.txt. Open: epoch 2.", 192_500)];
     for i in 0..15 {
         let cmd = format!("python3 -c \"print('{i}:' + 'y' * 48000)\"");
@@ -223,17 +223,18 @@ async fn multi_epoch_folds_append_immutable_milestones_preserving_prior_mileston
     }
     replies.extend([
         edit_reply("e2", "work.txt", "v2\n", 265_000),
-        text_reply("Changed: work.txt. Open: finish.", 265_500),
+        text_reply("Changed: work.txt v1+v2. Open: finish.", 265_500),
         tool_reply("v2", "bash", json!({"command": "test -s work.txt"}), 70_000),
         text_reply("all done", 70_500),
         text_reply("spec audit ok", 71_000),
     ]);
-    let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 32_000), replies).await;
+    let (reqs, events, transcript, archive) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 32_000), replies).await;
     assert_eq!((reqs.len(), compacted_count(&events)), (22, 2));
     let ms = milestones(&transcript);
-    assert_eq!(ms.len(), 2);
-    assert!(ms[0].starts_with("[epoch milestone 1 ") && ms[1].starts_with("[epoch milestone 2 "));
-    assert_eq!(reqs[2]["messages"][2]["content"].as_str().unwrap(), reqs[21]["messages"][2]["content"].as_str().unwrap());
+    assert_eq!(ms.len(), 1);
+    assert!(ms[0].starts_with("[epoch milestone 1..2 | ") && ms[0].contains("Changed: work.txt v1+v2."), "{}", ms[0]);
+    assert!(archive.contains("[epoch milestone 1 | ") && archive.contains("Open: epoch 2."), "prior milestone must be archived losslessly");
+    assert!(reqs[18].to_string().contains("prior [epoch milestone] appears above"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -295,7 +296,7 @@ async fn explicit_compaction_tokens_uses_classic_notes_ask_override() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn epoch_fold_preserves_five_exchange_tail_reasoning_verbatim_on_deepseek() {
+async fn epoch_fold_preserves_eight_exchange_tail_reasoning_verbatim_on_deepseek() {
     let replies = vec![
         reasoned_tool_reply("live1", "", "live-thought-1", "write_file", json!({"path": "work.txt", "content": "ok\n"}), 182_000),
         text_reply("Changed: work.txt. Open: verify.", 182_500),
@@ -304,9 +305,9 @@ async fn epoch_fold_preserves_five_exchange_tail_reasoning_verbatim_on_deepseek(
     let (reqs, events, transcript, _) = run_turn(RunOpts { model_id: "deepseek-reasoner".into(), ..Default::default() }, &[], seed_exchanges(24, 30_000), replies).await;
     assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (3, 1, 1));
     let tail: Vec<&Value> = reqs[2]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").collect();
-    assert_eq!(tail.len(), 5);
-    assert_eq!(tail[0]["tool_calls"][0]["id"], "seed_20");
-    assert_eq!(tail[4]["reasoning_content"], "live-thought-1");
+    assert_eq!(tail.len(), 8);
+    assert_eq!(tail[0]["tool_calls"][0]["id"], "seed_17");
+    assert_eq!(tail[7]["reasoning_content"], "live-thought-1");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -362,13 +363,13 @@ async fn epoch_fold_marks_anthropic_milestone_cache_control_ephemeral_breakpoint
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_projection_captures_git_status_diff_stat_and_last_failed_bash_tail() {
-    let mut seeded = seed_exchanges(19, 36_000);
+    let mut seeded = seed_exchanges(16, 36_000);
     seeded.push(ChatMessage::assistant(
         Some("State: parser bug localized to line 42.".into()),
         Some(vec![tool_call_msg("bf", "bash", r#"{"command":"cargo test"}"#)]),
     ));
     seeded.push(ChatMessage::tool("bf", "Error: exit code 101\ntest parser::edge ... FAILED\nassertion failed: left == right"));
-    seeded.extend(seed_exchanges(4, 24_000).into_iter().skip(2));
+    seeded.extend(seed_exchanges(7, 20_000).into_iter().skip(2));
 
     let replies = vec![
         tool_reply("e1", "edit_file", json!({"path": "app.rs", "old_string": "v1", "new_string": "v2"}), 194_000),
@@ -385,9 +386,9 @@ async fn workspace_projection_captures_git_status_diff_stat_and_last_failed_bash
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_projection_falls_back_to_edited_paths_in_non_git_workspace() {
-    let mut seeded = seed_exchanges(18, 36_000);
+    let mut seeded = seed_exchanges(16, 36_000);
     seeded.extend(tool_exchange("ew", "write_file", r#"{"path":"notes.txt","content":"hi"}"#, "wrote notes.txt"));
-    seeded.extend(seed_exchanges(5, 20_000).into_iter().skip(2));
+    seeded.extend(seed_exchanges(8, 18_000).into_iter().skip(2));
     let replies = vec![edit_reply("e1", "other.txt", "ok\n", 194_000), text_reply("Changed: notes.txt, other.txt.", 194_500), text_reply("done", 26_000)];
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
     assert_eq!((reqs.len(), compacted_count(&events)), (3, 1));
@@ -396,17 +397,35 @@ async fn workspace_projection_falls_back_to_edited_paths_in_non_git_workspace() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_cache_clears_after_epoch_fold_so_reread_returns_fresh_contents() {
-    let replies = vec![
-        tool_reply("r1", "read_file", json!({"path": "memo.txt"}), 182_000),
-        text_reply("Read: memo.txt. Open: reread memo.txt.", 182_500),
-        tool_reply("r2", "read_file", json!({"path": "memo.txt"}), 65_000),
-        text_reply("done", 65_500),
+async fn read_cache_clears_archived_reads_and_preserves_fresh_tail_reads_across_epoch_fold() {
+    let big = "line of context payload for tail floor verification\n".repeat(1_200);
+    let mut replies = vec![
+        tool_reply("r_old", "read_file", json!({"path": "old_memo.txt"}), 150_000),
+        tool_reply("pad_big1", "read_file", json!({"path": "big.txt", "offset": 1, "limit": 500}), 152_000),
+        tool_reply("pad_big2", "read_file", json!({"path": "big.txt", "offset": 501, "limit": 500}), 154_000),
     ];
-    let (_, events, transcript, _) = run_turn(RunOpts::default(), &[("memo.txt", "fresh line\n")], seed_exchanges(24, 30_000), replies).await;
+    for i in 0..4 {
+        replies.push(tool_reply(&format!("pad_{i}"), "bash", json!({"command": format!("echo pad-{i}")}), 156_000 + i * 2_000));
+    }
+    replies.extend([
+        tool_reply("r_tail", "read_file", json!({"path": "tail_memo.txt"}), 170_000),
+        edit_reply("e1", "work.txt", "ok\n", 194_000),
+        text_reply("Read: old_memo.txt, tail_memo.txt. Open: reread both.", 194_500),
+        tool_reply("r_old_2", "read_file", json!({"path": "old_memo.txt"}), 65_000),
+        tool_reply("r_tail_2", "read_file", json!({"path": "tail_memo.txt"}), 65_500),
+        text_reply("done", 66_000),
+    ]);
+    let (_, events, transcript, _) = run_turn(
+        RunOpts::default(),
+        &[("old_memo.txt", "archived line\n"), ("tail_memo.txt", "tail line\n"), ("big.txt", &big)],
+        seed_exchanges(18, 30_000),
+        replies,
+    ).await;
     assert_eq!(compacted_count(&events), 1);
-    let r2 = transcript.iter().find(|m| m.tool_call_id.as_deref() == Some("r2")).unwrap().content.as_deref().unwrap();
-    assert!(r2.contains("fresh line") && !r2.contains("[unchanged:"), "{r2}");
+    let r_old_2 = transcript.iter().find(|m| m.tool_call_id.as_deref() == Some("r_old_2")).unwrap().content.as_deref().unwrap();
+    assert!(r_old_2.contains("archived line") && !r_old_2.contains("[unchanged:"), "{r_old_2}");
+    let r_tail_2 = transcript.iter().find(|m| m.tool_call_id.as_deref() == Some("r_tail_2")).unwrap().content.as_deref().unwrap();
+    assert!(r_tail_2.contains("[unchanged: tail_memo.txt"), "{r_tail_2}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -460,4 +479,49 @@ async fn token_floored_tail_retains_working_context_past_five_tiny_edit_exchange
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seeded, replies).await;
     assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (3, 1, 1));
     assert!(reqs[2]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").count() > 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_single_slot_fold_two_places_breakpoint_on_merged_milestone() {
+    let start = sse_event(json!({"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":192_000,"output_tokens":1}}}));
+    let ant_tool = (
+        200,
+        "text/event-stream",
+        start.clone()
+            + &sse_event(json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a1","name":"write_file","input":{}}}))
+            + &sse_event(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":r#"{"path":"w.txt","content":"ok\n"}"#}}))
+            + &sse_event(json!({"type":"content_block_stop","index":0}))
+            + &sse_event(json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":10}}))
+            + &sse_event(json!({"type":"message_stop"})),
+    );
+    let ant_text = |text: &str| {
+        (
+            200,
+            "text/event-stream",
+            start.clone()
+                + &sse_event(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}))
+                + &sse_event(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}))
+                + &sse_event(json!({"type":"content_block_stop","index":0}))
+                + &sse_event(json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}))
+                + &sse_event(json!({"type":"message_stop"})),
+        )
+    };
+    let mut seeded = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user(TASK),
+        ChatMessage { harness_note: true, ..ChatMessage::user("[epoch milestone 1 | folded 20 msgs (~120000 tok)]\nSummary:\nPrior epoch 1 state.\nArchive: old.jsonl") },
+    ];
+    seeded.extend(seed_exchanges(24, 30_000).into_iter().skip(2));
+    let opts = RunOpts { model_id: "claude-sonnet-4-5".into(), wire_api: Some("anthropic"), ..Default::default() };
+    let (reqs, events, transcript, archive) = run_turn(
+        opts,
+        &[],
+        seeded,
+        vec![ant_tool, ant_text("Merged epoch 1..2 state."), ant_text("done")],
+    ).await;
+    assert_eq!((reqs.len(), compacted_count(&events), milestones(&transcript).len()), (3, 1, 1));
+    assert!(milestones(&transcript)[0].starts_with("[epoch milestone 1..2 | folded "));
+    assert!(archive.contains("Prior epoch 1 state."));
+    let ms_block = reqs[2]["messages"][0]["content"].as_array().unwrap().iter().find(|b| b["text"].as_str().is_some_and(|t| t.starts_with("[epoch milestone 1..2 "))).unwrap();
+    assert_eq!(ms_block["cache_control"], json!({"type": "ephemeral"}));
 }

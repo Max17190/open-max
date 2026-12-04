@@ -36,12 +36,16 @@ const REQUIRED_FIELDS: [(&str, &str); 2] =
     [("tools", "name, description, command"), ("hooks", "event, command")];
 
 pub(crate) fn manifest_toml_error(err: &toml::de::Error, surface: &str) -> String {
-    let reason = match err
-        .message()
-        .strip_prefix("missing field `")
-        .and_then(|rest| rest.strip_suffix('`'))
-    {
-        None => format!("invalid TOML: {err}"),
+    manifest_parse_error(err.message(), &format!("invalid TOML: {err}"), surface)
+}
+pub(crate) fn manifest_json_error(err: &serde_json::Error, surface: &str) -> String {
+    let raw = err.to_string();
+    let msg = raw.split(" at line ").next().unwrap_or(&raw);
+    manifest_parse_error(msg, &format!("invalid JSON: {err}"), surface)
+}
+fn manifest_parse_error(msg: &str, fallback: &str, surface: &str) -> String {
+    let reason = match msg.strip_prefix("missing field `").and_then(|rest| rest.strip_suffix('`')) {
+        None => fallback.to_string(),
         Some(field) => match REQUIRED_FIELDS.iter().find(|(name, _)| *name == surface) {
             Some((_, required)) => format!(
                 "missing required field '{field}': required fields are {required} (openmax --spec {surface})"

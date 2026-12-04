@@ -1,25 +1,20 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
-
 use crate::config::ApprovalMode;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionDecision { Default, Allow, Deny { reason: String }, Ask }
-
 fn restrictiveness(d: &PermissionDecision) -> u8 {
     match d { PermissionDecision::Deny { .. } => 3, PermissionDecision::Ask => 2, PermissionDecision::Default => 1, PermissionDecision::Allow => 0 }
 }
-
 pub struct TurnPermissions { observed: Vec<Permissions> }
-
 impl TurnPermissions {
     pub fn new(turn_start: Permissions) -> Self { Self { observed: vec![turn_start] } }
     pub fn reload(&mut self, current: Permissions) { self.observed.push(current); }
-
-    // Most restrictive decision across all observed snapshots; newest wins ties.
     pub fn evaluate(&self, tool: &str, args: &Value) -> PermissionDecision {
         let (mut decision, mut rank, mut winner) = (PermissionDecision::Allow, 0u8, 0usize);
         for (idx, snap) in self.observed.iter().enumerate() {
@@ -40,20 +35,17 @@ impl TurnPermissions {
         decision
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effect { Allow, Deny, Ask }
-
 #[derive(Clone, Debug)]
 struct Rule {
     effect: Effect,
-    tool: String,
+    tools: Vec<String>,
     arg_regex: Option<Regex>,
     deny_path_regex: Option<Regex>,
     index: usize,
     source: PathBuf,
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct Permissions {
     rules: Vec<Rule>,
@@ -62,35 +54,79 @@ pub struct Permissions {
     project_root: PathBuf,
     notices: Vec<String>,
 }
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PermissionsFile { #[serde(default)] rules: Vec<RuleFile> }
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuleFile { effect: String, tool: String, #[serde(default)] arg_regex: Option<String> }
-
+struct RuleFile {
+    effect: String,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+    #[serde(default)]
+    arg_regex: Option<String>,
+}
 enum FileLoad { Missing, Ok(Vec<Rule>), Invalid(String) }
-
+type Sig = (Option<SystemTime>, u64, Option<(u64, u64)>, Option<SystemTime>);
+type PermsCache = HashMap<(PathBuf, PathBuf, u8), (Vec<Option<Sig>>, Permissions)>;
+static PERMS_CACHE: LazyLock<Mutex<PermsCache>> = LazyLock::new(Default::default);
+#[cfg(test)]
+thread_local! { static STAT_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+fn stat_sig(path: &Path) -> Result<Option<Sig>, ()> {
+    let sm = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let lmt = sm.is_symlink().then(|| sm.modified().ok()).flatten();
+    let m = if sm.is_symlink() { std::fs::metadata(path).map_err(|_| ())? } else { sm };
+    if !m.is_file() { return Err(()); }
+    #[cfg(unix)]
+    let id = Some((std::os::unix::fs::MetadataExt::dev(&m), std::os::unix::fs::MetadataExt::ino(&m)));
+    #[cfg(not(unix))]
+    let id = None;
+    Ok(Some((m.modified().ok(), m.len(), id, lmt)))
+}
 impl Permissions {
     pub fn discover(project_root: &Path, data_dir: &Path) -> Self {
-        Self::from_files(project_root, &permission_files(data_dir, project_root), data_dir)
+        Self::discover_for_mode(project_root, data_dir, ApprovalMode::Ask)
     }
-    pub fn discover_for_mode(project_root: &Path, data_dir: &Path, mode: ApprovalMode) -> Self {
-        Self::from_files_for_mode(project_root, &permission_files(data_dir, project_root), data_dir, mode)
+    pub fn discover_for_mode(root: &Path, data: &Path, mode: ApprovalMode) -> Self {
+        let paths = permission_files(data, root);
+        let sigs: Result<Vec<_>, ()> = paths.iter().map(|p| stat_sig(p)).collect();
+        let key = (root.to_path_buf(), data.to_path_buf(), mode as u8);
+        if let Ok(ref s) = sigs {
+            if let Some(p) = PERMS_CACHE.lock().ok().and_then(|m| {
+                m.get(&key).filter(|x| &x.0 == s).map(|x| x.1.clone())
+            }) {
+                #[cfg(test)]
+                STAT_CACHE_HITS.with(|c| c.set(c.get() + 1));
+                return p;
+            }
+        }
+        let perms = Self::from_files_for_mode(root, &paths, data, mode);
+        if perms.fail_closed_reason.is_none() {
+            if let (Ok(s), Ok(mut m)) = (sigs, PERMS_CACHE.lock()) {
+                if m.len() >= 64 && !m.contains_key(&key) { m.clear(); }
+                m.insert(key, (s, perms.clone()));
+            }
+        }
+        perms
     }
+    #[cfg(test)]
     fn from_files(project_root: &Path, paths: &[PathBuf], data_dir: &Path) -> Self {
         Self::from_files_for_mode(project_root, paths, data_dir, ApprovalMode::Ask)
     }
-    fn from_files_for_mode(project_root: &Path, paths: &[PathBuf], data_dir: &Path, mode: ApprovalMode) -> Self {
+    fn from_files_for_mode(root: &Path, paths: &[PathBuf], data: &Path, mode: ApprovalMode) -> Self {
         let (mut rules, mut notices) = (Vec::new(), Vec::new());
         for path in paths {
             match load_file(path) {
                 FileLoad::Missing => {}
                 FileLoad::Ok(mut loaded) => {
                     if mode != ApprovalMode::Auto {
-                        if let Some((notice, _)) = drop_global_allows(&mut loaded, path, data_dir) {
+                        if let Some((notice, _)) = drop_global_allows(&mut loaded, path, data) {
                             notices.push(notice);
                         }
                     }
@@ -98,34 +134,31 @@ impl Permissions {
                 }
                 FileLoad::Invalid(reason) => {
                     return Self {
-                        fail_closed_reason: Some(format!("permissions file {}: {reason}", display_source(path, project_root, home_dir().as_deref()))),
+                        fail_closed_reason: Some(format!("permissions file {}: {reason}", display_source(path, root, home_dir().as_deref()))),
                         invalid_path: Some(path.clone()),
-                        project_root: project_root.to_path_buf(),
+                        project_root: root.to_path_buf(),
                         ..Self::default()
                     };
                 }
             }
         }
-        Self { rules, project_root: project_root.to_path_buf(), notices, ..Self::default() }
+        Self { rules, project_root: root.to_path_buf(), notices, ..Self::default() }
     }
     pub fn notices(&self) -> &[String] { &self.notices }
     pub fn fail_closed_reason(&self) -> Option<&str> { self.fail_closed_reason.as_deref() }
-
-    // Only write_file/edit_file (never read_file) can repair a malformed project permissions file.
     fn repairs_invalid_policy(&self, tool: &str, args: &Value) -> bool {
         if !matches!(tool, "write_file" | "edit_file") { return false; }
         let (Some(invalid), Some(raw)) = (&self.invalid_path, args["path"].as_str()) else { return false };
         let (Ok(cand), Ok(inv), Ok(root)) = (self.project_root.join(raw).canonicalize(), invalid.canonicalize(), self.project_root.canonicalize()) else { return false };
         cand == inv && cand.starts_with(&root)
     }
-
     pub fn evaluate(&self, tool: &str, args: &Value) -> PermissionDecision {
         if let Some(reason) = &self.fail_closed_reason {
             return if self.repairs_invalid_policy(tool, args) { PermissionDecision::Default } else { PermissionDecision::Deny { reason: reason.clone() } };
         }
         let mut haystacks = None;
         for rule in &self.rules {
-            if rule.tool != tool { continue; }
+            if !rule.tools.iter().any(|t| t == "*" || t == tool) { continue; }
             if let Some(re) = &rule.arg_regex {
                 let haystacks = haystacks.get_or_insert_with(|| arg_haystacks(&self.project_root, tool, args));
                 let path_re = rule.deny_path_regex.as_ref().unwrap_or(re);
@@ -152,13 +185,10 @@ impl Permissions {
         PermissionDecision::Default
     }
 }
-
 fn is_global_permissions(path: &Path, data_dir: &Path) -> bool {
     let global = data_dir.join("permissions.toml");
     path == global || matches!((path.canonicalize(), global.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
-
-// ADR 0021: global allow rules only apply in auto mode.
 fn drop_global_allows(rules: &mut Vec<Rule>, path: &Path, data_dir: &Path) -> Option<(String, usize)> {
     if !is_global_permissions(path, data_dir) || !rules.iter().any(|r| r.effect == Effect::Allow) { return None; }
     let before = rules.len();
@@ -169,9 +199,7 @@ fn drop_global_allows(rules: &mut Vec<Rule>, path: &Path, data_dir: &Path) -> Op
         dropped,
     ))
 }
-
 type IgnoredGlobalAllows = Option<(String, usize)>;
-
 #[cfg(test)]
 pub(crate) fn check_file(path: &Path, data_dir: &Path) -> Option<Result<(Vec<String>, IgnoredGlobalAllows), String>> {
     check_file_for_mode(path, data_dir, ApprovalMode::Ask)
@@ -182,7 +210,7 @@ pub(crate) fn check_file_for_mode(
     match load_file(path) {
         FileLoad::Missing => None,
         FileLoad::Ok(mut rules) => {
-            let tools = rules.iter().map(|r| r.tool.clone()).collect();
+            let tools = rules.iter().flat_map(|r| r.tools.iter().cloned()).collect();
             let ignored = (mode != ApprovalMode::Auto).then(|| drop_global_allows(&mut rules, path, data_dir)).flatten();
             Some(Ok((tools, ignored)))
         }
@@ -193,7 +221,6 @@ pub(crate) fn permission_files(data_dir: &Path, project_root: &Path) -> Vec<Path
     vec![project_root.join(".openmax/permissions.toml"), data_dir.join("permissions.toml")]
 }
 fn invalid(reason: String) -> FileLoad { FileLoad::Invalid(crate::text::one_line(&reason)) }
-
 fn load_file(path: &Path) -> FileLoad {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -214,8 +241,17 @@ fn load_file(path: &Path) -> FileLoad {
     };
     let mut rules = Vec::with_capacity(file.rules.len());
     for (i, raw) in file.rules.into_iter().enumerate() {
-        let (index, tool) = (i + 1, raw.tool.trim().to_string());
-        if tool.is_empty() { continue; }
+        let index = i + 1;
+        let tools = match (raw.tool, raw.tools) {
+            (Some(_), Some(_)) => return invalid(format!("rule {index} specifies both tool and tools; failing closed")),
+            (None, None) => return invalid(format!("rule {index} is missing tool or tools; failing closed")),
+            (Some(t), None) => { let t = t.trim().to_string(); if t.is_empty() { continue; } vec![t] }
+            (None, Some(ts)) => {
+                let list: Vec<_> = ts.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+                if list.is_empty() { return invalid(format!("rule {index} has an empty tools list; failing closed")); }
+                list
+            }
+        };
         let effect = match raw.effect.trim() {
             "allow" => Effect::Allow,
             "deny" => Effect::Deny,
@@ -226,7 +262,7 @@ fn load_file(path: &Path) -> FileLoad {
             None => (None, None),
             Some(pat) => match Regex::new(pat).and_then(|re| {
                 let deny_path = effect == Effect::Deny
-                    && matches!(tool.as_str(), "read_file" | "write_file" | "edit_file" | "list_dir" | "grep" | "glob");
+                    && tools.iter().any(|t| matches!(t.as_str(), "*" | "read_file" | "write_file" | "edit_file" | "list_dir" | "grep" | "glob"));
                 let path_re = deny_path.then(|| regex::RegexBuilder::new(pat).case_insensitive(true).build()).transpose()?;
                 Ok((Some(re), path_re))
             }) {
@@ -234,20 +270,17 @@ fn load_file(path: &Path) -> FileLoad {
                 Err(e) => return invalid(format!("rule {index} has invalid arg_regex ({e}); failing closed")),
             },
         };
-        rules.push(Rule { effect, tool, arg_regex, deny_path_regex, index, source: path.to_path_buf() });
+        rules.push(Rule { effect, tools, arg_regex, deny_path_regex, index, source: path.to_path_buf() });
     }
     FileLoad::Ok(rules)
 }
-
 fn display_source(path: &Path, project_root: &Path, home: Option<&Path>) -> String {
     if let Ok(rel) = path.strip_prefix(project_root) { return rel.display().to_string(); }
     if let Some(rel) = home.and_then(|h| path.strip_prefix(h).ok()) { return format!("~/{}", rel.display()); }
     path.display().to_string()
 }
 fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from) }
-
 enum RuleArgument { Text(String), RelativePath(String), AbsolutePath(String), OriginalPath(String) }
-
 fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
     let resolved = |path: String| match (crate::tools::resolve(root, &path), root.canonicalize()) {
@@ -282,7 +315,6 @@ fn arg_haystacks(root: &Path, tool: &str, args: &Value) -> Vec<RuleArgument> {
         _ => vec![RuleArgument::Text(serde_json::to_string(args).unwrap_or_default())],
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +458,61 @@ mod tests {
         let merged = Permissions::from_files_for_mode(&proj, &[pp, global], &data, ApprovalMode::Auto);
         assert!(matches!(merged.evaluate("bash", &json!({"command": "rm -rf /tmp"})), PermissionDecision::Deny { .. }));
         assert!(check_file(&ppath, &data).unwrap().is_ok());
+    }
+
+    #[test]
+    fn apex_v10_permissions_tools_list_wildcard_and_stat_cache() {
+        let tmp = TempDir::new();
+        let data = tmp.join("data");
+        let ppath = tmp.join(".openmax/permissions.toml");
+
+        // 1. tools = [...] list and "*" wildcard work alongside singular tool = "...".
+        write_perms(&ppath, "\
+[[rules]]
+effect = \"deny\"
+tools = [\"read_file\", \"write_file\"]
+arg_regex = \"secret\"
+
+[[rules]]
+effect = \"allow\"
+tool = \"*\"
+");
+        let p1 = Permissions::discover(tmp.path(), &data);
+        assert!(p1.fail_closed_reason().is_none());
+        assert!(matches!(p1.evaluate("read_file", &json!({"path": "secret.env"})), PermissionDecision::Deny { .. }));
+        assert!(matches!(p1.evaluate("write_file", &json!({"path": "SECRET.env"})), PermissionDecision::Deny { .. }));
+        assert_eq!(p1.evaluate("edit_file", &json!({"path": "ok.rs"})), PermissionDecision::Allow);
+        assert_eq!(p1.evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Allow);
+
+        // 2. Stat-cache hits on unchanged files, invalidates on edit/delete, and never caches fail-closed!
+        let hits = || STAT_CACHE_HITS.with(|c| c.get());
+        let hits_before = hits();
+        let p2 = Permissions::discover(tmp.path(), &data);
+        assert_eq!(hits(), hits_before + 1, "expected stat cache hit");
+        assert_eq!(p2.evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Allow);
+
+        // Modifying permissions.toml invalidates cache immediately (different len/mtime).
+        write_perms(&ppath, "[[rules]]\neffect = \"ask\"\ntools = [\"*\"]\n");
+        let p3 = Permissions::discover(tmp.path(), &data);
+        assert_eq!(p3.evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Ask);
+
+        // Fail-closed on both tool & tools, neither, or empty tools = [], and never cached.
+        for bad in [
+            "[[rules]]\neffect = \"deny\"\ntool = \"bash\"\ntools = [\"bash\"]\n",
+            "[[rules]]\neffect = \"deny\"\n",
+            "[[rules]]\neffect = \"deny\"\ntools = []\n",
+        ] {
+            write_perms(&ppath, bad);
+            let h0 = hits();
+            let pf1 = Permissions::discover(tmp.path(), &data);
+            let pf2 = Permissions::discover(tmp.path(), &data);
+            assert!(pf1.fail_closed_reason().is_some() && pf2.fail_closed_reason().is_some(), "bad={bad}");
+            assert_eq!(hits(), h0, "fail-closed must not cache");
+        }
+
+        // Removing permissions.toml invalidates cache back to Default.
+        std::fs::remove_file(&ppath).unwrap();
+        let p_clean = Permissions::discover(tmp.path(), &data);
+        assert_eq!(p_clean.evaluate("bash", &json!({"command": "ls"})), PermissionDecision::Default);
     }
 }

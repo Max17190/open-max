@@ -3,26 +3,20 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
 use serde_json::{json, Value};
-
 use crate::execution::{self, CaptureSpec, IdleWatch, ProcessError, ProcessRequest, StdinMode, Termination};
 use crate::skills::{self, SkillSpec};
 use crate::state::CancelToken;
 use crate::tools::{self, ToolOutcome};
-
 pub const MAX_EXTERNAL_DESC_CHARS: usize = 200;
 pub const MAX_EXTERNAL_PARAMS_BYTES: usize = 4_096;
 pub const MAX_EXTERNAL_TOOLS: usize = 64;
 pub(crate) const MIN_TIMEOUT_SECS: u64 = 1;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 300;
 pub(crate) const MAX_ENV_NAMES: usize = 16;
-// Version mismatches read as absent so hydration rebuilds prompt & registry cleanly.
 pub const MANIFEST_VERSION: u32 = 6;
-
 #[derive(Clone, Debug)]
 pub enum ToolKind { Builtin, External(ExternalTool) }
-
 #[derive(Clone, Debug)]
 pub struct ExternalTool {
     pub source_sha256: String,
@@ -42,7 +36,6 @@ impl ExternalTool {
             .join(" ")
     }
 }
-
 #[derive(Clone, Debug)]
 pub struct ToolSpec {
     pub name: String,
@@ -51,7 +44,6 @@ pub struct ToolSpec {
     pub mutating: bool,
     pub kind: ToolKind,
 }
-
 pub struct Registry {
     pub tools: Vec<ToolSpec>,
     pub skills: Vec<SkillSpec>,
@@ -73,7 +65,6 @@ pub struct Registry {
     by_name: HashMap<String, usize>,
     background: tools::SessionBackground,
 }
-
 pub(crate) struct ExtensionSnapshot {
     pub(crate) fingerprint: u64,
     external: Vec<ToolSpec>,
@@ -86,7 +77,6 @@ pub(crate) struct ExtensionSnapshot {
     pub(crate) shadowed_skills: Vec<(String, Vec<PathBuf>, PathBuf, bool)>,
     project_root: PathBuf,
 }
-
 pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> ExtensionSnapshot {
     use std::collections::hash_map::DefaultHasher;
     let (mut h, mut read_paths) = (DefaultHasher::new(), Vec::new());
@@ -99,7 +89,7 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
     for (dir_index, dir) in external_tool_dirs(data_dir, project_root).into_iter().enumerate() {
         dir.hash(&mut h);
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "toml")).collect();
+        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| is_tool_manifest(p)).collect();
         files.sort();
         for path in files {
             path.hash(&mut h);
@@ -122,10 +112,7 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
             match parse_tool_source(&path, text) {
                 Ok(spec) => { external_by_name.insert(spec.name.clone(), (dir_index, spec)); }
                 Err(reason) => {
-                    let declared = toml::from_str::<toml::Value>(text).ok().and_then(|d| {
-                        let n = d.get("name")?.as_str()?.trim();
-                        (!n.is_empty()).then(|| n.to_string())
-                    });
+                    let declared = manifest_str(path.extension().is_some_and(|e| e == "json"), text, "name").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                     broken_at.push((path, reason, dir_index, declared));
                 }
             }
@@ -180,7 +167,6 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
             }
         }
     }
-    // Hash memory dir path (not file bytes) to preserve persisted fingerprints without refreezing on memory writes.
     project_root.join(crate::memory::MEMORY_DIR).hash(&mut h);
     let mut external: Vec<ToolSpec> = external_by_name.into_values().map(|(_, v)| v).filter(|t| !tools::TOOL_NAMES.contains(&t.name.as_str())).collect();
     external.sort_by(|a, b| a.name.cmp(&b.name));
@@ -198,12 +184,10 @@ pub(crate) fn capture_extensions(data_dir: &Path, project_root: &Path) -> Extens
         broken, broken_tools, shadowed_skills, project_root: project_root.to_path_buf(),
     }
 }
-
 #[cfg(test)]
 fn extensions_fingerprint(data_dir: &Path, project_root: &Path) -> u64 {
     capture_extensions(data_dir, project_root).fingerprint
 }
-
 impl Registry {
     pub fn build(data_dir: &Path, project_root: &Path) -> Self {
         Self::from_snapshot(capture_extensions(data_dir, project_root))
@@ -270,7 +254,6 @@ impl Registry {
         }
     }
     fn unknown_tool_error(&self, name: &str, root: &Path) -> ToolOutcome {
-        // Reverse scan prefers project-tier broken override over global-tier broken file.
         let named = self.broken_tools.iter().rev()
             .find(|(_, occupied)| occupied == name)
             .and_then(|(p, _)| self.broken.iter().find(|(bp, _)| bp == p));
@@ -289,7 +272,6 @@ impl Registry {
     }
 }
 impl Default for Registry { fn default() -> Self { Self::builtin_only() } }
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct RegistryManifest {
     pub version: u32,
@@ -322,7 +304,6 @@ pub struct ExternalToolManifest {
     pub timeout_secs: u64,
     pub source_path: PathBuf,
 }
-
 impl Registry {
     pub fn to_manifest(&self) -> RegistryManifest {
         let external_tools = self.tools.iter().filter_map(|s| match &s.kind {
@@ -364,7 +345,6 @@ impl Registry {
         r
     }
 }
-
 pub fn summarize_call(name: &str, args: &Value) -> String {
     if tools::TOOL_NAMES.contains(&name) {
         tools::summarize_call(name, args)
@@ -406,7 +386,6 @@ fn builtin_specs() -> Vec<ToolSpec> {
         }
     }).collect()
 }
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalToolFile {
@@ -421,13 +400,16 @@ struct ExternalToolFile {
     #[serde(default)] env: Vec<String>,
 }
 fn default_timeout() -> u64 { 60 }
-
 #[derive(Clone, Debug)]
 pub struct ToolExample { pub args: Value, pub expect_regex: Option<String> }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExampleFile { #[serde(default)] args: Option<Value>, #[serde(default)] expect_regex: Option<String> }
-
+pub(crate) fn is_tool_manifest(p: &Path) -> bool { p.extension().is_some_and(|e| e == "toml" || e == "json") }
+fn manifest_str(json: bool, text: &str, key: &str) -> Option<String> {
+    if json { serde_json::from_str::<Value>(text).ok()?.get(key)?.as_str().map(Into::into) }
+    else { toml::from_str::<toml::Value>(text).ok()?.get(key)?.as_str().map(Into::into) }
+}
 pub(crate) fn external_tool_dirs(data_dir: &Path, project_root: &Path) -> [PathBuf; 2] {
     [data_dir.join("tools"), project_root.join(".openmax").join("tools")]
 }
@@ -436,13 +418,15 @@ pub(crate) fn parse_tool_file_from_text_for_tests(text: &str) -> Result<ToolSpec
     parse_tool_source(Path::new("test.toml"), text)
 }
 pub(crate) fn raw_description(text: &str) -> Option<String> {
-    let v: toml::Value = toml::from_str(text).ok()?;
-    Some(crate::text::one_line(v.get("description")?.as_str()?.trim()))
+    manifest_str(false, text, "description").or_else(|| manifest_str(true, text, "description")).map(|s| crate::text::one_line(s.trim()))
 }
-
 pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, String> {
     let source_sha256 = crate::text::sha256_hex(text.as_bytes());
-    let file: ExternalToolFile = toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "tools"))?;
+    let file: ExternalToolFile = if path.extension().is_some_and(|e| e == "json") {
+        serde_json::from_str(text).map_err(|e| crate::spec::manifest_json_error(&e, "tools"))?
+    } else {
+        toml::from_str(text).map_err(|e| crate::spec::manifest_toml_error(&e, "tools"))?
+    };
     let name = file.name.trim().to_string();
     if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err(format!("invalid tool name '{}': 1-64 chars of [a-zA-Z0-9_-] required", crate::text::one_line(&name)));
@@ -503,9 +487,7 @@ pub(crate) fn parse_tool_source(path: &Path, text: &str) -> Result<ToolSpec, Str
         }),
     })
 }
-
 const JSON_SCHEMA_TYPES: [&str; 7] = ["object", "array", "string", "number", "integer", "boolean", "null"];
-
 fn validate_subschema(schema: &Value, path: &str) -> Result<(), String> {
     let p = crate::text::one_line(path);
     let Some(map) = schema.as_object() else {
@@ -535,7 +517,6 @@ fn validate_subschema(schema: &Value, path: &str) -> Result<(), String> {
     }
     validate_properties(map, path)
 }
-
 fn validate_properties(map: &serde_json::Map<String, Value>, path: &str) -> Result<(), String> {
     let p = crate::text::one_line(path);
     let names = match map.get("properties") {
@@ -559,7 +540,6 @@ fn validate_properties(map: &serde_json::Map<String, Value>, path: &str) -> Resu
     }
     Ok(())
 }
-
 #[allow(clippy::too_many_arguments)]
 async fn spawn_external(
     name: &str, tool: &ExternalTool, args: &Value, data_dir: &Path, root: &Path,
@@ -612,12 +592,10 @@ async fn spawn_external(
     }
     outcome
 }
-
 #[cfg(test)]
 impl ExtensionSnapshot {
     pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,5 +785,31 @@ mod tests {
             assert_eq!(run("serve", serde_json::json!({}), caps).await.output, format!("ok\n\n{}", tools::BACKGROUND_TERMINATED_NOTE));
             assert_eq!(run("serve", serde_json::json!({}), caps).await.output, format!("ok\n\n{}", tools::BACKGROUND_TERMINATED_AGAIN));
         }
+    }
+
+    #[tokio::test]
+    async fn apex_v10_json_tool_manifests_parse_execute_and_shadow() {
+        let base = std::env::temp_dir().join(format!("omx-v10-json-tool-{}", uuid::Uuid::new_v4()));
+        let (data, proj) = (base.join("data"), base.join("proj"));
+        std::fs::create_dir_all(proj.join(".openmax/tools")).unwrap();
+        std::fs::create_dir_all(data.join("tools")).unwrap();
+        std::fs::write(
+            proj.join(".openmax/tools/greet.json"),
+            r#"{"name":"greet","description":"JSON tool","command":"/bin/sh","args":["-c","cat"],"mutating":false,"params":{"type":"object","properties":{"who":{"type":"string"}},"required":["who"]}}"#,
+        ).unwrap();
+        std::fs::write(proj.join(".openmax/tools/broken.json"), r#"{"name":"broken","description":"missing cmd"}"#).unwrap();
+
+        crate::trust::trust_project(&data, &proj).unwrap();
+        let cap = capture_extensions(&data, &proj);
+        assert_eq!(cap.external.len(), 1);
+        assert_eq!(cap.external[0].name, "greet");
+        assert_eq!(cap.broken.len(), 1);
+        assert!(!cap.broken[0].1.contains('\n') && cap.broken[0].1.contains("command"));
+
+        let reg = Registry::build(&data, &proj);
+        assert!(!reg.is_mutating("greet"));
+        let out = reg.execute("greet", &serde_json::json!({"who": "apex"}), &data, &proj, tools::OutputCaps::default(), no_cancel()).await;
+        assert!(out.ok && out.output.contains("\"who\":\"apex\""), "{}", out.output);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
