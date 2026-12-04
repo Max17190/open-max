@@ -1,7 +1,3 @@
-//! Inline completion for the composer: slash commands and @-file mentions.
-//! A popup opens while the token under the cursor looks completable; the
-//! composer keeps owning the text, this module only proposes replacements.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,20 +8,14 @@ use ratatui::text::{Line, Span};
 use crate::theme;
 use crate::ui::text::clip;
 
-/// Popup height cap: enough choices without hiding the conversation.
 pub const MAX_VISIBLE: usize = 6;
-/// File-index cap. Beyond this the popup still works on what was scanned;
-/// gitignore pruning keeps real projects far below it.
 const MAX_FILES: usize = 20_000;
 
-/// One command registry drives dispatch recognition, completion, and `/help`.
-/// Dispatch itself stays explicit in `App::slash`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
     pub name: &'static str,
     pub args: &'static str,
     pub description: &'static str,
-    /// Accepting the completion immediately runs the command.
     pub submits: bool,
 }
 
@@ -45,22 +35,42 @@ const fn command(
 
 pub const COMMANDS: &[CommandSpec] = &[
     command("help", "", "keybindings and commands", true),
-    command("login", "[provider]", "sign in or configure a provider", true),
-    command("logout", "[provider]", "remove saved provider credentials", true),
+    command(
+        "login",
+        "[provider]",
+        "sign in or configure a provider",
+        true,
+    ),
+    command(
+        "logout",
+        "[provider]",
+        "remove saved provider credentials",
+        true,
+    ),
     command(
         "model",
         "[id]",
         "pick a configured model or use an exact id",
         true,
     ),
-    command("effort", "[level]", "choose reasoning effort (model-dependent)", true),
+    command(
+        "effort",
+        "[level]",
+        "choose reasoning effort (model-dependent)",
+        true,
+    ),
     command(
         "provider",
         "[name]",
         "pick a configured provider and model",
         false,
     ),
-    command("permissions", "[auto|ask|readonly]", "choose saved project permissions", true),
+    command(
+        "permissions",
+        "[auto|ask|readonly]",
+        "choose saved project permissions",
+        true,
+    ),
     command(
         "approvals",
         "auto|ask|readonly",
@@ -69,7 +79,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     ),
     command("new", "", "start a fresh session", true),
     command("clear", "", "alias for /new", true),
-    command("fork", "", "branch this session into a new one and switch to it", true),
+    command(
+        "fork",
+        "",
+        "branch this session into a new one and switch to it",
+        true,
+    ),
     command(
         "rewind",
         "[turn]",
@@ -83,8 +98,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         true,
     ),
     command("copy", "", "copy the latest assistant response", true),
-    command("diff", "[all]", "files the edit and write tools changed · all: the combined diff", true),
-    command("gate", "[check|off]", "hold each turn's end to a check · alone: the gate's state · off: remove it", false),
+    command(
+        "diff",
+        "[all]",
+        "files the edit and write tools changed · all: the combined diff",
+        true,
+    ),
+    command(
+        "gate",
+        "[check|off]",
+        "hold each turn's end to a check · alone: the gate's state · off: remove it",
+        false,
+    ),
     command(
         "export",
         "[path]",
@@ -93,7 +118,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     ),
     command("tools", "", "list tools frozen for this session", true),
     command("skills", "", "list skills frozen for this session", true),
-    command("memory", "", "list what the agent remembers in this project", true),
+    command(
+        "memory",
+        "",
+        "list what the agent remembers in this project",
+        true,
+    ),
     command(
         "reload",
         "",
@@ -118,27 +148,40 @@ pub const COMMANDS: &[CommandSpec] = &[
         "endpoint, cache, tokens, performance, privacy, and network details",
         true,
     ),
-    command("usage", "", "tokens this session sent, of which cached, and received", true),
-    command("cost", "", "alias for /usage (tokens only, no prices)", true),
-    command("update", "", "update to the latest release and resume this session", true),
-    command("quit", "", "exit, leaving a saved session's last answer and resume command (/exit too)", true),
+    command(
+        "usage",
+        "",
+        "tokens this session sent, of which cached, and received",
+        true,
+    ),
+    command(
+        "cost",
+        "",
+        "alias for /usage (tokens only, no prices)",
+        true,
+    ),
+    command(
+        "update",
+        "",
+        "update to the latest release and resume this session",
+        true,
+    ),
+    command(
+        "quit",
+        "",
+        "exit, leaving a saved session's last answer and resume command (/exit too)",
+        true,
+    ),
 ];
 
-/// Built-ins a prompt template of the same name takes over. /diff pointed to
-/// git diff before it was a command, and a template named diff ran in its
-/// place then, so it still does; a template named gate ran before /gate
-/// was a command, so it does too.
 pub const TEMPLATE_WINS: &[&str] = &["diff", "gate"];
 
-/// Whether built-in `name` runs ahead of a prompt template with that name.
 pub fn shadows_templates(name: &str) -> bool {
     COMMANDS.iter().any(|spec| spec.name == name) && !TEMPLATE_WINS.contains(&name)
 }
 
-/// Whether one of `templates` takes built-in `name` over, so completion and
-/// /help show the template and not the built-in.
 pub fn taken_by_template(name: &str, templates: &[(String, String)]) -> bool {
-    TEMPLATE_WINS.contains(&name) && templates.iter().any(|(template, _)| template == name)
+    TEMPLATE_WINS.contains(&name) && templates.iter().any(|(t, _)| t == name)
 }
 
 impl CommandSpec {
@@ -159,11 +202,9 @@ pub enum Kind {
 
 #[derive(Clone)]
 pub struct Item {
-    /// Text that replaces the token (including its `/` or `@` sigil).
     pub insert: String,
     pub label: String,
     pub detail: String,
-    /// Slash commands that take no argument submit on accept.
     pub submits: bool,
 }
 
@@ -171,12 +212,8 @@ pub struct Popup {
     pub kind: Kind,
     pub items: Vec<Item>,
     pub selected: usize,
-    /// Char index in the composer row where the token (sigil included) starts.
     pub token_start: usize,
-    /// Char length of the token being replaced.
     pub token_len: usize,
-    /// Matches in the full index before any keep-cap: the honest N for the
-    /// "… N more" footer. Equal to `items.len()` for uncapped kinds.
     pub total_matches: usize,
 }
 
@@ -198,23 +235,16 @@ impl Popup {
     }
 }
 
-/// The token under the cursor, if it can drive a completion. Slash commands
-/// complete only as the first token of the message; @-files complete anywhere.
 pub fn trigger(line: &str, col: usize, first_row: bool) -> Option<(Kind, usize, String)> {
-    // Runs on every keystroke: locate the cursor byte without materializing
-    // a Vec<char> of the row, walking only as far as the cursor.
-    let (cursor_byte, col) = {
-        let mut count = 0usize;
-        let mut byte = line.len();
-        for (b, _) in line.char_indices() {
-            if count == col {
-                byte = b;
-                break;
-            }
-            count += 1;
+    let (mut count, mut cursor_byte) = (0usize, line.len());
+    for (b, _) in line.char_indices() {
+        if count == col {
+            cursor_byte = b;
+            break;
         }
-        (byte, col.min(count))
-    };
+        count += 1;
+    }
+    let col = col.min(count);
     let mut start = col;
     let mut start_byte = 0usize;
     for (b, c) in line[..cursor_byte].char_indices().rev() {
@@ -227,9 +257,6 @@ pub fn trigger(line: &str, col: usize, first_row: bool) -> Option<(Kind, usize, 
     let token = &line[start_byte..cursor_byte];
     if first_row && start == 0 {
         if let Some(query) = token.strip_prefix('/') {
-            // Past the command name (a space would end the token) argument
-            // hints take over; no completion inside arguments. `-`/`_` cover
-            // prompt-template names like fix-issue.
             if query
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -244,21 +271,11 @@ pub fn trigger(line: &str, col: usize, first_row: bool) -> Option<(Kind, usize, 
     None
 }
 
-/// Filtered slash-command items for `query` (text after the `/`): prompt
-/// templates first, then built-in commands. Templates are capability the
-/// user authored, and the popup shows only MAX_VISIBLE rows, so listing the
-/// thirteen memorizable built-ins first made every template invisible until
-/// its name was already known. A template that shadows a built-in name is
-/// dropped, as built-ins win at dispatch too, except where the template
-/// takes the built-in over (`TEMPLATE_WINS`): then the built-in is dropped.
 pub fn slash_items(query: &str, templates: &[(String, String)]) -> Vec<Item> {
     let mut items: Vec<Item> = templates
         .iter()
-        .filter(|(name, _)| {
-            name.starts_with(query) && !shadows_templates(name)
-        })
+        .filter(|(name, _)| name.starts_with(query) && !shadows_templates(name))
         .map(|(name, desc)| Item {
-            // Templates may take arguments, so accepting never auto-submits.
             insert: format!("/{name} "),
             label: format!("/{name}"),
             detail: if desc.is_empty() {
@@ -291,20 +308,12 @@ pub fn slash_items(query: &str, templates: &[(String, String)]) -> Vec<Item> {
     items
 }
 
-/// Fuzzy-filtered file items for `query` (the text after the `@`), plus the
-/// TOTAL match count before
-/// the keep-cap: the popup's "… N more" footer must count what the index
-/// matched, not what survived the cap.
 pub fn file_items(files: &Arc<Vec<String>>, query: &str) -> (Vec<Item>, usize) {
     let mut scored: Vec<(i32, &String)> = files
         .iter()
         .filter_map(|path| fuzzy_score(path, query).map(|s| (s, path)))
         .collect();
     let total_matches = scored.len();
-    // Only the top MAX_VISIBLE * 3 survive: select them in O(n), then order
-    // just that head, instead of fully sorting every match (an empty query
-    // matches the whole index). The comparator is total — paths are unique —
-    // so the result is identical to the full stable sort.
     let keep = MAX_VISIBLE * 3;
     let rank = |a: &(i32, &String), b: &(i32, &String)| {
         b.0.cmp(&a.0)
@@ -328,19 +337,11 @@ pub fn file_items(files: &Arc<Vec<String>>, query: &str) -> (Vec<Item>, usize) {
     (items, total_matches)
 }
 
-/// Case-insensitive subsequence match. Higher is better: filename hits beat
-/// directory hits, consecutive runs and segment starts beat scattered chars,
-/// shorter paths win ties (via the sort above).
 pub fn fuzzy_score(path: &str, query: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    // One streaming pass, no allocation: this runs once per indexed file per
-    // keystroke, so a Vec<char> of every path made each popup keystroke a
-    // malloc storm. Bonus positions are tracked in byte offsets; char and
-    // byte coordinates agree on "filename or later" and "consecutive"
-    // because both sides advance through the same chars.
-    let name_start = path.rfind('/').map(|i| i + 1).unwrap_or(0);
+    let name_start = path.rfind('/').map_or(0, |i| i + 1);
     let mut score = 0i32;
     let mut chars = path.char_indices();
     let mut prev: Option<char> = None;
@@ -353,7 +354,7 @@ pub fn fuzzy_score(path: &str, query: &str) -> Option<i32> {
                 if at >= name_start {
                     score += 8;
                 }
-                if last_hit.is_some_and(|end| end == at) {
+                if last_hit == Some(at) {
                     score += 6;
                 }
                 if matches!(prev, None | Some('/' | '_' | '-' | '.')) {
@@ -370,8 +371,6 @@ pub fn fuzzy_score(path: &str, query: &str) -> Option<i32> {
     Some(score)
 }
 
-/// Project files, gitignore-aware, relative paths with `/` separators,
-/// shallowest-first so the popup's empty-query view starts at the root.
 pub fn scan_files(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let walker = WalkBuilder::new(root)
@@ -389,9 +388,6 @@ pub fn scan_files(root: &Path) -> Vec<String> {
             }
         }
     }
-    // sort_by_key evaluates its key per comparison, and this key cloned the
-    // whole path each time: ~570k allocations to sort a 20k-file index.
-    // Pair each path with its depth once and sort by moves instead.
     let mut keyed: Vec<(usize, String)> = out
         .into_iter()
         .map(|p| (p.matches('/').count(), p))
@@ -400,17 +396,18 @@ pub fn scan_files(root: &Path) -> Vec<String> {
     keyed.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Render the popup as full-width rows, selection marked and windowed.
 pub fn render_lines(popup: &Popup, width: u16, indexing: bool) -> Vec<Line<'static>> {
     let width = width as usize;
     if indexing {
-        return vec![Line::from(Span::styled("  indexing files…", theme::DIM_ITALIC))];
+        return vec![Line::from(Span::styled(
+            "  indexing files…",
+            theme::DIM_ITALIC,
+        ))];
     }
     if popup.items.is_empty() {
         return vec![Line::from(Span::styled("  no matches", theme::DIM_ITALIC))];
     }
     let visible = popup.items.len().min(MAX_VISIBLE);
-    // Window keeps the selection in view, pinned to the edges at the ends.
     let first = popup
         .selected
         .saturating_sub(visible - 1)
@@ -419,14 +416,14 @@ pub fn render_lines(popup: &Popup, width: u16, indexing: bool) -> Vec<Line<'stat
     for (i, item) in popup.items.iter().enumerate().skip(first).take(visible) {
         let selected = i == popup.selected;
         let marker = if selected {
-            Span::styled("▸ ", Style::default().fg(theme::ACCENT))
+            Span::styled("▸ ", Style::new().fg(theme::ACCENT))
         } else {
             Span::raw("  ")
         };
         let label_style = if selected {
             theme::ACCENT_BOLD
         } else {
-            Style::default()
+            Style::new()
         };
         let label = clip(&item.label, width.saturating_sub(4));
         let label_width = crate::ui::text::width(&label);
@@ -436,7 +433,7 @@ pub fn render_lines(popup: &Popup, width: u16, indexing: bool) -> Vec<Line<'stat
             if room > 4 {
                 spans.push(Span::styled(
                     format!("  {}", clip(&item.detail, room)),
-                    Style::default().fg(theme::DIM),
+                    Style::new().fg(theme::DIM),
                 ));
             }
         }
@@ -461,7 +458,6 @@ mod tests {
         assert!(matches!(trigger("/mo", 3, true), Some((Kind::Slash, 0, q)) if q == "mo"));
         assert!(trigger("/mo", 3, false).is_none());
         assert!(trigger("say /mo", 7, true).is_none());
-        // Inside an argument the popup stays closed.
         assert!(trigger("/model foo", 10, true).is_none());
     }
 
@@ -470,7 +466,6 @@ mod tests {
         let got = trigger("look at @src/ma", 15, true);
         assert!(matches!(got, Some((Kind::File, 8, q)) if q == "src/ma"));
         assert!(matches!(trigger("@", 1, false), Some((Kind::File, 0, q)) if q.is_empty()));
-        // A mid-word @ (an email address) never opens the popup.
         assert!(trigger("email me a@b", 12, true).is_none());
     }
 
@@ -479,8 +474,6 @@ mod tests {
         let items = slash_items("mo", &[]);
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, vec!["/model"]);
-        // Bare /model is a real action that opens the picker. A user can type
-        // a space after it to use the raw-id escape hatch.
         assert_eq!(items[0].insert, "/model");
         assert!(items[0].submits);
     }
@@ -499,7 +492,6 @@ mod tests {
         assert_eq!(tmpl.insert, "/fix-issue ");
         assert!(!tmpl.submits);
         assert!(tmpl.detail.contains("template"));
-        // Prefix filtering applies to templates too.
         assert!(slash_items("fix", &templates)
             .iter()
             .any(|i| i.label == "/fix-issue"));
@@ -512,8 +504,6 @@ mod tests {
     fn templates_lead_the_browse_list() {
         let templates = vec![("deploy".to_string(), "ship it".to_string())];
         let items = slash_items("", &templates);
-        // The user's own capability is visible inside the MAX_VISIBLE
-        // window without already knowing its name; built-ins follow.
         assert_eq!(items[0].label, "/deploy");
         assert!(items.iter().skip(1).any(|i| i.label == "/help"));
     }
@@ -531,11 +521,13 @@ mod tests {
         assert_eq!(items[0].insert, "@src/app.rs ");
     }
 
-    /// The "… N more" footer counts the INDEX's matches, not the keep-cap
-    /// survivors: on a large tree the old footer said 12 whatever the truth.
     #[test]
     fn the_more_footer_counts_all_matches_not_the_cap() {
-        let files = Arc::new((0..100).map(|i| format!("src/file_{i:03}.rs")).collect::<Vec<_>>());
+        let files = Arc::new(
+            (0..100)
+                .map(|i| format!("src/file_{i:03}.rs"))
+                .collect::<Vec<_>>(),
+        );
         let (items, total) = file_items(&files, "file");
         assert_eq!(items.len(), MAX_VISIBLE * 3);
         assert_eq!(total, 100);
@@ -548,17 +540,22 @@ mod tests {
             total_matches: total,
         };
         let lines = render_lines(&p, 80, false);
-        let text: String =
-            lines.iter().flat_map(|l| l.spans.iter()).map(|s| s.content.as_ref()).collect();
+        let text: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .map(|s| s.content.as_ref())
+            .collect();
         assert!(text.contains("… 94 more"), "{text}");
     }
 
-    /// One match over the cap: the selection keeps exactly the cap, the
-    /// best ranked, and the total still counts the one it dropped.
     #[test]
     fn one_match_over_the_cap_drops_only_the_lowest_ranked() {
         let keep = MAX_VISIBLE * 3;
-        let files = Arc::new((0..=keep).map(|i| format!("src/file_{i:03}.rs")).collect::<Vec<_>>());
+        let files = Arc::new(
+            (0..=keep)
+                .map(|i| format!("src/file_{i:03}.rs"))
+                .collect::<Vec<_>>(),
+        );
         let (items, total) = file_items(&files, "file");
         assert_eq!(total, keep + 1);
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
@@ -571,16 +568,17 @@ mod tests {
         assert!(fuzzy_score("src/app.rs", "sar").is_some());
     }
 
-    /// A command name may hold `-` and `_`, as prompt templates such as
-    /// fix-issue do; any other punctuation closes the popup.
     #[test]
     fn slash_names_take_dashes_and_underscores_and_nothing_else() {
-        assert!(matches!(trigger("/fix-issue", 10, true), Some((Kind::Slash, 0, q)) if q == "fix-issue"));
-        assert!(matches!(trigger("/my_check", 9, true), Some((Kind::Slash, 0, q)) if q == "my_check"));
+        assert!(
+            matches!(trigger("/fix-issue", 10, true), Some((Kind::Slash, 0, q)) if q == "fix-issue")
+        );
+        assert!(
+            matches!(trigger("/my_check", 9, true), Some((Kind::Slash, 0, q)) if q == "my_check")
+        );
         assert!(trigger("/a.b", 4, true).is_none());
     }
 
-    /// The index holds every file under the root, shallowest first.
     #[test]
     fn scan_files_lists_every_file_shallowest_first() {
         let dir = crate::test_temp_dir("openmax-scan-files");
@@ -588,17 +586,23 @@ mod tests {
         for file in ["src/ui/view.rs", "README.md", "src/main.rs"] {
             std::fs::write(dir.join(file), "").unwrap();
         }
-        assert_eq!(scan_files(&dir), ["README.md", "src/main.rs", "src/ui/view.rs"]);
+        assert_eq!(
+            scan_files(&dir),
+            ["README.md", "src/main.rs", "src/ui/view.rs"]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A row's detail gets the width the label leaves, less the marker and
-    /// gap, and is dropped when four cells or fewer would be left for it.
     #[test]
     fn a_detail_takes_the_room_its_label_leaves() {
         let popup = Popup {
             kind: Kind::Slash,
-            items: vec![Item { insert: "/abc".into(), label: "abc".into(), detail: "x".repeat(100), submits: false }],
+            items: vec![Item {
+                insert: "/abc".into(),
+                label: "abc".into(),
+                detail: "x".repeat(100),
+                submits: false,
+            }],
             selected: 0,
             token_start: 0,
             token_len: 1,
@@ -645,7 +649,6 @@ mod tests {
         };
         p.selected = p.items.len() - 1;
         let lines = render_lines(&p, 80, false);
-        // Cap plus the "more" hint at most.
         assert!(lines.len() <= MAX_VISIBLE + 1);
         let text: String = lines
             .iter()
@@ -658,11 +661,12 @@ mod tests {
             .filter(|line| line.spans.first().is_some_and(|span| span.content == "▸ "))
             .collect();
         assert_eq!(marked.len(), 1);
-        assert!(marked[0].spans[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(marked[0].spans[1]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
     }
 
-    /// The old char-table scorer, kept as the oracle: the streaming rewrite
-    /// must give the same score to every (path, query) pair.
     fn fuzzy_score_reference(path: &str, query: &str) -> Option<i32> {
         if query.is_empty() {
             return Some(0);
@@ -722,8 +726,8 @@ mod tests {
             "//odd//empty//segments",
         ];
         let queries = [
-            "", "a", "app", "sar", "APP", "main", "rs", "é", "ファ", "zz", ".",
-            "/", "_", "deep.md", "xyz",
+            "", "a", "app", "sar", "APP", "main", "rs", "é", "ファ", "zz", ".", "/", "_",
+            "deep.md", "xyz",
         ];
         for path in paths {
             for query in queries {
@@ -736,8 +740,6 @@ mod tests {
         }
     }
 
-    /// The old whole-row char-table trigger, kept as the oracle for the
-    /// bounded-scan rewrite, at every cursor position including past-the-end.
     fn trigger_reference(line: &str, col: usize, first_row: bool) -> Option<(Kind, usize, String)> {
         let chars: Vec<char> = line.chars().collect();
         let col = col.min(chars.len());
@@ -792,8 +794,6 @@ mod tests {
 
     #[test]
     fn top_k_file_items_match_the_full_sort() {
-        // Enough paths that selection actually truncates, with score and
-        // length ties to exercise every comparator level.
         let files: Arc<Vec<String>> = Arc::new(
             (0..400)
                 .map(|i| format!("dir{}/file{:03}.rs", i % 7, i))
@@ -824,8 +824,6 @@ mod tests {
         }
     }
 
-    /// Popup filter cost at index scale. Not a correctness test; run with:
-    ///   cargo test -p openmax --bin openmax --release -- --ignored --nocapture measure_file_filter
     #[test]
     #[ignore]
     fn measure_file_filter_cost_per_keystroke() {

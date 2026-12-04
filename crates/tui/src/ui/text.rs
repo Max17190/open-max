@@ -1,5 +1,3 @@
-//! Terminal-cell aware text primitives shared by compact TUI surfaces.
-
 use std::borrow::Cow;
 
 use ratatui::buffer::{Buffer, CellWidth};
@@ -9,20 +7,12 @@ use ratatui::text::{Line, Span, StyledGrapheme};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Cells a tab occupies in the transcript. A fixed width rather than tab
-/// stops: the transcript's gutters (the tool output indent, the fence rail)
-/// and the line numbers `read_file` prints shift content off any stop grid,
-/// which would draw the first level of indentation narrower than the rest.
 pub const TAB_WIDTH: usize = 4;
 
 pub fn width(text: &str) -> usize {
     text.width()
 }
 
-/// Cells one grapheme occupies once painted. The renderer drops any grapheme
-/// holding a control character, so a tab would vanish (and Unicode width
-/// counts every other control as one cell it never gets); the wrapper draws a
-/// tab as [`TAB_WIDTH`] spaces instead and every other control as nothing.
 pub fn cell_width(grapheme: &str) -> usize {
     if grapheme == "\t" {
         TAB_WIDTH
@@ -33,14 +23,6 @@ pub fn cell_width(grapheme: &str) -> usize {
     }
 }
 
-/// One line of captured program output without its complete CSI (`ESC [`,
-/// colors and cursor moves), OSC (`ESC ]`, titles and hyperlinks, ended by
-/// BEL or `ESC \`), and charset designation (`ESC (` and kin, as in the
-/// `ESC ( B ESC [ m` a terminfo color reset emits) escape sequences. The
-/// renderer drops the ESC byte and paints the rest, so a red `error` would
-/// read `[31merror[0m`. An incomplete sequence is left as it is, and none
-/// spans a newline: removing text the program did not clearly mark as a
-/// sequence would hide output.
 pub fn strip_escapes(text: &str) -> Cow<'_, str> {
     if !text.contains('\u{1b}') {
         return Cow::Borrowed(text);
@@ -50,7 +32,6 @@ pub fn strip_escapes(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Append `text` to `out` as [`strip_escapes`] returns it.
 pub fn push_stripped(out: &mut String, text: &str) {
     let mut kept = 0usize;
     let mut at = 0usize;
@@ -68,17 +49,11 @@ pub fn push_stripped(out: &mut String, text: &str) {
     out.push_str(&text[kept..]);
 }
 
-/// Byte length of the complete CSI, OSC, or charset designation sequence
-/// `seq` starts with (its first byte is ESC). Every byte that can end one is
-/// ASCII, so the length always lands on a char boundary.
+// Byte length of a complete CSI, OSC (BEL or ST), or charset sequence; all terminators are ASCII.
 fn escape_len(seq: &[u8]) -> Option<usize> {
     match seq.get(1)? {
-        // Designates a character set: exactly one final byte follows. Kept
-        // this narrow because a wider escape rule would also eat an ESC
-        // followed by a space and a letter.
         b'(' | b')' | b'*' | b'+' => (0x30..=0x7e).contains(seq.get(2)?).then_some(3),
         b'[' => {
-            // Parameter and intermediate bytes, then one final byte.
             let end = 2 + seq[2..].iter().position(|b| !(0x20..=0x3f).contains(b))?;
             (0x40..=0x7e).contains(&seq[end]).then_some(end + 1)
         }
@@ -97,41 +72,33 @@ fn escape_len(seq: &[u8]) -> Option<usize> {
     }
 }
 
-/// Paint `line` into the one-row `area` exactly as an unwrapped
-/// `Paragraph` holding it paints it, from a borrowed line. A paragraph
-/// takes owned text, so painting a frame's rows through one cloned each row
-/// on every frame. `prefix` is painted as though it led the line, as a
-/// gutter inserted into a clone of it would be.
+// Paints a borrowed line into a 1-row area identically to an unwrapped Paragraph, avoiding clones.
 pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line: &Line<'_>) {
     let area = area.intersection(buf.area);
     if area.is_empty() {
         return;
     }
-    // A span inside a line is styled over the line's own style.
-    let line_style = Style::default().patch(line.style);
+    let line_style = Style::new().patch(line.style);
     let graphemes = || {
         prefix
             .into_iter()
             .flat_map(move |span| span.styled_graphemes(line_style))
-            .chain(line.styled_graphemes(Style::default()))
+            .chain(line.styled_graphemes(Style::new()))
     };
     let max = usize::from(area.width);
-    // The paragraph keeps graphemes up to the first one that would overflow
-    // the row, skipping any wider than the whole row, then aligns what it
-    // kept.
     let mut x = match line.alignment.unwrap_or(Alignment::Left) {
         Alignment::Left => 0,
         alignment => {
             let mut used = 0usize;
-            for grapheme in graphemes() {
-                let width = usize::from(grapheme.symbol.cell_width());
-                if width > max {
+            for g in graphemes() {
+                let w = usize::from(g.symbol.cell_width());
+                if w > max {
                     continue;
                 }
-                if used + width > max {
+                if used + w > max {
                     break;
                 }
-                used += width;
+                used += w;
             }
             let used = used as u16;
             match alignment {
@@ -142,24 +109,25 @@ pub fn paint_line(buf: &mut Buffer, area: Rect, prefix: Option<&Span<'_>>, line:
     };
     let mut used = 0usize;
     for StyledGrapheme { symbol, style } in graphemes() {
-        let width = usize::from(symbol.cell_width());
-        if width > max {
+        let w = usize::from(symbol.cell_width());
+        if w > max {
             continue;
         }
-        if used + width > max {
+        if used + w > max {
             break;
         }
-        used += width;
-        if width == 0 {
+        used += w;
+        if w == 0 {
             continue;
         }
         let symbol = if symbol.is_empty() { " " } else { symbol };
-        buf[(area.x + x, area.y)].set_symbol(symbol).set_style(style);
-        x += width as u16;
+        buf[(area.x + x, area.y)]
+            .set_symbol(symbol)
+            .set_style(style);
+        x += w as u16;
     }
 }
 
-/// Clip to `max` terminal cells without splitting a grapheme cluster.
 pub fn clip(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
@@ -182,7 +150,6 @@ pub fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// Flatten newlines to spaces, then clip to `max` terminal cells.
 pub fn clip_inline(text: &str, max: usize) -> String {
     if text.contains(['\n', '\r']) {
         clip(&text.replace(['\n', '\r'], " "), max)
@@ -191,40 +158,20 @@ pub fn clip_inline(text: &str, max: usize) -> String {
     }
 }
 
-/// Pad to exactly `target` terminal cells after clipping.
 pub fn pad_right(text: &str, target: usize) -> String {
     let mut out = clip(text, target);
     out.push_str(&" ".repeat(target.saturating_sub(out.width())));
     out
 }
 
-/// Whether `c` belongs to a word for double-click selection.
-///
-/// Deliberately wider than alphanumeric. What a developer double-clicks in a
-/// coding transcript is a path, a flag, or a citation, so `crates/tui/src/app.rs:42`,
-/// `--recall`, `snake_case`, and `~/.openmax` each have to come back whole.
-/// `path:line` is the form Open Max's own recall citations use.
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+')
-}
-
 fn char_at_clamped(text: &str, offset: usize) -> Option<(usize, usize, char)> {
-    let mut last = None;
-    for (ci, (bi, ch)) in text.char_indices().enumerate() {
-        if ci == offset {
-            return Some((ci, bi, ch));
-        }
-        last = Some((ci, bi, ch));
-    }
-    last
+    text.char_indices()
+        .enumerate()
+        .take(offset.saturating_add(1))
+        .last()
+        .map(|(ci, (bi, ch))| (ci, bi, ch))
 }
 
-/// Char range `[start, end)` of the word containing char index `offset`.
-///
-/// Off a word, the run of like characters is taken instead: whitespace
-/// expands over whitespace, and any other single character selects itself, so
-/// a double-click always yields something rather than nothing. Never crosses a
-/// newline.
 pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
     let Some((at, at_byte, ch)) = char_at_clamped(text, offset) else {
         return (0, 0);
@@ -233,7 +180,7 @@ pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
         return (at, at);
     }
     let class = |c: char| {
-        if is_word_char(c) {
+        if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+') {
             0
         } else if c.is_whitespace() {
             1
@@ -242,8 +189,6 @@ pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
         }
     };
     let here = class(ch);
-    // A lone punctuation run is not a word; selecting the whole run would
-    // swallow a whole `))));` for one click on it.
     if here == 2 {
         return (at, at + 1);
     }
@@ -259,58 +204,52 @@ pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
     (at - back, at + 1 + fwd)
 }
 
-/// Char range `[start, end)` of the logical line containing `offset`, newline
-/// excluded. Blocks hold their lines newline-joined, so this is the unit a
-/// triple-click means even where the line wraps on screen.
 pub fn line_bounds(text: &str, offset: usize) -> (usize, usize) {
     let Some((at, at_byte, _)) = char_at_clamped(text, offset) else {
         return (0, 0);
     };
-    let back = text[..at_byte].chars().rev().take_while(|&c| c != '\n').count();
+    let back = text[..at_byte]
+        .chars()
+        .rev()
+        .take_while(|&c| c != '\n')
+        .count();
     let fwd = text[at_byte..].chars().take_while(|&c| c != '\n').count();
     (at - back, at + fwd)
 }
 
-/// A mouse selection with inclusive endpoints, so what is highlighted is
-/// exactly what a copy carries, down to the character under the release
-/// cell. The composer's points are (logical line, char column), the
-/// transcript's a block and an offset into its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection<P> {
     pub anchor: P,
     pub head: P,
-    /// Set by a word or line gesture, which picks a real range even when it is
-    /// one character wide. With inclusive endpoints a drag that has not moved
-    /// looks identical to a one-character selection; this tells them apart and
-    /// keeps a plain click from selecting.
+    // Distinguishes a 1-char gesture range from an unmoved plain press.
     pub explicit: bool,
-    /// The inclusive range the press picked: the word or line under a
-    /// gesture, the character under a plain press. A drag extends from it but
-    /// never shrinks the selection below it, so a gesture's own release (and a
-    /// drag that wanders back inside the range) keeps the word or line the
-    /// user was shown.
+    // Initial inclusive range; drags extend from it without shrinking below it.
     pub origin: (P, P),
 }
 
 impl<P: Copy + Ord> Selection<P> {
-    /// A plain press: an anchor a drag extends from, covering nothing yet.
     pub fn press(point: P) -> Self {
-        Self { anchor: point, head: point, explicit: false, origin: (point, point) }
+        Self {
+            anchor: point,
+            head: point,
+            explicit: false,
+            origin: (point, point),
+        }
     }
 
-    /// The word or line `lo..=hi` a gesture picked.
     pub fn range(lo: P, hi: P) -> Self {
-        Self { anchor: lo, head: hi, explicit: true, origin: (lo, hi) }
+        Self {
+            anchor: lo,
+            head: hi,
+            explicit: true,
+            origin: (lo, hi),
+        }
     }
 
-    /// Whether this covers any text at all.
     pub fn is_empty(&self) -> bool {
         !self.explicit && self.anchor == self.head
     }
 
-    /// Extend to the pointer at `point`: past either edge of the origin range
-    /// the far edge anchors and the pointer leads; inside it the selection is
-    /// exactly the range the press picked.
     pub fn drag_to(&mut self, point: P) {
         let (lo, hi) = self.origin;
         (self.anchor, self.head) = if point > hi {
@@ -322,20 +261,22 @@ impl<P: Copy + Ord> Selection<P> {
         };
     }
 
-    /// The endpoints as (low, high).
     pub fn ordered(&self) -> (P, P) {
         (self.anchor.min(self.head), self.anchor.max(self.head))
     }
 
-    /// The endpoints as (low, high), or None when this covers no text.
     pub fn bounds(&self) -> Option<(P, P)> {
         (!self.is_empty()).then(|| self.ordered())
     }
 
-    /// The same selection with every point moved by `f`.
     pub fn map(self, f: impl Fn(P) -> P) -> Self {
         let (lo, hi) = self.origin;
-        Self { anchor: f(self.anchor), head: f(self.head), explicit: self.explicit, origin: (f(lo), f(hi)) }
+        Self {
+            anchor: f(self.anchor),
+            head: f(self.head),
+            explicit: self.explicit,
+            origin: (f(lo), f(hi)),
+        }
     }
 }
 
@@ -343,23 +284,28 @@ impl<P: Copy + Ord> Selection<P> {
 mod tests {
     use super::*;
 
-    /// `paint_line` must paint every cell exactly as the paragraph it
-    /// replaced: wide and zero-width graphemes, controls the renderer drops,
-    /// overflow, a wide grapheme straddling the edge, line and span styles,
-    /// alignment, and a gutter prefix.
     #[test]
     fn paint_line_paints_exactly_what_a_paragraph_paints() {
         use ratatui::style::{Color, Modifier};
         use ratatui::widgets::{Paragraph, Widget};
 
         let red = Style::default().fg(Color::Red);
-        let on_blue = Style::default().bg(Color::Blue).add_modifier(Modifier::BOLD);
+        let on_blue = Style::default()
+            .bg(Color::Blue)
+            .add_modifier(Modifier::BOLD);
         let lines = vec![
             Line::from("plain ascii text"),
             Line::from("a line far wider than the narrowest row it is painted into"),
-            Line::from(vec![Span::styled("漢字", red), Span::raw("ab漢"), Span::styled("字z", on_blue)]),
+            Line::from(vec![
+                Span::styled("漢字", red),
+                Span::raw("ab漢"),
+                Span::styled("字z", on_blue),
+            ]),
             Line::from("e\u{301}x 👩\u{200d}💻 tab\there esc\u{1b}[31mred\u{7}bell"),
-            Line::from(vec![Span::raw("joined e"), Span::styled("\u{301} across spans", red)]),
+            Line::from(vec![
+                Span::raw("joined e"),
+                Span::styled("\u{301} across spans", red),
+            ]),
             Line::from(vec![Span::raw("styled line"), Span::raw(" two")]).style(on_blue),
             Line::from("centered 漢字").alignment(Alignment::Center),
             Line::from("right 字").alignment(Alignment::Right),
@@ -381,7 +327,10 @@ mod tests {
                     Paragraph::new(vec![owned]).render(area, &mut expected);
                     let mut painted = Buffer::empty(canvas);
                     paint_line(&mut painted, area, prefix, line);
-                    assert_eq!(painted, expected, "{line:?} at {width} columns, prefix {prefix:?}");
+                    assert_eq!(
+                        painted, expected,
+                        "{line:?} at {width} columns, prefix {prefix:?}"
+                    );
                 }
             }
         }
@@ -399,8 +348,6 @@ mod tests {
         }
     }
 
-    /// The point of a wide word class: one click has to return the whole
-    /// token a developer meant to grab.
     #[test]
     fn a_word_is_the_whole_token_a_developer_would_copy() {
         let line = "see crates/tui/src/app.rs:42 and --recall or ~/.openmax now";
@@ -418,19 +365,14 @@ mod tests {
     #[test]
     fn word_bounds_never_cross_a_newline_and_always_yield_something() {
         let text = "alpha\nbeta gamma";
-        // Last char of the first line stays on it.
         let (s, e) = word_bounds(text, 4);
         assert_eq!(&text[s..e], "alpha");
-        // First char of the second line stays on it.
         let (s, e) = word_bounds(text, 6);
         assert_eq!(&text[s..e], "beta");
-        // On whitespace, the whitespace run.
         let (s, e) = word_bounds("a   b", 2);
         assert_eq!(e - s, 3);
-        // On punctuation, exactly that character, never the whole run.
         let (s, e) = word_bounds("f(x));;", 5);
         assert_eq!(e - s, 1);
-        // Empty text and an out-of-range offset are not panics.
         assert_eq!(word_bounds("", 0), (0, 0));
         assert_eq!(word_bounds("ab", 99), (0, 2));
     }
@@ -444,11 +386,9 @@ mod tests {
         assert_eq!(&text[s..e], "one");
         let (s, e) = line_bounds(text, text.len() - 1);
         assert_eq!(&text[s..e], "four");
-        // An empty line selects nothing rather than panicking.
         let (s, e) = line_bounds("a\n\nb", 2);
         assert_eq!(s, e);
         assert_eq!(line_bounds("", 0), (0, 0));
-        // An offset past the end takes the last line.
         assert_eq!(line_bounds("ab", 99), (0, 2));
     }
 
@@ -456,22 +396,18 @@ mod tests {
     fn strip_escapes_removes_complete_sequences_and_keeps_the_rest() {
         let plain = "no escapes\there";
         assert!(matches!(strip_escapes(plain), Cow::Borrowed(_)));
-        // SGR colors, a cursor move, and private-mode parameters.
         assert_eq!(
             strip_escapes("\u{1b}[1;31merror\u{1b}[0m: \u{1b}[2Kdone\u{1b}[?25h"),
             "error: done"
         );
-        // OSC 8 hyperlinks under both terminators, around non-ASCII text.
         assert_eq!(
             strip_escapes("\u{1b}]8;;https://e.x/é\u{7}café\u{1b}]8;;\u{1b}\\!"),
             "café!"
         );
-        // The terminfo color reset designates the ASCII charset first.
         assert_eq!(
             strip_escapes("\u{1b}[31merror\u{1b}(B\u{1b}[m: failed"),
             "error: failed"
         );
-        // Incomplete and other sequences stay: they are not clearly markup.
         for kept in [
             "cut \u{1b}[31",
             "cut \u{1b}",
@@ -482,7 +418,6 @@ mod tests {
         ] {
             assert_eq!(strip_escapes(kept), kept);
         }
-        // A broken sequence does not swallow the complete one after it.
         assert_eq!(strip_escapes("bad \u{1b}[3\u{1b}[0m"), "bad \u{1b}[3");
     }
 
