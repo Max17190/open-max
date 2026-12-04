@@ -111,9 +111,10 @@ checkout=${1:-$(dirname "$0")/..}
 if [ "$formatted" = 1 ]; then
   [ -d "$checkout/crates" ] || { echo "count-core-lines: no crates/ in $checkout" >&2; exit 1; }
   copy=$(mktemp -d) || exit 1
-  trap 'rm -rf "$copy"' EXIT
+  archive=$(mktemp) || { rm -rf "$copy"; exit 1; }
+  trap 'rm -rf "$copy" "$archive"' EXIT
   (cd "$checkout" && find crates \( -path 'crates/*/target' ! -path 'crates/*/*/*' \) -prune -o -name '*.rs' -type f -print0 |
-    tar --null -T - -cf - | tar -xf - -C "$copy") ||
+    tar --null -T - -cf "$archive" && tar -xf "$archive" -C "$copy") ||
     { echo "count-core-lines: cannot copy $checkout/crates" >&2; exit 1; }
   config="$copy/rustfmt.toml"
   : > "$config"
