@@ -1,0 +1,6 @@
+Fix `/workspace/kvstore.py` so `KVStore` obeys the following contract:
+1. `set(key, value, ttl=None, now=None)`: stores `value` with optional expiry `now + ttl` (default `time.time()`).
+2. `get(key, default=None, now=None)`: purges expired entries (`exp <= now`) and returns `default` if missing or expired.
+3. `delete(key, now=None)`: purges expired entries, deletes `key` if present, and returns `True` if deleted else `False` (must never raise `KeyError`).
+4. `keys(now=None)`: purges expired entries and returns a sorted list of live keys.
+5. `save(path, now=None)` / `KVStore.load(path, now=None)`: purges expired entries and atomically persists/reloads JSON via temp file + `os.replace`.

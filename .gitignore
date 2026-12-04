@@ -37,3 +37,9 @@ CONTEXT.md
 /branding/
 skills-lock.json
 .claude/skills/
+
+# Reproducible eval harness outputs and tool caches
+eval-out/
+.eval-cache/
+evals/**/__pycache__/
+evals/**/*.py[cod]

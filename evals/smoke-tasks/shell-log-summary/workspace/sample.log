@@ -1,0 +1,6 @@
+INFO 200 /health
+INFO 200 /api/items
+WARN 503 /api/items
+ERROR 400 /api/login
+INFO 200 /api/items
+ERROR 500 /api/checkout
