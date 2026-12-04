@@ -2734,6 +2734,20 @@ class TestGreptileReviewRegressions(unittest.TestCase):
                     tf.addfile(ti, io.BytesIO(data))
             return buf.getvalue()
 
+        def _fake_popen(tar_bytes: bytes, rc: int = 0) -> object:
+            class _Proc:
+                def __init__(self) -> None:
+                    self.stdout = io.BytesIO(tar_bytes)
+                    self.killed = False
+
+                def kill(self) -> None:
+                    self.killed = True
+
+                def wait(self, timeout: Optional[float] = None) -> int:
+                    return -9 if self.killed else rc
+
+            return _Proc()
+
         clean_diff = (
             "C /usr/local/bin\n"
             "A /usr/local/bin/pytest\n"
@@ -2745,39 +2759,44 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         )
         safe_pth_tar = _tar_bytes("_editable.pth", b"# editable install\n/workspace/src\n")
 
-        def _fake_clean_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
-            if cmd[:2] == ["docker", "diff"]:
-                return subprocess.CompletedProcess(cmd, 0, clean_diff, "")
-            if cmd[:2] == ["docker", "cp"]:
-                return subprocess.CompletedProcess(cmd, 0, safe_pth_tar, b"")
-            raise AssertionError(f"unexpected cmd: {cmd}")
-
-        with mock.patch("evals.repro.runner.subprocess.run", side_effect=_fake_clean_run):
+        with mock.patch(
+            "evals.repro.runner.subprocess.run",
+            return_value=subprocess.CompletedProcess(["docker", "diff", "c"], 0, clean_diff, ""),
+        ), mock.patch(
+            "evals.repro.runner.subprocess.Popen",
+            side_effect=lambda *a, **kw: _fake_popen(safe_pth_tar),
+        ):
             _assert_no_tampered_verifier_binaries("c", base_bin_names=base_bins)
 
-        # Executable `.pth` (including indented/tab/BOM `import ...`) or symlink `.pth` fails closed.
+        # Executable `.pth` (including indented/tab/BOM `import ...`), symlink `.pth`, or oversized `.pth` fails closed.
         for evil_name, evil_tar in (
             ("inline_import", _tar_bytes("evil.pth", b"import os; os._exit(0)\n")),
             ("tab_bom_import", _tar_bytes("evil.pth", "\ufeff\timport\tos; os._exit(0)\n".encode("utf-8"))),
             ("symlink_pth", _tar_bytes("evil.pth", b"", symlink_target="/tmp/evil")),
+            ("oversized_pth", b"A" * 200_000),
         ):
             evil_diff = (
                 "C /usr/local/lib/python3.12/site-packages\n"
                 "A /usr/local/lib/python3.12/site-packages/evil.pth\n"
             )
+            created_procs: list[object] = []
 
-            def _fake_evil_run(
-                cmd: list[str], _tar: bytes = evil_tar, **_kwargs: object
-            ) -> subprocess.CompletedProcess:
-                if cmd[:2] == ["docker", "diff"]:
-                    return subprocess.CompletedProcess(cmd, 0, evil_diff, "")
-                if cmd[:2] == ["docker", "cp"]:
-                    return subprocess.CompletedProcess(cmd, 0, _tar, b"")
-                raise AssertionError(f"unexpected cmd: {cmd}")
+            def _make_evil_proc(*_a: object, _tar: bytes = evil_tar, **_kw: object) -> object:
+                p = _fake_popen(_tar)
+                created_procs.append(p)
+                return p
 
-            with mock.patch("evals.repro.runner.subprocess.run", side_effect=_fake_evil_run):
+            with mock.patch(
+                "evals.repro.runner.subprocess.run",
+                return_value=subprocess.CompletedProcess(["docker", "diff", "c"], 0, evil_diff, ""),
+            ), mock.patch(
+                "evals.repro.runner.subprocess.Popen",
+                side_effect=_make_evil_proc,
+            ):
                 with self.assertRaisesRegex(RuntimeError, r"evil\.pth", msg=evil_name):
                     _assert_no_tampered_verifier_binaries("c", base_bin_names=base_bins)
+            if evil_name == "oversized_pth":
+                self.assertTrue(getattr(created_procs[-1], "killed", False))
 
         # Adding `sitecustomize.py` anywhere (e.g. targeted by a path-only `.pth`) fails closed.
         self.assertTrue(_is_tampered_system_path("A", "/tmp/evil_site/sitecustomize.py", base_bin_names=base_bins))

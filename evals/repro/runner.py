@@ -68,6 +68,7 @@ _PROTECTED_VERIFIER_BINARIES = frozenset(
 _PROTECTED_LIB_PREFIXES = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/usr/local/lib/")
 _SKIPPED_VOLUME_DESTS = ("/tests", "/logs/verifier", "/opt/eval-tools")
 _MAX_PTH_BYTES = 65536
+_MAX_PTH_TAR_BYTES = _MAX_PTH_BYTES + 16384
 _PTH_IMPORT_RE = re.compile(r"^import(\s|$)")
 _CUSTOMIZE_NAMES = frozenset(
     {
@@ -114,18 +115,44 @@ def _is_safe_pth_content(raw: bytes) -> bool:
 
 
 def _inspect_container_pth_safe(container: str, norm_path: str) -> bool:
-    """Read an added `.pth` file from stopped `container` via `docker cp` and verify it is path-only."""
-    proc = subprocess.run(
-        ["docker", "cp", f"{container}:{norm_path}", "-"],
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout:
+    """Stream an added `.pth` file from stopped `container` with a strict memory cap and verify it is path-only."""
+    try:
+        proc = subprocess.Popen(
+            ["docker", "cp", f"{container}:{norm_path}", "-"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    buf = bytearray()
+    exceeded = False
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(min(8192, _MAX_PTH_TAR_BYTES + 1 - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > _MAX_PTH_TAR_BYTES:
+                exceeded = True
+                break
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if exceeded:
+            proc.kill()
+        try:
+            rc = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return False
+    if exceeded or rc != 0 or not buf:
         return False
     try:
-        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:*") as tf:
+        with tarfile.open(fileobj=io.BytesIO(bytes(buf)), mode="r:*") as tf:
             members = tf.getmembers()
-            if len(members) != 1 or not members[0].isfile():
+            if len(members) != 1 or not members[0].isfile() or members[0].size > _MAX_PTH_BYTES:
                 return False
             fh = tf.extractfile(members[0])
             if fh is None:
@@ -786,7 +813,7 @@ def _assert_volume_archive_no_tampered_binaries(
             if _is_tampered_system_path("A", full, base_bin_names=base_bin_names):
                 tampered.append(full)
             elif _is_python_startup_pth(full):
-                if not member.isfile():
+                if not member.isfile() or member.size > _MAX_PTH_BYTES:
                     tampered.append(f"{full} (executable .pth)")
                 else:
                     fh = tf.extractfile(member)
