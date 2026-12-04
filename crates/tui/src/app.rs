@@ -332,6 +332,45 @@ struct TurnAux {
     last_tool_output: Option<String>,
     last_assistant_response: Option<String>,
     approval_hits: [Option<Rect>; 3],
+    starting: Option<Starting>,
+    early_events: Vec<AgentEventEnvelope>,
+}
+
+/// A turn start in flight off the UI thread: the session's create when it
+/// has none yet, then agent::start_turn. Until its result arrives the app
+/// runs as in a turn; a reset drops it, which abandons the start.
+struct Starting {
+    seq: u64,
+    cancel: bool,
+    text: String,
+    from_queue: bool,
+    gate_verdict: Option<&'static str>,
+    presence: Presence,
+}
+
+/// The result of a turn start: the session it created, if any, and the
+/// session whose turn started, or why none did.
+struct Started {
+    seq: u64,
+    created: Option<String>,
+    started: Result<String, String>,
+}
+
+fn start_off_thread(
+    core: Arc<Core>,
+    existing: Option<String>,
+    project: PathBuf,
+    text: String,
+) -> (Option<String>, Result<String, String>) {
+    let (id, created) = match existing {
+        Some(id) => (id, None),
+        None => match sessions::create(&core, project.display().to_string()) {
+            Ok(meta) => (meta.id.clone(), Some(meta.id)),
+            Err(e) => return (None, Err(sessions::refusal_with_repair(&core, e))),
+        },
+    };
+    let started = agent::start_turn(core, id.clone(), project, text).map(|()| id);
+    (created, started)
 }
 
 #[derive(Default)]
@@ -392,6 +431,10 @@ pub struct App {
     files_tx: mpsc::UnboundedSender<Vec<String>>,
     listing_tx: mpsc::UnboundedSender<(u64, Vec<Line<'static>>, bool)>,
     listing_rx: Option<mpsc::UnboundedReceiver<(u64, Vec<Line<'static>>, bool)>>,
+    start_tx: mpsc::UnboundedSender<Started>,
+    start_rx: Option<mpsc::UnboundedReceiver<Started>>,
+    start_seq: u64,
+    starts_in_flight: usize,
     should_quit: bool,
     dirty: Dirty,
     tail: TailState,
@@ -425,16 +468,20 @@ pub async fn run(
         let text = templates::expand_user_input(&app.core.data_dir, &app.project, &prompt);
         app.submit_prompt(text);
     }
+    let mut start_rx = app.start_rx.take().expect("the app runs once");
     let result = event_loop(
         &mut terminal,
         &mut app,
         &mut core_rx,
         &mut files_rx,
+        &mut start_rx,
         &args.quit,
     )
     .await;
     // Drop quit's last strong handle before exit discard so a signal exits immediately.
     drop(args);
+    app.start_rx = Some(start_rx);
+    app.abandon_starts_on_exit().await;
     let warnings = app.discard_created_sessions_on_exit();
     let saved = app
         .session_id
@@ -507,6 +554,7 @@ async fn event_loop(
     app: &mut App,
     core_rx: &mut mpsc::UnboundedReceiver<AgentEventEnvelope>,
     files_rx: &mut mpsc::UnboundedReceiver<Vec<String>>,
+    start_rx: &mut mpsc::UnboundedReceiver<Started>,
     quit: &tokio::sync::Notify,
 ) -> std::io::Result<()> {
     let quit = quit.notified();
@@ -528,6 +576,10 @@ async fn event_loop(
             biased;
             _ = &mut quit => app.should_quit = true,
             _ = &mut input.ready, if probing => probing = false,
+            Some(started) = start_rx.recv() => {
+                app.on_started(started);
+                pacer.other();
+            }
             Some(ce) = core_rx.recv(), if input.events.is_empty() => {
                 app.on_core_event(ce).await;
                 for _ in 1..CORE_DRAIN_MAX {
@@ -672,6 +724,7 @@ impl App {
         files_tx: mpsc::UnboundedSender<Vec<String>>,
     ) -> Self {
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
+        let (start_tx, start_rx) = mpsc::unbounded_channel();
         Self {
             composer: Composer::new(&core.data_dir, &project),
             core,
@@ -707,6 +760,10 @@ impl App {
             files_tx,
             listing_tx,
             listing_rx: Some(listing_rx),
+            start_tx,
+            start_rx: Some(start_rx),
+            start_seq: 0,
+            starts_in_flight: 0,
             should_quit: false,
             dirty: Dirty::all(),
             tail: TailState::default(),
@@ -1142,9 +1199,7 @@ impl App {
                 self.chrome.quit_armed = false;
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
             } else if self.running {
-                if let Some(id) = &self.session_id {
-                    self.core.cancel(id);
-                }
+                self.cancel_turn();
                 self.chrome.quit_armed = false;
             } else if self.chrome.quit_armed {
                 self.should_quit = true;
@@ -1311,9 +1366,7 @@ impl App {
                 self.transcript.follow();
                 self.focus = Focus::Composer;
             } else if self.running {
-                if let Some(id) = &self.session_id {
-                    self.core.cancel(id);
-                }
+                self.cancel_turn();
             }
             return Ok(());
         }
@@ -1905,6 +1958,7 @@ impl App {
                                 self.core.reset_session_effort();
                                 self.aux.created_session = false;
                                 self.aux.resumed_awaiting_hydration = false;
+                                self.aux.starting = None;
                             }
                             if panel.items.is_empty() {
                                 self.mode = Mode::Chat;
@@ -2031,12 +2085,16 @@ impl App {
             self.queued.push(text);
             return self.send_next_queued();
         }
-        self.submit_now(text);
+        self.submit_now(text, false);
     }
 
-    fn submit_now(&mut self, text: String) {
+    /// Paints the prompt and runs as in a turn at once; the session's create
+    /// and the turn's start, which take the session store's lock and sync
+    /// it, run off this thread and report to `on_started`.
+    fn submit_now(&mut self, text: String, from_queue: bool) {
         if self.running {
             let steered = self.aux.steered == self.queued.len()
+                && self.aux.starting.is_none()
                 && self
                     .session_id
                     .as_ref()
@@ -2050,42 +2108,129 @@ impl App {
             return;
         }
         self.refresh_connection();
-        let session_id = match &self.session_id {
-            Some(id) => id.clone(),
-            None => match sessions::create(&self.core, self.project.display().to_string()) {
-                Ok(meta) => {
-                    self.session_id = Some(meta.id.clone());
-                    self.aux.created_session = true;
-                    self.aux.resumed_awaiting_hydration = false;
-                    meta.id
-                }
-                Err(e) => return self.error(&sessions::refusal_with_repair(&self.core, e)),
-            },
-        };
         self.insert_user_block(&text);
         self.transcript.follow();
-        match agent::start_turn(
-            self.core.clone(),
-            session_id,
-            self.project.clone(),
-            text.clone(),
-        ) {
-            Ok(()) => {
-                self.running = true;
-                self.aux.gate_verdict = None;
-                self.set_presence(Presence::Working);
-                self.aux.pending_submit = Some(text);
-                self.turn_started = Some(Instant::now());
-                self.first_token = None;
-                self.stream_chars = 0;
-                self.clear_live_tail();
-                self.dirty.mark_chat();
+        self.start_seq += 1;
+        self.starts_in_flight += 1;
+        let (seq, tx, core) = (self.start_seq, self.start_tx.clone(), self.core.clone());
+        let (existing, project, prompt) = (self.session_id.clone(), self.project.clone(), text.clone());
+        tokio::spawn(async move {
+            let start = spawn_blocking(move || start_off_thread(core, existing, project, prompt));
+            let (created, started) = start
+                .await
+                .unwrap_or_else(|e| (None, Err(format!("the turn did not start: {e}"))));
+            let _ = tx.send(Started { seq, created, started });
+        });
+        self.aux.starting = Some(Starting {
+            seq,
+            cancel: false,
+            text: text.clone(),
+            from_queue,
+            gate_verdict: self.aux.gate_verdict.take(),
+            presence: self.chrome.presence,
+        });
+        self.running = true;
+        self.set_presence(Presence::Working);
+        self.aux.pending_submit = Some(text);
+        self.turn_started = Some(Instant::now());
+        self.first_token = None;
+        self.stream_chars = 0;
+        self.clear_live_tail();
+        self.dirty.mark_chat();
+    }
+
+    fn on_started(&mut self, done: Started) {
+        self.starts_in_flight = self.starts_in_flight.saturating_sub(1);
+        let Some(start) = self.aux.starting.take_if(|s| s.seq == done.seq) else {
+            return self.abandon_start(done);
+        };
+        let early = std::mem::take(&mut self.aux.early_events);
+        if let Some(id) = done.created {
+            self.session_id = Some(id);
+            self.aux.created_session = true;
+            self.aux.resumed_awaiting_hydration = false;
+        }
+        match done.started {
+            Ok(id) => {
+                if start.cancel {
+                    self.core.cancel(&id);
+                }
+                for env in early.into_iter().filter(|env| env.session_id == id) {
+                    self.on_agent_event(env.event);
+                }
             }
             Err(e) => {
+                (self.running, self.aux.pending_submit, self.turn_started) = (false, None, None);
+                self.aux.gate_verdict = start.gate_verdict;
+                self.chrome.presence = start.presence;
+                self.emit_presence_title();
                 let _ = self.transcript.pop_last_user();
                 self.refilter_scroll_search(true);
                 self.error(&e);
+                if start.from_queue {
+                    self.queued.insert(0, start.text);
+                    self.return_queue_to_composer();
+                } else {
+                    self.return_queue_to_composer();
+                    self.restore_to_composer(start.text);
+                }
             }
+        }
+        self.flush_queue_if_due();
+    }
+
+    /// A start the app no longer waits for, after /new, /resume or a deleted
+    /// session: its turn is cancelled and the session released, and a session
+    /// it created is discarded when empty, once no turn runs in it.
+    fn abandon_start(&mut self, done: Started) {
+        let Some(id) = done.started.as_ref().ok().or(done.created.as_ref()).cloned() else {
+            return;
+        };
+        self.aux.early_events.retain(|env| env.session_id != id);
+        if done.started.is_ok() {
+            self.core.cancel(&id);
+        }
+        if self.session_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        if let Err(e) = sessions::detach(&self.core, &id) {
+            self.error(&e);
+        }
+        if done.created.is_some() {
+            if self.core.is_running(&id) {
+                self.left_running.push(id);
+            } else {
+                self.discard_if_empty(&id);
+            }
+        }
+    }
+
+    /// On quit, a start still in flight lands as one the app no longer waits for.
+    async fn abandon_starts_on_exit(&mut self) {
+        self.aux.starting = None;
+        self.settle_starts().await;
+    }
+
+    /// Waits for every turn start still in flight and settles each.
+    async fn settle_starts(&mut self) {
+        let Some(mut rx) = self.start_rx.take() else {
+            return;
+        };
+        while self.starts_in_flight > 0 {
+            match rx.recv().await {
+                Some(done) => self.on_started(done),
+                None => break,
+            }
+        }
+        self.start_rx = Some(rx);
+    }
+
+    fn cancel_turn(&mut self) {
+        if let Some(id) = &self.session_id {
+            self.core.cancel(id);
+        }
+        if let Some(start) = &mut self.aux.starting {
+            start.cancel = true;
         }
     }
 
@@ -2538,7 +2683,14 @@ impl App {
                 let id = self.left_running.swap_remove(i);
                 self.discard_if_empty(&id);
             }
+        } else if self.aux.starting.is_some() && self.session_id.is_none() {
+            // The session a start is creating may report before its start does.
+            self.aux.early_events.push(env);
         }
+        self.flush_queue_if_due();
+    }
+
+    fn flush_queue_if_due(&mut self) {
         if self.flush_queue {
             self.flush_queue = false;
             if !self.running && self.pending_approval.is_none() && !self.queued.is_empty() {
@@ -2553,7 +2705,7 @@ impl App {
         if !self.running && self.chrome.gate_change {
             return self.queued.insert(0, text);
         }
-        self.submit_now(text.clone());
+        self.submit_now(text.clone(), true);
         if !self.running {
             self.queued.insert(0, text);
             self.return_queue_to_composer();
@@ -3577,7 +3729,11 @@ impl App {
                 return format!("↓ {unread} new · esc follow · pgup/pgdn scroll").into();
             }
             "pgup/pgdn scroll · esc follow"
-        } else if self.running && !self.compacting && self.aux.steered == self.queued.len() {
+        } else if self.running
+            && !self.compacting
+            && self.aux.starting.is_none()
+            && self.aux.steered == self.queued.len()
+        {
             "enter steer · esc cancel"
         } else if self.running {
             "enter queue · esc cancel"
@@ -4338,7 +4494,11 @@ mod tests {
     fn mev(kind: MouseEventKind, column: u16, row: u16) -> TermEvent {
         TermEvent::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
     }
-    async fn sub(a: &mut App, s: &str) { a.handle_submit(s.into()).await.unwrap(); }
+    /// Submits as Enter does, then settles the turn start it set off, as the event loop would next.
+    async fn sub(a: &mut App, s: &str) {
+        a.handle_submit(s.into()).await.unwrap();
+        a.settle_starts().await;
+    }
     async fn press(a: &mut App, k: KeyEvent) { a.on_key(k).await.unwrap(); }
     async fn te(a: &mut App, e: TermEvent) { a.on_term_event(e).await.unwrap(); }
     async fn drag(a: &mut App, from: u16, to: u16, row: u16) {
