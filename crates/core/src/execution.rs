@@ -778,14 +778,26 @@ async fn combine_logs(
     for p in [stdout, stderr].into_iter().flatten() { let _ = tfs::remove_file(p).await; }
     Ok(res)
 }
+fn is_spill_entry_name(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy();
+    (n.starts_with("cmd-") && n.ends_with(".log")) || (n.starts_with(".openmax-") && n.ends_with(".tmp"))
+}
+pub(crate) fn prune_spill_dir_sync(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        if !is_spill_entry_name(&entry.file_name()) { continue; }
+        let Ok(m) = entry.metadata().and_then(|m| m.modified()) else { continue };
+        if now.duration_since(m).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 async fn prune_spill_dir(dir: &Path) {
     let Ok(mut entries) = tfs::read_dir(dir).await else { return };
     let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name();
-        let n = name.to_string_lossy();
-        let ours = (n.starts_with("cmd-") && n.ends_with(".log")) || (n.starts_with(".openmax-") && n.ends_with(".tmp"));
-        if !ours { continue; }
+        if !is_spill_entry_name(&entry.file_name()) { continue; }
         let Ok(m) = entry.metadata().await.and_then(|m| m.modified()) else { continue };
         if now.duration_since(m).is_ok_and(|age| age > SPILL_LOG_RETENTION) {
             let _ = tfs::remove_file(entry.path()).await;

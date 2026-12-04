@@ -373,6 +373,22 @@ enum ShellOp {
     CaseSemi,
     Bg,
 }
+fn strip_spill_log_paths(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("; bounded output log saved to ") { return std::borrow::Cow::Borrowed(s); }
+    let mut out = String::with_capacity(s.len());
+    for line in s.split_inclusive('\n') {
+        if let Some((head, rest)) = line.split_once("; bounded output log saved to ") {
+            if let Some((_, tail)) = rest.split_once("; tail or grep it with bash]") {
+                out.push_str(head);
+                out.push(']');
+                out.push_str(tail);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    std::borrow::Cow::Owned(out)
+}
 fn ws_digest(s: &str, exact: bool) -> [u8; 32] {
     let norm;
     let bytes = if exact { s.trim().as_bytes() } else { norm = s.split_whitespace().collect::<Vec<_>>().join(" "); norm.as_bytes() };
@@ -1111,7 +1127,8 @@ impl<'a> ClosingCheck<'a> {
             if ws_code_edit && is_bash_file_edit(&cmd) { self.st.bash_edit_streak = self.st.bash_edit_streak.saturating_add(1); }
             (self.st.bash_repeat, self.st.bash_repeat_ws) = (None, None);
         } else if !cmd.trim().is_empty() {
-            let sig = (ws_digest(&cmd, true), ws_digest(output, false), ok);
+            let norm_out = strip_spill_log_paths(output);
+            let sig = (ws_digest(&cmd, true), ws_digest(&norm_out, false), ok);
             match &mut self.st.bash_repeat {
                 Some((s, n, _)) if *s == sig => *n = n.saturating_add(1),
                 slot => *slot = Some((sig, 1, false)),
@@ -1890,6 +1907,18 @@ mod tests {
             sc.observe_round(&[mk_tc("bash", serde_json::json!({"command": cmd}))]);
         }
         assert!(sc.take_loop_hint().unwrap().contains("4 consecutive single-command bash inspection calls"));
+        let mut rc = ClosingCheck::new(&dir);
+        let rep_args = serde_json::json!({"command": "cat big.txt"});
+        for i in 1..=6 {
+            let out = format!(
+                "[middle of output truncated; bounded output log saved to /tmp/cmd-logs/cmd-ok-uuid-{i}.log; tail or grep it with bash]\nsame body"
+            );
+            rc.record("bash", &rep_args, true, true, &out, None);
+            if i == 3 {
+                assert!(rc.take_loop_hint().unwrap().contains("repeated 3 times in a row"));
+            }
+        }
+        assert_eq!(rc.bash_loop_block("bash", &rep_args), Some(BASH_LOOP_BLOCK_NOTE));
         let _ = fs::remove_dir_all(&dir);
     }
 }

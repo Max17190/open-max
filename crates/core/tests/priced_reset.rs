@@ -217,9 +217,9 @@ async fn frontier_window_works_with_universal_default_ratio_without_declared_pri
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_epoch_folds_append_immutable_milestones_preserving_prior_milestone_bytes() {
     let mut replies = vec![edit_reply("e1", "work.txt", "v1\n", 192_000), text_reply("Changed: work.txt. Open: epoch 2.", 192_500)];
-    let big_cmd = "python3 -c \"print('y' * 48000)\"";
     for i in 0..15 {
-        replies.push(tool_reply(&format!("r{i}"), "bash", json!({"command": big_cmd}), 60_000 + i * 14_000));
+        let cmd = format!("python3 -c \"print('{i}:' + 'y' * 48000)\"");
+        replies.push(tool_reply(&format!("r{i}"), "bash", json!({"command": cmd}), 60_000 + i * 14_000));
     }
     replies.extend([
         edit_reply("e2", "work.txt", "v2\n", 265_000),
@@ -238,10 +238,10 @@ async fn multi_epoch_folds_append_immutable_milestones_preserving_prior_mileston
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn epoch_cooldown_blocks_consecutive_folds_within_sixteen_turns() {
-    let big_cmd = "python3 -c \"print('a' * 60000)\"";
     let mut replies = vec![edit_reply("e1", "work.txt", "v1\n", 192_000), text_reply("Changed: work.txt. Open: inspect.", 192_500)];
     for i in 0..12 {
-        replies.push(tool_reply(&format!("r{i}"), "bash", json!({"command": big_cmd}), 55_000 + i * 15_000));
+        let cmd = format!("python3 -c \"print('{i}:' + 'a' * 60000)\"");
+        replies.push(tool_reply(&format!("r{i}"), "bash", json!({"command": cmd}), 55_000 + i * 15_000));
     }
     replies.extend([text_reply("done", 235_000), text_reply("spec audit ok", 236_000)]);
     let (reqs, events, transcript, _) = run_turn(RunOpts::default(), &[], seed_exchanges(24, 32_000), replies).await;

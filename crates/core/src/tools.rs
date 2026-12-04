@@ -4032,6 +4032,7 @@ pub(crate) fn render_process_output(output: &ProcessOutput, max_bytes: usize) ->
 fn write_ok_spill_log(data_dir: &Path, output: &ProcessOutput) -> Option<PathBuf> {
     let dir = data_dir.join("cmd-logs");
     fs::create_dir_all(&dir).ok()?;
+    crate::execution::prune_spill_dir_sync(&dir);
     let path = dir.join(format!("cmd-ok-{}.log", uuid::Uuid::new_v4()));
     let out_b = output.stdout.rendered_bytes();
     let err_b = output.stderr.rendered_bytes();
@@ -5935,6 +5936,13 @@ mod tests {
         bg.detached_exited.store(true, Relaxed);
         let _ = run_bash(&data, &root, &json!({"command": "echo move on"}), caps, Arc::new(CancelToken::default()), &bg).await;
         assert!(!bg.detached_exited.load(Relaxed));
+        // write_ok_spill_log prunes expired cmd-ok-*.log entries via prune_spill_dir_sync.
+        let expired = data.join("cmd-logs").join("cmd-ok-expired.log");
+        std::fs::write(&expired, "old").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+        std::fs::File::options().write(true).open(&expired).unwrap().set_modified(old_time).unwrap();
+        let _ = run_bash(&data, &root, &json!({"command": "cat big.txt"}), caps, Arc::new(CancelToken::default()), &bg).await;
+        assert!(!expired.exists(), "expired cmd-ok log must be pruned on write_ok_spill_log");
         let _ = std::fs::remove_dir_all(root);
     }
 }
