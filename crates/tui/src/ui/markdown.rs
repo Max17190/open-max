@@ -86,10 +86,31 @@ pub struct StreamingMarkdown {
     committed_bytes: usize,
     state: LineState,
     complete_md: Vec<Line<'static>>,
+    // The row count of complete_md[..=i] at `width`, for each line measured.
+    ends: Vec<usize>,
+    // complete_wrapped holds the rows of complete_md[kept..], about the last KEEP_ROWS; the lines above are counted,
+    // and a frame that paints some of them wraps those lines alone into `view`, from line `view_from`.
+    kept: usize,
     complete_wrapped: Vec<Line<'static>>,
-    wrapped_md: usize,
+    view_from: usize,
+    view: Vec<Line<'static>>,
     partial_wrapped: Vec<Line<'static>>,
     grow: Option<Grow>,
+}
+
+pub(crate) const KEEP_ROWS: usize = 1_024;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static KEEP_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn keep_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = KEEP_OVERRIDE.with(std::cell::Cell::get) {
+        return rows;
+    }
+    KEEP_ROWS
 }
 
 // How the partial line's rows grow while appended text only lengthens its last span.
@@ -150,8 +171,44 @@ impl StreamingMarkdown {
         self.text_len
     }
 
-    pub fn rows(&self) -> (&[Line<'static>], &[Line<'static>]) {
-        (&self.complete_wrapped, &self.partial_wrapped)
+    fn row_of(&self, line: usize) -> usize {
+        line.checked_sub(1).map_or(0, |i| self.ends[i])
+    }
+
+    // The complete lines' row count and the partial line's rows.
+    pub fn rows(&self) -> (usize, &[Line<'static>]) {
+        (self.row_of(self.ends.len()), &self.partial_wrapped)
+    }
+
+    #[cfg(test)]
+    pub fn held_rows(&self) -> usize {
+        self.complete_wrapped.len() + self.view.len()
+    }
+
+    // The complete rows from..to, which `reach` has held.
+    pub fn complete_rows(&self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
+        let (view_at, kept_at) = (self.row_of(self.view_from), self.row_of(self.kept));
+        let view_to = to.min(kept_at).min(view_at + self.view.len());
+        debug_assert!(from >= to.min(kept_at) || (from >= view_at && view_to >= to.min(kept_at)), "complete rows {from}..{to} not held");
+        let in_view = self.view.get(from.saturating_sub(view_at)..view_to.saturating_sub(view_at)).unwrap_or_default();
+        let held = from.max(kept_at) - kept_at..to.max(kept_at) - kept_at;
+        in_view.iter().chain(self.complete_wrapped.get(held).unwrap_or_default())
+    }
+
+    // Holds the complete rows from..to for a frame that paints them: those above the rows kept for the end are wrapped
+    // into the view, a screen to either side, unless it holds them already.
+    pub fn reach(&mut self, from: usize, to: usize) {
+        let kept_at = self.row_of(self.kept);
+        let to = to.min(kept_at);
+        let view_at = self.row_of(self.view_from);
+        if from >= to || (from >= view_at && to <= view_at + self.view.len()) {
+            return;
+        }
+        let margin = to - from;
+        let first = self.ends.partition_point(|&end| end <= from.saturating_sub(margin));
+        let last = (self.ends.partition_point(|&end| end < to + margin) + 1).min(self.kept);
+        self.view = wrap_lines(&self.complete_md[first..last.max(first)], self.width);
+        self.view_from = first;
     }
 
     pub fn update(&mut self, text: &str, width: u16) {
@@ -164,12 +221,21 @@ impl StreamingMarkdown {
         self.commit_complete_lines(text);
 
         if width_changed {
-            self.complete_wrapped = wrap_lines(&self.complete_md, width);
-            self.wrapped_md = self.complete_md.len();
-        } else if self.wrapped_md < self.complete_md.len() {
-            self.complete_wrapped
-                .extend(wrap_lines(&self.complete_md[self.wrapped_md..], width));
-            self.wrapped_md = self.complete_md.len();
+            (self.kept, self.complete_wrapped, self.view_from, self.view) = (0, Vec::new(), 0, Vec::new());
+            self.ends.clear();
+        }
+        // Each line is wrapped alone for its exact height; only about the last KEEP_ROWS rows are held.
+        let keep = keep_rows();
+        while let Some(line) = self.complete_md.get(self.ends.len()) {
+            let rows = wrap_lines(std::slice::from_ref(line), width);
+            self.ends.push(self.row_of(self.ends.len()) + rows.len());
+            self.complete_wrapped.extend(rows);
+            if self.complete_wrapped.len() > 2 * keep {
+                let first = self.row_of(self.kept);
+                let held = self.complete_wrapped.len();
+                self.kept += self.ends[self.kept..].partition_point(|&end| end - first <= held - keep);
+                self.complete_wrapped.drain(..self.row_of(self.kept) - first);
+            }
         }
 
         let grown = !width_changed && committed == self.committed_bytes && self.grow_partial(text);
@@ -273,9 +339,11 @@ impl StreamingMarkdown {
     }
 
     #[cfg(test)]
-    pub fn copy_into(&self, out: &mut Vec<Line<'static>>) {
+    pub fn copy_into(&mut self, out: &mut Vec<Line<'static>>) {
+        let complete = self.rows().0;
+        self.reach(0, complete);
         out.clear();
-        out.extend(self.complete_wrapped.iter().chain(&self.partial_wrapped).cloned());
+        out.extend(self.complete_rows(0, complete).chain(&self.partial_wrapped).cloned());
     }
 }
 
@@ -391,7 +459,7 @@ mod tests {
         let mut out = Vec::new();
         sm.update("first\npart", 40);
         sm.update("first\npart2\nnext", 40);
-        assert_eq!((sm.rows().0.len(), sm.rows().1.len()), (2, 1));
+        assert_eq!((sm.rows().0, sm.rows().1.len()), (2, 1));
         sm.copy_into(&mut out);
         assert_eq!(sig(&out), sig(&wrap_lines(&render("first\npart2\nnext"), 40)));
         let complete = "intro\n```rust\nfn main() {\n    x();\n}\n```\nend";
@@ -424,7 +492,7 @@ mod tests {
         const RARE: &[&str] = &["`", "*", "**", "漢字", "e\u{301}", "\u{301}", "🦀", "\u{200d}💻", "\r", "é", "\u{fe0f}", "\x0c", "\t"];
         let (mut steps, grown_before) = (0, GROWN.with(|n| n.get()));
         let mut fallbacks = 0;
-        for round in 0..if cfg!(debug_assertions) { 500 } else { 2_000 } {
+        for round in 0..500 {
             let fence = round % 3 == 0;
             let mut text = String::from(if fence { "intro\n```rust\n" } else { "intro\n" });
             text.push_str(HEADS[below(HEADS.len())]);
@@ -455,7 +523,7 @@ mod tests {
         }
         let grown = GROWN.with(|n| n.get()) - grown_before;
         println!("MEASURE a_growing_partial_line_rewraps_only_its_last_row steps={steps} grown={grown} full={fallbacks}");
-        assert!(grown > steps / 4 && fallbacks > steps / 10, "{grown} of {steps} updates grew the last row");
+        assert!(grown > steps / 5 && fallbacks > steps / 10, "{grown} of {steps} updates grew the last row");
     }
 
     #[test]

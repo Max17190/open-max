@@ -74,22 +74,18 @@ fn a_long_reply_holds_at_most_390_bytes_a_line() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn a_streaming_reply_holds_one_wrapped_copy_of_itself() {
+fn stream_reply(reply: &str, chunk: usize) -> (super::App, std::path::PathBuf, Terminal<TestBackend>, f64, f64) {
     use open_max_core::types::AgentEvent;
-    const LINES: usize = 20_000;
-    const BOUND: f64 = 10.0;
     let (mut app, dir) = app_fixture();
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     app.insert_user_block("find why settlement books a late retry twice, and fix it");
+    app.running = true;
     terminal.draw(|f| app.draw(f)).unwrap();
-    let reply = long_reply(LINES);
-    let text = reply.len() as f64;
     let (before, _) = crate::heap_bytes();
     crate::reset_heap_peak();
     let mut from = 0;
     while from < reply.len() {
-        let mut to = (from + 4_000).min(reply.len());
+        let mut to = (from + chunk).min(reply.len());
         while !reply.is_char_boundary(to) {
             to += 1;
         }
@@ -97,17 +93,44 @@ fn a_streaming_reply_holds_one_wrapped_copy_of_itself() {
         terminal.draw(|f| app.draw(f)).unwrap();
         from = to;
     }
-    let (streamed, peak) = crate::heap_bytes();
-    let (streamed, peak) = ((streamed - before) as f64, (peak - before) as f64);
+    let (held, peak) = crate::heap_bytes();
+    (app, dir, terminal, (held - before) as f64, (peak - before) as f64)
+}
+
+#[test]
+fn a_streaming_reply_peaks_under_six_times_its_text() {
+    use open_max_core::types::AgentEvent;
+    const LINES: usize = 20_000;
+    const BOUND: f64 = 6.0;
+    let reply = long_reply(LINES);
+    let text = reply.len() as f64;
+    let (_, burst_dir, _, burst_held, burst_peak) = stream_reply(&reply, reply.len());
+    let _ = std::fs::remove_dir_all(burst_dir);
+    let (mut app, dir, mut terminal, streamed, peak) = stream_reply(&reply, 4_000);
+    let before = crate::heap_bytes().0 - streamed as isize;
+    let (mut most_allocations, mut most_held) = (0, 0);
+    for up in [10, 2_000, 60_000, 30, 100_000, 5] {
+        app.transcript.scroll_up(up);
+        let allocations = crate::allocations();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        most_allocations = most_allocations.max(crate::allocations() - allocations);
+        most_held = most_held.max(app.tail.stream_md.held_rows());
+    }
+    app.transcript.follow();
     app.on_agent_event(AgentEvent::MessageDone { text: reply.clone() });
     terminal.draw(|f| app.draw(f)).unwrap();
     let done = (crate::heap_bytes().0 - before) as f64;
     println!(
-        "MEASURE a_streaming_reply_holds_one_wrapped_copy_of_itself {LINES} lines, {:.2} MB of text: peak while streaming {:.2} MB ({:.1}x the text), held at the stream's end {:.2} MB ({:.1}x), held once done {:.2} MB ({:.1}x)",
-        text / 1e6, peak / 1e6, peak / text, streamed / 1e6, streamed / text, done / 1e6, done / text
+        "MEASURE a_streaming_reply_peaks_under_six_times_its_text {LINES} lines, {:.2} MB of text: peak while streaming {:.2} MB ({:.1}x the text), held at the stream's end {:.2} MB ({:.1}x), held once done {:.2} MB ({:.1}x); in one event peak {:.1}x held {:.1}x; scrolled into the tail: most rows held {most_held}, most allocations a frame {most_allocations}",
+        text / 1e6, peak / 1e6, peak / text, streamed / 1e6, streamed / text, done / 1e6, done / text, burst_peak / text, burst_held / text
     );
-    // The reply's text, its rendered lines and their wrapped rows; the tail's two clones of the rows held 13.7x.
-    assert!(peak <= BOUND * text, "streaming the reply peaked at {:.1}x its text", peak / text);
-    assert!(streamed <= BOUND * text, "the streamed reply held {:.1}x its text", streamed / text);
+    // The reply's text, its rendered lines, their heights and the rows near the end (5.0x); the tail's two clones
+    // of every wrapped row and the rows themselves held 13.7x.
+    for (what, bytes) in [("peaked", peak), ("held", streamed), ("peaked in one event", burst_peak), ("held from one event", burst_held)] {
+        assert!(bytes <= BOUND * text, "streaming the reply {what} at {:.1}x its text", bytes / text);
+    }
+    let keep = crate::ui::markdown::KEEP_ROWS;
+    assert!(most_held <= 2 * keep + 3 * 40, "a frame scrolled into the streaming reply held {most_held} of its rows");
+    assert!(most_allocations < 5_000, "a frame scrolled into the streaming reply allocated {most_allocations} times");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -175,18 +175,26 @@ pub(super) fn next_cut(rng: &mut Rng, text: &str, from: usize) -> usize {
     to
 }
 
-fn painted(app: &App, from: usize, to: usize) -> Vec<Line<'static>> {
+fn painted(app: &mut App, from: usize, to: usize) -> Vec<Line<'static>> {
+    app.tail.reach(from, to);
     app.tail.rows(from, to).cloned().collect()
 }
 
-fn check(app: &mut App, old: &mut OldTail, width: u16, rng: &mut Rng, step: usize) {
+// As a frame does: rebuild, then read from where the frame paints, mostly near the end as when following the reply.
+fn check(app: &mut App, old: &mut OldTail, width: u16, rng: &mut Rng, step: usize) -> usize {
     let len = app.rebuild_tail(width);
+    let unheld = app.tail.stream_md.rows().0.saturating_sub(app.tail.stream_md.held_rows());
     let old_len = old_rebuild_tail(app, old, width);
     assert_eq!(len, old_len, "step {step}: tail length at width {width}");
-    assert_eq!(painted(app, 0, usize::MAX), old.buf, "step {step}: tail rows at width {width}");
-    let from = rng.below(len + 1);
+    let from = match rng.below(8) {
+        0 => 0,
+        1 | 2 => rng.below(len + 1),
+        _ => len.saturating_sub(rng.below(12)),
+    };
     let to = from + rng.below(len + 2 - from);
-    assert_eq!(painted(app, from, to), old.buf[from..to.min(len)], "step {step}: rows {from}..{to}");
+    assert_eq!(painted(app, from, to), old.buf[from..to.min(len)], "step {step}: rows {from}..{to} at width {width}");
+    assert_eq!(painted(app, from, usize::MAX), old.buf[from..], "step {step}: rows from {from} at width {width}");
+    unheld
 }
 
 #[test]
@@ -195,8 +203,9 @@ fn the_tail_paints_the_rows_the_cloned_tail_painted() {
     let mut old = OldTail::default();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut width = 80u16;
-    let (mut steps, mut restarts, mut shrinks, mut finishes) = (0, 0, 0, 0);
+    let (mut steps, mut restarts, mut shrinks, mut finishes, mut unheld) = (0, 0, 0, 0, 0);
     let grown = crate::ui::markdown::GROWN.with(|n| n.get());
+    crate::ui::markdown::KEEP_OVERRIDE.with(|keep| keep.set(Some(3)));
     let pin = |app: &mut App| (app.first_token, app.aux.reply_wait, app.turn_started) = (None, None, None);
     for _ in 0..1_000 {
         let text = random_markdown(&mut rng);
@@ -217,16 +226,16 @@ fn the_tail_paints_the_rows_the_cloned_tail_painted() {
             app.on_agent_event(AgentEvent::Token { text: text[from..to].to_string() });
             pin(&mut app);
             from = to;
-            check(&mut app, &mut old, width, &mut rng, steps);
+            unheld += check(&mut app, &mut old, width, &mut rng, steps);
             if rng.below(3) == 0 {
-                check(&mut app, &mut old, width, &mut rng, steps);
+                unheld += check(&mut app, &mut old, width, &mut rng, steps);
             }
             if rng.below(60) == 0 {
                 app.on_agent_event(AgentEvent::Retry { attempt: 1, max_attempts: 3, reason: "cut".into() });
                 pin(&mut app);
                 old = OldTail { width: old.width, ..Default::default() };
                 restarts += 1;
-                check(&mut app, &mut old, width, &mut rng, steps);
+                unheld += check(&mut app, &mut old, width, &mut rng, steps);
                 break;
             }
             if rng.below(80) == 0 && app.stream_text.len() > 1 {
@@ -236,7 +245,7 @@ fn the_tail_paints_the_rows_the_cloned_tail_painted() {
                 }
                 app.stream_text.truncate(keep);
                 shrinks += 1;
-                check(&mut app, &mut old, width, &mut rng, steps);
+                unheld += check(&mut app, &mut old, width, &mut rng, steps);
                 break;
             }
         }
@@ -247,10 +256,57 @@ fn the_tail_paints_the_rows_the_cloned_tail_painted() {
         }
         app.clear_live_tail();
         old = OldTail { width: old.width, ..Default::default() };
-        check(&mut app, &mut old, width, &mut rng, steps);
+        unheld += check(&mut app, &mut old, width, &mut rng, steps);
     }
     let grown = crate::ui::markdown::GROWN.with(|n| n.get()) - grown;
-    println!("MEASURE the_tail_paints_the_rows_the_cloned_tail_painted steps={steps} grown={grown} restarts={restarts} shrinks={shrinks} finishes={finishes}");
-    assert!(restarts > 0 && shrinks > 0 && finishes > 0 && grown > steps / 20);
+    println!("MEASURE the_tail_paints_the_rows_the_cloned_tail_painted steps={steps} grown={grown} rows-unheld={unheld} restarts={restarts} shrinks={shrinks} finishes={finishes}");
+    assert!(restarts > 0 && shrinks > 0 && finishes > 0 && grown > steps / 20 && unheld > steps);
+    crate::ui::markdown::KEEP_OVERRIDE.with(|keep| keep.set(None));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+type Frame = Vec<(String, ratatui::style::Style)>;
+
+fn scrolled_frames(keep: usize) -> Vec<Frame> {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    crate::ui::markdown::KEEP_OVERRIDE.with(|k| k.set(Some(keep)));
+    let (mut app, dir) = app_fixture();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let reply = super::held_memory_tests::long_reply(3_000);
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let mut frames = Vec::new();
+    app.running = true;
+    let mut from = 0;
+    while from < reply.len() {
+        let to = next_cut(&mut rng, &reply, from);
+        app.on_agent_event(AgentEvent::Token { text: reply[from..to].to_string() });
+        (app.first_token, app.aux.reply_wait, app.turn_started) = (None, None, None);
+        from = to;
+        match rng.below(12) {
+            0 => app.transcript.scroll_up(rng.below(400) + 1),
+            1 => app.transcript.scroll_down(rng.below(400) + 1),
+            2 => app.transcript.follow(),
+            3 => terminal.backend_mut().resize(rng.below(120) as u16 + 20, 30),
+            _ => {}
+        }
+        app.dirty.mark_chat();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let (area, buf) = (app.chat_draw_area, terminal.backend().buffer());
+        let cells = (area.top()..area.bottom()).flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)));
+        frames.push(cells.map(|(x, y)| (buf[(x, y)].symbol().to_string(), buf[(x, y)].style())).collect());
+    }
+    crate::ui::markdown::KEEP_OVERRIDE.with(|k| k.set(None));
+    let _ = std::fs::remove_dir_all(dir);
+    frames
+}
+
+#[test]
+fn scrolling_into_a_streaming_reply_paints_what_holding_every_row_paints() {
+    let (held, all) = (scrolled_frames(3), scrolled_frames(usize::MAX / 4));
+    assert_eq!(held.len(), all.len());
+    for (i, (a, b)) in held.iter().zip(&all).enumerate() {
+        assert!(a == b, "frame {i} of {} differs when only the rows near the view are held", held.len());
+    }
+    assert!(held.iter().filter(|f| !f.is_empty()).count() > held.len() / 2);
 }
