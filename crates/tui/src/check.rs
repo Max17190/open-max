@@ -1366,6 +1366,10 @@ fn matches_skipped(abs: &Path, skip: &[PathBuf], cskip: &[PathBuf], contains: bo
 type TreeScan = (BTreeMap<PathBuf, Stamp>, BTreeMap<PathBuf, u32>, bool, bool);
 
 fn scan_tree(root: &Path, skip: &[PathBuf]) -> TreeScan {
+    scan_tree_limited(root, skip, MAX_FILES)
+}
+
+fn scan_tree_limited(root: &Path, skip: &[PathBuf], limit: usize) -> TreeScan {
     let cskip = canonical_skips(skip);
     let (mut files, mut dirs, mut stack) = (BTreeMap::new(), BTreeMap::new(), vec![PathBuf::new()]);
     let (mut trunc_f, mut trunc_d) = (false, false);
@@ -1380,14 +1384,14 @@ fn scan_tree(root: &Path, skip: &[PathBuf]) -> TreeScan {
             if m.is_dir() {
                 let vend = name.to_str().is_some_and(|n| has_word(VENDOR, n));
                 if !vend && !matches_skipped(&abs, skip, &cskip, false) {
-                    if dirs.len() < MAX_FILES {
+                    if dirs.len() < limit {
                         dirs.insert(rel.clone(), mode(&m));
                         stack.push(rel);
                     } else {
                         trunc_d = true;
                     }
                 }
-            } else if files.len() < MAX_FILES {
+            } else if files.len() < limit {
                 files.insert(rel, (m.len(), mode(&m), m.modified().ok()));
             } else {
                 trunc_f = true;
@@ -1615,7 +1619,10 @@ impl WorkspaceSnapshot {
         cskip: &[PathBuf],
         rec: &mut impl FnMut(bool, String),
     ) {
-        let (nf, nd, _, _) = scan_tree(&root.join(base), skip);
+        let (nf, nd, trunc_f, trunc_d) = scan_tree(&root.join(base), skip);
+        if trunc_f || trunc_d {
+            rec(false, format!("{} (scan truncated)", base.display()));
+        }
         let mut drop_extra = |full: PathBuf, contains: bool| {
             let abs = root.join(&full);
             if fs::symlink_metadata(&abs).is_ok() && !matches_skipped(&abs, skip, cskip, contains) {
@@ -4836,6 +4843,34 @@ mod tests {
         let rec: Value = serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
         assert!(rec.get("checker_verdict_followup").is_none(), "{rec}");
         assert_eq!(rec["second_look_objections"], 0, "{rec}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_tree_limited_reports_file_and_dir_truncation() {
+        let root = std::env::temp_dir().join(format!(
+            "openmax-scan-trunc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("d1")).unwrap();
+        fs::create_dir_all(root.join("d2")).unwrap();
+        fs::write(root.join("d1/a.txt"), "a").unwrap();
+        fs::write(root.join("d2/b.txt"), "b").unwrap();
+
+        let (f_all, d_all, tf0, td0) = scan_tree_limited(&root, &[], 10);
+        assert_eq!((f_all.len(), d_all.len(), tf0, td0), (2, 2, false, false));
+
+        let (_, d_cap, _, td1) = scan_tree_limited(&root, &[], 1);
+        assert_eq!((d_cap.len(), td1), (1, true));
+
+        fs::write(root.join("c.txt"), "c").unwrap();
+        let (f_cap, _, tf2, td2) = scan_tree_limited(&root, &[], 2);
+        assert_eq!((f_cap.len(), tf2, td2), (2, true, false));
 
         let _ = fs::remove_dir_all(root);
     }
