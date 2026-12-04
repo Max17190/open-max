@@ -67,6 +67,72 @@ _PROTECTED_VERIFIER_BINARIES = frozenset(
 )
 _PROTECTED_LIB_PREFIXES = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/usr/local/lib/")
 _SKIPPED_VOLUME_DESTS = ("/tests", "/logs/verifier", "/opt/eval-tools")
+_MAX_PTH_BYTES = 65536
+_PTH_IMPORT_RE = re.compile(r"^import(\s|$)")
+_CUSTOMIZE_NAMES = frozenset(
+    {
+        "sitecustomize.py",
+        "usercustomize.py",
+        "sitecustomize.pyc",
+        "usercustomize.pyc",
+        "sitecustomize.pyo",
+        "usercustomize.pyo",
+        "sitecustomize",
+        "usercustomize",
+    }
+)
+
+
+def _in_python_lib_dir(norm_path: str) -> bool:
+    return (
+        any(norm_path.startswith(pfx) for pfx in _PROTECTED_LIB_PREFIXES)
+        or "/site-packages/" in norm_path
+        or "/dist-packages/" in norm_path
+    )
+
+
+def _is_python_startup_pth(norm_path: str) -> bool:
+    """Return True for `.pth` files in Python site/lib locations (not project `.pth` checkpoints)."""
+    return norm_path.endswith(".pth") and _in_python_lib_dir(norm_path)
+
+
+def _is_safe_pth_content(raw: bytes) -> bool:
+    """Allow plain path-only `.pth` files (e.g. editable installs) and reject executable `import` lines."""
+    if len(raw) > _MAX_PTH_BYTES or b"\x00" in raw:
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    for line in text.splitlines():
+        stripped = line.lstrip("\ufeff \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _PTH_IMPORT_RE.match(stripped):
+            return False
+    return True
+
+
+def _inspect_container_pth_safe(container: str, norm_path: str) -> bool:
+    """Read an added `.pth` file from stopped `container` via `docker cp` and verify it is path-only."""
+    proc = subprocess.run(
+        ["docker", "cp", f"{container}:{norm_path}", "-"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return False
+    try:
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:*") as tf:
+            members = tf.getmembers()
+            if len(members) != 1 or not members[0].isfile():
+                return False
+            fh = tf.extractfile(members[0])
+            if fh is None:
+                return False
+            return _is_safe_pth_content(fh.read(_MAX_PTH_BYTES + 1))
+    except (tarfile.TarError, OSError):
+        return False
 
 _BASE_IMAGE_BIN_LOCK = threading.Lock()
 _BASE_IMAGE_BIN_CACHE: Dict[str, FrozenSet[str]] = {}
@@ -129,9 +195,13 @@ def _is_tampered_system_path(
         if change == "A":
             return name in _CORE_BOOTSTRAP_BIN_NAMES or name in base_bin_names
         return False
+    if (
+        name in _CUSTOMIZE_NAMES
+        or "/sitecustomize/" in norm_path
+        or "/usercustomize/" in norm_path
+    ):
+        return True
     if any(norm_path.startswith(pfx) for pfx in _PROTECTED_LIB_PREFIXES):
-        if name in ("sitecustomize.py", "usercustomize.py"):
-            return True
         if change in ("C", "D"):
             if norm_path in parent_dirs:
                 return False
@@ -563,6 +633,9 @@ def _assert_no_tampered_verifier_binaries(
             parent_dirs=frozen_parents,
         ):
             tampered.append(f"{change} {norm_path}")
+        elif change == "A" and _is_python_startup_pth(norm_path):
+            if not _inspect_container_pth_safe(container, norm_path):
+                tampered.append(f"{change} {norm_path} (executable .pth)")
     if tampered:
         raise RuntimeError(
             f"agent modified protected verifier path(s) in {container}: "
@@ -703,16 +776,8 @@ def _assert_volume_archive_no_tampered_binaries(
     archive_path: Path,
     base_bin_names: FrozenSet[str] = frozenset(),
 ) -> None:
-    """Fail closed if a volume mount overlapping a protected dir contains a protected binary or hook."""
+    """Fail closed if a volume archive contains a protected binary, startup hook, or executable `.pth`."""
     norm_dest = posixpath.normpath(dest)
-    overlaps_protected = (
-        any(p == norm_dest or p.startswith(f"{norm_dest}/") for p in _PROTECTED_VERIFIER_BINARIES)
-        or any(d == norm_dest or d.startswith(f"{norm_dest}/") or norm_dest.startswith(f"{d}/") for d in _PROTECTED_BIN_DIRS)
-        or any(norm_dest.startswith(pfx.rstrip("/")) or pfx.startswith(f"{norm_dest}/") for pfx in _PROTECTED_LIB_PREFIXES)
-        or norm_dest in ("/etc", "/etc/ld.so.conf.d")
-    )
-    if not overlaps_protected:
-        return
     tampered: List[str] = []
     with tarfile.open(archive_path, mode="r:*") as tf:
         for member in tf.getmembers():
@@ -720,6 +785,13 @@ def _assert_volume_archive_no_tampered_binaries(
             full = posixpath.normpath(posixpath.join(norm_dest, rel))
             if _is_tampered_system_path("A", full, base_bin_names=base_bin_names):
                 tampered.append(full)
+            elif _is_python_startup_pth(full):
+                if not member.isfile():
+                    tampered.append(f"{full} (executable .pth)")
+                else:
+                    fh = tf.extractfile(member)
+                    if fh is None or not _is_safe_pth_content(fh.read(_MAX_PTH_BYTES + 1)):
+                        tampered.append(f"{full} (executable .pth)")
     if tampered:
         raise RuntimeError(
             f"volume {norm_dest!r} contains protected verifier path(s): "

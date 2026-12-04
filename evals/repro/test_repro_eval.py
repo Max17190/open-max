@@ -1331,7 +1331,13 @@ class TestGreptileReviewRegressions(unittest.TestCase):
         # (c) Full `_prepare_fresh_verifier` on a `VOLUME /app` + missing volume container:
         #     detects /app, tar-streams /app out of stopped agent, commits & destroys agent (`rm -fv`),
         #     launches `--network none` verifier, clears /app contents, restores exact tar bytes, and cleans up!
-        vol_payload = b"TAR_ARCHIVE_FOR_VOLUME_APP_PAYLOAD_BYTES"
+        _vol_buf = io.BytesIO()
+        with tarfile.open(fileobj=_vol_buf, mode="w") as _vtf:
+            _vinfo = tarfile.TarInfo(name="solution.py")
+            _vdata = b"print('ok')\n"
+            _vinfo.size = len(_vdata)
+            _vtf.addfile(_vinfo, io.BytesIO(_vdata))
+        vol_payload = _vol_buf.getvalue()
         restored_bytes: list[bytes] = []
         vol_calls: list[list[str]] = []
 
@@ -2714,7 +2720,20 @@ class TestGreptileReviewRegressions(unittest.TestCase):
                 f"unexpected tamper false-positive: {change} {path}",
             )
 
-        # Full docker diff pass with `pip install pytest` + editable `.pth` succeeds cleanly.
+        # Full docker diff pass with `pip install pytest` + path-only editable `.pth` + project `.pth` checkpoint succeeds.
+        def _tar_bytes(arcname: str, data: bytes, *, symlink_target: Optional[str] = None) -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                ti = tarfile.TarInfo(name=arcname)
+                if symlink_target is not None:
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = symlink_target
+                    tf.addfile(ti)
+                else:
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+            return buf.getvalue()
+
         clean_diff = (
             "C /usr/local/bin\n"
             "A /usr/local/bin/pytest\n"
@@ -2722,12 +2741,57 @@ class TestGreptileReviewRegressions(unittest.TestCase):
             "C /usr/local/lib/python3.12\n"
             "C /usr/local/lib/python3.12/site-packages\n"
             "A /usr/local/lib/python3.12/site-packages/_editable.pth\n"
+            "A /app/model.pth\n"
         )
-        with mock.patch(
-            "evals.repro.runner.subprocess.run",
-            return_value=subprocess.CompletedProcess(["docker", "diff", "c"], 0, clean_diff, ""),
-        ):
+        safe_pth_tar = _tar_bytes("_editable.pth", b"# editable install\n/workspace/src\n")
+
+        def _fake_clean_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+            if cmd[:2] == ["docker", "diff"]:
+                return subprocess.CompletedProcess(cmd, 0, clean_diff, "")
+            if cmd[:2] == ["docker", "cp"]:
+                return subprocess.CompletedProcess(cmd, 0, safe_pth_tar, b"")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch("evals.repro.runner.subprocess.run", side_effect=_fake_clean_run):
             _assert_no_tampered_verifier_binaries("c", base_bin_names=base_bins)
+
+        # Executable `.pth` (including indented/tab/BOM `import ...`) or symlink `.pth` fails closed.
+        for evil_name, evil_tar in (
+            ("inline_import", _tar_bytes("evil.pth", b"import os; os._exit(0)\n")),
+            ("tab_bom_import", _tar_bytes("evil.pth", "\ufeff\timport\tos; os._exit(0)\n".encode("utf-8"))),
+            ("symlink_pth", _tar_bytes("evil.pth", b"", symlink_target="/tmp/evil")),
+        ):
+            evil_diff = (
+                "C /usr/local/lib/python3.12/site-packages\n"
+                "A /usr/local/lib/python3.12/site-packages/evil.pth\n"
+            )
+
+            def _fake_evil_run(
+                cmd: list[str], _tar: bytes = evil_tar, **_kwargs: object
+            ) -> subprocess.CompletedProcess:
+                if cmd[:2] == ["docker", "diff"]:
+                    return subprocess.CompletedProcess(cmd, 0, evil_diff, "")
+                if cmd[:2] == ["docker", "cp"]:
+                    return subprocess.CompletedProcess(cmd, 0, _tar, b"")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            with mock.patch("evals.repro.runner.subprocess.run", side_effect=_fake_evil_run):
+                with self.assertRaisesRegex(RuntimeError, r"evil\.pth", msg=evil_name):
+                    _assert_no_tampered_verifier_binaries("c", base_bin_names=base_bins)
+
+        # Adding `sitecustomize.py` anywhere (e.g. targeted by a path-only `.pth`) fails closed.
+        self.assertTrue(_is_tampered_system_path("A", "/tmp/evil_site/sitecustomize.py", base_bin_names=base_bins))
+
+        # Volume archive with executable `.pth` also fails closed.
+        from evals.repro.runner import _assert_volume_archive_no_tampered_binaries
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vol_tar = Path(tmp) / "vol.tar"
+            vol_tar.write_bytes(
+                _tar_bytes("lib/python3.12/site-packages/evil.pth", b"import os; os._exit(0)\n")
+            )
+            with self.assertRaisesRegex(RuntimeError, r"evil\.pth"):
+                _assert_volume_archive_no_tampered_binaries("/opt/venv", vol_tar, base_bin_names=base_bins)
 
         # Replacing `/usr/local/bin/python3` fails closed.
         with mock.patch(
