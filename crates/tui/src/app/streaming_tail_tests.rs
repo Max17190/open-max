@@ -176,7 +176,6 @@ pub(super) fn next_cut(rng: &mut Rng, text: &str, from: usize) -> usize {
 }
 
 fn painted(app: &mut App, from: usize, to: usize) -> Vec<Line<'static>> {
-    app.tail.reach(from, to);
     app.tail.rows(from, to).cloned().collect()
 }
 

@@ -301,30 +301,15 @@ impl TailState {
         self.thinking_wrapped.len() + complete + partial.len() + self.status.len()
     }
 
-    // The reply's complete rows within from..to, counted from the first of them.
-    fn complete_range(&self, from: usize, to: usize) -> (usize, usize) {
-        let (at, complete) = (self.thinking_wrapped.len(), self.stream_md.rows().0);
-        let clip = |row: usize| row.saturating_sub(at).min(complete);
-        (clip(from), clip(to).max(clip(from)))
-    }
-
-    // Before reading rows from..to, so the reply's complete rows among them are held.
-    fn reach(&mut self, from: usize, to: usize) {
-        let (lo, hi) = self.complete_range(from, to);
-        self.stream_md.reach(lo, hi);
-    }
-
-    fn rows(&self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
+    // Rows from..to; the reply's rows above those it keeps for its end are wrapped as they are read.
+    fn rows(&mut self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
         let (complete, partial) = self.stream_md.rows();
-        let (lo, hi) = self.complete_range(from, to);
-        let mut at = self.thinking_wrapped.len() + complete;
-        let tail = [partial, &self.status[..]].into_iter().flat_map(move |part| {
-            let (lo, hi) = (from.saturating_sub(at).min(part.len()), to.saturating_sub(at).min(part.len()));
-            at += part.len();
-            &part[lo..hi.max(lo)]
-        });
-        let thinking = &self.thinking_wrapped[from.min(self.thinking_wrapped.len())..to.max(from).min(self.thinking_wrapped.len())];
-        thinking.iter().chain(self.stream_md.complete_rows(lo, hi)).chain(tail)
+        let (at, status_at) = (self.thinking_wrapped.len(), self.thinking_wrapped.len() + complete + partial.len());
+        let clip = |row: usize, at: usize, len: usize| row.saturating_sub(at).min(len);
+        let thinking = &self.thinking_wrapped[clip(from, 0, at)..clip(to, 0, at).max(clip(from, 0, at))];
+        let (lo, hi) = (clip(from, status_at, self.status.len()), clip(to, status_at, self.status.len()));
+        let reply = self.stream_md.rows_in(from.saturating_sub(at), to.saturating_sub(at));
+        thinking.iter().chain(reply).chain(&self.status[lo..hi.max(lo)])
     }
 }
 
@@ -3381,7 +3366,6 @@ impl App {
             .chat_line_map
             .resize(sticky_rows + history_rows + tail_rows, None);
         let tail_from = start.max(hist_len) - hist_len;
-        self.tail.reach(tail_from, tail_from + tail_rows);
         for (row, line) in self
             .tail
             .rows(tail_from, tail_from + tail_rows)
@@ -4796,8 +4780,6 @@ mod tests {
             (app.stream_text, oracle.stream_text, oracle.tail.width) = (text.into(), text.into(), 0);
             app.rebuild_tail(w);
             oracle.rebuild_tail(w);
-            app.tail.reach(0, usize::MAX);
-            oracle.tail.reach(0, usize::MAX);
             assert!(app.tail.rows(0, usize::MAX).eq(oracle.tail.rows(0, usize::MAX)));
         }
         let _ = fs::remove_dir_all(odir);

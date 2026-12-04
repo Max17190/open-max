@@ -188,8 +188,16 @@ impl StreamingMarkdown {
         self.complete_wrapped.len() + self.view.len()
     }
 
-    // The complete rows from..to, which `reach` has held.
-    pub fn complete_rows(&self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
+    // The reply's rows from..to, complete then partial; those above the rows kept for the end are wrapped first.
+    pub fn rows_in(&mut self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
+        let (complete, partial) = (self.rows().0, self.partial_wrapped.len());
+        let (lo, hi) = (from.min(complete), to.max(from).min(complete));
+        self.reach(lo, hi);
+        let at = |row: usize| row.saturating_sub(complete).min(partial);
+        self.complete_rows(lo, hi).chain(&self.partial_wrapped[at(from)..at(to).max(at(from))])
+    }
+
+    fn complete_rows(&self, from: usize, to: usize) -> impl Iterator<Item = &Line<'static>> {
         let (view_at, kept_at) = (self.row_of(self.view_from), self.row_of(self.kept));
         let view_to = to.min(kept_at).min(view_at + self.view.len());
         debug_assert!(from >= to.min(kept_at) || (from >= view_at && view_to >= to.min(kept_at)), "complete rows {from}..{to} not held");
@@ -200,7 +208,7 @@ impl StreamingMarkdown {
 
     // Holds the complete rows from..to for a frame that paints them: those above the rows kept for the end are wrapped
     // into the view, a screen to either side, unless it holds them already.
-    pub fn reach(&mut self, from: usize, to: usize) {
+    fn reach(&mut self, from: usize, to: usize) {
         let kept_at = self.row_of(self.kept);
         let to = to.min(kept_at);
         let view_at = self.row_of(self.view_from);
@@ -343,10 +351,8 @@ impl StreamingMarkdown {
 
     #[cfg(test)]
     pub fn copy_into(&mut self, out: &mut Vec<Line<'static>>) {
-        let complete = self.rows().0;
-        self.reach(0, complete);
         out.clear();
-        out.extend(self.complete_rows(0, complete).chain(&self.partial_wrapped).cloned());
+        out.extend(self.rows_in(0, usize::MAX).cloned());
     }
 }
 
