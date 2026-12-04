@@ -57,9 +57,10 @@ fn a_long_reply_holds_at_most_390_bytes_a_line() {
         terminal.draw(|f| app.draw(f)).unwrap();
         from = to;
     }
-    app.on_agent_event(AgentEvent::MessageDone { text: reply });
+    app.on_agent_event(AgentEvent::MessageDone { text: reply.clone() });
     terminal.draw(|f| app.draw(f)).unwrap();
     let held = crate::heap_bytes().0 - before;
+    drop(reply);
     let per_line = held as f64 / LINES as f64;
     let storm_from = crate::heap_bytes().0;
     crate::reset_heap_peak();

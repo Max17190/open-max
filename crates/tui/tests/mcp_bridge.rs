@@ -23,16 +23,26 @@ fn main() {
         return serve(&args[1..]);
     }
     let (mut filters, mut skips, mut exact, mut ignored) = (vec![], vec![], false, false);
+    let mut threads = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0);
     let mut it = args.iter().map(String::as_str);
     while let Some(w) = it.next() {
         match w {
             "--exact" => exact = true,
             "--ignored" => ignored = true,
             "--skip" => skips.extend(it.next()),
-            "--test-threads" | "--color" | "--format" | "--logfile" | "--shuffle-seed" | "-Z" => {
+            "--test-threads" => {
+                threads = it.next().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0);
+            }
+            "--color" | "--format" | "--logfile" | "--shuffle-seed" | "-Z" => {
                 it.next();
             }
             _ if w.starts_with("--skip=") => skips.push(&w[7..]),
+            _ if w.starts_with("--test-threads=") => {
+                threads = w[15..].parse::<usize>().ok().filter(|&n| n > 0);
+            }
             _ if w.starts_with('-') => {}
             f => filters.push(f),
         }
@@ -50,13 +60,22 @@ fn main() {
         return;
     }
     println!("\nrunning {} tests", selected.len());
-    let res: Vec<_> = std::thread::scope(|s| {
-        let hs: Vec<_> = selected
-            .iter()
-            .map(|&(n, f)| s.spawn(move || (n, std::thread::spawn(f).join().is_ok())))
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = threads.unwrap_or(selected.len()).min(selected.len()).max(1);
+    let results = std::sync::Mutex::new(vec![("", false); selected.len()]);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(n, f)) = selected.get(idx) else {
+                    break;
+                };
+                let ok = std::thread::spawn(f).join().is_ok();
+                results.lock().unwrap()[idx] = (n, ok);
+            });
+        }
     });
+    let res = results.into_inner().unwrap();
     let failed = res.iter().filter(|(_, ok)| !ok).count();
     for (name, ok) in &res {
         println!("test {name} ... {}", if *ok { "ok" } else { "FAILED" });

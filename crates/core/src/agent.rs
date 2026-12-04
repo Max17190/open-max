@@ -1083,8 +1083,11 @@ mod tests {
                 sessions::attach(&core, &sid).unwrap();
             }
             rel.send(()).unwrap();
-            let (stop, _) = drive_events(&mut rx).await;
-            assert_eq!(stop, "cancelled");
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+            assert!(matches!(&ev.event, AgentEvent::Done { stop_reason } if stop_reason == "cancelled"));
+            let log = dir.join("data/sessions").join(format!("{sid}.events.jsonl"));
+            let logged = std::fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(logged.lines().last(), Some(ev.to_json_line().unwrap().as_str()));
             assert_eq!(core.sessions.lock().await.contains_key(&sid), reopen);
             assert_eq!(sessions::attach(&other, &sid).is_err(), reopen);
             let _ = sessions::detach(&core, &sid);

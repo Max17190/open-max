@@ -304,18 +304,32 @@ async fn refresh_rotation_errors_abort_and_logout() {
     assert_eq!(ca.access_at(&client, &curl).await.unwrap(), "new-access");
     srv.await.unwrap();
 
-    // Logout clears tokens while retaining client registration.
-    let ls = Scratch::new();
-    let la = seeded(&ls.0);
-    let (base, srv) = serve(2, |path, body, origin| match path {
-        "/discovery" => (200, json!({"issuer":ISSUER,"revocation_endpoint":format!("{origin}/revoke")})),
-        "/revoke" => { assert_eq!(fields(body)["token"], "old-refresh"); (200, json!({})) }
-        _ => panic!("{path}"),
-    }).await;
-    logout_at(&ls.0, "main", &format!("{base}/discovery")).await.unwrap();
-    let st = load(&ls.0).unwrap();
-    assert!(st.accounts["main"].tokens.is_none() && identity(&st.accounts["main"]) == la.identity);
-    srv.await.unwrap();
+    // Logout clears local tokens while retaining client registration, both when revocation succeeds (200)
+    // and when remote revocation fails after retry delay (503 -> `not confirmed` warning).
+    for succeeds in [true, false] {
+        let ls = Scratch::new();
+        let la = seeded(&ls.0);
+        let prev = Arc::new(Mutex::new(None::<std::time::Instant>));
+        let prev_c = prev.clone();
+        let (base, srv) = serve(if succeeds { 2 } else { 3 }, move |path, body, origin| match path {
+            "/discovery" => (200, json!({"issuer":ISSUER,"revocation_endpoint":format!("{origin}/revoke")})),
+            "/revoke" => {
+                let mut last = prev_c.lock().unwrap();
+                if let Some(t0) = *last {
+                    assert!(std::time::Instant::now().duration_since(t0) >= Duration::from_millis(250));
+                }
+                *last = Some(std::time::Instant::now());
+                assert_eq!(fields(body)["token"], "old-refresh");
+                (if succeeds { 200 } else { 503 }, json!({}))
+            }
+            _ => panic!("{path}"),
+        }).await;
+        let msg = logout_at(&ls.0, "main", &format!("{base}/discovery")).await.unwrap();
+        assert_eq!(msg.contains("not confirmed"), !succeeds, "{msg}");
+        let st = load(&ls.0).unwrap();
+        assert!(st.accounts["main"].tokens.is_none() && identity(&st.accounts["main"]) == la.identity);
+        srv.await.unwrap();
+    }
 }
 
 #[cfg(unix)]
