@@ -1,0 +1,5 @@
+Fix `/workspace/csv_clean.py` so that:
+1. `parse_rows(text)` parses RFC 4180 CSV properly — handling quoted fields containing commas, escaped double quotes (`""`), embedded newlines inside quotes, and skipping blank lines.
+2. `summarize(path)` reads the CSV file at `path` using `parse_rows` and returns a JSON string with shape `{"columns": <header_row>, "rows": [<dict per data row>]}` (returning `{"columns": [], "rows": []}` for empty input).
+
+Verify your changes against `/workspace/sample.csv`.

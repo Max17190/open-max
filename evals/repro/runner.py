@@ -1,0 +1,761 @@
+"""Docker lifecycle runner with alpine/socat loopback relay, wall timeouts, token revocation, and guaranteed cleanup."""
+
+from __future__ import annotations
+
+import atexit
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import io
+import json
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from evals.repro.adapters import (
+    EVAL_HOME,
+    PROMPT_FILE,
+    RELAY_PORT,
+    ArmInvocation,
+    ArmSpec,
+    build_arm_invocation,
+)
+from evals.repro.meter import MeterProxy
+from evals.repro.tasks import TaskSpec, stage_agent_build_context
+
+SOCAT_IMAGE = "alpine/socat"
+
+
+@dataclass
+class TrialResult:
+    trial_id: str
+    task_id: str
+    arm: str
+    passed: bool
+    reward: float
+    wall_secs: float
+    agent_exit_code: Optional[int]
+    verify_exit_code: Optional[int]
+    timed_out: bool
+    infra_error: Optional[str]
+    token_revoked_at: Optional[float]
+    tests_copied_at: Optional[float]
+    tests_injected_after_revoke: bool
+    pre_agent_leak_check_passed: bool
+    meter_summary: Dict[str, Any]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "trial_id": self.trial_id,
+            "task_id": self.task_id,
+            "arm": self.arm,
+            "passed": self.passed,
+            "reward": self.reward,
+            "wall_secs": round(self.wall_secs, 3),
+            "agent_exit_code": self.agent_exit_code,
+            "verify_exit_code": self.verify_exit_code,
+            "timed_out": self.timed_out,
+            "infra_error": self.infra_error,
+            "token_revoked_at": self.token_revoked_at,
+            "tests_copied_at": self.tests_copied_at,
+            "tests_injected_after_revoke": self.tests_injected_after_revoke,
+            "pre_agent_leak_check_passed": self.pre_agent_leak_check_passed,
+            "meter_summary": self.meter_summary,
+        }
+
+
+class _CleanupRegistry:
+    """Tracks live Docker containers, networks, and temp dirs for guaranteed cleanup."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._containers: Set[str] = set()
+        self._networks: Set[str] = set()
+        self._temp_dirs: Set[Path] = set()
+        self.stop_event = threading.Event()
+
+    def add_container(self, name: str) -> None:
+        with self._lock:
+            self._containers.add(name)
+
+    def remove_container(self, name: str) -> None:
+        _docker_rm_f(name)
+        with self._lock:
+            self._containers.discard(name)
+
+    def add_network(self, name: str) -> None:
+        with self._lock:
+            self._networks.add(name)
+
+    def remove_network(self, name: str) -> None:
+        _docker_network_rm(name)
+        with self._lock:
+            self._networks.discard(name)
+
+    def add_temp_dir(self, path: Path) -> None:
+        with self._lock:
+            self._temp_dirs.add(path)
+
+    def remove_temp_dir(self, path: Path) -> None:
+        shutil.rmtree(path, ignore_errors=True)
+        with self._lock:
+            self._temp_dirs.discard(path)
+
+    def cleanup_all(self) -> None:
+        self.stop_event.set()
+        with self._lock:
+            containers = list(self._containers)
+            networks = list(self._networks)
+            temp_dirs = list(self._temp_dirs)
+        for c in containers:
+            _docker_rm_f(c)
+        for n in networks:
+            _docker_network_rm(n)
+        for d in temp_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+        with self._lock:
+            self._containers.clear()
+            self._networks.clear()
+            self._temp_dirs.clear()
+
+
+def _docker_rm_f(name: str) -> None:
+    subprocess.run(
+        ["docker", "rm", "-f", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def _docker_network_rm(name: str) -> None:
+    subprocess.run(
+        ["docker", "network", "rm", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def _slug(text: str, max_len: int = 36) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "-", text).strip("-").lower()
+    return (cleaned or "x")[:max_len]
+
+
+def _scrub_text(text: str, secrets_to_mask: List[str]) -> str:
+    out = text
+    for sec in secrets_to_mask:
+        if sec and len(sec) >= 8 and sec in out:
+            out = out.replace(sec, "[REDACTED]")
+    return out
+
+
+def _make_tar_bytes(files: Dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for abs_path, content in files.items():
+            arcname = abs_path.lstrip("/")
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(content)
+            info.mode = 0o644
+            info.mtime = int(time.time())
+            tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def _inject_files_into_container(container: str, files: Dict[str, str]) -> None:
+    if not files:
+        return
+    dirs = sorted({str(Path(p).parent) for p in files})
+    mkdir_cmd = ["docker", "exec", container, "mkdir", "-p", *dirs]
+    subprocess.run(mkdir_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    tar_payload = _make_tar_bytes({k: v.encode("utf-8") for k, v in files.items()})
+    proc = subprocess.run(
+        ["docker", "exec", "-i", container, "tar", "-xf", "-", "-C", "/"],
+        input=tar_payload,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to copy config files into {container}: {proc.stderr.decode('utf-8', errors='replace')}"
+        )
+
+
+def _ensure_image_present(image: str, offline: bool) -> None:
+    probe = subprocess.run(
+        ["docker", "image", "inspect", image],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if probe.returncode == 0:
+        return
+    if offline:
+        raise RuntimeError(
+            f"Docker image {image!r} is not present locally and --offline is set"
+        )
+    proc = subprocess.run(
+        ["docker", "pull", image],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"docker pull {image!r} failed: {(proc.stderr or proc.stdout).strip()}")
+
+
+def ensure_task_image(task: TaskSpec, offline: bool, registry: _CleanupRegistry) -> str:
+    """Build (from an anti-leak staged context) or ensure the Docker image for `task`."""
+    if task.dockerfile is None:
+        assert task.docker_image is not None
+        _ensure_image_present(task.docker_image, offline=offline)
+        return task.docker_image
+
+    tag = f"repro-task-{_slug(task.task_id, 40)}:{task.content_sha256[:12]}"
+    probe = subprocess.run(
+        ["docker", "image", "inspect", tag],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if probe.returncode == 0:
+        return tag
+
+    tmp_ctx = Path(tempfile.mkdtemp(prefix=f"repro-ctx-{_slug(task.task_id, 20)}-"))
+    registry.add_temp_dir(tmp_ctx)
+    try:
+        staged = stage_agent_build_context(task, tmp_ctx / "ctx")
+        cmd = ["docker", "build", "-t", tag, "-f", str(staged / "Dockerfile")]
+        if offline:
+            cmd.extend(["--network", "none"])
+        cmd.append(str(staged))
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"docker build failed for task {task.task_id}: "
+                f"{(proc.stderr or proc.stdout).strip()[-2000:]}"
+            )
+        return tag
+    finally:
+        registry.remove_temp_dir(tmp_ctx)
+
+
+def _wait_container_running(name: str, timeout_secs: float = 8.0) -> None:
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        proc = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.Running}}", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip() == "true":
+            return
+        time.sleep(0.05)
+    logs = subprocess.run(
+        ["docker", "logs", name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raise RuntimeError(
+        f"container {name} failed to stay running: {(logs.stderr or logs.stdout).strip()}"
+    )
+
+
+def _run_with_timeout(
+    cmd: List[str],
+    timeout_secs: int,
+    stop_event: threading.Event,
+) -> Tuple[Optional[int], str, str, bool]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    deadline = time.monotonic() + max(1, timeout_secs)
+    timed_out = False
+    stdout_chunks: List[str] = []
+    stderr_chunks: List[str] = []
+
+    def _drain(stream: Any, target: List[str]) -> None:
+        if stream is None:
+            return
+        try:
+            target.append(stream.read())
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    while proc.poll() is None:
+        if stop_event.is_set() or time.monotonic() >= deadline:
+            timed_out = True
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            break
+        time.sleep(0.1)
+
+    t_out.join(timeout=3.0)
+    t_err.join(timeout=3.0)
+    return (
+        None if timed_out else proc.returncode,
+        "".join(stdout_chunks),
+        "".join(stderr_chunks),
+        timed_out,
+    )
+
+
+def _check_container_pre_agent_clean(container: str, task: TaskSpec) -> bool:
+    """Confirm benchmark tests/verify scripts do not exist inside the agent container before execution."""
+    checks = [
+        "test ! -e /tests",
+        "test ! -e /solution",
+    ]
+    if task.fmt == "minimal":
+        checks.append(f"test ! -e {task.workdir}/verify.sh")
+    script = " && ".join(checks)
+    proc = subprocess.run(
+        ["docker", "exec", container, "sh", "-c", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _read_harbor_reward(container: str) -> Optional[float]:
+    proc = subprocess.run(
+        ["docker", "exec", container, "cat", "/logs/verifier/reward.txt"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    try:
+        return float(raw.splitlines()[0].strip())
+    except ValueError:
+        return None
+
+
+def _run_single_trial(
+    *,
+    run_id: str,
+    task: TaskSpec,
+    image: str,
+    arm: ArmSpec,
+    meter: MeterProxy,
+    out_dir: Path,
+    model: str,
+    wire_api: str,
+    effort: Optional[str],
+    timeout_secs: int,
+    offline: bool,
+    registry: _CleanupRegistry,
+) -> TrialResult:
+    trial_id = f"{_slug(arm.name, 20)}__{_slug(task.task_id, 40)}"
+    suffix = f"{run_id}-{_slug(arm.name, 12)}-{_slug(task.task_id, 24)}-{secrets.token_hex(3)}"
+    net_name = f"repro-net-{suffix}"
+    relay_name = f"repro-relay-{suffix}"
+    agent_name = f"repro-agent-{suffix}"
+
+    trial_dir = out_dir / "trials" / trial_id
+    trial_dir.mkdir(parents=True, exist_ok=True)
+
+    trial_token = meter.register_trial(trial_id=trial_id, arm=arm.name, task_id=task.task_id)
+    secrets_to_mask = meter.active_secrets()
+
+    t0 = time.monotonic()
+    agent_exit: Optional[int] = None
+    verify_exit: Optional[int] = None
+    timed_out = False
+    passed = False
+    reward = 0.0
+    infra_error: Optional[str] = None
+    token_revoked_at: Optional[float] = None
+    tests_copied_at: Optional[float] = None
+    pre_agent_clean = False
+    ledger_summary: Dict[str, Any] = {}
+
+    try:
+        # 1. Create isolated trial bridge network (`--internal` when `--offline`).
+        net_cmd = ["docker", "network", "create"]
+        if offline:
+            net_cmd.append("--internal")
+        net_cmd.append(net_name)
+        proc = subprocess.run(net_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"docker network create failed: {(proc.stderr or proc.stdout).strip()}")
+        registry.add_network(net_name)
+
+        # 2. Start alpine/socat loopback relay targeting the host MeterProxy.
+        relay_cmd = ["docker", "run", "-d", "--name", relay_name, "--network", net_name]
+        if sys.platform == "darwin":
+            relay_cmd.extend(["--add-host=host.docker.internal:host-gateway"])
+            target_host = "host.docker.internal"
+        else:
+            gw_proc = subprocess.run(
+                [
+                    "docker",
+                    "network",
+                    "inspect",
+                    net_name,
+                    "--format",
+                    "{{(index .IPAM.Config 0).Gateway}}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            target_host = gw_proc.stdout.strip()
+            if gw_proc.returncode != 0 or not target_host:
+                raise RuntimeError(
+                    f"failed to resolve gateway for {net_name}: {(gw_proc.stderr or gw_proc.stdout).strip()}"
+                )
+        relay_cmd.extend(
+            [
+                SOCAT_IMAGE,
+                f"TCP-LISTEN:{RELAY_PORT},bind=127.0.0.1,fork,reuseaddr",
+                f"TCP:{target_host}:{meter.port}",
+            ]
+        )
+        proc = subprocess.run(relay_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"failed to start socat relay: {(proc.stderr or proc.stdout).strip()}")
+        registry.add_container(relay_name)
+        _wait_container_running(relay_name)
+
+        # 3. Prepare arm invocation and launch agent container sharing the relay network namespace.
+        invocation: ArmInvocation = build_arm_invocation(
+            arm,
+            trial_id=trial_id,
+            trial_token=trial_token,
+            model=model,
+            wire_api=wire_api,
+            effort=effort,
+            workdir=task.workdir,
+        )
+
+        agent_cmd = [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            agent_name,
+            f"--network=container:{relay_name}",
+            "--entrypoint",
+            "",
+        ]
+        if task.cpus is not None:
+            agent_cmd.extend(["--cpus", str(task.cpus)])
+        if task.memory_mb is not None:
+            agent_cmd.extend(["--memory", f"{task.memory_mb}m"])
+        for host_p, container_p, ro in invocation.mounts:
+            mode = "ro" if ro else "rw"
+            agent_cmd.extend(["-v", f"{host_p}:{container_p}:{mode}"])
+        agent_cmd.extend([image, "sh", "-c", "while :; do sleep 3600; done"])
+
+        proc = subprocess.run(agent_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"failed to start agent container: {(proc.stderr or proc.stdout).strip()}")
+        registry.add_container(agent_name)
+        _wait_container_running(agent_name)
+
+        subprocess.run(
+            ["docker", "exec", agent_name, "mkdir", "-p", task.workdir, EVAL_HOME],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        # Copy workspace/ for image.txt minimal tasks that did not bake workspace via Dockerfile.
+        if task.fmt == "minimal" and task.dockerfile is None and task.workspace_dir is not None:
+            subprocess.run(
+                ["docker", "cp", f"{task.workspace_dir}/.", f"{agent_name}:{task.workdir}/"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+
+        # Inject prompt + arm config files (strictly NO tests/ or solution/).
+        inject_map = dict(invocation.files)
+        inject_map[PROMPT_FILE] = task.prompt
+        _inject_files_into_container(agent_name, inject_map)
+
+        pre_agent_clean = _check_container_pre_agent_clean(agent_name, task)
+        if not pre_agent_clean:
+            raise RuntimeError("pre-agent leak check failed: forbidden test path already inside container")
+
+        # 4. Run agent arm under host-enforced wall timeout.
+        effective_timeout = timeout_secs if timeout_secs > 0 else (task.timeout_secs or 300)
+        exec_cmd = ["docker", "exec", "-w", task.workdir]
+        for k, v in sorted(invocation.env.items()):
+            exec_cmd.extend(["-e", f"{k}={v}"])
+        exec_cmd.append(agent_name)
+        exec_cmd.extend(invocation.command)
+
+        agent_exit, agent_stdout, agent_stderr, timed_out = _run_with_timeout(
+            exec_cmd,
+            timeout_secs=effective_timeout,
+            stop_event=registry.stop_event,
+        )
+        if timed_out:
+            # Terminate any surviving child processes inside the container before grading.
+            subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    agent_name,
+                    "sh",
+                    "-c",
+                    "for p in openmax codex pi opencode claude node; do pkill -9 -x \"$p\" 2>/dev/null || true; done",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+        (trial_dir / "agent.stdout.log").write_text(
+            _scrub_text(agent_stdout, secrets_to_mask), encoding="utf-8"
+        )
+        (trial_dir / "agent.stderr.log").write_text(
+            _scrub_text(agent_stderr, secrets_to_mask), encoding="utf-8"
+        )
+
+        # 5. STRICTLY revoke trial token BEFORE copying tests/ and grading.
+        ledger_summary = meter.revoke_trial(trial_id)
+        token_revoked_at = float(ledger_summary.get("revoked_at") or time.time())
+
+        # 6. Copy tests/ or verify.sh AFTER revocation and run verifier.
+        subprocess.run(
+            ["docker", "exec", agent_name, "mkdir", "-p", "/tests", "/logs/verifier"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        tests_copied_at = time.time()
+        if task.fmt == "harbor" and task.tests_dir is not None:
+            subprocess.run(
+                ["docker", "cp", f"{task.tests_dir}/.", f"{agent_name}:/tests/"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            verify_target = "/tests/test.sh"
+        else:
+            subprocess.run(
+                ["docker", "cp", str(task.verify_script), f"{agent_name}:/tests/verify.sh"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            verify_target = "/tests/verify.sh"
+
+        subprocess.run(
+            ["docker", "exec", agent_name, "chmod", "+x", verify_target],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        verify_shell = (
+            f"if command -v bash >/dev/null 2>&1; then exec bash {verify_target}; "
+            f"else exec sh {verify_target}; fi"
+        )
+        verify_cmd = [
+            "docker",
+            "exec",
+            "-w",
+            task.workdir,
+            "-e",
+            "TEST_DIR=/tests",
+            agent_name,
+            "sh",
+            "-c",
+            verify_shell,
+        ]
+        verify_exit, v_out, v_err, v_timed_out = _run_with_timeout(
+            verify_cmd,
+            timeout_secs=task.verifier_timeout_secs,
+            stop_event=registry.stop_event,
+        )
+        (trial_dir / "verify.stdout.log").write_text(
+            _scrub_text(v_out, secrets_to_mask), encoding="utf-8"
+        )
+        (trial_dir / "verify.stderr.log").write_text(
+            _scrub_text(v_err, secrets_to_mask), encoding="utf-8"
+        )
+
+        if v_timed_out:
+            passed = False
+            reward = 0.0
+        else:
+            harbor_reward = _read_harbor_reward(agent_name)
+            if harbor_reward is not None:
+                reward = harbor_reward
+                passed = harbor_reward >= 1.0
+            else:
+                passed = verify_exit == 0
+                reward = 1.0 if passed else 0.0
+
+        # Refresh ledger summary after grading so post_exit_attempts (if any) are captured.
+        ledger_summary = meter.get_trial_summary(trial_id)
+    except Exception as exc:
+        infra_error = _scrub_text(str(exc), secrets_to_mask)
+        try:
+            ledger_summary = meter.revoke_trial(trial_id)
+            token_revoked_at = float(ledger_summary.get("revoked_at") or time.time())
+        except Exception:
+            pass
+    finally:
+        registry.remove_container(agent_name)
+        registry.remove_container(relay_name)
+        registry.remove_network(net_name)
+
+    wall_secs = time.monotonic() - t0
+    injected_after_revoke = (
+        token_revoked_at is not None
+        and tests_copied_at is not None
+        and token_revoked_at <= tests_copied_at
+    )
+    result = TrialResult(
+        trial_id=trial_id,
+        task_id=task.task_id,
+        arm=arm.name,
+        passed=passed,
+        reward=reward,
+        wall_secs=wall_secs,
+        agent_exit_code=agent_exit,
+        verify_exit_code=verify_exit,
+        timed_out=timed_out,
+        infra_error=infra_error,
+        token_revoked_at=token_revoked_at,
+        tests_copied_at=tests_copied_at,
+        tests_injected_after_revoke=injected_after_revoke,
+        pre_agent_leak_check_passed=pre_agent_clean,
+        meter_summary=ledger_summary,
+    )
+    (trial_dir / "trial.json").write_text(
+        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return result
+
+
+def run_eval_suite(
+    *,
+    tasks: List[TaskSpec],
+    arms: List[ArmSpec],
+    meter: MeterProxy,
+    out_dir: Path,
+    model: str,
+    wire_api: str,
+    effort: Optional[str],
+    timeout_secs: int,
+    concurrency: int,
+    offline: bool,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> List[TrialResult]:
+    """Build task images, run all (task, arm) trials with bounded concurrency, and guarantee cleanup."""
+    registry = _CleanupRegistry()
+    atexit.register(registry.cleanup_all)
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        registry.cleanup_all()
+        raise KeyboardInterrupt(f"interrupted by signal {signum}")
+
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+        signal.signal(signal.SIGINT, _on_signal)
+        signal.signal(signal.SIGTERM, _on_signal)
+
+    run_id = secrets.token_hex(3)
+    try:
+        _ensure_image_present(SOCAT_IMAGE, offline=offline)
+
+        task_images: Dict[str, str] = {}
+        for task in tasks:
+            if progress_cb:
+                progress_cb(f"[build] preparing image for {task.task_id} ({task.fmt})")
+            task_images[task.task_id] = ensure_task_image(task, offline=offline, registry=registry)
+
+        work_items: List[Tuple[TaskSpec, ArmSpec]] = [
+            (task, arm) for task in tasks for arm in arms
+        ]
+        results: List[TrialResult] = []
+        workers = max(1, min(concurrency, len(work_items)))
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="repro-trial") as pool:
+            fut_map = {
+                pool.submit(
+                    _run_single_trial,
+                    run_id=run_id,
+                    task=task,
+                    image=task_images[task.task_id],
+                    arm=arm,
+                    meter=meter,
+                    out_dir=out_dir,
+                    model=model,
+                    wire_api=wire_api,
+                    effort=effort,
+                    timeout_secs=timeout_secs,
+                    offline=offline,
+                    registry=registry,
+                ): (task, arm)
+                for task, arm in work_items
+            }
+            for fut in as_completed(fut_map):
+                task, arm = fut_map[fut]
+                res = fut.result()
+                results.append(res)
+                if progress_cb:
+                    status = "PASS" if res.passed else ("TIMEOUT" if res.timed_out else "FAIL")
+                    if res.infra_error:
+                        status = f"ERR({res.infra_error[:60]})"
+                    cost = float(res.meter_summary.get("cost_usd", 0.0))
+                    reqs = int(res.meter_summary.get("requests", 0))
+                    progress_cb(
+                        f"[trial] {arm.name:10s} {task.task_id:24s} -> {status:8s} "
+                        f"reqs={reqs:3d} cost=${cost:.4f} wall={res.wall_secs:.1f}s"
+                    )
+
+        # Deterministic sort order matching (task_id, arm order).
+        arm_order = {arm.name: idx for idx, arm in enumerate(arms)}
+        task_order = {task.task_id: idx for idx, task in enumerate(tasks)}
+        results.sort(key=lambda r: (task_order.get(r.task_id, 0), arm_order.get(r.arm, 0)))
+        return results
+    finally:
+        registry.cleanup_all()
+        if in_main_thread:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        atexit.unregister(registry.cleanup_all)

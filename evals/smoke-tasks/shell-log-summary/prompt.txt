@@ -1,0 +1,8 @@
+Fix `/workspace/summarize.sh` so running `sh /workspace/summarize.sh <logfile>` parses whitespace-separated `LEVEL STATUS PATH` log lines and prints exactly three lines:
+```
+total=<total line count>
+errors=<count of lines where LEVEL == ERROR OR STATUS >= 500>
+top_path=<most frequent PATH; break ties lexicographically smallest>
+```
+
+Test it on `/workspace/sample.log` and ensure it works on any input log file with POSIX `/bin/sh` + `awk`.
