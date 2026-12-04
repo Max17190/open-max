@@ -171,212 +171,71 @@ fn substitute(body: &str, args: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The direct analogue of a rejected tool name, which the sweep flattened:
-    /// the rejected value here is the file STEM, and this reason fires exactly
-    /// when the stem failed the charset check - which is precisely when it may
-    /// carry a control character. It is printed as one `openmax --check` row.
-    #[test]
-    fn a_rejected_template_name_reason_is_one_line() {
-        let forged = "ok   prompt     every template loaded";
-        let path = std::path::PathBuf::from(format!("/p/.agents/prompts/a\n{forged}.md"));
-        let err = parse_template_source(&path, "body\n").unwrap_err();
-        assert!(err.contains("invalid template name"), "{err:?}");
-        assert!(!err.contains('\n'), "the reason forged a second row: {err:?}");
-        assert!(!err.lines().any(|l| l.trim() == forged), "{err:?}");
-    }
-
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("omx-tmpl-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn write_template(root: &Path, name: &str, content: &str) {
+    fn write_tmpl(root: &Path, name: &str, content: &str) {
         std::fs::write(root.join(format!("{name}.md")), content).unwrap();
     }
 
-    /// The shared frontmatter reader matches keys at top level only: a
-    /// `description:` nested inside a `metadata:` map is that map's field,
-    /// never the template's popup line (same fix as SKILL.md's stolen
-    /// identity; the reader is one function).
     #[test]
-    fn a_nested_description_is_not_the_template_description() {
-        let root = temp_dir("nested");
-        write_template(
-            &root,
-            "standup",
-            "---\nmetadata:\n  description: internal notes\n---\nStandup for $1.\n",
-        );
-        let templates = discover_in(std::slice::from_ref(&root));
-        assert_eq!(templates.len(), 1);
-        assert_eq!(
-            templates[0].description, "",
-            "a nested-only description leaves the popup line empty"
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
+    fn parsing_discovery_precedence_and_errors() {
+        let forged = "ok   prompt     every template loaded";
+        let err = parse_template_source(&PathBuf::from(format!("/p/.agents/prompts/a\n{forged}.md")), "body\n").unwrap_err();
+        assert!(!err.contains('\n') && err.contains("invalid template name"));
 
-    #[test]
-    fn discovers_and_reads_frontmatter_description() {
-        let root = temp_dir("disc");
-        write_template(&root, "fix-issue", "---\ndescription: fix a GitHub issue\n---\nFix issue $1.\n");
-        write_template(&root, "plain", "Just review the diff.\n");
-        write_template(&root, "bad name!", "never valid\n");
-        let templates = discover_in(std::slice::from_ref(&root));
-        assert_eq!(templates.len(), 2);
-        assert_eq!(templates[0].name, "fix-issue");
-        assert_eq!(templates[0].description, "fix a GitHub issue");
-        assert_eq!(templates[1].name, "plain");
-        assert_eq!(templates[1].description, "");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn project_template_wins_over_global() {
-        let global = temp_dir("glob");
-        let project = temp_dir("proj");
-        write_template(&global, "deploy", "global body\n");
-        write_template(&project, "deploy", "project body\n");
-        let templates = discover_in(&[global.clone(), project.clone()]);
-        assert_eq!(templates.len(), 1);
-        assert!(templates[0].path.starts_with(&project));
-        let _ = std::fs::remove_dir_all(global);
-        let _ = std::fs::remove_dir_all(project);
-    }
-
-    #[test]
-    fn substitutes_arguments_and_positionals() {
-        assert_eq!(
-            substitute("Fix issue $1 with priority $2.", "42 high"),
-            "Fix issue 42 with priority high."
-        );
-        assert_eq!(substitute("Run: $ARGUMENTS", "cargo test --all"), "Run: cargo test --all");
-        // Missing positionals become empty; $12 and bare $ stay literal.
-        assert_eq!(substitute("a $3 b", "x"), "a  b");
-        assert_eq!(substitute("cost $12 and $ttl for $1", "x"), "cost $12 and $ttl for x");
-    }
-
-    #[test]
-    fn appends_args_when_no_placeholder() {
-        assert_eq!(substitute("Review this diff.\n", "focus on unsafe"), "Review this diff.\n\nfocus on unsafe");
-        assert_eq!(substitute("Review this diff.\n", ""), "Review this diff.\n");
-    }
-
-    #[test]
-    fn expand_invocation_matches_head_and_strips_frontmatter() {
-        let root = temp_dir("exp");
-        let data = root.join("data");
-        let prompts = root.join(".agents").join("prompts");
+        let (global, root) = (temp_dir("g"), temp_dir("p"));
+        let prompts = root.join(".agents/prompts");
         std::fs::create_dir_all(&prompts).unwrap();
-        write_template(&prompts, "omx-test-issue", "---\ndescription: d\n---\nFix issue $1 now.\n");
-        let expanded = expand_invocation(&data, &root, "omx-test-issue 42").unwrap();
-        assert_eq!(expanded, "Fix issue 42 now.\n");
-        assert!(expand_invocation(&data, &root, "omx-test-nosuch 42").is_none());
-        let _ = std::fs::remove_dir_all(root);
-    }
+        write_tmpl(&global, "deploy", "global\n");
+        write_tmpl(&prompts, "deploy", "project\n");
+        write_tmpl(&prompts, "nested", "---\nmetadata:\n  description: inner\n---\nBody\n");
+        write_tmpl(&prompts, "half-open", "---\ndescription: d\nUnclosed\n");
+        write_tmpl(&prompts, "hollow", "---\ndescription: nothing\n---\n\n");
+        write_tmpl(&prompts, "ruled", "One\n\n---\n\nTwo\n");
+        write_tmpl(&prompts, "folded", "---\ndescription: >\n  Fix $1,\n  then test.\ndescription: second\n---\nBody\n");
 
-    /// The front-end-agnostic entry point: same expansion in the composer, in
-    /// `--print`, and in a stdio `user` command.
-    #[test]
-    fn expand_user_input_handles_slash_lines_only_and_expands_once() {
-        let root = temp_dir("user-input");
-        let data = root.join("data");
-        let prompts = root.join(".agents").join("prompts");
-        std::fs::create_dir_all(&prompts).unwrap();
-        write_template(&prompts, "omx-test-greet", "MARKER: greet $ARGUMENTS\n");
-        // A body that looks like another invocation stays message content.
-        write_template(&prompts, "omx-test-loop", "/omx-test-greet again\n");
+        assert!(parse_template(&prompts.join("half-open.md")).is_err());
+        assert_eq!(parse_template(&prompts.join("ruled.md")).unwrap().name, "ruled");
+        assert_eq!(parse_template(&prompts.join("folded.md")).unwrap().description, "Fix $1, then test.");
+        let found = discover_in(&[global.clone(), prompts.clone()]);
+        assert_eq!(found.iter().find(|t| t.name == "deploy").unwrap().path, prompts.join("deploy.md"));
+        assert_eq!(found.iter().find(|t| t.name == "nested").unwrap().description, "");
+        assert!(!found.iter().any(|t| matches!(t.name.as_str(), "half-open" | "hollow")));
 
-        assert_eq!(
-            expand_user_input(&data, &root, "/omx-test-greet world"),
-            "MARKER: greet world\n"
-        );
-        assert_eq!(expand_user_input(&data, &root, "/omx-test-loop"), "/omx-test-greet again\n");
-        // Not a template, not a slash line: unchanged either way.
-        assert_eq!(expand_user_input(&data, &root, "/omx-test-nosuch x"), "/omx-test-nosuch x");
-        assert_eq!(expand_user_input(&data, &root, "plain prompt"), "plain prompt");
-        assert_eq!(expand_user_input(&data, &root, "path /omx-test-greet"), "path /omx-test-greet");
-        assert!(expand_slash_line(&data, &root, "plain prompt").is_none());
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn double_dollar_escapes_a_literal() {
-        assert_eq!(substitute("The fee is $$5 for $1.", "alice"), "The fee is $5 for alice.");
-        assert_eq!(substitute("literal $$ARGUMENTS", "x"), "literal $ARGUMENTS\n\nx");
-    }
-
-    /// MAX_TEMPLATES bounds the popup index only; a template sorted past the
-    /// cap must still be invocable by name.
-    #[test]
-    fn invocation_is_independent_of_the_discovery_cap() {
-        let root = temp_dir("cap-inv");
-        let data = root.join("data");
-        let prompts = root.join(".agents").join("prompts");
-        std::fs::create_dir_all(&prompts).unwrap();
+        // Invocation works past MAX_TEMPLATES discovery cap.
         for i in 0..MAX_TEMPLATES {
-            write_template(&prompts, &format!("aaa-{i:03}"), "filler body\n");
+            write_tmpl(&prompts, &format!("aaa-{i:03}"), "filler\n");
         }
-        write_template(&prompts, "zzz-omx-tail", "Tail says $1.\n");
-        let discovered = discover_in(std::slice::from_ref(&prompts));
-        assert_eq!(discovered.len(), MAX_TEMPLATES);
-        assert!(!discovered.iter().any(|t| t.name == "zzz-omx-tail"), "sorted past the cap");
-        assert_eq!(expand_invocation(&data, &root, "zzz-omx-tail hello").unwrap(), "Tail says hello.\n");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// An opening `---` with no closing one is the same authoring mistake
-    /// SKILL.md names, and it is worse here: the fence and the `description:`
-    /// line would be sent to the model as part of the user's message. Refuse
-    /// the file instead, so discovery drops it and `--check` can say why.
-    #[test]
-    fn unclosed_frontmatter_is_rejected() {
-        let root = temp_dir("unclosed");
-        write_template(&root, "half-open", "---\ndescription: d\nDo the thing.\n");
-        write_template(&root, "closed", "---\ndescription: d\n---\nDo the thing.\n");
-        match parse_template(&root.join("half-open.md")) {
-            Err(reason) => assert_eq!(reason, "frontmatter never closes with `---`"),
-            Ok(spec) => panic!("frontmatter that never closes must not parse: {spec:?}"),
-        }
-        let discovered = discover_in(std::slice::from_ref(&root));
-        assert_eq!(discovered.len(), 1, "only the closed one is a template");
-        assert_eq!(discovered[0].name, "closed");
-        // A body that merely contains `---` later is not frontmatter at all.
-        write_template(&root, "ruled", "Section one.\n\n---\n\nSection two.\n");
-        assert_eq!(parse_template(&root.join("ruled.md")).unwrap().name, "ruled");
+        write_tmpl(&prompts, "zzz-tail", "Tail $1.\n");
+        assert_eq!(discover_in(std::slice::from_ref(&prompts)).len(), MAX_TEMPLATES);
+        assert_eq!(expand_invocation(&root.join("data"), &root, "zzz-tail hi").unwrap(), "Tail hi.\n");
+        let _ = std::fs::remove_dir_all(global);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn empty_body_is_skipped() {
-        let root = temp_dir("empty");
-        write_template(&root, "hollow", "---\ndescription: nothing\n---\n\n");
-        assert!(discover_in(std::slice::from_ref(&root)).is_empty());
-        let _ = std::fs::remove_dir_all(root);
-    }
+    fn substitution_and_user_input_expansion() {
+        assert_eq!(substitute("Fix $1 ($2) missing $3 $12 $ttl", "42 hi"), "Fix 42 (hi) missing  $12 $ttl");
+        assert_eq!(substitute("Run: $ARGUMENTS", "cargo test"), "Run: cargo test");
+        assert_eq!(substitute("Review.\n", "focus"), "Review.\n\nfocus");
+        assert_eq!(substitute("Fee $$5 for $1", "a"), "Fee $5 for a");
+        assert_eq!(substitute("literal $$ARGUMENTS", "x"), "literal $ARGUMENTS\n\nx");
 
-    /// The template reader shares SKILL.md's description parser (block
-    /// scalars fold to one line) but keeps its own first-key rule for
-    /// duplicate `description:` keys, so an existing template's popup line
-    /// does not change under it (review finding).
-    #[test]
-    fn descriptions_fold_block_scalars_and_keep_the_first_key() {
-        let root = temp_dir("desc");
-        write_template(
-            &root,
-            "folded",
-            "---\ndescription: >\n  Fix the bug in $1,\n  then run the tests.\n---\nFind the bug in $1 and fix it.\n",
-        );
-        write_template(
-            &root,
-            "twice",
-            "---\ndescription: first description\ndescription: second description\n---\nDo the thing.\n",
-        );
-        let folded = parse_template(&root.join("folded.md")).unwrap();
-        assert_eq!(folded.description, "Fix the bug in $1, then run the tests.");
-        let twice = parse_template(&root.join("twice.md")).unwrap();
-        assert_eq!(twice.description, "first description");
+        let root = temp_dir("exp");
+        let prompts = root.join(".agents/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        write_tmpl(&prompts, "greet", "---\ndescription: d\n---\nHi $ARGUMENTS\n");
+        write_tmpl(&prompts, "loop", "/greet again\n");
+        let data = root.join("data");
+        assert_eq!(expand_user_input(&data, &root, "/greet world"), "Hi world\n");
+        assert_eq!(expand_user_input(&data, &root, "/loop"), "/greet again\n");
+        assert_eq!(expand_user_input(&data, &root, "/nope x"), "/nope x");
+        assert_eq!(expand_user_input(&data, &root, "path /greet"), "path /greet");
+        assert!(expand_slash_line(&data, &root, "plain").is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

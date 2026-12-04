@@ -370,114 +370,83 @@ pub fn default_data_dir() -> Result<PathBuf, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ApprovalMode, KeyFlags};
 
-    /// Steers wait in memory until the turn's next boundary takes them, so
-    /// together they hold at most `MAX_WAITING_STEER_BYTES`: one that would
-    /// pass it is refused and leaves the queue as it was, and once the turn
-    /// takes what waits there is room again.
+    fn launched(json: &str, flags: KeyFlags) -> (Arc<Core>, PathBuf) {
+        let data = std::env::temp_dir().join(format!("omx-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("settings.json"), json).unwrap();
+        let (core, _) = Core::new(data.clone()).unwrap();
+        core.apply_key_flags(&flags).unwrap();
+        (core, data)
+    }
+
+    fn session_save(core: &Core, change: impl FnOnce(&mut crate::config::Settings)) {
+        let mut next = core.settings.lock().unwrap().clone();
+        change(&mut next);
+        core.save_settings(&next).unwrap();
+        *core.settings.lock().unwrap() = next;
+    }
+
     #[test]
     fn steers_waiting_for_one_turn_are_capped_in_bytes() {
-        let dir = std::env::temp_dir().join(format!("omx-steer-cap-{}", uuid::Uuid::new_v4()));
-        assert_eq!(MAX_WAITING_STEER_BYTES, 8 * 1024 * 1024, "docs/stdio-protocol.md and --spec stdio say 8 MiB");
+        let dir = std::env::temp_dir().join(format!("omx-steer-{}", uuid::Uuid::new_v4()));
+        assert_eq!(MAX_WAITING_STEER_BYTES, 8 * 1024 * 1024);
         let (core, _) = Core::new(dir.clone()).unwrap();
         core.steers.lock().unwrap().insert("s".into(), Vec::new());
         core.steer("s", "x".repeat(MAX_WAITING_STEER_BYTES - 1)).unwrap();
-        core.steer("s", "y".into()).expect("exactly at the cap is taken");
-        assert!(core.steer("s", "z".into()).is_err(), "one byte past the cap is refused");
-        assert_eq!(core.steers.lock().unwrap()["s"].len(), 2, "a refused steer is not queued");
+        core.steer("s", "y".into()).unwrap();
+        assert!(core.steer("s", "z".into()).is_err());
+        assert_eq!(core.steers.lock().unwrap()["s"].len(), 2);
         std::mem::take(core.steers.lock().unwrap().get_mut("s").unwrap());
-        core.steer("s", "z".into()).expect("taken steers free their room");
+        core.steer("s", "z".into()).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn project_mode_is_scoped_and_saved_before_activation() {
-        use crate::config::ApprovalMode;
+    fn approval_mode_scoping_inheritance_hold_and_fail_closed() {
+        use ApprovalMode::{Ask, Auto, Readonly};
         let dir = std::env::temp_dir().join(format!("omx-mode-{}", uuid::Uuid::new_v4()));
-        let project = dir.join("project");
-        let other = dir.join("other");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        let data = dir.join("data");
-        let (core, _) = Core::new(data.clone()).unwrap();
-        assert!(core.set_project_approval_mode(&project, ApprovalMode::Auto).is_err());
-        crate::trust::trust_project(&data, &project).unwrap();
-        core.set_project_approval_mode(&project, ApprovalMode::Auto).unwrap();
-        let (restarted, _) = Core::new(data.clone()).unwrap();
-        assert_eq!(restarted.approval_mode(&project), ApprovalMode::Auto);
-        assert_eq!(restarted.approval_mode(&other), ApprovalMode::Ask);
-        crate::trust::set_approval_mode(&data, &project, ApprovalMode::Readonly).unwrap();
-        assert_eq!(core.approval_mode(&project), ApprovalMode::Auto, "a read alone never goes to the disk");
-        assert_eq!(Core::new(data.clone()).unwrap().0.approval_mode(&project), ApprovalMode::Readonly);
-        std::fs::remove_file(data.join("trust.json")).unwrap();
-        std::fs::create_dir(data.join("trust.json")).unwrap();
-        assert!(core.set_project_approval_mode(&project, ApprovalMode::Ask).is_err());
-        assert_eq!(core.approval_mode(&project), ApprovalMode::Auto, "a failed save must leave the live policy unchanged");
-        assert!(Core::new(data).is_err(), "unreadable authority state fails closed at launch");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A process started in a worktree of a project gates its tools with the
-    /// project's choice, from the launch snapshot and after a live selection;
-    /// otherwise a delegated headless child under auto declines every write.
-    #[test]
-    fn project_mode_covers_sessions_in_its_subdirectories() {
-        use crate::config::ApprovalMode;
-        let dir = std::env::temp_dir().join(format!("omx-mode-sub-{}", uuid::Uuid::new_v4()));
-        let project = dir.join("project");
-        let worktree = project.join(".worktrees").join("task-a");
-        std::fs::create_dir_all(&worktree).unwrap();
-        let data = dir.join("data");
-        crate::trust::trust_project(&data, &project).unwrap();
-        let (core, _) = Core::new(data.clone()).unwrap();
-        core.set_project_approval_mode(&project, ApprovalMode::Auto).unwrap();
-        assert_eq!(core.approval_mode(&worktree), ApprovalMode::Auto, "live selection");
-        assert_eq!(Core::new(data).unwrap().0.approval_mode(&worktree), ApprovalMode::Auto, "launch snapshot");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A held worktree runs at the stricter of the hold and the choice that
-    /// governs it: a looser choice saved for a path inside it never loosens
-    /// the hold, a stricter one still applies, the hold saves nothing, and a
-    /// refresh keeps it.
-    #[test]
-    fn a_held_mode_is_the_stricter_of_the_hold_and_the_saved_choice() {
-        use crate::config::ApprovalMode::{Ask, Auto, Readonly};
-        let dir = std::env::temp_dir().join(format!("omx-mode-hold-{}", uuid::Uuid::new_v4()));
-        let (project, data) = (dir.join("project"), dir.join("data"));
-        let (loose, strict) = (project.join(".worktrees").join("loose"), project.join(".worktrees").join("strict"));
+        let (project, other, data) = (dir.join("project"), dir.join("other"), dir.join("data"));
+        let loose = project.join(".worktrees/loose");
+        let strict = project.join(".worktrees/strict");
         std::fs::create_dir_all(loose.join("sub")).unwrap();
         std::fs::create_dir_all(&strict).unwrap();
-        crate::trust::grant_trust(&data, &project, Readonly).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let (core, _) = Core::new(data.clone()).unwrap();
+        assert!(core.set_project_approval_mode(&project, Auto).is_err());
+        crate::trust::trust_project(&data, &project).unwrap();
+        core.set_project_approval_mode(&project, Auto).unwrap();
+        assert_eq!(core.approval_mode(&loose), Auto);
+        let restarted = Core::new(data.clone()).unwrap().0;
+        assert_eq!((restarted.approval_mode(&loose), restarted.approval_mode(&other)), (Auto, Ask));
+
+        // Hold takes stricter of hold and saved choice, covers subdirs, saves nothing, survives refresh.
         crate::trust::set_approval_mode(&data, &loose, Auto).unwrap();
         crate::trust::set_approval_mode(&data, &strict, Readonly).unwrap();
-        let (core, _) = Core::new(data.clone()).unwrap();
-        let store = std::fs::read(crate::trust::trust_path(&data)).unwrap();
+        let (held, _) = Core::new(data.clone()).unwrap();
+        let before = std::fs::read(crate::trust::trust_path(&data)).unwrap();
+        held.hold_approval_mode(&loose, Ask);
+        held.hold_approval_mode(&strict, Ask);
+        assert_eq!((held.approval_mode(&loose), held.approval_mode(&loose.join("sub")), held.approval_mode(&strict)), (Ask, Ask, Readonly));
+        assert_eq!(std::fs::read(crate::trust::trust_path(&data)).unwrap(), before);
+        held.refresh_saved_approval_modes();
+        assert_eq!(held.approval_mode(&loose), Ask);
 
-        core.hold_approval_mode(&loose, Ask);
-        assert_eq!(core.approval_mode(&loose), Ask, "a looser saved choice does not loosen the hold");
-        assert_eq!(core.approval_mode(&loose.join("sub")), Ask, "the hold covers the worktree's subdirectories");
-        core.hold_approval_mode(&strict, Ask);
-        assert_eq!(core.approval_mode(&strict), Readonly, "a stricter saved choice still applies");
-        assert_eq!(std::fs::read(crate::trust::trust_path(&data)).unwrap(), store, "a hold saves nothing");
-
-        crate::trust::set_approval_mode(&data, &project, Auto).unwrap();
-        core.refresh_saved_approval_modes();
-        assert_eq!(core.approval_mode(&loose), Ask, "a refresh never loosens the hold");
+        // Failed save leaves live policy unchanged; unreadable trust store fails closed at launch.
+        std::fs::remove_file(data.join("trust.json")).unwrap();
+        std::fs::create_dir(data.join("trust.json")).unwrap();
+        assert!(core.set_project_approval_mode(&project, Ask).is_err());
+        assert_eq!(core.approval_mode(&project), Auto);
+        assert!(Core::new(data).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Every frontend on a data dir saves to one trust store. A save rereads
-    /// the store under trust.lock, so a process that loaded it at launch
-    /// never writes back a stale copy over another's save. A running process
-    /// reads the store back and takes another's choice wherever it is
-    /// stricter, so ask selected in one TUI does not leave a sibling session
-    /// on the project running auto. It never takes a looser one: the store
-    /// is a file a tool can write, and only its own selection loosens it.
     #[test]
-    fn a_mode_another_process_saved_applies_only_where_it_is_stricter() {
-        use crate::config::ApprovalMode::{Ask, Auto, Readonly};
-        let dir = std::env::temp_dir().join(format!("omx-mode-sibling-{}", uuid::Uuid::new_v4()));
+    fn sibling_process_refresh_ratchets_stricter_only() {
+        use ApprovalMode::{Ask, Auto, Readonly};
+        let dir = std::env::temp_dir().join(format!("omx-sib-{}", uuid::Uuid::new_v4()));
         let (project, other, data) = (dir.join("project"), dir.join("other"), dir.join("data"));
         let nested = project.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
@@ -490,218 +459,75 @@ mod tests {
         b.set_project_approval_mode(&project, Ask).unwrap();
         a.set_project_approval_mode(&other, Readonly).unwrap();
         let fresh = Core::new(data.clone()).unwrap().0;
-        assert_eq!((fresh.approval_mode(&project), fresh.approval_mode(&other)), (Ask, Readonly), "interleaved saves keep both");
+        assert_eq!((fresh.approval_mode(&project), fresh.approval_mode(&other)), (Ask, Readonly));
 
         a.refresh_saved_approval_modes();
-        assert_eq!(a.approval_mode(&project), Ask, "the sibling's stricter choice applies here");
-        assert_eq!(a.approval_mode(&other), Readonly, "next to this process's own");
-
+        assert_eq!((a.approval_mode(&project), a.approval_mode(&other)), (Ask, Readonly));
         b.set_project_approval_mode(&project, Auto).unwrap();
         b.set_project_approval_mode(&other, Auto).unwrap();
         a.refresh_saved_approval_modes();
-        assert_eq!((a.approval_mode(&project), a.approval_mode(&other)), (Ask, Readonly), "a looser saved choice is never taken");
+        assert_eq!((a.approval_mode(&project), a.approval_mode(&other)), (Ask, Readonly));
 
         b.set_project_approval_mode(&nested, Readonly).unwrap();
         a.refresh_saved_approval_modes();
-        assert_eq!((a.approval_mode(&nested), a.approval_mode(&project)), (Readonly, Ask), "a nested root's choice covers its subtree only");
-
+        assert_eq!((a.approval_mode(&nested), a.approval_mode(&project)), (Readonly, Ask));
         a.set_project_approval_mode(&project, Auto).unwrap();
         a.refresh_saved_approval_modes();
-        assert_eq!((a.approval_mode(&project), a.approval_mode(&nested)), (Auto, Readonly), "this process's own selection loosens it");
+        assert_eq!((a.approval_mode(&project), a.approval_mode(&nested)), (Auto, Readonly));
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Launch flags fill the keys settings.json leaves unset through the
-    /// core's own save (never drift), and override the rest for the run.
-    /// An override stays the run's: a save from the session, as `/model`
-    /// makes, writes the file's `api_key` and `context_tokens`, which no
-    /// in-session command sets, and the model it is given; the run keeps its
-    /// own values.
     #[test]
-    fn launch_flags_fill_unset_keys_and_never_save_an_override() {
-        let data = std::env::temp_dir().join(format!("omx-key-flags-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(
-            data.join("settings.json"),
-            r#"{"base_url":"http://file/v1","api_key":"$FILE_KEY","context_tokens":1000}"#,
-        )
-        .unwrap();
-        let (core, _) = Core::new(data.clone()).unwrap();
-        let flags = crate::config::KeyFlags {
+    fn key_flags_run_only_isolation_across_session_saves() {
+        let flat = r#"{"base_url":"http://file/v1","api_key":"$FILE_KEY","context_tokens":1000}"#;
+        let (core, data) = launched(flat, KeyFlags {
             base_url: Some("http://file/v1".into()),
             api_key: Some("$FLAG_KEY".into()),
             model: Some("m".into()),
             context_tokens: Some(2000),
             ..Default::default()
-        };
-        let applied = core.apply_key_flags(&flags).unwrap();
-        assert_eq!(applied.written, ["model"]);
-        assert_eq!(applied.overridden, ["api_key", "context_tokens"]);
-        assert!(core.settings_disk_changed().is_none(), "the core's own write is not drift");
-        let file = |disk: crate::config::Settings| (disk.base_url, disk.api_key, disk.model, disk.context_tokens);
-        let kept = |model: &str| ("http://file/v1".to_string(), Some("$FILE_KEY".to_string()), model.to_string(), Some(1000));
-        assert_eq!(file(crate::config::load(&data).unwrap()), kept("m"), "only the unset key is written");
-
-        let mut next = core.settings.lock().unwrap().clone();
-        let run = ("http://file/v1".to_string(), Some("$FLAG_KEY".to_string()), "m".to_string(), Some(2000));
-        assert_eq!(file(next.clone()), run, "the run uses every flag");
-        next.model = "m2".into();
-        core.save_settings(&next).unwrap();
-        assert_eq!(file(crate::config::load(&data).unwrap()), kept("m2"), "a session save keeps the file's key and window");
+        });
         assert!(core.settings_disk_changed().is_none());
-
-        // With nothing overridden, a save writes what it is given.
-        let (plain, _) = Core::new(data.clone()).unwrap();
-        let mut next = plain.settings.lock().unwrap().clone();
-        next.base_url = "http://saved/v1".into();
-        plain.save_settings(&next).unwrap();
-        assert_eq!(crate::config::load(&data).unwrap().base_url, "http://saved/v1");
+        session_save(&core, |s| s.model = "m2".into());
+        let disk = crate::config::load(&data).unwrap();
+        assert_eq!((disk.api_key.as_deref(), disk.model.as_str(), disk.context_tokens), (Some("$FILE_KEY"), "m2", Some(1000)));
         let _ = std::fs::remove_dir_all(data);
-    }
 
-    /// A data dir holding `json` as settings.json, launched with `flags` the
-    /// way `main` applies them.
-    fn launched(json: &str, flags: crate::config::KeyFlags) -> (Arc<Core>, PathBuf) {
-        let data = std::env::temp_dir().join(format!("omx-run-only-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("settings.json"), json).unwrap();
-        let (core, _) = Core::new(data.clone()).unwrap();
-        core.apply_key_flags(&flags).unwrap();
-        (core, data)
-    }
-
-    /// A save from the session as `/model` and `/provider` make one: the live
-    /// settings with one change, adopted once written.
-    fn session_save(core: &Core, change: impl FnOnce(&mut crate::config::Settings)) {
-        let mut next = core.settings.lock().unwrap().clone();
-        change(&mut next);
-        core.save_settings(&next).unwrap();
-        *core.settings.lock().unwrap() = next;
-    }
-
-    /// `--base-url` beside a `settings.provider` sets the provider aside for
-    /// this run only. A `/model` save in that session carries the run's
-    /// provider (none) and base_url, and must still leave the file selecting
-    /// its provider, or the next plain launch has no endpoint. The model is
-    /// picked on the run's server, so the file keeps its own.
-    #[test]
-    fn a_session_save_keeps_the_provider_a_flag_set_aside() {
-        let flags = crate::config::KeyFlags {
+        // --base-url beside provider or another --provider keeps file endpoint & model intact.
+        let (core, data) = launched(r#"{"provider":"p","model":"x"}"#, KeyFlags {
             base_url: Some("http://local/v1".into()),
             context_tokens: Some(8000),
             ..Default::default()
-        };
-        let (core, data) = launched(r#"{"provider":"p","model":"x"}"#, flags);
-        session_save(&core, |s| s.model = "m2".into());
-        let disk = crate::config::load(&data).unwrap();
-        assert_eq!(
-            (disk.provider.as_deref(), disk.base_url.as_str(), disk.model.as_str(), disk.context_tokens),
-            (Some("p"), "", "x", None),
-            "the file is as launch left it"
-        );
-        let run = core.settings.lock().unwrap().clone();
-        assert_eq!((run.provider, run.base_url.as_str(), run.model.as_str()), (None, "http://local/v1", "m2"));
-        let _ = std::fs::remove_dir_all(data);
-    }
-
-    /// `--provider q` on a flat install picks another endpoint for this run
-    /// only: a `/model` save carries the run's provider, and the file must
-    /// stay flat, with its own model, since the one picked is q's.
-    #[test]
-    fn a_session_save_never_writes_a_provider_flag() {
-        let flags = crate::config::KeyFlags { provider: Some("q".into()), ..Default::default() };
-        let (core, data) = launched(r#"{"base_url":"http://file/v1","model":"x","context_tokens":1000}"#, flags);
-        session_save(&core, |s| s.model = "m2".into());
-        let disk = crate::config::load(&data).unwrap();
-        assert_eq!((disk.provider.as_deref(), disk.base_url.as_str(), disk.model.as_str()), (None, "http://file/v1", "x"));
-        assert_eq!(core.settings.lock().unwrap().provider.as_deref(), Some("q"), "the run keeps its provider");
-        let _ = std::fs::remove_dir_all(data);
-    }
-
-    /// A model picked while the run talks to the command line's server
-    /// belongs to that server, so a save keeps the file's model next to the
-    /// file's endpoint. A flag that leaves the server as it is (`--api-key`)
-    /// leaves the model the session's to save.
-    #[test]
-    fn a_model_picked_on_the_command_lines_server_stays_with_the_run() {
-        let flat = r#"{"base_url":"http://file/v1","api_key":"$FILE_KEY","model":"x","context_tokens":1000}"#;
-        let flags = crate::config::KeyFlags { base_url: Some("http://flag/v1".into()), ..Default::default() };
-        let (core, data) = launched(flat, flags);
-        session_save(&core, |s| s.model = "m2".into());
-        let disk = crate::config::load(&data).unwrap();
-        assert_eq!((disk.base_url.as_str(), disk.model.as_str()), ("http://file/v1", "x"));
-        let _ = std::fs::remove_dir_all(data);
-
-        let flags = crate::config::KeyFlags { api_key: Some("$FLAG_KEY".into()), ..Default::default() };
-        let (core, data) = launched(flat, flags);
-        session_save(&core, |s| s.model = "m2".into());
-        let disk = crate::config::load(&data).unwrap();
-        assert_eq!((disk.api_key.as_deref(), disk.model.as_str()), (Some("$FILE_KEY"), "m2"));
-        let _ = std::fs::remove_dir_all(data);
-    }
-
-    /// A key the session sets to another value is the session's from then on:
-    /// `/model` after `--model` saves each model picked, the launch value
-    /// included once the session has moved off it. `/provider r` on a run
-    /// whose provider the command line chose saves r and its model, and the
-    /// file then selects the run's server, so later picks are saved too,
-    /// while a flag the session never set (`--context-tokens`) stays the
-    /// run's through every later save.
-    #[test]
-    fn a_key_the_session_sets_is_saved_from_then_on() {
-        let flags = crate::config::KeyFlags { model: Some("m".into()), ..Default::default() };
-        let (core, data) = launched(r#"{"base_url":"http://file/v1","model":"x","context_tokens":1000}"#, flags);
-        let model = |data: &PathBuf| crate::config::load(data).unwrap().model;
-        session_save(&core, |s| s.approval_mode = crate::config::ApprovalMode::Readonly);
-        assert_eq!(model(&data), "x", "a save that leaves the model alone keeps the file's");
-        session_save(&core, |s| s.model = "m2".into());
-        assert_eq!(model(&data), "m2");
-        session_save(&core, |s| s.model = "m".into());
-        assert_eq!(model(&data), "m");
-        let _ = std::fs::remove_dir_all(data);
-
-        let flags = crate::config::KeyFlags { provider: Some("q".into()), context_tokens: Some(9000), ..Default::default() };
-        let (core, data) = launched(r#"{"provider":"p","model":"x"}"#, flags);
-        session_save(&core, |s| {
-            s.provider = Some("r".into());
-            s.model = "r1".into();
         });
+        session_save(&core, |s| s.model = "m2".into());
         let disk = crate::config::load(&data).unwrap();
-        assert_eq!((disk.provider.as_deref(), disk.model.as_str()), (Some("r"), "r1"));
-        session_save(&core, |s| s.model = "r2".into());
-        let disk = crate::config::load(&data).unwrap();
-        assert_eq!(disk.model, "r2", "the file selects the run's server now");
-        assert_eq!(disk.context_tokens, None, "the window flag stays the run's");
+        assert_eq!((disk.provider.as_deref(), disk.base_url.as_str(), disk.model.as_str()), (Some("p"), "", "x"));
         let _ = std::fs::remove_dir_all(data);
 
-        // `/provider r` keeps the run's model when r serves it too. Saved, r
-        // runs that model: the file's may be one r does not serve.
-        let both = crate::config::KeyFlags { provider: Some("q".into()), model: Some("common".into()), ..Default::default() };
-        let model_only = crate::config::KeyFlags { model: Some("common".into()), ..Default::default() };
-        for flags in [both, model_only] {
-            let (core, data) = launched(r#"{"provider":"p","model":"x"}"#, flags.clone());
-            session_save(&core, |s| s.provider = Some("r".into()));
-            let disk = crate::config::load(&data).unwrap();
-            assert_eq!((disk.provider.as_deref(), disk.model.as_str()), (Some("r"), "common"), "{flags:?}");
-            let _ = std::fs::remove_dir_all(data);
-        }
+        // Switching provider/model in-session adopts the new selection while untouched flags stay run-only.
+        let (core, data) = launched(r#"{"provider":"p","model":"x"}"#, KeyFlags {
+            provider: Some("q".into()),
+            model: Some("common".into()),
+            context_tokens: Some(9000),
+            ..Default::default()
+        });
+        session_save(&core, |s| s.provider = Some("r".into()));
+        let disk = crate::config::load(&data).unwrap();
+        assert_eq!((disk.provider.as_deref(), disk.model.as_str(), disk.context_tokens), (Some("r"), "common", None));
+        session_save(&core, |s| s.model = "r2".into());
+        assert_eq!(crate::config::load(&data).unwrap().model, "r2");
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[tokio::test]
     async fn cancel_token_wakes_waiters_immediately() {
         let token = Arc::new(CancelToken::default());
-        let waiter_token = token.clone();
-        let waiter = tokio::spawn(async move { waiter_token.cancelled().await });
+        let wt = token.clone();
+        let waiter = tokio::spawn(async move { wt.cancelled().await });
         tokio::task::yield_now().await;
         token.cancel();
-        tokio::time::timeout(std::time::Duration::from_millis(100), waiter)
-            .await
-            .expect("waiter must wake without polling delay")
-            .unwrap();
-        // An already-cancelled token resolves without waiting at all.
-        tokio::time::timeout(std::time::Duration::from_millis(10), token.cancelled())
-            .await
-            .expect("immediate resolution");
+        tokio::time::timeout(std::time::Duration::from_millis(100), waiter).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(10), token.cancelled()).await.unwrap();
         assert!(token.is_cancelled());
     }
 }

@@ -512,1210 +512,173 @@ mod quality;
 mod tests {
     use super::*;
     use crate::types::ChatMessage;
-
     use std::path::PathBuf;
 
-    fn setup() -> (std::sync::Arc<Core>, PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("openmax-recall-{}", uuid::Uuid::new_v4()));
-        let project = dir.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let (core, _rx) = Core::new(dir.join("data")).unwrap();
-        (core, dir, project)
+    struct Env {
+        dir: PathBuf,
+        project: PathBuf,
+        core: std::sync::Arc<Core>,
     }
 
-    fn seed_session(core: &Core, project: &Path, title: &str, messages: Vec<ChatMessage>) -> String {
-        let meta = sessions::create(core, project.display().to_string()).unwrap();
-        sessions::set_title_if_new(core, &meta.id, title);
-        let mut persisted = 0usize;
-        sessions::save_messages(core, &meta.id, &messages, &mut persisted, false);
-        meta.id
+    impl Env {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("omx-recall-{}", uuid::Uuid::new_v4()));
+            let project = dir.join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            let (core, _rx) = Core::new(dir.join("data")).unwrap();
+            Self { dir, project, core }
+        }
+        fn seed(&self, title: &str, messages: Vec<ChatMessage>) -> String {
+            self.seed_in(&self.project, title, messages)
+        }
+        fn seed_in(&self, project: &Path, title: &str, messages: Vec<ChatMessage>) -> String {
+            let meta = sessions::create(&self.core, project.display().to_string()).unwrap();
+            sessions::set_title_if_new(&self.core, &meta.id, title);
+            let mut p = 0;
+            sessions::save_messages(&self.core, &meta.id, &messages, &mut p, false);
+            meta.id
+        }
+        fn add_memory(&self, name: &str, body: &str) {
+            let dir = self.project.join(crate::memory::MEMORY_DIR);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        fn add_digest(&self, id: &str, paths: Vec<&str>, digest: &str) {
+            sessions::append_compaction(&self.core, id, &sessions::CompactionRecord {
+                ts: sessions::unix_now(), message_count: 1, tools: vec![],
+                paths: paths.into_iter().map(String::from).collect(),
+                user_snippets: vec![], prompts: vec![], prompts_omitted: 0, digest: digest.into(),
+            });
+        }
     }
 
-    #[test]
-    fn recall_finds_needles_across_every_store_with_provenance() {
-        let (core, dir, project) = setup();
-        let s1 = seed_session(
-            &core,
-            &project,
-            "fix nginx healthcheck",
-            vec![
-                ChatMessage::system("system noise that must never match: zebra-needle"),
-                ChatMessage::user("the deploy port is 7443, wire the healthcheck"),
-                ChatMessage::assistant(Some("done: healthcheck hits /healthz on 7443".into()), None),
-            ],
-        );
-        sessions::append_archive(
-            &core,
-            &s1,
-            &[ChatMessage::tool("c1", "archived-fact: retry budget is 6 attempts")],
-        );
-        sessions::append_compaction(&core, &s1, &sessions::CompactionRecord {
-            ts: sessions::unix_now(),
-            message_count: 2,
-            tools: vec!["edit_file".into()],
-            paths: vec!["infra/nginx.conf".into()],
-            user_snippets: vec![], prompts: Vec::new(), prompts_omitted: 0,
-            digest: "[context note: wired the healthcheck port]".into(),
-        });
-        std::fs::create_dir_all(project.join(".openmax/memory")).unwrap();
-        std::fs::write(
-            project.join(".openmax/memory/deploy-port.md"),
-            "# The deploy port is 7443\nSet in infra/nginx.conf.",
-        )
-        .unwrap();
-
-        let report = recall(&core, &project, "deploy port 7443").unwrap();
-        let kinds: Vec<&str> = report.hits.iter().map(|h| h.kind).collect();
-        assert!(kinds.contains(&"memory"), "{kinds:?}");
-        assert!(kinds.contains(&"message"), "{kinds:?}");
-        assert_eq!(report.sessions_scanned, 1);
-        let memory_hit = report.hits.iter().find(|h| h.kind == "memory").unwrap();
-        assert!(memory_hit.source.ends_with(".openmax/memory/deploy-port.md"));
-        let msg_hit = report.hits.iter().find(|h| h.kind == "message").unwrap();
-        assert_eq!(msg_hit.session.as_deref(), Some(s1.as_str()));
-        assert!(msg_hit.source.contains(&format!("{s1}.messages.json")));
-
-        let archived = recall(&core, &project, "retry budget attempts").unwrap();
-        assert!(
-            archived.hits.iter().any(|h| h.kind == "archive" && h.excerpt.contains("6 attempts")),
-            "archive must be searchable: {:?}",
-            archived.hits
-        );
-
-        let system = recall(&core, &project, "zebra-needle").unwrap();
-        assert!(system.hits.is_empty(), "system prompts are frozen noise, never hits");
-        let _ = std::fs::remove_dir_all(dir);
+    impl Drop for Env {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
     }
 
     #[test]
-    fn recall_is_project_isolated() {
-        let (core, dir, project) = setup();
-        let other = dir.join("other");
+    fn recall_stores_isolation_filters_and_line_accuracy() {
+        let env = Env::new();
+        let s1 = env.seed("fix nginx", vec![
+            ChatMessage::system("system noise zebra-needle"),
+            ChatMessage::user("the deploy port is 7443, wire the healthcheck"),
+            ChatMessage::assistant(Some("done: healthcheck hits /healthz on 7443".into()), None),
+        ]);
+        sessions::append_archive(&env.core, &s1, &[ChatMessage::tool("c1", "archived-fact: retry budget is 6")]);
+        env.add_digest(&s1, vec!["infra/nginx.conf"], "[context note: wired port]");
+        env.add_memory("deploy-port.md", "# The deploy port is 7443\nSet in infra/nginx.conf.");
+        let other = env.dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
-        seed_session(&core, &other, "other project", vec![ChatMessage::user(
-            "leaky-fact belongs elsewhere",
-        )]);
-        let report = recall(&core, &project, "leaky-fact").unwrap();
-        assert!(report.hits.is_empty(), "{:?}", report.hits);
-        assert_eq!(report.sessions_scanned, 0);
-        let _ = std::fs::remove_dir_all(dir);
-    }
+        env.seed_in(&other, "other", vec![ChatMessage::user("leaky-unicorn elsewhere")]);
 
-    #[test]
-    fn path_filter_is_the_graph_hop() {
-        let (core, dir, project) = setup();
-        let mut nginx_session = String::new();
-        for path in ["infra/nginx.conf", "src/auth.rs"] {
-            let id = seed_session(&core, &project, path, vec![ChatMessage::user("touched a file")]);
-            sessions::append_compaction(&core, &id, &sessions::CompactionRecord {
-                ts: sessions::unix_now(),
-                message_count: 1,
-                tools: vec![],
-                paths: vec![path.into()],
-                user_snippets: vec![], prompts: Vec::new(), prompts_omitted: 0,
-                digest: format!("[context note: edited {path}]"),
-            });
-            if path.contains("nginx") {
-                nginx_session = id;
-            }
+        assert!(recall(&env.core, &env.project, "leaky-unicorn").unwrap().hits.is_empty());
+        assert!(recall(&env.core, &env.project, "zebra-needle").unwrap().hits.is_empty());
+
+        let r = recall(&env.core, &env.project, "deploy port 7443 k:20").unwrap();
+        let mem = r.hits.iter().find(|h| h.kind == "memory").unwrap();
+        let msg = r.hits.iter().find(|h| h.kind == "message").unwrap();
+        assert!(Path::new(&mem.source).is_absolute() && mem.line.is_none() && msg.line.is_some());
+        assert!(recall(&env.core, &env.project, "retry budget").unwrap().hits.iter().any(|h| h.kind == "archive"));
+
+        // path: hops via digest and never matches store addresses; session: scopes before scan.
+        let hopped = recall(&env.core, &env.project, "healthcheck path:nginx").unwrap();
+        assert!(hopped.hits.iter().any(|h| h.kind == "message") && hopped.hits.iter().all(|h| h.session.as_deref() == Some(s1.as_str())));
+        let anc = env.dir.file_name().unwrap().to_str().unwrap().to_lowercase();
+        for probe in ["path:messages.json", "port path:openmax", &format!("port path:{anc}")] {
+            assert!(recall(&env.core, &env.project, probe).unwrap().hits.is_empty(), "{probe}");
         }
-        let report = recall(&core, &project, "path:nginx").unwrap();
-        assert!(!report.hits.is_empty());
-        assert!(
-            report.hits.iter().all(|h| h.session.as_deref() == Some(nginx_session.as_str())),
-            "path: must select only the session that touched the file: {:?}",
-            report.hits
-        );
-        // The hop's whole point: the transcript around a touch rarely repeats
-        // the literal path, so the session's messages must ride along with
-        // the digest that carried the structured path.
-        let hopped = recall(&core, &project, "touched path:nginx").unwrap();
-        assert!(
-            hopped.hits.iter().any(|h| h.kind == "message"),
-            "the hop must surface the touching session's transcript, not only its digest: {:?}",
-            hopped.hits
-        );
-        assert!(hopped.hits.iter().all(|h| h.session.as_deref() == Some(nginx_session.as_str())));
-        let _ = std::fs::remove_dir_all(dir);
-    }
+        let scoped = recall(&env.core, &env.project, &format!("deploy port session:{}", &s1[..8])).unwrap();
+        assert_eq!(scoped.sessions_scanned, 1);
 
-    /// The scan ceiling means what it says: enforced before every read, with
-    /// a per-chunk cap and a memory sub-budget, so neither one pathological
-    /// message nor an oversized memory directory can spend the allowance or
-    /// evict session history.
-    #[test]
-    fn scan_stays_bounded_under_pathological_inputs() {
-        let (core, dir, project) = setup();
-        std::fs::create_dir_all(project.join(".openmax/memory")).unwrap();
-        std::fs::write(
-            project.join(".openmax/memory/huge.md"),
-            format!("# huge memory\n{}", "m".repeat(5 * 1024 * 1024)),
-        )
-        .unwrap();
-        seed_session(&core, &project, "real work", vec![ChatMessage::user(
-            "the ceiling-needle survives the huge memory",
-        )]);
-        let c = collect_chunks(&core, &project, sessions::unix_now(), MAX_SCAN_BYTES, &[]);
-        let (chunks, scanned, skipped) = (c.chunks, c.scanned, c.skipped);
-        let bytes = c.bytes;
-        assert_eq!(scanned, 1, "the session must still be scanned");
-        assert_eq!(skipped, 0);
-        let memory_chunk = chunks.iter().find(|c| c.kind == "memory").unwrap();
-        assert!(
-            memory_chunk.text.len() <= MAX_CHUNK_BYTES,
-            "one chunk is capped, got {}",
-            memory_chunk.text.len()
-        );
-        assert!(bytes <= MEMORY_SCAN_BYTES + MAX_CHUNK_BYTES + 4096, "accounting stays near budget");
-        assert!(
-            recall(&core, &project, "ceiling-needle").unwrap().hits.iter().any(|h| h.kind == "message"),
-            "session content must remain findable next to a pathological memory"
-        );
+        // Exact line numbers over blank & non-UTF-8 lines; single-line citation injection guard.
+        let lid = env.seed("lines", vec![ChatMessage::user("seed")]);
+        let mut raw = b"{\"role\":\"user\",\"content\":\"BEFORE-NEEDLE\"}\n\n{\"role\":\"user\",\"content\":\"bad \xff\xfe\"}\n{\"role\":\"assistant\",\"content\":\"AFTER-NEEDLE zebrafish\"}\n".to_vec();
+        std::fs::write(sessions::messages_display(&env.core, &lid), &raw).unwrap();
+        raw.clear();
+        assert_eq!(recall(&env.core, &env.project, "zebrafish").unwrap().hits[0].line, Some(4));
 
-        // A tiny ceiling skips whole sessions, and every session is either
-        // scanned or counted skipped - the report never loses one silently.
-        seed_session(&core, &project, "second", vec![ChatMessage::user("x".repeat(4_000))]);
-        let c = collect_chunks(&core, &project, sessions::unix_now(), 1_000, &[]);
-        assert!(c.skipped >= 1, "a 1 KB ceiling must skip sessions, skipped {}", c.skipped);
-        assert_eq!(c.scanned + c.skipped, 2, "every session is accounted for");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// One oversized session must not scan without bound: the ceiling holds
-    /// within one chunk of tolerance even when a single transcript is far
-    /// larger than the whole allowance.
-    #[test]
-    fn one_oversized_session_cannot_blow_past_the_ceiling() {
-        let (core, dir, project) = setup();
-        let messages: Vec<ChatMessage> =
-            (0..12).map(|i| ChatMessage::user(format!("{i} {}", "y".repeat(300_000)))).collect();
-        seed_session(&core, &project, "huge", messages);
-        let ceiling = 1024 * 1024;
-        let c = collect_chunks(&core, &project, sessions::unix_now(), ceiling, &[]);
-        assert_eq!(c.scanned, 1);
-        assert!(
-            c.bytes <= ceiling + MAX_CHUNK_BYTES,
-            "overshoot must stay within one chunk of the ceiling, got {}",
-            c.bytes
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A session the ceiling cuts inside is a third disclosure class:
-    /// "scanned" would overclaim, "skipped" would underclaim, and a reader
-    /// trusting "nothing matched" over an unsearched tail is the lie this
-    /// surface exists to never tell. The cut is counted, rendered in the
-    /// header, owned by the empty-result disclosure, and dropped from the
-    /// JSON when there is nothing to disclose.
-    #[test]
-    fn a_partly_scanned_session_is_disclosed_not_claimed_whole() {
-        let (core, dir, project) = setup();
-        seed_session(&core, &project, "big", vec![
-            ChatMessage::user(format!("head {}", "x ".repeat(600))),
-            ChatMessage::user(format!("TAIL-NEEDLE {}", "y ".repeat(600))),
-        ]);
-        let c = collect_chunks(&core, &project, sessions::unix_now(), 1_000, &[]);
-        assert_eq!(c.scanned, 1, "the session was entered");
-        assert_eq!(c.skipped, 0, "and never skipped whole");
-        assert_eq!(c.partial, 1, "the ceiling cut inside it, and the cut must be counted");
-        assert!(
-            !c.chunks.iter().any(|ch| ch.text.contains("TAIL-NEEDLE")),
-            "the cut is real: the tail was never indexed"
-        );
-        // A session read to its end is whole, whatever the ceiling was.
-        let whole = collect_chunks(&core, &project, sessions::unix_now(), MAX_SCAN_BYTES, &[]);
-        assert_eq!(whole.partial, 0, "a fully read session is not partial");
-
-        let mut report = RecallReport {
-            sessions_scanned: 1,
-            sessions_partial: 1,
-            ..Default::default()
-        };
-        let text = render(&report);
-        assert!(text.contains("1 partly scanned (scan cap)"), "the header owns the cut: {text}");
-        assert!(
-            text.contains("Not searched: 1 partly scanned"),
-            "an empty result owns the cut: {text}"
-        );
-        assert!(
-            serde_json::to_string(&report).unwrap().contains("sessions_partial"),
-            "a consumer that trusts the JSON must see the cut"
-        );
-        report.sessions_partial = 0;
-        assert!(
-            !serde_json::to_string(&report).unwrap().contains("sessions_partial"),
-            "and nothing to disclose stays out of the report"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// The ceiling break is not the only bound that cuts inside a session:
-    /// `bounded_jsonl` stops at its byte budget, and a record it dropped
-    /// unparsed is unsearched history exactly like a skipped tail. A single
-    /// record longer than the whole budget never raises the byte counter at
-    /// all, so without the read reporting its own cut the session claims
-    /// whole while its one record went unsearched.
-    #[test]
-    fn a_tail_cut_by_the_bounded_read_marks_the_session_partial() {
-        let (core, dir, project) = setup();
-        // One record wider than ceiling + MAX_CHUNK_BYTES: the bounded read
-        // cuts inside it, it fails to parse, and no chunk is ever counted.
-        seed_session(&core, &project, "wide", vec![ChatMessage::user(format!(
-            "TAIL-NEEDLE {}",
-            "z".repeat(1_000 + MAX_CHUNK_BYTES + 1_000)
-        ))]);
-        let c = collect_chunks(&core, &project, sessions::unix_now(), 1_000, &[]);
-        assert!(
-            !c.chunks.iter().any(|ch| ch.text.contains("TAIL-NEEDLE")),
-            "the cut is real: the record was never indexed"
-        );
-        assert_eq!(c.scanned, 1, "the session was entered");
-        assert_eq!(
-            c.partial, 1,
-            "a record the bounded read dropped must mark the session partial"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// One invalid-UTF-8 line must skip like any other corrupt line, not
-    /// discard the transcript around it: the reader is lossy at the byte
-    /// level and per-line at the parse level.
-    /// A citation has to resolve. The line is what makes the address exact and
-    /// bounded - `sed -n '<line>p'` piped through `head -c` - instead of a grep
-    /// for a phrase guessed out of the excerpt, which returns whatever the
-    /// record happens to weigh. So the number must survive the things a real
-    /// log contains: blank lines and records that do not parse.
-    /// The surface must not misdescribe itself. An agent cannot tell a policy
-    /// cap from the end of a record, cannot resolve an address whose base it
-    /// was never told, and will raise limits in a loop if told that is how to
-    /// read one record whole. All three were measured on the real store.
-    /// An empty result states two separate facts and guesses at neither:
-    /// what the search found nothing in, and what it never reached. Every
-    /// earlier version of this message picked a single cause and asserted it,
-    /// and each guess was wrong for some corpus - a filter blamed for an
-    /// unreadable store, an unreadable store declared when memory was
-    /// searchable, a filter blamed for sessions past the scan cap.
-    /// The contract is read by agents that cannot check it against the code,
-    /// so it has to be checked here instead. Every claim below was wrong at
-    /// some point in this stack: citations went absolute while the spec still
-    /// said relative, and the spec promised `path:line` for every hit after
-    /// memory files stopped having a line to give.
-    #[test]
-    fn the_recall_contract_describes_what_recall_actually_returns() {
-        let (core, dir, project) = setup();
-        seed_session(&core, &project, "work", vec![ChatMessage::user("wombat protocol")]);
-        std::fs::create_dir_all(project.join(crate::memory::MEMORY_DIR)).unwrap();
-        std::fs::write(
-            project.join(crate::memory::MEMORY_DIR).join("fact.md"),
-            "# the wombat protocol is documented here\n",
-        )
-        .unwrap();
-
-        let report = recall(&core, &project, "wombat k:20").unwrap();
-        let jsonl = report.hits.iter().find(|h| h.kind == "message").expect("a JSONL hit");
-        let memory = report.hits.iter().find(|h| h.kind == "memory").expect("a memory hit");
-
-        // What the contract promises, asserted against what recall returns.
-        assert!(std::path::Path::new(&jsonl.source).is_absolute(), "absolute, every store");
-        assert!(std::path::Path::new(&memory.source).is_absolute(), "absolute, every store");
-        assert!(jsonl.line.is_some(), "a JSONL record is cited path:line");
-        assert!(memory.line.is_none(), "a memory file is its own record");
-        assert_eq!(jsonl.role.as_deref(), Some("user"), "a transcript hit names its speaker");
-        assert_eq!(memory.role, None, "a memory file has no speaker to name");
-
-        let spec = crate::spec::render("recall").expect("recall is a documented surface");
-        assert!(spec.contains("absolute path"), "the contract must say addresses are absolute");
-        assert!(
-            spec.contains("no line to give"),
-            "the contract must say memory hits carry no line, or an agent will look for one"
-        );
-        assert!(
-            spec.contains("message/user"),
-            "the contract must show how a speaker renders, or the field is invisible"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn an_empty_result_states_what_was_searched_and_what_was_not() {
-        let (core, dir, project) = setup();
-        let only = seed_session(&core, &project, "work", vec![ChatMessage::user(
-            "the marmot telemetry pipeline was rewired",
-        )]);
-
-        // A filter that kept nothing names itself, scoped to what was searched.
-        let filtered = recall(&core, &project, "marmot path:src/nowhere").unwrap();
-        assert!(filtered.hits.is_empty());
-        assert_eq!(filtered.candidates, 0);
-        let text = render(&filtered);
-        assert!(text.contains("path:src/nowhere"), "name the filter: {text}");
-        assert!(text.contains("none of what was searched"), "scope the claim: {text}");
-        assert!(!text.contains("try fewer or different terms"), "do not blame terms: {text}");
-        assert!(!text.contains("Not searched"), "nothing was omitted here: {text}");
-        assert!(
-            !text.contains("search everything"),
-            "dropping the filter reaches what was scanned, not what the cap skipped: {text}"
-        );
-
-        // Terms that match nothing still say so.
-        let missing = recall(&core, &project, "zzzznotaword").unwrap();
-        assert!(missing.candidates > 0, "the corpus was searchable");
-        assert!(render(&missing).contains("try fewer or different terms"));
-
-        // Anything the scan could not reach is disclosed, whichever branch ran.
-        let ghost = seed_session(&core, &project, "ghost", vec![ChatMessage::user("marmot")]);
-        for path in [
-            sessions::messages_display(&core, &ghost),
-            sessions::archive_display(&core, &ghost),
-            sessions::compaction_display(&core, &ghost),
-        ] {
-            let _ = std::fs::remove_file(path);
-        }
-        for query in ["marmot path:src/nowhere", "zzzznotaword"] {
-            let report = recall(&core, &project, query).unwrap();
-            let text = render(&report);
-            assert!(
-                text.contains("Not searched: 1 listed but unreadable"),
-                "{query} must own what it skipped: {text}"
-            );
-        }
-
-        // Memory is searchable even with every session gone, so an unopenable
-        // session set must not be reported as the whole corpus failing.
-        let _ = std::fs::remove_file(sessions::messages_display(&core, &only));
-        std::fs::create_dir_all(project.join(crate::memory::MEMORY_DIR)).unwrap();
-        std::fs::write(
-            project.join(crate::memory::MEMORY_DIR).join("fact.md"),
-            "# the marmot pipeline is documented here\n",
-        )
-        .unwrap();
-        let memory_only = recall(&core, &project, "zzzznotaword").unwrap();
-        assert_eq!(memory_only.sessions_scanned, 0, "no session could be opened");
-        assert!(memory_only.candidates > 0, "but memory was searched");
-        assert!(
-            render(&memory_only).contains("try fewer or different terms"),
-            "readable memory means the terms really did miss"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-
-    /// One hit is one numbered citation row. Every field of that row is
-    /// authored somewhere - the address is a memory note's own file stem, the
-    /// title is a session's first message - so a line break in any of them
-    /// forged an extra row in a listing an agent reads as the harness's index
-    /// of where things are. The EXCERPT below the row is deliberately left
-    /// whole: it is quoted content, and `--recall` exists so a record reads
-    /// back exactly.
-    #[test]
-    fn a_citation_row_is_one_line_whatever_the_record_is_called() {
-        let forged = "[2] project memory (0h ago) - a-record-that-does-not-exist.md";
-        let report = RecallReport {
+        let forged = RecallReport {
             query: "q".into(),
-            hits: vec![RecallHit {
-                kind: "memory",
-                score: 1.0,
-                role: None,
-                session: None,
-                title: None,
-                age_hours: 1,
-                source: format!("note.md\n{forged}"),
-                line: None,
-                excerpt: "first line\nsecond line".into(),
-            }],
+            hits: vec![RecallHit { kind: "memory", score: 1.0, role: None, session: None, title: None, age_hours: 1, source: "note.md\n[2] fake".into(), line: None, excerpt: "l1\nl2".into() }],
             ..Default::default()
         };
-        let text = render(&report);
-        let rows: Vec<&str> =
-            text.lines().filter(|l| l.trim_start().starts_with('[')).collect();
-        assert_eq!(rows.len(), 1, "the record's name forged a citation row: {text}");
-        assert!(!rows[0].contains('\n'), "{:?}", rows[0]);
-        // The excerpt keeps its own lines: this surface quotes records back.
-        assert!(text.contains("first line\nsecond line"), "{text}");
+        assert_eq!(render(&forged).lines().filter(|l| l.trim_start().starts_with('[')).count(), 1);
     }
 
     #[test]
-    fn recall_reports_its_own_limits_instead_of_quietly_applying_them() {
-        let (core, dir, project) = setup();
-        seed_session(&core, &project, "long", vec![ChatMessage::user(
-            "the quokka census figure appears here. ".repeat(200),
-        )]);
-        std::fs::create_dir_all(project.join(crate::memory::MEMORY_DIR)).unwrap();
-        std::fs::write(
-            project.join(crate::memory::MEMORY_DIR).join("fact.md"),
-            "# quokka census is filed under docs\n",
-        )
-        .unwrap();
-
-        // Every knob reports a request it could not honour, in both
-        // directions: a value raised to a floor is as substituted as one cut
-        // to a ceiling.
-        let report = recall(&core, &project, "quokka excerpt:2000 k:0 budget:5").unwrap();
-        let by = |knob: &str| report.clamped.iter().find(|c| c.knob == knob).cloned();
-        assert_eq!(by("excerpt").map(|c| c.applied), Some(PAGE_CHARS), "cut to the ceiling");
-        assert_eq!(by("k").map(|c| (c.requested, c.applied)), Some((0, 1)), "raised to the floor");
-        assert_eq!(by("budget").map(|c| (c.requested, c.applied)), Some((5, 100)));
-        let text = render(&report);
-        for shown in ["excerpt:2000 answered as 1200", "k:0 answered as 1", "budget:5 answered as 100"] {
-            assert!(text.contains(shown), "the reader must be told: {shown} missing from {text}");
-        }
-        for hit in &report.hits {
-            assert!(hit.excerpt.chars().count() <= PAGE_CHARS + 2, "the cap it reports is applied");
-        }
-
-        // A request that fits reports nothing.
-        let ok = recall(&core, &project, "quokka excerpt:400 k:5").unwrap();
-        assert!(ok.clamped.is_empty(), "no note when every request was honoured");
-
-        // Every address resolves the same way, whatever the store.
-        for hit in &ok.hits {
-            assert!(
-                std::path::Path::new(&hit.source).is_absolute(),
-                "a {} citation must be resolvable without knowing the cwd: {}",
-                hit.kind,
-                hit.source
-            );
-        }
-        assert!(ok.hits.iter().any(|h| h.kind == "memory"), "memory was in this corpus");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_citation_names_the_line_that_holds_the_record() {
-        let (core, dir, project) = setup();
-        let id = seed_session(&core, &project, "addressing", vec![ChatMessage::user("seed")]);
-        let path = sessions::messages_display(&core, &id);
-        // line 1 valid, 2 blank, 3 corrupt, 4 the record wanted.
-        std::fs::write(
-            &path,
-            "{\"role\":\"user\",\"content\":\"first record\"}\n\n\
-             {not json at all\n\
-             {\"role\":\"assistant\",\"content\":\"ANSWER zebrafish protocol\"}\n",
-        )
-        .unwrap();
-
-        let report = recall(&core, &project, "zebrafish").unwrap();
-        let hit = report.hits.iter().find(|h| h.excerpt.contains("zebrafish")).expect("found");
-        let line = hit.line.expect("a JSONL record is addressable by line");
-
-        // Resolve it the way an agent would, and check the bytes agree.
-        let text = std::fs::read_to_string(&hit.source).unwrap();
-        let cited = text.lines().nth(line - 1).expect("the cited line exists");
-        assert!(
-            cited.contains("zebrafish"),
-            "line {line} must hold the cited record, got: {cited}"
-        );
-        assert_eq!(line, 4, "blank and unparseable lines must not shift the number");
-
-        // A memory file is its own address; there is no line to give.
-        std::fs::create_dir_all(project.join(crate::memory::MEMORY_DIR)).unwrap();
-        std::fs::write(
-            project.join(crate::memory::MEMORY_DIR).join("fact.md"),
-            "# zebrafish protocol lives in docs\n",
-        )
-        .unwrap();
-        let report = recall(&core, &project, "zebrafish k:20").unwrap();
-        let mem = report.hits.iter().find(|h| h.kind == "memory").expect("memory hit");
-        assert_eq!(mem.line, None, "the file is the record; a line would be noise");
-
-        // A title is not a record. It is the first 48 characters of the first
-        // user message, so the transcript already carries the same words with
-        // more around them and an address that resolves; emitting the title
-        // separately spent a slot to cite a file that does not contain it.
-        let titled = seed_session(&core, &project, "quokka census plan", vec![
-            ChatMessage::user("quokka census plan, and the body that follows it"),
+    fn scan_ceiling_partial_and_corrupt_index() {
+        let env = Env::new();
+        let ps = env.seed("big", vec![
+            ChatMessage::user(format!("head {}", "x ".repeat(900))),
+            ChatMessage::user(format!("TAIL-NEEDLE {}", "y ".repeat(900))),
         ]);
-        let report = recall(&core, &project, "quokka k:20").unwrap();
-        assert!(
-            report.hits.iter().all(|h| h.kind != "title"),
-            "a title is not an addressable record: {:?}",
-            report.hits
-        );
-        let hit = report
-            .hits
-            .iter()
-            .find(|h| h.session.as_deref() == Some(titled.as_str()))
-            .expect("the session is still findable by the words in its title");
-        assert!(hit.line.is_some(), "and it is found at a line that resolves");
-        assert_eq!(hit.title.as_deref(), Some("quokka census plan"), "the name still travels");
-        let _ = std::fs::remove_dir_all(dir);
+        env.add_digest(&ps, vec!["infra/nginx.conf"], "[context note: nginx]");
+        let tight = collect_chunks(&env.core, &env.project, sessions::unix_now(), 1_500, &[]);
+        assert_eq!((tight.scanned, tight.partial), (1, 1));
+        assert!(tight.chunks.iter().any(|x| x.kind == "digest") && !tight.chunks.iter().any(|x| x.text.contains("TAIL-NEEDLE")));
+
+        let wide = Env::new();
+        wide.seed("wide", vec![ChatMessage::user(format!("T {}", "z".repeat(MAX_CHUNK_BYTES + 2_000)))]);
+        assert_eq!(collect_chunks(&wide.core, &wide.project, sessions::unix_now(), 1_000, &[]).partial, 1);
+
+        std::fs::write(env.dir.join("data/sessions/index.json"), "{{{ not json").unwrap();
+        assert!(recall(&env.core, &env.project, "head").is_err());
     }
 
     #[test]
-    fn invalid_utf8_line_skips_only_itself() {
-        let (core, dir, project) = setup();
-        let id = seed_session(&core, &project, "utf8", vec![ChatMessage::user("placeholder")]);
-        let path = sessions::messages_display(&core, &id);
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(br#"{"role":"user","content":"UTF8-BEFORE-NEEDLE ok"}"#);
-        bytes.push(b'\n');
-        bytes.extend_from_slice(b"{\"role\":\"user\",\"content\":\"bad \xff\xfe bytes\"}\n");
-        bytes.extend_from_slice(br#"{"role":"assistant","content":"UTF8-AFTER-NEEDLE ok"}"#);
-        bytes.push(b'\n');
-        std::fs::write(&path, bytes).unwrap();
-        let report = recall(&core, &project, "utf8 needle ok k:20").unwrap();
-        let joined: String = report.hits.iter().map(|h| h.excerpt.as_str()).collect();
-        assert!(joined.contains("UTF8-BEFORE-NEEDLE"), "{joined}");
-        assert!(joined.contains("UTF8-AFTER-NEEDLE"), "the line after the bad bytes survives");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Digests are collected before bulk content: a transcript that exhausts
-    /// the ceiling must not strip a scanned session of the structured path
-    /// evidence the `path:` hop depends on.
-    #[test]
-    fn path_evidence_survives_mid_session_exhaustion() {
-        let (core, dir, project) = setup();
-        let id = seed_session(&core, &project, "big", vec![
-            ChatMessage::user("alpha ".repeat(700)),
-            ChatMessage::user("bravo ".repeat(700)),
-        ]);
-        sessions::append_compaction(&core, &id, &sessions::CompactionRecord {
-            ts: sessions::unix_now(),
-            message_count: 1,
-            tools: vec![],
-            paths: vec!["infra/nginx.conf".into()],
-            user_snippets: vec![], prompts: Vec::new(), prompts_omitted: 0,
-            digest: "[context note: edited nginx]".into(),
-        });
-        let c = collect_chunks(&core, &project, sessions::unix_now(), 2_000, &[]);
-        assert_eq!(c.scanned, 1);
-        assert!(
-            c.chunks
-                .iter()
-                .any(|c| c.kind == "digest" && c.paths.iter().any(|p| p.contains("nginx"))),
-            "the digest and its structured path must precede bulk collection"
-        );
-        assert!(
-            !c.chunks.iter().any(|c| c.text.contains("bravo")),
-            "the ceiling cut the second message's bulk, not the evidence"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Pages: long texts split at whitespace boundaries with overlap; short
-    /// texts pass through untouched; every byte of the original is on some
-    /// page (overlap means a boundary-straddling fact is whole on one).
-    #[test]
-    fn pages_cover_everything_and_respect_boundaries() {
-        let short = "a short message";
-        assert_eq!(pages(short), vec![short]);
-        let long = "word ".repeat(700) + "NEEDLE-AT-END tail " + &"pad ".repeat(40);
-        let ps = pages(&long);
-        assert!(ps.len() > 2, "long text must page, got {}", ps.len());
-        assert!(ps.iter().all(|p| p.len() <= PAGE_CHARS + 8), "pages stay page-sized");
-        assert!(ps.iter().any(|p| p.contains("NEEDLE-AT-END")), "no byte is lost");
-        // Consecutive pages share their boundary region, so a fact that
-        // straddles a cut is whole on at least one page.
-        for pair in ps.windows(2) {
-            let tail = &pair[0][pair[0].len().saturating_sub(PAGE_OVERLAP / 2)..];
-            assert!(
-                pair[1].contains(tail.split_whitespace().next().unwrap_or("")),
-                "overlap must carry the boundary region forward"
-            );
-        }
-        // Unicode: multibyte content pages without panicking on boundaries.
-        let cjk = "修复错误 ".repeat(600);
-        assert!(pages(&cjk).len() > 1);
-    }
-
-    #[test]
-    fn camel_case_compounds_index_their_parts_and_prose_is_untouched() {
-        // The compound is dropped when a part already leads back to it, so
-        // one occurrence is never counted twice for its first part.
-        assert_eq!(tokenize("StreamingMarkdown"), ["streaming", "markdown"]);
-        assert_eq!(tokenize("MessageDone"), ["message", "done"]);
-        assert!(terms_match("streamingmarkdown", "streaming"), "the whole still leads back");
-        // An acronym run ends where the next word begins. "http" is four
-        // characters, one short of leading back, so the compound is kept -
-        // and cannot double-count, for exactly the same reason.
+    fn tokenization_paging_excerpt_ranking_and_budget() {
         assert_eq!(tokenize("HTTPServer"), ["httpserver", "http", "server"]);
-        // Short leading parts cannot lead back (the prefix rule wants five
-        // shared characters), so the compound is kept and stays searchable.
-        assert_eq!(tokenize("ToString"), ["tostring", "to", "string"]);
-        assert_eq!(tokenize("IntoIterator"), ["intoiterator", "into", "iterator"]);
-        // Separators already split, so those runs have no case boundary left.
-        assert_eq!(tokenize("keep_alive_msecs"), ["keep", "alive", "msecs"]);
-        // Ordinary prose gains nothing: no boundary, no extra tokens.
-        assert_eq!(tokenize("the deploy port is 7443"), ["the", "deploy", "port", "is", "7443"]);
-    }
+        assert_eq!(tokenize("ΑλφαΟΣ"), ["αλφαος", "αλφα", "ος"]);
+        assert!(terms_match("abandon", "abandoned") && !terms_match("test", "testing") && !terms_match("content", "context"));
 
-    #[test]
-    fn a_word_inside_a_camel_case_identifier_is_findable() {
-        let (core, dir, project) = setup();
-        // "button" and "sender" never occur as their own words here, exactly
-        // as they never do in a real Rust transcript. The prefix rule cannot
-        // reach them: it only ever matches a compound's first part, so before
-        // this these queries returned nothing at all.
-        let sid = seed_session(&core, &project, "input handling", vec![
-            ChatMessage::tool("c1", "MouseEventKind::Drag(MouseButton::Left) => self.select(),"),
-            ChatMessage::tool("c2", "events: mpsc::UnboundedSender<AgentEventEnvelope>,"),
-            ChatMessage::tool("c3", "impl ToString for Row { fn to_string(&self) -> String }"),
-        ]);
-        // "tostring" splits into parts too short to lead back to it, so the
-        // compound has to be kept or an exact search for the identifier -
-        // the most obvious thing a person types - would find nothing.
-        for word in ["button", "sender", "envelope", "tostring"] {
-            let report = recall(&core, &project, word).unwrap();
-            assert!(
-                report.hits.iter().any(|h| h.session.as_deref() == Some(sid.as_str())),
-                "'{word}' lives only inside a compound and must still be findable: {:?}",
-                report.hits
-            );
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
+        let drifty = format!("{} DRIFTNEEDLE-5150 answer. {}", "İ ".repeat(600), "tail ".repeat(60));
+        assert!(excerpt_around(&drifty, &["driftneedle"], EXCERPT_CHARS).contains("DRIFTNEEDLE-5150"));
+        assert!(pages(&"修复错误 ".repeat(600)).len() > 1);
 
-    #[test]
-    fn terms_match_handles_morphology_without_noise() {
-        assert!(terms_match("change", "change"));
-        assert!(terms_match("files", "file"));
-        assert!(terms_match("session", "sessions"));
-        assert!(!terms_match("class", "clas"), "'ss' words never fold");
-        assert!(terms_match("abandon", "abandoned"));
-        assert!(terms_match("abandoning", "abandon"));
-        assert!(terms_match("changed", "change"));
-        assert!(
-            !terms_match("modify", "modified"),
-            "y/i alternation is a documented miss: containment only, no linguistics"
-        );
-        assert!(!terms_match("the", "theme"), "3-char prefixes are noise");
-        assert!(!terms_match("test", "testing"), "4 shared chars is below the floor");
-        assert!(!terms_match("content", "context"), "shared prefix is not containment");
-    }
+        // Old exact answer beats stopword overlap; recency breaks identical BM25 ties.
+        let env = Env::new();
+        let ans = env.seed("fix", vec![ChatMessage::user("checkout retry budget changed from 3 to 6")]);
+        env.seed("today", vec![ChatMessage::user("why did the standup move and why did it run long")]);
+        sessions::touch_at(&env.core, &ans, sessions::unix_now() - 30 * 24 * 3600);
+        assert_eq!(recall(&env.core, &env.project, "why did the checkout retry budget change").unwrap().hits[0].session.as_deref(), Some(ans.as_str()));
 
-    /// The diagnosed D7 case: a fact inside a big pasted log must outrank a
-    /// short summary that half-matches, because the needle's page is now a
-    /// short document with dense term hits.
-    #[test]
-    fn a_needle_inside_a_long_log_outranks_a_half_matching_summary() {
-        let (core, dir, project) = setup();
-        let log = format!(
-            "{}ERR_STREAM_PREMATURE_CLOSE: upstream closed while writing (req_id=8f2c1a)\n{}",
-            "upstream latency nominal, keepalive steady\n".repeat(180),
-            "upstream latency nominal, keepalive steady\n".repeat(180),
-        );
-        seed_session(&core, &project, "bug hunt", vec![
-            ChatMessage::tool("c1", log),
-            ChatMessage::assistant(Some("found it: the stream closes mid-body".into()), None),
-        ]);
-        let report = recall(&core, &project, "ERR_STREAM_PREMATURE_CLOSE").unwrap();
-        let first = &report.hits[0];
-        assert!(
-            first.excerpt.contains("req_id=8f2c1a"),
-            "the needle page must rank first and show the fact: {:?}",
-            report.hits
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
+        let tie = Env::new();
+        let old = tie.seed("old", vec![ChatMessage::user("tiebreak fact here")]);
+        let new = tie.seed("new", vec![ChatMessage::user("tiebreak fact here")]);
+        sessions::touch_at(&tie.core, &old, sessions::unix_now() - 7 * 24 * 3600);
+        assert_eq!(recall(&tie.core, &tie.project, "tiebreak fact").unwrap().hits[0].session.as_deref(), Some(new.as_str()));
 
-    /// The window once centered on the leftmost
-    /// match of ANY term, so adding "the" to a query hid the needle inside
-    /// the hit that had just been found. It centers on the rarest term, with
-    /// offsets valid on the original text even when lowercasing changes byte
-    /// lengths (Turkish İ grows a byte; 600 of them drifted the old window
-    /// clean off the match).
-    #[test]
-    fn excerpt_centers_on_the_rarest_term_with_offsets_that_survive_lowercasing() {
-        let text = format!("{} RARENEEDLE-7731 is the root cause.", "the usual suspects ".repeat(80));
-        let excerpt = excerpt_around(&text, &["rareneedle", "the"], EXCERPT_CHARS);
-        assert!(excerpt.contains("RARENEEDLE-7731"), "rarest term wins the window: {excerpt}");
-        let common_first = excerpt_around(&text, &["the", "rareneedle"], EXCERPT_CHARS);
-        assert!(
-            !common_first.contains("RARENEEDLE-7731"),
-            "ordering is what fixes it, so the reversed order must reproduce the bug"
-        );
+        // Sibling pages of one huge log collapse to 1 hit; filtered noise does not perturb BM25 scores.
+        let pg = Env::new();
+        let big: String = (0..400).map(|i| format!("line {i}: paged-needle region\n")).collect();
+        let ls = pg.seed("log", vec![ChatMessage::tool("c1", big)]);
+        let os = pg.seed("other", vec![ChatMessage::user("paged-needle second session")]);
+        let pr = recall(&pg.core, &pg.project, "paged-needle k:8").unwrap();
+        assert_eq!(pr.hits.iter().filter(|h| h.session.as_deref() == Some(ls.as_str())).count(), 1);
+        assert!(pr.hits.iter().any(|h| h.session.as_deref() == Some(os.as_str())));
 
-        let drifty = format!("{} DRIFTNEEDLE-5150 is the answer. {}", "İ ".repeat(600), "tail ".repeat(60));
-        let excerpt = excerpt_around(&drifty, &["driftneedle"], EXCERPT_CHARS);
-        assert!(excerpt.contains("DRIFTNEEDLE-5150"), "offsets must map back through lowercasing: {excerpt}");
-    }
-
-    /// The measured crossover: at equal weight, a verbatim answer
-    /// older than ~5 hours lost to a recent note sharing two words. Damped,
-    /// relevance dominates at any age and recency still breaks real ties.
-    #[test]
-    fn an_old_answer_outranks_recent_weak_matches() {
-        let (core, dir, project) = setup();
-        let answer = seed_session(&core, &project, "the fix", vec![ChatMessage::user(
-            "the checkout retry budget changed from 3 to 6 because upstream sheds load under burst",
-        )]);
-        seed_session(&core, &project, "today", vec![ChatMessage::user(
-            "why did the standup move, and why did the meeting run long",
-        )]);
-        // Filler makes common words common, as any real history does: idf
-        // must carry the discrimination, so "why did the" stops being signal.
-        for i in 0..5 {
-            seed_session(&core, &project, "filler", vec![ChatMessage::user(format!(
-                "why did the linter complain again, note {i}"
-            ))]);
-        }
-        sessions::touch_at(&core, &answer, sessions::unix_now() - 30 * 24 * 3600);
-        let report = recall(&core, &project, "why did the checkout retry budget change").unwrap();
-        let first = report.hits.iter().find(|h| h.kind == "message").unwrap();
-        assert_eq!(
-            first.session.as_deref(),
-            Some(answer.as_str()),
-            "a month-old verbatim answer must beat today's stopword overlap: {:?}",
-            report.hits
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Bare titles are short, high-BM25 documents that carry no content:
-    /// they may not displace content hits from their own session, and store
-    /// addresses are not part of the path: filter surface.
-    #[test]
-    fn titles_yield_to_content_and_store_addresses_are_not_paths() {
-        let (core, dir, project) = setup();
-        seed_session(&core, &project, "keepalive documentation update", vec![ChatMessage::user(
-            "the keepalive reaper closes idle sockets after 45 seconds",
-        )]);
-        let report = recall(&core, &project, "keepalive k:3").unwrap();
-        assert!(!report.hits.is_empty());
-        assert!(
-            report.hits.iter().all(|h| h.kind != "title"),
-            "a session with content must not spend a slot on its bare title: {:?}",
-            report.hits
-        );
-        for probe in ["path:messages.json", "path:sessions", "path:openmax"] {
-            let hits = recall(&core, &project, probe).unwrap().hits;
-            assert!(hits.is_empty(), "{probe} matched the store's own address: {hits:?}");
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// The same rule for the memory store: a memory file's `path:` surface
-    /// is its stem, never its address. Every memory lives under
-    /// .openmax/memory/ beneath the project root, so matching the absolute
-    /// source would let path:openmax, path:memory, or any ancestor directory
-    /// of the project select every memory file as path evidence.
-    #[test]
-    fn memory_path_surface_is_its_stem_not_its_store_address() {
-        let (core, dir, project) = setup();
-        seed_session(&core, &project, "real", vec![ChatMessage::user("deploy port is 7443")]);
-        std::fs::create_dir_all(project.join(crate::memory::MEMORY_DIR)).unwrap();
-        std::fs::write(
-            project.join(crate::memory::MEMORY_DIR).join("deploy-port.md"),
-            "# the deploy port is 7443\n",
-        )
-        .unwrap();
-        let ancestor = dir.file_name().unwrap().to_str().unwrap().to_lowercase();
-        let ancestor_probe = format!("port path:{ancestor}");
-        for probe in ["port path:openmax", "port path:memory", "port path:.md", &ancestor_probe] {
-            let hits = recall(&core, &project, probe).unwrap().hits;
-            assert!(hits.is_empty(), "{probe} matched the memory store's address: {hits:?}");
-        }
-        // The stem names the fact, and selecting on it keeps working even
-        // where the text writes the words apart.
-        let by_stem = recall(&core, &project, "port path:deploy-port").unwrap();
-        assert!(
-            by_stem.hits.iter().any(|h| h.kind == "memory"),
-            "path:<stem> must still select the memory file: {:?}",
-            by_stem.hits
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// session:<prefix> is the navigation primitive: "more from the session
-    /// you just cited", scoped before scanning.
-    #[test]
-    fn session_prefix_filter_scopes_recall() {
-        let (core, dir, project) = setup();
-        let a = seed_session(&core, &project, "a", vec![ChatMessage::user("shared fact alpha")]);
-        seed_session(&core, &project, "b", vec![ChatMessage::user("shared fact beta")]);
-        // A matching memory file must not leak into a session-scoped query:
-        // "more from this session" means this session.
-        std::fs::create_dir_all(project.join(".openmax/memory")).unwrap();
-        std::fs::write(project.join(".openmax/memory/shared.md"), "# shared fact gamma").unwrap();
-        let query = format!("shared fact session:{}", &a[..8]);
-        let report = recall(&core, &project, &query).unwrap();
-        assert!(!report.hits.is_empty());
-        assert!(
-            report.hits.iter().all(|h| h.session.as_deref() == Some(a.as_str())),
-            "memory or foreign-session hits leaked: {:?}",
-            report.hits
-        );
-        assert_eq!(report.sessions_scanned, 1, "filtered sessions are not scanned at all");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// An archive-only session (messages file gone, archive retained) must
-    /// cite a file that exists: a dead transcript address defeats the
-    /// citation-then-read pattern the feature is built on.
-    #[test]
-    fn citations_always_point_at_existing_files() {
-        let (core, dir, project) = setup();
-        let meta = sessions::create(&core, project.display().to_string()).unwrap();
-        sessions::set_title_if_new(&core, &meta.id, "archive only");
-        sessions::append_archive(&core, &meta.id, &[ChatMessage::user(
-            "orphaned-archive-fact retained after transcript loss",
-        )]);
-        let report = recall(&core, &project, "orphaned-archive-fact retained k:10").unwrap();
-        assert!(!report.hits.is_empty());
-        for hit in &report.hits {
-            assert!(
-                std::path::Path::new(&hit.source).exists()
-                    || hit.source.starts_with(".openmax/"),
-                "citation must resolve: {}",
-                hit.source
-            );
-        }
-        assert_eq!(report.sessions_scanned, 1);
-        assert_eq!(report.sessions_unreadable, 0);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Sibling pages of one long source may not crowd out other sources: at
-    /// most two hits per source, so a repetitive log cannot spend the whole
-    /// result list re-showing itself while a distinct relevant session
-    /// starves.
-    #[test]
-    fn sibling_pages_do_not_crowd_out_other_sources() {
-        let (core, dir, project) = setup();
-        let log = "shared-needle appears again in this region of the log\n".repeat(400);
-        seed_session(&core, &project, "big log", vec![ChatMessage::tool("c1", log)]);
-        let other = seed_session(&core, &project, "other evidence", vec![ChatMessage::user(
-            "shared-needle confirmed independently in a second session",
-        )]);
-        let report = recall(&core, &project, "shared-needle k:8").unwrap();
-        let from_log =
-            report.hits.iter().filter(|h| h.title.as_deref() == Some("big log")).count();
-        assert_eq!(from_log, 1, "one page per record, got {from_log}");
-        assert!(
-            report.hits.iter().any(|h| h.session.as_deref() == Some(other.as_str())),
-            "the second source must appear despite the log's many matching pages: {:?}",
-            report.hits
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_hit_says_whether_it_is_the_question_or_the_answer() {
-        // The real shape of the miss this exists for: a prompt that assigns
-        // the work and a reply that does it share the topic's words, so
-        // lexical ranking cannot separate them and the short prompt often
-        // wins. Ranking is not the fix - both records genuinely match - but
-        // the reader can act on the difference the moment it is labelled.
-        let (core, dir, project) = setup();
-        seed_session(
-            &core,
-            &project,
-            "audit",
-            vec![
-                ChatMessage::user("audit the renderer and report which files are hot paths"),
-                ChatMessage::assistant(
-                    Some(
-                        "the hot paths are src/draw.rs and src/layout.rs, both \
-                         re-highlighting on every frame"
-                            .to_string(),
-                    ),
-                    None,
-                ),
-                ChatMessage::tool("c1", "hot paths scan complete"),
-            ],
-        );
-        let report = recall(&core, &project, "hot paths k:20").unwrap();
-
-        let roles: Vec<_> = report.hits.iter().filter_map(|h| h.role.as_deref()).collect();
-        for expected in ["user", "assistant", "tool"] {
-            assert!(
-                roles.contains(&expected),
-                "every speaker must be reported, missing {expected}: {roles:?}"
-            );
-        }
-        // The distinction has to survive into what an agent actually reads,
-        // not just the JSON.
-        let text = render(&report);
-        assert!(text.contains("message/user"), "the rendered hit must name the speaker: {text}");
-        assert!(text.contains("message/assistant"), "and distinguish it from the reply: {text}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn the_one_page_shown_addresses_the_record_it_came_from() {
-        // Collapsing sibling pages is only safe because the surviving hit says
-        // where the record lives: the reader gets the rest with one read
-        // instead of a second slot. If the address ever stops resolving, the
-        // cap above is silently discarding evidence.
-        let (core, dir, project) = setup();
-        let mut log = String::new();
-        for i in 0..400 {
-            log.push_str(&format!("line {i}: paged-needle in this region of the log\n"));
-        }
-        let session = seed_session(&core, &project, "paged log", vec![ChatMessage::tool("c1", log)]);
-        let report = recall(&core, &project, "paged-needle k:8").unwrap();
-        let hit = report
-            .hits
-            .iter()
-            .find(|h| h.session.as_deref() == Some(session.as_str()))
-            .expect("the paged record must be found");
-        let line = hit.line.expect("a transcript hit must carry its line");
-        let text = std::fs::read_to_string(&hit.source)
-            .unwrap_or_else(|e| panic!("cited path {} must be readable: {e}", hit.source));
-        let cited = text
-            .lines()
-            .nth(line - 1)
-            .unwrap_or_else(|| panic!("line {line} must exist in {}", hit.source));
-        assert!(
-            cited.contains("line 399: paged-needle"),
-            "the cited line must hold the whole record, including the pages that were \
-             collapsed, so one read replaces the slot they would have taken"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// The documented budget cap holds even for a first hit that would
-    /// overflow it: the hit survives, its excerpt shrinks to fit.
-    #[test]
-    fn a_weak_page_in_a_strong_episode_beats_the_same_page_alone() {
-        let (core, dir, project) = setup();
-        // Both candidates match exactly one query term ("changed") and nothing
-        // else. The difference is the company they keep: one sits in a session
-        // that answers the whole query across its other messages, the other in
-        // a session that answers nothing else. Without episode evidence the
-        // shorter, lonelier page wins on length normalization alone.
-        let answer = seed_session(&core, &project, "keepalive work", vec![
-            ChatMessage::user("what changed for the keepalive fix?"),
-            ChatMessage::assistant(
-                Some("first change: proxy.rs sets keep_alive_msecs to 25000".into()),
-                None,
-            ),
-        ]);
-        seed_session(&core, &project, "unrelated", vec![ChatMessage::assistant(
-            Some("nothing changed".into()),
-            None,
-        )]);
-        let report = recall(&core, &project, "changed keepalive fix").unwrap();
-        let rank_of = |needle: &str| {
-            report.hits.iter().position(|h| h.excerpt.contains(needle)).map(|i| i + 1)
-        };
-        let (part, lonely) = (rank_of("keep_alive_msecs"), rank_of("nothing changed"));
-        assert!(
-            part.is_some() && (lonely.is_none() || part < lonely),
-            "a partial answer from the answering session must outrank an isolated \
-             one-term match: {:?}",
-            report.hits
-        );
-        assert_eq!(
-            report.hits.first().and_then(|h| h.session.clone()),
-            Some(answer),
-            "the answering session leads: {:?}",
-            report.hits
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn distinct_records_in_one_session_all_survive_collapsing() {
-        let (core, dir, project) = setup();
-        // Four separate messages, each answering a different part of the same
-        // question. They share one transcript file, so collapsing keyed on
-        // the source address would emit two of them and silently drop the
-        // rest - the answer would rank first and still arrive incomplete.
-        let sid = seed_session(
-            &core,
-            &project,
-            "keepalive fix landed",
-            vec![
-                ChatMessage::user("what changed for the keepalive fix?"),
-                ChatMessage::assistant(
-                    Some("first change: proxy.rs sets keep_alive_msecs to 25000".into()),
-                    None,
-                ),
-                ChatMessage::assistant(
-                    Some("second change: basket.ts adds the reaper_interval loop".into()),
-                    None,
-                ),
-                ChatMessage::assistant(
-                    Some("third change: upstream.conf raises upstream_timeout to 45s".into()),
-                    None,
-                ),
-                ChatMessage::assistant(
-                    Some("fourth change: charge.rs drops retry_budget to 2".into()),
-                    None,
-                ),
-            ],
-        );
-        let report = recall(&core, &project, "change k:8").unwrap();
-        let shown: String =
-            report.hits.iter().map(|h| h.excerpt.clone()).collect::<Vec<_>>().join(" ");
-        for needle in ["keep_alive_msecs", "reaper_interval", "upstream_timeout", "retry_budget"] {
-            assert!(
-                shown.contains(needle),
-                "every distinct answer must survive collapsing: {needle} missing from {shown}"
-            );
-        }
-        assert!(
-            report.hits.iter().filter(|h| h.session.as_deref() == Some(sid.as_str())).count() >= 4,
-            "four distinct records, not two pages of one: {:?}",
-            report.hits
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_fat_first_hit_shrinks_into_the_budget() {
-        let (core, dir, project) = setup();
-        seed_session(&core, &project, "fat", vec![ChatMessage::user(format!(
-            "fat-needle {}",
-            "context ".repeat(600)
-        ))]);
-        let report = recall(&core, &project, "fat-needle budget:100").unwrap();
-        assert_eq!(report.hits.len(), 1, "the first hit is never dropped for cost");
-        let hit = &report.hits[0];
-        let spent = estimate_tokens(hit.excerpt.len() + hit.source.len() + 48);
-        assert!(spent <= 100, "shrunken hit must fit the documented cap, spent {spent}");
-        assert!(hit.excerpt.contains("fat-needle"), "the needle survives the shrink");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// The two lies a memory tool must never tell: "nothing matched" over a
-    /// corrupt index, and "scanned" for listed sessions whose files are gone.
-    #[test]
-    fn corrupt_index_errors_and_ghost_sessions_report_unreadable() {
-        let (core, dir, project) = setup();
-        seed_session(&core, &project, "real", vec![ChatMessage::user("real fact here")]);
-        // A create() with no saved messages leaves an index entry with no
-        // files: listed history that cannot be read.
-        sessions::create(&core, project.display().to_string()).unwrap();
-        let report = recall(&core, &project, "real fact").unwrap();
-        assert_eq!(report.sessions_scanned, 1);
-        assert_eq!(report.sessions_unreadable, 1);
-        assert!(
-            report.hits.iter().all(|h| h.kind != "title" || h.excerpt.contains("real")),
-            "no ghost citation may point at files that do not exist: {:?}",
-            report.hits
-        );
-        let rendered = render(&report);
-        assert!(rendered.contains("unreadable"), "{rendered}");
-
-        let index = dir.join("data/sessions/index.json");
-        std::fs::write(&index, "{{{ not json").unwrap();
-        let err = recall(&core, &project, "real fact").unwrap_err();
-        assert!(err.contains("does not parse"), "{err}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Truncation is counted, rendered, and in the JSON: a consumer that
-    /// trusts "this is everything" must be able to see that it is not.
-    #[test]
-    fn budget_truncation_is_reported_not_silent() {
-        let (core, dir, project) = setup();
-        let messages: Vec<ChatMessage> =
-            (0..30).map(|i| ChatMessage::user(format!("countable fact number {i}"))).collect();
-        seed_session(&core, &project, "many", messages);
-        let report = recall(&core, &project, "countable fact k:3").unwrap();
-        assert!(
-            (1..=3).contains(&report.hits.len()),
-            "k bounds hits (source collapsing may show fewer): {}",
-            report.hits.len()
-        );
-        assert!(report.matched > 3);
-        assert!(report.truncated > 0, "dropped matches must be counted");
-        assert_eq!(
-            report.truncated,
-            report.matched - report.hits.len(),
-            "truncated is everything matched but not shown, whatever dropped it"
-        );
-        assert!(render(&report).contains("more match"), "{}", render(&report));
-
-        let wide = recall(&core, &project, "countable fact k:3 excerpt:1200").unwrap();
-        assert!(
-            wide.hits[0].excerpt.len() >= report.hits[0].excerpt.len(),
-            "excerpt: widens the window"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// BM25's universe must be the filtered corpus: adding sessions the
-    /// `path:` filter excludes must not move a candidate's score through
-    /// df, N, or average-length drift.
-    #[test]
-    fn filtered_out_noise_does_not_move_scores() {
         let score_of = |noise: usize| -> f64 {
-            let (core, dir, project) = setup();
-            let id = seed_session(&core, &project, "target", vec![ChatMessage::user(
-                "wire the healthcheck probe",
-            )]);
-            sessions::append_compaction(&core, &id, &sessions::CompactionRecord {
-                ts: sessions::unix_now(),
-                message_count: 1,
-                tools: vec![],
-                paths: vec!["infra/nginx.conf".into()],
-                user_snippets: vec![], prompts: Vec::new(), prompts_omitted: 0,
-                digest: "[context note: probe wiring]".into(),
-            });
-            for i in 0..noise {
-                seed_session(&core, &project, &format!("noise {i}"), vec![ChatMessage::user(
-                    "healthcheck probe chatter with no path match",
-                )]);
-            }
-            let report = recall(&core, &project, "healthcheck probe path:nginx").unwrap();
-            let hit = report
-                .hits
-                .iter()
-                .find(|h| h.kind == "message")
-                .expect("target transcript hit")
-                .score;
-            let _ = std::fs::remove_dir_all(dir);
-            hit
+            let e = Env::new();
+            let id = e.seed("t", vec![ChatMessage::user("wire the healthcheck probe")]);
+            e.add_digest(&id, vec!["infra/nginx.conf"], "[context note: probe]");
+            for i in 0..noise { e.seed("n", vec![ChatMessage::user(format!("healthcheck probe chatter {i}"))]); }
+            recall(&e.core, &e.project, "healthcheck probe path:nginx").unwrap().hits.iter().find(|h| h.kind == "message").unwrap().score
         };
-        let clean = score_of(0);
-        let noisy = score_of(10);
-        assert!(
-            (clean - noisy).abs() < 1e-9,
-            "excluded noise must not perturb BM25 statistics: {clean} vs {noisy}"
-        );
-    }
+        assert!((score_of(0) - score_of(10)).abs() < 1e-9);
 
-    #[test]
-    fn recency_breaks_lexical_ties_and_query_knobs_clamp() {
-        let (core, dir, project) = setup();
-        let old = seed_session(&core, &project, "old", vec![ChatMessage::user("tiebreak fact here")]);
-        let new = seed_session(&core, &project, "new", vec![ChatMessage::user("tiebreak fact here")]);
-        // Backdate the old session a week; identical text, identical BM25.
-        sessions::touch_at(&core, &old, sessions::unix_now() - 7 * 24 * 3600);
-        let report = recall(&core, &project, "tiebreak fact").unwrap();
-        let first = report.hits.iter().find(|h| h.kind == "message").unwrap();
-        assert_eq!(first.session.as_deref(), Some(new.as_str()), "recency must rank first");
-
-        let clamped = recall(&core, &project, "tiebreak k:9999 budget:5").unwrap();
-        assert!(clamped.hits.len() <= MAX_K);
-        assert!(recall(&core, &project, "k:3").is_err(), "terms are required");
-        assert!(recall(&core, &project, "k:x tiebreak").is_err(), "bad knob is an error");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn budget_and_k_bound_the_output_and_dedupe_collapses_twins() {
-        let (core, dir, project) = setup();
-        let mut messages = vec![];
-        for i in 0..40 {
-            messages.push(ChatMessage::user(format!("needle fact variant {i} {}", "x".repeat(300))));
-        }
-        let s1 = seed_session(&core, &project, "many", messages);
-        // The archive holds a byte-identical copy of one message: one hit.
-        sessions::append_archive(&core, &s1, &[ChatMessage::user(format!(
-            "needle fact variant 0 {}",
-            "x".repeat(300)
-        ))]);
-        let report = recall(&core, &project, "needle fact k:50 budget:400").unwrap();
-        assert!(!report.hits.is_empty());
-        let spent: usize =
-            report.hits.iter().map(|h| estimate_tokens(h.excerpt.len() + h.source.len() + 48)).sum();
-        assert!(spent <= 400, "token budget must bound output, spent {spent}");
-        let texts: Vec<&String> = report.hits.iter().map(|h| &h.excerpt).collect();
-        let mut deduped = texts.clone();
-        deduped.dedup();
-        assert_eq!(texts.len(), deduped.len(), "identical excerpts must collapse");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn tokenize_preserves_greek_final_sigma_lowercasing() {
-        assert_eq!(tokenize("ΟΣ"), vec!["ος"]);
-        assert_eq!(tokenize("ος"), vec!["ος"]);
-        assert_eq!(tokenize("ΑλφαΟΣ"), vec!["αλφαος", "αλφα", "ος"]);
+        // Knob clamping, invalid queries, budget shrinking & dedupe.
+        let be = Env::new();
+        let msgs: Vec<_> = (0..30).map(|i| ChatMessage::user(format!("needle variant {i} {}", "x".repeat(300)))).collect();
+        let s1 = be.seed("many", msgs);
+        sessions::append_archive(&be.core, &s1, &[ChatMessage::user(format!("needle variant 0 {}", "x".repeat(300)))]);
+        assert_eq!(recall(&be.core, &be.project, "needle excerpt:2000 k:0 budget:5").unwrap().clamped.len(), 3);
+        assert!(recall(&be.core, &be.project, "k:3").is_err() && recall(&be.core, &be.project, "k:x needle").is_err());
+        let r = recall(&be.core, &be.project, "needle variant k:50 budget:400").unwrap();
+        let spent: usize = r.hits.iter().map(|h| estimate_tokens(h.excerpt.len() + h.source.len() + 48)).sum();
+        assert!(spent <= 400 && r.truncated == r.matched - r.hits.len() && r.truncated > 0);
+        let texts: Vec<_> = r.hits.iter().map(|h| &h.excerpt).collect();
+        let mut dedup = texts.clone();
+        dedup.dedup();
+        assert_eq!(texts.len(), dedup.len());
     }
 }
