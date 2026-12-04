@@ -68,6 +68,8 @@ fn claim_session(core: &Core, id: &str, validate: bool, reactivate: bool) -> Res
         return Ok(());
     }
     let (mut memo, _flock) = lock_store(core)?;
+    // A turn start that lost a race with the session's deletion must not bring its lock file back.
+    if reactivate && memo.removed.contains(id) { return Err(format!("session {id} was deleted")); }
     let path = session_file(core, id, "lock");
     let file = open_lock_file(&path).map_err(|e| format!("cannot open session lock {}: {e}", path.display()))?;
     let file = FileLock::try_take(file).map_err(|e| match e {
@@ -1134,6 +1136,7 @@ mod tests {
         env.core.cancel_flags.lock().unwrap().insert(id.clone(), cancel.clone());
         delete(&env.core, &id).unwrap();
         assert!(cancel.is_cancelled());
+        assert!(attach(&env.core, &id).is_err() && !session_file(&env.core, &id, "lock").exists());
         append_usage(&env.core, &id, &u(9, 1, Some(1)));
         append_compaction(&env.core, &id, &comp_rec(9, 1, "late"));
         append_archive(&env.core, &id, &[ChatMessage::user("late")]);
