@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "../../README.md"
 keywords = ["ai", "agent", "coding-agent", "llm", "cli"]
 categories = ["command-line-utilities", "development-tools"]
@@ -39,5 +38,4 @@ toml.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-# Paused time, so the token batcher's timing tests are exact.
 tokio = { workspace = true, features = ["test-util"] }

@@ -5,99 +5,40 @@ members = ["crates/core", "crates/tui"]
 [workspace.package]
 version = "2026.12.11"
 edition = "2021"
-# std's `File::lock`, which the session, index, trust, and usage locks use,
-# needs 1.89; an older rustc otherwise fails on an unstable library feature.
 rust-version = "1.89"
 license = "MIT"
 authors = ["Open Max contributors"]
 repository = "https://github.com/Max17190/open-max"
-# `homepage` and each package's `description` are what the generated Homebrew
-# formula shows; without them the formula is anonymous.
-homepage = "https://github.com/Max17190/open-max"
 
 [workspace.dependencies]
 open-max-core = { version = "2026.12.11", path = "crates/core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-# Only the runtime pieces the harness uses; "full" would drag in the rest.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "signal", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-# Only the proxy matcher the HTTP client above decides with, so a connect
-# failure can tell whether the request went through a proxy.
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 regex = "1"
-# The parser regex compiles with, already linked through it: a tool example's
-# pattern is checked by parsing it (about 1 us), not by compiling it (40 us
-# with a Unicode class such as \d) on every load.
 regex-syntax = "0.8"
 ignore = "0.4"
 globset = "0.4"
 similar = "2"
 uuid = { version = "1", features = ["v4"] }
-# The TLS stack's crypto, reused: SHA-256 content hashes (with the CPU's SHA
-# instructions), OAuth PKCE, and ID-token validation.
 ring = "0.17"
 base64 = "0.22"
-# Pure-Rust JPEG and PNG decode and re-encode for oversized tool images;
-# default features off so no rayon, C codecs or extra formats enter the binary.
 jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 png = { version = "0.17", default-features = false }
-# Hand-authored external-tool configs (.openmax/tools/*.toml); parse only.
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 libc = "0.2"
 
-# Prebuilt binaries, so installing does not require a Rust toolchain. Tagging
-# `v<version>` builds every target below and publishes them to a GitHub Release
-# with a shell installer. Unix only: the harness has 32 `cfg(unix)` blocks and
-# no Windows implementation, so no Windows target or PowerShell installer.
-#
-# `.github/workflows/release.yml` is generated from this config by
-# `dist generate`, with hand-edited steps marked `LOCAL EDIT`. The "Install
-# dist" steps fetch the upstream installer, check it against a pinned sha256,
-# and only then run it, because those jobs hold `contents: write` and build or
-# publish the release. The "Run the npm launcher under node or bun" step in
-# `publish-npm` rewrites the npm package's launcher so it runs without Node.js
-# when bun is on PATH. The "Let the installer verify with shasum where there is
-# no sha256sum" step in `build-global-artifacts` runs
-# scripts/patch-installer-checksum.sh on the shell installer, so it checks the
-# archive it downloads on macOS 14 and earlier instead of skipping the check,
-# and the "End the installer with the first command to run" step after it runs
-# scripts/patch-installer-first-command.sh, so its last line is the first run.
-# The `publish-crates` job (bound to the `crates-io` environment and wired into
-# `announce`) publishes `open-max-core` and `openmax` to crates.io via Trusted
-# Publishing (OIDC) after `host` creates the GitHub Release.
-#
-# `allow-dirty = ["ci"]` is what lets those edits survive: without it `dist plan`
-# fails the job because the checked-in workflow no longer matches what it would
-# generate. The cost is that dist will no longer update the workflow for us, so
-# bumping cargo-dist-version below means regenerating by hand, re-applying every
-# `LOCAL EDIT` step, and re-pinning the installer hash in the same commit, in
-# the Release workflow and in CI's Release plan job alike
-# (crates/tui/tests/release.rs holds both to this version and one hash). A
-# bump can also move a target to another runner: the Release build workflow's
-# matrix (.github/workflows/release-build.yml) builds each target where
-# `dist plan --output-format=json` assigns it, so re-sync it, and the default
-# runners crates/tui/tests/release.rs records, too.
 [workspace.metadata.dist]
 cargo-dist-version = "0.32.0"
 ci = "github"
 installers = ["shell", "homebrew", "npm"]
-# Homebrew's core tap does not accept third-party prebuilt binaries, so the
-# formula goes to a tap we own. `publish-jobs` is what actually pushes it on a
-# tagged release; without it the formula is only a release asset and the tap
-# stays empty. The push needs a HOMEBREW_TAP_TOKEN secret, because the
-# workflow's own GITHUB_TOKEN cannot write to another repository.
 tap = "Max17190/homebrew-tap"
 publish-jobs = ["homebrew", "npm"]
 allow-dirty = ["ci"]
-# No job of the Release workflow runs on a pull request ("skip"; the default,
-# "plan", runs its plan job there, with a token that can write the
-# repository, and skips every other job). CI's Release plan job runs the same
-# `dist plan` on every pull request instead, with a token that only reads,
-# and the release builds run after merge, in
-# .github/workflows/release-build.yml.
 pr-run-mode = "skip"
 targets = [
     "aarch64-apple-darwin",
@@ -107,41 +48,21 @@ targets = [
     "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-musl",
 ]
-# The harness already owns ~/.openmax for settings and sessions, so the binary
-# lands beside them and uninstalling is removing one directory. Installing into
-# ~/.cargo/bin would fake a Rust install on a machine that needs no Rust.
 install-path = "~/.openmax/bin"
 install-updater = false
 
-# dist 0.32 builds aarch64-apple-darwin on macos-14, which GitHub fails during
-# October 2026 brownouts and retires on November 2, 2026; one failed build
-# job stops the whole release, because `host` needs every build to pass.
 [workspace.metadata.dist.github-custom-runners]
 aarch64-apple-darwin = "macos-15"
 
-# Lean, fast binaries: full LTO and symbol stripping keep the harness tiny so
-# the model gets the machine.
 [profile.release]
 lto = "fat"
 codegen-units = 1
 strip = true
 opt-level = "s"
 
-# cargo-dist builds with `--profile dist`. Inherit release so a published binary
-# carries the same full LTO, one codegen unit, stripped symbols and size
-# optimization the CI size gate measures, rather than a second, untuned shape.
 [profile.dist]
 inherits = "release"
 
-# `cargo test` builds the test profile, which inherits this one. The terminal
-# rendering and JSON crates below are optimized (level 1): run all at once the
-# suite is CPU-bound, and this takes the TUI's unit tests, its slowest binary,
-# from 4.9 to 3.4 CPU-seconds and the whole suite from 21.2 to 19.3, for 2
-# seconds more on a clean test build (30 to 32 at 3 jobs). The other
-# dependencies stay unoptimized: optimizing every dependency saved no more and
-# doubled that clean build, since it optimizes the proc macros too, `syn`
-# first. The workspace's own crates stay unoptimized outside test builds
-# (below), so `cargo build` and `cargo run` rebuild after an edit as before.
 [profile.dev.package]
 ratatui-core.opt-level = 1
 ratatui-widgets.opt-level = 1
@@ -159,17 +80,6 @@ ryu.opt-level = 1
 itoa.opt-level = 1
 memchr.opt-level = 1
 
-# Test builds optimize the workspace's own crates too (level 2): the suite is
-# CPU-bound on ubuntu-latest, where CI holds it to 15 seconds
-# (scripts/check-suite-time.sh). Run beside each other there, it took 12.34
-# seconds with them unoptimized and 8.49 with them optimized on the slowest of
-# 2 runners, and 10.87 and 8.53 on the fastest. The build pays for it: on such
-# a runner the tests build in 203 to 223 seconds instead of 35 to 37, and
-# after a one-line edit in 28 to 35 instead of 14 to 15 (open-max-core) or 2.3
-# to 2.6 instead of 2.8 to 3.0 (openmax). Debug assertions and overflow checks
-# stay on. CI's test job and the mutation sweep build them unoptimized
-# (.github/workflows), and docs/development.md says how to on one's own
-# machine.
 [profile.test.package]
 open-max-core.opt-level = 2
 openmax.opt-level = 2
