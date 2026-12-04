@@ -1297,7 +1297,7 @@ async fn prop_p6_ce11_ce12_and_part_b_solve_and_nudge_invariants() {
     let (summary, cut) = summarize_compaction(&ctx, &sent, &mut failed_flag, &mut spend).await.unwrap();
     srv.await.unwrap();
     let caps = seen_caps.lock().unwrap().clone();
-    assert_eq!(caps, vec![8_192, 16_384], "Part B.1a: High-effort notes must start at 8192 and retry at 2x (16384)");
+    assert_eq!(caps, vec![16_384, 32_768], "Part B.1a: High-effort notes must start at 16384 and retry at 2x (32768)");
     assert!(!cut && summary.contains("Full summary:"), "got summary={summary:?}, cut={cut}");
 
     // Part B.2: SPEC_AUDIT_NOTE fires AT MOST ONCE per turn, never on RO, never <5 rounds, never under OPENMAX_CHECK.

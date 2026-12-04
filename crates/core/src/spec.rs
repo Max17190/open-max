@@ -36,12 +36,16 @@ const REQUIRED_FIELDS: [(&str, &str); 2] =
     [("tools", "name, description, command"), ("hooks", "event, command")];
 
 pub(crate) fn manifest_toml_error(err: &toml::de::Error, surface: &str) -> String {
-    let reason = match err
-        .message()
-        .strip_prefix("missing field `")
-        .and_then(|rest| rest.strip_suffix('`'))
-    {
-        None => format!("invalid TOML: {err}"),
+    manifest_parse_error(err.message(), &format!("invalid TOML: {err}"), surface)
+}
+pub(crate) fn manifest_json_error(err: &serde_json::Error, surface: &str) -> String {
+    let raw = err.to_string();
+    let msg = raw.split(" at line ").next().unwrap_or(&raw);
+    manifest_parse_error(msg, &format!("invalid JSON: {err}"), surface)
+}
+fn manifest_parse_error(msg: &str, fallback: &str, surface: &str) -> String {
+    let reason = match msg.strip_prefix("missing field `").and_then(|rest| rest.strip_suffix('`')) {
+        None => fallback.to_string(),
         Some(field) => match REQUIRED_FIELDS.iter().find(|(name, _)| *name == surface) {
             Some((_, required)) => format!(
                 "missing required field '{field}': required fields are {required} (openmax --spec {surface})"
@@ -60,10 +64,9 @@ a link to it there. A hook or tool keeps the inherited PATH, where a bare
 `openmax` may be an older build printing the same version: name
 `$OPENMAX_BIN`, set in every process the harness spawns.)
 
-One TOML file per tool: `.openmax/tools/<name>.toml` (project) or
-`~/.openmax/tools/<name>.toml` (global). Project wins on name collision.
-A tool named like a built-in (list_dir, read_file, write_file, edit_file,
-glob, grep, bash) is ignored.
+One TOML or JSON file per tool: `.openmax/tools/<name>.{toml,json}` (project)
+or `~/.openmax/tools/<name>.{toml,json}` (global). Project wins on collision
+(`.toml` wins over `.json` in the same dir); built-in names are ignored.
 
 Fields:
 - `name` (required): 1-64 chars of [a-zA-Z0-9_-]. Becomes the tool's schema name.
@@ -425,8 +428,8 @@ hooks pre → permissions → approval_mode → execute → hooks post.
 
 Grammar: `[[rules]]` tables only; unknown keys anywhere are rejected.
 - `effect` (required): `"allow"`, `"deny"`, or `"ask"`.
-- `tool` (required): exact tool name. A name no tool has never matches,
-  so the rule silently does nothing; `openmax --check` warns about that.
+- `tool` or `tools` (one required): exact tool name, `"*"` wildcard, or a
+  non-empty `tools = [...]` list (`openmax --check` warns on unknown names).
 - `arg_regex` (optional): unanchored regex; omitted or empty matches every
   call of that tool.
 
@@ -704,7 +707,7 @@ Fields (all optional in JSON; an empty `base_url`/`model` or a missing
   exchanges, note included. Unset keeps 20,000; floored at 4,000; at most a
   quarter of the trigger.
 - `compaction_max_resets`: optional cap on priced cliff compactions per turn
-  when the model has declared or built-in `prices`. Unset defaults to 3; 0 disables them.
+  when the model has declared or built-in `prices`. Unset defaults to 10; 0 disables them.
 - `max_agent_tokens`: per-turn spend ceiling, admission-enforced, including
   compaction notes. Unaffordable notes leave the history uncut unless the
   window forces a prune.

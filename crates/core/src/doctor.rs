@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-
 use crate::config::{self, ApprovalMode, Settings};
 use crate::hooks::{self, HookEvent};
 use crate::providers::{self, WireApi};
 use crate::registry::{self, ToolKind};
 use crate::{memory, permissions, prompt, sessions, skills, templates, tools, trust};
-
 #[derive(Debug)]
 pub enum Status { Ok(String), Warn(String), Err(String) }
 impl Status {
@@ -18,7 +16,6 @@ impl Status {
         match self { Status::Ok(_) => "ok", Status::Warn(_) => "warn", Status::Err(_) => "err" }
     }
 }
-
 #[derive(Debug)]
 pub struct Finding { pub kind: &'static str, pub path: PathBuf, pub status: Status }
 impl Finding {
@@ -32,12 +29,9 @@ impl Finding {
         Self { kind, path, status: Status::Err(msg.into()) }
     }
 }
-
 pub fn has_errors(findings: &[Finding]) -> bool { findings.iter().any(|f| matches!(f.status, Status::Err(_))) }
 pub fn has_warnings(findings: &[Finding]) -> bool { findings.iter().any(|f| matches!(f.status, Status::Warn(_))) }
-
 const MEMORY_NOT_INDEXED: &str = "faded from the index";
-
 pub fn default_report(findings: &[Finding]) -> (Vec<&Finding>, Option<String>) {
     let flagged: Vec<&Path> = findings.iter().filter(|f| !matches!(f.status, Status::Ok(_))).map(|f| f.path.as_path()).collect();
     let (mut rows, mut counted, mut not_indexed) = (Vec::new(), Vec::<(&str, Vec<&Path>)>::new(), 0usize);
@@ -66,7 +60,6 @@ pub fn default_report(findings: &[Finding]) -> (Vec<&Finding>, Option<String>) {
     }).collect();
     (rows, Some(format!("ok: {} (openmax --check --all lists them)", counts.join(", "))))
 }
-
 pub fn report_path(path: &Path, root: &Path) -> PathBuf {
     match path.strip_prefix(root) {
         Ok(rest) if root.parent().is_none() || rest.as_os_str().is_empty() => path.to_path_buf(),
@@ -75,12 +68,9 @@ pub fn report_path(path: &Path, root: &Path) -> PathBuf {
         Err(_) => path.to_path_buf(),
     }
 }
-
 pub fn check(project_root: &Path, data_dir: &Path) -> Vec<Finding> { check_with(project_root, data_dir, false) }
 pub fn check_for_report(project_root: &Path, data_dir: &Path) -> Vec<Finding> { check_with(project_root, data_dir, true) }
-
 type Entry = (Finding, Option<String>);
-
 fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Finding> {
     let shown = |p: &Path| if for_report { report_path(p, project_root) } else { p.to_path_buf() };
     let mut findings = Vec::new();
@@ -89,10 +79,11 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
         Ok(m) => m,
         Err(r) => { findings.push(Finding::err("trust", data_dir.join("trust.json"), r)); ApprovalMode::Ask }
     };
-
     let (mut tools_found, mut tool_meta, mut tool_clamps) = (Vec::<Entry>::new(), Vec::new(), Vec::new());
     for dir in registry::external_tool_dirs(data_dir, project_root) {
-        for path in files_with_extension(&dir, "toml") {
+        let mut paths: Vec<_> = sorted_dir_entries(&dir).into_iter().filter(|p| p.is_file() && registry::is_tool_manifest(p)).collect();
+        paths.sort_by_key(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"));
+        for path in paths {
             let mut id = None;
             let status = match read_and_parse(&path, registry::parse_tool_source) {
                 Ok((_, s)) if tools::TOOL_NAMES.contains(&s.name.as_str()) => {
@@ -130,7 +121,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     let tool_extras = clamp_findings("tool", &tools_found, tool_clamps, &tool_shadows, &tool_capped);
     findings.extend(tools_found.into_iter().map(|(f, _)| f));
     findings.extend(tool_extras);
-
     let (mut skills_found, mut skill_meta, mut skill_notes) = (Vec::<Entry>::new(), Vec::new(), Vec::new());
     for dir in skills::skill_dirs(data_dir, project_root) {
         for entry in sorted_dir_entries(&dir) {
@@ -193,7 +183,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     }
     apply_ok_notes(&mut skills_found, skill_notes);
     findings.extend(skills_found.into_iter().map(|(f, _)| f));
-
     let (mut templates_found, mut template_notes) = (Vec::<Entry>::new(), Vec::new());
     for dir in templates::template_dirs(data_dir, project_root) {
         for path in files_with_extension(&dir, "md") {
@@ -212,7 +201,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     mark_shadowed(&mut templates_found, false, &shown);
     apply_ok_notes(&mut templates_found, template_notes);
     findings.extend(templates_found.into_iter().map(|(f, _)| f));
-
     let (mut hooks_found, mut hook_events, mut hook_extras, mut hook_clamps) =
         (Vec::<Entry>::new(), Vec::<Option<&'static str>>::new(), Vec::new(), Vec::new());
     for dir in hooks::hook_dirs(data_dir, project_root) {
@@ -220,7 +208,7 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
             let id = path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
             let status = match read_and_parse(&path, hooks::parse_hook_source) {
                 Ok((text, h)) => {
-                    if let Some(r) = h.tool_filter.as_deref().and_then(|f| unknown_tool_reason(f, &known_tools, &path, project_root, "this hook never runs")) {
+                    if let Some(r) = h.tool_filter.as_deref().and_then(|f| unknown_tool_reason(f, &known_tools, &path, project_root, "this hook never runs", false)) {
                         hook_extras.push(Finding::warn("hook", path.clone(), r));
                     }
                     let max_t = hooks::max_timeout_secs(h.event, h.blocking);
@@ -264,14 +252,15 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     hook_extras.extend(clamp_findings("hook", &hooks_found, hook_clamps, &hook_shadows, &hook_capped));
     findings.extend(hooks_found.into_iter().map(|(f, _)| f));
     findings.extend(hook_extras);
-
     for path in permissions::permission_files(data_dir, project_root) {
         let Some(result) = permissions::check_file_for_mode(&path, data_dir, mode) else { continue };
         match result {
             Ok((rule_tools, ignored_verdict)) => {
-                for (i, tool) in rule_tools.iter().enumerate() {
-                    if let Some(r) = unknown_tool_reason(tool, &known_tools, &path, project_root, &format!("rule {} never matches", i + 1)) {
-                        findings.push(Finding::warn("permissions", path.clone(), r));
+                for (i, tools) in rule_tools.iter().enumerate() {
+                    for tool in tools {
+                        if let Some(r) = unknown_tool_reason(tool, &known_tools, &path, project_root, &format!("rule {} never matches", i + 1), true) {
+                            findings.push(Finding::warn("permissions", path.clone(), r));
+                        }
                     }
                 }
                 let ignored = match ignored_verdict {
@@ -292,7 +281,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
             Err(r) => findings.push(Finding::err("permissions", path, r)),
         }
     }
-
     let path = providers::providers_path(data_dir);
     if let Some(result) = providers::check_file(&path) {
         match result {
@@ -303,7 +291,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
             Err(r) => findings.push(Finding::err("providers", path, r)),
         }
     }
-
     let settings_path = config::settings_path(data_dir);
     if settings_path.exists() {
         let status = match config::load(data_dir) {
@@ -343,7 +330,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
         };
         findings.push(Finding { kind: "settings", path: settings_path, status });
     }
-
     if let Some((path, reason)) = sessions::index_damage(data_dir) {
         let mut aside = path.with_extension("json.damaged");
         let mut n = 1;
@@ -357,7 +343,6 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
             format!("{reason}; close every openmax, then move it aside to start a new index: mv -n {index} {} && test ! -e {index} || {{ echo 'the index was not moved; run openmax --check again'; false; }}", shell_quote(&aside)),
         ));
     }
-
     findings.extend(memory_findings(project_root));
     findings.extend(unread_paths(project_root));
     findings.extend(global_unread_paths(data_dir));
@@ -370,17 +355,14 @@ fn check_with(project_root: &Path, data_dir: &Path, for_report: bool) -> Vec<Fin
     }
     findings
 }
-
 pub fn shell_quote(path: &Path) -> String { format!("'{}'", path.to_string_lossy().replace('\'', "'\\''")) }
 pub fn trust_command(project: &Path) -> String { format!("cd {} && openmax --trust-project", shell_quote(project)) }
 fn name_is_hidden(name: &std::ffi::OsStr) -> bool { name.to_string_lossy().starts_with('.') }
-
 fn dir_has_md(dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else { return false };
     rd.flatten().map(|e| e.path()).filter(|p| !p.file_name().is_some_and(name_is_hidden))
         .any(|p| if p.is_dir() { dir_has_md(&p) } else { p.extension().is_some_and(|e| e == "md") })
 }
-
 fn memory_findings(project_root: &Path) -> Vec<Finding> {
     let mut findings = Vec::new();
     let dir = project_root.join(memory::MEMORY_DIR);
@@ -429,19 +411,16 @@ fn memory_findings(project_root: &Path) -> Vec<Finding> {
     }
     findings
 }
-
 #[derive(Debug)]
 pub struct ExampleVerdict { pub tool: String, pub path: PathBuf, pub result: Result<(), String> }
 const RUN_EXAMPLES_STACK: &str = "OPENMAX_RUN_EXAMPLES";
 const EXAMPLE_DETAIL_CHARS: usize = 2_000;
-
 pub async fn run_examples(
     project_root: &Path, data_dir: &Path, report: impl FnMut(&ExampleVerdict),
 ) -> Result<Vec<ExampleVerdict>, String> {
     let stack = std::env::var(RUN_EXAMPLES_STACK).unwrap_or_default();
     run_examples_within(project_root, data_dir, &stack, report).await
 }
-
 async fn run_examples_within(
     project_root: &Path, data_dir: &Path, stack: &str, mut report: impl FnMut(&ExampleVerdict),
 ) -> Result<Vec<ExampleVerdict>, String> {
@@ -500,7 +479,6 @@ async fn run_examples_within(
     }
     Ok(results)
 }
-
 fn example_verdict(outcome: &tools::ToolOutcome, example: &registry::ToolExample) -> Result<(), String> {
     if !outcome.ok { return Err(format!("example run failed; got:\n{}", detail(&outcome.output))); }
     let Some(pat) = &example.expect_regex else { return Ok(()) };
@@ -515,7 +493,6 @@ fn detail(output: &str) -> String {
     lines.extend(text[start..].lines().map(|l| format!("        {l}")));
     lines.join("\n")
 }
-
 #[cfg(unix)]
 fn watch_cancel_signals(cancel: std::sync::Arc<crate::state::CancelToken>) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -532,7 +509,6 @@ fn watch_cancel_signals(cancel: std::sync::Arc<crate::state::CancelToken>) {
 }
 #[cfg(not(unix))]
 fn watch_cancel_signals(_: std::sync::Arc<crate::state::CancelToken>) {}
-
 fn hygiene_findings(project_root: &Path, data_dir: &Path, tools: &[(String, PathBuf)], skills: &[(String, PathBuf)]) -> Vec<Finding> {
     const MIN_SIGNAL_CALLS: u64 = 50;
     let Ok(usage) = sessions::load_extension_usage(data_dir, project_root) else { return Vec::new() };
@@ -550,13 +526,11 @@ fn hygiene_findings(project_root: &Path, data_dir: &Path, tools: &[(String, Path
     }
     findings
 }
-
-fn unknown_tool_reason(tool: &str, known: &[String], path: &Path, project_root: &Path, consequence: &str) -> Option<String> {
-    if !path.starts_with(project_root) || known.iter().any(|k| k == tool) { return None; }
+fn unknown_tool_reason(tool: &str, known: &[String], path: &Path, project_root: &Path, consequence: &str, allow_wildcard: bool) -> Option<String> {
+    if (allow_wildcard && tool == "*") || !path.starts_with(project_root) || known.iter().any(|k| k == tool) { return None; }
     let hint = known.iter().find(|k| near(k, tool)).map_or(String::new(), |k| format!(", did you mean '{k}'"));
     Some(format!("no tool named '{tool}' exists in this project, so {consequence}{hint}"))
 }
-
 pub(crate) fn missing_command_reason(command: &str, project_root: &Path) -> Option<(String, String)> {
     let command = command.trim();
     if command.is_empty() { return None; }
@@ -583,7 +557,6 @@ fn missing_target_reason(command: &str, args: &[String], project_root: &Path) ->
         Some(("create it".into(), format!("command '{}' runs '{script}', which does not exist from the project root", command.trim())))
     })
 }
-
 fn apply_ok_notes(entries: &mut [Entry], notes: Vec<(usize, String)>) {
     for (i, r) in notes {
         if matches!(entries[i].0.status, Status::Ok(_)) { entries[i].0.status = Status::Warn(r); }
@@ -594,11 +567,11 @@ fn clamp_findings(kind: &'static str, entries: &[Entry], clamps: Vec<(usize, Str
         .map(|(i, r)| Finding::warn(kind, entries[i].0.path.clone(), r)).collect()
 }
 fn clamped_reason(text: &str, (key, unit): (&str, &str), what: &str, min: u64, max: u64) -> Option<String> {
-    let written = toml::from_str::<toml::Value>(text).ok()?.as_table()?.get(key)?.as_integer()?;
+    let written = toml::from_str::<toml::Value>(text).ok().and_then(|v| v.as_table()?.get(key)?.as_integer())
+        .or_else(|| serde_json::from_str::<serde_json::Value>(text).ok()?.get(key)?.as_i64())?;
     let eff = written.clamp(min as i64, max as i64);
     (written != eff).then(|| format!("{key} = {written} is outside the documented {min}..{max} range, so this {what} is clamped to {eff}{unit}, not {written}"))
 }
-
 fn desc_cap(written: &str, cap: usize, prefix: &str, field: &str, where_: &str, tail: &str) -> Option<String> {
     let chars = written.chars().count();
     (chars > cap).then(|| format!("'{prefix}' has a {chars}-char `{field}`, past the {cap}-char cap: {where_} shows the first {cap} chars and cuts the rest{tail}"))
@@ -622,7 +595,6 @@ fn skill_description_gap(text: &str, name: &str) -> Option<String> {
     }
     desc_cap(&w.unwrap_or_default(), skills::MAX_SKILL_DESC_CHARS, name, "description:", "the frozen skills index", ", so whatever the tail says (often the \"when\") never reaches the model")
 }
-
 fn mark_shadowed(entries: &mut [Entry], first_wins: bool, shown: &dyn Fn(&Path) -> PathBuf) -> HashSet<usize> {
     let mut winner = HashMap::new();
     for (i, (_, id)) in entries.iter().enumerate() {
@@ -658,19 +630,21 @@ fn mark_beyond_cap(
     }
     marked
 }
-
 const PROJECT_DIRS: &[(&str, &str)] = &[(".openmax", "tools"), (".openmax", "hooks"), (".openmax", "memory"), (".agents", "skills"), (".agents", "prompts")];
 const GLOBAL_DIRS: &[&str] = &["tools", "hooks", "skills", "prompts"];
 const CONFIG_EXTENSIONS: &[&str] = &["yaml", "yml", "json", "ini", "cfg", "conf", "txt"];
-
 fn wrong_ext_for(dir: &Path, child: &str, dir_label: &str) -> Vec<Finding> {
-    let Some(want) = (match child { "tools" | "hooks" => Some("toml"), "prompts" => Some("md"), _ => None }) else { return Vec::new() };
+    let (ok, label): (&[&str], &str) = match child {
+        "tools" => (&["toml", "json"], ".toml or .json"),
+        "hooks" => (&["toml"], ".toml"),
+        "prompts" => (&["md"], ".md"),
+        _ => return Vec::new(),
+    };
     sorted_dir_entries(dir).into_iter()
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e != want && (CONFIG_EXTENSIONS.contains(&e) || e == "toml" || near(e, want))))
-        .map(|path| Finding::warn("path", path, format!("not read; {dir_label} is read as .{want} only")))
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| !ok.contains(&e) && (CONFIG_EXTENSIONS.contains(&e) || e == "toml" || ok.iter().any(|w| near(e, w)))))
+        .map(|path| Finding::warn("path", path, format!("not read; {dir_label} is read as {label} only")))
         .collect()
 }
-
 fn unread_paths(project_root: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
     for parent in [".openmax", ".agents"] {
@@ -694,7 +668,6 @@ fn unread_paths(project_root: &Path) -> Vec<Finding> {
     }
     out
 }
-
 fn global_unread_paths(data_dir: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
     for path in sorted_dir_entries(data_dir) {
@@ -710,7 +683,6 @@ fn global_unread_paths(data_dir: &Path) -> Vec<Finding> {
     }
     out
 }
-
 fn agent_skills_name_issue(name: &str) -> Option<String> {
     let len = name.chars().count();
     let issues: Vec<&str> = [
@@ -724,7 +696,6 @@ fn agent_skills_name_issue(name: &str) -> Option<String> {
         issues.join("; ")
     ))
 }
-
 fn miscased_skill_file(dir: &Path) -> Option<PathBuf> {
     fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
         p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n != "SKILL.md" && n.eq_ignore_ascii_case("SKILL.md"))
@@ -742,7 +713,6 @@ fn nested_skill_md(dir: &Path) -> Option<PathBuf> {
     }
     None
 }
-
 pub(crate) fn near(a: &str, b: &str) -> bool {
     if a == b { return false; }
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -781,10 +751,8 @@ fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
 fn files_with_extension(dir: &Path, ext: &str) -> Vec<PathBuf> {
     sorted_dir_entries(dir).into_iter().filter(|p| p.extension().is_some_and(|e| e == ext) && p.is_file()).collect()
 }
-
 #[cfg(test)]
 pub(crate) fn check_at(project_root: &Path, data_dir: &Path) -> Vec<Finding> { check(project_root, data_dir) }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,5 +970,35 @@ mod tests {
         let crate::registry::ToolKind::External(tool) = big.kind else { panic!() };
         let err = example_verdict(&crate::tools::ToolOutcome::ok("aaaa".into()), tool.example.as_ref().unwrap()).unwrap_err();
         assert!(err.contains("size limit") && !err.contains('\n'));
+    }
+
+    #[test]
+    fn apex_v10_doctor_validates_json_tools_and_wildcard_permissions() {
+        let root = TempDir::new();
+        let data = TempDir::new();
+        write(
+            root.join(".openmax/tools/hello.json"),
+            r#"{"name":"hello","description":"say hi","command":"/bin/sh","args":["-c","echo hi"],"timeout_secs":9999}"#,
+        );
+        write(
+            root.join(".openmax/permissions.toml"),
+            "[[rules]]\neffect = \"allow\"\ntools = [\"*\", \"hello\"]\n\n[[rules]]\neffect = \"deny\"\ntool = \"typo_tool\"\n",
+        );
+        write(
+            root.join(".openmax/hooks/star.toml"),
+            "event = \"pre_tool_use\"\ntool = \"*\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"true\"]\n",
+        );
+        let fs = check(root.path(), data.path());
+        let msgs: Vec<String> = fs.iter().map(|f| format!("{:?}", f.status)).collect();
+        assert!(!msgs.iter().any(|m| m.contains("not read;")), "json tool must not warn wrong ext: {msgs:?}");
+        assert!(!msgs.iter().any(|m| m.contains("no tool named '*'") && m.contains("rule 1")), "wildcard in permissions must not warn: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("no tool named 'typo_tool'") && m.contains("rule 2 never matches")), "rule index must be 2, not 3: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("Ok(\"2 rules\")")), "must report true 2 rules, not 3: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("no tool named '*'") && m.contains("this hook never runs")), "wildcard in hook must warn: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("timeout_secs = 9999")), "clamped timeout in json tool must warn: {msgs:?}");
+        write(root.join(".openmax/tools/a.toml"), "name = \"same\"\ndescription = \"toml\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo t\"]\n");
+        write(root.join(".openmax/tools/z.json"), r#"{"name":"same","description":"json","command":"/bin/sh","args":["-c","echo j"]}"#);
+        let fs2 = check(root.path(), data.path());
+        assert!(fs2.iter().any(|f| f.path.ends_with("z.json") && matches!(&f.status, Status::Warn(w) if w.contains("a.toml"))), "{fs2:?}");
     }
 }

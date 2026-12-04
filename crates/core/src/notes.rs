@@ -610,7 +610,7 @@ fn read_slice_target(args: &serde_json::Value) -> Opt<String> {
     let (fs, paths) = (args["files"].as_array(), crate::tools::read_target_paths(args));
     if fs.is_some_and(|a| a.len() >= 2) || paths.len() != 1 { return None; }
     let e = fs.filter(|a| a.len() == 1).map_or(args, |a| &a[0]);
-    let lim = e["limit"].as_u64().is_some_and(|l| l <= 150);
+    let lim = e["limit"].as_u64().is_some_and(|l| l > 0 && l <= 150);
     let rng = e["ranges"].as_array().filter(|a| a.len() == 1).is_some_and(|a| {
         let (s, end) = a[0].as_array().map_or((a[0]["start"].as_u64(), a[0]["end"].as_u64()), |p| (p.first().and_then(|v| v.as_u64()), p.get(1).and_then(|v| v.as_u64())));
         s.zip(end).is_some_and(|(s, end)| end.saturating_sub(s) <= 150)
@@ -750,11 +750,12 @@ pub(crate) struct ClosingState {
     pub(crate) executed_rounds: usize,
     round_executed: bool,
     edit_cycle: u32,
-    asked_cycle: Option<u32>,
+    unverified_asked_cycle: Option<u32>,
     asked_failure: bool,
     asked_daemon: bool,
     asked_zero_edit: bool,
     emitted_count: u8,
+    nudge_counts: [u8; 7],
     edited_after_bash: bool,
     pub(crate) last_bash_failed: bool,
     had_passing_bash: bool,
@@ -944,47 +945,44 @@ impl<'a> ClosingCheck<'a> {
                 return Some(format!("[harness: {name} has been edited {count} times without a passing verification. Step back, re-check your root assumptions, or isolate a minimal reproducer before editing again.]"));
             }
         }
+        const CAP: u8 = 3;
         let (r, s) = (self.st.executed_rounds, &mut self.st);
-        let fire = |streak: &mut u8, min: u8, next: &mut usize, cool: usize| {
-            let ok = *streak >= min && r >= *next;
-            if ok { (*streak, *next) = (0, r + cool); }
+        let [c0, c1, c2, c3, c4, c5, c6] = &mut s.nudge_counts;
+        let f = |st: &mut u8, nx: &mut usize, (m, k), c: &mut u8| {
+            let ok = *st >= m && r >= *nx && *c < CAP;
+            if ok { (*st, *nx, *c) = (0, r + k, *c + 1); }
             ok
         };
         if s.bash_ms_since_edit >= 180_000 && s.bash_timeouts_since_edit >= 2 && s.long_bash_nudged_cycle != Some(s.edit_cycle) {
             s.long_bash_nudged_cycle = Some(s.edit_cycle);
             return Some(LONG_BASH_PACE_NOTE.into());
         }
-        if fire(&mut s.bash_edit_streak, 3, &mut s.bash_edit_next, 8) { return Some(BASH_EDIT_BYPASS_NOTE.into()); }
-        if fire(&mut s.edit_bash_pairs, 2, &mut s.edit_bash_next, 8) { return Some(EDIT_BASH_VERIFY_NOTE.into()); }
+        if f(&mut s.bash_edit_streak, &mut s.bash_edit_next, (3, 8), c6) { return Some(BASH_EDIT_BYPASS_NOTE.into()); }
+        if f(&mut s.edit_bash_pairs, &mut s.edit_bash_next, (2, 8), c0) { return Some(EDIT_BASH_VERIFY_NOTE.into()); }
         if s.post_verify_ro >= 6 && s.converge_nudged != Some(s.edit_cycle) {
             (s.converge_nudged, s.post_verify_ro, s.single_ro_streak, s.insp_streak) = (Some(s.edit_cycle), 0, 0, 0);
             return Some(CLEAN_PASS_CONVERGE_NOTE.into());
         }
-        if s.slice_target.as_ref().is_some_and(|(_, n)| *n >= 3) && r >= s.slice_next {
-            (s.slice_target, s.slice_next, s.single_ro_streak, s.insp_streak) = (None, r + 5, 0, 0);
+        if s.slice_target.as_ref().is_some_and(|(_, n)| *n >= 3) && r >= s.slice_next && *c1 < CAP {
+            (s.slice_target, s.slice_next, s.single_ro_streak, s.insp_streak, *c1) = (None, r + 5, 0, 0, *c1 + 1);
             s.single_ro_next = s.single_ro_next.max(r + 5);
             return Some(SLICE_SPIN_NOTE.into());
         }
         if r >= s.cmd_streak_next {
-            let batch_note = |n, what: &str| {
-                format!("[harness: {n} consecutive single-command {what} calls. Batch or script the full inspection/check in one shell command instead of stepping one call per turn.]")
-            };
-            if s.cmd_streak.as_ref().is_some_and(|(_, _, n)| *n >= 5) {
+            let note = |n, w: &str| format!("[harness: {n} consecutive single-command {w} calls. Batch or script the full inspection/check in one shell command instead of stepping one call per turn.]");
+            if s.cmd_streak.as_ref().is_some_and(|(_, _, n)| *n >= 5) && *c2 < CAP {
                 let (h, _, n) = s.cmd_streak.take().unwrap();
-                (s.cmd_streak_next, s.single_ro_streak, s.insp_streak) = (r + 6, 0, 0);
-                return Some(batch_note(n, &format!("`{h}`")));
+                (s.cmd_streak_next, s.single_ro_streak, s.insp_streak, *c2) = (r + 6, 0, 0, *c2 + 1);
+                return Some(note(n, &format!("`{h}`")));
             }
-            if s.insp_streak >= 4 {
+            if s.insp_streak >= 4 && *c3 < CAP {
                 let n = s.insp_streak;
-                (s.cmd_streak_next, s.insp_streak, s.single_ro_streak, s.cmd_streak) = (r + 6, 0, 0, None);
-                return Some(batch_note(n, "bash inspection"));
+                (s.cmd_streak_next, s.insp_streak, s.single_ro_streak, s.cmd_streak, *c3) = (r + 6, 0, 0, None, *c3 + 1);
+                return Some(note(n, "bash inspection"));
             }
         }
-        if fire(&mut s.single_edit_streak, 3, &mut s.single_edit_next, 8) { return Some(SINGLE_EDIT_BATCH_NOTE.into()); }
-        if fire(&mut s.single_ro_streak, 3, &mut s.single_ro_next, 6) {
-            s.insp_streak = 0;
-            return Some(MICRO_STEP_NOTE.into());
-        }
+        if f(&mut s.single_edit_streak, &mut s.single_edit_next, (3, 8), c4) { return Some(SINGLE_EDIT_BATCH_NOTE.into()); }
+        if f(&mut s.single_ro_streak, &mut s.single_ro_next, (3, 6), c5) { s.insp_streak = 0; return Some(MICRO_STEP_NOTE.into()); }
         None
     }
     pub(crate) fn before_bash(&self, name: &str, args: &serde_json::Value) -> Opt<BashSnapshot> {
@@ -1078,6 +1076,7 @@ impl<'a> ClosingCheck<'a> {
                     if !is_masked_verify_cmd(vcmd)
                         && !crate::compaction::is_trivial_inspect_bash(vcmd)
                         && !is_pure_file_write_cmd(vcmd)
+                        && !is_recall_only_cmd(vcmd)
                         && !has_unhandled_crash_output(body)
                     {
                         self.mark_verified();
@@ -1140,7 +1139,7 @@ impl<'a> ClosingCheck<'a> {
             let rest = &segs[idx + 1..];
             !rest.is_empty()
                 && rest.iter().all(|(s, _)| !s.contains('>') && !s.contains("<<"))
-                && rest.iter().any(|(s, _)| { let s = s.trim(); !s.is_empty() && !triv(s) && !is_pure_file_write_cmd(s) })
+                && rest.iter().any(|(s, _)| { let s = s.trim(); !s.is_empty() && !triv(s) && !is_pure_file_write_cmd(s) && !is_recall_only_cmd(s) })
         });
         let quiet_assert = segs.iter().any(|(s, _)| {
             let w = cmd_head(s).0;
@@ -1152,7 +1151,7 @@ impl<'a> ClosingCheck<'a> {
         let ro_triv = self.st.mutated.is_empty() && !changed && triv(&cmd);
         if !ok {
             if !ro_triv && !(self.st.had_passing_bash && !changed && e1 && !quiet_assert) { self.mark_bash_fail(!changed); }
-        } else if clean_pass && ((artifact_only && !was_dirty) || (changed && trailing_v) || (!changed && !triv(&cmd) && !is_pure_file_write_cmd(&cmd))) {
+        } else if clean_pass && ((artifact_only && !was_dirty) || (changed && trailing_v) || (!changed && !triv(&cmd) && !is_pure_file_write_cmd(&cmd) && !is_recall_only_cmd(&cmd))) {
             self.mark_verified();
         }
         changed
@@ -1176,12 +1175,14 @@ impl<'a> ClosingCheck<'a> {
         let (dirty, has_ws_edit) = (self.is_dirty(), self.has_ws_edit());
         let zero_edit_due = !self.st.asked_zero_edit && self.st.executed_rounds >= 5 && self.st.mutated.is_empty() && looks_incomplete_reply(reply) && !self.has_workspace_changes();
         let s = &mut self.st;
-        let unverified = dirty && s.asked_cycle != Some(s.edit_cycle);
+        let unverified = dirty && s.unverified_asked_cycle != Some(s.edit_cycle);
         let failed_bash = !s.mutated.is_empty() && s.last_bash_failed && !s.asked_failure;
-        let spec_audit_due = !dirty && has_ws_edit && !s.last_bash_failed && !s.spec_audited && s.executed_rounds >= 5 && s.asked_cycle != Some(s.edit_cycle) && s.converge_nudged != Some(s.edit_cycle);
+        let spec_audit_due = !dirty && has_ws_edit && !s.last_bash_failed && !s.spec_audited && s.executed_rounds >= 5;
         let note = if unverified && (s.edited_after_bash || !failed_bash) {
+            s.unverified_asked_cycle = Some(s.edit_cycle);
             Some(UNVERIFIED_EDIT_NOTE.into())
         } else if failed_bash {
+            s.unverified_asked_cycle = Some(s.edit_cycle);
             Some(FAILING_BASH_NOTE.into())
         } else if !s.asked_daemon {
             let ds: Vec<_> = s.daemons.iter().filter(|d| proc_watch::alive_start(d.0) != Some(d.1)).map(|d| format!("{} (pid {})", d.2, d.0)).collect();
@@ -1191,10 +1192,24 @@ impl<'a> ClosingCheck<'a> {
             .or_else(|| zero_edit_due.then(|| { s.asked_zero_edit = true; ZERO_EDIT_STOP_NOTE.into() }))
             .or_else(|| spec_audit_due.then(|| { s.spec_audited = true; SPEC_AUDIT_NOTE.into() }));
         if note.is_some() {
-            (s.asked_cycle, s.asked_failure, s.asked_daemon, s.emitted_count) = (Some(s.edit_cycle), true, true, s.emitted_count.saturating_add(1));
+            (s.asked_failure, s.asked_daemon, s.emitted_count) = (true, true, s.emitted_count.saturating_add(1));
         }
         note
     }
+}
+fn is_recall_only_cmd(cmd: &str) -> bool {
+    let mut saw = false;
+    for (raw, _) in split_shell_segments(cmd) {
+        let t = raw.trim();
+        if t.is_empty() || crate::compaction::is_trivial_inspect_bash(t) { continue; }
+        let ws = shell_words(clean_seg(t));
+        let mut it = ws.into_iter().skip_while(|w| matches!(*w, "env" | "command" | "exec") || w.contains('='));
+        let h = it.next().map_or("", |w| w.trim_matches(['\'', '"']));
+        let bin = matches!(h, "openmax" | "$OPENMAX_BIN" | "${OPENMAX_BIN}") || h.ends_with("/openmax");
+        if !bin || !it.any(|a| a == "--recall" || a.starts_with("--recall=")) { return false; }
+        saw = true;
+    }
+    saw
 }
 pub(crate) async fn save_note(core: &AC, id: &str, m: &mut Msgs, note: String) {
     insert_note(core, id, m, m.len(), note);
@@ -1213,14 +1228,34 @@ pub(crate) fn request_budget_start_note(budget: usize, used: usize, noted: &mut 
     };
     format!("{BUDGET_NOTE_MARK} this task has a soft budget of {budget} model requests{pace} It is guidance, not a limit: plan to finish and verify the task within it.]")
 }
+pub(crate) fn iter_wrapup_note(max: usize, used: usize, noted: &mut usize) -> Opt<String> {
+    let rem = max.saturating_sub(used);
+    if max < 20 || rem == 0 { return None; }
+    let (u, m) = (used.saturating_mul(100), max);
+    let (st, msg) = if u >= m.saturating_mul(95) || rem <= 3 {
+        (95, "Finish final verification now and give your closing answer so the run exits cleanly.")
+    } else if u >= m.saturating_mul(85) {
+        (85, "Converge on your solution, verify on disk, and prepare to finish.")
+    } else { return None };
+    if st <= *noted { return None; }
+    *noted = st;
+    Some(format!("[harness: {used} of {max} iterations used ({rem} left before hard stop). {msg}]"))
+}
 #[inline(never)]
-pub(crate) fn round_budget_note(b: &mut OU, p: Opt<f64>, u: usize, n: &mut usize) -> Opt<String> {
+pub(crate) fn round_budget_note(b: &mut OU, p: Opt<f64>, u: usize, max_iters: usize, n: &mut usize) -> Opt<String> {
     if let Some(c) = p.filter(|_| b.is_none()) {
         let set = ((c * u as f64).ceil() as usize).max(u + 1);
         *b = Some(set);
+        *n = 0;
         return Some(request_budget_start_note(set, u, n));
     }
-    request_budget_note((*b)?, u, n)
+    match *b {
+        Some(budget) => request_budget_note(budget, u, n).or_else(|| {
+            let urgent = budget > max_iters && (u.saturating_mul(100) >= max_iters.saturating_mul(95) || max_iters.saturating_sub(u) <= 3);
+            urgent.then(|| iter_wrapup_note(max_iters, u, n)).flatten()
+        }),
+        None => iter_wrapup_note(max_iters, u, n),
+    }
 }
 pub(crate) fn request_budget_note(budget: usize, used: usize, noted: &mut usize) -> Option<String> {
     Some(format!("{BUDGET_NOTE_MARK} {} Prioritize finishing and verifying the task.]", budget_used(budget, used, noted)?))
@@ -1919,6 +1954,149 @@ mod tests {
             }
         }
         assert_eq!(rc.bash_loop_block("bash", &rep_args), Some(BASH_LOOP_BLOCK_NOTE));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apex_v10_spec_audit_recall_nudge_caps_and_iter_wrapup() {
+        let dir = std::env::temp_dir().join(format!("omx-v10-notes-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("app.py");
+        fs::write(&app, "print(1)\n").unwrap();
+        let mk_tc = |n: &str, a: serde_json::Value| ToolCall { id: "c".into(), kind: "function".into(), function: ToolCallFunction { name: n.into(), arguments: a.to_string() }, extra_content: None };
+
+        // 1. UNVERIFIED_EDIT_NOTE never suppresses SPEC_AUDIT_NOTE on the next clean stop!
+        let mut cc = ClosingCheck::new(&dir);
+        fs::write(&app, "print(2)\n").unwrap();
+        cc.record("write_file", &serde_json::json!({"path": "app.py", "content": "print(2)\n"}), true, true, "ok", None);
+        for _ in 0..4 { cc.end_round(true); }
+        // openmax --recall MUST NOT clear dirty!
+        for recall_cmd in ["openmax --recall foo", "$OPENMAX_BIN --recall=bar", "openmax --recall 'baz' | head -5"] {
+            assert!(is_recall_only_cmd(recall_cmd), "should be recall-only: {recall_cmd}");
+            cc.record("bash", &serde_json::json!({"command": recall_cmd}), true, true, "hit 1", None);
+            assert!(cc.is_dirty(), "recall must not clear dirty: {recall_cmd}");
+        }
+        assert!(!is_recall_only_cmd("openmax --recall foo && pytest -q"));
+        assert_eq!(cc.note_if_due_with_env(4, 30, false, None).as_deref(), Some(UNVERIFIED_EDIT_NOTE));
+        // Now run a real passing verification -> next clean stop MUST emit SPEC_AUDIT_NOTE!
+        cc.record("bash", &serde_json::json!({"command": "python3 app.py"}), true, true, "2\n", None);
+        cc.end_round(true);
+        assert!(!cc.is_dirty());
+        assert_eq!(cc.note_if_due_with_env(6, 30, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+        assert_eq!(cc.note_if_due_with_env(7, 30, false, None), None);
+
+        // 2. CLEAN_PASS_CONVERGE_NOTE never suppresses SPEC_AUDIT_NOTE!
+        let mut cc2 = ClosingCheck::new(&dir);
+        fs::write(&app, "print(3)\n").unwrap();
+        cc2.record("write_file", &serde_json::json!({"path": "app.py", "content": "print(3)\n"}), true, true, "ok", None);
+        cc2.end_round(true);
+        cc2.observe_round(&[mk_tc("write_file", serde_json::json!({"path": "app.py"}))]);
+        cc2.record("bash", &serde_json::json!({"command": "python3 app.py"}), true, true, "3\n", None);
+        cc2.end_round(true);
+        cc2.observe_round(&[mk_tc("bash", serde_json::json!({"command": "python3 app.py"}))]);
+        for _ in 0..6 {
+            cc2.end_round(true);
+            cc2.observe_round(&[mk_tc("read_file", serde_json::json!({"path": "app.py"}))]);
+        }
+        assert_eq!(cc2.take_loop_hint().as_deref(), Some(CLEAN_PASS_CONVERGE_NOTE));
+        assert_eq!(cc2.note_if_due_with_env(8, 30, false, None).as_deref(), Some(SPEC_AUDIT_NOTE));
+
+        // 3. All 6 coaching nudges cap strictly at 3 per category per turn, while LONG_BASH_PACE_NOTE stays uncapped across cycles.
+        let mut nc = ClosingCheck::new(&dir);
+        let mut micro = 0;
+        for _ in 0..40 {
+            nc.end_round(true);
+            nc.observe_round(&[mk_tc("read_file", serde_json::json!({"path": "app.py"}))]);
+            if nc.take_loop_hint().as_deref() == Some(MICRO_STEP_NOTE) { micro += 1; }
+        }
+        assert_eq!(micro, 3);
+        let mut sc = ClosingCheck::new(&dir);
+        let mut slice_n = 0;
+        for _ in 0..40 {
+            sc.end_round(true);
+            sc.observe_round(&[mk_tc("read_file", serde_json::json!({"path": "app.py", "offset": 1, "limit": 20}))]);
+            if sc.take_loop_hint().as_deref() == Some(SLICE_SPIN_NOTE) { slice_n += 1; }
+        }
+        assert_eq!(slice_n, 3);
+        let mut eb = ClosingCheck::new(&dir);
+        let mut eb_n = 0;
+        for i in 0..60 {
+            eb.end_round(true);
+            let call = if i % 2 == 0 { mk_tc("edit_file", serde_json::json!({"path": "app.py"})) } else { mk_tc("bash", serde_json::json!({"command": "pytest"})) };
+            eb.observe_round(&[call]);
+            if eb.take_loop_hint().as_deref() == Some(EDIT_BASH_VERIFY_NOTE) { eb_n += 1; }
+        }
+        assert_eq!(eb_n, 3);
+        let mut se = ClosingCheck::new(&dir);
+        let mut se_n = 0;
+        for _ in 0..50 {
+            se.end_round(true);
+            se.observe_round(&[mk_tc("edit_file", serde_json::json!({"path": "app.py"}))]);
+            if se.take_loop_hint().as_deref() == Some(SINGLE_EDIT_BATCH_NOTE) { se_n += 1; }
+        }
+        assert_eq!(se_n, 3);
+        let mut cs = ClosingCheck::new(&dir);
+        let mut cmd_n = 0;
+        for i in 0..60 {
+            cs.end_round(true);
+            cs.observe_round(&[mk_tc("bash", serde_json::json!({"command": format!("pytest -k test_{i}")}))]);
+            if cs.take_loop_hint().is_some_and(|h| h.contains("`pytest`")) { cmd_n += 1; }
+        }
+        assert_eq!(cmd_n, 3);
+        let mut ins = ClosingCheck::new(&dir);
+        let mut ins_n = 0;
+        let cmds = ["ls -la", "grep x app.py", "wc -l app.py", "stat app.py"];
+        for i in 0..60 {
+            ins.end_round(true);
+            ins.observe_round(&[mk_tc("bash", serde_json::json!({"command": cmds[i % 4]}))]);
+            if ins.take_loop_hint().is_some_and(|h| h.contains("bash inspection")) { ins_n += 1; }
+        }
+        assert_eq!(ins_n, 3);
+        // LONG_BASH_PACE_NOTE stays uncapped across edit cycles (fires 4 times across 4 cycles).
+        let mut lb = ClosingCheck::new(&dir);
+        let mut lb_n = 0;
+        for i in 0..4 {
+            fs::write(&app, format!("print({i})\n")).unwrap();
+            lb.record("write_file", &serde_json::json!({"path": "app.py", "content": format!("print({i})\n")}), true, true, "ok", None);
+            lb.observe_bash_time(std::time::Duration::from_secs(100), "timed out after 100s");
+            lb.observe_bash_time(std::time::Duration::from_secs(100), "timed out after 100s");
+            if lb.take_loop_hint().as_deref() == Some(LONG_BASH_PACE_NOTE) { lb_n += 1; }
+        }
+        assert_eq!(lb_n, 4);
+
+        // 4. iter_wrapup_note countdown at 85% and 95%/rem<=3 when max>=20 and request_budget is None.
+        let mut noted = 0usize;
+        assert_eq!(iter_wrapup_note(19, 17, &mut noted), None);
+        assert_eq!(iter_wrapup_note(300, 254, &mut noted), None);
+        let n85 = iter_wrapup_note(300, 255, &mut noted).unwrap();
+        assert!(n85.contains("255 of 300") && n85.contains("45 left"));
+        assert_eq!(iter_wrapup_note(300, 260, &mut noted), None);
+        let n95 = iter_wrapup_note(300, 285, &mut noted).unwrap();
+        assert!(n95.contains("285 of 300") && n95.contains("Finish final verification"));
+        assert_eq!(iter_wrapup_note(300, 299, &mut noted), None);
+        let mut noted_small = 0usize;
+        let n_rem3 = iter_wrapup_note(40, 34, &mut noted_small).unwrap();
+        assert!(n_rem3.contains("34 of 40"));
+        let n_rem3_b = iter_wrapup_note(40, 37, &mut noted_small).unwrap();
+        assert!(n_rem3_b.contains("3 left"));
+        // Silent when request_budget <= max_iters, but still fires 95%/rem<=3 wrap-up when request_budget > max_iters!
+        let (mut rb_in, mut rn_in) = (Some(30), 100usize);
+        assert_eq!(round_budget_note(&mut rb_in, None, 37, 40, &mut rn_in), None);
+        let (mut rb_over, mut rn_over) = (Some(100), 0usize);
+        let over_note = round_budget_note(&mut rb_over, None, 37, 40, &mut rn_over).unwrap();
+        assert!(over_note.contains("37 of 40") && over_note.contains("3 left"));
+        // BASH_EDIT_BYPASS_NOTE caps cleanly at 3 per turn.
+        let mut be = ClosingCheck::new(&dir);
+        let mut be_n = 0;
+        for _ in 0..50 {
+            be.end_round(true);
+            be.st.bash_edit_streak = 3;
+            if be.take_loop_hint().as_deref() == Some(BASH_EDIT_BYPASS_NOTE) { be_n += 1; }
+        }
+        assert_eq!(be_n, 3);
+        // Firing SPEC_AUDIT_NOTE must NOT stamp unverified_asked_cycle.
+        assert_eq!(cc2.st.unverified_asked_cycle, None);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -341,11 +341,11 @@ async fn run_loop(
         }
         let ctx = CompactionCtx { core, session_id: sid, project_root: root, client: &client, estimate: &estimate, hooks: &hooks, cancelled: &cancelled, schemas: &schemas_wire, factor, keep: 0, waited: false };
         epoch.verified_clean = closing.is_clean_verified();
-        let (dropped, used) = match epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, size_steps.cut.take(), guard.messages(), &mut spend, &read_cache).await {
+        let (dropped, used) = match epoch.step(&ctx, &ep, &settings, budget, st, prompt_ratio, edited, size_steps.cut.take(), guard.messages(), &mut spend, &mut read_cache).await {
             Ok(pair) => pair,
             Err(msg) => { send_err(msg); stop_reason = "error".into(); break 'turns; }
         };
-        if dropped > 0 { read_cache.mark_epoch_archived(); cut_gc_start = None; }
+        if dropped > 0 { cut_gc_start = None; }
         let used_real = to_real(used, factor);
         if !spend.admits(used_real) { stop_reason = "budget_exhausted".into(); break 'turns; }
         send(AgentEvent::Budget { used_tokens: used_real, context_tokens });
@@ -708,7 +708,7 @@ async fn run_loop(
             epoch.observe_round(guard.messages(), factor, &estimate);
         }
         let paced = settings.request_budget_cycles.filter(|&c| c > 0.0 && settings.request_budget.is_none() && ran);
-        if let Some(text) = notes::round_budget_note(&mut req_budget, paced, iter + 1, &mut budget_noted) {
+        if let Some(text) = notes::round_budget_note(&mut req_budget, paced, iter + 1, max_iterations, &mut budget_noted) {
             append_and_emit_note(core, sid, guard.messages(), &text);
         }
         let refrozen = ext_touched && refreeze_between_iterations(core, sid, root, &mut registry, &mut note, guard.messages()).await;

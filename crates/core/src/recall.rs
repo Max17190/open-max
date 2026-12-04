@@ -1,12 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::Path;
-
 use crate::sessions;
 use crate::state::Core;
 use crate::text::{ceil_char_boundary, floor_char_boundary};
 use crate::types::estimate_tokens;
-
 const DEFAULT_K: usize = 8;
 const DEFAULT_BUDGET_TOKENS: usize = 2_000;
 const MAX_K: usize = 50;
@@ -26,7 +24,6 @@ const STOPWORDS: &[&str] = &[
     "that", "the", "then", "this", "to", "was", "we", "were", "what", "when", "where", "which",
     "who", "why", "will", "with", "you",
 ];
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RecallHit {
     pub score: f64,
@@ -43,7 +40,6 @@ pub struct RecallHit {
     pub line: Option<usize>,
     pub excerpt: String,
 }
-
 #[derive(Debug, Default, serde::Serialize)]
 pub struct RecallReport {
     pub query: String,
@@ -62,7 +58,6 @@ pub struct RecallReport {
     pub elapsed_ms: u128,
 }
 fn usize_is_zero(n: &usize) -> bool { *n == 0 }
-
 #[derive(Default)]
 struct Chunk {
     kind: &'static str,
@@ -72,12 +67,10 @@ struct Chunk {
     age_hours: u64,
     source: String,
     line: Option<usize>,
-    // Distinct per record (source + line or memory path) so sibling pages collapse without dropping sibling messages.
     doc: String,
     text: String,
     paths: Vec<String>,
 }
-
 struct Query {
     terms: Vec<String>,
     path_filters: Vec<String>,
@@ -87,10 +80,8 @@ struct Query {
     excerpt_chars: usize,
     clamped: Vec<Clamp>,
 }
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Clamp { pub knob: &'static str, pub requested: usize, pub applied: usize }
-
 fn parse_query(raw: &str) -> Result<Query, String> {
     let (mut clamped, mut terms, mut path_filters, mut session_filters) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut k, mut budget, mut excerpt) = (DEFAULT_K, DEFAULT_BUDGET_TOKENS, EXCERPT_CHARS);
@@ -127,7 +118,6 @@ fn parse_query(raw: &str) -> Result<Query, String> {
         clamped,
     })
 }
-
 fn tokenize(text: &str) -> Vec<String> {
     let lower = |s: &[char]| -> String {
         if s.iter().all(|c| c.is_ascii()) { s.iter().map(char::to_ascii_lowercase).collect() }
@@ -150,7 +140,6 @@ fn tokenize(text: &str) -> Vec<String> {
             }
         }
         if start > 0 && run.len() - start >= 2 { parts.push(lower(&run[start..])); }
-        // Keep compound only when no camel part already reaches it via the >=5-char prefix rule.
         if !parts.iter().any(|p| p.chars().count() >= 5 && whole.starts_with(p.as_str())) {
             out.push(whole);
         }
@@ -158,13 +147,11 @@ fn tokenize(text: &str) -> Vec<String> {
     }
     out
 }
-
 fn fold_plural(t: &str) -> &str {
     if t.len() > 3 && t.ends_with('s') && !t.ends_with("ss") && !t.ends_with("us") && !t.ends_with("is") {
         &t[..t.len() - 1]
     } else { t }
 }
-
 fn terms_match(query_term: &str, token: &str) -> bool {
     if query_term == token { return true; }
     let (q, t) = (fold_plural(query_term), fold_plural(token));
@@ -172,13 +159,11 @@ fn terms_match(query_term: &str, token: &str) -> bool {
     let (short, long) = if q.len() <= t.len() { (q, t) } else { (t, q) };
     short.len() >= 5 && long.starts_with(short)
 }
-
 fn find_ci(text: &str, needle_lower: &str) -> Option<usize> {
     if needle_lower.is_empty() { return Some(0); }
     if text.is_ascii() && needle_lower.is_ascii() {
         return text.as_bytes().windows(needle_lower.len()).position(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()));
     }
-    // Map lowered byte indices back to original offsets (handles byte-expanding case folds like İ).
     let (mut lowered, mut back) = (String::with_capacity(text.len()), Vec::with_capacity(text.len() + 8));
     for (orig_idx, ch) in text.char_indices() {
         for lc in ch.to_lowercase() {
@@ -189,7 +174,6 @@ fn find_ci(text: &str, needle_lower: &str) -> Option<usize> {
     }
     lowered.find(needle_lower).map(|i| back[i])
 }
-
 fn pages(text: &str) -> Vec<&str> {
     if text.len() <= PAGE_CHARS + PAGE_CHARS / 2 { return vec![text]; }
     let (mut out, mut start) = (Vec::new(), 0usize);
@@ -209,11 +193,9 @@ fn pages(text: &str) -> Vec<&str> {
     }
     out
 }
-
 fn bounded(text: String) -> String {
     if text.len() <= MAX_CHUNK_BYTES { text } else { text[..floor_char_boundary(&text, MAX_CHUNK_BYTES)].to_string() }
 }
-
 fn bounded_jsonl<T: serde::de::DeserializeOwned>(path: &Path, io_budget: usize) -> (Vec<(usize, T)>, bool) {
     let Ok(file) = std::fs::File::open(path) else { return (Vec::new(), false) };
     let mut buf = Vec::new();
@@ -227,9 +209,15 @@ fn bounded_jsonl<T: serde::de::DeserializeOwned>(path: &Path, io_budget: usize) 
         .collect();
     (values, tail_cut)
 }
-
+fn message_recall_text(m: &crate::types::ChatMessage) -> Option<String> {
+    let mut ps = Vec::new();
+    if let Some(s) = m.content.as_deref().filter(|s| !s.trim().is_empty()) { ps.push(s.into()); }
+    for c in m.tool_calls.iter().flatten() { ps.push(format!("[call {}] {}", c.function.name, c.function.arguments)); }
+    let th = m.reasoning_content.as_deref().or(m.reasoning.as_deref()).map(str::trim);
+    if let Some(t) = th.filter(|s| !s.is_empty()) { ps.push(format!("[thought] {t}")); }
+    (!ps.is_empty()).then(|| ps.join("\n"))
+}
 struct Collected { chunks: Vec<Chunk>, scanned: usize, skipped: usize, partial: usize, unreadable: usize, bytes: usize }
-
 fn collect_chunks(core: &Core, project_root: &Path, now: u64, scan_ceiling: usize, session_filters: &[String]) -> Collected {
     let hours = |ts: u64| now.saturating_sub(ts) / 3600;
     let (mut chunks, mut bytes, root) = (Vec::new(), 0usize, project_root.display().to_string());
@@ -297,7 +285,7 @@ fn collect_chunks(core: &Core, project_root: &Path, now: u64, scan_ceiling: usiz
             for (line, msg) in records {
                 if bytes >= scan_ceiling { cut = true; break; }
                 if kind == "message" && msg.role == "system" { continue; }
-                let Some(content) = msg.content.filter(|c| !c.trim().is_empty()) else { continue };
+                let Some(content) = message_recall_text(&msg) else { continue };
                 let content = bounded(content);
                 bytes += content.len();
                 for page in pages(&content) {
@@ -313,7 +301,6 @@ fn collect_chunks(core: &Core, project_root: &Path, now: u64, scan_ceiling: usiz
     }
     Collected { chunks, scanned, skipped, partial, unreadable, bytes }
 }
-
 fn excerpt_around(text: &str, terms_by_rarity: &[&str], width: usize) -> String {
     let hit = terms_by_rarity.iter().find_map(|t| find_ci(text, t)).unwrap_or(0);
     let start = floor_char_boundary(text, hit.saturating_sub(width / 4));
@@ -322,7 +309,6 @@ fn excerpt_around(text: &str, terms_by_rarity: &[&str], width: usize) -> String 
     let body = text[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
     format!("{pre}{body}{suf}")
 }
-
 pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<RecallReport, String> {
     let started = std::time::Instant::now();
     let query = parse_query(raw_query)?;
@@ -331,7 +317,6 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
     }
     let Collected { chunks, scanned, skipped, partial, unreadable, bytes } =
         collect_chunks(core, project_root, sessions::unix_now(), MAX_SCAN_BYTES, &query.session_filters);
-
     let path_pass: Vec<bool> = if query.path_filters.is_empty() {
         vec![true; chunks.len()]
     } else {
@@ -347,7 +332,6 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
             None => query.path_filters.iter().all(|f| hit(c, f)),
         }).collect()
     };
-
     let n_terms = query.terms.len();
     let (mut df, mut tf_buf, mut doc_tfs) = (vec![0usize; n_terms], vec![0usize; n_terms], Vec::with_capacity(chunks.len()));
     let (mut total_len, mut candidates, mut episode_terms) = (0usize, 0usize, HashMap::<&str, HashSet<usize>>::new());
@@ -378,7 +362,6 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
         let sum: f64 = m.iter().map(|&i| term_idf[i]).sum();
         (ep, if idf_total > 0.0 { (sum / idf_total).powf(EPISODE_COV_P) } else { 1.0 })
     }).collect();
-
     let mut scored = Vec::new();
     let mut max_lex = 0.0f64;
     for (i, entry) in doc_tfs.iter().enumerate() {
@@ -404,11 +387,9 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
             .then_with(|| chunks[a.1].source.cmp(&chunks[b.1].source))
             .then_with(|| a.1.cmp(&b.1))
     });
-
     let mut order: Vec<usize> = (0..n_terms).collect();
     order.sort_by_key(|&i| if df[i] == 0 { usize::MAX } else { df[i] });
     let terms_by_rarity: Vec<&str> = order.into_iter().map(|i| query.terms[i].as_str()).collect();
-
     let matched = scored.len();
     let (mut hits, mut seen_excerpts, mut per_doc, mut spent) = (Vec::new(), Vec::<String>::new(), HashSet::new(), 0usize);
     for (score, i) in scored {
@@ -442,7 +423,6 @@ pub fn recall(core: &Core, project_root: &Path, raw_query: &str) -> Result<Recal
         elapsed_ms: started.elapsed().as_millis(),
     })
 }
-
 pub fn render(report: &RecallReport) -> String {
     let mut notes = String::new();
     for c in &report.clamped {
@@ -504,10 +484,8 @@ pub fn render(report: &RecallReport) -> String {
     }
     out
 }
-
 #[cfg(test)]
 mod quality;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +658,30 @@ mod tests {
         let mut dedup = texts.clone();
         dedup.dedup();
         assert_eq!(texts.len(), dedup.len());
+    }
+
+    #[test]
+    fn apex_v10_recall_indexes_tool_calls_and_reasoning_on_empty_content() {
+        let env = Env::new();
+        let sid = env.seed("marathon", vec![ChatMessage::user("debug auth token expiry")]);
+        let mut tc_msg = ChatMessage::assistant(
+            None,
+            Some(vec![crate::types::ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: crate::types::ToolCallFunction {
+                    name: "edit_file".into(),
+                    arguments: format!("{{\"pad\":\"{}\",\"path\":\"src/auth_expiry.rs\",\"old_string\":\"clock_skew_ms\",\"new_string\":\"clock_skew_secs\"}}", "x".repeat(700)),
+                },
+                extra_content: None,
+            }]),
+        );
+        tc_msg.reasoning_content = Some(format!("{} Root cause confirmed: monotonic_drift_guard overflowed in epoch 1", "r ".repeat(1_500)));
+        sessions::append_archive(&env.core, &sid, &[tc_msg]);
+
+        let by_call = recall(&env.core, &env.project, "clock_skew_ms").unwrap();
+        assert!(by_call.hits.iter().any(|h| h.kind == "archive" && h.excerpt.contains("clock_skew_ms")), "{:?}", by_call.hits);
+        let by_thought = recall(&env.core, &env.project, "monotonic_drift_guard").unwrap();
+        assert!(by_thought.hits.iter().any(|h| h.kind == "archive" && h.excerpt.contains("monotonic_drift_guard")), "{:?}", by_thought.hits);
     }
 }
