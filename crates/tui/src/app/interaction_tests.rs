@@ -683,8 +683,9 @@ async fn until_done(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver
 /// returns to the event loop, with no sync, no read of the session index and
 /// no wait on the session store's lock on the thread that handles it: on a
 /// session's first turn, which creates the session, on a later turn, and for
-/// an Enter while that start is in flight, which queues its prompt and sends
-/// it once the turn ends. The starts run off the thread and report back.
+/// an Enter while that start is in flight, which steers the turn as soon as
+/// it has started, as an Enter during a turn does. The starts run off the
+/// thread and report back.
 #[tokio::test]
 async fn enter_syncs_reads_and_locks_nothing_on_the_ui_thread() {
     let (mut app, dir, mut rx) = live_app("openmax-enter-io");
@@ -704,18 +705,16 @@ async fn enter_syncs_reads_and_locks_nothing_on_the_ui_thread() {
         assert!(app.running && app.aux.starting.is_some() && app.transcript.export_text().ends_with(&format!("## user\n\n{prompt}\n")));
         assert_eq!(app.session_id.is_some(), n == 1);
         app.settle_starts().await;
-        if n == 1 { assert_eq!((app.queued.len(), app.aux.steered), (1, 0), "an Enter while a start is in flight queues"); }
+        if n == 1 { assert_eq!((app.queued.len(), app.aux.steered), (1, 1), "an Enter while a start is in flight steers the turn once it has started"); }
         let id = app.session_id.clone().unwrap();
         until_done(&mut app, &mut rx, &id).await;
     }
-    assert!(app.running && app.queued.is_empty(), "the queued prompt is sent once the turn ends");
-    app.settle_starts().await;
+    assert!(!app.running && app.queued.is_empty(), "the steer joined the turn it was entered in");
     let id = app.session_id.clone().unwrap();
-    until_done(&mut app, &mut rx, &id).await;
     let sent = bodies.lock().unwrap().clone();
-    assert!(sent.len() == 3 && sent[2].contains("queued while it starts") && !sent[1].contains("queued while it starts"));
+    assert!((2..=3).contains(&sent.len()) && sent.last().unwrap().contains("queued while it starts") && !sent[0].contains("queued while it starts"), "{sent:?}");
     let meta = sessions::meta(&app.core, &id).unwrap();
-    assert_eq!((meta.title.as_str(), meta.turn_ends.unwrap().len()), ("name this session", 3));
+    assert_eq!((meta.title.as_str(), meta.turn_ends.unwrap().len()), ("name this session", 2));
     let _ = std::fs::remove_dir_all(dir);
 }
 

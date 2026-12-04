@@ -348,6 +348,8 @@ struct Starting {
     from_queue: bool,
     gate_verdict: Option<&'static str>,
     presence: Presence,
+    /// Prompts entered since, which steer the turn once it has started.
+    steers: usize,
 }
 
 /// The result of a turn start: the session it ran in (None when its create
@@ -2119,13 +2121,15 @@ impl App {
     /// it, run off this thread and report to `on_started`.
     fn submit_now(&mut self, text: String, from_queue: bool) {
         if self.running {
-            let steered = self.aux.steered == self.queued.len()
-                && self.aux.starting.is_none()
+            let steers = self.steers_next();
+            if let Some(start) = self.aux.starting.as_mut().filter(|_| steers) {
+                start.steers += 1;
+            } else if steers
                 && self
                     .session_id
                     .as_ref()
-                    .is_some_and(|id| self.core.steer(id, text.clone()).is_ok());
-            if steered {
+                    .is_some_and(|id| self.core.steer(id, text.clone()).is_ok())
+            {
                 self.aux.steered += 1;
             }
             self.queued.push(text);
@@ -2158,6 +2162,7 @@ impl App {
             from_queue,
             gate_verdict: self.aux.gate_verdict.take(),
             presence: self.chrome.presence,
+            steers: 0,
         });
         self.running = true;
         self.set_presence(Presence::Working);
@@ -2167,6 +2172,13 @@ impl App {
         self.stream_chars = 0;
         self.clear_live_tail();
         self.dirty.mark_chat();
+    }
+
+    /// Whether the next prompt entered steers the turn: every prompt
+    /// waiting has, or will once the turn's start lands.
+    fn steers_next(&self) -> bool {
+        let landing = self.aux.starting.as_ref().map_or(0, |s| s.steers);
+        self.aux.steered + landing == self.queued.len()
     }
 
     fn on_start_report(&mut self, report: StartReport) {
@@ -2205,8 +2217,17 @@ impl App {
         }
         match done.started {
             Ok(()) => {
-                if let Some(id) = done.session.as_ref().filter(|_| start.cancel.load(Ordering::SeqCst)) {
+                let cancelled = start.cancel.load(Ordering::SeqCst);
+                if let Some(id) = done.session.as_ref().filter(|_| cancelled) {
                     self.core.cancel(id);
+                } else if let Some(id) = done.session.as_ref() {
+                    for _ in 0..start.steers {
+                        let waiting = self.queued.get(self.aux.steered);
+                        if !waiting.is_some_and(|text| self.core.steer(id, text.clone()).is_ok()) {
+                            break;
+                        }
+                        self.aux.steered += 1;
+                    }
                 }
             }
             Err(e) => {
@@ -3811,11 +3832,7 @@ impl App {
                 return format!("↓ {unread} new · esc follow · pgup/pgdn scroll").into();
             }
             "pgup/pgdn scroll · esc follow"
-        } else if self.running
-            && !self.compacting
-            && self.aux.starting.is_none()
-            && self.aux.steered == self.queued.len()
-        {
+        } else if self.running && !self.compacting && self.steers_next() {
             "enter steer · esc cancel"
         } else if self.running {
             "enter queue · esc cancel"
