@@ -687,30 +687,23 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
             .unwrap()
     };
 
-    fn strip_rev(s: &str) -> &str {
-        if s.starts_with("[rev:") {
-            s.split_once('\n').map(|(_, rest)| rest).unwrap_or(s)
-        } else {
-            s
-        }
-    }
-    assert!(reply("r1").starts_with("[rev:") && strip_rev(reply("r1")) == "1 alpha\n2 beta\n3 gamma\n", "{}", reply("r1"));
+    assert_eq!(reply("r1"), "1 alpha\n2 beta\n3 gamma\n");
     assert_eq!(
         reply("r2"),
         "[unchanged: a.txt (lines 1-3) is already in context above; edit directly or pass a different offset/limit]"
     );
     assert!(
-        strip_rev(reply("r3")).starts_with("2 beta\n3 gamma\n"),
+        reply("r3").starts_with("2 beta\n3 gamma\n"),
         "narrow targeted read (<= 60 lines) must return exact requested lines verbatim: {}",
         reply("r3")
     );
     assert!(
-        strip_rev(reply("rc1")).starts_with("1 l1\n2 l2\n"),
+        reply("rc1").starts_with("1 l1\n2 l2\n"),
         "partial read returns lines 1-2: {}",
         reply("rc1")
     );
     assert!(
-        strip_rev(reply("rc2")).starts_with("2 l2\n3 l3\n4 l4\n"),
+        reply("rc2").starts_with("2 l2\n3 l3\n4 l4\n"),
         "extending window past cached end must return full text: {}",
         reply("rc2")
     );
@@ -720,7 +713,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         reply("r4")
     );
     assert_eq!(
-        strip_rev(reply("r5")),
+        reply("r5"),
         "1 alpha\n2 BETA\n3 gamma\n",
         "edit must invalidate cache"
     );
@@ -730,7 +723,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         reply("br_a")
     );
     assert_eq!(
-        strip_rev(reply("br_b1")),
+        reply("br_b1"),
         "1 one\n2 two\n",
         "first batch read of b.txt returns full text"
     );
@@ -745,7 +738,7 @@ async fn unchanged_read_dedup_in_serial_batch_edit_and_post_compaction() {
         reply("r6")
     );
     assert_eq!(
-        strip_rev(reply("r7")),
+        reply("r7"),
         "1 ONE\n2 two\n",
         "bash file modification must invalidate via SHA-256"
     );
@@ -828,11 +821,7 @@ async fn post_compaction_reread_returns_full_contents_again() {
             .and_then(|m| m["content"].as_str())
             .map(str::to_string)
     };
-    assert!(
-        reply_in(1, "r_a1").as_deref().is_some_and(|s| s.starts_with("[rev:") && s.ends_with("]\n1 keep me\n")),
-        "{:?}",
-        reply_in(1, "r_a1")
-    );
+    assert_eq!(reply_in(1, "r_a1").as_deref(), Some("1 keep me\n"));
     assert!(
         reply_in(2, "r_a2")
             .as_deref()
@@ -842,9 +831,9 @@ async fn post_compaction_reread_returns_full_contents_again() {
     );
     let last_idx = reqs.len() - 1;
     let r_a3 = reply_in(last_idx, "r_a3");
-    assert!(
-        r_a3.as_deref()
-            .is_some_and(|s| s.starts_with("[rev:") && s.ends_with("]\n1 keep me\n") && !s.contains("[unchanged:")),
+    assert_eq!(
+        r_a3.as_deref(),
+        Some("1 keep me\n"),
         "post-compaction read must return full contents again: {r_a3:?}"
     );
 }

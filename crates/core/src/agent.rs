@@ -3687,7 +3687,7 @@ mod tests {
                 prompt, bare,
                 "the bare prompt must not survive beside the built-ins"
             );
-            assert!(prompt.contains("Tools: "), "{prompt}");
+            assert!(prompt.contains("Prefer read_file/edit_file"), "{prompt}");
             assert_eq!(data.registry.tool_names().len(), tools::TOOL_NAMES.len());
         }
         assert_eq!(

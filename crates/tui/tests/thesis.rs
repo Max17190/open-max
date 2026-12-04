@@ -825,7 +825,10 @@ fn core_source_stays_under_its_line_budget() -> Result<(), String> {
     // Apex v6.1 restores the 112k-160k EOQ floor with unlocked pre-edit EOQ,
     // removes post-compaction `compact_archived` outline interception, and
     // tightens `THOUGHT_LOOP_EVICT_TOKENS` to 24,576, lowering baseline to 42,124.
-    const BASELINE: usize = 42_124;
+    // Apex v8 fixes CE-1..CE-12, adds SpamWatch/OOM/dead-sleep/compaction/spec-audit
+    // hardening, purges dead edit_file.{patch,rev,lines}/[rev:xxxx], and compresses
+    // the frozen prompt prefix, lowering baseline to 41,437.
+    const BASELINE: usize = 41_437;
     const MARGIN: usize = 500;
     // Lines the agent loop moves into other files of the core do not grow the
     // core past CEILING: once BASELINE is within MARGIN of it, the ratchet is
